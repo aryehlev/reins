@@ -92,14 +92,45 @@ pub trait ContextBuilder: Send + Sync {
 }
 
 /// A builder that adds the files of the default workspace to the arguments, in path order,
-/// until `max_bytes` would be exceeded.
+/// until `max_bytes` would be exceeded (files that are not UTF-8 are skipped with a reason).
 ///
-/// The selected files go into the member `context` of the arguments as
-/// `[{"path": …, "content": …}]` (files that are not UTF-8 are skipped with a reason). It is a
-/// simple, deterministic builder for tests and small tasks; real repository builders rank and
-/// trim, and come with the adapters.
+/// Where the files go depends on the shape of the arguments:
+///
+/// * **A canonical chat request** (specification section 7.7: `args` has an array `messages`).
+///   The request stays canonical, so every adapter of section 7.7 accepts it: the selected files
+///   are appended to `system` (after a blank line when there is one) as
+///   [`files_section`] writes them, one `<file path="…">` element per file inside a
+///   `<workspace_files>` element. With no file selected the arguments are unchanged.
+/// * **Any other arguments** (a provider with its own argument shape, such as the scripted
+///   providers of the reference controllers). The files go into the member `context` as
+///   `[{"path": …, "content": …}]`.
+///
+/// It is a simple, deterministic builder for tests and small tasks; real repository builders
+/// rank and trim.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WorkspaceFiles;
+
+/// The text [`WorkspaceFiles`] appends to the `system` prompt of a chat request: the files in
+/// the given order, each as `<file path="PATH">` + newline + content + `</file>`, inside
+/// `<workspace_files>` … `</workspace_files>`. `&`, `<`, `>` and `"` in a path are written as
+/// character references; contents are written as they are.
+pub fn files_section(files: &[(String, String)]) -> String {
+    let mut section = String::from("<workspace_files>\n");
+    for (path, content) in files {
+        let path = path
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        section.push_str(&format!("<file path=\"{path}\">\n{content}"));
+        if !content.ends_with('\n') {
+            section.push('\n');
+        }
+        section.push_str("</file>\n");
+    }
+    section.push_str("</workspace_files>");
+    section
+}
 
 #[async_trait]
 impl ContextBuilder for WorkspaceFiles {
@@ -128,13 +159,28 @@ impl ContextBuilder for WorkspaceFiles {
                     Ok(text) => {
                         used += bytes;
                         item.selected = true;
-                        selected.push(json!({"path": path, "content": text}));
+                        selected.push((path.clone(), text));
                     }
                 }
                 items.push(item);
             }
         }
-        args.insert("context".into(), Value::Array(selected));
+        if matches!(args.get("messages"), Some(Value::Array(_))) {
+            if !selected.is_empty() {
+                let section = files_section(&selected);
+                let system = match args.get("system").and_then(Value::as_str) {
+                    Some(system) if !system.is_empty() => format!("{system}\n\n{section}"),
+                    _ => section,
+                };
+                args.insert("system".into(), Value::String(system));
+            }
+        } else {
+            let files = selected
+                .into_iter()
+                .map(|(path, content)| json!({"path": path, "content": content}))
+                .collect();
+            args.insert("context".into(), Value::Array(files));
+        }
         Ok(AssembledContext {
             args,
             items,
@@ -177,5 +223,59 @@ mod tests {
         assert_eq!(assembled.items.len(), 2);
         assert!(!assembled.items[1].selected);
         assert_eq!(assembled.bytes(), 4);
+    }
+
+    /// A canonical chat request stays canonical: the files go into `system`, and the result
+    /// validates against `ChatRequest`, so the live adapters accept it.
+    #[tokio::test]
+    async fn chat_requests_get_the_files_in_the_system_prompt() {
+        use reins_protocol::schema::Definition;
+
+        let workspace = MemoryWorkspace::new(
+            WorkspaceId::new("ws_1").unwrap(),
+            &[("a.py", "print(1)\n"), ("b \"q\".txt", "no newline")],
+            vec![EffectClass::FsRead],
+        );
+        let request = |args: Value| ContextRequest {
+            run: RunId::new("run_1").unwrap(),
+            effect: EffectId::new("run_1/0").unwrap(),
+            role: Name::new("coder").unwrap(),
+            args: args.as_object().unwrap().clone(),
+            workspace: Some(workspace.clone()),
+            workspaces: HashMap::new(),
+            max_tokens: None,
+            max_bytes: None,
+            options: None,
+        };
+        let section = "<workspace_files>\n<file path=\"a.py\">\nprint(1)\n</file>\n<file path=\"b &quot;q&quot;.txt\">\nno newline\n</file>\n</workspace_files>";
+
+        let with_system =
+            json!({"system": "You fix bugs.", "messages": [{"role": "user", "content": "go"}]});
+        let assembled = WorkspaceFiles.assemble(request(with_system)).await.unwrap();
+        assert_eq!(
+            assembled.args["system"],
+            json!(format!("You fix bugs.\n\n{section}"))
+        );
+        assert!(!assembled.args.contains_key("context"));
+        let value = Value::Object(assembled.args.clone());
+        assert!(Definition::CHAT_REQUEST.validate(&value).is_ok(), "{value}");
+        assert_eq!(assembled.bytes(), 19);
+
+        let without_system = json!({"messages": [{"role": "user", "content": "go"}]});
+        let assembled = WorkspaceFiles
+            .assemble(request(without_system))
+            .await
+            .unwrap();
+        assert_eq!(assembled.args["system"], json!(section));
+
+        // Nothing selected: the request is unchanged.
+        let mut limited = request(json!({"messages": [{"role": "user", "content": "go"}]}));
+        limited.max_bytes = Some(1);
+        let assembled = WorkspaceFiles.assemble(limited).await.unwrap();
+        assert_eq!(
+            Value::Object(assembled.args),
+            json!({"messages": [{"role": "user", "content": "go"}]})
+        );
+        assert!(assembled.items.iter().all(|item| !item.selected));
     }
 }

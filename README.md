@@ -19,8 +19,11 @@ tools, policies) do the work.
 ## Status
 
 This repository is being built in steps. **Today it contains the protocol, its Rust types, the engine as a
-Rust library with an in-memory store, and an in-memory Python prototype.** There is no durable store, runtime
-binary, live model adapter or language binding yet.
+Rust library with an in-memory store, live model adapters, repository tools, and an in-memory Python
+prototype.** There is no durable store, runtime binary, default coding loop or language binding yet, so the
+engine runs only inside a Rust program and loses its runs when that program exits. The `reins` crate at the
+root re-exports the Rust crates as `reins::protocol`, `reins::core`, `reins::models` and `reins::tools`, each
+behind a default feature of the same name.
 The prototype in `examples/harness_demo` runs one small repair workflow against fixed model responses, so the
 contracts are exercised end to end before the engine is built on them.
 
@@ -34,7 +37,9 @@ contracts are exercised end to end before the engine is built on them.
 | OpenAPI description of the HTTP binding | `protocol/openapi.yaml` | Planned. The mapping is specified in prose in the wire specification, section 11. |
 | Rust types, embedded schemas, validation and JSON Lines codec (`reins-protocol`) | `protocol/src/` | Available |
 | Engine: session reducer, event log, budgets, policy, in-memory store (`reins-core`) | [`core/`](core) | Available: host API, run semantics, recovery (including from an unavailable store and from panicking extensions), cross-engine cancellation, script controller, `Agent` layer, controller factories and a per-run extension resolver, with an in-memory store and scripted effects only. Child runs (capability `children`) are not implemented yet; host and worker controllers need a resolver, which the runtime process will provide. |
-| Model adapters, workspace and file tools, SQLite store, MCP client | `adapters/` | Planned |
+| Live model adapters: Anthropic Messages, OpenAI-compatible chat completions, role router, recording and replay (`reins-models`) | [`adapters/models/`](adapters/models) | Available: streaming deltas, retries with backoff, deadlines, cancellation, credentials from the environment only (never in errors, deltas or outputs), redirects refused, Anthropic prices. Tested against a local mock server; live smoke tests are opt-in. Text and tool calls only: images and documents are not part of the canonical request yet. |
+| Workspaces, file tools, controlled execution, git tools, checks and verified diffs (`reins-tools`) | [`adapters/tools/`](adapters/tools) | Available: local and disposable directory workspaces with content-addressed revisions, path confinement that follows symbolic links, an executor with a scrubbed environment and process-group kill, an optional Linux sandbox (`unshare`), check profiles, verified diffs a host applies itself. Tested on Linux; Windows is not supported. |
+| SQLite store, MCP client | `adapters/sqlite/`, `adapters/mcp/` | Planned |
 | Default coding loop and read-only reviewer (`reins-coding`) | `coding/` | Planned |
 | Runtime process: JSON Lines over pipes, worker supervisor, HTTP endpoint (`reins-runtime`) | `runtime/` | Planned |
 | Go, Python and TypeScript bindings | `bindings/` | Planned |
@@ -97,9 +102,10 @@ protocol/                 the language-neutral protocol
   tools/validate.py       checks schemas, fixtures, manifest and the examples quoted in the specification
   openapi.yaml            (planned) HTTP binding
   src/, tests/            Rust crate reins-protocol
+src/                      reins: the facade crate, re-exporting the crates below behind features
 core/                     reins-core: engine, event log, budgets, policy, in-memory store
-adapters/models/          (planned) reins-models: live model adapters, router, fallback
-adapters/tools/           (planned) reins-tools: workspaces, file tools, controlled execution, verified diffs
+adapters/models/          reins-models: live model adapters, router, recording and replay
+adapters/tools/           reins-tools: workspaces, file tools, controlled execution, checks, verified diffs
 adapters/sqlite/          (planned) reins-sqlite: durable store
 adapters/mcp/             (planned) reins-mcp: MCP tools as Reins tools
 coding/                   (planned) reins-coding: default coding loop and reviewer, built on the public API only

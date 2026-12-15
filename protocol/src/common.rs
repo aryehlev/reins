@@ -503,13 +503,17 @@ pub struct Usage {
 }
 
 /// Resources consumed by one model call.
+///
+/// The input counts do not overlap (specification section 5.1): `input_tokens` excludes the
+/// tokens in `cache_read_tokens` and `cache_write_tokens`, so the whole input is their sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelUsage {
-    /// Tokens the model read.
+    /// Input tokens processed without a provider cache (cached input is counted in
+    /// `cache_read_tokens` and `cache_write_tokens` instead).
     #[serde(deserialize_with = "int")]
     pub input_tokens: u64,
-    /// Tokens the model wrote.
+    /// Tokens the model wrote, reasoning included.
     #[serde(deserialize_with = "int")]
     pub output_tokens: u64,
     /// Input tokens served from a provider cache.
@@ -806,7 +810,8 @@ pub struct WorkspaceSpec {
     /// Side-effect classes permitted on this workspace. Absent means none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants: Option<EffectClasses>,
-    /// Settings for implementation-defined kinds.
+    /// Settings of the workspace implementation, for any kind: for example what a local or
+    /// disposable workspace ignores, or the settings of an implementation-defined kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Map<String, Value>>,
 }

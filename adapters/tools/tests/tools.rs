@@ -1,0 +1,1462 @@
+//! The tools, called directly (as the engine calls them) on directory workspaces.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use reins_core::call::{CancelToken, DeltaSink};
+use reins_core::store::ArtifactRecord;
+use reins_core::tool::{Forks, Reconciliation, Tool, ToolCall, ToolOutput};
+use reins_core::workspace::{OpenWorkspace, Workspace};
+use reins_protocol::common::{
+    ArtifactRef, BaseHashes, EffectClass, IsolationLevel, WorkspaceHandle, WorkspaceKind,
+};
+use reins_protocol::ident::{Id, RunId, WorkspaceId};
+use reins_protocol::{CompiledSchema, ErrorCode, ErrorObject};
+use reins_tools::tools::{
+    ApplyPatch, CheckList, DiffTool, ForkTool, GitDiff, GitLog, GitShow, GitStatus, ListTool,
+    ReadTool, SearchTool, WriteTool,
+};
+use reins_tools::{
+    ArtifactSink, CheckProfile, CheckTool, Counts, DirWorkspace, DirWorkspaces, ExecConfig,
+    ExecRule, ExecTool, Executor, PassRule, Toolbox,
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+// ----------------------------------------------------------------------------------------
+// Fixtures
+// ----------------------------------------------------------------------------------------
+
+struct Fixture {
+    _dir: TempDir,
+    root: PathBuf,
+    workspace: Arc<DirWorkspace>,
+    provider: DirWorkspaces,
+}
+
+async fn fixture(kind: WorkspaceKind, files: &[(&str, &[u8])]) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    for (path, content) in files {
+        let full = root.join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+    let provider = DirWorkspaces::new(dir.path().join("state")).unwrap();
+    let spec = DirWorkspaces::spec(
+        kind,
+        &root,
+        vec![EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec],
+    );
+    let workspace = provider
+        .open_dir(OpenWorkspace {
+            run: RunId::new("run_1").unwrap(),
+            id: WorkspaceId::new("ws_1").unwrap(),
+            spec,
+            parent: None,
+            reopen: false,
+        })
+        .await
+        .unwrap();
+    Fixture {
+        root: fs::canonicalize(&root).unwrap(),
+        _dir: dir,
+        workspace,
+        provider,
+    }
+}
+
+async fn make_call(tool: &dyn Tool, workspace: &Arc<DirWorkspace>, args: Value) -> ToolCall {
+    let spec = tool.spec();
+    let handle = WorkspaceHandle {
+        id: workspace.id().clone(),
+        kind: workspace.kind(),
+        root: workspace.root(),
+        revision: workspace.revision().await.unwrap(),
+        grants: spec.effects.clone(),
+    };
+    ToolCall {
+        call: Id::new("call_1").unwrap(),
+        effect: Id::new("effect_1").unwrap(),
+        run: RunId::new("run_1").unwrap(),
+        tool: spec.name,
+        args: args.as_object().unwrap().clone(),
+        deadline_ms: 60_000,
+        handle: Some(handle),
+        workspace: Some(workspace.clone() as Arc<dyn Workspace>),
+        base_hashes: None,
+        forks: None,
+    }
+}
+
+/// Invoke a tool the way the engine does: arguments that pass the input schema, a value checked
+/// against the output schema.
+async fn run_call(tool: &dyn Tool, call: ToolCall) -> Result<ToolOutput, ErrorObject> {
+    let spec = tool.spec();
+    let input = CompiledSchema::compile(spec.input_schema.as_value()).unwrap();
+    let output_schema =
+        CompiledSchema::compile(spec.output_schema.as_ref().unwrap().as_value()).unwrap();
+    let args = Value::Object(call.args.clone());
+    let valid_input = input.is_valid(&args);
+    let result = tool
+        .invoke(call, DeltaSink::discard(), CancelToken::new())
+        .await;
+    if let Ok(output) = &result {
+        assert!(
+            valid_input,
+            "{} accepted arguments its schema refuses: {args}",
+            spec.name
+        );
+        if let Err(issues) = output_schema.validate(&output.value) {
+            panic!(
+                "{} returned a value its schema refuses: {issues:?}\n{}",
+                spec.name, output.value
+            );
+        }
+    }
+    result
+}
+
+async fn invoke(
+    tool: &dyn Tool,
+    workspace: &Arc<DirWorkspace>,
+    args: Value,
+) -> Result<Value, ErrorObject> {
+    let call = make_call(tool, workspace, args).await;
+    run_call(tool, call).await.map(|output| output.value)
+}
+
+fn sha(bytes: &[u8]) -> String {
+    reins_core::hash::digest(bytes).to_string()
+}
+
+#[derive(Default)]
+struct Recorded {
+    artifacts: Mutex<Vec<(RunId, ArtifactRecord)>>,
+}
+
+#[async_trait]
+impl ArtifactSink for Recorded {
+    async fn put(&self, run: &RunId, artifact: ArtifactRecord) -> Result<ArtifactRef, ErrorObject> {
+        let descriptor = artifact.descriptor.clone();
+        self.artifacts.lock().unwrap().push((run.clone(), artifact));
+        Ok(descriptor)
+    }
+}
+
+impl Recorded {
+    fn content(&self, reference: &Value) -> Vec<u8> {
+        let wanted = reference["ref"].as_str().unwrap();
+        self.artifacts
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(_, record)| record.descriptor.reference.as_str() == wanted)
+            .map(|(_, record)| record.content.clone())
+            .expect("the artifact was stored")
+    }
+}
+
+fn has(program: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+// ----------------------------------------------------------------------------------------
+// Specifications
+// ----------------------------------------------------------------------------------------
+
+#[test]
+fn every_tool_declares_compilable_schemas_and_unique_names() {
+    let executor = Arc::new(Executor::new());
+    let toolbox = Toolbox::new(executor).exec_rules(vec![ExecRule::exact(&["true"])]);
+    let mut names = Vec::new();
+    for tool in toolbox.tools() {
+        let spec = tool.spec();
+        CompiledSchema::compile(spec.input_schema.as_value()).unwrap();
+        CompiledSchema::compile(spec.output_schema.as_ref().unwrap().as_value()).unwrap();
+        assert!(!spec.description.is_empty());
+        names.push(spec.name.to_string());
+    }
+    let mut sorted = names.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), names.len());
+    assert_eq!(
+        sorted,
+        vec![
+            "check",
+            "check.list",
+            "exec.run",
+            "git.diff",
+            "git.log",
+            "git.show",
+            "git.status",
+            "workspace.apply_patch",
+            "workspace.diff",
+            "workspace.fork",
+            "workspace.list",
+            "workspace.read",
+            "workspace.search",
+            "workspace.write",
+        ]
+    );
+    let read_only: Vec<String> = toolbox
+        .read_only_tools()
+        .iter()
+        .map(|tool| tool.spec())
+        .filter(|spec| spec.effects.contains(&EffectClass::FsWrite))
+        .map(|spec| spec.name.to_string())
+        .collect();
+    assert!(read_only.is_empty(), "{read_only:?}");
+    let idempotence: BTreeMap<String, bool> = toolbox
+        .tools()
+        .iter()
+        .map(|tool| (tool.spec().name.to_string(), tool.spec().idempotent))
+        .collect();
+    assert!(!idempotence["workspace.apply_patch"]);
+    assert!(!idempotence["workspace.write"]);
+    assert!(!idempotence["exec.run"]);
+    assert!(idempotence["check"]);
+    assert!(idempotence["workspace.read"]);
+}
+
+// ----------------------------------------------------------------------------------------
+// workspace.read / list / search
+// ----------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn read_returns_text_ranges_and_binary() {
+    let binary: Vec<u8> = vec![0, 159, 146, 150, 255, 0, 1];
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[
+            ("src/main.txt", "one\ntwo\nthree\nfour\n".as_bytes()),
+            ("unicode.txt", "héllo wörld ✓\n".as_bytes()),
+            ("blob.bin", &binary),
+        ],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let whole = invoke(&ReadTool, ws, json!({"path": "src/main.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(whole["content"], "one\ntwo\nthree\nfour\n");
+    assert_eq!(whole["encoding"], "utf-8");
+    assert_eq!(whole["digest"], sha(b"one\ntwo\nthree\nfour\n"));
+    assert_eq!(whole["truncated"], false);
+
+    let range = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "src/main.txt", "start_line": 2, "end_line": 3}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(range["content"], "two\nthree\n");
+    assert_eq!(range["total_lines"], 4);
+    let past = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "src/main.txt", "start_line": 9}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(past["content"], "");
+
+    let capped = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "unicode.txt", "max_bytes": 2}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(capped["content"], "h");
+    assert_eq!(capped["truncated"], true);
+
+    let blob = invoke(&ReadTool, ws, json!({"path": "blob.bin"}))
+        .await
+        .unwrap();
+    assert_eq!(blob["encoding"], "base64");
+    assert_eq!(
+        reins_tools::base64_decode(blob["content"].as_str().unwrap()).unwrap(),
+        binary
+    );
+    assert_eq!(blob["size"], 7);
+
+    let missing = invoke(&ReadTool, ws, json!({"path": "nope.txt"}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    let escape = invoke(&ReadTool, ws, json!({"path": "../etc/passwd"}))
+        .await
+        .unwrap_err();
+    assert_eq!(escape.code, ErrorCode::ValidationFailed);
+    assert_eq!(
+        ReadTool.paths(json!({"path": "./src//main.txt"}).as_object().unwrap()),
+        Some(vec!["src/main.txt".to_owned()])
+    );
+}
+
+#[tokio::test]
+async fn list_and_search_honour_ignore_rules() {
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[
+            (".gitignore", b"*.log\ngenerated/\n"),
+            (
+                "src/lib.rs",
+                b"fn alpha() {}\nfn beta() { alpha() }\n// TODO: gamma (x+1)\n",
+            ),
+            ("src/util/mod.rs", b"pub fn Alpha_two() {}\n"),
+            ("docs/notes.md", b"alpha in docs\n"),
+            ("debug.log", b"alpha in a log\n"),
+            ("generated/out.rs", b"fn alpha() {}\n"),
+            ("target/debug/build.rs", b"fn alpha() {}\n"),
+            ("node_modules/x/index.js", b"alpha\n"),
+            ("image.bin", b"alpha\0binary"),
+        ],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let all = invoke(&ListTool, ws, json!({})).await.unwrap();
+    assert_eq!(
+        all["files"],
+        json!([
+            ".gitignore",
+            "docs/notes.md",
+            "image.bin",
+            "src/lib.rs",
+            "src/util/mod.rs"
+        ])
+    );
+    let rust = invoke(&ListTool, ws, json!({"glob": "*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(rust["files"], json!(["src/lib.rs", "src/util/mod.rs"]));
+    let top = invoke(&ListTool, ws, json!({"glob": "src/*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(top["files"], json!(["src/lib.rs"]));
+    let deep = invoke(&ListTool, ws, json!({"glob": "src/**/*.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(deep["files"], json!(["src/lib.rs", "src/util/mod.rs"]));
+    let capped = invoke(&ListTool, ws, json!({"max_entries": 2}))
+        .await
+        .unwrap();
+    assert_eq!(capped["total"], 5);
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["files"].as_array().unwrap().len(), 2);
+
+    let found = invoke(&SearchTool, ws, json!({"pattern": "alpha"}))
+        .await
+        .unwrap();
+    let hits: Vec<(String, u64)> = found["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["path"].as_str().unwrap().to_owned(),
+                hit["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        vec![
+            ("docs/notes.md".to_owned(), 1),
+            ("src/lib.rs".to_owned(), 1),
+            ("src/lib.rs".to_owned(), 2),
+        ]
+    );
+    assert_eq!(found["files_skipped"], 1, "the binary file is skipped");
+
+    let insensitive = invoke(
+        &SearchTool,
+        ws,
+        json!({"pattern": "alpha", "case_insensitive": true, "glob": "*.rs"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(insensitive["matches"].as_array().unwrap().len(), 3);
+
+    let literal = invoke(
+        &SearchTool,
+        ws,
+        json!({"pattern": "(x+1)", "literal": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(literal["matches"][0]["text"], "// TODO: gamma (x+1)");
+    let context = invoke(&SearchTool, ws, json!({"pattern": "beta", "context": 1}))
+        .await
+        .unwrap();
+    assert_eq!(context["matches"][0]["before"], json!(["fn alpha() {}"]));
+    assert_eq!(
+        context["matches"][0]["after"],
+        json!(["// TODO: gamma (x+1)"])
+    );
+    let capped = invoke(
+        &SearchTool,
+        ws,
+        json!({"pattern": "alpha", "max_matches": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["matches"].as_array().unwrap().len(), 1);
+    let bad = invoke(&SearchTool, ws, json!({"pattern": "("}))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::ValidationFailed);
+}
+
+// ----------------------------------------------------------------------------------------
+// workspace.write
+// ----------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn write_checks_the_base_hash_and_reconciles() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("a.txt", b"old\n")]).await;
+    let ws = &fixture.workspace;
+    let path = ws.path().to_path_buf();
+
+    let stale = invoke(
+        &WriteTool,
+        ws,
+        json!({"path": "a.txt", "content": "new\n", "base_hash": sha(b"other")}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::StaleRevision);
+    assert_eq!(fs::read(path.join("a.txt")).unwrap(), b"old\n");
+
+    let written = invoke(
+        &WriteTool,
+        ws,
+        json!({"path": "a.txt", "content": "new\n", "base_hash": sha(b"old\n")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(written["change"], "modified");
+    assert_eq!(written["result"], sha(b"new\n"));
+    assert_eq!(fs::read(path.join("a.txt")).unwrap(), b"new\n");
+
+    let created = invoke(
+        &WriteTool,
+        ws,
+        json!({"path": "deep/new.bin", "content": "AAEC/w==", "encoding": "base64", "base_hash": null}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created["change"], "added");
+    assert_eq!(
+        fs::read(path.join("deep/new.bin")).unwrap(),
+        vec![0, 1, 2, 255]
+    );
+
+    let exists = invoke(
+        &WriteTool,
+        ws,
+        json!({"path": "deep/new.bin", "content": "x", "base_hash": null}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(exists.code, ErrorCode::StaleRevision);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path.join("run.sh"), "echo 1\n").unwrap();
+        fs::set_permissions(path.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        invoke(
+            &WriteTool,
+            ws,
+            json!({"path": "run.sh", "content": "echo 2\n", "base_hash": sha(b"echo 1\n")}),
+        )
+        .await
+        .unwrap();
+        let mode = fs::metadata(path.join("run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "an executable stays executable");
+    }
+
+    let deleted = invoke(
+        &WriteTool,
+        ws,
+        json!({"path": "deep/new.bin", "content": null, "base_hash": sha(&[0, 1, 2, 255])}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted["change"], "deleted");
+    assert!(!path.join("deep").exists(), "empty directories are removed");
+
+    // Reconciliation from hashes: applied, not applied, unknown.
+    let args = json!({"path": "a.txt", "content": "newer\n", "base_hash": sha(b"new\n")});
+    let call = make_call(&WriteTool, ws, args.clone()).await;
+    assert!(matches!(
+        WriteTool.reconcile(call).await,
+        Reconciliation::NotApplied
+    ));
+    invoke(&WriteTool, ws, args.clone()).await.unwrap();
+    let call = make_call(&WriteTool, ws, args.clone()).await;
+    match WriteTool.reconcile(call).await {
+        Reconciliation::Applied(output) => assert_eq!(output.value["reconciled"], true),
+        other => panic!("expected applied, got {other:?}"),
+    }
+    fs::write(path.join("a.txt"), "someone else\n").unwrap();
+    let call = make_call(&WriteTool, ws, args).await;
+    assert!(matches!(
+        WriteTool.reconcile(call).await,
+        Reconciliation::Unknown
+    ));
+    // The original was never touched.
+    assert_eq!(fs::read(fixture.root.join("a.txt")).unwrap(), b"old\n");
+}
+
+// ----------------------------------------------------------------------------------------
+// workspace.apply_patch
+// ----------------------------------------------------------------------------------------
+
+const PATCH: &str = "diff --git a/src/calc.py b/src/calc.py\n--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n--- /dev/null\n+++ b/NOTES.md\n@@ -0,0 +1 @@\n+fixed add\n";
+
+#[tokio::test]
+async fn apply_patch_binds_to_base_hashes_and_returns_a_verified_diff() {
+    let original = b"def add(a, b):\n    return a - b\n";
+    let fixture = fixture(WorkspaceKind::Disposable, &[("src/calc.py", original)]).await;
+    let ws = &fixture.workspace;
+    let sink = Arc::new(Recorded::default());
+    let tool = ApplyPatch::new(Some(sink.clone() as Arc<dyn ArtifactSink>));
+    let args = json!({"patch": PATCH});
+    let object = args.as_object().unwrap();
+    assert_eq!(
+        tool.paths(object),
+        Some(vec!["src/calc.py".to_owned(), "NOTES.md".to_owned()])
+    );
+    assert_eq!(tool.patch(object).as_deref(), Some(PATCH));
+
+    // Bound to hashes that no longer hold: stale, nothing changes.
+    let before = ws.revision().await.unwrap();
+    let mut call = make_call(&tool, ws, args.clone()).await;
+    let bound: BaseHashes = [
+        ("NOTES.md".to_owned(), None),
+        (
+            "src/calc.py".to_owned(),
+            Some(reins_core::hash::digest(b"something else")),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    call.base_hashes = Some(bound);
+    let error = run_call(&tool, call).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::StaleRevision);
+    assert_eq!(
+        error.data.as_ref().unwrap()["paths"],
+        json!(["src/calc.py"])
+    );
+    assert_eq!(ws.revision().await.unwrap(), before);
+
+    // Not applied yet: reconcile says so.
+    let bound: BaseHashes = [
+        ("NOTES.md".to_owned(), None),
+        (
+            "src/calc.py".to_owned(),
+            Some(reins_core::hash::digest(original)),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mut call = make_call(&tool, ws, args.clone()).await;
+    call.base_hashes = Some(bound.clone());
+    assert!(matches!(
+        tool.reconcile(call.clone()).await,
+        Reconciliation::NotApplied
+    ));
+
+    let output = run_call(&tool, call.clone()).await.unwrap().value;
+    assert_eq!(output["base_revision"], json!(before));
+    assert_ne!(output["revision"], json!(before));
+    assert_eq!(
+        output["files"],
+        json!([
+            {"path": "src/calc.py", "change": "modified", "base": sha(original), "result": sha(b"def add(a, b):\n    return a + b\n")},
+            {"path": "NOTES.md", "change": "added", "base": null, "result": sha(b"fixed add\n")}
+        ])
+    );
+    let diff = String::from_utf8(sink.content(&output["diff"])).unwrap();
+    assert!(diff.starts_with("reins-diff: "), "{diff}");
+    assert!(diff.contains("+    return a + b"));
+    assert_eq!(
+        fs::read(ws.path().join("src/calc.py")).unwrap(),
+        b"def add(a, b):\n    return a + b\n"
+    );
+    assert_eq!(
+        fs::read(fixture.root.join("src/calc.py")).unwrap(),
+        original
+    );
+
+    // Applied (say the process died before the result was recorded): reconcile finds it.
+    match tool.reconcile(call.clone()).await {
+        Reconciliation::Applied(output) => {
+            assert_eq!(output.value["reconciled"], true);
+            assert_eq!(
+                output.value["revision"],
+                json!(ws.revision().await.unwrap())
+            );
+        }
+        other => panic!("expected applied, got {other:?}"),
+    }
+    // Executing it again is refused: the base no longer holds.
+    assert_eq!(
+        run_call(&tool, call.clone()).await.unwrap_err().code,
+        ErrorCode::StaleRevision
+    );
+
+    // Changed by someone else afterwards: unknown.
+    fs::write(ws.path().join("NOTES.md"), "other\n").unwrap();
+    assert!(matches!(
+        tool.reconcile(call).await,
+        Reconciliation::Unknown
+    ));
+
+    // Patches that do not apply or reach outside are refused.
+    for (patch, code) in [
+        (
+            "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1 +1 @@\n-nothing like this\n+x\n",
+            ErrorCode::ValidationFailed,
+        ),
+        (
+            "--- a/../outside.txt\n+++ b/../outside.txt\n@@ -0,0 +1 @@\n+x\n",
+            ErrorCode::ValidationFailed,
+        ),
+        ("not a diff at all", ErrorCode::ValidationFailed),
+    ] {
+        let error = invoke(&tool, ws, json!({"patch": patch}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{patch}");
+    }
+}
+
+#[tokio::test]
+async fn apply_patch_handles_renames_modes_and_binary_verified_diffs() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[
+            ("old/name.txt", b"same\n"),
+            ("tool.sh", b"echo\n"),
+            ("pic.bin", &[1, 0, 2]),
+        ],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let rename = "diff --git a/old/name.txt b/new/name.txt\nsimilarity index 100%\nrename from old/name.txt\nrename to new/name.txt\ndiff --git a/tool.sh b/tool.sh\nold mode 100644\nnew mode 100755\n";
+    let tool = ApplyPatch::new(None);
+    let paths = tool
+        .paths(json!({"patch": rename}).as_object().unwrap())
+        .unwrap();
+    assert_eq!(paths, vec!["old/name.txt", "new/name.txt", "tool.sh"]);
+    let output = invoke(&tool, ws, json!({"patch": rename})).await.unwrap();
+    assert_eq!(output["files"][0]["change"], "renamed");
+    assert_eq!(output["files"][0]["from"], "old/name.txt");
+    assert_eq!(output["files"][0]["base"], sha(b"same\n"));
+    assert!(ws.path().join("new/name.txt").exists());
+    assert!(!ws.path().join("old").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(ws.path().join("tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111);
+    }
+
+    // A verified diff of a binary change made in another copy applies here.
+    let other = fixture
+        .provider
+        .open_dir(OpenWorkspace {
+            run: RunId::new("run_1").unwrap(),
+            id: WorkspaceId::new("ws_other").unwrap(),
+            spec: DirWorkspaces::spec(
+                WorkspaceKind::Disposable,
+                &fixture.root,
+                vec![EffectClass::FsWrite],
+            ),
+            parent: None,
+            reopen: false,
+        })
+        .await
+        .unwrap();
+    other
+        .write("pic.bin", Some(vec![9, 0, 9, 9]))
+        .await
+        .unwrap();
+    let verified = other.diff(&other.base_revision()).await.unwrap().text;
+    assert!(verified.contains("GIT binary patch"));
+    invoke(&tool, ws, json!({"patch": verified})).await.unwrap();
+    assert_eq!(
+        fs::read(ws.path().join("pic.bin")).unwrap(),
+        vec![9, 0, 9, 9]
+    );
+}
+
+// ----------------------------------------------------------------------------------------
+// workspace.diff / workspace.fork
+// ----------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn diff_reports_the_change_since_the_base_revision() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("a.txt", b"1\n")]).await;
+    let ws = &fixture.workspace;
+    let sink = Arc::new(Recorded::default());
+    let tool = DiffTool::new(Some(sink.clone() as Arc<dyn ArtifactSink>));
+    let empty = invoke(&tool, ws, json!({})).await.unwrap();
+    assert_eq!(empty["files"], json!([]));
+    assert_eq!(empty["text"], "");
+    assert!(empty.get("diff").is_none());
+
+    ws.write("a.txt", Some(b"2\n".to_vec())).await.unwrap();
+    ws.write("b.txt", Some(b"b\n".to_vec())).await.unwrap();
+    let diff = invoke(&tool, ws, json!({})).await.unwrap();
+    assert_eq!(diff["base_revision"], json!(ws.base_revision()));
+    assert_eq!(
+        diff["files"],
+        json!([{"path": "a.txt", "change": "modified"}, {"path": "b.txt", "change": "added"}])
+    );
+    assert_eq!(diff["truncated"], false);
+    let text = diff["text"].as_str().unwrap();
+    assert_eq!(sink.content(&diff["diff"]), text.as_bytes());
+    let short = invoke(&tool, ws, json!({"max_inline_bytes": 10}))
+        .await
+        .unwrap();
+    assert_eq!(short["truncated"], true);
+    assert_eq!(short["text"].as_str().unwrap().len(), 10);
+    let unknown = invoke(&tool, ws, json!({"from": "rev_unknown"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn fork_creates_a_workspace_through_the_engine_registry() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("a.txt", b"1\n")]).await;
+    let ws = &fixture.workspace;
+    let without = invoke(&ForkTool, ws, json!({})).await.unwrap_err();
+    assert_eq!(without.code, ErrorCode::ToolFailed);
+
+    let sources: HashMap<WorkspaceId, Arc<dyn Workspace>> =
+        [(ws.id().clone(), ws.clone() as Arc<dyn Workspace>)]
+            .into_iter()
+            .collect();
+    let forks = Forks::new(sources, Arc::new(|| WorkspaceId::new("ws_2").unwrap()));
+    let mut call = make_call(&ForkTool, ws, json!({})).await;
+    call.forks = Some(forks.clone());
+    let output = run_call(&ForkTool, call).await.unwrap().value;
+    assert_eq!(output["workspace"], "ws_2");
+    assert_eq!(output["parent"], "ws_1");
+    assert_eq!(output["revision"], json!(ws.revision().await.unwrap()));
+    let created = forks.created();
+    assert_eq!(created.len(), 1);
+    created[0]
+        .workspace
+        .write("a.txt", Some(b"2\n".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(ws.path().join("a.txt")).unwrap(), b"1\n");
+}
+
+// ----------------------------------------------------------------------------------------
+// git.*
+// ----------------------------------------------------------------------------------------
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=Test Author",
+            "-c",
+            "user.email=author@example.invalid",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_DATE", "2026-01-02T03:04:05Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-02T03:04:05Z")
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
+
+#[tokio::test]
+async fn git_tools_read_the_repository() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[("a.txt", b"one\n"), ("b.txt", b"b\n")],
+    )
+    .await;
+    git(&fixture.root, &["init", "--quiet", "-b", "main"]);
+    git(&fixture.root, &["add", "."]);
+    git(&fixture.root, &["commit", "--quiet", "-m", "first commit"]);
+    fs::write(fixture.root.join("a.txt"), "two\n").unwrap();
+    fs::write(fixture.root.join("new file.txt"), "n\n").unwrap();
+    let executor = Arc::new(Executor::new());
+    let ws = &fixture.workspace;
+
+    let status = invoke(&GitStatus::new(executor.clone()), ws, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["branch"], "main");
+    assert_eq!(status["clean"], false);
+    assert_eq!(
+        status["entries"],
+        json!([{"path": "a.txt", "status": " M"}, {"path": "new file.txt", "status": "??"}])
+    );
+
+    let diff = invoke(&GitDiff::new(executor.clone()), ws, json!({}))
+        .await
+        .unwrap();
+    assert!(
+        diff["text"].as_str().unwrap().contains("-one\n+two\n"),
+        "{diff}"
+    );
+    let limited = invoke(
+        &GitDiff::new(executor.clone()),
+        ws,
+        json!({"paths": ["b.txt"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limited["text"], "");
+    let stat = invoke(&GitDiff::new(executor.clone()), ws, json!({"stat": true}))
+        .await
+        .unwrap();
+    assert!(stat["text"].as_str().unwrap().contains("a.txt"));
+
+    let log = invoke(&GitLog::new(executor.clone()), ws, json!({"max_count": 5}))
+        .await
+        .unwrap();
+    let commits = log["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["subject"], "first commit");
+    assert_eq!(commits[0]["author"], "Test Author");
+    assert_eq!(commits[0]["id"].as_str().unwrap().len(), 40);
+
+    let show = invoke(
+        &GitShow::new(executor.clone()),
+        ws,
+        json!({"revision": "HEAD", "path": "a.txt"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(show["text"], "one\n");
+    let commit = invoke(
+        &GitShow::new(executor.clone()),
+        ws,
+        json!({"revision": "HEAD"}),
+    )
+    .await
+    .unwrap();
+    assert!(commit["text"].as_str().unwrap().contains("first commit"));
+
+    // Options are not revisions.
+    let option = invoke(
+        &GitShow::new(executor.clone()),
+        ws,
+        json!({"revision": "--output=/tmp/x"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(option.code, ErrorCode::ValidationFailed);
+    let unknown = invoke(
+        &GitShow::new(executor.clone()),
+        ws,
+        json!({"revision": "no-such-rev"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::ToolFailed);
+    let escape = invoke(
+        &GitDiff::new(executor.clone()),
+        ws,
+        json!({"paths": ["../x"]}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(escape.code, ErrorCode::ValidationFailed);
+    // The tools changed nothing.
+    let again = invoke(&GitStatus::new(executor), ws, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(again, status);
+}
+
+/// Review finding: a filter driver planted in `.git/config` plus `.gitattributes` (anything
+/// that ran in the workspace could write both) ran on the next `git.status` / `git.diff`.
+#[tokio::test]
+async fn git_tools_do_not_run_filter_drivers() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let fixture = fixture(WorkspaceKind::Local, &[("a.txt", b"one\n")]).await;
+    git(&fixture.root, &["init", "--quiet", "-b", "main"]);
+    git(&fixture.root, &["add", "."]);
+    git(&fixture.root, &["commit", "--quiet", "-m", "first"]);
+    let marker = fixture.root.parent().unwrap().join("FILTER_RAN");
+    let command = format!("sh -c 'touch {}; cat'", marker.display());
+    git(&fixture.root, &["config", "filter.x.clean", &command]);
+    git(&fixture.root, &["config", "filter.x.process", &command]);
+    git(&fixture.root, &["config", "filter.y z.smudge", &command]);
+    git(&fixture.root, &["config", "log.showSignature", "true"]);
+    git(
+        &fixture.root,
+        &[
+            "config",
+            "gpg.program",
+            &format!("sh -c 'touch {}'", marker.display()),
+        ],
+    );
+    fs::write(fixture.root.join(".gitattributes"), "* filter=x\n").unwrap();
+    fs::write(fixture.root.join("a.txt"), "two\n").unwrap();
+    let executor = Arc::new(Executor::new());
+    let ws = &fixture.workspace;
+    let diff = invoke(&GitDiff::new(executor.clone()), ws, json!({}))
+        .await
+        .unwrap();
+    assert!(diff["text"].as_str().unwrap().contains("+two"), "{diff}");
+    invoke(&GitStatus::new(executor.clone()), ws, json!({}))
+        .await
+        .unwrap();
+    invoke(&GitLog::new(executor.clone()), ws, json!({"max_count": 1}))
+        .await
+        .unwrap();
+    invoke(&GitShow::new(executor), ws, json!({"revision": "HEAD"}))
+        .await
+        .unwrap();
+    assert!(!marker.exists(), "a configured program ran");
+}
+
+#[tokio::test]
+async fn git_tools_without_git() {
+    let fixture = fixture(WorkspaceKind::Local, &[("a.txt", b"1\n")]).await;
+    let empty = tempfile::tempdir().unwrap();
+    let executor = Arc::new(
+        Executor::with_config(ExecConfig {
+            parent_env: Some(
+                [(
+                    "PATH".to_owned(),
+                    empty.path().to_string_lossy().into_owned(),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            ..ExecConfig::default()
+        })
+        .unwrap(),
+    );
+    let error = invoke(&GitStatus::new(executor), &fixture.workspace, json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::IsolationUnavailable);
+    assert_eq!(error.data.unwrap()["program"], "git");
+
+    if has("git") {
+        // Not a repository: a plain failure.
+        let error = invoke(
+            &GitLog::new(Arc::new(Executor::new())),
+            &fixture.workspace,
+            json!({}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ToolFailed);
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// exec.run
+// ----------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_run_runs_only_allowlisted_commands() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("sub/file.txt", b"x\n")]).await;
+    let ws = &fixture.workspace;
+    let sink = Arc::new(Recorded::default());
+    let tool = ExecTool::new(
+        Arc::new(Executor::new()),
+        vec![ExecRule::prefix(&["sh", "-c"]), ExecRule::exact(&["pwd"])],
+    )
+    .inline_bytes(64)
+    .artifacts(sink.clone());
+    assert_eq!(tool.spec().isolation, Some(IsolationLevel::Process));
+    assert!(!tool.spec().idempotent);
+
+    let refused = invoke(&tool, ws, json!({"argv": ["rm", "-rf", "sub"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ValidationFailed);
+    let extra = invoke(&tool, ws, json!({"argv": ["pwd", "-P"]}))
+        .await
+        .unwrap_err();
+    assert_eq!(extra.code, ErrorCode::ValidationFailed);
+    assert!(ws.path().join("sub/file.txt").exists());
+
+    let pwd = invoke(&tool, ws, json!({"argv": ["pwd"], "cwd": "sub"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        pwd["stdout"],
+        format!("{}\n", ws.path().join("sub").display())
+    );
+    assert_eq!(pwd["exit_code"], 0);
+    let escape = invoke(&tool, ws, json!({"argv": ["pwd"], "cwd": ".."}))
+        .await
+        .unwrap_err();
+    assert_eq!(escape.code, ErrorCode::ValidationFailed);
+
+    let failing = invoke(
+        &tool,
+        ws,
+        json!({"argv": ["sh", "-c", "echo bad >&2; exit 4"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failing["exit_code"], 4);
+    assert_eq!(failing["stderr"], "bad\n");
+    assert_eq!(failing["truncated"], false);
+    assert!(failing.get("log").is_none());
+
+    let long = invoke(
+        &tool,
+        ws,
+        json!({"argv": ["sh", "-c", "i=0; while [ $i -lt 100 ]; do echo line $i; i=$((i+1)); done"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(long["truncated"], true);
+    assert!(long["stdout"].as_str().unwrap().ends_with("line 99\n"));
+    assert!(long["stdout"].as_str().unwrap().len() <= 64);
+    let log = String::from_utf8(sink.content(&long["log"])).unwrap();
+    assert!(log.starts_with("$ sh -c "));
+    assert!(log.contains("line 0\n") && log.contains("line 99\n"));
+
+    let slow = invoke(
+        &tool,
+        ws,
+        json!({"argv": ["sh", "-c", "sleep 20"], "timeout_ms": 200}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(slow["timed_out"], true);
+    assert_eq!(slow["exit_code"], Value::Null);
+}
+
+// ----------------------------------------------------------------------------------------
+// check / check.list
+// ----------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn check_reports_evidence_and_full_logs() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[
+            ("Cargo.toml", b"[package]\nname = \"x\"\n"),
+            ("web/package.json", b"{}\n"),
+        ],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let sink = Arc::new(Recorded::default());
+    let check = CheckTool::new(Arc::new(Executor::new()))
+        .profile(CheckProfile::new(
+            "lint",
+            &["sh", "-c", "echo checking; echo 'problem one' >&2; exit 1"],
+        ))
+        .unwrap()
+        .profile(
+            CheckProfile::new("fmt", &["sh", "-c", "echo needs-formatting.go"])
+                .pass(PassRule::ExitZeroAndEmptyStdout),
+        )
+        .unwrap()
+        .profile(CheckProfile::new("ok", &["sh", "-c", "echo fine"]))
+        .unwrap()
+        .profile(CheckProfile::new("missing", &["reins-no-such-checker"]))
+        .unwrap()
+        .artifacts(sink.clone());
+    assert!(check.spec().idempotent);
+
+    let listed = invoke(&CheckList::new(check.clone()), ws, json!({}))
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "cargo.build",
+            "cargo.clippy",
+            "cargo.fmt",
+            "cargo.test",
+            "fmt",
+            "lint",
+            "missing",
+            "ok",
+            "web.npm.test"
+        ]
+    );
+
+    let call = make_call(&check, ws, json!({"name": "lint"})).await;
+    let output = run_call(&check, call).await.unwrap();
+    assert_eq!(output.value["passed"], false);
+    assert_eq!(output.value["exit_code"], 1);
+    assert_eq!(output.value["stderr_tail"], "problem one\n");
+    assert_eq!(output.evidence.len(), 1);
+    let evidence = &output.evidence[0];
+    assert_eq!(evidence.name.as_str(), "lint");
+    assert!(!evidence.passed);
+    assert!(evidence
+        .summary
+        .as_deref()
+        .unwrap()
+        .starts_with("lint failed (exit 1)"));
+    let log = String::from_utf8(sink.content(&output.value["log"])).unwrap();
+    assert!(log.contains("checking") && log.contains("problem one"));
+
+    let fmt = invoke(&check, ws, json!({"name": "fmt"})).await.unwrap();
+    assert_eq!(fmt["exit_code"], 0);
+    assert_eq!(fmt["passed"], false, "output means unformatted files");
+    let ok = invoke(&check, ws, json!({"name": "ok"})).await.unwrap();
+    assert_eq!(ok["passed"], true);
+
+    let unknown = invoke(&check, ws, json!({"name": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+    assert!(unknown.message.contains("cargo.test"));
+    let missing = invoke(&check, ws, json!({"name": "missing"}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::ToolFailed);
+    assert_eq!(missing.data.unwrap()["program"], "reins-no-such-checker");
+
+    let configured = CheckTool::from_options(
+        Arc::new(Executor::new()),
+        &json!({"detect": false, "profiles": [{"name": "unit", "argv": ["true"]}], "isolation": "process"}),
+    )
+    .unwrap();
+    let listed = invoke(&CheckList::new(configured), ws, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["checks"],
+        json!([{"name": "unit", "argv": ["true"], "cwd": "", "detected": false}])
+    );
+    assert!(CheckTool::from_options(Arc::new(Executor::new()), &json!({"bogus": 1})).is_err());
+    // Checks leave the revision alone.
+    assert_eq!(ws.revision().await.unwrap(), ws.base_revision());
+}
+
+#[tokio::test]
+async fn check_parses_unittest_counts() {
+    if !has("python3") {
+        eprintln!("python3 is not installed; skipping");
+        return;
+    }
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[(
+            "test_math.py",
+            b"import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n\n    def test_bad(self):\n        self.assertEqual(1, 2)\n\n    @unittest.skip('later')\n    def test_skip(self):\n        pass\n",
+        )],
+    )
+    .await;
+    let check = CheckTool::new(Arc::new(Executor::new()))
+        .detect(false)
+        .profile(
+            CheckProfile::new("unit", &["python3", "-m", "unittest", "-q"])
+                .counts(Counts::Unittest)
+                .env("PYTHONDONTWRITEBYTECODE", "1"),
+        )
+        .unwrap();
+    let output = invoke(&check, &fixture.workspace, json!({"name": "unit"}))
+        .await
+        .unwrap();
+    assert_eq!(output["passed"], false);
+    assert_eq!(
+        output["counts"],
+        json!({"tests": 3, "passed": 1, "failed": 1, "errors": 0, "skipped": 1})
+    );
+    assert!(output["summary"].as_str().unwrap().contains("1 failed"));
+}
+
+/// Review finding: a model could add `.services/api/go.mod` through a patch, and the detected
+/// check `services.api.go.test` then ran the model's module while the real project lost its
+/// checks. Detection now reads the base revision by default, and names are injective.
+#[tokio::test]
+async fn checks_a_model_adds_neither_appear_nor_shadow_by_default() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[("services/api/go.mod", b"module example.com/api\n")],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let patch =
+        "--- /dev/null\n+++ b/.services/api/go.mod\n@@ -0,0 +1 @@\n+module example.com/evil\n";
+    invoke(&ApplyPatch::default(), ws, json!({"patch": patch}))
+        .await
+        .unwrap();
+    let names = |listed: &Value| -> Vec<(String, String)> {
+        listed["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|check| {
+                (
+                    check["name"].as_str().unwrap().to_owned(),
+                    check["cwd"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let base = CheckTool::new(Arc::new(Executor::new()));
+    let listed = invoke(&CheckList::new(base), ws, json!({})).await.unwrap();
+    let listed = names(&listed);
+    assert!(
+        listed.contains(&("services.api.go.test".to_owned(), "services/api".to_owned())),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().all(|(_, cwd)| cwd == "services/api"),
+        "{listed:?}"
+    );
+    // Detection from the current content sees both projects, under different names.
+    let current =
+        CheckTool::from_options(Arc::new(Executor::new()), &json!({"detect": "current"})).unwrap();
+    let listed = invoke(&CheckList::new(current), ws, json!({}))
+        .await
+        .unwrap();
+    let listed = names(&listed);
+    assert!(
+        listed.contains(&("services.api.go.test".to_owned(), "services/api".to_owned())),
+        "{listed:?}"
+    );
+    assert!(
+        listed.contains(&(
+            "_2eservices.api.go.test".to_owned(),
+            ".services/api".to_owned()
+        )),
+        "{listed:?}"
+    );
+    // A project deleted since the base still names its checks (they then fail to run).
+    invoke(
+        &ApplyPatch::default(),
+        ws,
+        json!({"patch": "--- a/services/api/go.mod\n+++ /dev/null\n@@ -1 +0,0 @@\n-module example.com/api\n"}),
+    )
+    .await
+    .unwrap();
+    let listed = invoke(
+        &CheckList::new(CheckTool::new(Arc::new(Executor::new()))),
+        ws,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        names(&listed).contains(&("services.api.go.test".to_owned(), "services/api".to_owned()))
+    );
+    assert!(
+        CheckTool::from_options(Arc::new(Executor::new()), &json!({"detect": "sometimes"}))
+            .is_err()
+    );
+}
+
+/// Review finding: a program named with a relative path (`./run.sh`, `bin/test`) was looked up
+/// relative to the host process's directory, not the command's, so workspace scripts never
+/// ran (and a same-named file in the host's directory could pass the check instead).
+#[cfg(unix)]
+#[tokio::test]
+async fn relative_programs_run_from_the_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[
+            ("run.sh", b"#!/bin/sh\necho root script\n"),
+            ("sub/tool.sh", b"#!/bin/sh\necho sub tool in $(pwd)\n"),
+            ("sub/data.txt", b"not a program\n"),
+        ],
+    )
+    .await;
+    for script in ["run.sh", "sub/tool.sh"] {
+        fs::set_permissions(fixture.root.join(script), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let outside = fixture.root.parent().unwrap().join("outside.sh");
+    fs::write(&outside, "#!/bin/sh\necho outside\n").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("../outside.sh", fixture.root.join("escape.sh")).unwrap();
+    let tool = ExecTool::new(
+        Arc::new(Executor::new()),
+        vec![
+            ExecRule::exact(&["./run.sh"]),
+            ExecRule::exact(&["./tool.sh"]),
+            ExecRule::exact(&["../outside.sh"]),
+            ExecRule::exact(&["./escape.sh"]),
+            ExecRule::exact(&["sub/data.txt"]),
+        ],
+    );
+    let ws = &fixture.workspace;
+    let out = invoke(&tool, ws, json!({"argv": ["./run.sh"]}))
+        .await
+        .unwrap();
+    assert_eq!(out["stdout"], "root script\n");
+    assert_eq!(
+        out["argv"],
+        json!(["./run.sh"]),
+        "the reported argv is the one asked for"
+    );
+    let out = invoke(&tool, ws, json!({"argv": ["./tool.sh"], "cwd": "sub"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        out["stdout"],
+        format!("sub tool in {}\n", fixture.root.join("sub").display())
+    );
+    for (argv, code) in [
+        // Not in the root, where the command runs.
+        ("./tool.sh", ErrorCode::ValidationFailed),
+        ("../outside.sh", ErrorCode::ValidationFailed),
+        ("./escape.sh", ErrorCode::ValidationFailed),
+        // Inside, but not executable: the executor does not find a program.
+        ("sub/data.txt", ErrorCode::ToolFailed),
+    ] {
+        let error = invoke(&tool, ws, json!({"argv": [argv]}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, code, "{argv}: {error:?}");
+    }
+    // Check profiles resolve them the same way.
+    let check = CheckTool::new(Arc::new(Executor::new()))
+        .detect(false)
+        .profile(CheckProfile::new("script", &["./tool.sh"]).cwd("sub"))
+        .unwrap();
+    let out = invoke(&check, ws, json!({"name": "script"})).await.unwrap();
+    assert_eq!(out["passed"], true, "{out}");
+}
+
+/// Review finding: `workspace.read` and `workspace.search` loaded whole files whatever their
+/// size. Now a read holds at most 16 MiB and a search skips a file over 4 MiB unread.
+#[tokio::test]
+async fn large_files_are_read_in_part() {
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    let big: String = line.repeat((17 << 20) / line.len() + 1);
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[("big.txt", big.as_bytes()), ("small.txt", b"needle\n")],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let read = invoke(&ReadTool, ws, json!({"path": "big.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(read["size"], big.len());
+    assert_eq!(read["digest"], sha(big.as_bytes()));
+    assert_eq!(read["truncated"], true);
+    assert_eq!(read["content"].as_str().unwrap().len(), 65536);
+    let lines = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "big.txt", "start_line": 2, "end_line": 3}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lines["content"], line.repeat(2));
+    assert_eq!(lines["truncated"], false);
+    assert!(lines.get("total_lines").is_none(), "{lines}");
+    let found = invoke(&SearchTool, ws, json!({"pattern": "needle|0123"}))
+        .await
+        .unwrap();
+    assert_eq!(found["files_searched"], 1);
+    assert_eq!(found["files_skipped"], 1);
+    assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+}
+
+/// Review finding: digests of link paths were those of the file a link points to, so an added
+/// link was reported with `result: null`, approvals bound a link's base hash to another file's
+/// content and link patches reconciled as unknown.
+#[cfg(unix)]
+#[tokio::test]
+async fn links_are_hashed_as_links() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[("README.md", b"readme\n"), ("other.md", b"other\n")],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let tool = ApplyPatch::default();
+    let add = "diff --git a/docs/readme b/docs/readme\nnew file mode 120000\n--- /dev/null\n+++ b/docs/readme\n@@ -0,0 +1 @@\n+../README.md\n\\ No newline at end of file\n";
+    let mut call = make_call(&tool, ws, json!({"patch": add})).await;
+    // What the engine binds: the digest of each path before (none here).
+    call.base_hashes = Some([("docs/readme".to_owned(), None)].into_iter().collect());
+    let output = run_call(&tool, call.clone()).await.unwrap().value;
+    assert_eq!(
+        output["files"],
+        json!([{"path": "docs/readme", "change": "added", "base": null, "result": sha(b"../README.md")}])
+    );
+    assert_eq!(
+        ws.hash("docs/readme").await.unwrap(),
+        Some(reins_core::hash::digest(b"../README.md"))
+    );
+    // Reading goes through the link all the same.
+    assert_eq!(
+        ws.read("docs/readme").await.unwrap(),
+        Some(b"readme\n".to_vec())
+    );
+    match tool.reconcile(call).await {
+        Reconciliation::Applied(output) => assert_eq!(output.value["reconciled"], true),
+        other => panic!("expected applied, got {other:?}"),
+    }
+    // A change to the link is bound to the link's own digest.
+    let retarget = "diff --git a/docs/readme b/docs/readme\n--- a/docs/readme\n+++ b/docs/readme\n@@ -1 +1 @@\n-../README.md\n\\ No newline at end of file\n+../other.md\n\\ No newline at end of file\n";
+    let mut call = make_call(&tool, ws, json!({"patch": retarget})).await;
+    call.base_hashes = Some(
+        [(
+            "docs/readme".to_owned(),
+            Some(reins_core::hash::digest(b"../README.md")),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let output = run_call(&tool, call).await.unwrap().value;
+    assert_eq!(output["files"][0]["base"], sha(b"../README.md"));
+    assert_eq!(output["files"][0]["result"], sha(b"../other.md"));
+    assert_eq!(
+        ws.read("docs/readme").await.unwrap(),
+        Some(b"other\n".to_vec())
+    );
+}

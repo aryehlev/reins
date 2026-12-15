@@ -12,6 +12,13 @@
 //! with an error (`internal`, "the controller has no rule for this event"). The recorded exchanges
 //! in `protocol/fixtures/exchanges/` pin their decisions; the conformance tests of this crate
 //! replay them.
+//!
+//! **Model arguments.** Their `model` actions carry `{"task": …}` (and `{"task", "feedback"}`),
+//! not the canonical chat request of section 7.7: the recorded exchanges pin those arguments, so
+//! they cannot change within protocol version 1. The controllers therefore run against providers
+//! that accept such arguments (scripted or replayed providers, a host or worker provider), not
+//! against the live adapters of `reins-models`, which accept only chat requests and refuse
+//! anything else with `validation_failed`.
 
 use async_trait::async_trait;
 use reins_protocol::controller::{Action, ControllerEvent};

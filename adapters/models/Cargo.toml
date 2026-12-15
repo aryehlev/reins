@@ -1,5 +1,7 @@
 [package]
 name = "reins-models"
+description = "Live model adapters for Reins: Anthropic Messages, OpenAI-compatible chat completions, routing, recording and replay."
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +14,19 @@ categories.workspace = true
 [dependencies]
 reins-protocol = { workspace = true }
 reins-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+# HTTP client. Default features are off: no native-tls, no HTTP/2, no compression. The request
+# body is serialised with serde_json and the stream is read with `Response::chunk`, so neither the
+# `json` nor the `stream` feature is needed. `rustls-tls-native-roots` verifies servers against the
+# system trust store; proxies from HTTPS_PROXY/HTTP_PROXY/NO_PROXY are honoured by default.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+
+[dev-dependencies]
+# The mock server of the tests listens on 127.0.0.1 with tokio's TCP listener.
+tokio = { workspace = true, features = ["net", "io-util"] }
 
 [lints]
 workspace = true

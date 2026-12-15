@@ -492,7 +492,12 @@ All of these are defined in [`common.schema.json`](schema/common.schema.json).
 | `elapsed_ms` | integer ≥ 0 | yes | Active time in milliseconds. Time spent waiting for approval or input is not counted. |
 
 A model call reports its own consumption as `ModelUsage`: `input_tokens` and `output_tokens` (required), and
-optionally `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens` and `cost_usd`.
+optionally `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens` and `cost_usd`. The input counts do not
+overlap: `input_tokens` counts the input tokens the provider processed without its cache, tokens served from a
+cache are counted only in `cache_read_tokens` and tokens written to a cache only in `cache_write_tokens`, so the
+whole input of a call is the sum of the three. `reasoning_tokens` is part of `output_tokens`. A run's
+`input_tokens`, and with it the `max_tokens` budget, sums the calls' `input_tokens` as reported: cached input
+does not count against `max_tokens`, and `cost_usd` covers it when the adapter knows the price.
 
 ### 5.2 Tool specification
 
@@ -1031,6 +1036,11 @@ line, the next request line, and so on. Feeding the request lines to a controlle
 as JSON values, with the recorded reply lines is a conformance test for that controller. Two reference
 controllers are defined here so that any language can implement them.
 
+The reference controllers exist to pin the decision protocol, not to drive a real model: the `args` of their
+`model` actions are `{"task": …}` objects, not the canonical chat request of section 7.7. They run against a
+provider that accepts such arguments (a scripted provider, a host or worker provider); an adapter that
+implements section 7.7 refuses them with `validation_failed`.
+
 **`one-pass`** asks the model once and returns what it says.
 
 | Event | Next state | Action |
@@ -1413,13 +1423,37 @@ The live adapters and the default coding loop use the following shapes, defined 
 | `stop` | array of string | no | Stop sequences. |
 | `options` | object of object | no | Provider-specific options, one member per provider name. An adapter reads only its own member. |
 
-A message is `{role, content}` with `role` `user` or `assistant`. `content` is a string or an array of blocks:
+A message, `Message`:
+
+<!-- members: schema/model.schema.json#/$defs/Message -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `role` | `"user"` \| `"assistant"` | yes | Who wrote the message. |
+| `content` | string or array of blocks | yes | A string, or an array of content blocks. |
+| `raw` | object | no | Provider-specific content of this message, one member per provider name. An adapter for that provider sends it instead of `content`; other adapters ignore it. |
+
+The blocks of `content`:
 
 | Block | Members |
 |---|---|
 | `text` | `text` |
 | `tool_use` | `id`, `name`, `input`: a tool call the model proposed in an earlier turn |
 | `tool_result` | `tool_use_id`, `content` (a string or `text` blocks), `is_error` (optional) |
+
+`raw` mirrors `raw` of `ChatOutput`. Some providers return content the canonical blocks cannot express and
+require it back unchanged on later requests: signed reasoning blocks are the common case, and a provider can
+reject a conversation whose history was edited. To continue a conversation, a controller appends the assistant
+message with `content` built from the output (`text` and the `tool_calls` as `tool_use` blocks) and `raw`
+copied from the output's `raw`. An adapter that finds its own member in `raw` sends what that member holds
+(each adapter documents the shape, for example `raw.anthropic.content` is the provider's content blocks)
+instead of translating `content`. `raw` holds the provider's own content unchanged, so it uses the provider's
+names, not the protocol's: a tool the protocol calls `workspace.read` can appear in `raw` as `workspace_read`
+when the provider does not accept `.` in names; an adapter for another provider uses `content` and ignores `raw`, so a
+conversation can move between providers. `raw` is optional and only ever added: a conversation without it is
+as valid as before, and `content` stays the canonical record of what was said.
+
+A context builder (section 9, `context`) that adds content to a `ChatRequest` keeps it a `ChatRequest`, for
+example by extending `system`; the reference implementation appends the selected files to `system`.
 
 Provider-specific settings go under `options.<provider>`; an adapter reads only its own member and ignores
 the others. An adapter that cannot honor an optional member for the bound model (`temperature` and `stop` on a

@@ -1,0 +1,1676 @@
+//! Workspaces on real directories: `local` (in place) and `disposable` (a private copy).
+//!
+//! [`DirWorkspaces`] implements core's `WorkspaceProvider` for the two kinds version 1 defines;
+//! [`DirWorkspace`] implements `Workspace`.
+//!
+//! * **Content** is what [`crate::filter`] admits under the root: `.gitignore` and the default
+//!   ignore list apply, `.git` never counts. Files git tracks count even when an ignore rule
+//!   matches them: when the root is a git repository, opening a workspace adds them to the
+//!   option `keep` (from `git ls-files`). A change that would make a file stop counting (writing
+//!   an ignored path, or an ignore rule that excludes existing files) is undone and refused.
+//! * **Revisions** are content-addressed ([`crate::objects`]): `rev_<sha256 of the manifest>`,
+//!   so equal identifiers denote identical content, across workspaces, runs and processes.
+//!   They are computed incrementally: a file is hashed again only when its size, times, inode
+//!   or mode changed, or when it was modified so recently that a later change could keep the
+//!   same timestamps.
+//! * **Snapshots**: the content of every revision a workspace computed is kept in the run's
+//!   object store under the provider's state directory, so `diff` works from any earlier
+//!   revision of the run, also after a restart. This costs disk space equal to the distinct
+//!   content seen; [`DirWorkspaces::remove_run`] frees it.
+//! * **Changes** go through [`Workspace::write`], [`Workspace::apply_diff`] and
+//!   [`Workspace::revert`]: paths are confined ([`crate::path`]), base hashes are checked first
+//!   (`stale_revision`, nothing changed), every new file is written to a temporary file and
+//!   renamed into place. A change names the paths it writes exactly (never through a symbolic
+//!   link), and links it creates must resolve inside the root against the result of the change.
+//! * **Disposable** workspaces copy the content into `<state>/runs/<run>/workspaces/<id>/tree`.
+//!   The original is never written. When the root has a `.git` directory and `git` is
+//!   available, the copy gets its own clone of the repository (`git clone --local
+//!   --no-checkout`, its `origin` remote removed, the index reset to `HEAD`), so the read-only
+//!   git tools see the same history and the same uncommitted changes; otherwise it has no git
+//!   data. Ignored files (build output, `node_modules`) are not copied unless the
+//!   specification sets `options.copy_ignored`; tracked files and entries skipped for their
+//!   names ([`DirWorkspace::skipped`]) are copied all the same. Symbolic links that point into
+//!   the original are rewritten to point into the copy.
+//! * **Forks** ([`Workspace::fork`]) are disposable copies of the current content.
+//!
+//! Workspace specification options (`task.workspace.options`): `ignore` (array of extra
+//! `.gitignore` lines), `default_ignores` (bool), `gitignore` (bool), `copy_ignored` (bool),
+//! `git` (`"clone"` or `"none"`), `keep` (array of paths that count despite the ignore rules). They are stored with the workspace, so a reopened workspace
+//! computes revisions under the same rules.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use async_trait::async_trait;
+use reins_core::call::CancelToken;
+use reins_core::error::errors;
+use reins_core::workspace::{Diff, OpenWorkspace, Workspace, WorkspaceProvider};
+use reins_protocol::common::{BaseHashes, EffectClasses, WorkspaceKind, WorkspaceSpec};
+use reins_protocol::ident::{Digest, RevisionId, RunId, WorkspaceId};
+use reins_protocol::{ErrorCode, ErrorObject};
+use serde_json::{json, Map, Value};
+
+use crate::error;
+use crate::exec::{Command, Executor};
+use crate::filter::{self, EntryKind, Rules};
+use crate::fsutil;
+use crate::objects::{digest_of_hex, Item, Kind, Manifest, Objects};
+use crate::path::{self, Access};
+use crate::vdiff::{self, Node, Tree};
+
+/// How a disposable workspace gets git data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitMode {
+    /// Clone the root's repository into the copy when the root has a `.git` directory.
+    Clone,
+    /// Never copy git data.
+    None,
+}
+
+/// Settings of a directory workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceOptions {
+    /// Ignore rules (what counts as content).
+    pub rules: Rules,
+    /// Copy ignored files into a disposable workspace too (build caches, dependencies).
+    pub copy_ignored: bool,
+    /// Git data of disposable workspaces.
+    pub git: GitMode,
+}
+
+impl Default for WorkspaceOptions {
+    fn default() -> Self {
+        Self {
+            rules: Rules::default(),
+            copy_ignored: false,
+            git: GitMode::Clone,
+        }
+    }
+}
+
+impl WorkspaceOptions {
+    /// These options with the members of a specification's `options` applied.
+    pub fn merged(&self, options: Option<&Map<String, Value>>) -> Result<Self, ErrorObject> {
+        let mut merged = self.clone();
+        let Some(options) = options else {
+            return Ok(merged);
+        };
+        let flag = |name: &str, value: &Value| {
+            value
+                .as_bool()
+                .ok_or_else(|| error::config(format!("workspace option {name} must be a boolean")))
+        };
+        for (name, value) in options {
+            match name.as_str() {
+                "ignore" => {
+                    let lines = value.as_array().ok_or_else(|| {
+                        error::config("workspace option ignore must be an array of strings")
+                    })?;
+                    for line in lines {
+                        let line = line.as_str().ok_or_else(|| {
+                            error::config("workspace option ignore must be an array of strings")
+                        })?;
+                        merged.rules.extra.push(line.to_owned());
+                    }
+                }
+                "keep" => {
+                    let paths = value.as_array().ok_or_else(|| {
+                        error::config("workspace option keep must be an array of paths")
+                    })?;
+                    for item in paths {
+                        let path = item
+                            .as_str()
+                            .and_then(|text| path::normalize(text).ok())
+                            .ok_or_else(|| {
+                                error::config("workspace option keep must be an array of paths")
+                            })?;
+                        if !merged.rules.keep.contains(&path) {
+                            merged.rules.keep.push(path);
+                        }
+                    }
+                }
+                "default_ignores" => merged.rules.default_ignores = flag(name, value)?,
+                "gitignore" => merged.rules.gitignore = flag(name, value)?,
+                "copy_ignored" => merged.copy_ignored = flag(name, value)?,
+                "git" => {
+                    merged.git = match value.as_str() {
+                        Some("clone") => GitMode::Clone,
+                        Some("none") => GitMode::None,
+                        _ => {
+                            return Err(error::config(
+                                "workspace option git must be \"clone\" or \"none\"",
+                            ))
+                        }
+                    }
+                }
+                other => return Err(error::config(format!("unknown workspace option {other:?}"))),
+            }
+        }
+        Ok(merged)
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "ignore": self.rules.extra,
+            "keep": self.rules.keep,
+            "default_ignores": self.rules.default_ignores,
+            "gitignore": self.rules.gitignore,
+            "copy_ignored": self.copy_ignored,
+            "git": match self.git { GitMode::Clone => "clone", GitMode::None => "none" },
+        })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a file's metadata must still say for its cached digest to be trusted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StatKey {
+    size: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    mode: u32,
+}
+
+impl StatKey {
+    fn of(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino()),
+            #[cfg(unix)]
+            mode: meta.mode(),
+        }
+    }
+}
+
+/// A file modified less than this before it was hashed is hashed again next time: a change in
+/// the same timestamp tick could otherwise go unnoticed.
+const RACY: Duration = Duration::from_secs(2);
+
+struct Cached {
+    key: StatKey,
+    hex: String,
+    size: u64,
+    racy: bool,
+}
+
+/// The blocking half of a directory workspace.
+struct Core {
+    root: PathBuf,
+    rules: Rules,
+    objects: Objects,
+    cache: Mutex<HashMap<String, Cached>>,
+    /// What the last scan left out of the content (names a diff cannot carry, special files).
+    skipped: Mutex<Vec<String>>,
+    /// Serializes scans and changes.
+    op: Mutex<()>,
+}
+
+fn io_error(what: &str) -> impl Fn(io::Error) -> ErrorObject + '_ {
+    move |error| error::io(what, &error)
+}
+
+impl Core {
+    fn rel(&self, path: &str) -> Result<String, ErrorObject> {
+        let rel = path::normalize(path).map_err(|reason| error::bad_path(path, reason))?;
+        if path::in_git_dir(&rel) {
+            return Err(error::bad_path(
+                path,
+                "lies inside .git; use the git tools for repository data",
+            ));
+        }
+        Ok(rel)
+    }
+
+    fn resolve(&self, rel: &str, access: Access) -> Result<PathBuf, ErrorObject> {
+        path::resolve(&self.root, rel, access).map_err(|reason| error::bad_path(rel, reason))
+    }
+
+    /// The location of `rel` itself: parents are resolved (links followed inside the root),
+    /// the last component is not followed.
+    fn locate(&self, rel: &str) -> Result<PathBuf, ErrorObject> {
+        let (parent, name) = match rel.rsplit_once('/') {
+            Some((parent, name)) => (Some(parent), name),
+            None => (None, rel),
+        };
+        let dir = match parent {
+            Some(parent) => self.resolve(parent, Access::Read)?,
+            None => self.root.clone(),
+        };
+        Ok(dir.join(name))
+    }
+
+    fn scan(&self) -> Result<(RevisionId, Manifest), ErrorObject> {
+        let _op = lock(&self.op);
+        self.scan_locked()
+    }
+
+    fn scan_locked(&self) -> Result<(RevisionId, Manifest), ErrorObject> {
+        let walk = filter::walk(&self.root, &self.rules).map_err(errors::internal)?;
+        *lock(&self.skipped) = walk
+            .skipped
+            .iter()
+            .map(|skipped| skipped.path.clone())
+            .collect();
+        let now = SystemTime::now();
+        let mut cache = lock(&self.cache);
+        let mut manifest = Manifest::new();
+        for entry in walk.entries {
+            let item = match entry.kind {
+                EntryKind::Link => {
+                    let target = match fs::read_link(&entry.full) {
+                        Ok(target) => target,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error::io("reading a link", &error)),
+                    };
+                    let bytes = fsutil::link_bytes(&target);
+                    let hex = self
+                        .objects
+                        .put_bytes(&bytes)
+                        .map_err(io_error("storing a snapshot"))?;
+                    Item {
+                        kind: Kind::Link,
+                        hex,
+                        size: bytes.len() as u64,
+                    }
+                }
+                EntryKind::File => {
+                    let meta = match fs::symlink_metadata(&entry.full) {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                        Err(error) => return Err(error::io("reading file metadata", &error)),
+                    };
+                    let kind = if fsutil::is_executable(&meta) {
+                        Kind::Exec
+                    } else {
+                        Kind::File
+                    };
+                    let key = StatKey::of(&meta);
+                    let known = cache
+                        .get(&entry.path)
+                        .filter(|cached| cached.key == key && !cached.racy)
+                        .map(|cached| (cached.hex.clone(), cached.size));
+                    let (hex, size) = match known {
+                        Some(known) => known,
+                        None => {
+                            let (hex, size) = match self.objects.put_file(&entry.full) {
+                                Ok(stored) => stored,
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                                Err(error) => {
+                                    return Err(error::io(
+                                        &format!("reading {}", entry.path),
+                                        &error,
+                                    ))
+                                }
+                            };
+                            let after = fs::symlink_metadata(&entry.full)
+                                .map(|meta| StatKey::of(&meta))
+                                .ok();
+                            let recent = meta
+                                .modified()
+                                .ok()
+                                .and_then(|modified| now.duration_since(modified).ok())
+                                .is_none_or(|age| age < RACY);
+                            cache.insert(
+                                entry.path.clone(),
+                                Cached {
+                                    key: after.clone().unwrap_or(key.clone()),
+                                    hex: hex.clone(),
+                                    size,
+                                    racy: recent || after.as_ref() != Some(&key),
+                                },
+                            );
+                            (hex, size)
+                        }
+                    };
+                    Item { kind, hex, size }
+                }
+                EntryKind::Dir => continue,
+            };
+            manifest.insert(entry.path, item);
+        }
+        cache.retain(|path, _| manifest.contains_key(path));
+        drop(cache);
+        let revision = self
+            .objects
+            .save(&manifest)
+            .map_err(io_error("storing a revision"))?;
+        Ok((revision, manifest))
+    }
+
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject> {
+        let rel = self.rel(path)?;
+        let full = self.resolve(&rel, Access::Read)?;
+        match fs::metadata(&full) {
+            Ok(meta) if meta.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
+        }
+        match fs::read(&full) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error::io(&format!("reading {rel}"), &error)),
+        }
+    }
+
+    fn read_limited(&self, path: &str, limit: u64) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        use std::io::Read as _;
+        let rel = self.rel(path)?;
+        let full = self.resolve(&rel, Access::Read)?;
+        let file = match fs::File::open(&full) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|error| error::io(&format!("reading {rel}"), &error))?;
+        if meta.is_dir() {
+            return Ok(None);
+        }
+        let mut content = Vec::with_capacity(usize::try_from(meta.len().min(limit)).unwrap_or(0));
+        file.take(limit)
+            .read_to_end(&mut content)
+            .map_err(|error| error::io(&format!("reading {rel}"), &error))?;
+        Ok(Some((content, meta.len())))
+    }
+
+    /// The digest of the entry at `path` itself, as revisions and diffs see it: a symbolic link
+    /// is hashed as its target (the bytes of the link), not as the file it points to, so the
+    /// base and result digests of a change to a link are those of the link.
+    fn hash(&self, path: &str) -> Result<Option<Digest>, ErrorObject> {
+        let rel = self.rel(path)?;
+        let full = self.locate(&rel)?;
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.is_dir() => return Ok(None),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = fs::read_link(&full).map_err(io_error("reading a link"))?;
+                return Ok(Some(digest_of_hex(&fsutil::sha256_hex(
+                    &fsutil::link_bytes(&target),
+                ))));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
+        }
+        match fsutil::hash_file(&full) {
+            Ok((hex, _)) => Ok(Some(digest_of_hex(&hex))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error::io(&format!("reading {rel}"), &error)),
+        }
+    }
+
+    fn list(&self) -> Result<Vec<String>, ErrorObject> {
+        let walk = filter::walk(&self.root, &self.rules).map_err(errors::internal)?;
+        Ok(walk.entries.into_iter().map(|entry| entry.path).collect())
+    }
+
+    /// The entry at `rel` itself (a link is not followed).
+    fn node(&self, rel: &str) -> Result<Option<Node>, ErrorObject> {
+        let full = self.locate(rel)?;
+        let meta = match fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
+        };
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&full).map_err(io_error("reading a link"))?;
+            return Ok(Some(Node {
+                kind: Kind::Link,
+                content: fsutil::link_bytes(&target),
+            }));
+        }
+        if meta.is_dir() {
+            return Err(error::bad_path(rel, "is a directory"));
+        }
+        let content = fs::read(&full).map_err(io_error("reading a file"))?;
+        Ok(Some(Node {
+            kind: if fsutil::is_executable(&meta) {
+                Kind::Exec
+            } else {
+                Kind::File
+            },
+            content,
+        }))
+    }
+
+    fn write(&self, path: &str, content: Option<Vec<u8>>) -> Result<(), ErrorObject> {
+        let rel = self.rel(path)?;
+        let _op = lock(&self.op);
+        let current = self.node(&rel)?;
+        let mut tree = Tree::new();
+        tree.insert(rel.clone(), current.clone());
+        let next = content.map(|content| Node {
+            kind: match &current {
+                Some(node) if node.kind == Kind::Exec => Kind::Exec,
+                _ => Kind::File,
+            },
+            content,
+        });
+        if matches!(
+            current,
+            Some(Node {
+                kind: Kind::Link,
+                ..
+            })
+        ) {
+            return Err(error::bad_path(
+                &rel,
+                "is a symbolic link; change the file it points to instead",
+            ));
+        }
+        let mut after = Tree::new();
+        after.insert(rel, next);
+        commit(self, &tree, &after)
+    }
+
+    /// Apply (or with `reverse`, undo) a diff after checking `expected` and the diff's own
+    /// verification lines.
+    fn apply(&self, text: &str, expected: &BaseHashes, reverse: bool) -> Result<(), ErrorObject> {
+        let parsed = vdiff::parse(text).map_err(error::invalid)?;
+        let parsed = if reverse {
+            parsed.reversed().map_err(error::invalid)?
+        } else {
+            parsed
+        };
+        let _op = lock(&self.op);
+        let mut stale = Vec::new();
+        for (path, digest) in expected {
+            let rel = self.rel(path)?;
+            if self.hash(&rel)? != *digest {
+                stale.push(rel);
+            }
+        }
+        let mut before = Tree::new();
+        for rel in parsed.paths() {
+            if path::in_git_dir(&rel) {
+                return Err(error::bad_path(&rel, "lies inside .git"));
+            }
+            let node = self.node(&rel)?;
+            before.insert(rel, node);
+        }
+        if let Some(meta) = &parsed.meta {
+            for file in &meta.files {
+                let node = match before.get(&file.path) {
+                    Some(node) => node.clone(),
+                    None => self.node(&file.path)?,
+                };
+                let actual = node.as_ref().map(|node| fsutil::sha256_hex(&node.content));
+                if actual != file.base && !stale.contains(&file.path) {
+                    stale.push(file.path.clone());
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let (revision, _) = self.scan_locked()?;
+            return Err(error::stale(stale, Some(&revision)));
+        }
+        let mut after = before.clone();
+        vdiff::apply(&parsed, &mut after).map_err(error::invalid)?;
+        if let Some(meta) = &parsed.meta {
+            for file in &meta.files {
+                let produced = after
+                    .get(&file.path)
+                    .cloned()
+                    .flatten()
+                    .map(|node| fsutil::sha256_hex(&node.content));
+                if produced != file.result {
+                    return Err(error::invalid(format!(
+                        "the diff does not produce the content its verification line states for {}",
+                        file.path
+                    )));
+                }
+            }
+        }
+        commit(self, &before, &after)
+    }
+
+    fn diff(&self, from: &RevisionId) -> Result<Diff, ErrorObject> {
+        let base = self
+            .objects
+            .load(from)
+            .map_err(io_error("reading a revision"))?
+            .ok_or_else(|| errors::not_found("revision", "revision", from.as_str()))?;
+        let (revision, current) = self.scan()?;
+        let mut old = BTreeMap::new();
+        let mut new = BTreeMap::new();
+        let paths: std::collections::BTreeSet<&String> =
+            base.keys().chain(current.keys()).collect();
+        for path in paths {
+            let (before, after) = (base.get(path), current.get(path));
+            if before == after {
+                continue;
+            }
+            for (side, item) in [(&mut old, before), (&mut new, after)] {
+                if let Some(item) = item {
+                    let content = self.objects.get(&item.hex).map_err(|error| {
+                        errors::internal(format!(
+                            "the snapshot of {path} is missing from the object store: {error}"
+                        ))
+                    })?;
+                    side.insert(
+                        path.clone(),
+                        Node {
+                            kind: item.kind,
+                            content,
+                        },
+                    );
+                }
+            }
+        }
+        let (text, files) =
+            vdiff::produce(&old, &new, Some(from.as_str()), Some(revision.as_str()))
+                .map_err(errors::internal)?;
+        Ok(Diff {
+            base_revision: from.clone(),
+            revision,
+            text,
+            files,
+        })
+    }
+}
+
+/// Write the difference between `before` and `after` under `core`'s root: every new content is
+/// staged in a temporary file first, then renamed into place; deletions come last. A failure
+/// while staging changes nothing.
+///
+/// A change must not hide anything from the workspace's content: every file it writes must
+/// count as content afterwards (not be excluded by the ignore rules), and every file that
+/// counted before and that the change does not delete must still count (a `.gitignore` edit
+/// may not exclude existing files). Otherwise the revision and the diff would miss state that
+/// checks still see. Such a change is undone and refused with `validation_failed`.
+fn commit(core: &Core, before: &Tree, after: &Tree) -> Result<(), ErrorObject> {
+    let listed = |core: &Core| -> Result<std::collections::BTreeSet<String>, ErrorObject> {
+        Ok(filter::walk(&core.root, &core.rules)
+            .map_err(errors::internal)?
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect())
+    };
+    let counted = listed(core)?;
+    apply_tree(&core.root, before, after, |rel| core.locate(rel))?;
+    let counts = listed(core)?;
+    let mut hidden: Vec<String> = Vec::new();
+    for (rel, next) in after {
+        let changed = before.get(rel).cloned().flatten().as_ref() != next.as_ref();
+        if changed && next.is_some() && !counts.contains(rel) {
+            hidden.push(rel.clone());
+        }
+    }
+    for rel in &counted {
+        let deleted = matches!(after.get(rel), Some(None));
+        if !deleted && !counts.contains(rel) && !hidden.contains(rel) {
+            hidden.push(rel.clone());
+        }
+    }
+    if hidden.is_empty() {
+        return Ok(());
+    }
+    write_tree(&core.root, after, before, |rel| core.locate(rel), false).map_err(|error| {
+        errors::internal(format!(
+            "a change that hides files from the workspace's content could not be undone: {}",
+            error.message
+        ))
+    })?;
+    Err(errors::validation_failed(
+        "input",
+        format!(
+            "the change would hide files from the workspace's content (excluded by its ignore \
+             rules, so missing from revisions and diffs while commands still see them): {}",
+            hidden.join(", ")
+        ),
+    )
+    .with_data("files", hidden))
+}
+
+/// One entry a change writes or deletes.
+struct Change<'a> {
+    rel: &'a str,
+    location: PathBuf,
+    previous: Option<Node>,
+    next: Option<&'a Node>,
+}
+
+/// The shared writer of [`commit`] and of the host's `apply_to`.
+///
+/// Before anything is written, every entry is located (its directories resolved without
+/// leaving `root`) and the change as a whole is checked: no two entries may land on the same
+/// location, no entry may replace a directory or lie beneath a file or link of the same change,
+/// and every link it creates must have a relative target that leads inside `root` in the tree
+/// as it will be afterwards ([`path::resolve_link`] with the change as its plan), so that links
+/// created together cannot combine into a way out. While staging, each directory a file is
+/// written into is checked again after it was created.
+pub(crate) fn apply_tree(
+    root: &Path,
+    before: &Tree,
+    after: &Tree,
+    locate: impl Fn(&str) -> Result<PathBuf, ErrorObject>,
+) -> Result<(), ErrorObject> {
+    write_tree(root, before, after, locate, true)
+}
+
+/// [`apply_tree`]; with `check_links` false the targets of links are not checked (used to put
+/// back exactly what was there before, links of the repository included).
+fn write_tree(
+    root: &Path,
+    before: &Tree,
+    after: &Tree,
+    locate: impl Fn(&str) -> Result<PathBuf, ErrorObject>,
+    check_links: bool,
+) -> Result<(), ErrorObject> {
+    let mut changes: Vec<Change<'_>> = Vec::new();
+    for (rel, next) in after {
+        let previous = before.get(rel).cloned().flatten();
+        if previous.as_ref() == next.as_ref() {
+            continue;
+        }
+        let location = locate(rel)?;
+        // A change writes exactly the paths it names: through a directory link the path
+        // policy and approvals saw would not be the path written.
+        if location.strip_prefix(root).ok() != Some(Path::new(rel)) {
+            return Err(error::bad_path(
+                rel,
+                "goes through a symbolic link; name the path it leads to instead",
+            ));
+        }
+        changes.push(Change {
+            rel,
+            location,
+            previous,
+            next: next.as_ref(),
+        });
+    }
+    let mut plan = path::Plan::new();
+    for change in &changes {
+        let planned = match change.next {
+            None => path::Planned::Absent,
+            Some(node) if node.kind == Kind::Link => {
+                path::Planned::Link(fsutil::link_target(&node.content))
+            }
+            Some(_) => path::Planned::File,
+        };
+        if plan.insert(change.location.clone(), planned).is_some() {
+            return Err(error::bad_path(
+                change.rel,
+                "names the same file as another path of the change",
+            ));
+        }
+    }
+    for change in &changes {
+        let Some(node) = change.next else { continue };
+        if let Ok(meta) = fs::symlink_metadata(&change.location) {
+            if meta.is_dir() {
+                return Err(error::bad_path(change.rel, "is a directory"));
+            }
+        }
+        for ancestor in change.location.ancestors().skip(1) {
+            if !ancestor.starts_with(root) || ancestor == root {
+                break;
+            }
+            if matches!(
+                plan.get(ancestor),
+                Some(path::Planned::Link(_) | path::Planned::File)
+            ) {
+                return Err(error::bad_path(
+                    change.rel,
+                    "lies beneath a file or link the same change creates",
+                ));
+            }
+        }
+        if node.kind == Kind::Link && check_links {
+            let target = fsutil::link_target(&node.content);
+            if target.is_absolute() || target.as_os_str().is_empty() {
+                return Err(error::bad_path(
+                    change.rel,
+                    "would become a symbolic link with an absolute or empty target",
+                ));
+            }
+            let dir = change
+                .location
+                .parent()
+                .ok_or_else(|| errors::internal("a file without a directory"))?;
+            path::resolve_link(root, dir, &target, &plan).map_err(|reason| {
+                error::bad_path(
+                    change.rel,
+                    format!("would become a symbolic link whose target {reason}"),
+                )
+            })?;
+        }
+    }
+
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deletions: Vec<PathBuf> = Vec::new();
+    let cleanup = |staged: &[(PathBuf, PathBuf)]| {
+        for (temp, _) in staged {
+            let _ = fs::remove_file(temp);
+        }
+    };
+    for change in &changes {
+        let (rel, location) = (change.rel, &change.location);
+        let Some(node) = change.next else {
+            deletions.push(location.clone());
+            continue;
+        };
+        let staged_one = (|| -> Result<PathBuf, ErrorObject> {
+            let parent = location
+                .parent()
+                .ok_or_else(|| errors::internal("a file without a directory"))?;
+            fs::create_dir_all(parent)
+                .map_err(|error| error::bad_path(rel, format!("cannot be created: {error}")))?;
+            // The directories were resolved without links; a link swapped in since then by
+            // another process must not take the write elsewhere.
+            let real = fs::canonicalize(parent)
+                .map_err(|error| error::bad_path(rel, format!("cannot be created: {error}")))?;
+            path::confined(root, &real).map_err(|reason| {
+                error::bad_path(
+                    rel,
+                    format!("{reason}: its directory changed while the change was written"),
+                )
+            })?;
+            if node.kind == Kind::Link {
+                let target = fsutil::link_target(&node.content);
+                let temp = fsutil::temp_beside(location);
+                fsutil::symlink(&target, &temp).map_err(io_error("creating a link"))?;
+                return Ok(temp);
+            }
+            // Keep the permission bits of a file whose kind does not change.
+            let mode = match (&change.previous, fs::symlink_metadata(location)) {
+                (Some(old), Ok(meta)) if old.kind == node.kind && meta.is_file() => {
+                    permissions(&meta)
+                }
+                _ => node.kind.permissions(),
+            };
+            fsutil::stage(location, &node.content, Some(mode)).map_err(io_error("staging a file"))
+        })();
+        match staged_one {
+            Ok(temp) => staged.push((temp, location.clone())),
+            Err(error) => {
+                cleanup(&staged);
+                return Err(error);
+            }
+        }
+    }
+    for (index, (temp, location)) in staged.iter().enumerate() {
+        if let Ok(meta) = fs::symlink_metadata(location) {
+            if meta.is_dir() {
+                cleanup(&staged[index..]);
+                return Err(errors::internal(format!(
+                    "{} became a directory while the change was written",
+                    location.display()
+                )));
+            }
+        }
+        if let Err(error) = fs::rename(temp, location) {
+            cleanup(&staged[index..]);
+            return Err(errors::internal(format!(
+                "the change was only partly written ({} of {} files): {error}",
+                index,
+                staged.len()
+            )));
+        }
+    }
+    for location in deletions {
+        match fs::remove_file(&location) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(errors::internal(format!(
+                    "the change was only partly written: cannot delete {}: {error}",
+                    location.display()
+                )))
+            }
+        }
+        if let Some(parent) = location.parent() {
+            fsutil::remove_empty_parents(root, parent.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn permissions(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn permissions(_meta: &fs::Metadata) -> u32 {
+    0o644
+}
+
+/// State shared by a provider and every workspace it opened.
+struct Shared {
+    state: PathBuf,
+    executor: Arc<Executor>,
+    defaults: WorkspaceOptions,
+    open: Mutex<HashMap<(String, String), Arc<DirWorkspace>>>,
+    fallback: Option<Arc<dyn WorkspaceProvider>>,
+    git_timeout: Duration,
+}
+
+impl Shared {
+    fn run_dir(&self, run: &RunId) -> PathBuf {
+        self.state
+            .join("runs")
+            .join(fsutil::encode_name(run.as_str()))
+    }
+
+    fn workspace_dir(&self, run: &RunId, id: &WorkspaceId) -> PathBuf {
+        self.run_dir(run)
+            .join("workspaces")
+            .join(fsutil::encode_name(id.as_str()))
+    }
+
+    fn rules(&self, options: &WorkspaceOptions) -> Rules {
+        let mut rules = options.rules.clone();
+        rules.exclude_dirs = vec![self.state.clone()];
+        rules
+    }
+
+    async fn git(&self, argv: &[&str], cwd: &Path) -> bool {
+        let mut full = vec![
+            "git".to_owned(),
+            "-c".to_owned(),
+            "core.fsmonitor=false".to_owned(),
+            "-c".to_owned(),
+            "core.hooksPath=/dev/null".to_owned(),
+        ];
+        full.extend(argv.iter().map(|arg| (*arg).to_owned()));
+        let command = Command::new(full, cwd)
+            .timeout(self.git_timeout)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        matches!(
+            self.executor.run(command, &CancelToken::new()).await,
+            Ok(output) if output.success()
+        )
+    }
+
+    /// The files git tracks under `root` (the top directory of a repository) that `rules`
+    /// leave out of the content: they count after all ([`Rules::keep`]), because git's ignore
+    /// rules never apply to tracked files. Empty when git is not available or fails.
+    async fn tracked_ignored(&self, root: &Path, rules: &Rules) -> Vec<String> {
+        // Path lists of large repositories exceed the default output cap.
+        let Ok(executor) = Executor::with_config(crate::exec::ExecConfig {
+            max_output_bytes: 1 << 30,
+            ..self.executor.config().clone()
+        }) else {
+            return Vec::new();
+        };
+        let safe = format!("safe.directory={}", root.to_string_lossy());
+        let argv = [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            &safe,
+            "ls-files",
+            "-z",
+            "--cached",
+        ];
+        let command = Command::new(argv.iter().map(|arg| (*arg).to_owned()).collect(), root)
+            .timeout(self.git_timeout)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        let output = match executor.run(command, &CancelToken::new()).await {
+            Ok(output) if output.success() && !output.stdout.truncated() => output,
+            _ => return Vec::new(),
+        };
+        let listed = output.stdout.bytes();
+        let tracked: Vec<String> = listed
+            .split(|byte| *byte == 0)
+            .filter_map(|raw| std::str::from_utf8(raw).ok())
+            .filter(|text| !text.is_empty())
+            .filter(|text| path::normalize(text).ok().as_deref() == Some(*text))
+            .map(str::to_owned)
+            .collect();
+        let (root, rules) = (root.to_path_buf(), rules.clone());
+        tokio::task::spawn_blocking(move || {
+            let Ok(walk) = filter::walk(&root, &rules) else {
+                return Vec::new();
+            };
+            let counted: std::collections::HashSet<String> =
+                walk.entries.into_iter().map(|entry| entry.path).collect();
+            tracked
+                .into_iter()
+                .filter(|path| !counted.contains(path) && !path::in_git_dir(path))
+                .filter(|path| {
+                    fs::symlink_metadata(root.join(path))
+                        .is_ok_and(|meta| meta.is_file() || meta.file_type().is_symlink())
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Make `dst` a disposable copy of `src` (canonical): git data first, then the content.
+    async fn copy(
+        &self,
+        src: &Path,
+        dst: &Path,
+        options: &WorkspaceOptions,
+    ) -> Result<bool, ErrorObject> {
+        fsutil::remove_tree(dst).map_err(io_error("clearing a workspace"))?;
+        let parent = dst
+            .parent()
+            .ok_or_else(|| errors::internal("a workspace without a directory"))?;
+        fs::create_dir_all(parent).map_err(io_error("creating the state directory"))?;
+        let mut cloned = false;
+        if options.git == GitMode::Clone && src.join(".git").is_dir() {
+            let (source, target) = (src.to_string_lossy(), dst.to_string_lossy());
+            cloned = self
+                .git(
+                    &[
+                        "clone",
+                        "--quiet",
+                        "--local",
+                        "--no-checkout",
+                        "--",
+                        &source,
+                        &target,
+                    ],
+                    parent,
+                )
+                .await;
+            if cloned {
+                self.git(&["-C", &target, "remote", "remove", "origin"], parent)
+                    .await;
+            } else {
+                fsutil::remove_tree(dst).map_err(io_error("clearing a workspace"))?;
+            }
+        }
+        fs::create_dir_all(dst).map_err(io_error("creating a workspace"))?;
+        let (source, target) = (src.to_path_buf(), dst.to_path_buf());
+        let rules = self.rules(options);
+        let include_ignored = options.copy_ignored;
+        tokio::task::spawn_blocking(move || copy_tree(&source, &target, &rules, include_ignored))
+            .await
+            .map_err(|error| errors::internal(format!("copying the workspace failed: {error}")))?
+            .map_err(|reason| {
+                errors::internal(format!("copying the workspace failed: {reason}"))
+            })?;
+        if cloned {
+            let target = dst.to_string_lossy();
+            self.git(&["-C", &target, "reset", "--quiet"], parent).await;
+        }
+        Ok(cloned)
+    }
+}
+
+/// Copy the content of `src` into `dst` (see the module documentation). Files and links the
+/// walk leaves out of the content only for their names (a diff cannot carry them) are copied
+/// too, so that commands see the same tree; they are not content of either side.
+fn copy_tree(src: &Path, dst: &Path, rules: &Rules, include_ignored: bool) -> Result<(), String> {
+    let walk = filter::walk_tree(src, rules, include_ignored)?;
+    let skipped = walk.skipped.into_iter().filter_map(|skipped| {
+        let relative = skipped.full.strip_prefix(src).ok()?.to_path_buf();
+        Some((relative, skipped.kind?, skipped.full))
+    });
+    let entries = walk
+        .entries
+        .into_iter()
+        .map(|entry| (PathBuf::from(&entry.path), entry.kind, entry.full));
+    for (relative, kind, full) in entries.chain(skipped) {
+        let target = dst.join(&relative);
+        let parent = target.parent().unwrap_or(dst);
+        let named = |error: io::Error| format!("{}: {error}", relative.display());
+        match kind {
+            EntryKind::Dir => fs::create_dir_all(&target).map_err(named)?,
+            EntryKind::File => {
+                fs::create_dir_all(parent).map_err(named)?;
+                fs::copy(&full, &target).map_err(named)?;
+            }
+            EntryKind::Link => {
+                fs::create_dir_all(parent).map_err(named)?;
+                let link = fs::read_link(&full).map_err(named)?;
+                let retargeted = retarget(src, dst, &relative, &link);
+                fsutil::symlink(&retargeted, &target).map_err(named)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where a link of the original must point in the copy: links into the original point into
+/// the copy instead, links elsewhere keep pointing where they pointed.
+fn retarget(src: &Path, dst: &Path, link: &Path, target: &Path) -> PathBuf {
+    let dir = link.parent().unwrap_or(Path::new(""));
+    let resolved = if target.is_absolute() {
+        path::lexical(target)
+    } else {
+        path::lexical(&src.join(dir).join(target))
+    };
+    if !target.is_absolute() {
+        let in_copy = path::lexical(&dst.join(dir).join(target));
+        if let (Ok(original), Ok(copied)) = (resolved.strip_prefix(src), in_copy.strip_prefix(dst))
+        {
+            if original == copied {
+                return target.to_path_buf();
+            }
+        }
+    }
+    let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    for candidate in [&resolved, &canonical] {
+        if let Ok(inside) = candidate.strip_prefix(src) {
+            return path::relative(&dst.join(dir), &dst.join(inside));
+        }
+    }
+    resolved
+}
+
+/// A provider of `local` and `disposable` workspaces (other kinds go to an optional fallback
+/// provider, or fail with `isolation_unavailable`).
+///
+/// It keeps its state under one directory: per run, the object store and manifests, and per
+/// workspace its metadata and (for disposable workspaces and forks) its copy. Engines in other
+/// processes reopen a run's workspaces through a provider over the same state directory.
+#[derive(Clone)]
+pub struct DirWorkspaces {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for DirWorkspaces {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DirWorkspaces")
+            .field("state", &self.shared.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Settings for [`DirWorkspaces`].
+pub struct DirWorkspacesBuilder {
+    state: PathBuf,
+    executor: Arc<Executor>,
+    defaults: WorkspaceOptions,
+    fallback: Option<Arc<dyn WorkspaceProvider>>,
+    git_timeout: Duration,
+}
+
+impl DirWorkspacesBuilder {
+    /// The executor used for `git` while copying repositories (default: a new [`Executor`]).
+    #[must_use]
+    pub fn executor(mut self, executor: Arc<Executor>) -> Self {
+        self.executor = executor;
+        self
+    }
+
+    /// Options every workspace starts from; a specification's `options` refine them.
+    #[must_use]
+    pub fn defaults(mut self, defaults: WorkspaceOptions) -> Self {
+        self.defaults = defaults;
+        self
+    }
+
+    /// A provider for every other workspace kind (for example `MemoryWorkspaces` for
+    /// `x_memory`).
+    #[must_use]
+    pub fn fallback(mut self, fallback: Arc<dyn WorkspaceProvider>) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
+    /// How long cloning a repository into a disposable workspace may take (default 10 min).
+    #[must_use]
+    pub fn git_timeout(mut self, timeout: Duration) -> Self {
+        self.git_timeout = timeout;
+        self
+    }
+
+    /// The provider. Creates the state directory.
+    pub fn build(self) -> io::Result<DirWorkspaces> {
+        fs::create_dir_all(&self.state)?;
+        let state = fs::canonicalize(&self.state)?;
+        Ok(DirWorkspaces {
+            shared: Arc::new(Shared {
+                state,
+                executor: self.executor,
+                defaults: self.defaults,
+                open: Mutex::new(HashMap::new()),
+                fallback: self.fallback,
+                git_timeout: self.git_timeout,
+            }),
+        })
+    }
+}
+
+impl DirWorkspaces {
+    /// Settings for a provider that keeps its state under `state`.
+    pub fn builder(state: impl Into<PathBuf>) -> DirWorkspacesBuilder {
+        DirWorkspacesBuilder {
+            state: state.into(),
+            executor: Arc::new(Executor::new()),
+            defaults: WorkspaceOptions::default(),
+            fallback: None,
+            git_timeout: Duration::from_secs(600),
+        }
+    }
+
+    /// A provider with default settings that keeps its state under `state`.
+    pub fn new(state: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::builder(state).build()
+    }
+
+    /// The state directory.
+    pub fn state_dir(&self) -> &Path {
+        &self.shared.state
+    }
+
+    /// A workspace of a run, when this provider has it open.
+    pub fn get(&self, run: &RunId, id: &WorkspaceId) -> Option<Arc<DirWorkspace>> {
+        lock(&self.shared.open)
+            .get(&(run.to_string(), id.to_string()))
+            .cloned()
+    }
+
+    /// Delete every workspace copy, snapshot and piece of metadata of a run.
+    pub fn remove_run(&self, run: &RunId) -> io::Result<()> {
+        lock(&self.shared.open).retain(|(owner, _), _| owner != run.as_str());
+        fsutil::remove_tree(&self.shared.run_dir(run))
+    }
+
+    /// A specification for a workspace of `kind` (`local` or `disposable`) over `root`.
+    pub fn spec(kind: WorkspaceKind, root: &Path, grants: EffectClasses) -> WorkspaceSpec {
+        WorkspaceSpec {
+            kind,
+            root: Some(root.to_string_lossy().into_owned()),
+            grants: Some(grants),
+            options: None,
+        }
+    }
+
+    /// Open a workspace directly (what the engine does through [`WorkspaceProvider::open`]).
+    pub async fn open_dir(&self, request: OpenWorkspace) -> Result<Arc<DirWorkspace>, ErrorObject> {
+        let key = (request.run.to_string(), request.id.to_string());
+        if request.reopen {
+            if let Some(open) = lock(&self.shared.open).get(&key) {
+                return Ok(open.clone());
+            }
+            let workspace = DirWorkspace::load(&self.shared, &request.run, &request.id)?;
+            lock(&self.shared.open).insert(key, workspace.clone());
+            return Ok(workspace);
+        }
+        if request.parent.is_some() {
+            return Err(error::config(
+                "a fork is created by Workspace::fork, not opened from a specification",
+            ));
+        }
+        let spec = &request.spec;
+        let root = spec
+            .root
+            .as_deref()
+            .ok_or_else(|| error::config(format!("a {} workspace needs a root", spec.kind)))?;
+        let root = Path::new(root);
+        if !root.is_absolute() {
+            return Err(error::config(format!(
+                "the workspace root {} is not an absolute path",
+                root.display()
+            )));
+        }
+        let root = fs::canonicalize(root).map_err(|error| {
+            error::config(format!(
+                "the workspace root {} cannot be opened: {error}",
+                root.display()
+            ))
+        })?;
+        if !root.is_dir() {
+            return Err(error::config(format!(
+                "the workspace root {} is not a directory",
+                root.display()
+            )));
+        }
+        if root.starts_with(&self.shared.state) {
+            return Err(error::config(
+                "the workspace root lies inside the provider's state directory",
+            ));
+        }
+        let mut options = self.shared.defaults.merged(spec.options.as_ref())?;
+        if options.git == GitMode::Clone && root.join(".git").exists() {
+            let rules = self.shared.rules(&options);
+            for path in self.shared.tracked_ignored(&root, &rules).await {
+                if !options.rules.keep.contains(&path) {
+                    options.rules.keep.push(path);
+                }
+            }
+        }
+        let grants = spec.grants.clone().unwrap_or_default();
+        lock(&self.shared.open).remove(&key);
+        let dir = self.shared.workspace_dir(&request.run, &request.id);
+        fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
+        fs::create_dir_all(&dir).map_err(io_error("creating the state directory"))?;
+        let (working, origin, git) = match spec.kind {
+            WorkspaceKind::Local => (root.clone(), None, root.join(".git").is_dir()),
+            _ => {
+                let tree = dir.join("tree");
+                let cloned = self.shared.copy(&root, &tree, &options).await?;
+                let tree = fs::canonicalize(&tree).map_err(io_error("opening the copy"))?;
+                (tree, Some(root.clone()), cloned)
+            }
+        };
+        let workspace = DirWorkspace::create(
+            &self.shared,
+            Created {
+                run: request.run.clone(),
+                id: request.id.clone(),
+                kind: spec.kind.clone(),
+                root: working,
+                origin,
+                parent: None,
+                grants,
+                options,
+                git,
+                expected: None,
+            },
+        )
+        .await?;
+        lock(&self.shared.open).insert(key, workspace.clone());
+        Ok(workspace)
+    }
+}
+
+#[async_trait]
+impl WorkspaceProvider for DirWorkspaces {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        match request.spec.kind {
+            WorkspaceKind::Local | WorkspaceKind::Disposable => {}
+            _ if request.reopen && self.get(&request.run, &request.id).is_some() => {}
+            _ => {
+                if let Some(fallback) = &self.shared.fallback {
+                    return fallback.open(request).await;
+                }
+                return Err(ErrorObject::new(
+                    ErrorCode::IsolationUnavailable,
+                    format!(
+                        "workspaces of kind {} are not available here",
+                        request.spec.kind
+                    ),
+                ));
+            }
+        }
+        Ok(self.open_dir(request).await? as Arc<dyn Workspace>)
+    }
+}
+
+struct Created {
+    run: RunId,
+    id: WorkspaceId,
+    kind: WorkspaceKind,
+    root: PathBuf,
+    origin: Option<PathBuf>,
+    parent: Option<WorkspaceId>,
+    grants: EffectClasses,
+    options: WorkspaceOptions,
+    git: bool,
+    /// For a fork: the revision the copy must have.
+    expected: Option<RevisionId>,
+}
+
+/// A workspace on a directory: `local` (in place) or `disposable` (a private copy).
+pub struct DirWorkspace {
+    id: WorkspaceId,
+    run: RunId,
+    kind: WorkspaceKind,
+    grants: EffectClasses,
+    base_revision: RevisionId,
+    options: WorkspaceOptions,
+    origin: Option<PathBuf>,
+    parent: Option<WorkspaceId>,
+    git: bool,
+    core: Arc<Core>,
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for DirWorkspace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DirWorkspace")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("root", &self.core.root)
+            .finish_non_exhaustive()
+    }
+}
+
+fn kind_json(kind: &WorkspaceKind) -> &str {
+    kind.as_str()
+}
+
+impl DirWorkspace {
+    fn core(
+        shared: &Arc<Shared>,
+        run: &RunId,
+        root: PathBuf,
+        options: &WorkspaceOptions,
+    ) -> Arc<Core> {
+        Arc::new(Core {
+            root,
+            rules: shared.rules(options),
+            objects: Objects::new(shared.run_dir(run)),
+            cache: Mutex::new(HashMap::new()),
+            skipped: Mutex::new(Vec::new()),
+            op: Mutex::new(()),
+        })
+    }
+
+    async fn create(
+        shared: &Arc<Shared>,
+        created: Created,
+    ) -> Result<Arc<DirWorkspace>, ErrorObject> {
+        let core = Self::core(shared, &created.run, created.root.clone(), &created.options);
+        let (base_revision, _) = blocking(core.clone(), |core| core.scan()).await?;
+        if let Some(expected) = &created.expected {
+            if *expected != base_revision {
+                return Err(error::tool_failed(
+                    "the workspace changed while it was being forked; try again",
+                ));
+            }
+        }
+        let meta = json!({
+            "version": 1,
+            "run": created.run,
+            "id": created.id,
+            "kind": kind_json(&created.kind),
+            "root": created.root.to_string_lossy(),
+            "origin": created.origin.as_ref().map(|origin| origin.to_string_lossy().into_owned()),
+            "parent": created.parent,
+            "base_revision": base_revision,
+            "grants": created.grants,
+            "options": created.options.to_json(),
+            "git": created.git,
+        });
+        let path = shared
+            .workspace_dir(&created.run, &created.id)
+            .join("meta.json");
+        fsutil::atomic_write(&path, meta.to_string().as_bytes(), None)
+            .map_err(io_error("storing workspace metadata"))?;
+        Ok(Arc::new(DirWorkspace {
+            id: created.id,
+            run: created.run,
+            kind: created.kind,
+            grants: created.grants,
+            base_revision,
+            options: created.options,
+            origin: created.origin,
+            parent: created.parent,
+            git: created.git,
+            core,
+            shared: shared.clone(),
+        }))
+    }
+
+    fn load(
+        shared: &Arc<Shared>,
+        run: &RunId,
+        id: &WorkspaceId,
+    ) -> Result<Arc<DirWorkspace>, ErrorObject> {
+        let path = shared.workspace_dir(run, id).join("meta.json");
+        let gone = || error::config(format!("workspace {id} of run {run} no longer exists"));
+        let text = fs::read_to_string(&path).map_err(|_| gone())?;
+        let meta: Value = serde_json::from_str(&text).map_err(|_| gone())?;
+        let bad = || errors::internal(format!("the metadata of workspace {id} is corrupt"));
+        let kind: WorkspaceKind = meta["kind"]
+            .as_str()
+            .and_then(|kind| kind.parse().ok())
+            .ok_or_else(bad)?;
+        let root = PathBuf::from(meta["root"].as_str().ok_or_else(bad)?);
+        if !root.is_dir() {
+            return Err(gone());
+        }
+        let options_json = meta["options"].as_object().cloned();
+        let mut options = WorkspaceOptions {
+            rules: Rules {
+                extra: Vec::new(),
+                ..Rules::default()
+            },
+            ..WorkspaceOptions::default()
+        };
+        options = options.merged(options_json.as_ref())?;
+        let grants: EffectClasses =
+            serde_json::from_value(meta["grants"].clone()).map_err(|_| bad())?;
+        let base_revision = meta["base_revision"]
+            .as_str()
+            .and_then(|revision| RevisionId::new(revision).ok())
+            .ok_or_else(bad)?;
+        let parent = meta["parent"]
+            .as_str()
+            .and_then(|parent| WorkspaceId::new(parent).ok());
+        let origin = meta["origin"].as_str().map(PathBuf::from);
+        let core = Self::core(shared, run, root, &options);
+        Ok(Arc::new(DirWorkspace {
+            id: id.clone(),
+            run: run.clone(),
+            kind,
+            grants,
+            base_revision,
+            options,
+            origin,
+            parent,
+            git: meta["git"].as_bool().unwrap_or(false),
+            core,
+            shared: shared.clone(),
+        }))
+    }
+
+    /// The working directory.
+    pub fn path(&self) -> &Path {
+        &self.core.root
+    }
+
+    /// For a disposable workspace: the directory it was copied from.
+    pub fn origin(&self) -> Option<&Path> {
+        self.origin.as_deref()
+    }
+
+    /// For a fork: the workspace it was forked from.
+    pub fn parent(&self) -> Option<&WorkspaceId> {
+        self.parent.as_ref()
+    }
+
+    /// The run it belongs to.
+    pub fn run(&self) -> &RunId {
+        &self.run
+    }
+
+    /// The options it was opened with.
+    pub fn options(&self) -> &WorkspaceOptions {
+        &self.options
+    }
+
+    /// Whether the working directory has git data (a local repository, or the clone made for
+    /// a disposable copy).
+    pub fn has_git(&self) -> bool {
+        self.git
+    }
+
+    /// What the last scan left out of the content although it is under the root and not
+    /// ignored: entries whose names a unified diff cannot carry (not UTF-8, control
+    /// characters, trailing white space) and special files (sockets, FIFOs, devices). Their
+    /// paths are lossy text. A disposable copy contains such files and links all the same, so
+    /// commands see them, but no tool reads or changes them and no revision or diff includes
+    /// them.
+    pub fn skipped(&self) -> Vec<String> {
+        lock(&self.core.skipped).clone()
+    }
+
+    /// The entry at `path` itself, as diffs see it: a file or executable with its bytes, or a
+    /// symbolic link with its target (the link is not followed); `None` when absent.
+    pub async fn entry(&self, path: &str) -> Result<Option<Node>, ErrorObject> {
+        let path = path.to_owned();
+        blocking(self.core.clone(), move |core| {
+            let rel = core.rel(&path)?;
+            core.node(&rel)
+        })
+        .await
+    }
+
+    /// The current revision and its manifest: path → (kind, digest).
+    pub async fn manifest(
+        &self,
+    ) -> Result<(RevisionId, BTreeMap<String, (Kind, Digest)>), ErrorObject> {
+        let (revision, manifest) = blocking(self.core.clone(), |core| core.scan()).await?;
+        Ok((
+            revision,
+            manifest
+                .into_iter()
+                .map(|(path, item)| {
+                    let digest = item.digest();
+                    (path, (item.kind, digest))
+                })
+                .collect(),
+        ))
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    core: Arc<Core>,
+    work: impl FnOnce(&Core) -> Result<T, ErrorObject> + Send + 'static,
+) -> Result<T, ErrorObject> {
+    tokio::task::spawn_blocking(move || work(&core))
+        .await
+        .map_err(|error| errors::internal(format!("a workspace operation failed: {error}")))?
+}
+
+#[async_trait]
+impl Workspace for DirWorkspace {
+    fn id(&self) -> &WorkspaceId {
+        &self.id
+    }
+
+    fn kind(&self) -> WorkspaceKind {
+        self.kind.clone()
+    }
+
+    fn root(&self) -> Option<String> {
+        Some(self.core.root.to_string_lossy().into_owned())
+    }
+
+    fn grants(&self) -> EffectClasses {
+        self.grants.clone()
+    }
+
+    fn base_revision(&self) -> RevisionId {
+        self.base_revision.clone()
+    }
+
+    async fn revision(&self) -> Result<RevisionId, ErrorObject> {
+        Ok(blocking(self.core.clone(), |core| core.scan()).await?.0)
+    }
+
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject> {
+        let path = path.to_owned();
+        blocking(self.core.clone(), move |core| core.read(&path)).await
+    }
+
+    async fn read_limited(
+        &self,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        let path = path.to_owned();
+        blocking(self.core.clone(), move |core| {
+            core.read_limited(&path, limit)
+        })
+        .await
+    }
+
+    async fn list(&self) -> Result<Vec<String>, ErrorObject> {
+        blocking(self.core.clone(), |core| core.list()).await
+    }
+
+    async fn hash(&self, path: &str) -> Result<Option<Digest>, ErrorObject> {
+        let path = path.to_owned();
+        blocking(self.core.clone(), move |core| core.hash(&path)).await
+    }
+
+    async fn write(&self, path: &str, content: Option<Vec<u8>>) -> Result<RevisionId, ErrorObject> {
+        let path = path.to_owned();
+        blocking(self.core.clone(), move |core| {
+            core.write(&path, content)?;
+            Ok(core.scan()?.0)
+        })
+        .await
+    }
+
+    async fn apply_diff(
+        &self,
+        diff: &str,
+        expected: &BaseHashes,
+    ) -> Result<RevisionId, ErrorObject> {
+        let (text, expected) = (diff.to_owned(), expected.clone());
+        blocking(self.core.clone(), move |core| {
+            core.apply(&text, &expected, false)?;
+            Ok(core.scan()?.0)
+        })
+        .await
+    }
+
+    async fn revert(&self, diff: &str, expected: &BaseHashes) -> Result<RevisionId, ErrorObject> {
+        let (text, expected) = (diff.to_owned(), expected.clone());
+        blocking(self.core.clone(), move |core| {
+            core.apply(&text, &expected, true)?;
+            Ok(core.scan()?.0)
+        })
+        .await
+    }
+
+    async fn diff(&self, from: &RevisionId) -> Result<Diff, ErrorObject> {
+        let from = from.clone();
+        blocking(self.core.clone(), move |core| core.diff(&from)).await
+    }
+
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
+
+    async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        let (revision, _) = blocking(self.core.clone(), |core| core.scan()).await?;
+        let shared = &self.shared;
+        lock(&shared.open).remove(&(self.run.to_string(), id.to_string()));
+        let dir = shared.workspace_dir(&self.run, &id);
+        fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
+        fs::create_dir_all(&dir).map_err(io_error("creating the state directory"))?;
+        let tree = dir.join("tree");
+        let cloned = shared.copy(&self.core.root, &tree, &self.options).await?;
+        let tree = fs::canonicalize(&tree).map_err(io_error("opening the copy"))?;
+        let workspace = DirWorkspace::create(
+            shared,
+            Created {
+                run: self.run.clone(),
+                id: id.clone(),
+                kind: WorkspaceKind::Disposable,
+                root: tree,
+                origin: Some(self.core.root.clone()),
+                parent: Some(self.id.clone()),
+                grants: self.grants.clone(),
+                options: self.options.clone(),
+                git: cloned,
+                expected: Some(revision),
+            },
+        )
+        .await?;
+        lock(&shared.open).insert((self.run.to_string(), id.to_string()), workspace.clone());
+        Ok(workspace)
+    }
+}

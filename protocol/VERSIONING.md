@@ -9,7 +9,7 @@ key words MUST, MUST NOT, SHOULD and MAY are used as in [README.md](README.md), 
 | Number | Where it appears | Current value | Changes when |
 |---|---|---|---|
 | Protocol major version | the member `v` of every message; the range `protocol: {min, max}` in `hello`; the `/v1/` segment of every schema `$id`; the `/v1` prefix of HTTP paths | `1` | the protocol changes in a breaking way (section 3) |
-| Protocol revision | this document's change log and package documentation; never on the wire | `1.0` | the documents of a major version gain something (section 4) |
+| Protocol revision | this document's change log and package documentation; never on the wire | `1.1` | the documents of a major version gain something (section 4) |
 | Configuration version | the member `version` of the run configuration | `1` | the configuration format changes in a breaking way |
 
 `v` is an integer. There is no minor version on the wire: two peers find out what they have in common by
@@ -205,3 +205,12 @@ one of the two peers or to configure it to speak a version in the other's range.
 | Revision | Changes |
 |---|---|
 | 1.0 | First publication. Base capabilities `model`, `tool`, `finish`, `fail`; optional capabilities `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |
+| 1.1 | Canonical chat shapes (README.md section 7.7): `Message` gains the optional member `raw`, provider content sent back unchanged on later turns, with fixtures `valid/model/ChatRequest/assistant-raw.json`, `invalid/model/ChatRequest/raw-array.json` and `invalid/model/ChatRequest/raw-string.json`. Clarifications, with no change of behaviour: the input counts of `ModelUsage` do not overlap (section 5.1); a context builder keeps a `ChatRequest` canonical (section 7.7); the reference controllers of section 6.7 send task-shaped model arguments, not chat requests; `WorkspaceSpec.options` holds settings for every workspace kind, not only implementation-defined ones. |
+
+**Why 1.1 is not breaking.** The canonical chat shapes of section 7.7 describe the content of the `args` of a
+`model` action and the `value` of its event, which the wire protocol treats as free-form slots (section 3): no
+wire message, no schema that validates a wire message and no existing fixture changed, and `raw` is optional,
+so every chat request of revision 1.0 is still valid with the same meaning. What 1.1 adds is a value that a
+receiver built strictly against the 1.0 `Message` definition (which is closed) would reject. A controller
+therefore sends `raw` only back to the adapter that produced it, which documents that it reads it; an adapter
+that does not know `raw` never produced one, and a conversation without `raw` stays valid in every revision.

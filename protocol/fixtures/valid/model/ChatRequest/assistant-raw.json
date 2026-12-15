@@ -1,0 +1,54 @@
+{
+  "system": "You fix failing tests.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Return an empty string if the input is empty."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_1",
+          "name": "workspace.read",
+          "input": {
+            "path": "shout.py"
+          }
+        }
+      ],
+      "raw": {
+        "anthropic": {
+          "content": [
+            {
+              "type": "thinking",
+              "thinking": "",
+              "signature": "RXF1aXZhbGVudCBzaWduYXR1cmU="
+            },
+            {
+              "type": "tool_use",
+              "id": "toolu_1",
+              "name": "workspace_read",
+              "input": {
+                "path": "shout.py"
+              }
+            }
+          ],
+          "id": "msg_1",
+          "model": "claude-opus-5-5",
+          "stop_reason": "tool_use"
+        }
+      }
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_1",
+          "content": "def shout(text):\n    return text.upper() + \"!\"\n"
+        }
+      ]
+    }
+  ]
+}

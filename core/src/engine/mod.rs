@@ -2394,7 +2394,19 @@ pub(crate) async fn binding_broken(
     let revision = workspace.revision().await.ok();
     if let Some(hashes) = &view.base_hashes {
         for (path, expected) in hashes {
-            let actual = workspace.hash(path).await.ok().flatten();
+            // A digest that cannot be read does not show that the binding holds.
+            let actual = match workspace.hash(path).await {
+                Ok(actual) => actual,
+                Err(error) => {
+                    return Some((
+                        format!(
+                            "the file {path} could not be read to check the approval: {}",
+                            error.message
+                        ),
+                        revision,
+                    ))
+                }
+            };
             if &actual != expected {
                 return Some((
                     format!("the file {path} changed after the approval was requested"),

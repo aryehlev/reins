@@ -590,8 +590,8 @@
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
       "kind": "message",
-      "valid": 4,
-      "invalid": 7
+      "valid": 5,
+      "invalid": 9
     },
     {
       "schema": "schema/model.schema.json",
@@ -1900,6 +1900,11 @@
     "fixtures/valid/model/ChatOutput/unicode-text.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatOutput",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/assistant-raw.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
       "expected": "valid"
     },
     "fixtures/valid/model/ChatRequest/provider-options.json": {
@@ -4075,6 +4080,18 @@
       "definition": "ChatRequest",
       "expected": "invalid",
       "reason": "A provider option sits directly under options instead of under options.<provider>."
+    },
+    "fixtures/invalid/model/ChatRequest/raw-array.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "raw of a message is an object keyed by provider name, not an array."
+    },
+    "fixtures/invalid/model/ChatRequest/raw-string.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "raw of a message is an object keyed by provider name, not a string."
     },
     "fixtures/invalid/model/ChatRequest/role-system.json": {
       "schema": "schema/model.schema.json",

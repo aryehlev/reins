@@ -78,6 +78,22 @@ pub trait Workspace: Send + Sync {
     /// The content of a file, `None` when it does not exist.
     async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject>;
 
+    /// At most `limit` bytes from the start of a file, with the size of the whole file; `None`
+    /// when it does not exist. Tools use it to stay within a memory bound on large files. The
+    /// default reads the whole file and cuts it; workspaces over real storage should read only
+    /// what is asked for.
+    async fn read_limited(
+        &self,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        Ok(self.read(path).await?.map(|mut content| {
+            let size = content.len() as u64;
+            content.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            (content, size)
+        }))
+    }
+
     /// Every file, as workspace-relative paths in sorted order.
     async fn list(&self) -> Result<Vec<String>, ErrorObject>;
 
@@ -107,6 +123,13 @@ pub trait Workspace: Send + Sync {
     /// A new workspace with identifier `id` that starts from the current revision. Concurrent
     /// edits never share a working directory.
     async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject>;
+
+    /// The concrete workspace, for tools written for one implementation that need more than
+    /// this trait (`as_any()?.downcast_ref::<MyWorkspace>()`). `None` (the default) means the
+    /// implementation does not offer it; such tools must then work through this trait alone.
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        None
+    }
 }
 
 /// What the engine asks a provider to open.
@@ -116,7 +139,10 @@ pub struct OpenWorkspace {
     pub run: RunId,
     /// The identifier the workspace gets in the run.
     pub id: WorkspaceId,
-    /// The specification the host attached to the task.
+    /// The specification the host attached to the task. For a fork, and when a fork is opened
+    /// again on resume, this is still the specification of the task's workspace, not one of the
+    /// fork's own: a provider that needs per-workspace settings (the directory of a fork, say)
+    /// keeps them itself, keyed by run and workspace identifier.
     pub spec: WorkspaceSpec,
     /// For a fork: the workspace it was forked from.
     pub parent: Option<WorkspaceId>,
@@ -352,6 +378,10 @@ impl Workspace for MemoryWorkspace {
         })
     }
 
+    fn as_any(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        Some(self)
+    }
+
     async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
         // An identifier is used again only when the fork that had it was never recorded (its
         // call was interrupted before its result was stored): the new fork replaces it.
@@ -504,6 +534,21 @@ mod tests {
             vec![EffectClass::FsRead],
         );
         assert_eq!(workspace.revision().await.unwrap(), "rev_1");
+        // The default read_limited cuts the content and reports the whole size.
+        let (head, size) = workspace
+            .read_limited("shout.py", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((head.as_slice(), size), (&b"def"[..], 47));
+        assert_eq!(workspace.read_limited("nope.py", 3).await.unwrap(), None);
+        // Tools written for one implementation reach it through as_any.
+        let shared: Arc<dyn Workspace> = workspace.clone();
+        let concrete = shared
+            .as_any()
+            .and_then(|any| any.downcast_ref::<MemoryWorkspace>())
+            .unwrap();
+        assert!(concrete.files().contains_key("shout.py"));
         let base = workspace.hash("shout.py").await.unwrap();
         let mut expected = BaseHashes::new();
         expected.insert("shout.py".to_owned(), base.clone());

@@ -211,6 +211,12 @@ pub struct Message {
     pub role: Role,
     /// What it says.
     pub content: Content,
+    /// Provider-specific content of this message, keyed by provider name. An adapter for that
+    /// provider sends it instead of `content`; other adapters ignore it. A controller that
+    /// continues a conversation copies [`ChatOutput::raw`] here, so that content the canonical
+    /// blocks cannot express (signed reasoning, for example) reaches the provider unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Map<String, Value>>,
 }
 
 impl Message {
@@ -219,6 +225,7 @@ impl Message {
         Self {
             role: Role::User,
             content: TextOr::Text(text.into()),
+            raw: None,
         }
     }
 
@@ -227,7 +234,15 @@ impl Message {
         Self {
             role: Role::Assistant,
             content: TextOr::Text(text.into()),
+            raw: None,
         }
+    }
+
+    /// The same message with provider-specific content (see [`Message::raw`]).
+    #[must_use]
+    pub fn with_raw(mut self, raw: Map<String, Value>) -> Self {
+        self.raw = Some(raw);
+        self
     }
 }
 
@@ -433,6 +448,45 @@ mod tests {
             serde_json::to_value(ContentBlock::text("a")).unwrap(),
             json!({"type": "text", "text": "a"})
         );
+    }
+
+    #[test]
+    fn messages_carry_provider_content() {
+        let message: Message = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_1", "name": "workspace.read", "input": {"path": "a.py"}}],
+            // `raw` is the provider's own content, with the provider's tool names.
+            "raw": {"anthropic": {"content": [
+                {"type": "thinking", "thinking": "", "signature": "c2ln"},
+                {"type": "tool_use", "id": "toolu_1", "name": "workspace_read", "input": {"path": "a.py"}}
+            ]}}
+        }))
+        .unwrap();
+        let raw = message.raw.as_ref().unwrap();
+        assert_eq!(raw["anthropic"]["content"][0]["signature"], "c2ln");
+        let written = serde_json::to_value(&message).unwrap();
+        assert_eq!(written["raw"]["anthropic"]["content"][1]["id"], "toolu_1");
+        assert_eq!(
+            written["raw"]["anthropic"]["content"][1]["name"],
+            "workspace_read"
+        );
+        assert_eq!(serde_json::from_value::<Message>(written).unwrap(), message);
+
+        let plain = Message::assistant("done");
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"role": "assistant", "content": "done"})
+        );
+        let mut members = Map::new();
+        members.insert("local".into(), json!({"id": "r1"}));
+        assert_eq!(
+            serde_json::to_value(Message::user("hi").with_raw(members)).unwrap(),
+            json!({"role": "user", "content": "hi", "raw": {"local": {"id": "r1"}}})
+        );
+        assert!(serde_json::from_value::<Message>(
+            json!({"role": "user", "content": "hi", "extra": 1})
+        )
+        .is_err());
     }
 
     #[test]

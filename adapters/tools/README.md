@@ -1,0 +1,391 @@
+# reins-tools
+
+Repository tools for the Reins runtime: workspaces on real directories, the tools a coding harness
+needs (`workspace.*`, `git.*`, `exec.run`, `check`), a subprocess executor with isolation levels
+that are detected at runtime, check profiles, and verified diffs that a host can apply to its own
+checkout after checking every base hash.
+
+Everything here plugs into the extension points of `reins-core`: `DirWorkspaces` is a
+`WorkspaceProvider`, `DirWorkspace` a `Workspace`, and every tool a `Tool`. The tools use two
+default methods core's `Workspace` gained for them: `read_limited` (read part of a large file) and
+`as_any` (reach the `DirWorkspace` behind a `dyn Workspace`, to see a symbolic link as a link).
+
+| Module | What it is |
+|---|---|
+| `workspace` | `DirWorkspaces` (provider of `local` and `disposable` workspaces), `DirWorkspace`, `WorkspaceOptions`. |
+| `tools` | `ReadTool`, `ListTool`, `SearchTool`, `DiffTool`, `WriteTool`, `ApplyPatch`, `ForkTool`, `GitStatus`, `GitDiff`, `GitLog`, `GitShow`, `ExecTool` (`ExecRule`), `CheckTool`, `CheckList`, and `Toolbox`, which builds them together. |
+| `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `ExecError`. |
+| `profiles` | `CheckProfile`, `PassRule`, `Counts`, `Detection`, `detect`, `prefix`, `parse_counts`. |
+| `verified` | `VerifiedDiff` (`check`, `apply_to`, `revert_from`), `fetch` (read a run's diff artifact from an `Engine`). |
+| `artifacts` | `ArtifactSink`, `StoreArtifacts` (tools store full logs and diffs in the engine's store). |
+| `vdiff` | The verified diff format: produce, parse, apply (text, git extended headers, renames, modes, symbolic links, binary literals). |
+| `path`, `filter`, `objects` | Path confinement, ignore rules, the content-addressed object store. |
+
+## Wiring it into an engine
+
+```rust
+use std::sync::Arc;
+use reins_core::engine::Engine;
+use reins_core::store::{MemoryStore, Store};
+use reins_protocol::common::{EffectClass, WorkspaceKind};
+use reins_tools::{CheckProfile, CheckTool, Counts, DirWorkspaces, Executor, StoreArtifacts, Toolbox};
+
+let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+let executor = Arc::new(Executor::new());
+let workspaces = DirWorkspaces::builder("/var/lib/my-harness/workspaces")
+    .executor(executor.clone())
+    .build()?;
+let checks = CheckTool::new(executor.clone()).profile(
+    CheckProfile::new("tests", &["python3", "-m", "unittest", "-q"]).counts(Counts::Unittest),
+)?;
+let toolbox = Toolbox::new(executor.clone())
+    .artifacts(StoreArtifacts::new(store.clone()))
+    .checks(checks);
+
+let mut builder = Engine::builder()
+    .store(store)
+    .workspaces(Arc::new(workspaces))
+    .isolation(&executor.available().await); // none, process, and sandbox where unshare works
+for tool in toolbox.tools() {
+    builder = builder.tool(tool);
+}
+let engine = builder /* .controller(..).model_provider(..) */ .build()?;
+
+// The task names the checkout; the run works on a private copy.
+let workspace = DirWorkspaces::spec(
+    WorkspaceKind::Disposable,
+    std::path::Path::new("/home/me/project"),
+    vec![EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec],
+);
+```
+
+When the run ends, `result.diffs[0]` names the verified diff of the workspace. The host reads it
+and applies it to its checkout:
+
+```rust
+let verified = reins_tools::fetch(&engine, &run, &result.diffs[0]).await?;
+verified.apply_to(std::path::Path::new("/home/me/project"))?; // stale_revision if anything changed
+```
+
+`tests/exit.rs` is this flow end to end: a Python repository with a failing test, a disposable
+workspace, a scripted controller and model, `workspace.apply_patch` → `check` → `finish` with
+`verify.require`, and the original checkout byte-identical afterwards.
+
+## Workspaces
+
+`DirWorkspaces` keeps its state under one directory (the *state directory*): per run, an object
+store and the manifests of the revisions it computed; per workspace, its metadata and, for
+disposable workspaces and forks, the copy. A provider over the same state directory in another
+process reopens a run's workspaces (`OpenWorkspace::reopen`), forks included. Kinds other than
+`local` and `disposable` go to an optional fallback provider (`DirWorkspacesBuilder::fallback`,
+for example `MemoryWorkspaces` for `x_memory`) or fail with `isolation_unavailable`.
+
+* **`local`** works in place on `root`.
+* **`disposable`** copies the content of `root` into `<state>/runs/<run>/workspaces/<id>/tree`
+  and works there. The original is never written. Ignored files (build output, `node_modules`)
+  are not copied unless `options.copy_ignored` is true; files git tracks are copied even when an
+  ignore rule matches them (see *Tracked files* below). Entries that do not count as content
+  because their names cannot be represented (files, links and directories) are copied too, so
+  commands in the copy see the same tree; `DirWorkspace::skipped()` lists them. Symbolic links
+  that point into the original are rewritten to point into the copy; links elsewhere are kept as
+  they are.
+* **`.git` in disposable copies**: when the root has a `.git` directory and `git` is installed,
+  the copy gets its own repository: `git clone --local --no-checkout` (objects are hard-linked,
+  which git never modifies in place), its `origin` remote removed, the content copied over, and
+  the index reset to `HEAD`. History, branches and uncommitted changes are therefore visible to the
+  git tools in the copy; changes that were *staged* in the original show as unstaged. With
+  `options.git = "none"`, or without git, the copy has no git data.
+* **Forks** (`Workspace::fork`, the `workspace.fork` tool) are disposable copies of a workspace's
+  current content, made the same way; the fork's revision is checked to equal its parent's.
+
+Specification options (`task.workspace.options`), stored with the workspace so a reopened
+workspace computes revisions under the same rules:
+
+| Option | Type | Default | Meaning |
+|---|---|---|---|
+| `ignore` | array of strings | `[]` | Extra `.gitignore` lines. |
+| `default_ignores` | bool | `true` | Ignore `.git`, `target`, `node_modules`, `__pycache__`, `.venv` (as directories anywhere). |
+| `gitignore` | bool | `true` | Honour `.gitignore` files (nested ones too, as git does; no global or `info/exclude` rules). |
+| `copy_ignored` | bool | `false` | Copy ignored files into a disposable workspace. |
+| `git` | `"clone"` / `"none"` | `"clone"` | Git data of disposable copies. |
+| `keep` | array of paths | `[]` | Files that count as content even when an ignore rule matches them. Filled in from `git ls-files` when the workspace is opened (see *Tracked files*). |
+
+Unknown options fail with `validation_failed` (stage `config`).
+
+**Content** is every regular file and symbolic link the ignore rules admit, plus the files in
+`keep`; `.git` never counts. Directories count only through their files. Entries whose names
+cannot be represented exactly (not UTF-8, control characters, backslashes, trailing whitespace)
+and special files (sockets, devices) are skipped; `DirWorkspace::skipped()` lists what the last
+scan skipped.
+
+**Tracked files.** git's ignore rules apply only to untracked files: a file that is committed
+stays tracked even when a later `.gitignore` line matches it, and the project's checks read it.
+When the root has a `.git` directory, `git` is installed and `options.git` is `"clone"`, opening a
+`local` or `disposable` workspace asks `git ls-files` for the tracked files and adds those that
+the ignore rules would leave out to `keep`, so they count as content (and are copied into a
+disposable workspace). git runs with hooks, fsmonitor and the user's and system's configuration
+disabled. Without git, or when it fails, nothing is added.
+
+**Changes cannot hide files.** A change is refused, and undone, when a file it writes would not
+count as content afterwards, or when a file that counted before and that the change does not
+delete would stop counting (an edit of `.gitignore` that excludes existing files). Otherwise the
+revision and the diff would miss state that commands and checks still see. The error is
+`validation_failed` with `data.files`.
+
+**Revisions** are content-addressed: `rev_` followed by the SHA-256 of the canonical manifest
+(every path with its kind — file, executable file or link — and the SHA-256 of its content).
+Equal revision identifiers mean identical content, in any workspace, run or process. They are
+computed incrementally: a file is hashed again only when its size, modification or change time,
+inode or mode changed, or when it was modified within two seconds of being hashed (a change in the
+same timestamp tick could otherwise go unnoticed). The cache is kept in memory, so the first
+revision after a restart hashes every file once.
+
+**Snapshots**: every file content a workspace sees while computing a revision is stored in the
+run's object store, so `Workspace::diff` works from any revision the run has seen — including
+after a restart and across forks. This costs disk space equal to the distinct content of the run;
+`DirWorkspaces::remove_run` frees it.
+
+**Confinement**: paths are relative, use `/`, and are normalized; empty paths, NUL, backslashes,
+absolute paths (also `C:`), `..` that leaves the root, and paths inside `.git` fail with
+`validation_failed` (`data.file` names the path). Symbolic links are resolved the way the
+operating system resolves them, component by component (at most 40 links): a `..` after a link
+applies to where the link leads, not to the path as written. Where a path finally leads must lie
+inside the root and outside `.git`; a link on the way may pass through other directories, as long
+as the end is inside. A path that leaves the root through a link fails with `validation_failed`
+("leaves the workspace through a symbolic link").
+
+Changes are stricter:
+
+* a change names the paths it writes exactly: an entry whose path goes through a symbolic link
+  (`link/file.txt` where `link` is a link) is refused ("name the path it leads to instead"), and so
+  is replacing a link with a file by writing through it;
+* a link a change creates must have a relative, non-empty target, and must resolve inside the root
+  against the workspace *as it will be after the change* (links the same change creates or removes
+  included), so no combination of new and existing links can lead out;
+* two entries that land on the same location, an entry beneath a file or link of the same change,
+  and an entry that would replace a directory are refused;
+* before a file is staged, the directory it goes into is resolved by the operating system again
+  and must still lie inside the root.
+
+All of this is checked before anything is written. The same rules apply to
+`VerifiedDiff::apply_to` on a host's checkout. Resolution and use are separate system calls, so a
+process that swaps a directory for a link in between can still win the race; the workspaces
+protect against a model's paths, not against a hostile process on the same machine.
+
+**Changes** (`write`, `apply_diff`, `revert`) take the workspace's lock, check every expected base
+hash first (`stale_revision` with `data.paths` and `data.actual`, nothing changed), compute the
+complete result in memory (every hunk must apply, otherwise `validation_failed` and nothing
+changes), stage every new file in a temporary file beside its destination, rename them into
+place, and delete last. Bytes are never decoded: non-UTF-8 text, binary files and large files
+round-trip exactly. A diff with verification lines must also produce the result digests it
+states. A failure between two renames (a full disk) can leave a change partly written; the error
+says so (`internal`).
+
+## Tools
+
+| Tool | Effects | Idempotent | Isolation | Notes |
+|---|---|---|---|---|
+| `workspace.read` | `fs.read` | yes | `none` | `path`, `start_line`/`end_line`, `max_bytes` (64 KiB default, 1 MiB max). Text as UTF-8, other files base64. Returns the file's digest, usable as `base_hash`. Of a file over 16 MiB only the first 16 MiB are read (memory stays bounded): lines are counted within them, `total_lines` is left out and `truncated` is set when the selection reaches the end of what was read; the digest is still that of the whole file. |
+| `workspace.list` | `fs.read` | yes | `none` | `glob` (no `/`: file names; with `/`: whole paths, `**` crosses directories), `max_entries`. Ignore rules apply. |
+| `workspace.search` | `fs.read` | yes | `none` | `pattern` (Rust regex) or `literal`, `case_insensitive`, `glob`, `context` (0–20 lines), `max_matches`. Ignored files, binary files and files over 4 MiB are skipped (a larger file is never loaded). |
+| `workspace.diff` | `fs.read` | yes | `none` | The verified diff from `from` (default: the workspace's base revision); inline up to `max_inline_bytes`, whole as an artifact. |
+| `workspace.write` | `fs.write` | no | `none` | `path`, `content` (null deletes), `encoding` (`utf-8`/`base64`), `base_hash` (required: current digest, or null for a new file). |
+| `workspace.apply_patch` | `fs.write` | no | `none` | `patch`: a unified diff (plain, git format, or a verified diff). Declares `paths()` (both sides of renames) and `patch()`, so approvals bind to the base hashes. |
+| `workspace.fork` | `fs.read` | yes | `none` | Needs the engine's fork registry (`ToolCall::forks`). |
+| `git.status`, `git.diff`, `git.log`, `git.show` | `fs.read`, `exec` | yes | `process` | Read-only; see below. |
+| `exec.run` | configurable (default `fs.read`, `fs.write`, `exec`) | no (configurable) | configurable (default `process`) | Only argument vectors an `ExecRule` allows. |
+| `check` | configurable (default `fs.read`, `exec`) | yes | configurable (default `process`) | Runs a check profile and returns evidence. |
+| `check.list` | `fs.read` | yes | `none` | The available check profiles. |
+
+Every tool has an input and an output schema (JSON Schema 2020-12); the tests validate every
+output against its schema. Arguments are re-validated by the tools, so they are safe to call
+directly.
+
+**Base hashes and approvals.** `workspace.apply_patch` returns its patch from `Tool::patch` and its
+paths from `Tool::paths`, so the engine stores the patch as the approval's `patch_ref`, binds the
+approval to the digest of every touched file (`base_hashes`), and passes those digests to the call
+(`ToolCall::base_hashes`). The tool applies the patch only on exactly that content
+(`stale_revision` otherwise). The engine itself already refuses an *allow* when a bound file
+changed while the request was pending (`request_not_pending`, `invalidated`).
+
+**Reconciliation.** The two writing tools are not idempotent; after an interruption between the
+change and its record, the engine asks them what happened:
+
+* `workspace.write`: the file has the digest of the new content → applied (the result is rebuilt,
+  with `reconciled: true`); it still has the base digest → not applied; otherwise unknown.
+* `workspace.apply_patch`: every touched file still has its recorded base digest → not applied;
+  otherwise the patch is reversed on the current content, and if that yields exactly the base
+  digests and the patch turns it back into the current content → applied; otherwise unknown
+  (someone else changed the files). A symbolic link is compared as a link (the digest of its
+  target text), never through it, the same way `Workspace::hash` reports it.
+
+`tests/exit.rs` breaks the store at each of the run's writes in turn (refused, and taking effect
+without the engine learning of it) and checks that the patch is applied exactly once and the
+result is identical every time.
+
+**Git tools** run `git` through the executor in the workspace directory with the user's and the
+system's git configuration ignored (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), no
+pager, `--no-ext-diff --no-textconv`, no fsmonitor, no hooks (`core.hooksPath=/dev/null`), no
+signature checks in logs, `GIT_OPTIONAL_LOCKS=0` and literal pathspecs. The repository's own
+configuration (`.git/config`) can still name *filter drivers* (`filter.<name>.clean`, `smudge`,
+`process`) that git would run as commands for `git status` and `git diff`; every driver the
+configuration names is neutralized for each call (`-c filter.<name>.clean= -c …smudge= -c
+…process= -c …required=false`). This is a list of known ways git runs programs, not a security
+boundary: the tools declare the `exec` effect, and a policy should treat them like any command.
+Revision arguments that start with `-` are refused. Without `git` installed they fail with
+`isolation_unavailable` (`data.program` = `git`); in a workspace without git data with
+`tool_failed`.
+
+**`exec.run`** takes an argument vector (never a shell line). An `ExecRule` is an exact prefix
+(`argv`) and whether further arguments may follow (`extra_args`); a vector no rule allows fails
+with `validation_failed` and nothing runs. A program written as a relative path with a `/`
+(`./gradlew`, `bin/test`) is resolved inside the workspace, relative to the call's `cwd`, under
+the confinement rules above, and must be a file; a bare name (`cargo`) is looked up in `PATH`. The
+same holds for the commands of check profiles. A non-zero exit is a result (`exit_code`), not an error.
+The ends of stdout and stderr (16 KiB each by default) come back inline; when they were cut, the
+whole captured output is a `log` artifact.
+
+**Artifacts.** `ToolCall` carries no artifact store, so tools that produce artifacts (`check`,
+`exec.run`, `workspace.diff`, `workspace.apply_patch`) are given an `ArtifactSink` when they are
+built. `StoreArtifacts` writes into the engine's own `Store` the way the engine stores its own
+artifacts: content-addressed and before the event that references them, so a call executed again
+after a restart produces the same references, and they are readable through `Engine::artifact`.
+Artifacts are best effort: when storing one fails, the reference is left out and the inline part
+of the result is unchanged.
+
+## Checks
+
+A *check profile* is a named command: `argv`, a workspace-relative `cwd`, a pass rule
+(`exit_zero`, or `exit_zero_and_empty_stdout` for listers such as `gofmt -l`), a test-count parser
+(`cargo`, `unittest`, `pytest`, `go`), a timeout and literal variables. `check {"name": …}` runs one
+and returns evidence `{name, passed, summary, data}` whose name is the profile's, so
+`verify.require` names profiles. `data` holds `argv`, `cwd`, `exit_code`, `signal`, `timed_out`,
+`duration_ms`, `counts` (when the parser recognised the output), the last 2000 bytes of stdout and
+of stderr, and `log`, the full output as an artifact.
+
+Profiles are detected from the workspace's files (ignore rules applied) in the root and in
+directories up to two levels below it; a marker below a directory that already has the same
+ecosystem's marker belongs to that project. **Detection reads the workspace's base revision by
+default** (`Detection::Base`): the files of the workspace's base revision, so files the run added
+do not count and files it deleted or renamed count where they were. A marker file a model writes
+during the run (a new `package.json` with `"test": "true"`) therefore neither adds a profile nor
+replaces one that `verify.require` names. `Detection::Current` detects from the current files
+instead, `Detection::Off` turns detection off.
+
+| Marker | Profiles |
+|---|---|
+| `Cargo.toml` | `cargo.build`, `cargo.test`, `cargo.clippy` (`-D warnings`), `cargo.fmt` (`--check`) |
+| `go.mod` | `go.build`, `go.test`, `go.vet` (all `./...`), `go.fmt` (`gofmt -l .`, passes when it lists nothing) |
+| `pyproject.toml`, `setup.cfg`, `setup.py`, `pytest.ini`, `tox.ini`, `requirements.txt` | `python.test` (`python3 -m pytest -q`) |
+| `package.json` | `npm.test` (`npm test`, `CI=true`); with `tsconfig.json` beside it `npm.typecheck` (`npx --no-install tsc --noEmit`) |
+
+**Naming**: `<ecosystem>.<kind>` in the root, `<prefix>.<ecosystem>.<kind>` below it, where
+`profiles::prefix` encodes the directory injectively, so two directories never share a profile
+name: letters, digits and `-` stay, `_` becomes `__`, every other byte becomes `_` and two hex
+digits, a leading `-` becomes `_2d`, and the directory's `/` becomes `.` (`services/api/go.mod` →
+`services.api.go.test`, `dir with space/package.json` → `dir_20with_20space.npm.test`,
+`a_b/Cargo.toml` → `a__b.cargo.test`). Protocol names cannot contain `:` or `/`, hence the dots.
+
+Explicit profiles (`CheckTool::profile`, or `CheckTool::from_options` with
+`{"detect", "profiles", "isolation", "timeout_ms"}` from configuration) are added to the detected
+ones and replace a detected profile of the same name. `detect` is `"base"` (default), `"current"`,
+`"off"`, or a boolean (`true` = `"base"`); in code `.detection(Detection::…)`, and `detect(false)`
+still turns detection off. Several
+profiles can be required and run in one run, one `check` call each.
+
+Checks write build output and caches (`target/`, `__pycache__`, `.pytest_cache`); those are ignored
+files, so the revision — and the evidence bound to it — is unaffected. Python profiles set
+`PYTHONDONTWRITEBYTECODE=1`. A check that changes files that count makes its own evidence stale,
+which is what it should do.
+
+## The executor
+
+`Executor::run` executes an argument vector with:
+
+* **a scrubbed environment**: only `ExecConfig::inherit` (default: `PATH`, `HOME`, `LANG`,
+  `LC_ALL`, `TZ`, `TMPDIR`) is taken from the parent, plus literal values from `ExecConfig::env`
+  and the command. Names that look like credentials (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`,
+  `*PASSWD*`, `*CREDENTIAL*`, `*API_KEY*`, `*APIKEY*`, `*PRIVATE_KEY*`, `*ACCESS_KEY*`, `*AUTH*`,
+  `*COOKIE*`, `*_KEY`, `KEY`) are refused everywhere, so a host credential never reaches a command.
+  Toolchains installed outside the defaults (`CARGO_HOME`, `GOPATH`, …) must be inherited
+  explicitly.
+* a working directory the tools confine to the workspace, and **no stdin**;
+* a **timeout** after which the command's whole **process group** is killed (`SIGKILL`); the group
+  is also killed when the command exits, so background children neither survive nor hold the
+  output open. A child that leaves the group on purpose (`setsid`, a daemon) is out of reach of
+  the group kill at the `none` and `process` levels; only `sandbox` contains it (below);
+* **output caps**: the first and last bytes of each stream up to `max_output_bytes` (8 MiB) with a
+  `[... N bytes truncated ...]` marker;
+* **cancellation** through core's `CancelToken` (the group is killed; `cancelled`).
+
+Isolation levels: `none` and `process` both get all of the above. `sandbox` runs the command
+through `unshare --user --map-root-user --net --mount --pid --fork --kill-child` (Linux): new user,
+network, mount and PID namespaces, so the command has no network, and when the command ends or is
+killed every process in its PID namespace ends with it, including those that called `setsid`. Whether that works is detected by running `unshare` once
+(`Executor::available`, which is what `EngineBuilder::isolation` should receive); when it does not, a
+command that requires `sandbox` fails with `isolation_unavailable` and nothing runs. The sandbox
+does not hide the file system: confinement of files is the workspace's business.
+
+## Verified diffs
+
+A diff produced by a directory workspace starts with verification lines, then the git diff:
+
+```text
+reins-diff: {"version":1,"base_revision":"rev_…","revision":"rev_…"}
+reins-file: {"path":"calc.py","base":"sha256:…","result":"sha256:…","base_mode":"100644","result_mode":"100644"}
+
+diff --git a/calc.py b/calc.py
+--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+```
+
+The body is what `git apply` accepts (tested in both directions, `git apply` and `git apply -R`):
+`new file mode`/`deleted file mode`/`old mode`/`new mode` headers, symbolic links (mode `120000`),
+`\ No newline at end of file`, empty files, and binary files as `GIT binary patch` literals with full
+`index` lines. `VerifiedDiff::apply_to(dir)` applies it to any directory only when every file has its
+base digest (`stale_revision` otherwise, nothing written), checks the result digests in memory before
+writing, writes atomically per file, and refuses paths that lie in `.git` or lead out of `dir`, also
+through links the diff itself creates (the rules under Confinement).
+`revert_from` undoes it.
+
+The parser also reads plain unified diffs (with or without `a/` `b/` prefixes) and the output of
+`git diff` (renames, mode changes, `index` lines, names in git's quoted form). Copies (`copy
+from`/`copy to`, from `git diff -C`) and `Binary files … differ` lines (no content) are refused
+with `validation_failed`.
+
+## Limits
+
+* Binary patches *written by git* use zlib compression (and deltas); this crate writes and reads
+  only uncompressed (stored) literals, so `workspace.apply_patch` refuses a compressed git binary
+  patch with `validation_failed`. Verified diffs of directory workspaces always use the readable
+  form.
+* The file-system race described under Confinement; the executor's sandbox does not restrict files.
+* Outside the sandbox, a command's child that calls `setsid` can outlive the command.
+* The engine asks a workspace for its revision several times per tool call; a directory workspace
+  answers from its stat cache, but that still walks the tree once per question, which is noticeable
+  on very large repositories.
+* The stat cache lives in memory; the first revision after a restart rehashes every file.
+* The object store keeps every content a run has seen until `remove_run`.
+* Tested on Linux. The code builds on other Unix systems (process groups via `rustix`); `sandbox` is
+  Linux-only. Windows is not supported: file modes and symbolic links are treated as on Unix.
+* `workspace.*` tools that change files expect a directory workspace (they send verified diffs to
+  `apply_diff`); `workspace.write` falls back to `Workspace::write` for other kinds.
+
+## Tests
+
+`cargo test -p reins-tools` runs offline. The tests that need `git` say so and skip without it.
+`tests/exit.rs` needs `python3` and fails when it is missing, unless `REINS_SKIP_PYTHON_TESTS=1` is
+set, so a machine without it cannot pass the exit test by accident. `unshare` is probed and both
+outcomes of the sandbox are tested.
+
+| Test file | What it covers |
+|---|---|
+| `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files. |
+| `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
+| `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files. |
+| `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
+| `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |

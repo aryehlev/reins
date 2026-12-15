@@ -3,14 +3,18 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
-use reins_core::workspace::Workspace;
-use reins_protocol::common::RunStatus;
+use reins_core::workspace::{Diff, MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
+use reins_protocol::common::{BaseHashes, EffectClasses, RunStatus, WorkspaceKind};
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::host::{ApprovalResponse, PendingRequest, ResolveResponse};
-use reins_protocol::ident::RunId;
-use reins_protocol::ErrorObject;
+use reins_protocol::ident::{Digest, RevisionId, RunId, WorkspaceId};
+use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
 use support::*;
 
@@ -431,5 +435,180 @@ async fn a_deadline_that_passed_while_no_engine_ran_is_applied_on_recovery() {
     assert_eq!(result.status, RunStatus::Failed);
     assert_eq!(patch.executions(), 0);
     let _ = Map::<String, Value>::new();
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Digests that cannot be read
+
+/// A memory workspace whose `hash` fails while `failing` is set, as a disk error would.
+struct HashFails {
+    inner: Arc<dyn Workspace>,
+    failing: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl Workspace for HashFails {
+    fn id(&self) -> &WorkspaceId {
+        self.inner.id()
+    }
+    fn kind(&self) -> WorkspaceKind {
+        self.inner.kind()
+    }
+    fn grants(&self) -> EffectClasses {
+        self.inner.grants()
+    }
+    fn base_revision(&self) -> RevisionId {
+        self.inner.base_revision()
+    }
+    async fn revision(&self) -> Result<RevisionId, ErrorObject> {
+        self.inner.revision().await
+    }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject> {
+        self.inner.read(path).await
+    }
+    async fn list(&self) -> Result<Vec<String>, ErrorObject> {
+        self.inner.list().await
+    }
+    async fn hash(&self, path: &str) -> Result<Option<Digest>, ErrorObject> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(ErrorObject::new(
+                ErrorCode::Internal,
+                format!("the disk failed while reading {path}"),
+            ));
+        }
+        self.inner.hash(path).await
+    }
+    async fn write(&self, path: &str, content: Option<Vec<u8>>) -> Result<RevisionId, ErrorObject> {
+        self.inner.write(path, content).await
+    }
+    async fn apply_diff(
+        &self,
+        diff: &str,
+        expected: &BaseHashes,
+    ) -> Result<RevisionId, ErrorObject> {
+        self.inner.apply_diff(diff, expected).await
+    }
+    async fn revert(&self, diff: &str, expected: &BaseHashes) -> Result<RevisionId, ErrorObject> {
+        self.inner.revert(diff, expected).await
+    }
+    async fn diff(&self, from: &RevisionId) -> Result<Diff, ErrorObject> {
+        self.inner.diff(from).await
+    }
+    async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        self.inner.fork(id).await
+    }
+}
+
+struct HashFailsProvider {
+    inner: Arc<MemoryWorkspaces>,
+    failing: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl WorkspaceProvider for HashFailsProvider {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        Ok(Arc::new(HashFails {
+            inner: self.inner.open(request).await?,
+            failing: self.failing.clone(),
+        }))
+    }
+}
+
+/// An engine like [`engine`] whose workspaces fail to hash while the switch is set.
+fn hash_failing_engine(harness: &Harness, patch: &Counting, failing: &Arc<AtomicBool>) -> Engine {
+    harness
+        .builder()
+        .workspaces(Arc::new(HashFailsProvider {
+            inner: harness.workspaces.clone(),
+            failing: failing.clone(),
+        }))
+        .controller("approve", controller(FnController::new(decide)))
+        .tool(tool(patch.share()))
+        .build()
+        .unwrap()
+}
+
+/// The digest of a file a patch touches cannot be read when the call is authorized: the call is
+/// rejected with the workspace's error instead of being bound to "the file does not exist", and
+/// the patch never runs.
+#[tokio::test]
+async fn a_digest_that_cannot_be_read_rejects_the_call() {
+    let harness = Harness::new();
+    let patch = Counting::new(apply_patch_tool());
+    let failing = Arc::new(AtomicBool::new(true));
+    let engine = hash_failing_engine(&harness, &patch, &failing);
+    let rule = json!({"tool": "apply_patch", "decision": "allow"});
+    let run = start(&harness, &engine, "unreadable-digest", rule).await;
+    let result = ended(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Failed, "{result:?}");
+    let cause = result.error.unwrap().data.unwrap()["cause"].clone();
+    assert_eq!(cause["code"], "internal");
+    assert_eq!(cause["message"], "the disk failed while reading shout.py");
+    assert_eq!(patch.executions(), 0);
+    let events = all_events(&engine, &run).await;
+    assert_eq!(count(&events, "tool.started"), 0);
+    assert_eq!(count(&events, "approval.requested"), 0);
+    assert_eq!(file(&harness, &run, "shout.py").await.unwrap(), SHOUT);
+    harness.check.assert_clean();
+}
+
+/// A patch that creates a file is bound to "the file does not exist". When the digest cannot be
+/// read as the allow arrives, that is no proof the binding holds: the approval is invalidated
+/// (reading the failure as "absent" would have let the patch run).
+#[tokio::test]
+async fn a_digest_that_cannot_be_read_when_the_allow_arrives_invalidates_the_approval() {
+    const CREATE: &str = "--- /dev/null\n+++ b/new.py\n@@ -0,0 +1 @@\n+x = 1\n";
+    fn create(call: DecideCall) -> Result<Decision, ErrorObject> {
+        let next = match &call.event {
+            ControllerEvent::Start => {
+                json!({"type": "tool", "name": "apply_patch", "args": {"patch": CREATE}})
+            }
+            ControllerEvent::Tool {
+                result: Ok(output), ..
+            } => json!({"type": "finish", "output": output.value}),
+            _ => {
+                json!({"type": "fail", "error": {"code": "blocked", "message": "the file was not created"}})
+            }
+        };
+        Ok(Decision::new(call.state.clone(), action(next)))
+    }
+    let harness = Harness::new();
+    let patch = Counting::new(apply_patch_tool());
+    let failing = Arc::new(AtomicBool::new(false));
+    let engine = harness
+        .builder()
+        .workspaces(Arc::new(HashFailsProvider {
+            inner: harness.workspaces.clone(),
+            failing: failing.clone(),
+        }))
+        .controller("approve", controller(FnController::new(create)))
+        .tool(tool(patch.share()))
+        .build()
+        .unwrap();
+    let run = start(&harness, &engine, "unreadable-binding", defer()).await;
+    let approval = asked(&engine, &run).await;
+    assert_eq!(
+        approval.base_hashes.clone().unwrap().get("new.py"),
+        Some(&None),
+        "bound to: the file does not exist"
+    );
+
+    failing.store(true, Ordering::SeqCst);
+    let refused = engine
+        .resolve(&run, &approval.id, allow())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "request_not_pending");
+    assert_eq!(data(&refused, "state"), Some(json!("invalidated")));
+    failing.store(false, Ordering::SeqCst);
+
+    let result = settle(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Failed, "{result:?}");
+    assert_eq!(patch.executions(), 0);
+    assert_eq!(file(&harness, &run, "new.py").await, None);
+    let events = all_events(&engine, &run).await;
+    assert_eq!(count(&events, "approval.invalidated"), 1);
+    assert_eq!(count(&events, "tool.started"), 0);
     harness.check.assert_clean();
 }

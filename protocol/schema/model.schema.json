@@ -37,10 +37,18 @@
     },
     "ContentBlock": {"oneOf": [{"$ref": "#/$defs/TextBlock"}, {"$ref": "#/$defs/ToolUseBlock"}, {"$ref": "#/$defs/ToolResultBlock"}]},
     "Message": {
+      "description": "One message of the conversation.",
       "type": "object",
       "properties": {
-        "role": {"enum": ["user", "assistant"]},
-        "content": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/ContentBlock"}}]}
+        "role": {"description": "Who wrote the message.", "enum": ["user", "assistant"]},
+        "content": {
+          "description": "A string, or an array of content blocks.",
+          "anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/ContentBlock"}}]
+        },
+        "raw": {
+          "description": "Provider-specific content of this message, one member per provider name. An adapter for that provider sends it instead of `content`; other adapters ignore it.",
+          "type": "object"
+        }
       },
       "required": ["role", "content"],
       "additionalProperties": false

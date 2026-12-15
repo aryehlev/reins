@@ -944,7 +944,23 @@ impl Inner {
             if let (Some(workspace), Some(_)) = (&workspace, &patch) {
                 let mut hashes = std::collections::BTreeMap::new();
                 for path in paths.iter().flatten() {
-                    hashes.insert(path.clone(), workspace.hash(path).await.ok().flatten());
+                    match workspace.hash(path).await {
+                        Ok(hash) => {
+                            hashes.insert(path.clone(), hash);
+                        }
+                        // A file whose digest cannot be read cannot be bound to an approval
+                        // (reading it as absent would bind the call to the wrong content): the
+                        // call is rejected with the workspace's error and nothing runs.
+                        Err(error) => {
+                            let mut cell = active.cell.lock().await;
+                            if !Self::current(&cell, &phase) {
+                                return Flow::Continue;
+                            }
+                            return self
+                                .commit(active, &mut cell, Input::ToolRejected { error })
+                                .await;
+                        }
+                    }
                 }
                 base_hashes = Some(hashes);
             }

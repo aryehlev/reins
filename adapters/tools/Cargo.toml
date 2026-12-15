@@ -1,5 +1,7 @@
 [package]
 name = "reins-tools"
+description = "Reins repository tools: local and disposable workspaces, file tools, controlled execution, checks and verified diffs."
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +14,30 @@ categories.workspace = true
 [dependencies]
 reins-protocol = { workspace = true }
 reins-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+sha2 = { workspace = true }
+# Processes (the executor), pipes and blocking file-system work off the async threads: the
+# workspace's tokio plus `process` and `io-util`.
+tokio = { workspace = true, features = ["process", "io-util"] }
+# Walking a directory with `.gitignore` semantics, the way git and ripgrep do.
+ignore = "0.4.23"
+# Globs for `workspace.list`/`workspace.search` filters (same crate `ignore` builds on).
+globset = "0.4.15"
+# `workspace.search` and the parsers of test-runner output.
+regex = "1.10"
+# Git blob ids for the `index` lines git requires before it applies a binary patch.
+sha1 = "0.10.6"
+
+[target.'cfg(unix)'.dependencies]
+# Killing a command's whole process group on timeout or cancellation (safe wrapper over kill(2);
+# the workspace forbids `unsafe`).
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+# Temporary repositories and state directories for the tests.
+tempfile = "3.10"
 
 [lints]
 workspace = true

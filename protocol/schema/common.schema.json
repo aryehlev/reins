@@ -202,8 +202,8 @@
       "description": "Resources consumed by one model call.",
       "type": "object",
       "properties": {
-        "input_tokens": {"description": "Tokens the model read.", "type": "integer", "minimum": 0},
-        "output_tokens": {"description": "Tokens the model wrote.", "type": "integer", "minimum": 0},
+        "input_tokens": {"description": "Input tokens processed without a provider cache; cached input is counted in cache_read_tokens and cache_write_tokens instead.", "type": "integer", "minimum": 0},
+        "output_tokens": {"description": "Tokens the model wrote, reasoning included.", "type": "integer", "minimum": 0},
         "cache_read_tokens": {"description": "Input tokens served from a provider cache.", "type": "integer", "minimum": 0},
         "cache_write_tokens": {"description": "Input tokens written to a provider cache.", "type": "integer", "minimum": 0},
         "reasoning_tokens": {
@@ -339,7 +339,7 @@
           "description": "Side-effect classes permitted on this workspace. Absent means none.",
           "$ref": "#/$defs/EffectClasses"
         },
-        "options": {"description": "Settings for implementation-defined kinds.", "type": "object"}
+        "options": {"description": "Settings of the workspace implementation, for any kind: for example what a local or disposable workspace ignores, or the settings of an implementation-defined kind.", "type": "object"}
       },
       "required": ["kind"],
       "additionalProperties": false,
