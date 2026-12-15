@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "adapters/models", "adapters/tools"]
+members = ["protocol", "core", "adapters/models", "adapters/tools", "coding"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,9 @@ reins-protocol = { path = "protocol", version = "0.1.0" }
 reins-core = { path = "core", version = "0.1.0" }
 reins-models = { path = "adapters/models", version = "0.1.0" }
 reins-tools = { path = "adapters/tools", version = "0.1.0" }
+# Without its default feature `tools`: the facade turns it on with its own `tools` feature, so
+# `features = ["core", "coding"]` gives the loop without the repository tools.
+reins-coding = { path = "coding", version = "0.1.0", default-features = false }
 
 # Third-party crates, pinned once for the whole workspace.
 serde = { version = "1.0.200", features = ["derive"] }
@@ -64,7 +67,7 @@ categories.workspace = true
 path = "src/lib.rs"
 
 [features]
-default = ["protocol", "core", "models", "tools"]
+default = ["protocol", "core", "models", "tools", "coding"]
 # The wire protocol: message types, embedded JSON Schemas, validation and the JSON Lines codec.
 protocol = ["dep:reins-protocol"]
 # The engine: host API, session reducer, event log, budgets, policy, in-memory store and
@@ -74,14 +77,21 @@ core = ["dep:reins-core"]
 # and replay. Brings in an HTTP client (reqwest with rustls).
 models = ["dep:reins-models"]
 # Repository tools: local and disposable workspaces, file tools, controlled execution, checks and
-# verified diffs. Unix-first (process groups, an optional `unshare` sandbox).
-tools = ["dep:reins-tools"]
+# verified diffs. Unix-first (process groups, an optional `unshare` sandbox). With `coding`, also
+# `reins::coding::{CodingAgent, ReviewAgent}` over these tools.
+tools = ["dep:reins-tools", "reins-coding?/tools"]
+# The default coding loop, the read-only reviewer, the repository context builder and the
+# verification presets, built on the public API of `core` alone. Together with `tools` it also
+# brings the `CodingAgent`/`ReviewAgent` conveniences over the repository tools; without `tools`
+# it does not depend on `reins-tools`.
+coding = ["dep:reins-coding"]
 
 [dependencies]
 reins-protocol = { workspace = true, optional = true }
 reins-core = { workspace = true, optional = true }
 reins-models = { workspace = true, optional = true }
 reins-tools = { workspace = true, optional = true }
+reins-coding = { workspace = true, optional = true }
 
 [lints]
 workspace = true

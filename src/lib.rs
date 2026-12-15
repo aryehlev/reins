@@ -10,9 +10,11 @@
 //! | [`core`] | `reins-core` | `core` (default) | The engine: the host API, run semantics, policy and approvals, durability and recovery, the extension traits, the script controller and the `Agent` convenience layer. |
 //! | [`models`] | `reins-models` | `models` (default) | Live model adapters: Anthropic Messages and OpenAI-compatible chat completions, a router that binds roles to providers, recording and replay. |
 //! | [`tools`] | `reins-tools` | `tools` (default) | Repository tools: local and disposable workspaces, file tools, controlled execution, git tools, checks and verified diffs. |
+//! | [`coding`] | `reins-coding` | `coding` (default) | The default coding loop (repair), the read-only reviewer, a repository context builder and verification presets, built on the public API of `core` alone; with `tools` as well, `CodingAgent` and `ReviewAgent` over the repository tools. |
 //!
 //! Without default features nothing is re-exported; `default-features = false, features =
-//! ["core"]` keeps the engine without the HTTP client and the repository tools.
+//! ["core"]` keeps the engine without the HTTP client and the repository tools, and `features =
+//! ["coding"]` the loop and the reviewer without the repository tools.
 //!
 //! The protocol itself is specified, independently of any language, in `protocol/README.md` of
 //! the repository.
@@ -32,3 +34,7 @@ pub use reins_models as models;
 #[cfg(feature = "tools")]
 #[doc(inline)]
 pub use reins_tools as tools;
+
+#[cfg(feature = "coding")]
+#[doc(inline)]
+pub use reins_coding as coding;

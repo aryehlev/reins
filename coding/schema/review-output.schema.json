@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/coding/v1/schema/review-output.schema.json",
+  "title": "Output of the read-only reviewer: structured findings",
+  "description": "The `output` of the `finish` action of `coding.review`. `findings` hold locations the reviewer checked against the workspace (the file exists and the lines are within it); `unverified` holds findings whose locations stayed invalid after the correction rounds, or when the review could not go on to correct them. `$defs/Submission` is the input schema of the pseudo-tool review.submit. Line numbers are at most 2^53 - 1, the largest integer every JSON implementation reads exactly, and the reviewer writes them as integers (a submitted 12.0 becomes 12).",
+  "type": "object",
+  "properties": {
+    "summary": {
+      "description": "The reviewer's overall assessment.",
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/Finding"}
+    },
+    "unverified": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/Unverified"}
+    }
+  },
+  "required": ["summary", "findings", "unverified"],
+  "additionalProperties": false,
+  "$defs": {
+    "Severity": {
+      "enum": ["critical", "major", "minor", "info"]
+    },
+    "Finding": {
+      "description": "One finding with its location in the workspace.",
+      "type": "object",
+      "properties": {
+        "path": {"description": "Workspace-relative path with / separators.", "type": "string", "minLength": 1},
+        "line": {"description": "First line, 1-based.", "type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "end_line": {"description": "Last line, 1-based, not before line.", "type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "severity": {"$ref": "#/$defs/Severity"},
+        "title": {"description": "One line.", "type": "string", "minLength": 1},
+        "detail": {"description": "What is wrong and why.", "type": "string"},
+        "suggestion": {"description": "How to fix it.", "type": "string"}
+      },
+      "required": ["path", "line", "severity", "title", "detail"],
+      "additionalProperties": false
+    },
+    "Unverified": {
+      "description": "A finding whose location could not be verified, with the reason.",
+      "type": "object",
+      "properties": {
+        "path": {"type": "string", "minLength": 1},
+        "line": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "end_line": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+        "severity": {"$ref": "#/$defs/Severity"},
+        "title": {"type": "string", "minLength": 1},
+        "detail": {"type": "string"},
+        "suggestion": {"type": "string"},
+        "problem": {"description": "Why the location is invalid.", "type": "string"}
+      },
+      "required": ["path", "line", "severity", "title", "detail", "problem"],
+      "additionalProperties": false
+    },
+    "Submission": {
+      "description": "Arguments of review.submit.",
+      "type": "object",
+      "properties": {
+        "summary": {"description": "The overall assessment.", "type": "string"},
+        "findings": {
+          "description": "Every finding, with its location. An empty list means nothing was found.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/Finding"}
+        }
+      },
+      "required": ["summary", "findings"],
+      "additionalProperties": false
+    }
+  }
+}

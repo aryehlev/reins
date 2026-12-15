@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/coding/v1/schema/repair-options.schema.json",
+  "title": "Options of the default coding loop (coding.repair)",
+  "description": "`config.controller.options` of the built-in controller `coding.repair`, and what `Repair::from_options` reads. Every member is optional.",
+  "type": "object",
+  "properties": {
+    "model": {
+      "description": "Model role the loop asks. Default `coder`.",
+      "$ref": "#/$defs/Name"
+    },
+    "system": {
+      "description": "Replaces the default system prompt.",
+      "type": "string"
+    },
+    "instructions": {
+      "description": "Text appended to the system prompt, after a blank line.",
+      "type": "string"
+    },
+    "tools": {
+      "description": "Names of the tools offered to the model. Each must have a known specification. Default: workspace.read, workspace.list, workspace.search, workspace.apply_patch, check and check.list, as far as they are known.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/Name"},
+      "uniqueItems": true
+    },
+    "checks": {
+      "description": "Evidence the loop produces after each attempt. A name `n` runs the tool `n` with `{}` when a tool of that name (other than `check`) is known, otherwise the tool `check` with `{\"name\": n}`. The object form names the tool and its arguments. A check passes when the call succeeds and its evidence named `evidence` has `passed` true.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/Check"}
+    },
+    "baseline": {
+      "description": "Run the checks once before the first model call and show the failing output in the first message. Default: true when there are checks.",
+      "type": "boolean"
+    },
+    "max_repairs": {
+      "description": "Repair attempts after the first attempt. Default 2.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "max_turns": {
+      "description": "Model turns per attempt. Default 30.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "max_tool_result_bytes": {
+      "description": "Size cap of one tool result when it enters the history: the head and the tail are kept, with a marker in between. Default 16384. At most 1 MiB, and `max_history_bytes` at most 6 MiB, so that the chat request (the history, sent to a model a host or a worker may serve over a pipe) and twice the history (the loop's state) plus one result stay within the protocol's 16 MiB line limit.",
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 1048576
+    },
+    "max_history_bytes": {
+      "description": "Size cap of the conversation. When it is passed the attempt ends; a repair attempt then starts a fresh conversation from a recap. The first message of a conversation takes at most half of it. Default 524288; at most 6 MiB (see max_tool_result_bytes).",
+      "type": "integer",
+      "minimum": 4096,
+      "maximum": 6291456
+    },
+    "max_tokens": {
+      "description": "`max_tokens` of every model call. Default 16000.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "model_options": {
+      "description": "Sent as `options` of every chat request, one member per provider, for example {\"anthropic\": {\"output_config\": {\"effort\": \"high\"}}}.",
+      "type": "object",
+      "additionalProperties": {"type": "object"}
+    },
+    "max_denials": {
+      "description": "Denied tool calls after which the loop stops with `blocked` (data.reason `denied`). Default 2.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Name": {
+      "description": "A protocol name: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+    },
+    "Check": {
+      "description": "An evidence name, or the explicit form {evidence, tool, args}.",
+      "anyOf": [
+        {"$ref": "#/$defs/Name"},
+        {
+          "type": "object",
+          "properties": {
+            "evidence": {
+              "description": "Name of the evidence the call must return with passed true.",
+              "$ref": "#/$defs/Name"
+            },
+            "tool": {
+              "description": "The tool to call.",
+              "$ref": "#/$defs/Name"
+            },
+            "args": {
+              "description": "Its arguments. Default {}.",
+              "type": "object"
+            }
+          },
+          "required": ["evidence", "tool"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

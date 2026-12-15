@@ -19,11 +19,13 @@ tools, policies) do the work.
 ## Status
 
 This repository is being built in steps. **Today it contains the protocol, its Rust types, the engine as a
-Rust library with an in-memory store, live model adapters, repository tools, and an in-memory Python
-prototype.** There is no durable store, runtime binary, default coding loop or language binding yet, so the
-engine runs only inside a Rust program and loses its runs when that program exits. The `reins` crate at the
-root re-exports the Rust crates as `reins::protocol`, `reins::core`, `reins::models` and `reins::tools`, each
-behind a default feature of the same name.
+Rust library with an in-memory store, live model adapters, repository tools, the default coding loop and a
+read-only reviewer, and an in-memory Python prototype.** There is no durable store, runtime binary or language
+binding yet, so the engine runs only inside a Rust program and loses its runs when that program exits. The
+`reins` crate at the root re-exports the Rust crates as `reins::protocol`, `reins::core`, `reins::models`,
+`reins::tools` and `reins::coding`, each behind a default feature of the same name (`coding` without
+`tools` keeps the loop and the reviewer but leaves out `CodingAgent` and `ReviewAgent`, which use the
+repository tools).
 The prototype in `examples/harness_demo` runs one small repair workflow against fixed model responses, so the
 contracts are exercised end to end before the engine is built on them.
 
@@ -40,12 +42,13 @@ contracts are exercised end to end before the engine is built on them.
 | Live model adapters: Anthropic Messages, OpenAI-compatible chat completions, role router, recording and replay (`reins-models`) | [`adapters/models/`](adapters/models) | Available: streaming deltas, retries with backoff, deadlines, cancellation, credentials from the environment only (never in errors, deltas or outputs), redirects refused, Anthropic prices. Tested against a local mock server; live smoke tests are opt-in. Text and tool calls only: images and documents are not part of the canonical request yet. |
 | Workspaces, file tools, controlled execution, git tools, checks and verified diffs (`reins-tools`) | [`adapters/tools/`](adapters/tools) | Available: local and disposable directory workspaces with content-addressed revisions, path confinement that follows symbolic links, an executor with a scrubbed environment and process-group kill, an optional Linux sandbox (`unshare`), check profiles, verified diffs a host applies itself. Tested on Linux; Windows is not supported. |
 | SQLite store, MCP client | `adapters/sqlite/`, `adapters/mcp/` | Planned |
-| Default coding loop and read-only reviewer (`reins-coding`) | `coding/` | Planned |
+| Default coding loop and read-only reviewer (`reins-coding`) | [`coding/`](coding) | Available: the repair loop (checks after each attempt, repair attempts with the failing output, append-only history with a recap at the size cap, the verification gate) and the reviewer (structured findings whose locations are checked against the workspace) as ordinary controllers built on the public API only; a repository-context builder; `CodingAgent`/`ReviewAgent` over `reins-tools` (feature `tools`). Tested offline with scripted models and against local mock servers of both model APIs; the live smoke test is opt-in. Gaps in the public API it had to work around are listed in [`docs/missing-primitives.md`](docs/missing-primitives.md). |
 | Runtime process: JSON Lines over pipes, worker supervisor, HTTP endpoint (`reins-runtime`) | `runtime/` | Planned |
 | Go, Python and TypeScript bindings | `bindings/` | Planned |
 | In-memory Python prototype with Python, TypeScript, Perl and jq controller workers | [`examples/harness_demo/`](examples/harness_demo) | Available (prototype) |
 | Other examples (migration harness, reviewer, raw protocol) | `examples/` | Planned |
 | Conformance suite for bindings and workers | `conformance/` | Planned |
+| Missing public primitives found by building on the public API | [`docs/missing-primitives.md`](docs/missing-primitives.md) | Available (grows with each step) |
 | Guides, capability matrix, benchmarks | `docs/` | Planned |
 
 The protocol was written first so that every later part, in any language, is built against one fixed
@@ -108,14 +111,15 @@ adapters/models/          reins-models: live model adapters, router, recording a
 adapters/tools/           reins-tools: workspaces, file tools, controlled execution, checks, verified diffs
 adapters/sqlite/          (planned) reins-sqlite: durable store
 adapters/mcp/             (planned) reins-mcp: MCP tools as Reins tools
-coding/                   (planned) reins-coding: default coding loop and reviewer, built on the public API only
+coding/                   reins-coding: default coding loop and read-only reviewer, built on the public API only
 runtime/                  (planned) reins-runtime: the machine-facing runtime process
 bindings/go/              (planned) Go package
 bindings/python/          (planned) Python package
 bindings/typescript/      (planned) TypeScript package
 examples/                 (planned) demo harnesses and raw-protocol workers
 conformance/              (planned) compatibility suite every binding and worker must pass
-docs/                     (planned) guides, missing-primitives list, transport and capability matrix
+docs/                     missing-primitives.md: gaps in the public API; (planned) guides, transport and
+                          capability matrix
 ```
 
 ## Checking the protocol

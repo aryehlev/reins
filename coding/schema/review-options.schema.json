@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/coding/v1/schema/review-options.schema.json",
+  "title": "Options of the read-only reviewer (coding.review)",
+  "description": "`config.controller.options` of the built-in controller `coding.review`, and what `Review::from_options` reads. Every member is optional.",
+  "type": "object",
+  "properties": {
+    "model": {
+      "description": "Model role the reviewer asks. Default `reviewer`.",
+      "$ref": "#/$defs/Name"
+    },
+    "system": {
+      "description": "Replaces the default system prompt.",
+      "type": "string"
+    },
+    "instructions": {
+      "description": "Text appended to the system prompt, after a blank line.",
+      "type": "string"
+    },
+    "tools": {
+      "description": "Names of the tools offered to the model, besides the pseudo-tool review.submit. Each must have a known specification whose effects are fs.read only (or within allow_effects). Default: workspace.read, workspace.list, workspace.search and workspace.diff, as far as they are known.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/Name"},
+      "uniqueItems": true
+    },
+    "allow_effects": {
+      "description": "Effect classes besides fs.read that offered tools may declare. Unsafe for a reviewer that is meant to be read-only: the grants and the policy of the run then decide alone. Default [].",
+      "type": "array",
+      "items": {"enum": ["fs.read", "fs.write", "exec", "net", "model"]},
+      "uniqueItems": true
+    },
+    "max_turns": {
+      "description": "Model turns in all. Default 30.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000
+    },
+    "max_tool_result_bytes": {
+      "description": "Size cap of one tool result (and of the change text) when it enters the history. Default 16384. At most 1 MiB, and `max_history_bytes` at most 6 MiB, so that the chat request and twice the history (the reviewer's state) plus one result stay within the protocol's 16 MiB line limit.",
+      "type": "integer",
+      "minimum": 256,
+      "maximum": 1048576
+    },
+    "max_history_bytes": {
+      "description": "Size cap of the conversation; the review stops when it is passed (see the reviewer's documentation). The first message takes at most half of it. Default 524288; at most 6 MiB (see max_tool_result_bytes).",
+      "type": "integer",
+      "minimum": 4096,
+      "maximum": 6291456
+    },
+    "max_tokens": {
+      "description": "`max_tokens` of every model call. Default 16000.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "model_options": {
+      "description": "Sent as `options` of every chat request, one member per provider.",
+      "type": "object",
+      "additionalProperties": {"type": "object"}
+    },
+    "max_corrections": {
+      "description": "Rounds in which findings with invalid locations are sent back to the model. Findings still invalid afterwards are reported as unverified. Default 2.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Name": {
+      "description": "A protocol name: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+    }
+  }
+}

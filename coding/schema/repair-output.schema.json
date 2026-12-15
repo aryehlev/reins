@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/coding/v1/schema/repair-output.schema.json",
+  "title": "Output of the default coding loop",
+  "description": "The `output` of the `finish` action of `coding.repair`. The verified diff and the bound evidence are in the run's result (`diffs`, `evidence`), not here.",
+  "type": "object",
+  "properties": {
+    "summary": {
+      "description": "The model's last text: its summary of the change. Empty when it wrote none.",
+      "type": "string"
+    },
+    "checks": {
+      "description": "The checks of the last sweep, which all passed. Empty when no checks are configured.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {"description": "Evidence name.", "type": "string", "minLength": 1},
+          "passed": {"type": "boolean"},
+          "summary": {"description": "One line for people.", "type": "string"}
+        },
+        "required": ["name", "passed", "summary"],
+        "additionalProperties": false
+      }
+    },
+    "attempts": {
+      "description": "Attempts used, the first one included.",
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "required": ["summary", "checks", "attempts"],
+  "additionalProperties": false
+}

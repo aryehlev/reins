@@ -1,0 +1,70 @@
+[package]
+name = "reins-coding"
+description = "The Reins default coding loop and read-only reviewer, built on the public API of reins-core: repair loop, reviewer, repository context and verification presets."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["tools"]
+# `CodingAgent`, `ReviewAgent` and `Verify::detected_tests`: conveniences over the repository
+# tools of reins-tools (directory workspaces, the toolbox, check profiles, verified diffs).
+tools = ["dep:reins-tools"]
+
+[dependencies]
+reins-protocol = { workspace = true }
+reins-core = { workspace = true }
+reins-tools = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+# Only for the conveniences: the directory walk of `Verify::detected_tests` runs on a blocking
+# thread. The loop and the reviewer themselves are pure decide functions and await nothing.
+tokio = { workspace = true }
+
+[dev-dependencies]
+reins-models = { workspace = true }
+reins-tools = { workspace = true }
+# Temporary repositories and state directories for the tests.
+tempfile = "3.10"
+# The mock HTTP server of `tests/replace.rs` listens on 127.0.0.1 with tokio's TCP listener.
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+# The tests that use the agents (`CodingAgent`, `ReviewAgent`, `Verify::detected_tests`) need the
+# feature `tools`; without it (`--no-default-features`) the loop and reviewer tests still run.
+[[test]]
+name = "adversarial"
+required-features = ["tools"]
+
+[[test]]
+name = "adversarial_review"
+required-features = ["tools"]
+
+[[test]]
+name = "context"
+required-features = ["tools"]
+
+[[test]]
+name = "exit"
+required-features = ["tools"]
+
+[[test]]
+name = "live"
+required-features = ["tools"]
+
+[[test]]
+name = "replace"
+required-features = ["tools"]
+
+[[test]]
+name = "review"
+required-features = ["tools"]
+
+[lints]
+workspace = true
