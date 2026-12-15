@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core"]
+members = ["protocol", "core", "adapters/models", "adapters/tools"]
 
 [workspace.package]
 version = "0.1.0"

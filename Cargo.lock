@@ -521,6 +521,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "reins-models"
+version = "0.1.0"
+dependencies = [
+ "reins-core",
+ "reins-protocol",
+]
+
+[[package]]
 name = "reins-protocol"
 version = "0.1.0"
 dependencies = [
@@ -528,6 +536,14 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "reins-tools"
+version = "0.1.0"
+dependencies = [
+ "reins-core",
+ "reins-protocol",
 ]
 
 [[package]]
