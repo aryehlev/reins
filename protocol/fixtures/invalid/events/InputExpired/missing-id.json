@@ -1,0 +1,5 @@
+{
+  "type": "input.expired",
+  "run": "run_42",
+  "seq": 10
+}

@@ -1,0 +1,5 @@
+{
+  "type": "x_acme.audit",
+  "run": "run_42",
+  "seq": 21
+}

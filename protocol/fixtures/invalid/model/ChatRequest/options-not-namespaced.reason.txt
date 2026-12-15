@@ -1,0 +1,1 @@
+A provider option sits directly under options instead of under options.<provider>.

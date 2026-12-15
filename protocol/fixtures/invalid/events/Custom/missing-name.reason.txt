@@ -1,0 +1,1 @@
+A custom event has no name.

@@ -1,0 +1,11 @@
+{
+  "id": "ws_2",
+  "kind": "disposable",
+  "root": "/var/tmp/reins/ws_2",
+  "revision": "rev_5",
+  "grants": [
+    "fs.read",
+    "fs.write",
+    "exec"
+  ]
+}

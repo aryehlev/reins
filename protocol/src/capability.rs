@@ -1,0 +1,389 @@
+//! Protocol capabilities: what two peers negotiate in `hello`, and the checks that keep a
+//! message inside the negotiated set (specification sections 3.2 and 3.3).
+//!
+//! The negotiated set of a connection is `base ∪ (request ∩ reply)`, where base is `model`,
+//! `tool`, `finish` and `fail`. [`CapabilitySet::negotiate`] computes it;
+//! [`CapabilitySet::check_action`] and its siblings report what falls outside it with the error
+//! the specification prescribes: `unsupported_action` for an action type, `unsupported_capability`
+//! for a gated member or event type.
+
+use std::fmt;
+
+use serde_json::Value;
+
+use crate::common::{string_enum, ActionType, Capabilities, ProtocolRange};
+use crate::controller::{Action, ControllerEvent, DecideReply, DecideRequest};
+use crate::error::ErrorObject;
+use crate::ident::CapabilityName;
+
+string_enum! {
+    /// A protocol capability of version 1.
+    ///
+    /// Not to be confused with an adapter capability such as `tool:parity`
+    /// ([`AdapterCapability`](crate::common::AdapterCapability)).
+    Capability, kind = "protocol capability" {
+        /// Base. Action `model`; event `model`.
+        Model = "model",
+        /// Base. Action `tool`; event `tool`.
+        Tool = "tool",
+        /// Base. Action `finish`.
+        Finish = "finish",
+        /// Base. Action `fail`.
+        Fail = "fail",
+        /// Action `input`; event `input`.
+        Input = "input",
+        /// Action `checkpoint`; event `checkpoint`.
+        Checkpoint = "checkpoint",
+        /// Member `signals` of the decide request.
+        Signal = "signal",
+        /// Member `emit` of the decide reply.
+        Emit = "emit",
+        /// Actions `spawn` and `join`; events `spawn` and `join`.
+        Children = "children",
+        /// Event `finish`, which reports a `finish` that the verification gate rejected.
+        Verify = "verify",
+        /// Member `workspace` of the `tool` and `finish` actions.
+        Workspaces = "workspaces",
+        /// Member `budget` of the decide request.
+        Budget = "budget",
+    }
+}
+
+impl Capability {
+    /// The base capabilities. They are always negotiated, whether a peer lists them or not.
+    pub const BASE: &'static [Capability] =
+        &[Capability::Model, Capability::Tool, Capability::Finish, Capability::Fail];
+
+    /// Whether the capability belongs to the base set.
+    pub const fn is_base(self) -> bool {
+        matches!(self, Capability::Model | Capability::Tool | Capability::Finish | Capability::Fail)
+    }
+
+    /// The capability an action type requires.
+    pub const fn for_action(action_type: ActionType) -> Capability {
+        match action_type {
+            ActionType::Model => Capability::Model,
+            ActionType::Tool => Capability::Tool,
+            ActionType::Finish => Capability::Finish,
+            ActionType::Fail => Capability::Fail,
+            ActionType::Input => Capability::Input,
+            ActionType::Checkpoint => Capability::Checkpoint,
+            ActionType::Spawn | ActionType::Join => Capability::Children,
+        }
+    }
+
+    /// The capability a controller event type requires. `start` requires none, and so does a
+    /// type version 1 does not define (the schema reports that one).
+    pub fn for_event(event_type: &str) -> Option<Capability> {
+        match event_type {
+            "model" => Some(Capability::Model),
+            "tool" => Some(Capability::Tool),
+            "input" => Some(Capability::Input),
+            "checkpoint" => Some(Capability::Checkpoint),
+            "spawn" | "join" => Some(Capability::Children),
+            "finish" => Some(Capability::Verify),
+            _ => None,
+        }
+    }
+
+    /// The capability as the name a peer lists in `hello`.
+    pub fn name(self) -> CapabilityName {
+        CapabilityName::new(self.as_str()).expect("the names of version 1 capabilities are valid capability names")
+    }
+
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+impl From<Capability> for CapabilityName {
+    fn from(capability: Capability) -> CapabilityName {
+        capability.name()
+    }
+}
+
+const BASE_BITS: u16 =
+    Capability::Model.bit() | Capability::Tool.bit() | Capability::Finish.bit() | Capability::Fail.bit();
+
+/// A negotiated capability set: the base capabilities plus any of the optional ones.
+///
+/// The base capabilities are members of every set, so a set cannot describe a connection that
+/// lacks `model`, `tool`, `finish` or `fail`. Capability names version 1 does not define are not
+/// representable: negotiation ignores them, as the specification requires.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CapabilitySet(u16);
+
+impl CapabilitySet {
+    /// The base set: `model`, `tool`, `finish`, `fail`. It is the set of a connection without a
+    /// handshake (section 3.4).
+    pub const fn base() -> Self {
+        CapabilitySet(BASE_BITS)
+    }
+
+    /// Every capability of version 1. A controller built into the runtime supports this set.
+    pub fn all() -> Self {
+        Capability::ALL.iter().copied().collect()
+    }
+
+    /// The set a peer supports, from the names it lists. Names version 1 does not define are
+    /// ignored; the base capabilities are added.
+    pub fn from_names<I>(names: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        names
+            .into_iter()
+            .filter_map(|name| Capability::from_wire(name.as_ref()))
+            .collect()
+    }
+
+    /// The negotiated set of a connection: `base ∪ (request ∩ reply)`, where `request` and
+    /// `reply` are the `capabilities` members of the `hello` request and of its reply.
+    pub fn negotiate<A, B>(request: &[A], reply: &[B]) -> Self
+    where
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
+        Self::from_names(request).intersection(Self::from_names(reply))
+    }
+
+    /// The capabilities in both sets. The base capabilities are in every set, so they stay.
+    #[must_use]
+    pub const fn intersection(self, other: CapabilitySet) -> CapabilitySet {
+        CapabilitySet(self.0 & other.0)
+    }
+
+    /// The set with one more capability.
+    #[must_use]
+    pub const fn with(self, capability: Capability) -> CapabilitySet {
+        CapabilitySet(self.0 | capability.bit())
+    }
+
+    /// Whether the capability was negotiated.
+    pub const fn contains(self, capability: Capability) -> bool {
+        self.0 & capability.bit() != 0
+    }
+
+    /// The capabilities of the set, in the order of the specification.
+    pub fn iter(self) -> impl Iterator<Item = Capability> {
+        Capability::ALL.iter().copied().filter(move |capability| self.contains(*capability))
+    }
+
+    /// The set as a peer lists it in `hello`.
+    pub fn to_names(self) -> Capabilities {
+        self.iter().map(Capability::name).collect()
+    }
+
+    fn require(self, capability: Capability, what: &str) -> Result<(), ErrorObject> {
+        if self.contains(capability) {
+            Ok(())
+        } else {
+            Err(ErrorObject::unsupported_capability(capability.as_str(), what))
+        }
+    }
+
+    /// Check that the action is allowed under this set.
+    ///
+    /// The action type is examined first: a type that requires a capability outside the set is
+    /// `unsupported_action` with `data.type`. Then the gated member: `workspace` without the
+    /// capability `workspaces` is `unsupported_capability` with `data.capability`.
+    pub fn check_action(self, action: &Action) -> Result<(), ErrorObject> {
+        let action_type = action.action_type();
+        if !self.contains(Capability::for_action(action_type)) {
+            return Err(ErrorObject::unsupported_action(&Value::from(action_type.as_str())));
+        }
+        if action.workspace().is_some() {
+            self.require(Capability::Workspaces, "the member `workspace` of an action")?;
+        }
+        Ok(())
+    }
+
+    /// Check that a decide reply stays inside this set: its action
+    /// ([`check_action`](Self::check_action)), then the member `emit`.
+    pub fn check_decide_reply(self, reply: &DecideReply) -> Result<(), ErrorObject> {
+        let action_type = reply.action.action_type();
+        if !self.contains(Capability::for_action(action_type)) {
+            return Err(ErrorObject::unsupported_action(&Value::from(action_type.as_str())));
+        }
+        if reply.emit.is_some() {
+            self.require(Capability::Emit, "the member `emit` of a decide reply")?;
+        }
+        self.check_action(&reply.action)
+    }
+
+    /// The check of [`check_decide_reply`](Self::check_decide_reply) on a reply that has not been
+    /// validated yet, which is the order section 2.7 prescribes: capability checks come before
+    /// the schema.
+    ///
+    /// An action whose `type` is present but is not a string version 1 defines is
+    /// `unsupported_action`. A reply without an `action` object, or an action without `type`, is
+    /// not a capability problem: this check passes and the schema reports it as
+    /// `invalid_message`.
+    pub fn check_decide_reply_value(self, reply: &Value) -> Result<(), ErrorObject> {
+        let action = reply.get("action").and_then(Value::as_object);
+        if let Some(found) = action.and_then(|action| action.get("type")) {
+            let known = found.as_str().and_then(ActionType::from_wire);
+            match known {
+                Some(action_type) if self.contains(Capability::for_action(action_type)) => {}
+                _ => return Err(ErrorObject::unsupported_action(found)),
+            }
+        }
+        if reply.get("emit").is_some() {
+            self.require(Capability::Emit, "the member `emit` of a decide reply")?;
+        }
+        if action.is_some_and(|action| action.contains_key("workspace")) {
+            self.require(Capability::Workspaces, "the member `workspace` of an action")?;
+        }
+        Ok(())
+    }
+
+    /// Check that a controller event type may be sent under this set. A type that requires a
+    /// capability outside the set is `unsupported_capability` with `data.capability`.
+    pub fn check_event_type(self, event_type: &str) -> Result<(), ErrorObject> {
+        match Capability::for_event(event_type) {
+            Some(capability) => self.require(capability, &format!("the controller event `{event_type}`")),
+            None => Ok(()),
+        }
+    }
+
+    /// Check that a decide request stays inside this set: the event type, then the members
+    /// `signals` and `budget`. The runtime runs it before it sends a request; a controller can
+    /// run it on what it receives.
+    pub fn check_decide_request(self, request: &DecideRequest) -> Result<(), ErrorObject> {
+        self.check_event(&request.event)?;
+        if request.signals.is_some() {
+            self.require(Capability::Signal, "the member `signals` of a decide request")?;
+        }
+        if request.budget.is_some() {
+            self.require(Capability::Budget, "the member `budget` of a decide request")?;
+        }
+        Ok(())
+    }
+
+    /// The check of [`check_decide_request`](Self::check_decide_request) on a request that has
+    /// not been validated yet. Anything that is not a capability problem passes and is left to
+    /// the schema.
+    pub fn check_decide_request_value(self, request: &Value) -> Result<(), ErrorObject> {
+        let event_type = request.get("event").and_then(|event| event.get("type")).and_then(Value::as_str);
+        if let Some(event_type) = event_type {
+            self.check_event_type(event_type)?;
+        }
+        if request.get("signals").is_some() {
+            self.require(Capability::Signal, "the member `signals` of a decide request")?;
+        }
+        if request.get("budget").is_some() {
+            self.require(Capability::Budget, "the member `budget` of a decide request")?;
+        }
+        Ok(())
+    }
+
+    /// Check that a controller event may be sent under this set.
+    pub fn check_event(self, event: &ControllerEvent) -> Result<(), ErrorObject> {
+        self.check_event_type(event.event_type())
+    }
+}
+
+impl Default for CapabilitySet {
+    /// The base set.
+    fn default() -> Self {
+        Self::base()
+    }
+}
+
+impl FromIterator<Capability> for CapabilitySet {
+    fn from_iter<I: IntoIterator<Item = Capability>>(capabilities: I) -> Self {
+        capabilities.into_iter().fold(Self::base(), Self::with)
+    }
+}
+
+impl Extend<Capability> for CapabilitySet {
+    fn extend<I: IntoIterator<Item = Capability>>(&mut self, capabilities: I) {
+        for capability in capabilities {
+            *self = self.with(capability);
+        }
+    }
+}
+
+impl fmt::Debug for CapabilitySet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_set().entries(self.iter().map(Capability::as_str)).finish()
+    }
+}
+
+/// What the responder of a `hello` selects from the range the other side offers: the highest
+/// version in both ranges.
+///
+/// When the ranges do not overlap the result is the `unsupported_version` error to reply with.
+/// Its `data.supported` is this crate's range and its `data.received` is the lowest version the
+/// sender offered, which is the `v` its request was framed with (section 3.2).
+pub fn select_version(offered: ProtocolRange) -> Result<u32, ErrorObject> {
+    ProtocolRange::SUPPORTED
+        .select(&offered)
+        .ok_or_else(|| ErrorObject::unsupported_version(u64::from(offered.min), ProtocolRange::SUPPORTED))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::error::ErrorCode;
+
+    #[test]
+    fn the_base_set_is_always_present() {
+        let none: [&str; 0] = [];
+        let negotiated = CapabilitySet::negotiate(&none, &none);
+        assert_eq!(negotiated, CapabilitySet::base());
+        for capability in Capability::BASE {
+            assert!(negotiated.contains(*capability));
+            assert!(capability.is_base());
+        }
+        assert_eq!(negotiated.iter().count(), 4);
+        assert_eq!(CapabilitySet::default(), CapabilitySet::base());
+        assert_eq!(format!("{negotiated:?}"), r#"{"model", "tool", "finish", "fail"}"#);
+    }
+
+    #[test]
+    fn negotiation_is_the_intersection_and_ignores_unknown_names() {
+        let request = ["model", "tool", "input", "emit", "children", "tool_streams", "x_acme_tracing"];
+        let reply = ["input", "children", "budget", "tool_streams"];
+        let negotiated = CapabilitySet::negotiate(&request, &reply);
+        let names: Vec<&str> = negotiated.iter().map(Capability::as_str).collect();
+        assert_eq!(names, ["model", "tool", "finish", "fail", "input", "children"]);
+        assert!(!negotiated.contains(Capability::Emit));
+        assert!(!negotiated.contains(Capability::Budget));
+        assert_eq!(negotiated.to_names().len(), 6);
+        assert_eq!(CapabilitySet::all().iter().count(), Capability::ALL.len());
+    }
+
+    #[test]
+    fn every_capability_has_its_own_bit() {
+        let mut seen = 0u16;
+        for capability in Capability::ALL {
+            assert_eq!(seen & capability.bit(), 0);
+            seen |= capability.bit();
+            assert_eq!(capability.name().as_str(), capability.as_str());
+        }
+    }
+
+    #[test]
+    fn raw_and_typed_checks_agree() {
+        let base = CapabilitySet::base();
+        let reply = json!({"v": 1, "id": "r/0", "state": {}, "action": {"type": "input", "prompt": "?"}});
+        let raw = base.check_decide_reply_value(&reply).unwrap_err();
+        let typed = base.check_decide_reply(&serde_json::from_value(reply).unwrap()).unwrap_err();
+        assert_eq!(raw, typed);
+        assert_eq!(raw.code, ErrorCode::UnsupportedAction);
+        assert_eq!(raw.data_member("type"), Some(&json!("input")));
+    }
+
+    #[test]
+    fn version_selection() {
+        assert_eq!(select_version(ProtocolRange { min: 1, max: 3 }).unwrap(), 1);
+        let error = select_version(ProtocolRange { min: 2, max: 3 }).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedVersion);
+        assert_eq!(error.data_member("supported"), Some(&json!({"min": 1, "max": 1})));
+        assert_eq!(error.data_member("received"), Some(&json!(2)));
+    }
+}

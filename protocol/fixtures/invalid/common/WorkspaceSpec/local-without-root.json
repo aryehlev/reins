@@ -1,0 +1,8 @@
+{
+  "kind": "local",
+  "grants": [
+    "fs.read",
+    "fs.write",
+    "exec"
+  ]
+}

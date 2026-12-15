@@ -1,0 +1,10 @@
+{
+  "passed": false,
+  "summary": "1 of 2 tests failed",
+  "data": {
+    "failed": [
+      "test_empty_input"
+    ],
+    "log_ref": "art_31"
+  }
+}

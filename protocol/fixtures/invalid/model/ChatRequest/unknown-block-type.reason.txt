@@ -1,0 +1,1 @@
+image is not a content block type of version 1.

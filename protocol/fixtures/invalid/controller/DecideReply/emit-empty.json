@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "port/5",
+  "state": {
+    "attempt": 1
+  },
+  "action": {
+    "type": "model",
+    "name": "editor",
+    "args": {
+      "package": "parser",
+      "feedback": "byte 17 differs"
+    }
+  },
+  "emit": []
+}

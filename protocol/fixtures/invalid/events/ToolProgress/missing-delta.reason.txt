@@ -1,0 +1,1 @@
+A progress event carries no delta.

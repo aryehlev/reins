@@ -1,0 +1,8 @@
+{
+  "v": 1,
+  "id": "h10",
+  "op": "signal",
+  "params": {
+    "input": "Do not touch the public signature of shout()."
+  }
+}

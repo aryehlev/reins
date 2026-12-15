@@ -1,0 +1,9 @@
+{
+  "type": "workspace.snapshotted",
+  "run": "run_42",
+  "seq": 20,
+  "workspace": "ws_1",
+  "snapshot": {
+    "id": "snap_3"
+  }
+}

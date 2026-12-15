@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_14",
+  "capability": "tool:workspace.apply_patch",
+  "run": "run_42",
+  "args": {
+    "patch_ref": "diff_904",
+    "patch_bytes": 7340032
+  },
+  "deadline_ms": 120000,
+  "effect": "run_42/8",
+  "handles": {
+    "workspace": {
+      "id": "ws_3",
+      "kind": "disposable",
+      "root": "/var/tmp/reins/ws_3",
+      "revision": "rev_40",
+      "grants": [
+        "fs.read",
+        "fs.write"
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+A delta event is not marked ephemeral.

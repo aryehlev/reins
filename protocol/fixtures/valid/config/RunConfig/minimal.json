@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "builtin",
+    "name": "one-pass"
+  }
+}

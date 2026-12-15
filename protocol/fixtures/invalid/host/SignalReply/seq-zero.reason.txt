@@ -1,0 +1,1 @@
+seq is 0; the signal.accepted event has a sequence number of at least 1.

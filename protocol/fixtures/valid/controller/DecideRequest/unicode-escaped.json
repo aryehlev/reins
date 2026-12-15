@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "u/1",
+  "run": "u",
+  "input": {
+    "task": "Greet with \ud83d\ude00 and \ud834\udd1e"
+  },
+  "state": {
+    "note": "e\u0301"
+  },
+  "event": {
+    "type": "model",
+    "name": "coder",
+    "value": {
+      "text": "\u05e9\u05dc\u05d5\u05dd \ud83d\ude00"
+    }
+  }
+}

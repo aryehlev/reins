@@ -1,0 +1,8 @@
+{
+  "type": "input.resolved",
+  "run": "run_42",
+  "seq": 10,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "id": "req_9",
+  "identity": "user:dana"
+}

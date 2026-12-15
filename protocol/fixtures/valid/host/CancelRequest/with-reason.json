@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "h17",
+  "op": "cancel",
+  "params": {
+    "run": "run_42",
+    "reason": "superseded by a newer request"
+  }
+}

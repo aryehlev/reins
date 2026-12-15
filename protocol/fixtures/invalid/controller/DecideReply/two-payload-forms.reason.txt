@@ -1,0 +1,1 @@
+A reply carries a decision and an error; exactly one payload form is allowed.

@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "h23",
+  "result": {
+    "artifact": {
+      "ref": "art_80",
+      "kind": "binary",
+      "bytes": 12,
+      "media_type": "application/octet-stream"
+    },
+    "offset": 0,
+    "next": 12,
+    "eof": true,
+    "encoding": "base64",
+    "content": "AAECAwQFBgcICQoL"
+  }
+}

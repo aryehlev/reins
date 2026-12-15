@@ -1,0 +1,9 @@
+{
+  "v": 2,
+  "id": "h20",
+  "op": "artifact",
+  "params": {
+    "run": "run_42",
+    "ref": "diff_21"
+  }
+}

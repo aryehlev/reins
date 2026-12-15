@@ -1,0 +1,10 @@
+{
+  "type": "step.decided",
+  "run": "run_42",
+  "seq": 14,
+  "revision": 5,
+  "action": {
+    "type": "tool",
+    "name": "workspace.apply_patch"
+  }
+}

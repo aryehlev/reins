@@ -1,0 +1,1 @@
+provides is not a member of the runtime's hello; the worker declares what it provides in its reply.

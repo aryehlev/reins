@@ -1,0 +1,15 @@
+{
+  "type": "model.failed",
+  "run": "run_42",
+  "seq": 5,
+  "call": "call_1",
+  "effect": "run_42/1",
+  "name": "coder",
+  "provider": "anthropic",
+  "error": {
+    "code": "model_failed",
+    "message": "the provider returned HTTP 529",
+    "retryable": true
+  },
+  "fallback": "local"
+}

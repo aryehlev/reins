@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "builtin",
+    "name": "one-pass"
+  },
+  "max_steps": 24
+}

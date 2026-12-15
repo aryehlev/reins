@@ -1,0 +1,8 @@
+{
+  "type": "budget.exceeded",
+  "run": "run_42",
+  "seq": 51,
+  "limit": "max_cost_usd",
+  "max": 5,
+  "used": 5.0212
+}

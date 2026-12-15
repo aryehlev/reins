@@ -1,0 +1,6 @@
+{
+  "type": "run.status",
+  "run": "run_42",
+  "seq": 9,
+  "status": "paused"
+}

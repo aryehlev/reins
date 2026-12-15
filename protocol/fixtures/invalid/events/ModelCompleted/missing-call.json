@@ -1,0 +1,19 @@
+{
+  "type": "model.completed",
+  "run": "run_42",
+  "seq": 5,
+  "effect": "run_42/1",
+  "name": "coder",
+  "provider": "anthropic",
+  "model": "claude-opus-5-5",
+  "usage": {
+    "input_tokens": 312,
+    "output_tokens": 48,
+    "cost_usd": 0.0017
+  },
+  "stop": "end",
+  "value": {
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "duration_ms": 2210
+}

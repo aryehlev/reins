@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "port/6",
+  "state": {
+    "baseline": "art_12"
+  },
+  "action": {
+    "type": "checkpoint",
+    "label": "baseline captured"
+  }
+}

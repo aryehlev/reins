@@ -1,0 +1,9 @@
+{
+  "type": "context.assembled",
+  "run": "run_42",
+  "seq": 3,
+  "effect": "run_42/1",
+  "name": "coder",
+  "items": [],
+  "bytes": 0
+}

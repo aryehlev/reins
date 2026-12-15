@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_2",
+  "capability": "tool:outline",
+  "run": "review",
+  "args": {
+    "path": "src/lib.rs"
+  },
+  "deadline_ms": 120000
+}

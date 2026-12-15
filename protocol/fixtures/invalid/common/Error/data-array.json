@@ -1,0 +1,8 @@
+{
+  "code": "budget_exceeded",
+  "message": "the run used all 24 steps",
+  "retryable": false,
+  "data": [
+    "max_steps"
+  ]
+}

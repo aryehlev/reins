@@ -1,0 +1,6 @@
+{
+  "type": "input.expired",
+  "run": "run_42",
+  "seq": 10.5,
+  "id": "req_9"
+}

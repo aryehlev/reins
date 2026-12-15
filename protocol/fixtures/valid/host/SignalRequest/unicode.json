@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "h12",
+  "op": "signal",
+  "params": {
+    "run": "u",
+    "input": "אל תשנה את החתימה 🛑 — ne change pas la signature, s’il te plaît"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "call_3",
+  "x_trace": "4bf92f35",
+  "error": {
+    "code": "x_corpus_missing",
+    "message": "the baseline corpus has not been captured yet"
+  }
+}

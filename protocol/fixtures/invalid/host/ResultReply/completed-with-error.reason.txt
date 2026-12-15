@@ -1,0 +1,1 @@
+A completed run carries an error; error is present exactly when status is failed.

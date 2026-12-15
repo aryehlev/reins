@@ -1,0 +1,1 @@
+idempotent is required: the runtime must know whether a call may be repeated.

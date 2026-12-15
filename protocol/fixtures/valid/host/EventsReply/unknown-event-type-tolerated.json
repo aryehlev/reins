@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "id": "h5",
+  "result": {
+    "events": [
+      {
+        "type": "workspace.snapshotted",
+        "run": "run_42",
+        "seq": 20,
+        "workspace": "ws_1",
+        "snapshot": {
+          "id": "snap_3"
+        }
+      },
+      {
+        "type": "tool.started",
+        "run": "run_42",
+        "seq": 21,
+        "call": "call_5",
+        "effect": "run_42/5",
+        "tool": "workspace.apply_patch",
+        "args": {
+          "patch_ref": "diff_21"
+        },
+        "workspace": "ws_1",
+        "workspace_revision": "rev_5"
+      }
+    ],
+    "next": 21,
+    "status": "running",
+    "done": false
+  }
+}

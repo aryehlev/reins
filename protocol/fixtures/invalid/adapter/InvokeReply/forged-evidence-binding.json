@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "call_7",
+  "value": {
+    "passed": true,
+    "compared": 128
+  },
+  "evidence": [
+    {
+      "name": "parity",
+      "passed": true,
+      "summary": "128 of 128 outputs match",
+      "data": {
+        "corpus": "art_12"
+      },
+      "revision": "rev_9"
+    }
+  ]
+}

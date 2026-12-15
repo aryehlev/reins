@@ -1,0 +1,1 @@
+A final state is announced by run.completed, run.failed or run.cancelled, not by run.status.

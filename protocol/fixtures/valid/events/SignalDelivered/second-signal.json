@@ -1,0 +1,8 @@
+{
+  "type": "signal.delivered",
+  "run": "run_42",
+  "seq": 15,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "signal": "sig_2",
+  "revision": 5
+}

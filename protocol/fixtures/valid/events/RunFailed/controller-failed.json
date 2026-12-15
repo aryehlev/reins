@@ -1,0 +1,26 @@
+{
+  "type": "run.failed",
+  "run": "run_42",
+  "seq": 6,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "error": {
+    "code": "controller_failed",
+    "message": "the controller's reply was rejected",
+    "data": {
+      "cause": {
+        "code": "unsupported_action",
+        "message": "action type shell is not negotiated",
+        "data": {
+          "type": "shell"
+        }
+      }
+    }
+  },
+  "usage": {
+    "steps": 5,
+    "input_tokens": 1840,
+    "output_tokens": 412,
+    "cost_usd": 0.0123,
+    "elapsed_ms": 9421
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "hello-1",
+  "result": {
+    "protocol": 1,
+    "runtime": {
+      "name": "reins",
+      "version": "0.1.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail"
+    ]
+  }
+}

@@ -1,0 +1,1 @@
+error.code is a number instead of a registered code.

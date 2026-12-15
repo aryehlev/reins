@@ -1,0 +1,10 @@
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "id": "req_8",
+  "tool": "workspace.apply_patch",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21",
+  "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+}

@@ -1,0 +1,29 @@
+{
+  "v": 1,
+  "id": "w3-hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "local-llm",
+      "version": "2024.11"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "one-pass"
+        }
+      ],
+      "models": [
+        {
+          "name": "local"
+        }
+      ]
+    }
+  }
+}

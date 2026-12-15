@@ -1,0 +1,13 @@
+{
+  "type": "tool.progress",
+  "run": "run_42",
+  "seq": 21,
+  "ephemeral": true,
+  "call": "call_7",
+  "tool": "parity",
+  "delta": {
+    "compared": 120,
+    "of": 128
+  },
+  "coalesced": 14
+}

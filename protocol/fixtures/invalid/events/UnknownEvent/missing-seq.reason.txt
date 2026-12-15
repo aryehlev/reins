@@ -1,0 +1,1 @@
+An event of an unknown type still needs seq to keep the cursor consistent.

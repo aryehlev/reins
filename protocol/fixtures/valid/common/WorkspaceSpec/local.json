@@ -1,0 +1,9 @@
+{
+  "kind": "local",
+  "root": "/srv/checkouts/parser",
+  "grants": [
+    "fs.read",
+    "fs.write",
+    "exec"
+  ]
+}

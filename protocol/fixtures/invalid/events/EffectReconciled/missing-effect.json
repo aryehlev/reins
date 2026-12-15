@@ -1,0 +1,7 @@
+{
+  "type": "effect.reconciled",
+  "run": "run_42",
+  "seq": 23,
+  "tool": "workspace.apply_patch",
+  "outcome": "applied"
+}

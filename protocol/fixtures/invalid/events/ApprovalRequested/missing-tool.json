@@ -1,0 +1,8 @@
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "id": "req_8",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21"
+}

@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "h2",
+  "op": "start",
+  "params": {
+    "task": {},
+    "config": {
+      "version": 1,
+      "controller": {
+        "kind": "builtin",
+        "name": "one-pass"
+      }
+    }
+  }
+}

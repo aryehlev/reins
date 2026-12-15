@@ -1,0 +1,1 @@
+A handle does not state the revision it was issued at.

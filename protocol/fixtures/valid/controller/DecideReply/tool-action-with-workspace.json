@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "port/5",
+  "state": {
+    "trial": "ws_2"
+  },
+  "action": {
+    "type": "tool",
+    "name": "parity",
+    "args": {
+      "package": "parser",
+      "baseline": "art_12"
+    },
+    "workspace": "ws_2"
+  }
+}

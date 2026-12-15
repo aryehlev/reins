@@ -1,0 +1,3120 @@
+# Reins protocol, version 1
+
+This document is the normative specification of the Reins wire protocol. Together with the JSON Schemas in
+[`schema/`](schema) it is sufficient to implement a controller worker, a tool worker or a host in any language that
+can read and write JSON. No Reins package is needed.
+
+Reins is a headless SDK for building coding harnesses. A *host* application starts a task, a *controller* decides
+what happens next, and *adapters* (models, tools, policies) do the work. The *runtime* sits in the middle: it owns
+state, permissions, budgets, durability and the event log. The protocol has three contracts.
+
+| Contract | Between | Purpose | Schema |
+|---|---|---|---|
+| 1 | host and runtime | Start, observe, steer and resume runs | [`host.schema.json`](schema/host.schema.json), [`events.schema.json`](schema/events.schema.json), [`config.schema.json`](schema/config.schema.json) |
+| 2 | runtime and controller | `decide(input, state, event) → (next_state, action)` | [`controller.schema.json`](schema/controller.schema.json) |
+| 3 | runtime and adapter | Invoke a named capability with a call ID, arguments, a deadline and scoped handles | [`adapter.schema.json`](schema/adapter.schema.json), [`model.schema.json`](schema/model.schema.json) |
+
+Types used by more than one contract are defined once, in [`common.schema.json`](schema/common.schema.json).
+Version rules are in [`VERSIONING.md`](VERSIONING.md).
+
+## Contents
+
+1. [Conventions](#1-conventions)
+2. [Framing](#2-framing)
+3. [Versions and capabilities](#3-versions-and-capabilities)
+4. [Errors](#4-errors)
+5. [Shared data types](#5-shared-data-types)
+6. [Contract 2: runtime and controller](#6-contract-2-runtime-and-controller)
+7. [Contract 3: runtime and adapter](#7-contract-3-runtime-and-adapter)
+8. [Contract 1: host and runtime](#8-contract-1-host-and-runtime)
+9. [Run configuration](#9-run-configuration)
+10. [Execution semantics](#10-execution-semantics)
+11. [HTTP mapping and remote workers](#11-http-mapping-and-remote-workers)
+12. [Security rules](#12-security-rules)
+13. [Implementing a worker from this document](#13-implementing-a-worker-from-this-document)
+14. [Schemas, fixtures and validation](#14-schemas-fixtures-and-validation)
+15. [Decisions recorded by this specification](#15-decisions-recorded-by-this-specification)
+
+## 1. Conventions
+
+The key words MUST, MUST NOT, REQUIRED, SHALL, SHALL NOT, SHOULD, SHOULD NOT, RECOMMENDED, MAY and OPTIONAL are to
+be interpreted as described in [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119) and
+[RFC 8174](https://www.rfc-editor.org/rfc/rfc8174) when, and only when, they appear in capitals.
+
+The schemas define the shape of every message. This document defines behaviour. If the two disagree about a shape,
+the schema is authoritative and the disagreement is a defect of this document.
+
+Terms used throughout:
+
+| Term | Meaning |
+|---|---|
+| host | The application that embeds Reins. It owns the user experience and all authorization decisions. |
+| runtime | The Reins engine. It may be linked into the host (Rust), run as a private child process, or be reached over HTTP. |
+| controller | The function `decide(input, state, event) → (next_state, action)`. It selects the next action and the stopping condition. |
+| adapter | Something the runtime invokes by name: a tool, a model provider or a policy. |
+| worker | A process, other than the host, that serves controllers or adapters to the runtime. |
+| peer | The other end of a connection. |
+| run | One execution of a task. It has a run ID, a status, a controller state and an ordered event log. |
+| step | One accepted decision of the controller. |
+| revision | The number of decisions accepted so far in a run. It starts at 0. |
+| effect | What an accepted action causes. Each has a stable effect ID. |
+| call | One attempt to invoke an adapter. Each has a call ID. |
+| pending request | An approval request or an input request that waits for the host. Not to be confused with a request *message*. |
+
+Examples in this document that are preceded by a `fixture:` comment are exact copies of files under
+[`fixtures/`](fixtures), and the member tables that are preceded by a `members:` comment list the members of
+the named schema definition. `tools/validate.py` fails when a copy or a table drifts. Most fixture files are
+pretty-printed for reading. On a pipe every message is a single line (section 2.1).
+
+## 2. Framing
+
+### 2.1 Lines
+
+Over process pipes the protocol is [JSON Lines](https://jsonlines.org/).
+
+1. A message is one JSON object ([RFC 8259](https://www.rfc-editor.org/rfc/rfc8259)) serialized on one line.
+2. A sender MUST encode the line as UTF-8 without a byte order mark and MUST terminate it with a single line feed
+   (U+000A). The JSON text MUST NOT contain a raw line feed or carriage return; inside strings they are written
+   `\n` and `\r`.
+3. A receiver MUST split the stream on the byte 0x0A only. It MUST NOT use a line-splitting routine that also
+   splits on U+2028, U+2029, U+0085 or other characters, because those may appear unescaped inside strings.
+   A receiver MUST tolerate a carriage return directly before the line feed.
+4. A sender MUST NOT send empty lines. A receiver SHOULD ignore a line that is empty or holds only JSON whitespace.
+5. A line, including its line feed, MUST NOT be longer than 16 MiB (16 777 216 bytes). A receiver MUST accept
+   lines up to that size. Larger content travels as an artifact reference (section 5.4).
+6. A sender MUST flush after every line.
+7. A sender MUST NOT send an object with two members of the same name. A receiver SHOULD reject such a line as
+   malformed.
+
+A line that is not valid UTF-8, is not a JSON text, is not a JSON object, or exceeds the size limit is
+*malformed*. Section 2.7 says what a receiver does with it. The files under
+[`fixtures/malformed/`](fixtures/malformed) are lines that a receiver MUST NOT accept as a message.
+
+### 2.2 Message classes
+
+Every message carries the member `v` with the protocol major version, which is `1`. There are four classes.
+
+| Class | Has `op` | Has `id` | Payload | Answered |
+|---|---|---|---|---|
+| Request | yes | yes | members defined per `op` | by exactly one reply |
+| Reply | no | yes, the `id` of the request | exactly one payload form, see below | never |
+| Stream item | no | yes, the `id` of the request | `delta` | never |
+| Notification | yes | see below | members defined per `op` | never |
+
+A reply carries exactly one of four payload forms:
+
+| Form | Members | Answers |
+|---|---|---|
+| result | `result` | every host operation, and `hello` in both directions |
+| decision | `state` and `action`, optionally `emit` | `decide` |
+| value | `value`, optionally `evidence` | `invoke` |
+| error | `error` | any request |
+
+Stream items exist only for `invoke`: zero or more may precede the final reply of that request.
+
+Version 1 has three notifications, and only the runtime sends them: `event` and `end` belong to a subscription
+and have no `id`; `cancel` carries the `id` of the in-flight request it asks the receiver to stop. None is answered.
+
+One exception keeps the smallest possible controller simple: a `decide` request MAY omit `op` when it has the
+member `event`. The runtime always sends `"op":"decide"`. A controller worker MUST accept both forms.
+
+A receiver classifies a parsed object as follows.
+
+* The runtime: an object with `op` is a request. An object without `op` is a stream item if it has `delta`, and
+  a reply otherwise.
+* A worker or a host: an object with `op` equal to `event`, `end` or `cancel` is a notification; an object with
+  any other `op` is a request. An object without `op` that has `event` is a `decide` request. For a host, any
+  other object without `op` is a reply to a request the host sent. A worker sends no requests in version 1, so
+  for a worker such an object is invalid and it answers `invalid_message`.
+
+The word `cancel` therefore names two different messages, distinguished by who sends them. Sent by a host to the
+runtime it is the host operation of section 8.8, a request with `params`. Sent by the runtime it is the
+notification of section 7.5, without `params`.
+
+<!-- fixture: fixtures/valid/host/ResumeRequest/minimal.json -->
+```json
+{
+  "v": 1,
+  "id": "r1",
+  "op": "resume",
+  "params": {
+    "run": "run_42"
+  }
+}
+```
+
+<!-- fixture: fixtures/valid/host/ResumeReply/awaiting-approval.json -->
+```json
+{
+  "v": 1,
+  "id": "r1",
+  "result": {
+    "run": "run_42",
+    "status": "awaiting_approval",
+    "seq": 19
+  }
+}
+```
+
+<!-- fixture: fixtures/valid/adapter/InvokeDelta/text.json -->
+```json
+{
+  "v": 1,
+  "id": "call_11",
+  "delta": {
+    "text": "Here is"
+  }
+}
+```
+
+<!-- fixture: fixtures/valid/adapter/CancelNotification/cancel-call.json -->
+```json
+{
+  "v": 1,
+  "op": "cancel",
+  "id": "call_7"
+}
+```
+
+### 2.3 Connections and correlation
+
+A connection is a pair of ordered byte streams, one per direction. Over pipes a worker reads requests on its
+standard input and writes replies on its standard output; a runtime started by a host does the same towards the
+host. Standard error is a diagnostic channel: the peer MAY log it and MUST NOT parse it. A process MUST NOT write
+anything but protocol lines to its standard output. When its input reaches end of file a worker or runtime MUST
+stop accepting work and exit promptly.
+
+`id` correlates a reply and its stream items with a request. Identifiers are scoped per direction of one
+connection: a host's request `"id":"h1"` and a runtime's request `"id":"h1"` on the same pipe are unrelated.
+A sender MUST NOT reuse the `id` of a request on the same connection.
+
+Requests are multiplexed. A sender MAY have several requests in flight, and replies MAY arrive in any order.
+Stream items of one request arrive in the order they were sent and before its final reply. Exactly one reply
+closes a request. Anything that later arrives with that `id` is handled as section 10.7 describes.
+
+### 2.4 Identifiers and names
+
+An identifier is an opaque string of 1 to 200 printable ASCII characters (U+0021 to U+007E; no space, no control
+character). Receivers MUST NOT parse identifiers or derive meaning from them. The different kinds (run, pending
+request, call, effect, signal, subscription, artifact, workspace, workspace revision) are listed in
+[`common.schema.json`](schema/common.schema.json).
+
+One convention is fixed because it makes logs readable: the runtime SHOULD form the `id` of a `decide` request
+as `<run>/<revision>`. Controllers and hosts still MUST treat it as opaque.
+
+A name identifies a controller, tool, model role, model provider, policy, worker, evidence item or custom event.
+Names match `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`. Names and identifiers are ASCII so that they survive every
+log, URL, header and database key unchanged. Content is not restricted in this way (section 2.6).
+
+### 2.5 Strictness, extension members and free-form slots
+
+The schemas are closed: an object MUST NOT contain a member its schema does not define. Three kinds of object
+additionally accept *extension members*, whose names start with `x_`:
+
+1. the top-level object of every message,
+2. every host-facing event object,
+3. the top-level object of the run configuration.
+
+A receiver MUST ignore an extension member it does not understand and MUST NOT fail because of one. A sender MUST
+NOT rely on a peer acting on an extension member. Extension members never carry credentials (section 12).
+Nested objects are closed without exception.
+
+Free-form JSON is permitted only in designated payload slots:
+
+| Slot | JSON type | Where |
+|---|---|---|
+| `input` | any value | task input; signal input; child input |
+| `state` | object | controller state |
+| `args` | object | action arguments; invoke arguments |
+| `value` | any value | results of effects, invoke replies, input responses |
+| `output` | any value | output of `finish` |
+| `data` | object in an error, any value elsewhere | error details; evidence details; custom event payload |
+| `options` | object | configuration options |
+| `delta` | any value | stream items |
+
+The protocol never interprets the content of a free-form slot, with the exceptions stated explicitly in this
+document (`args` are validated against a tool's `input_schema`, for example).
+
+### 2.6 Strings and numbers
+
+Strings are sequences of Unicode scalar values. Every scalar value is legal in a free-form slot, in any Unicode
+plane, including combining marks, right-to-left text and format characters. A sender MAY write characters
+directly as UTF-8 or as JSON escapes; characters outside the Basic Multilingual Plane are escaped as a surrogate
+pair. The two spellings are the same string. A sender MUST NOT emit an unpaired surrogate escape.
+
+Implementations MUST preserve strings exactly: they MUST NOT normalize (NFC, NFD or otherwise), trim, change
+case or reorder them, and they compare strings code point by code point. `"é"` and `"é"` are different
+strings. A stream of text deltas MAY split a user-perceived character between two deltas, but never a code point.
+
+Integers MUST be within ±(2^53 − 1) so that every JSON implementation represents them exactly. Durations are
+integers in milliseconds and end in `_ms`. Points in time are [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339)
+strings and SHOULD be in UTC.
+
+### 2.7 Validation and what to do with bad input
+
+The runtime validates every inbound message against the schemas and never sends a member or a type outside the
+negotiated capability set (section 3). Workers and hosts SHOULD validate inbound messages; at minimum they MUST
+perform the checks of this section that apply to them.
+
+A receiver examines an inbound line in this order and stops at the first failure.
+
+| Step | Check | On failure |
+|---|---|---|
+| 1 | The line is well-formed (section 2.1). | No reply is possible. See below. |
+| 2 | A string `id` can be read, unless the object is an `event` or `end` notification. | No reply is possible. See below. |
+| 3 | `v` is a version the receiver speaks. | `unsupported_version` |
+| 4 | For a request: `op` is known to the receiver. | `unsupported_op` |
+| 5 | For a reply or stream item: `id` belongs to a request that is in flight. | Section 10.7 |
+| 6 | Capability checks (section 3.3): action type, then gated members. | `unsupported_action`, `unsupported_capability` |
+| 7 | The message validates against its schema. | `invalid_message` |
+
+A failure at step 3, 4, 6 or 7 of a *request* is reported with an error reply to that request. A failure of a
+*reply* cannot be answered; the receiver treats the request as failed with that code. For a `decide` reply this
+fails the run (section 6.5); for an `invoke` reply it fails the effect.
+
+A failure at step 1 or 2 is a fault of the connection, because the receiver cannot tell which request the line
+belonged to. The receiver MUST discard the line, MUST NOT act on any part of it, and SHOULD describe the problem
+on its diagnostic channel. In addition the runtime MUST fail every request it has in flight on that connection
+with `invalid_message` and close the connection; a host or worker MAY close the connection. A closed connection
+does not lose runs: their state is in the store (section 10.3).
+
+## 3. Versions and capabilities
+
+### 3.1 The member `v`
+
+`v` is the protocol major version. It changes only when a change is breaking; [`VERSIONING.md`](VERSIONING.md)
+defines what that means. Everything that is added without breaking is a named *protocol capability* that two
+peers negotiate. A receiver that gets a message with a `v` it does not speak MUST answer `unsupported_version`
+(when the message is a request) and MUST NOT process the message.
+
+<!-- fixture: fixtures/valid/common/ErrorReply/unsupported-version.json -->
+```json
+{
+  "v": 1,
+  "id": "hello",
+  "error": {
+    "code": "unsupported_version",
+    "message": "protocol version 2 is not supported",
+    "data": {
+      "received": 2,
+      "supported": {
+        "min": 1,
+        "max": 1
+      }
+    }
+  }
+}
+```
+
+### 3.2 Handshake
+
+The first exchange on a connection is `hello`. It fixes the protocol version and the capability set of the
+connection. Who sends it depends on the contract:
+
+* the host sends `hello` to the runtime (section 8.2);
+* the runtime sends `hello` to a worker (section 7.2), unless the worker is configured with `handshake: false`.
+
+Both sides state the range of versions they speak as `protocol: {min, max}`. The responder selects the highest
+version in both ranges and returns it as `protocol`; if the ranges do not overlap it replies
+`unsupported_version` with `data.supported` set to its own range. Both sides list the protocol capabilities they
+support. The *negotiated capability set* of the connection is
+
+    base ∪ (capabilities of the request ∩ capabilities of the reply)
+
+where base is `model`, `tool`, `finish`, `fail`. The base capabilities are always negotiated, whether a peer
+lists them or not. A peer SHOULD list them anyway. A receiver MUST ignore capability names it does not know;
+this is how a newer peer offers features to an older one.
+
+So that a mismatch can always be reported, the `hello` request is framed with `v` set to the lowest version
+its sender speaks (`protocol.min`). Its reply is framed with the selected version, and an
+`unsupported_version` reply with the highest version the responder speaks. Every later message on the
+connection carries the selected version. With only version 1 in existence all of these are `1`.
+
+### 3.3 Protocol capabilities of version 1
+
+| Capability | Kind | What it permits |
+|---|---|---|
+| `model` | base | Action `model`; event `model`. |
+| `tool` | base | Action `tool`; event `tool`. |
+| `finish` | base | Action `finish`. |
+| `fail` | base | Action `fail`. |
+| `input` | optional | Action `input`; event `input`. |
+| `checkpoint` | optional | Action `checkpoint`; event `checkpoint`. |
+| `signal` | optional | Member `signals` of the decide request. The host operation `signal` requires it of the run's controller. |
+| `emit` | optional | Member `emit` of the decide reply. |
+| `children` | optional | Actions `spawn` and `join`; events `spawn` and `join`. |
+| `verify` | optional | Event `finish`, which reports a `finish` that the verification gate rejected. Without it such a run fails. |
+| `workspaces` | optional | Member `workspace` of the `tool` and `finish` actions. |
+| `budget` | optional | Member `budget` of the decide request. |
+
+The capability set that governs a run is the one negotiated with whoever serves the run's controller: the
+worker's connection, or the host's connection for a host-provided controller. A controller built into the
+runtime supports every capability.
+
+Rules for the runtime:
+
+* It MUST NOT send an event type or a member that requires a capability outside the negotiated set.
+* When a decide reply proposes an action whose `type` is not a string it knows, or requires a capability that
+  was not negotiated, it MUST reject the reply with `unsupported_action` (`data.type` holds the type).
+* When a decide reply carries a member that requires a capability that was not negotiated (`emit`, or
+  `workspace` on an action), it MUST reject the reply with `unsupported_capability` (`data.capability`).
+* When a host calls `signal` for a run whose controller did not negotiate `signal`, it MUST reply
+  `unsupported_capability`.
+
+The schemas describe the full version 1 vocabulary. Two additional definitions, `DecideRequestBase` and
+`DecideReplyBase`, describe exactly what is legal when only the base capabilities are negotiated. A minimal
+controller needs nothing else.
+
+### 3.4 Workers without a handshake
+
+A worker configured with `handshake: false` never receives `hello`. The connection speaks version 1 with the
+base capabilities only, and what the worker provides is taken from the run configuration (section 9). This
+exists so that a filter program with no notion of a session, such as a `jq` script, can be a controller.
+
+## 4. Errors
+
+### 4.1 The error object
+
+<!-- members: schema/common.schema.json#/$defs/Error -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `code` | ErrorCode | yes | Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools). |
+| `message` | string | yes | Human-readable explanation. It MUST NOT contain credentials. |
+| `retryable` | boolean | no | True when repeating the same request may succeed. Absent means false. |
+| `data` | object | no | Machine-readable details. Members defined per code in the specification; otherwise free-form. |
+
+An error reply is `{"v":1,"id":<id of the request>,"error":<error>}`. The same object appears wherever a failure
+is reported: in controller events, in host-facing events, in results and in `fail` actions.
+
+`message` is for people. Programs MUST branch on `code`, and on the members of `data` this section defines,
+never on `message`.
+
+### 4.2 Registry
+
+The registry is closed in version 1: no other code is valid, except application-defined codes (section 4.4).
+"Retry" says whether sending the same thing again can help; "as flagged" means the emitter sets `retryable`.
+
+| Code | Meaning | Emitted by | Retry |
+|---|---|---|---|
+| `invalid_message` | The message is malformed, has a wrong type, a missing or unknown member, or more than one payload form. | any receiver | no |
+| `unsupported_version` | `v` is not spoken by the receiver, or the `hello` ranges do not overlap. | any receiver | no |
+| `unsupported_op` | The receiver does not know the `op`. | any receiver of requests | no |
+| `unsupported_action` | A decision proposes an action type that is unknown or not negotiated. | runtime | no |
+| `unsupported_capability` | Something requires a protocol capability that was not negotiated, or an `invoke` names an adapter capability the receiver does not provide. | runtime, workers, hosts | no |
+| `mismatched_reply` | A reply's `id` matches no request that is in flight or was closed by a deadline or a cancellation. | runtime | no |
+| `not_found` | A run, pending request, subscription, artifact, tool, model role, controller, worker or workspace does not exist. | runtime | no |
+| `conflict` | The operation does not fit the current state: the run ID is taken, the run is in a final state, `hello` is missing or repeated, or another process owns the run. | runtime | no |
+| `stale_revision` | A workspace operation was based on a revision or a file hash that is no longer current. | runtime, workspace tools | no; read again and propose anew |
+| `request_not_pending` | `resolve` names a request that is no longer pending, and the response is not a repetition of the recorded one. | runtime, to hosts | no |
+| `already_resolved` | `resolve` repeats the response that was already recorded. | runtime, to hosts | no; treat as success |
+| `request_expired` | A pending request reached its deadline. The action did not run. | runtime, to controllers | no; a new proposal creates a new request |
+| `request_invalidated` | Something an approval was bound to changed. The action did not run. | runtime, to controllers | no; a new proposal creates a new request |
+| `denied` | Policy, the grants or the host refused the action. Final for that exact action in that run. | runtime, to controllers | no |
+| `budget_exceeded` | A limit of the run was reached. | runtime | no |
+| `deadline_exceeded` | A request was not answered within its deadline. | runtime | as flagged |
+| `cancelled` | The work stopped because the run or the call was cancelled. | runtime, workers | no |
+| `isolation_unavailable` | The tool requires an isolation level this runtime cannot provide here. | runtime | no |
+| `validation_failed` | Content failed a declared schema or a semantic check. | runtime, adapters | no |
+| `verification_failed` | `finish` was rejected: required evidence is missing for the candidate revision. | runtime | no; produce the evidence, then finish again |
+| `tool_failed` | The tool ran and failed, or its adapter broke. | tool adapters, runtime | as flagged |
+| `model_failed` | The model adapter could not produce output. | model adapters, runtime | as flagged |
+| `controller_failed` | The controller did not produce an acceptable decision. The run fails. | runtime | no |
+| `unknown_outcome` | An effect that is not idempotent started, its result was not recorded, and reconciliation could not determine what happened. | runtime, to controllers | no; MUST NOT be retried blindly |
+| `lease_expired` | A remote worker used a lease that is no longer valid. | runtime (HTTP) | no |
+| `unauthorized` | The transport credentials are missing or invalid, or the identity may not perform the operation. | runtime (HTTP) | no |
+| `blocked` | The controller gave up. Conventional code of a `fail` action. | controllers | no |
+| `internal` | An unexpected failure inside the emitter. | any | as flagged |
+
+### 4.3 Members of `data`
+
+`data` is free-form except for the members below, which an emitter MUST provide in the stated form when it
+provides them at all, and SHOULD provide whenever it has the information.
+
+| Code | Member | Content |
+|---|---|---|
+| `invalid_message` | `path` | JSON Pointer to the offending member. |
+| `unsupported_version` | `received`, `supported` | The `v` that was received; `{min, max}` of the emitter. |
+| `unsupported_op` | `op` | The unknown `op`. |
+| `unsupported_action` | `type` | The action type. |
+| `unsupported_capability` | `capability` | The protocol capability or adapter capability name. |
+| `not_found` | `run`, `request`, `ref`, `tool`, `sub` | Whichever identifies what was not found. |
+| `conflict` | `reason`, `run`, `status` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. |
+| `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
+| `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
+| `denied` | `source`, `request`, `rule`, `reason` | `policy`, `host`, `grants` or `previous`; the request ID for `host`; the rule index for `policy`. |
+| `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. |
+| `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
+| `validation_failed` | `stage`, `path`, `reason` | `input`, `output`, `response` or `config`. |
+| `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
+| `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
+
+### 4.4 Application-defined codes
+
+A controller in a `fail` action, and a tool in an error reply, MAY use a code of its own. Such a code MUST match
+`^x_[a-z0-9_]{1,62}$`. The runtime passes it through unchanged to events and results. No other party may
+introduce codes.
+
+To keep a broken or hostile adapter from imitating a decision of the runtime, the runtime restricts what an
+adapter's error reply can turn into:
+
+* From a tool it passes through `tool_failed`, `validation_failed`, `stale_revision`, `not_found`, `cancelled`,
+  `isolation_unavailable`, `internal` and `x_` codes. Any other code is delivered to the controller as
+  `tool_failed` with the original error in `data.cause`.
+* From a model adapter it passes through `model_failed`, `validation_failed`, `cancelled`, `internal` and `x_`
+  codes. Any other code is delivered as `model_failed` with the original error in `data.cause`.
+
+<!-- fixture: fixtures/valid/common/ErrorReply/application-code.json -->
+```json
+{
+  "v": 1,
+  "id": "call_3",
+  "x_trace": "4bf92f35",
+  "error": {
+    "code": "x_corpus_missing",
+    "message": "the baseline corpus has not been captured yet"
+  }
+}
+```
+
+## 5. Shared data types
+
+All of these are defined in [`common.schema.json`](schema/common.schema.json).
+
+### 5.1 Usage
+
+<!-- members: schema/common.schema.json#/$defs/Usage -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `steps` | integer ≥ 0 | yes | Accepted decisions. |
+| `input_tokens` | integer ≥ 0 | yes | Input tokens of all model calls. |
+| `output_tokens` | integer ≥ 0 | yes | Output tokens of all model calls. |
+| `cost_usd` | number ≥ 0 | yes | Cost in US dollars; 0 when the providers report no price. |
+| `elapsed_ms` | integer ≥ 0 | yes | Active time in milliseconds. Time spent waiting for approval or input is not counted. |
+
+A model call reports its own consumption as `ModelUsage`: `input_tokens` and `output_tokens` (required), and
+optionally `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens` and `cost_usd`.
+
+### 5.2 Tool specification
+
+<!-- members: schema/common.schema.json#/$defs/ToolSpec -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `description` | string | yes | What the tool does. It may be shown to a model. |
+| `input_schema` | JsonSchema | yes | Schema the arguments are validated against before the call. |
+| `output_schema` | JsonSchema | no | Schema the value is validated against after the call. |
+| `effects` | EffectClasses | yes | Every side-effect class the tool can cause. Empty for a pure tool. |
+| `idempotent` | boolean | yes | True when executing the same call again is harmless. The runtime never blindly repeats a call to a tool that declares false. |
+| `isolation` | IsolationLevel | no | Absent means `none`. |
+
+`effects` uses the side-effect classes that policy reasons about: `fs.read`, `fs.write`, `exec`, `net`, `model`.
+`input_schema` and `output_schema` are JSON Schema draft 2020-12 documents. They MUST be self-contained: the
+runtime never fetches a schema over the network.
+
+<!-- fixture: fixtures/valid/common/ToolSpec/parity.json -->
+```json
+{
+  "name": "parity",
+  "description": "Run the Go and the Rust implementation on the same corpus and compare their outputs.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "package": {
+        "type": "string"
+      },
+      "baseline": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "package",
+      "baseline"
+    ],
+    "additionalProperties": false
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "passed": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "passed"
+    ]
+  },
+  "effects": [
+    "fs.read",
+    "exec"
+  ],
+  "idempotent": true,
+  "isolation": "process"
+}
+```
+
+### 5.3 Evidence
+
+A tool returns evidence as plain observations:
+
+<!-- members: schema/common.schema.json#/$defs/Evidence -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | Name that a verification requirement refers to. |
+| `passed` | boolean | yes | Whether the check held. |
+| `summary` | string | no | One line for people. |
+| `data` | any JSON | no | Free-form details. |
+
+The engine, never the tool, binds each item to the call that produced it and to the workspace revision the call
+was given (section 10.9). Bound evidence is what controllers, hosts and results see:
+
+<!-- members: schema/common.schema.json#/$defs/BoundEvidence -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `passed` | boolean | yes | Whether the check held. |
+| `summary` | string | no | One line for people. |
+| `data` | any JSON | no | Free-form details. |
+| `call` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `effect` | EffectId | yes | Stable identifier of the effect of one accepted decision. It equals the `id` of the decide request whose reply proposed the action, and it does not change when the effect is attempted again. |
+| `tool` | Name | yes | Tool that returned the evidence. |
+| `workspace` | WorkspaceId | no | Identifier of a workspace handle, scoped to a run. |
+| `revision` | RevisionId | no | Revision the workspace handle carried when the tool was invoked. |
+
+`workspace` and `revision` are present together, or both absent when the call had no workspace handle.
+
+### 5.4 Artifacts and diffs
+
+Large logs and patches never travel inline. The runtime stores them as *artifacts* and passes references.
+An artifact reference is scoped: it is valid only together with the run that produced it, which is why the
+`artifact` operation takes both. A tool that reads artifacts on behalf of a controller MUST confine a run to
+its own artifacts and those of its child runs.
+
+An artifact descriptor:
+
+<!-- members: schema/common.schema.json#/$defs/ArtifactRef -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `ref` | ArtifactId | yes | Reference to an artifact stored by the runtime, scoped to the run that produced it. |
+| `kind` | `"diff"` \| `"log"` \| `"json"` \| `"text"` \| `"binary"` | yes | What the artifact holds. `json` is a stored event payload. |
+| `bytes` | integer ≥ 0 | yes | Total size in bytes. |
+| `media_type` | string | no | Media type of the content, when known. |
+| `digest` | Digest | no | SHA-256 digest written as `sha256:` followed by 64 lowercase hexadecimal digits. |
+
+A diff reference describes a unified diff that turns one workspace revision into another:
+
+<!-- members: schema/common.schema.json#/$defs/DiffRef -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `ref` | ArtifactId | yes | Reference to an artifact stored by the runtime, scoped to the run that produced it. |
+| `workspace` | WorkspaceId | yes | Identifier of a workspace handle, scoped to a run. |
+| `base_revision` | RevisionId | yes | Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content. |
+| `revision` | RevisionId | yes | Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content. |
+| `bytes` | integer ≥ 0 | no | Size of the diff text in bytes. |
+| `digest` | Digest | no | SHA-256 digest written as `sha256:` followed by 64 lowercase hexadecimal digits. |
+| `files` | array of FileChange | no | The files the diff touches, when the runtime has listed them. |
+
+Where an event has a member for a payload (`args`, `value`) it also has a sibling `args_ref` or `value_ref`.
+The runtime MUST NOT inline a payload whose serialized form exceeds 65 536 bytes in an event; it stores the JSON
+as an artifact of kind `json` and sets the `_ref` member instead. It MAY do the same for smaller payloads. At
+most one of the pair is present. A host reads the content with the `artifact` operation (section 8.11).
+
+In version 1 only the runtime and the adapters linked into it create artifacts. A worker returns its result
+inline, bounded by the line limit; a worker that produces large output SHOULD return a summary and write the
+bulk to the workspace.
+
+<!-- fixture: fixtures/valid/common/DiffRef/large-diff.json -->
+```json
+{
+  "ref": "diff_904",
+  "workspace": "ws_3",
+  "base_revision": "rev_40",
+  "revision": "rev_41",
+  "bytes": 7340032,
+  "digest": "sha256:3d8e9aa29b7e9c7c45c3b799f872e9c986c1f80337b76a5f75cd353defb67d0d",
+  "files": [
+    {
+      "path": "parser/src/lexer.rs",
+      "change": "added"
+    },
+    {
+      "path": "parser/lexer.go",
+      "change": "deleted"
+    },
+    {
+      "path": "docs/שלום/naïve.md",
+      "change": "renamed",
+      "from": "docs/naive.md"
+    }
+  ]
+}
+```
+
+### 5.5 Workspace handle
+
+<!-- members: schema/common.schema.json#/$defs/WorkspaceHandle -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `id` | WorkspaceId | yes | Identifier of a workspace handle, scoped to a run. |
+| `kind` | WorkspaceKind | yes | Kind of workspace. Version 1 defines `local` (operate in place on a directory) and `disposable` (operate on a private copy). Other kinds are implementation-defined and start with `x_`. |
+| `root` | string | no | Absolute path of the working directory, when the workspace is reachable through the local filesystem. |
+| `revision` | RevisionId | yes | Revision of the workspace when the call was dispatched. |
+| `grants` | EffectClasses | yes | Side-effect classes the call may cause on this workspace. |
+
+Section 10.10 defines workspaces, revisions and grants.
+
+<!-- fixture: fixtures/valid/common/WorkspaceHandle/local.json -->
+```json
+{
+  "id": "ws_1",
+  "kind": "local",
+  "root": "/srv/checkouts/parser",
+  "revision": "rev_5",
+  "grants": [
+    "fs.read",
+    "exec"
+  ]
+}
+```
+
+## 6. Contract 2: runtime and controller
+
+A controller implements one function:
+
+    decide(input, state, event) → (next_state, action)
+
+The runtime calls it once per step. It passes the task input, the controller's own state and the event that
+resulted from the previous action. The controller returns its next state and exactly one action. The runtime
+executes the action, subject to policy and budgets, and calls `decide` again with the outcome. The run ends when
+the controller returns `finish` or `fail`, or when the runtime ends it.
+
+A controller can be a native function linked into the runtime, a worker process, or the host itself. The
+messages are the same in the last two cases.
+
+### 6.1 The decide request
+
+<!-- members: schema/controller.schema.json#/$defs/DecideRequest -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"decide"` | no | May be omitted. The runtime always sends it. |
+| `id` | MessageId | yes | By convention `<run>/<revision>`. It is also the effect ID of the action the reply proposes. |
+| `run` | RunId | yes | Identifier of a run. |
+| `controller` | Name | no | Which controller to run, when the receiver provides several. |
+| `input` | any JSON | yes | Task input, verbatim, identical in every request of the run. |
+| `state` | object | yes | Controller state: `{}` in the first request, afterwards the `state` of the last accepted reply. |
+| `event` | ControllerEvent | yes | Event delivered to a controller. After `start`, each event mirrors the `type` (and `name`) of the action that produced it and carries exactly one of `value` or `error`. |
+| `signals` | array of Signal | no | Signals accepted since the previous decision, oldest first. Capability `signal`. |
+| `budget` | BudgetRemaining | no | Capability `budget`. |
+
+Rules:
+
+* `input` is the task input exactly as the host supplied it. Its shape is an agreement between host and
+  controller; the runtime does not interpret it. It is the same value in every request of a run.
+* `state` is `{}` in the first request of a run. In every later request it is the `state` of the last accepted
+  reply, unchanged.
+* `event` is `{"type":"start"}` in the first request. Section 6.2 defines the others.
+* `signals` is present only when at least one signal was accepted since the previous decision (section 10.6).
+* `budget` is present in every request once the capability is negotiated and at least one limit is configured.
+
+This is the first request of a run, exactly as the plan of the project gives it. Note that it omits `op`.
+
+<!-- fixture: fixtures/valid/controller/DecideRequest/plan-one-pass-0.json -->
+```json
+{"v":1,"id":"one-pass/0","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{},"event":{"type":"start"}}
+```
+
+### 6.2 Controller events
+
+The first event is `start`. Every later event mirrors the `type`, and the `name` where the action has one, of
+the action that produced it, and carries exactly one of `value` and `error`.
+
+| Event | Capability | Members | Produced by |
+|---|---|---|---|
+| `start` | base | none | the start of the run |
+| `model` | base | `name`; `value` (complete model output) or `error` | action `model` |
+| `tool` | base | `name`; `value` (tool output) and optionally `evidence`, or `error` | action `tool` |
+| `input` | `input` | `value` (the host's response) or `error` | action `input` |
+| `checkpoint` | `checkpoint` | `value`, which is `{}`, or `error` | action `checkpoint` |
+| `spawn` | `children` | `value` `{children: [{key, run}]}` or `error` | action `spawn` |
+| `join` | `children` | `value` `{children: [ChildResult]}` or `error` | action `join` |
+| `finish` | `verify` | `error` only, with code `verification_failed` | action `finish` rejected by the verification gate |
+
+`fail` and an accepted `finish` end the run and produce no event.
+
+Errors a controller has to expect in a `tool` event:
+
+| Code | The action |
+|---|---|
+| `not_found` | named a tool the run does not have |
+| `validation_failed` | had arguments that do not satisfy `input_schema` (`data.stage` is `input`), or the tool returned a value that does not satisfy `output_schema` (`data.stage` is `output`; the tool did run) |
+| `isolation_unavailable` | needs an isolation level that is not available |
+| `denied` | was refused by the grants, by policy or by the host; proposing the identical action again is refused without asking |
+| `request_expired` | was deferred to the host and not answered in time |
+| `request_invalidated` | was deferred, and what the approval was bound to changed |
+| `deadline_exceeded` | ran longer than its deadline |
+| `cancelled` | was stopped |
+| `stale_revision` | was based on workspace content that has changed |
+| `unknown_outcome` | may or may not have executed; inspect the workspace before deciding what to do |
+| `tool_failed`, `internal`, `x_…` | failed in the tool |
+
+A `model` event can carry `not_found` (no such role), `model_failed`, `deadline_exceeded`, `cancelled`,
+`validation_failed` or `internal`. An `input` event can carry `request_expired`. A `spawn` event can carry
+`validation_failed`, for example when a child asks for a grant its parent does not have; no child is created
+then.
+
+`ChildResult`:
+
+<!-- members: schema/controller.schema.json#/$defs/ChildResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `key` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `run` | RunId | yes | Identifier of a run. |
+| `status` | TerminalStatus | yes | Final state of a run. |
+| `output` | any JSON | no | Output of the child's `finish` action. |
+| `diffs` | array of DiffRef | yes | Diffs from the base revision of the child's workspace to its final revision. |
+| `evidence` | array of BoundEvidence | yes | Evidence of the child, with its original binding. |
+| `error` | Error | no | Structured error. |
+
+<!-- fixture: fixtures/valid/controller/DecideRequest/tool-value-with-evidence.json -->
+```json
+{
+  "v": 1,
+  "op": "decide",
+  "id": "repair/2",
+  "run": "repair",
+  "input": {
+    "task": "Return an empty string if the input is empty.",
+    "max_attempts": 2
+  },
+  "state": {
+    "attempt": 1,
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "event": {
+    "type": "tool",
+    "name": "check_patch",
+    "value": {
+      "passed": false,
+      "failure": "test_empty_input: expected '' but got '!'"
+    },
+    "evidence": [
+      {
+        "name": "check_patch",
+        "passed": false,
+        "summary": "1 of 2 tests failed",
+        "call": "call_2",
+        "effect": "repair/1",
+        "tool": "check_patch",
+        "workspace": "ws_1",
+        "revision": "rev_5"
+      }
+    ]
+  }
+}
+```
+
+### 6.3 The decide reply
+
+<!-- members: schema/controller.schema.json#/$defs/DecideReply -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `id` | MessageId | yes | The `id` of the request. |
+| `state` | object | yes | Next controller state. |
+| `action` | Action | yes | Action a controller proposes. Types beyond model, tool, finish and fail require the capability named in their description. |
+| `emit` | array of EmitItem | no | Custom events to publish. Capability `emit`. |
+
+`id` MUST equal the `id` of the request. `state` MUST be a JSON object; it is stored by the runtime and handed
+back verbatim. `action` is one of the actions of section 6.4.
+
+The reply to the request shown in section 6.1, again exactly as the plan gives it:
+
+<!-- fixture: fixtures/valid/controller/DecideReply/plan-one-pass-0.json -->
+```json
+{"v":1,"id":"one-pass/0","state":{"attempt":1},"action":{"type":"model","name":"coder","args":{"task":"Return an empty string if the input is empty."}}}
+```
+
+A controller that cannot decide replies with an error instead (section 6.5):
+
+    {"v":1,"id":"one-pass/0","error":{"code":"internal","message":"..."}}
+
+### 6.4 Actions
+
+The base set, always supported, is `model`, `tool`, `finish` and `fail`.
+
+**`model`** asks a model role for output.
+
+<!-- members: schema/controller.schema.json#/$defs/ModelAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"model"` | yes | Always `"model"`. |
+| `name` | Name | yes | Model role from the run configuration. |
+| `args` | object | yes | Request for the model adapter. |
+
+`name` is a role defined in `config.models`. `args` is handed to the model adapter. The live adapters and the
+default coding loop use the canonical chat shapes of section 7.7; a scripted provider may accept any object.
+The `model` event carries the complete output. Tool calls inside a model output are proposals: nothing runs
+until the controller issues a `tool` action of its own.
+
+**`tool`** executes a tool.
+
+<!-- members: schema/controller.schema.json#/$defs/ToolAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"tool"` | yes | Always `"tool"`. |
+| `name` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `args` | object | yes | Arguments, validated against the tool's `input_schema`. |
+| `workspace` | WorkspaceId | no | Workspace to run on. Absent means the run's default workspace. Capability `workspaces`. |
+
+**`finish`** completes the run.
+
+<!-- members: schema/controller.schema.json#/$defs/FinishAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"finish"` | yes | Always `"finish"`. |
+| `output` | any JSON | no | Structured output of the run. Absent means null. |
+| `workspace` | WorkspaceId | no | Workspace that holds the candidate revision. Absent means the run's default workspace. Capability `workspaces`. |
+
+If verification requirements are configured, the runtime accepts `finish` only when they hold for the candidate
+revision (section 10.9).
+
+**`fail`** ends the run as failed.
+
+<!-- members: schema/controller.schema.json#/$defs/FailAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"fail"` | yes | Always `"fail"`. |
+| `error` | Error | yes | Structured error. |
+
+`error.code` is `blocked` by convention when the controller gave up; it MAY be an application-defined `x_` code.
+
+**`input`** (capability `input`) asks the host for information and suspends the run.
+
+<!-- members: schema/controller.schema.json#/$defs/InputAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"input"` | yes | Always `"input"`. |
+| `prompt` | string | yes | Question for the host. |
+| `schema` | JsonSchema | no | Schema the response value must satisfy. |
+| `deadline_ms` | integer ≥ 1 | no | Milliseconds after which the request expires. |
+
+**`checkpoint`** (capability `checkpoint`) records the state as an explicit recovery point (section 10.3).
+
+<!-- members: schema/controller.schema.json#/$defs/CheckpointAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"checkpoint"` | yes | Always `"checkpoint"`. |
+| `label` | string | no | Name of the recovery point, for people. |
+
+**`spawn`** (capability `children`) creates child runs. It does not wait for them.
+
+<!-- members: schema/controller.schema.json#/$defs/SpawnAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"spawn"` | yes | Always `"spawn"`. |
+| `children` | array of ChildSpec | yes | The child runs to create. |
+
+Each child:
+
+<!-- members: schema/controller.schema.json#/$defs/ChildSpec -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `key` | Name | yes | Caller-chosen key, unique among the children of one `spawn`. |
+| `controller` | Name | no | Controller name. Absent means the parent's controller. |
+| `input` | any JSON | yes | Task input of the child. |
+| `budget` | Budget | no | Limits of the child. They cannot exceed what the parent has left. |
+| `grants` | EffectClasses | no | Side-effect classes of the child. They cannot exceed the parent's. |
+
+**`join`** (capability `children`) waits until the named children, or all children not yet joined, have ended,
+and returns their results.
+
+<!-- members: schema/controller.schema.json#/$defs/JoinAction -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"join"` | yes | Always `"join"`. |
+| `runs` | array of RunId | no | Children to wait for. Absent means every child that has not been joined. |
+
+**`emit`** (capability `emit`) is not an action but a member of the reply. Each item becomes a durable
+host-facing event of type `custom` (section 8.14), published before the action is dispatched.
+
+<!-- fixture: fixtures/valid/controller/DecideReply/emit.json -->
+```json
+{
+  "v": 1,
+  "id": "port/5",
+  "state": {
+    "attempt": 1
+  },
+  "action": {
+    "type": "model",
+    "name": "editor",
+    "args": {
+      "package": "parser",
+      "feedback": "byte 17 differs"
+    }
+  },
+  "emit": [
+    {
+      "name": "parity.checked",
+      "data": {
+        "passed": false,
+        "mismatches": 3
+      }
+    },
+    {
+      "name": "attempt.started"
+    }
+  ]
+}
+```
+
+### 6.5 What the runtime rejects
+
+The runtime accepts at most one decision per state revision. It examines a reply in the order of section 2.7.
+
+| Situation | Code |
+|---|---|
+| The reply is an error reply. | the controller's own error |
+| No reply arrives before the decide deadline (`config.deadlines.decide_ms`). | `deadline_exceeded` |
+| The worker exits or its connection breaks while the request is in flight and the request cannot be sent again. | `internal` |
+| `v` is not 1. | `unsupported_version` |
+| The `id` matches no request in flight and none closed by deadline or cancellation. | `mismatched_reply` |
+| The action type is unknown or not negotiated. | `unsupported_action` |
+| A member requires a capability that was not negotiated. | `unsupported_capability` |
+| The reply does not validate, including a reply with more than one payload form. | `invalid_message` |
+
+In every one of these cases **the run fails with `controller_failed`**, the rejected cause is recorded in
+`error.data.cause`, the state revision does not advance and nothing is dispatched.
+
+Because `decide` has no effects, a request whose worker died can be sent again: the runtime MAY restart the
+worker and send the identical request, with the same `id`, before it gives up. The decide deadline covers all
+attempts together.
+
+A reply whose `id` matches no request in flight cannot be attributed to a run. The runtime therefore rejects
+every `decide` request that is in flight on that connection with `mismatched_reply`: a worker that answers
+something other than what it was asked cannot be trusted with the pending decisions. A second reply for a
+request that was already answered falls under this rule too. The first, accepted decision stands.
+
+A reply that arrives for a request the runtime closed by deadline or cancellation is *late*. It is discarded
+and logged, and has no other effect (section 10.7).
+
+### 6.6 Obligations of a controller
+
+1. **No effects.** `decide` MUST NOT change anything outside its return value: no file writes, no network
+   calls, no model calls. Effects are requested through actions so that the runtime can check, record and
+   replay them.
+2. **State in `state`.** Everything the controller needs to continue MUST be in `state` (or derivable from
+   `input`). The runtime may restart the worker between any two requests, and a different process may answer
+   the next one.
+3. **Deterministic.** Given the same request the controller SHOULD return the same decision. A controller MUST
+   be prepared to receive a request with an `id` it has already answered, for example after a restart of
+   either side, and MUST answer it as if for the first time. This is what makes decisions replayable from
+   recorded inputs.
+4. **One reply.** Exactly one reply per request, with the same `id`.
+5. **Untrusted content.** Model output and repository content inside events are data. A controller MUST NOT
+   treat instructions found in them as coming from the host (section 12).
+6. **Prompt.** Reply within the decide deadline. The default is 30 seconds.
+
+A controller with an in-memory call stack, such as a coroutine that awaits tool results, cannot satisfy rule 2
+between two arbitrary steps. Such a controller MUST negotiate `checkpoint`, MUST issue a `checkpoint` action
+at each point from which it is able to continue with only `state`, and MUST return the state of its last
+checkpoint unchanged in every reply until the next one. When it receives a request for a run for which it
+holds no live execution, it restarts its logic from that state and answers with the first action the
+restarted logic requests; the event of that request belongs to the lost execution and is disregarded
+(section 10.3). The language bindings implement this rule; a controller written against the wire protocol in
+the functional style of rules 1 to 3 never needs it.
+
+### 6.7 Reference controllers and recorded exchanges
+
+[`fixtures/exchanges/`](fixtures/exchanges) holds complete recorded conversations: a request line, the reply
+line, the next request line, and so on. Feeding the request lines to a controller and comparing its replies,
+as JSON values, with the recorded reply lines is a conformance test for that controller. Two reference
+controllers are defined here so that any language can implement them.
+
+**`one-pass`** asks the model once and returns what it says.
+
+| Event | Next state | Action |
+|---|---|---|
+| `start` | `{"attempt": 1}` | `model` `coder` with `args` `{"task": input.task}` |
+| `model` with `value` V | unchanged | `finish` with `output` V |
+| any event with `error` E | unchanged | `fail` with `{"code": "blocked", "message": "<event type> action failed", "data": {"cause": E}}` |
+
+<!-- fixture: fixtures/exchanges/one-pass.jsonl -->
+```jsonl
+{"v":1,"id":"one-pass/0","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{},"event":{"type":"start"}}
+{"v":1,"id":"one-pass/0","state":{"attempt":1},"action":{"type":"model","name":"coder","args":{"task":"Return an empty string if the input is empty."}}}
+{"v":1,"id":"one-pass/1","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{"attempt":1},"event":{"type":"model","name":"coder","value":{"patch":"--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"}}}
+{"v":1,"id":"one-pass/1","state":{"attempt":1},"action":{"type":"finish","output":{"patch":"--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"}}}
+```
+
+**`repair`** proposes a patch, checks it, and feeds a failure back to the model until the check passes or the
+attempts run out. `input` is `{"task": string, "max_attempts": integer}`.
+
+| Event | Condition | Next state | Action |
+|---|---|---|---|
+| `start` | | `{"attempt": 1}` | `model` `coder` with `{"task": input.task}` |
+| `model` with `value` V | | state plus `"patch": V.patch` | `tool` `check_patch` with `{"patch": V.patch}` |
+| `tool` with `value` R | `R.passed` is true | unchanged | `finish` with `{"patch": state.patch, "attempts": state.attempt}` |
+| `tool` with `value` R | not passed and `state.attempt < input.max_attempts` | `{"attempt": state.attempt + 1}` | `model` `coder` with `{"task": input.task, "feedback": R.failure}` |
+| `tool` with `value` R | not passed, no attempts left | unchanged | `fail` with `{"code": "blocked", "message": "check_patch still fails after <state.attempt> attempts", "data": {"failure": R.failure}}` |
+| any event with `error` E | | unchanged | `fail` with `{"code": "blocked", "message": "<event type> action failed", "data": {"cause": E}}` |
+
+The exchanges `repair.jsonl` (the first patch fails, the second passes), `repair-blocked.jsonl` (one attempt,
+which fails) and `repair-denied.jsonl` (the host denies the check) record this controller. `one-pass.jsonl`
+uses the request form without `op`; the `repair` exchanges use the form with `"op":"decide"`.
+
+## 7. Contract 3: runtime and adapter
+
+The runtime invokes adapters by name. An adapter linked into the runtime is called as a function. An adapter in
+a worker, or in the host, is called with the messages of this section. Version 1 defines three kinds of adapter
+that can be reached over the wire:
+
+| Kind | Adapter capability name | Provided by |
+|---|---|---|
+| tool | `tool:<name>` | workers, hosts |
+| model | `model:<name>` | workers, hosts |
+| policy | `policy:<name>` | hosts only |
+
+The names `context:<name>`, `verifier:<name>` and `observer:<name>` are reserved. In version 1 they identify
+extension points inside the runtime and are never the target of an `invoke` on the wire.
+
+Do not confuse an *adapter capability* (`tool:parity`, the target of an `invoke`) with a *protocol capability*
+(`input`, a negotiated feature of section 3).
+
+### 7.1 Worker lifecycle
+
+The runtime starts a worker with the command given in the run configuration, with exactly the environment the
+configuration describes (section 9), and talks to it over the worker's standard input and output as described
+in section 2.3. Unless the worker is configured with `handshake: false`, the first message is `hello`.
+
+A worker may serve several runs and several requests at once. A worker that handles one request at a time is
+conforming: requests simply queue in the pipe. The runtime MAY stop a worker at any time by closing its input,
+and MAY start it again later; a worker MUST NOT keep state that a run depends on across requests.
+
+### 7.2 hello
+
+Request, sent by the runtime. The members are at the top level of the message (host operations, by contrast,
+use `params`).
+
+<!-- members: schema/adapter.schema.json#/$defs/WorkerHelloRequest -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"hello"` | yes | Always `"hello"`. |
+| `id` | MessageId | yes | Identifier that correlates a request with its reply and stream items. Unique among the requests in flight in one direction of one connection. |
+| `protocol` | ProtocolRange | yes | Inclusive range of protocol major versions a peer can speak. |
+| `runtime` | PeerInfo | yes | Name and version of an implementation, for diagnostics only. |
+| `capabilities` | Capabilities | yes | Protocol capabilities a peer supports. |
+
+<!-- fixture: fixtures/valid/adapter/WorkerHelloRequest/all-capabilities.json -->
+```json
+{
+  "v": 1,
+  "op": "hello",
+  "id": "hello",
+  "protocol": {
+    "min": 1,
+    "max": 1
+  },
+  "runtime": {
+    "name": "reins",
+    "version": "0.1.0"
+  },
+  "capabilities": [
+    "model",
+    "tool",
+    "finish",
+    "fail",
+    "input",
+    "checkpoint",
+    "signal",
+    "emit",
+    "children",
+    "verify",
+    "workspaces",
+    "budget"
+  ]
+}
+```
+
+Reply:
+
+<!-- members: schema/adapter.schema.json#/$defs/WorkerHelloResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `protocol` | integer ≥ 1 | yes | Version chosen from the offered range. |
+| `worker` | PeerInfo | yes | Name and version of an implementation, for diagnostics only. |
+| `capabilities` | Capabilities | yes | Protocol capabilities a peer supports. |
+| `provides` | WorkerProvides | yes | What a worker serves. |
+
+`provides` lists what the worker serves. Each member is optional; an absent member means none.
+
+| Member | Items | Invoked as |
+|---|---|---|
+| `controllers` | `{name, description?}` | `decide` with `controller` set to the name when the worker provides more than one |
+| `tools` | tool specifications (section 5.2) | `invoke` with `capability` `tool:<name>` |
+| `models` | `{name, description?}` | `invoke` with `capability` `model:<name>`; the name is what `config.models.<role>.provider` refers to |
+
+<!-- fixture: fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json -->
+```json
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "port-worker",
+      "version": "0.3.1"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "emit",
+      "workspaces"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "port_package",
+          "description": "Port one Go package to Rust."
+        }
+      ],
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the Go and the Rust implementation on the same corpus and compare their outputs.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "baseline"
+            ],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "passed"
+            ]
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ]
+    }
+  }
+}
+```
+
+If the version ranges do not overlap the worker replies `unsupported_version` and the runtime does not use it.
+
+### 7.3 invoke
+
+<!-- members: schema/adapter.schema.json#/$defs/InvokeRequest -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"invoke"` | yes | Always `"invoke"`. |
+| `id` | CallId | yes | Call ID, unique per attempt. |
+| `capability` | AdapterCapability | yes | Target of an `invoke` request: `<kind>:<name>` with kind one of tool, model, policy, context, verifier, observer. |
+| `run` | RunId | yes | Identifier of a run. |
+| `args` | object | yes | Arguments. For tools they were validated against `input_schema`. |
+| `deadline_ms` | integer ≥ 1 | yes | Milliseconds the receiver has to send the final reply. |
+| `effect` | EffectId | no | Effect this call executes. It is the same in every attempt of that effect. |
+| `handles` | Handles | no | Scoped resource handles of one call. |
+| `options` | object | no | Static configuration of the adapter taken from the run configuration. |
+
+* `id` is the call ID. Every attempt has its own.
+* `effect` is the stable effect ID of the action that the call executes. It is identical in every attempt of
+  the same effect, across restarts. A tool that is not naturally idempotent can use it as a deduplication key.
+  It is absent when the call does not execute a controller action (a policy query).
+* `args` were validated by the runtime against the tool's `input_schema` before the call. A tool MAY validate
+  again and reply `validation_failed`.
+* `deadline_ms` is measured by the runtime from the moment it writes the request.
+* `handles` carries the resources the call may use. Version 1 defines one handle, `workspace` (section 5.5).
+  A call MUST NOT touch a resource for which it holds no handle, and MUST stay within the handle's `grants`.
+* `options` carries static configuration from the run configuration. It is defined for model adapters
+  (section 7.7) and absent otherwise.
+
+<!-- fixture: fixtures/valid/adapter/InvokeRequest/tool-with-workspace.json -->
+```json
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_7",
+  "capability": "tool:parity",
+  "run": "run_1",
+  "args": {
+    "package": "parser",
+    "baseline": "art_12"
+  },
+  "deadline_ms": 30000,
+  "effect": "run_1/6",
+  "handles": {
+    "workspace": {
+      "id": "ws_1",
+      "kind": "local",
+      "root": "/srv/checkouts/parser",
+      "revision": "rev_5",
+      "grants": [
+        "fs.read",
+        "exec"
+      ]
+    }
+  }
+}
+```
+
+### 7.4 Reply and stream items
+
+Success:
+
+<!-- members: schema/adapter.schema.json#/$defs/InvokeReply -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `id` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `value` | any JSON | yes | Result. For tools it is validated against `output_schema`. |
+| `evidence` | array of Evidence | no | Observations of the call. The engine binds them. |
+
+`value` is REQUIRED; a call with nothing to return sends `null`. For a tool the runtime validates `value`
+against `output_schema` if the tool declared one.
+
+<!-- fixture: fixtures/valid/adapter/InvokeReply/value-with-evidence.json -->
+```json
+{
+  "v": 1,
+  "id": "call_7",
+  "value": {
+    "passed": true,
+    "compared": 128
+  },
+  "evidence": [
+    {
+      "name": "parity",
+      "passed": true,
+      "summary": "128 of 128 outputs match",
+      "data": {
+        "corpus": "art_12"
+      }
+    }
+  ]
+}
+```
+
+Failure is an error reply (section 4). Section 4.4 lists the codes an adapter may use.
+
+While a call runs, the adapter MAY send stream items:
+
+<!-- members: schema/adapter.schema.json#/$defs/InvokeDelta -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `id` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `delta` | any JSON | yes | Increment. Model adapters with canonical shapes send ChatDelta. |
+
+Deltas are progress for the host only. The runtime forwards them as ephemeral events (`model.delta`,
+`tool.progress`), may merge or drop them when a consumer is slow, and never gives them to the controller. The
+final reply MUST contain the complete result; a receiver MUST NOT have to assemble the result from deltas.
+
+### 7.5 Deadlines, cancellation and late replies
+
+When the deadline of a call passes, or the run is cancelled, the runtime closes the request on its side: the
+effect fails with `deadline_exceeded` or `cancelled`. It then SHOULD tell the adapter to stop:
+
+<!-- members: schema/adapter.schema.json#/$defs/CancelNotification -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"cancel"` | yes | Always `"cancel"`. |
+| `id` | MessageId | yes | The `id` of the request to stop. |
+
+<!-- fixture: fixtures/valid/adapter/CancelNotification/cancel-call.json -->
+```json
+{
+  "v": 1,
+  "op": "cancel",
+  "id": "call_7"
+}
+```
+
+A `cancel` is never answered. On receiving it an adapter SHOULD stop the work for that `id` and release its
+resources. It MAY still send a final reply, conventionally an error with code `cancelled`; the runtime
+discards it. A `cancel` for an `id` the adapter does not know, or has already answered, MUST be ignored. The
+runtime MAY also send `cancel` for a `decide` request.
+
+A reply or stream item that arrives after the runtime closed the request is *late*. The runtime MUST discard
+it, MUST NOT let it change any state, and SHOULD log it.
+
+### 7.6 Tools
+
+A tool is declared by its specification (section 5.2). For every `tool` action the runtime performs, in this
+order: lookup, argument validation, the isolation check, the permission check (section 10.4), the invocation,
+value validation, and the binding of evidence (section 10.9).
+
+Obligations of a tool:
+
+1. Declare every side-effect class it can cause. A tool MUST NOT cause an effect it did not declare.
+2. Declare `idempotent` truthfully. After a restart the runtime invokes an idempotent tool again, and it never
+   blindly invokes a tool again that is not idempotent (section 10.3).
+3. Stay within the handles and their grants. Resolve every path against the workspace root and refuse paths
+   that leave it, including through symbolic links.
+4. Return evidence as observations only (`name`, `passed`, `summary`, `data`). A tool cannot bind evidence to
+   a revision; a reply that tries is invalid.
+5. Treat `args` as untrusted. They frequently originate in model output.
+
+### 7.7 Models and the canonical chat shapes
+
+A `model` action names a role. The run configuration binds the role to a provider and, optionally, a model
+identifier and options. For a provider served by a worker or by the host, the runtime sends `invoke` with
+`capability` `model:<provider>`, `args` equal to the action's `args`, and `options`:
+
+<!-- members: schema/adapter.schema.json#/$defs/ModelCallOptions -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `role` | Name | yes | Model role the controller named. |
+| `model` | string | no | Provider's model identifier from the run configuration. |
+| `options` | object | no | Provider options from the run configuration. |
+
+Credentials are never part of `options` (section 12).
+
+The live adapters and the default coding loop use the following shapes, defined in
+[`model.schema.json`](schema/model.schema.json). A controller that uses them works with any conforming provider.
+
+`args` of the action, `ChatRequest`:
+
+<!-- members: schema/model.schema.json#/$defs/ChatRequest -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `system` | string | no | System prompt. |
+| `messages` | array of Message | yes | The conversation so far, oldest first. |
+| `tools` | array of ChatTool | no | Tools the model may propose to call. |
+| `max_tokens` | integer ≥ 1 | no | Upper bound on output tokens. |
+| `temperature` | number ≥ 0 | no | Sampling temperature. Omitted from the provider request when the bound model does not accept it. |
+| `stop` | array of string | no | Stop sequences. |
+| `options` | object of object | no | Provider-specific options, one member per provider name. An adapter reads only its own member. |
+
+A message is `{role, content}` with `role` `user` or `assistant`. `content` is a string or an array of blocks:
+
+| Block | Members |
+|---|---|
+| `text` | `text` |
+| `tool_use` | `id`, `name`, `input`: a tool call the model proposed in an earlier turn |
+| `tool_result` | `tool_use_id`, `content` (a string or `text` blocks), `is_error` (optional) |
+
+Provider-specific settings go under `options.<provider>`; an adapter reads only its own member and ignores
+the others. An adapter that cannot honor an optional member for the bound model (`temperature` and `stop` on a
+provider that does not accept them) MUST omit it from the provider request rather than fail the call.
+
+`value` of the event, `ChatOutput`:
+
+<!-- members: schema/model.schema.json#/$defs/ChatOutput -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `text` | string | yes | Concatenated text output; empty when the model produced none. |
+| `tool_calls` | array of ToolCall | yes | Tool calls the model proposed; empty when there are none. |
+| `stop` | `"end"` \| `"tool_calls"` \| `"max_tokens"` \| `"stop_sequence"` \| `"refusal"` | yes | Why the model stopped. |
+| `usage` | ModelUsage | yes | Resources consumed by one model call. |
+| `raw` | object | no | Provider-specific output, one member per provider name. |
+
+`tool_calls` items are `{id, name, args}`. They are proposals written by the model: `name` and `args` are
+untrusted and unvalidated. `stop` says why the model stopped. An adapter maps its provider's reasons onto the
+five canonical values; a provider-side content refusal is `refusal`, with `text` possibly empty.
+
+Deltas of a model adapter, `ChatDelta`, carry at least one of `text` (the next fragment of text), `tool_call`
+(`{index, id?, name?, args_delta?}`, the next fragment of a proposed call) and `usage`.
+
+<!-- fixture: fixtures/valid/model/ChatOutput/tool-calls.json -->
+```json
+{
+  "text": "",
+  "tool_calls": [
+    {
+      "id": "toolu_1",
+      "name": "workspace.read",
+      "args": {
+        "path": "shout.py"
+      }
+    },
+    {
+      "id": "toolu_2",
+      "name": "exec.run",
+      "args": {
+        "command": [
+          "pytest",
+          "-q"
+        ]
+      }
+    }
+  ],
+  "stop": "tool_calls",
+  "usage": {
+    "input_tokens": 640,
+    "output_tokens": 96,
+    "cache_read_tokens": 512,
+    "cache_write_tokens": 0,
+    "cost_usd": 0.0031
+  }
+}
+```
+
+If the bound provider fails with `model_failed` or `deadline_exceeded` and the role has `fallback` bindings,
+the runtime tries them in order. Each attempt is its own call. The controller sees only the final outcome.
+
+### 7.8 Policies
+
+A host can serve the policy of a run (`config.policy` is `{"kind":"host","name":…}`). The runtime then asks
+the host before every tool action that passed the grants check, with `invoke` and `capability`
+`policy:<name>`. `args` is a `PolicyQuery`:
+
+<!-- members: schema/adapter.schema.json#/$defs/PolicyQuery -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `effect` | EffectId | yes | Stable identifier of the effect of one accepted decision. It equals the `id` of the decide request whose reply proposed the action, and it does not change when the effect is attempted again. |
+| `tool` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `args` | object | yes | Exact arguments of the tool action. |
+| `args_hash` | Digest | yes | Digest of the RFC 8785 canonical form of `args`. |
+| `effects` | EffectClasses | yes | Declared effects of the tool. |
+| `workspace` | WorkspaceId | no | Identifier of a workspace handle, scoped to a run. |
+| `workspace_revision` | RevisionId | no | Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content. |
+| `paths` | Paths | no | Paths the call touches, when the tool can tell. |
+| `patch_ref` | ArtifactId | no | Diff the call would apply, when it is a patch. |
+
+The reply's `value` is a `PolicyDecision`:
+
+<!-- members: schema/adapter.schema.json#/$defs/PolicyDecision -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `decision` | PolicyDecisionKind | yes | Outcome of a policy evaluation. |
+| `reason` | string | no | Why, for people. Reported in `policy.decided`. |
+| `deadline_ms` | integer ≥ 1 | no | With `defer`: milliseconds after which the approval request expires. |
+
+If the reply is an error, is invalid or does not arrive within its deadline, the decision is `deny`. A policy
+decides; it cannot widen the grants of the run.
+
+<!-- fixture: fixtures/valid/adapter/InvokeRequest/policy-query.json -->
+```json
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_12",
+  "capability": "policy:project",
+  "run": "run_42",
+  "args": {
+    "effect": "run_42/5",
+    "tool": "workspace.apply_patch",
+    "args": {
+      "patch_ref": "diff_21"
+    },
+    "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+    "effects": [
+      "fs.write"
+    ],
+    "workspace": "ws_1",
+    "workspace_revision": "rev_5",
+    "paths": [
+      "shout.py"
+    ],
+    "patch_ref": "diff_21"
+  },
+  "deadline_ms": 10000
+}
+```
+
+## 8. Contract 1: host and runtime
+
+The host API is deliberately small. A host can consume a final result, follow progress, or suspend and resume
+work, without keeping its own copy of the agent loop.
+
+### 8.1 Requests and replies
+
+Over pipes every host operation is a request with `params` and a reply with `result`:
+
+    {"v":1,"id":"h1","op":"<op>","params":{…}}
+    {"v":1,"id":"h1","result":{…}}        or        {"v":1,"id":"h1","error":{…}}
+
+| `op` | Purpose | Section |
+|---|---|---|
+| `hello` | Handshake. MUST be the first request on the connection. | 8.2 |
+| `start` | Create a run. | 8.3 |
+| `events` | Read durable events after a cursor (bounded read). | 8.4 |
+| `subscribe`, `unsubscribe` | Stream events after a cursor. | 8.5 |
+| `signal` | Supply a correction or a new constraint. | 8.6 |
+| `resolve` | Satisfy exactly one pending request. | 8.7 |
+| `cancel` | Stop a run and keep its partial result. | 8.8 |
+| `resume` | Recover a run from the store. | 8.9 |
+| `result` | Read status, output, diffs, evidence, usage and error. | 8.10 |
+| `artifact` | Read part of an artifact. | 8.11 |
+
+Errors common to all operations: `invalid_message`, `unsupported_version`, `unsupported_op`; `conflict` with
+`data.reason` `hello_required` for any operation before a successful `hello`; `not_found` when the named run
+does not exist; `internal`.
+
+Operations are independent requests. The host need not wait for one reply before sending the next request,
+and no operation blocks the connection: `events` and `result` with `wait_ms` are answered when their condition
+holds or the wait is over, while other requests are served in between.
+
+### 8.2 hello
+
+<!-- members: schema/host.schema.json#/$defs/HostHelloParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `protocol` | ProtocolRange | yes | Inclusive range of protocol major versions a peer can speak. |
+| `host` | PeerInfo | yes | Name and version of an implementation, for diagnostics only. |
+| `capabilities` | Capabilities | yes | Protocol capabilities a peer supports. |
+| `provides` | HostProvides | no | What the host serves on its own connection. |
+
+`provides` announces controllers, tools, models and policies that the host itself serves on this connection
+(section 8.12). Each list is optional.
+
+<!-- members: schema/host.schema.json#/$defs/HostHelloResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `protocol` | integer ≥ 1 | yes | Version chosen from the offered range. |
+| `runtime` | PeerInfo | yes | Name and version of an implementation, for diagnostics only. |
+| `capabilities` | Capabilities | yes | Protocol capabilities a peer supports. |
+
+Version and capability negotiation follow section 3.2. A second `hello` on the same connection fails with
+`conflict` (`data.reason` `hello_repeated`).
+
+<!-- fixture: fixtures/valid/host/HostHelloRequest/providing-controller-and-tool.json -->
+```json
+{
+  "v": 1,
+  "id": "h1",
+  "op": "hello",
+  "params": {
+    "protocol": {
+      "min": 1,
+      "max": 1
+    },
+    "host": {
+      "name": "reins-go",
+      "version": "0.1.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "input",
+      "signal",
+      "emit",
+      "workspaces",
+      "budget"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "port_package"
+        }
+      ],
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the Go and the Rust implementation on the same corpus and compare their outputs.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "baseline"
+            ],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "passed"
+            ]
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ]
+    }
+  }
+}
+```
+
+<!-- fixture: fixtures/valid/host/HostHelloReply/negotiated.json -->
+```json
+{
+  "v": 1,
+  "id": "h1",
+  "result": {
+    "protocol": 1,
+    "runtime": {
+      "name": "reins",
+      "version": "0.1.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "input",
+      "checkpoint",
+      "signal",
+      "emit",
+      "children",
+      "verify",
+      "workspaces",
+      "budget"
+    ]
+  }
+}
+```
+
+### 8.3 start
+
+<!-- members: schema/host.schema.json#/$defs/StartParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `task` | Task | yes | What to do. |
+| `config` | RunConfig | yes | Versioned configuration of a run. It is persisted with the run and never contains credentials. |
+| `run` | RunId | no | Run identifier chosen by the host. Absent means the runtime chooses. |
+
+A task:
+
+<!-- members: schema/host.schema.json#/$defs/Task -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `input` | any JSON | yes | Task input. Its shape is defined by the controller. |
+| `workspace` | WorkspaceSpec | no | Workspace a host attaches to a task. |
+| `controller` | Name | no | Controller name; overrides `config.controller.name`. |
+
+`config` is the run configuration of section 9. The runtime validates it completely before creating the run,
+persists it with the run, and never changes it afterwards.
+
+Result:
+
+<!-- members: schema/host.schema.json#/$defs/RunSnapshot -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `status` | RunStatus | yes | State of a run. |
+| `seq` | integer ≥ 0 | yes | Sequence number of the run's last durable event. |
+
+Errors: `conflict` when `run` names an existing run (`data.reason` `run_exists`); `validation_failed` with
+`data.stage` `config` when the configuration refers to something that does not exist (an unknown controller,
+worker, tool or provider, a tool name provided twice) or when the workspace cannot be opened;
+`isolation_unavailable` when the workspace kind is not available.
+
+`start` returns as soon as the run is created and durable. It does not wait for the first decision. The run
+status in the reply is `running`.
+
+<!-- fixture: fixtures/valid/host/StartRequest/minimal.json -->
+```json
+{
+  "v": 1,
+  "id": "h2",
+  "op": "start",
+  "params": {
+    "task": {
+      "input": {
+        "task": "Return an empty string if the input is empty."
+      }
+    },
+    "config": {
+      "version": 1,
+      "controller": {
+        "kind": "builtin",
+        "name": "one-pass"
+      }
+    }
+  }
+}
+```
+
+### 8.4 events
+
+<!-- members: schema/host.schema.json#/$defs/EventsParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `after` | integer ≥ 0 | yes | Cursor: return events with a greater `seq`. 0 reads from the beginning. |
+| `limit` | integer ≥ 1, ≤ 1000 | no | Maximum number of events. Absent means 100. |
+| `wait_ms` | integer ≥ 0 | no | How long to wait for a first event when none is available. Absent means 0. |
+
+<!-- members: schema/host.schema.json#/$defs/EventsResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `events` | array of AnyEvent | yes | Durable events in `seq` order. |
+| `next` | integer ≥ 0 | yes | Cursor for the next read. |
+| `status` | RunStatus | yes | State of a run. |
+| `done` | boolean | yes | True when the run is in a final state and no durable event follows `next`. |
+
+`events` returns durable events only, in `seq` order, starting after the cursor. `next` is the `seq` of the
+last returned event, or `after` when none was returned; the host passes it as `after` in the next read. With
+`wait_ms`, a read that would return no event waits up to that long for one. The runtime MAY cap `wait_ms`; a
+cap MUST NOT be lower than 30 000. `done` is true when the run is in a final state and no durable event exists
+beyond `next`; a host that sees `done` can stop reading.
+
+A read is repeatable: the same `after` returns the same events, extended by whatever was appended since.
+
+### 8.5 subscribe and unsubscribe
+
+<!-- members: schema/host.schema.json#/$defs/SubscribeParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `after` | integer ≥ 0 | yes | Cursor: deliver events with a greater `seq`. 0 delivers from the beginning. |
+
+The reply carries the subscription ID `sub`. The runtime then sends every durable event with `seq` greater than
+`after`, in order, followed by live events as they occur, each as a notification:
+
+<!-- members: schema/host.schema.json#/$defs/EventNotification -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"event"` | yes | Always `"event"`. |
+| `sub` | SubscriptionId | yes | Identifier of an event subscription on one host connection. |
+| `event` | AnyEvent | yes | What a host MUST accept where an event is expected: a defined event, or an event of an unknown type. |
+
+Live delivery also includes ephemeral events (section 8.13). When the run is in a final state and its last
+durable event has been delivered, the runtime sends one final notification and the subscription is over:
+
+<!-- members: schema/host.schema.json#/$defs/EndNotification -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
+| `op` | `"end"` | yes | Always `"end"`. |
+| `sub` | SubscriptionId | yes | Identifier of an event subscription on one host connection. |
+
+`unsubscribe` takes `{sub}` and returns `{}`. After its reply no further notification for that subscription is
+sent, and no `end` is sent. An unknown `sub` fails with `not_found`. Subscriptions end when the connection
+closes. Subscribing to a run in a final state is allowed: the remaining events are delivered, then `end`.
+
+<!-- fixture: fixtures/valid/host/EventNotification/durable-event.json -->
+```json
+{
+  "v": 1,
+  "op": "event",
+  "sub": "sub_1",
+  "event": {
+    "type": "approval.requested",
+    "run": "run_42",
+    "seq": 17,
+    "ts": "2026-12-14T09:30:00.250Z",
+    "id": "req_8",
+    "tool": "workspace.apply_patch",
+    "effect": "run_42/5",
+    "workspace": "ws_1",
+    "workspace_revision": "rev_5",
+    "patch_ref": "diff_21",
+    "args": {
+      "patch_ref": "diff_21"
+    },
+    "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+    "effects": [
+      "fs.write"
+    ],
+    "paths": [
+      "shout.py",
+      "tests/test_shout.py"
+    ],
+    "base_hashes": {
+      "shout.py": "sha256:723acf80efba43c7be0aef80a254cfcd2df912f5a663398d8d8795f981469582",
+      "tests/test_shout.py": null
+    },
+    "expires_at": "2026-12-14T09:45:00Z",
+    "reason": "rule 1 defers every edit of the workspace"
+  }
+}
+```
+
+### 8.6 signal
+
+<!-- members: schema/host.schema.json#/$defs/SignalParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `input` | any JSON | yes | Host-defined content, delivered to the controller verbatim. |
+
+Result: `{signal, seq}` with the signal ID and the `seq` of the `signal.accepted` event. The signal is queued
+and delivered to the controller with the next decide request (section 10.6).
+
+Errors: `unsupported_capability` when the run's controller did not negotiate `signal`; `conflict` when the run
+is in a final state (`data.reason` `run_final`, `data.status`).
+
+### 8.7 resolve
+
+<!-- members: schema/host.schema.json#/$defs/ResolveParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `request` | RequestId | yes | Identifier of a pending approval or input request, unique within its run. |
+| `response` | ApprovalResponse or InputResponse | yes | An approval response for an approval request, an input response for an input request. |
+
+`response` has one of two forms, matching the kind of the pending request:
+
+| Pending request | Response | Members |
+|---|---|---|
+| approval | `ApprovalResponse` | `decision` (`allow` or `deny`), `reason` (optional), `identity` (optional) |
+| input | `InputResponse` | `value` (any JSON), `identity` (optional) |
+
+Result:
+
+<!-- members: schema/host.schema.json#/$defs/ResolveResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `request` | RequestId | yes | Identifier of a pending approval or input request, unique within its run. |
+| `status` | RunStatus | yes | State of a run. |
+| `seq` | integer ≥ 0 | yes | Sequence number of the run's last durable event. |
+
+Exactly one response satisfies a pending request. Section 10.4 defines the lifecycle. The outcomes of a
+`resolve`:
+
+| State of the request | Response | Outcome |
+|---|---|---|
+| pending | of the right form | recorded; the run continues |
+| pending | of the wrong form | `validation_failed`, `data.stage` `response`; the request stays pending |
+| pending, input with a `schema` | `value` does not satisfy the schema | `validation_failed`, `data.stage` `response`; the request stays pending |
+| resolved | equal to the recorded response | `already_resolved` |
+| resolved | different from the recorded response | `request_not_pending`, `data.state` `resolved` |
+| expired | any | `request_not_pending`, `data.state` `expired` |
+| invalidated, or its run ended | any | `request_not_pending`, `data.state` `invalidated` |
+| unknown request ID | any | `not_found` |
+
+Two approval responses are equal when their `decision` is equal. Two input responses are equal when their
+`value` is equal as JSON. `already_resolved` tells a host that retried after a lost reply that its response is
+the one on record; it can treat the code as success.
+
+<!-- fixture: fixtures/valid/host/ResolveRequest/allow-with-identity.json -->
+```json
+{
+  "v": 1,
+  "id": "h13",
+  "op": "resolve",
+  "params": {
+    "run": "run_42",
+    "request": "req_8",
+    "response": {
+      "decision": "allow",
+      "identity": "user:dana"
+    }
+  }
+}
+```
+
+### 8.8 cancel
+
+<!-- members: schema/host.schema.json#/$defs/CancelParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `reason` | string | no | Why, for people. Reported in `run.cancelled`. |
+
+Result: a run snapshot. Cancelling takes effect when the request is accepted: the status becomes `cancelled`
+durably, nothing further is dispatched, work in flight is told to stop, and whatever it still returns is
+discarded (section 10.7). `cancel` is idempotent. For a run that is already in a final state it changes
+nothing and returns that state.
+
+### 8.9 resume
+
+<!-- members: schema/host.schema.json#/$defs/ResumeParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+
+Result: a run snapshot. `resume` makes a stored run active in this runtime process and continues it
+(section 10.3). It is idempotent: for a run that is already active, or in a final state, it changes nothing
+and returns the current snapshot. It fails with `conflict` (`data.reason` `run_owned`) when another live
+process owns the run.
+
+### 8.10 result
+
+<!-- members: schema/host.schema.json#/$defs/ResultParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `wait_ms` | integer ≥ 0 | no | How long to wait for the run to leave `running`. Absent means 0. |
+
+<!-- members: schema/host.schema.json#/$defs/ResultResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `status` | RunStatus | yes | State of a run. |
+| `output` | any JSON | no | Output of the accepted `finish` action. |
+| `diffs` | array of DiffRef | yes | Diffs of the candidate revision, or of the partial result. |
+| `evidence` | array of BoundEvidence | yes | Evidence bound to that revision. |
+| `usage` | Usage | yes | Resources consumed by a run so far. |
+| `error` | Error | no | Present exactly when `status` is `failed`. |
+| `pending` | array of PendingRequest | yes | Requests that await `resolve`. |
+
+* `output` is present only when the status is `completed` and the `finish` action carried an output.
+* `error` is present exactly when the status is `failed`.
+* `diffs` and `evidence` describe the candidate revision of a completed run. For any other status they hold
+  the partial result: what the default workspace has accumulated so far and the evidence recorded for its
+  current revision.
+* `pending` lists every request that awaits `resolve`. Each item repeats the members of the
+  `approval.requested` or `input.requested` event that announced it, plus `kind` (`approval` or `input`) and
+  the `seq` of that event, so that a host can act on a result without reading events.
+
+With `wait_ms` the runtime replies as soon as the status is anything but `running`, or when the wait is over,
+whichever comes first. This lets a host loop "wait, resolve what is pending, wait again" without polling.
+
+<!-- fixture: fixtures/valid/host/ResultReply/awaiting-approval.json -->
+```json
+{
+  "v": 1,
+  "id": "h19",
+  "result": {
+    "run": "run_42",
+    "status": "awaiting_approval",
+    "diffs": [],
+    "evidence": [
+      {
+        "name": "check_patch",
+        "passed": false,
+        "summary": "1 of 2 tests failed",
+        "call": "call_2",
+        "effect": "run_42/1",
+        "tool": "check_patch",
+        "workspace": "ws_1",
+        "revision": "rev_5"
+      }
+    ],
+    "usage": {
+      "steps": 5,
+      "input_tokens": 1400,
+      "output_tokens": 300,
+      "cost_usd": 0.0088,
+      "elapsed_ms": 6100
+    },
+    "pending": [
+      {
+        "kind": "approval",
+        "seq": 17,
+        "id": "req_8",
+        "tool": "workspace.apply_patch",
+        "effect": "run_42/5",
+        "workspace": "ws_1",
+        "workspace_revision": "rev_5",
+        "patch_ref": "diff_21",
+        "args": {
+          "patch_ref": "diff_21"
+        },
+        "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+        "effects": [
+          "fs.write"
+        ],
+        "paths": [
+          "shout.py",
+          "tests/test_shout.py"
+        ],
+        "base_hashes": {
+          "shout.py": "sha256:723acf80efba43c7be0aef80a254cfcd2df912f5a663398d8d8795f981469582",
+          "tests/test_shout.py": null
+        },
+        "expires_at": "2026-12-14T09:45:00Z",
+        "reason": "rule 1 defers every edit of the workspace"
+      }
+    ]
+  }
+}
+```
+
+### 8.11 artifact
+
+<!-- members: schema/host.schema.json#/$defs/ArtifactParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `run` | RunId | yes | Identifier of a run. |
+| `ref` | ArtifactId | yes | Reference to an artifact stored by the runtime, scoped to the run that produced it. |
+| `offset` | integer ≥ 0 | no | First byte to return. Absent means 0. |
+| `limit` | integer ≥ 0, ≤ 1048576 | no | Maximum number of bytes. Absent means 65536. 0 returns the descriptor only. |
+
+<!-- members: schema/host.schema.json#/$defs/ArtifactResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `artifact` | ArtifactRef | yes | Descriptor of an artifact stored by the runtime. Large logs and patches travel as references, never inline. |
+| `offset` | integer ≥ 0 | yes | Offset of the first returned byte. |
+| `next` | integer ≥ 0 | yes | Offset of the first byte that was not returned. |
+| `eof` | boolean | yes | True when `next` equals the size of the artifact. |
+| `encoding` | `"utf8"` \| `"base64"` | yes | `utf8`: `content` is the text itself. `base64`: `content` is RFC 4648 base64 of the bytes. |
+| `content` | string | yes | The returned bytes, encoded as `encoding` says. |
+
+`offset` and `limit` count bytes of the stored artifact. For `utf8` the runtime MUST NOT split a UTF-8
+sequence: it shortens the chunk to the preceding character boundary, and it returns at least one whole
+character when `limit` is greater than 0 and the artifact has bytes left. A host reads a whole artifact by
+starting at 0 and passing `next` as the following `offset` until `eof` is true. The runtime chooses `utf8` for
+artifacts of kind `diff`, `log`, `json` and `text`, and `base64` for `binary`.
+
+Errors: `not_found` when the reference does not belong to the run; `invalid_message` when `offset` is beyond
+the end.
+
+<!-- fixture: fixtures/valid/host/ArtifactReply/whole-diff.json -->
+```json
+{
+  "v": 1,
+  "id": "h20",
+  "result": {
+    "artifact": {
+      "ref": "diff_21",
+      "kind": "diff",
+      "bytes": 148,
+      "media_type": "text/x-diff",
+      "digest": "sha256:fa3ea0c49e006900111bd25c23cc19b2d4057e923ec93a1793f636a58ad44d1d"
+    },
+    "offset": 0,
+    "next": 148,
+    "eof": true,
+    "encoding": "utf8",
+    "content": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  }
+}
+```
+
+### 8.12 Controllers and adapters served by the host
+
+A host that listed something under `provides` in `hello` serves it on the same connection. The runtime then
+sends requests *to the host*: `decide` (section 6) for a provided controller, `invoke` (section 7) for a
+provided tool, model or policy, and `cancel` notifications for them. The host answers with the replies of
+those sections.
+
+The connection therefore carries two independent request streams, one per direction, each with its own
+identifier space (section 2.3). The host tells inbound messages apart by `op`: an inbound object without `op`
+is a reply to one of the host's requests; `decide` and `invoke` are requests to answer; `event`, `end` and
+`cancel` are notifications. The runtime always sends `"op":"decide"` to a host.
+
+The capability set for these `decide` exchanges is the one negotiated in the host's `hello`.
+
+### 8.13 The event stream
+
+Every run has one ordered log of *durable* events.
+
+* A durable event has a `seq`. The first event of a run has `seq` 1 and each following event has the `seq` of
+  its predecessor plus 1. There are no gaps.
+* Durable events are never dropped, reordered or changed. They can be read again at any time with a cursor,
+  including after the run ended and from another process.
+* The first durable event is `run.started`. Exactly one of `run.completed`, `run.failed` and `run.cancelled`
+  is emitted, and it is the last durable event of the run.
+
+*Ephemeral* events report progress within a call: `model.delta` and `tool.progress`.
+
+* An ephemeral event carries `"ephemeral": true` and the `seq` of the last durable event that preceded it. It
+  has no sequence number of its own.
+* Ephemeral events are delivered only to live subscriptions. They are not stored, never returned by `events`
+  and never replayed.
+* When a consumer falls behind, the runtime MAY merge consecutive ephemeral events of one call into one, or
+  drop all but the latest, and sets `coalesced` to the number of adapter deltas the event stands for. For
+  canonical model deltas, merging concatenates `text`. A slow consumer never delays a run and never causes a
+  durable event to be lost: durable events stay in the log until the consumer reads them.
+
+The cursor is the `seq` of the last durable event a host has processed. A host that reconnects passes it as
+`after` and continues without loss. Delivery across a reconnect is at-least-once; a host that must not process
+an event twice compares `seq` with its cursor.
+
+**Hosts MUST ignore events whose `type` they do not know**, and MUST still advance their cursor past them.
+New event types can appear in a minor release. The schema `AnyEvent` describes what a host has to accept: a
+defined event, or an object with an unknown `type` and valid `type`, `run` and `seq`.
+
+Every event has these members, plus those of its type:
+
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | string | yes | Event type. |
+| `run` | RunId | yes | Run the event belongs to. |
+| `seq` | integer ≥ 1 | yes | Position in the durable log; for an ephemeral event, the position of the last durable event. |
+| `ts` | Timestamp | no | When the event was recorded. |
+| `ephemeral` | `true` | ephemeral events only | Marks an ephemeral event. Durable events do not have this member. |
+
+Events never contain controller state, signal content, input values or credentials.
+
+### 8.14 Event catalogue
+
+All events of version 1. "D" is durable, "E" ephemeral. The members listed are in addition to those of
+section 8.13; a member in *italics* is optional. Full definitions are in
+[`events.schema.json`](schema/events.schema.json).
+
+| Type | | Members | Emitted when |
+|---|---|---|---|
+| `run.started` | D | `controller`, *`workspace`*, *`workspace_revision`*, *`parent`* | The run was created. Always `seq` 1. |
+| `run.status` | D | `status`, *`previous`* | The run moved between `running`, `awaiting_approval` and `awaiting_input`. |
+| `run.resumed` | D | `revision`, `status`, `pending` | The run was recovered from the store. |
+| `run.completed` | D | *`output`*, `diffs`, `evidence`, `usage` | A `finish` was accepted. |
+| `run.failed` | D | `error`, `usage` | The run ended with an error. |
+| `run.cancelled` | D | *`reason`*, `usage` | The run was cancelled. |
+| `step.decided` | D | `revision`, `effect`, `action` `{type, name?}` | A decision was accepted and recorded with the intent to run its action. |
+| `model.started` | D | `call`, `effect`, `name`, `provider`, *`model`*, *`attempt`* | A model adapter was invoked. |
+| `model.delta` | E | `call`, `name`, `delta`, *`coalesced`* | A model adapter sent a delta. |
+| `model.completed` | D | `call`, `effect`, `name`, *`provider`*, *`model`*, *`usage`*, *`stop`*, *`value`* or *`value_ref`*, *`duration_ms`* | A model call returned. |
+| `model.failed` | D | `call`, `effect`, `name`, *`provider`*, *`model`*, `error`, *`fallback`* | A model call failed. `fallback` names the provider tried next. |
+| `tool.started` | D | `call`, `effect`, `tool`, *`args`* or *`args_ref`*, *`workspace`*, *`workspace_revision`* | Execution of a tool began. |
+| `tool.progress` | E | `call`, `tool`, `delta`, *`coalesced`* | A tool sent a delta. |
+| `tool.completed` | D | `call`, `effect`, `tool`, *`value`* or *`value_ref`*, *`workspace_revision`*, *`duration_ms`* | A tool returned a value. |
+| `tool.failed` | D | `effect`, `tool`, `error`, *`call`*, *`duration_ms`* | A tool action ended with an error, whether or not execution began. |
+| `policy.decided` | D | `effect`, `tool`, `decision`, *`reason`*, *`rule`*, `request` (exactly when `decision` is `defer`) | Policy was evaluated for a tool action. |
+| `approval.requested` | D | `id`, `tool`, *`effect`*, *`workspace`*, *`workspace_revision`*, *`patch_ref`*, *`args`* or *`args_ref`*, *`args_hash`*, *`effects`*, *`paths`*, *`base_hashes`*, *`expires_at`*, *`reason`* | Policy deferred a tool action. |
+| `approval.resolved` | D | `id`, `decision`, *`identity`*, *`reason`*, *`tool`*, *`effect`* | The host answered. |
+| `approval.expired` | D | `id`, *`tool`*, *`effect`* | The deadline passed unanswered. |
+| `approval.invalidated` | D | `id`, *`tool`*, *`effect`*, *`paths`*, *`workspace_revision`*, *`reason`* | What the approval was bound to changed. |
+| `input.requested` | D | `id`, `prompt`, *`schema`*, *`expires_at`*, *`effect`* | The controller asked the host for information. |
+| `input.resolved` | D | `id`, *`identity`* | The host answered. |
+| `input.expired` | D | `id` | The deadline passed unanswered. |
+| `signal.accepted` | D | `signal` | A signal was queued. |
+| `signal.delivered` | D | `signal`, `revision` | A signal was handed to the controller. |
+| `checkpoint.saved` | D | `revision`, *`label`*, *`effect`* | A `checkpoint` action was recorded. |
+| `evidence.recorded` | D | `evidence` | The engine added an item to the evidence ledger. |
+| `context.assembled` | D | `effect`, `name`, *`builder`*, `items`, `bytes`, *`tokens`* | A context builder assembled the input of a model call. |
+| `effect.reconciled` | D | `effect`, `tool`, `outcome` | After a restart the engine determined what happened to an interrupted effect. |
+| `budget.exceeded` | D | `limit`, `max`, `used` | A limit was reached. `run.failed` follows. |
+| `child.started` | D | `child`, `key`, *`effect`* | A child run was created. |
+| `child.finished` | D | `child`, `key`, `status` | A child run ended. |
+| `custom` | D | `name`, *`data`*, *`revision`* | The controller published an event with `emit`. |
+
+Ordering guarantees within one run, beyond `seq` order:
+
+1. `step.decided` precedes every event that carries its `effect`.
+2. For a tool action: `policy.decided`; if deferred, `approval.requested`, `run.status` (`awaiting_approval`),
+   then exactly one of `approval.resolved`, `approval.expired` and `approval.invalidated`, then `run.status`
+   (`running`); if execution begins, `tool.started`; finally exactly one of `tool.completed` and `tool.failed`.
+3. `tool.started` is emitted before the tool is invoked. For a tool that is not idempotent the event is the
+   durable *started* mark of section 10.3.
+4. For a model action: per attempt `model.started` then exactly one of `model.completed` and `model.failed`.
+5. `evidence.recorded` follows the `tool.completed` of the call that produced the evidence.
+6. `budget.exceeded` directly precedes the `run.failed` it causes.
+
+This is the approval request of the plan of the project, exactly as given there. It is a valid
+`approval.requested` event:
+
+<!-- fixture: fixtures/valid/events/ApprovalRequested/plan-example.json -->
+```json
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "id": "req_8",
+  "tool": "workspace.apply_patch",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21"
+}
+```
+
+And one that uses every binding member:
+
+<!-- fixture: fixtures/valid/events/ApprovalRequested/fully-bound.json -->
+```json
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "id": "req_8",
+  "tool": "workspace.apply_patch",
+  "effect": "run_42/5",
+  "workspace": "ws_1",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21",
+  "args": {
+    "patch_ref": "diff_21"
+  },
+  "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+  "effects": [
+    "fs.write"
+  ],
+  "paths": [
+    "shout.py",
+    "tests/test_shout.py"
+  ],
+  "base_hashes": {
+    "shout.py": "sha256:723acf80efba43c7be0aef80a254cfcd2df912f5a663398d8d8795f981469582",
+    "tests/test_shout.py": null
+  },
+  "expires_at": "2026-12-14T09:45:00Z",
+  "reason": "rule 1 defers every edit of the workspace"
+}
+```
+
+## 9. Run configuration
+
+`start` takes a versioned configuration document. It is persisted with the run, so a run can be resumed by a
+process that was started differently. Schema: [`config.schema.json`](schema/config.schema.json).
+
+<!-- members: schema/config.schema.json#/$defs/RunConfig -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `version` | `1` | yes | Version of this configuration format. |
+| `controller` | Controller | yes | Which controller drives the run. |
+| `models` | object of ModelBinding | no | Model roles, by role name. |
+| `tools` | array of Name | no | Tools the run may use. Absent means none. |
+| `workers` | object of Worker | no | Worker processes, by worker name. |
+| `policy` | Policy | no | Absent means `{"default": "deny"}`. |
+| `verify` | Verify | no | Verification gate. |
+| `context` | Context | no | Context builder settings. |
+| `budget` | Budget | no | Limits of a run. An absent member means no limit. |
+| `grants` | EffectClasses | no | Side-effect classes the task may cause at all. Absent means none. |
+| `deadlines` | Deadlines | no | Deadlines of single requests, in milliseconds. |
+
+`version` is the version of the configuration format, not of the protocol
+([`VERSIONING.md`](VERSIONING.md)). A `start` request whose configuration has another version does not
+validate and is refused with `invalid_message`.
+
+**`controller`**
+
+<!-- members: schema/config.schema.json#/$defs/Controller -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `kind` | `"builtin"` \| `"host"` \| `"worker"` | yes | `builtin`: compiled into the runtime. `host`: served by the host on its connection. `worker`: served by a worker process. |
+| `name` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
+| `worker` | Name | no | Key in `workers`. Required when `kind` is `worker`, forbidden otherwise. |
+| `options` | object | no | Settings for a built-in controller. Not sent on the wire. |
+
+`builtin` selects a controller compiled into the runtime. `host` selects a controller the host listed under
+`provides.controllers`. `worker` selects a controller served by the worker named in `worker`. `options` is
+passed to a built-in controller when it is constructed; it is not sent on the wire, so a host or worker
+controller takes its settings from the task input.
+
+**`models`** maps role names to bindings.
+
+<!-- members: schema/config.schema.json#/$defs/ModelBinding -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `provider` | Name | yes | Model adapter: built into the runtime, or listed under `provides.models` by a worker or the host. |
+| `model` | string | no | Provider's model identifier. |
+| `options` | object | no | Provider options, for example `{"api_key_env": "NAME"}`. Never a credential. |
+| `fallback` | array of ModelTarget | no | Bindings tried in order when the previous one fails with `model_failed` or `deadline_exceeded`. |
+
+`provider` names a model adapter: one built into the runtime, or one listed under `provides.models` by a
+worker or by the host. `options` is handed to the adapter. `fallback` is an ordered list of
+`{provider, model?, options?}`.
+
+**`tools`** lists the names of the tools the run may use. Tools come from the runtime's built-in set and from
+the `provides.tools` of the configured workers and of the host. A tool that is not listed does not exist for
+the run.
+
+**`workers`** maps worker names to processes.
+
+<!-- members: schema/config.schema.json#/$defs/Worker -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `command` | array of string | yes | Program and arguments. No shell is involved. |
+| `handshake` | boolean | no | Absent means true. With false the runtime sends no `hello` and uses only the base capabilities. |
+| `env` | object of EnvValue | no | Variables added to the environment of the worker. Beyond these and the fixed baseline the specification lists, nothing is inherited from the runtime. |
+| `provides` | WorkerProvides | no | What the worker serves. Required when `handshake` is false, forbidden otherwise. |
+
+The runtime starts the process without a shell: `command` is the argument vector, and its first item is
+looked up on the runtime's own `PATH` when it contains no path separator. The worker does not inherit the
+runtime's environment. Its environment consists of
+
+* a fixed baseline that the runtime copies from its own environment where set: `PATH`, `HOME`, `LANG`,
+  `LC_ALL`, `TZ` and `TMPDIR`, and on Windows also `SystemRoot`, `PATHEXT`, `TEMP`, `TMP` and `USERPROFILE`;
+* the variables in `env`, which take precedence over the baseline.
+
+A value in `env` is either a literal string, which MUST NOT be a secret because the configuration is stored
+and may be shown, or `{"from": "NAME"}`, which copies the variable `NAME` from the runtime's own environment
+when the worker starts and fails the start with `validation_failed` when it is not set. `{"from": …}` is the
+only way to hand a credential to a worker.
+
+**`policy`** is either a static policy evaluated by the runtime or a reference to a policy served by the host.
+
+<!-- members: schema/config.schema.json#/$defs/StaticPolicy -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `default` | PolicyDecisionKind | yes | Decision when no rule matches. |
+| `rules` | array of PolicyRule | no | Evaluated in order; the first rule that matches an effect class decides for it. |
+
+<!-- members: schema/config.schema.json#/$defs/PolicyRule -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `tool` | string | no | Tool name; `*` matches any run of characters. |
+| `effect` | EffectClass | no | Side-effect class that policy reasons about. |
+| `paths` | array of string | no | Globs over workspace-relative paths. The rule matches when every path of the call matches one of them. |
+| `decision` | PolicyDecisionKind | yes | Outcome of a policy evaluation. |
+| `deadline_ms` | integer ≥ 1 | no | With `defer`: milliseconds after which the approval request expires. |
+
+A host policy is `{"kind": "host", "name": <name>}`. Section 10.4 defines evaluation. When `policy` is absent
+the policy is `{"default": "deny"}`: no tool runs.
+
+**`verify`**: `{"require": [<evidence name>, …]}`. Section 10.9.
+
+**`context`**
+
+<!-- members: schema/config.schema.json#/$defs/Context -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `builder` | Name | no | Context builder to use. Absent means the runtime's default. |
+| `max_tokens` | integer ≥ 1 | no | Upper bound on the assembled context, in tokens. |
+| `max_bytes` | integer ≥ 1 | no | Upper bound on the assembled context, in bytes. |
+| `options` | object | no | Settings for the builder. |
+
+**`budget`**
+
+<!-- members: schema/common.schema.json#/$defs/Budget -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `max_steps` | integer ≥ 1 | no | Accepted decisions. |
+| `max_tokens` | integer ≥ 1 | no | Input plus output tokens over all model calls. |
+| `max_elapsed_ms` | integer ≥ 1 | no | Active time in milliseconds. |
+| `max_cost_usd` | number ≥ 0 | no | Reported cost of all model calls in US dollars. |
+| `max_concurrency` | integer ≥ 1 | no | Child runs executing at the same time. |
+
+**`grants`** lists the side-effect classes the task may cause at all. Absent means none.
+
+**`deadlines`**
+
+<!-- members: schema/config.schema.json#/$defs/Deadlines -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `decide_ms` | integer ≥ 1 | no | Absent means 30000. |
+| `model_ms` | integer ≥ 1 | no | Absent means 300000. |
+| `tool_ms` | integer ≥ 1 | no | Absent means 120000. |
+
+Credentials never appear in the configuration, in events or in results. A provider adapter reads its
+credential from the runtime's own environment; `options` may name the variable, as in
+`{"api_key_env": "NAME"}`, and never holds the value.
+
+<!-- fixture: fixtures/valid/config/RunConfig/coding-loop.json -->
+```json
+{
+  "version": 1,
+  "controller": {
+    "kind": "builtin",
+    "name": "coding.repair",
+    "options": {
+      "max_repairs": 2
+    }
+  },
+  "models": {
+    "coder": {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "options": {
+        "api_key_env": "ANTHROPIC_API_KEY"
+      },
+      "fallback": [
+        {
+          "provider": "local",
+          "model": "qwen2.5-coder-32b",
+          "options": {
+            "base_url": "http://127.0.0.1:8080/v1"
+          }
+        }
+      ]
+    }
+  },
+  "tools": [
+    "workspace.read",
+    "workspace.search",
+    "workspace.apply_patch",
+    "exec.check"
+  ],
+  "policy": {
+    "default": "deny",
+    "rules": [
+      {
+        "effect": "fs.read",
+        "decision": "allow"
+      },
+      {
+        "tool": "workspace.apply_patch",
+        "paths": [
+          "src/**",
+          "tests/**"
+        ],
+        "decision": "defer",
+        "deadline_ms": 900000
+      },
+      {
+        "tool": "exec.check",
+        "decision": "allow"
+      },
+      {
+        "effect": "net",
+        "decision": "deny"
+      }
+    ]
+  },
+  "verify": {
+    "require": [
+      "tests"
+    ]
+  },
+  "context": {
+    "builder": "coding.repo",
+    "max_tokens": 60000
+  },
+  "budget": {
+    "max_steps": 24,
+    "max_tokens": 400000,
+    "max_elapsed_ms": 900000,
+    "max_cost_usd": 5,
+    "max_concurrency": 1
+  },
+  "grants": [
+    "fs.read",
+    "fs.write",
+    "exec"
+  ],
+  "deadlines": {
+    "decide_ms": 10000,
+    "model_ms": 180000,
+    "tool_ms": 60000
+  }
+}
+```
+
+A run with a controller in a worker that has no handshake:
+
+<!-- fixture: fixtures/valid/config/RunConfig/worker-controller-without-handshake.json -->
+```json
+{
+  "version": 1,
+  "controller": {
+    "kind": "worker",
+    "name": "one-pass",
+    "worker": "jq"
+  },
+  "models": {
+    "coder": {
+      "provider": "scripted"
+    }
+  },
+  "workers": {
+    "jq": {
+      "command": [
+        "jq",
+        "--unbuffered",
+        "-c",
+        "-f",
+        "controller.jq"
+      ],
+      "handshake": false,
+      "provides": {
+        "controllers": [
+          {
+            "name": "one-pass"
+          }
+        ]
+      }
+    }
+  }
+}
+```
+
+## 10. Execution semantics
+
+This section defines the behaviour of the runtime that is observable through the three contracts. A controller
+or tool author needs it to know what to expect; a runtime implementer needs it to be conforming.
+
+### 10.1 Run states
+
+A run is in exactly one of six states. `completed`, `failed` and `cancelled` are final.
+
+| From | To | Cause |
+|---|---|---|
+| (none) | `running` | `start` |
+| `running` | `awaiting_approval` | policy deferred the tool action of the current step |
+| `awaiting_approval` | `running` | the approval request was resolved, expired or was invalidated |
+| `running` | `awaiting_input` | an `input` action was accepted |
+| `awaiting_input` | `running` | the input request was resolved or expired |
+| `running` | `completed` | a `finish` action was accepted and verification holds |
+| `running` | `failed` | a `fail` action; `controller_failed`; `budget_exceeded`; `verification_failed` without the capability `verify` |
+| `running`, `awaiting_approval`, `awaiting_input` | `failed` | an unexpected failure inside the runtime (`internal`) |
+| `running`, `awaiting_approval`, `awaiting_input` | `cancelled` | `cancel` |
+
+Waiting is a durable state. Nothing has to stay in memory, no thread has to stay blocked, and the host may
+come back in another process (section 10.3). A run executes one action per step, so it has at most one pending
+request at a time. A run that waits in `join` for its children is `running`.
+
+### 10.2 Steps, revisions and effect IDs
+
+    request  id = <run>/<r>   state S(r)    event E(r)         E(0) = start
+    reply    id = <run>/<r>   state S(r+1)  action A(r)        effect ID of A(r) = <run>/<r>
+    … the runtime executes A(r); its outcome is E(r+1) …
+    request  id = <run>/<r+1> state S(r+1)  event E(r+1)
+
+* The *revision* `r` counts accepted decisions. It starts at 0.
+* The runtime accepts **one decision per revision**. Accepting is a compare-and-swap on the revision: a
+  decision for revision `r` is accepted only if the stored revision still is `r`, and it makes it `r + 1`.
+* A *step* is one accepted decision. Steps count against `budget.max_steps`.
+* The `id` of the decide request for revision `r` is the **effect ID** of the action that the reply proposes.
+  It is stable: every attempt to execute that action, in any process, carries the same effect ID.
+* A *call ID* identifies one attempt to invoke an adapter. One effect may need several calls (a model
+  fallback, a re-execution after a restart). Events carry both.
+
+### 10.3 Durability and recovery
+
+Obligations of the runtime:
+
+1. **Decision and intent together.** Accepting a decision is one atomic transaction that stores the next
+   state, the action as an intent to run it, its effect ID, the new revision and the resulting events
+   (`step.decided`, `custom`, `signal.delivered`). Nothing of a decision is visible unless all of it is.
+2. **Check, then execute.** After that transaction the runtime performs the permission check
+   (section 10.4) and executes the action.
+3. **Started mark.** Before invoking a tool that is not idempotent, the runtime durably records that execution
+   starts. The `tool.started` event is that record.
+4. **Result and next event together.** Recording an outcome is one atomic transaction that stores the result
+   of the effect, the next controller event and the resulting host-facing events.
+5. **Known results are reused.** An effect ID has at most one recorded result. An effect with a recorded
+   result is never executed again.
+
+When a run is recovered, the runtime looks at what is recorded for its current revision:
+
+| Recorded | The runtime |
+|---|---|
+| a controller event, no decision for it | sends the decide request again, with the same content |
+| an intent, no started mark | continues the permission check where the record ends, then executes; a recorded policy decision or approval response is used, not asked for again |
+| a pending approval or input request | keeps waiting; deadlines are evaluated against the wall clock, so a request may have expired meanwhile |
+| a started mark without a result, for a model call or an idempotent tool | executes again, with a new call ID and the same effect ID |
+| a started mark without a result, for a tool that is not idempotent | *reconciles*: it determines from the tool's own evidence (for a patch, the hashes of the files it would have produced) whether the effect happened |
+| a result | reuses it |
+
+Reconciliation has three outcomes, reported by `effect.reconciled`: `applied` (the effect happened; the result
+is reconstructed and used), `not_applied` (it did not; the runtime executes it) and `unknown`. For `unknown`
+the runtime MUST NOT execute the tool again. The controller receives the error `unknown_outcome` and decides
+what to do. Version 1 has no reconcile message for tools served by workers: an interrupted call to a worker
+tool that is not idempotent is always `unknown`. A worker tool avoids this by being idempotent, for instance by
+remembering the `effect` IDs it has completed.
+
+Recovery is triggered by `resume`. `resolve` and `signal` for a run that is stored but not active in this
+process MUST recover it first, as if `resume` had been called. `events`, `result`, `artifact` and `cancel`
+work on a stored run without recovering it. A runtime MAY recover the non-final runs of its store when it
+starts. Every recovery appends `run.resumed`.
+
+At most one runtime process may be active for a run. A runtime MUST NOT execute effects of a run that another
+live process owns; `resume` fails with `conflict` in that case.
+
+Obligations of the other parties:
+
+* **Controllers**: section 6.6. After a recovery a controller may see a request it has already answered.
+* **Controllers that keep execution state outside `state`** use checkpoints. A `checkpoint` action has no
+  effect other than making the accompanying `state` durable as one step, and it produces the event
+  `{"type":"checkpoint","value":{}}`. After a restart such a controller receives the decide request of the
+  current revision, finds that it has no live execution for that run, restarts its logic from what it saved
+  in `state` at its last checkpoint, and disregards the event of that request. Everything it did after that
+  checkpoint may therefore happen again, with new effect IDs; the controller's author chooses checkpoints
+  accordingly.
+* **Tools**: declare `idempotent` truthfully and use `effect` to deduplicate where needed (section 7.3).
+* **Hosts**: keep the event cursor. Every host operation is safe to repeat after a lost reply: `start` with a
+  host-chosen `run` answers `conflict` when the run already exists; `resolve` answers `already_resolved`;
+  `cancel` and `resume` are idempotent; reads have no effect. A repeated `signal` is the exception: it is
+  accepted again as a new signal.
+
+### 10.4 Permissions, policy and approvals
+
+Model proposals and repository content are untrusted data. Nothing they contain can grant a permission. A
+`tool` action is executed only if it passes the following check, which the runtime performs **at execution
+time**, in this order:
+
+1. **Earlier denial.** If the same tool with the same arguments on the same workspace was denied earlier in
+   this run, the action is denied again without asking anyone (`data.source` `previous`). A denial is final
+   for that exact action in that run.
+2. **Grants.** Every side-effect class the tool declares MUST be in `config.grants`. The classes `fs.read`,
+   `fs.write` and `exec` MUST also be in the grants of the workspace the action runs on. Otherwise the action
+   is denied (`data.source` `grants`) and policy is not consulted.
+3. **Policy.** The static policy or the host policy decides `allow`, `deny` or `defer`.
+
+The effective permission is thus the intersection of host policy, workspace grants, task scope and the tool's
+own declaration. An extension can only narrow it: a tool cannot return grants, a policy cannot widen
+`config.grants`, a worker cannot provide a policy, and a child run cannot have grants its parent lacks. Only
+the host authorizes, through the configuration it passes to `start` and through `resolve`.
+
+`model` actions are not subject to policy rules. They are limited by the roles the configuration defines and
+by the budgets. The effect class `model` exists for tools that call models themselves.
+
+**Static policy.** Let E be the effect classes the tool declares and P the workspace-relative paths the call
+touches, when the tool can tell. A rule matches for an effect class `e` when all of its selectors match:
+
+* `tool`, if present, matches the tool name; `*` in it matches any run of characters;
+* `effect`, if present, equals `e`;
+* `paths`, if present, requires that P is known and not empty and that every path in P matches at least one
+  of the globs. In a glob `*` matches any run of characters except `/`, `**` matches any run of characters
+  including `/`, `?` matches one character except `/`, and matching is case-sensitive and covers the whole
+  path.
+
+For each `e` in E the decision is that of the first matching rule, in the order of `rules`, or `default` when
+none matches. For a tool that declares no effects the rules are evaluated once, and rules with an `effect`
+selector do not match. The overall decision is the most restrictive one: `deny` before `defer` before `allow`.
+When it is `defer`, the deadline is the smallest `deadline_ms` of the rules that decided `defer`, if any has
+one.
+
+**Host policy.** The runtime sends a policy query (section 7.8). No answer means `deny`.
+
+**Approval requests.** A `defer` creates a pending approval request. The run becomes `awaiting_approval`, the
+event `approval.requested` announces the request, and nothing executes until the host allows it.
+
+An approval is *bound* to:
+
+* the tool and the exact arguments (`args_hash`: `sha256:` followed by the hexadecimal SHA-256 of the
+  [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) canonical form of `args`);
+* the resource scope (`effects`, `paths`);
+* the workspace and its revision (`workspace`, `workspace_revision`), and for a patch the digest of every file
+  the patch touches (`base_hashes`; `null` for a file that must not exist);
+* once resolved, the identity that resolved it.
+
+The runtime MUST state the binding in the `approval.requested` event: `effect`, `args_hash`, `effects`, and
+`args` or `args_ref` always; `workspace` and `workspace_revision` when the action runs on a workspace; `paths`
+when the tool can tell them; `base_hashes` and `patch_ref` for a patch. The schema leaves these members
+optional so that an abbreviated event, such as the example in section 8.14, is still a valid event; a host
+MUST NOT read their absence as "unbound".
+
+The lifecycle of a request:
+
+| State | Entered when | Consequence |
+|---|---|---|
+| pending | policy deferred | the run waits |
+| resolved | `resolve` recorded the one accepted response | `allow`: the action executes, once; `deny`: the controller receives `denied` (`data.source` `host`) |
+| expired | `expires_at` passed without a response | the action does not run; the controller receives `request_expired` |
+| invalidated | something the request is bound to changed, or the run ended | the action does not run; the controller receives `request_invalidated` |
+
+* A state other than pending is final. Stale and duplicate responses are rejected as section 8.7 lists.
+* **No response means no execution.** A request without a deadline waits indefinitely.
+* Before executing an allowed action the runtime MUST verify that the binding still holds: every file in
+  `base_hashes` still has the recorded digest, or, where there are no base hashes, the workspace still has
+  the bound revision. If the binding does not hold, the action MUST NOT run and the controller receives
+  `request_invalidated`. The runtime SHOULD also verify when a response arrives and MAY verify at other
+  times. A pending request found invalid becomes invalidated (`approval.invalidated`), and a later `resolve`
+  for it fails with `request_not_pending`.
+* A deny, by policy or by the host, is recorded for rule 1 above.
+* `identity` is an opaque string that names who authorized the decision. The runtime records it and reports
+  it in `approval.resolved`. Over pipes it is whatever the host supplies. Over HTTP section 11 applies.
+
+### 10.5 Input requests
+
+An accepted `input` action creates a pending input request. The run becomes `awaiting_input` and the event
+`input.requested` announces the request with its `prompt`, optional `schema` and, when the action had a
+`deadline_ms`, `expires_at`. The host answers with `resolve` and a `value`. If the request has a `schema` the
+runtime validates the value; a value that does not satisfy it is refused with `validation_failed` and the
+request stays pending. The controller then receives `{"type":"input","value":…}`. If the deadline passes
+first it receives the error `request_expired`. The stale and duplicate rules of section 8.7 apply.
+
+The value comes from the host and is as trusted as the task input. It is not echoed in events.
+
+### 10.6 Signals
+
+A signal lets a host supply a correction or a new constraint to a running task.
+
+1. `signal` records the signal durably, assigns its ID and appends `signal.accepted`.
+2. Signals are delivered at a **step boundary**: all signals accepted since the previous decision travel in
+   the `signals` member of the next decide request, oldest first. A signal does not interrupt an action in
+   flight and does not wake a run that waits for approval or input.
+3. When the decision for that request is accepted, the signals are recorded as delivered in the same
+   transaction and `signal.delivered` is appended for each. A request that is sent again after a recovery
+   carries the same signals.
+4. A signal that is still queued when the run ends is not delivered.
+
+Signal content comes from the host and is as trusted as the task input.
+
+### 10.7 Cancellation and late responses
+
+`cancel` takes effect when the runtime accepts it:
+
+* the status becomes `cancelled`, durably, and `run.cancelled` is the last event of the run;
+* no further action is dispatched and no further decide request is sent;
+* a pending request of the run becomes invalidated;
+* every request in flight for the run is closed and its receiver is sent a `cancel` notification;
+* child runs are cancelled too;
+* the partial result is kept and returned by `result`.
+
+A request is *closed* by its reply, by its deadline or by cancellation, whichever comes first. What arrives
+for a closed request afterwards never changes any state:
+
+| What arrives | Classification | The runtime |
+|---|---|---|
+| a reply or delta for a request closed by deadline or cancellation | late | discards and logs it |
+| a second reply for a request that was answered, or a reply whose `id` was never issued | mismatched | discards and logs it with `mismatched_reply`, and rejects the `decide` requests in flight on that connection (section 6.5) |
+| a delta after the final reply | late | discards and logs it |
+
+To tell late from mismatched, the runtime MUST remember the identifiers of the requests it closed by deadline
+or cancellation for as long as the connection lives.
+
+### 10.8 Budgets and deadlines
+
+| Limit | Counts | Checked |
+|---|---|---|
+| `max_steps` | accepted decisions | before each decide request: when `usage.steps` equals the limit, no further request is sent |
+| `max_tokens` | input plus output tokens of all model calls | after each model call |
+| `max_cost_usd` | reported cost of all model calls | after each model call |
+| `max_elapsed_ms` | active time: time spent in `running`, not in a waiting state and not while no process is active for the run | continuously; work in flight is cancelled |
+| `max_concurrency` | child runs executing at the same time | when children start; children beyond the limit wait |
+
+Reaching one of the first four fails the run with `budget_exceeded` (`data.limit` names it). The event
+`budget.exceeded` precedes `run.failed`. The partial result is kept. `max_concurrency` never fails a run.
+The consumption of a child run counts against the limits of its parent as well as its own.
+
+Every request the runtime sends has a deadline: `config.deadlines.decide_ms` for `decide` (default 30 000),
+`model_ms` for model calls (default 300 000) and `tool_ms` for tool calls (default 120 000). If less active
+time than that remains in the run's budget, the deadline is the remainder. `invoke` carries the deadline as
+`deadline_ms`. A deadline that passes closes the request (section 10.7); for an effect the controller receives
+`deadline_exceeded`, for a decision the run fails.
+
+### 10.9 Evidence and the verification gate
+
+1. A tool returns evidence with its value (section 5.3).
+2. The engine binds each item to the call ID, the effect ID, the tool, the workspace and **the revision that
+   the workspace handle of the call carried**, and appends it to the run's evidence ledger
+   (`evidence.recorded`). A tool has no way to state or alter the binding. If a call changes the workspace,
+   its evidence still describes the revision it was given, not the one it left behind.
+3. A `finish` action names a *candidate*: the workspace in its `workspace` member, or the run's default
+   workspace, at the revision it has when the action is accepted.
+4. If `config.verify.require` is set, the runtime accepts the `finish` only if, for every required name, the
+   most recent ledger item with that name **and exactly the candidate revision** has `passed` true. Evidence
+   for any other revision does not count, however recent. For a run without a workspace, items without a
+   revision count.
+5. If the gate rejects the `finish`: with the capability `verify` the controller receives
+   `{"type":"finish","error":{"code":"verification_failed","data":{"missing":[…]}}}` and the run continues;
+   without it the run fails with `verification_failed`.
+6. If the gate accepts, the run completes. Its result carries the diff reference or references that lead from
+   the base revision of the candidate workspace to the candidate revision, and every ledger item bound to the
+   candidate revision.
+
+Evidence of a child run is returned to its parent in the `join` event and is added to the parent's ledger with
+its original binding. It counts at the parent's gate under the same rule: only for the identical revision.
+
+### 10.10 Workspaces, revisions and handles
+
+A run may have a *default workspace*, given by `task.workspace`:
+
+| Kind | Meaning |
+|---|---|
+| `local` | The runtime works in place on the directory `root`. |
+| `disposable` | The runtime works on a private copy of `root`. The original is never changed. |
+| `x_…` | Implementation-defined. |
+
+* A workspace has an identifier and, at every moment, a *revision*: an opaque identifier of its content state.
+  Within a run, **equal revision identifiers MUST denote identical content**, across all workspaces of the
+  run. Whenever content changes, the revision changes.
+* The runtime changes a workspace only through tools. Content of a `local` workspace can also change behind
+  its back; the runtime detects that at the latest when it verifies a binding or the base hashes of a patch.
+* A diff is applied or reverted only after the base hash of every file it touches was checked. A mismatch is
+  `stale_revision`, and nothing is changed.
+* Tools may create further workspaces of a run from an existing revision (a fork, for a trial). All start
+  from a recorded base revision, so concurrent edits never share a working directory. Such a tool returns the
+  identifier of the new workspace in its value, and a controller addresses the workspace with the `workspace`
+  member of `tool` and `finish`, which requires the capability `workspaces`. In version 1 only tools linked
+  into the runtime can create workspaces.
+* An adapter receives a workspace as a *handle* (section 5.5) for the duration of one call. Its `grants` are
+  the classes that the call may cause on that workspace: the intersection of `config.grants`, the workspace's
+  grants and the tool's declaration.
+* The runtime never copies the content of a `disposable` workspace back to its origin. The host receives the
+  verified diff and chooses whether to apply it.
+
+### 10.11 Child runs
+
+A `spawn` action creates one child run per item. A child is a run of its own: it has a run ID, a status, an
+event log and a result, and a host observes and resolves it under its own run ID, which the parent's
+`child.started` event announces. A child inherits the configuration of its parent with these restrictions:
+
+* Its grants are the parent's, or the subset named in the child specification. A specification that names a
+  grant the parent lacks is rejected: the `spawn` fails with `validation_failed` and creates no child.
+* Its limits are those in the child specification, each capped by what the parent has left. Whatever a child
+  consumes also counts against the parent.
+* It works on a workspace of its own, forked from the current revision of the parent's default workspace.
+* It cannot use a tool, a model role or a policy its parent does not have.
+
+`join` waits for children to end and returns one `ChildResult` each, with the child's diffs and evidence, so
+that the parent can resolve conflicts and verify. A pending request of a child is resolved by the host under
+the child's run ID; the parent's status stays `running` meanwhile. Cancelling a parent cancels its children.
+
+### 10.12 Isolation
+
+A tool declares the isolation it requires (`none`, `process`, `sandbox`; section 5.2). Extensions linked into
+the runtime are trusted. Commands the runtime executes on behalf of a tool run through an executor with a
+scrubbed environment, a working directory confined to the workspace, a timeout and an output cap. If the
+runtime cannot provide the required level on the machine it runs on, the operation is disabled: the action
+fails with `isolation_unavailable` and nothing runs.
+
+### 10.13 Context provenance
+
+When a context builder assembles the input of a model call, the runtime records for every candidate item its
+provenance (`source`, `ref`), its size and whether it was selected, in the event `context.assembled`. The
+event never contains the content itself.
+
+## 11. HTTP mapping and remote workers
+
+The HTTP binding carries the same operations as the pipe transport. Its machine-readable description is an
+OpenAPI 3.1 document, `openapi.yaml`, which is published with the HTTP transport and is not part of this
+directory yet. This section fixes the mapping so that both transports stay equivalent.
+
+**General rules.**
+
+* Authentication is a bearer token: `Authorization: Bearer <token>`. A missing or invalid token is HTTP 401
+  with code `unauthorized`. Requests are made over TLS, except to a loopback address.
+* There is no `hello` for hosts. The version is the path prefix `/v1`. Bodies carry no `v` and no `id`.
+* A request body is the `params` object of the operation without the members that are in the path. For `GET`
+  the remaining members are query parameters. A successful response body is the `result` object.
+* A failed response body is `{"error": <error object>}`. The status code is derived from the code:
+
+| HTTP status | Codes |
+|---|---|
+| 400 | `invalid_message`, `unsupported_version`, `unsupported_op`, `unsupported_action`, `unsupported_capability` |
+| 401 | `unauthorized` |
+| 404 | `not_found` |
+| 409 | `conflict`, `stale_revision`, `request_not_pending`, `already_resolved`, `mismatched_reply`, `cancelled` |
+| 410 | `lease_expired` |
+| 422 | `validation_failed`, `isolation_unavailable` |
+| 504 | `deadline_exceeded` |
+| 500 | every other code |
+
+The status describes the HTTP operation, not the run. A run that failed is reported with HTTP 200 and
+`"status":"failed"` in its result.
+
+**Host operations.**
+
+| Operation | Request |
+|---|---|
+| `start` | `POST /v1/runs` |
+| `events` | `GET /v1/runs/{run}/events?after=&limit=&wait_ms=` |
+| `subscribe` | the same `GET` with `Accept: text/event-stream` |
+| `signal` | `POST /v1/runs/{run}/signal` |
+| `resolve` | `POST /v1/runs/{run}/requests/{request}/resolve` |
+| `cancel` | `POST /v1/runs/{run}/cancel` |
+| `resume` | `POST /v1/runs/{run}/resume` |
+| `result` | `GET /v1/runs/{run}/result?wait_ms=` |
+| `artifact` | `GET /v1/runs/{run}/artifacts/{ref}?offset=&limit=` |
+
+As a server-sent event stream, each event is one SSE message whose `data` is the event object and whose
+`event` field is the event type. A durable event has `id` set to its `seq`; an ephemeral event has no `id`,
+so that the `Last-Event-ID` a client sends when it reconnects is always the cursor of section 8.13. The server
+closes the stream after the last durable event of a run in a final state.
+
+For `resolve` the recorded identity is the authenticated principal of the token. A body that names a
+different `identity` is refused with `unauthorized` unless the deployment trusts that principal to act for
+others.
+
+**Remote workers.** A worker that cannot be a child process of the runtime connects to it instead and *leases*
+requests.
+
+| Step | Request | Meaning |
+|---|---|---|
+| announce | `POST /v1/workers/{worker}/hello` | The body is what a worker's `hello` result contains, with `protocol` as a range `{min, max}`. The response is `{protocol, runtime, capabilities}`. |
+| lease | `POST /v1/workers/{worker}/lease` | Long poll. The response is `{lease, expires_in_ms, request}`, where `request` is a complete `decide` or `invoke` message, or HTTP 204 when there is no work. |
+| stream | `POST /v1/workers/{worker}/leases/{lease}/delta` | The body is a stream item. |
+| renew | `POST /v1/workers/{worker}/leases/{lease}/renew` | Extends the lease. The response is `{expires_in_ms}`. |
+| reply | `POST /v1/workers/{worker}/leases/{lease}/reply` | The body is the reply message. |
+
+* A lease gives one worker the exclusive right to answer one request until the lease expires.
+* **A reply, a delta or a renewal is accepted only while its lease is valid.** Afterwards it fails with
+  `lease_expired` and has no effect.
+* A worker that needs longer than `expires_in_ms` MUST renew before the lease expires.
+* When a lease expires without a reply, the runtime treats the request as unanswered. A `decide` request, a
+  model call or a call to an idempotent tool may be leased again, to the same or to another worker. A call to
+  a tool that is not idempotent is not leased again: its outcome is unknown (section 10.3).
+* When the request of a lease was closed by cancellation or by its deadline, `renew`, `delta` and `reply`
+  fail with `cancelled` or `deadline_exceeded`, and the worker SHOULD stop working on it.
+* The deadline and the lease are independent. The deadline belongs to the request; the lease to the worker.
+
+Transport details stay out of controller and tool code: the messages a worker handles are the same over a
+pipe and over a lease.
+
+## 12. Security rules
+
+1. **Untrusted content.** Model output, tool output and repository content are data. A runtime, controller or
+   tool MUST NOT treat text found in them as an instruction from the host, and nothing in them can grant a
+   permission, change a policy, resolve a request or alter a budget. Only three things carry the host's
+   authority: the task and configuration passed to `start`, signals, and responses passed to `resolve`.
+2. **Proposals are not actions.** A tool call inside a model output does nothing. It runs only if the
+   controller issues a `tool` action, the arguments pass the tool's `input_schema`, and the permission check
+   of section 10.4 passes at execution time.
+3. **Least privilege.** The effective permission of a call is the intersection of host policy, workspace
+   grants, task scope and the tool's declaration. Extensions can only narrow it. Denial is final for the
+   exact action; no response means no execution.
+4. **Approvals are specific.** An approval covers one action with exactly the arguments, scope and revision
+   it is bound to, and executes at most once. It cannot be replayed, transferred to other arguments or used
+   after the bound files changed.
+5. **Credentials.** Credentials MUST NOT appear in the run configuration, in any protocol message, event,
+   result, artifact, extension member or error message. A provider adapter reads its credential from the
+   environment of the process it runs in. A worker does not inherit the runtime's environment (section 9),
+   and a credential reaches a worker only through `{"from": "NAME"}`. Implementations SHOULD redact
+   values that look like credentials from logs and traces, and exporting traces to a remote system is opt-in.
+6. **Confinement.** A tool MUST resolve every path against the root of its workspace handle and MUST refuse a
+   path that leaves it, including through `..`, absolute paths and symbolic links. A worker is a separate
+   process, not a sandbox: a worker tool that needs containment declares `isolation`, and the runtime disables
+   what it cannot contain.
+7. **Identifiers are not secrets and not paths.** Identifiers and names are restricted to ASCII so that they
+   cannot smuggle path separators with special meaning, control characters or bidirectional overrides into
+   logs and file names. An implementation MUST NOT use an identifier as a file path without encoding it.
+8. **Resource limits.** A receiver MUST enforce the line limit of section 2.1 and SHOULD limit JSON nesting
+   depth (128 levels is enough for every message this document defines, apart from free-form slots). Budgets
+   and deadlines bound everything a controller can request.
+9. **Display.** Events carry untrusted strings (tool names from model output, file paths, prompts). A host
+   MUST treat them as untrusted when rendering them.
+10. **Transport.** Pipes to child processes are private to the two processes. The HTTP endpoint requires
+    bearer authentication and, away from loopback, TLS.
+
+## 13. Implementing a worker from this document
+
+Everything a worker needs is in sections 2, 3, 4, 6 and 7. The loop is the same in every language:
+
+    for each line read from standard input, split on LF only:
+        parse the line as JSON                      (failure: describe on standard error, continue)
+        if it is not an object with a string "id":   describe on standard error, continue
+        if v is not 1:                               reply error unsupported_version
+        else if op is "hello":                       reply result {protocol: 1, worker, capabilities, provides}
+        else if op is "decide", or op is absent and "event" is present:
+                                                     reply {v: 1, id, state, action}
+        else if op is "invoke":                      reply {v: 1, id, value}  or  {v: 1, id, error}
+        else if op is "cancel":                      stop the work for that id; write nothing
+        else if op is absent:                        reply error invalid_message
+        else:                                        reply error unsupported_op
+        write each reply as one line, then flush
+    at end of input: exit
+
+**A controller worker** additionally:
+
+1. computes its reply from `input`, `state` and `event` alone, and returns everything it must remember in
+   `state` (section 6.6);
+2. copies the request's `id` into the reply;
+3. returns one of `model`, `tool`, `finish`, `fail`, and other actions only if it offered their capability in
+   `hello` and the runtime's `hello` offered it too (section 3.3);
+4. handles an `error` in any event, at least by returning `fail`;
+5. replies with an error object, not with silence, when it cannot decide.
+
+A controller that implements only the base profile can be validated against `DecideRequestBase` and
+`DecideReplyBase` and tested against the exchanges in [`fixtures/exchanges/`](fixtures/exchanges): send every
+odd line, compare the reply with the following even line as JSON values.
+
+**A tool worker** additionally:
+
+1. declares each tool in its `hello` reply with `input_schema`, `effects` and `idempotent` (section 5.2), or,
+   without a handshake, has the same declaration written in the run configuration;
+2. answers `invoke` for `tool:<name>` with `value` (`null` if there is nothing to return) or with an error
+   whose code is one of those in section 4.4;
+3. uses only the workspace in `handles` and stays within its `grants` (section 7.6);
+4. returns evidence as `{name, passed, summary?, data?}` and nothing else;
+5. replies `unsupported_capability` to an `invoke` that names something it does not provide;
+6. keeps standard output for protocol lines and writes diagnostics to standard error.
+
+A worker that has passed these points and validates what it sends against the schemas interoperates with a
+conforming runtime. No knowledge of the runtime's implementation, and no Reins package, is required.
+
+## 14. Schemas, fixtures and validation
+
+| Path | Content |
+|---|---|
+| [`schema/common.schema.json`](schema/common.schema.json) | identifiers, names, errors, usage, evidence, artifact and diff references, tool specification, workspace handle, budgets |
+| [`schema/controller.schema.json`](schema/controller.schema.json) | decide request and reply, controller events, actions, and the base profile |
+| [`schema/adapter.schema.json`](schema/adapter.schema.json) | worker `hello`, `invoke`, reply, delta, `cancel`, policy query and decision |
+| [`schema/host.schema.json`](schema/host.schema.json) | every host operation with its params, result, request and reply; the two subscription notifications |
+| [`schema/events.schema.json`](schema/events.schema.json) | every host-facing event type |
+| [`schema/config.schema.json`](schema/config.schema.json) | the run configuration |
+| [`schema/model.schema.json`](schema/model.schema.json) | the canonical chat request, output and delta |
+| [`fixtures/MANIFEST.json`](fixtures/MANIFEST.json) | what every fixture is and what is expected of it |
+| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest and the examples in this document |
+
+The schemas are JSON Schema draft 2020-12. Each has an `$id` under
+`https://github.com/aryehlev/reins/protocol/v1/schema/` and refers to the others by relative `$ref`. The `$id`
+values are identifiers, not download locations: a validator MUST be given the files and MUST NOT fetch
+anything. Every top-level message and document has a named entry in `$defs`; the root of each schema file is
+the union of the messages of its contract.
+
+Fixtures are single JSON documents, one per file:
+
+    fixtures/valid/<schema>/<definition>/<name>.json         MUST validate against that definition
+    fixtures/invalid/<schema>/<definition>/<name>.json       MUST be rejected by that definition
+    fixtures/invalid/<schema>/<definition>/<name>.reason.txt   one line: the single reason it is invalid
+    fixtures/malformed/<name>.raw                            a line that MUST NOT be accepted as a message
+    fixtures/malformed/<name>.reason.txt                     one line: why
+    fixtures/exchanges/<controller>.jsonl                    request line, reply line, request line, …
+
+Every invalid fixture differs from a valid message in exactly one deliberate way. Three fixtures are the
+literal examples of the project plan, byte for byte followed by one line feed, and are pinned by digest in the
+manifest: `valid/events/ApprovalRequested/plan-example.json`, `valid/controller/DecideRequest/plan-one-pass-0.json`
+and `valid/controller/DecideReply/plan-one-pass-0.json`.
+
+`MANIFEST.json` lets any language drive the fixtures without knowing the directory layout:
+
+| Member | Content |
+|---|---|
+| `manifest` | the version of the manifest format, `1` |
+| `protocol`, `schema_base`, `schemas` | the protocol version, the `$id` prefix, and the schema files by short name |
+| `definitions` | every definition that has fixtures: its schema, name, kind (`message` or `type`) and fixture counts |
+| `fixtures` | fixture path → `{schema, definition, expected}` with `expected` `valid` or `invalid`; invalid entries also carry `reason`; pinned entries carry `sha256` |
+| `malformed` | path → `{reason}` |
+| `exchanges` | path → `{schema, request, reply, controller, pairs}` |
+
+Paths in the manifest are relative to this directory. A binding or worker claims conformance to the message
+shapes by passing every entry: accepting each `valid` fixture, rejecting each `invalid` fixture and each
+malformed line.
+
+To check this directory itself:
+
+    python3 protocol/tools/validate.py
+
+The script needs Python 3.9 or later and the `jsonschema` package, version 4.18 or later. It works offline.
+
+## 15. Decisions recorded by this specification
+
+The project plan and the architecture brief leave some details open. This specification settles them as
+follows. Each is normative where it is stated above; the list is an index.
+
+| Decision | Section |
+|---|---|
+| Identifiers are 1 to 200 printable ASCII characters. Names match `^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`. | 2.4 |
+| A line is at most 16 MiB. A byte order mark, and an object with duplicate member names, are malformed. | 2.1 |
+| Extension members (`x_…`) are allowed on the top-level object of a message, on event objects and on the top-level object of the run configuration, and nowhere else. `delta` is a free-form slot. | 2.5 |
+| Strings are never normalized. Integers stay within ±(2^53 − 1). | 2.6 |
+| A malformed line, or one without a readable `id`, cannot be answered and is a fault of the connection. There are no replies with a null `id`. | 2.7 |
+| The order in which a receiver validates a message, and therefore which code a message with several faults gets. | 2.7 |
+| `cancel` names the host operation when a host sends it and the notification when the runtime sends it. The notification carries the `id` of the request to stop. | 2.2 |
+| Base capabilities are negotiated even when a peer does not list them. Unknown capability names are ignored. | 3.2 |
+| `hello` is framed with the lowest version its sender speaks; the responder selects the highest common version. | 3.2 |
+| Unknown or un-negotiated action type: `unsupported_action`. Un-negotiated member: `unsupported_capability`. Both are checked before schema validation. | 3.3 |
+| `DecideRequestBase` and `DecideReplyBase` define the base profile as schemas. | 3.3 |
+| `conflict` carries `data.reason` (`hello_required`, `hello_repeated`, `run_exists`, `run_final`, `run_owned`). | 4.3 |
+| The codes an adapter may return are restricted; others are wrapped as `tool_failed` or `model_failed`. | 4.4 |
+| Event payloads above 65 536 bytes are replaced by `args_ref` or `value_ref`. Workers cannot create artifacts in version 1. | 5.4 |
+| `finish` may omit `output`. An error reply from a controller fails the run. A reply with an unknown `id` rejects all decide requests in flight on that connection. | 6.4, 6.5 |
+| `invoke` carries `effect` (stable across attempts) and, for models, `options` `{role, model?, options?}`. | 7.3, 7.7 |
+| Two reference controllers, `one-pass` and `repair`, are defined so that recorded exchanges can test a controller in any language. | 6.7 |
+| `context`, `verifier` and `observer` adapters are not reachable over the wire in version 1. Workers provide controllers, tools and models; only hosts provide policies. | 7 |
+| The shape of `ChatDelta`. A model adapter omits optional chat members that its provider does not accept. | 7.7 |
+| A policy query and decision are defined for host policies; failure to answer means `deny`. | 7.8 |
+| `resolve`: an equal response to a resolved request is `already_resolved`; a different one is `request_not_pending` with `data.state` `resolved`. | 8.7 |
+| `result` with `wait_ms` returns when the run leaves `running`. `end` is sent only when a run in a final state has been delivered completely. | 8.5, 8.10 |
+| `artifact` reads byte ranges and never splits a UTF-8 sequence. | 8.11 |
+| The durable event log has no gaps. Hosts accept unknown event types (`AnyEvent`). | 8.13 |
+| The members of every event type. | 8.14 |
+| Configuration: `deadlines`; `workers.<name>.provides`; the baseline environment of a worker and `env` values that copy from the runtime's environment; `fallback` as an ordered list; `context` members; absent `policy` means deny. | 9 |
+| A child that asks for a grant its parent lacks fails the `spawn`; child limits are capped by what the parent has left. | 10.11 |
+| `resolve` and `signal` recover a stored run implicitly; reads and `cancel` do not. | 10.3 |
+| A `checkpoint` action has no effect besides making `state` durable; restarting from it is the controller's job. | 10.3 |
+| `model` actions are not subject to policy rules. The order of the permission check, the rule-matching algorithm and the glob syntax. | 10.4 |
+| An approval that was allowed but whose binding no longer holds at execution time fails the action with `request_invalidated`. `args_hash` uses RFC 8785. | 10.4 |
+| The runtime states the complete binding in `approval.requested`, although the schema keeps those members optional. | 10.4 |
+| Signals are delivered with the next decide request and do not wake a waiting run. | 10.6 |
+| `max_concurrency` queues children and never fails a run. `max_steps` is checked before each decide request. | 10.8 |
+| Evidence is bound to the revision the call was given. Equal revision identifiers denote identical content within a run. | 10.9, 10.10 |
+| Workspace kinds `local` and `disposable`; other kinds are prefixed `x_`. | 10.10 |
+| The HTTP status mapping, the SSE mapping and the lease rules beyond the list of endpoints. | 11 |
+| Schema `$id`s are under `https://github.com/aryehlev/reins/protocol/v1/schema/`; they are identifiers and are never fetched. | 14 |
+| `fixtures/malformed/` for lines that no schema can describe, and the format of `fixtures/MANIFEST.json`. | 14 |

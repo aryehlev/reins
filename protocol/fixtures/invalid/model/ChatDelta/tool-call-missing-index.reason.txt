@@ -1,0 +1,1 @@
+A tool call delta does not say which call it extends.

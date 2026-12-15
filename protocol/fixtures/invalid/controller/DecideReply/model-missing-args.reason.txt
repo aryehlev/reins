@@ -1,0 +1,1 @@
+A model action has no args.

@@ -1,0 +1,34 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "repair/2",
+  "run": "repair",
+  "input": {
+    "task": "Return an empty string if the input is empty.",
+    "max_attempts": 2
+  },
+  "state": {
+    "attempt": 1,
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "event": {
+    "type": "tool",
+    "name": "check_patch",
+    "value": {
+      "passed": false,
+      "failure": "test_empty_input: expected '' but got '!'"
+    },
+    "evidence": [
+      {
+        "name": "check_patch",
+        "passed": false,
+        "summary": "1 of 2 tests failed",
+        "call": "call_2",
+        "effect": "repair/1",
+        "tool": "check_patch",
+        "workspace": "ws_1",
+        "revision": "rev_5"
+      }
+    ]
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "repair/4",
+  "state": {
+    "attempt": 2,
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "action": {
+    "type": "finish",
+    "output": {
+      "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n",
+      "attempts": 2
+    },
+    "error": {
+      "code": "blocked",
+      "message": "gave up"
+    }
+  }
+}

@@ -1,0 +1,1 @@
+The handshake does not state a protocol range.

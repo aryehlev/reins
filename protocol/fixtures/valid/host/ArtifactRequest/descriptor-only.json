@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "h22",
+  "op": "artifact",
+  "params": {
+    "run": "run_42",
+    "ref": "art_77",
+    "limit": 0
+  }
+}

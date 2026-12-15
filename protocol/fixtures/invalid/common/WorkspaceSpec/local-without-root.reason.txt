@@ -1,0 +1,1 @@
+A local workspace does not name its directory.

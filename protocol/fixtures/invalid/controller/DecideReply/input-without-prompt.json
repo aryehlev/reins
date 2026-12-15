@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "id": "run_42/3",
+  "state": {
+    "asked": true
+  },
+  "action": {
+    "type": "input",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target"
+      ]
+    },
+    "deadline_ms": 600000
+  }
+}

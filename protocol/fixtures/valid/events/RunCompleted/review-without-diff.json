@@ -1,0 +1,24 @@
+{
+  "type": "run.completed",
+  "run": "review",
+  "seq": 12,
+  "output": {
+    "findings": [
+      {
+        "path": "src/lib.rs",
+        "line": 88,
+        "severity": "warning",
+        "message": "unchecked index"
+      }
+    ]
+  },
+  "diffs": [],
+  "evidence": [],
+  "usage": {
+    "steps": 4,
+    "input_tokens": 5200,
+    "output_tokens": 610,
+    "cost_usd": 0.021,
+    "elapsed_ms": 15200
+  }
+}

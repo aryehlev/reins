@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "call_11",
+  "value": {
+    "text": "Here is the patch.",
+    "tool_calls": [],
+    "stop": "end",
+    "usage": {
+      "input_tokens": 312,
+      "output_tokens": 48
+    }
+  }
+}

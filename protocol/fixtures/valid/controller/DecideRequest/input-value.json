@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "run_42/4",
+  "run": "run_42",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {
+    "asked": true
+  },
+  "event": {
+    "type": "input",
+    "value": {
+      "target": "python3.12"
+    }
+  }
+}

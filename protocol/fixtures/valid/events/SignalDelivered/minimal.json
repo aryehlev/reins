@@ -1,0 +1,7 @@
+{
+  "type": "signal.delivered",
+  "run": "run_42",
+  "seq": 14,
+  "signal": "sig_1",
+  "revision": 5
+}

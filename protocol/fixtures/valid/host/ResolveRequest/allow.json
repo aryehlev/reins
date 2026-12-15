@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "h13",
+  "op": "resolve",
+  "params": {
+    "run": "run_42",
+    "request": "req_8",
+    "response": {
+      "decision": "allow"
+    }
+  }
+}

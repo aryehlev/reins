@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "port/8",
+  "state": {
+    "phase": "join"
+  },
+  "action": {
+    "type": "join"
+  }
+}

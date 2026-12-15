@@ -1,0 +1,29 @@
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "id": "req_8",
+  "tool": "workspace.apply_patch",
+  "effect": "run_42/5",
+  "workspace": "ws_1",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21",
+  "args": {
+    "patch_ref": "diff_21"
+  },
+  "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+  "effects": [
+    "fs.write"
+  ],
+  "paths": [
+    "shout.py",
+    "tests/test_shout.py"
+  ],
+  "base_hashes": {
+    "shout.py": "sha256:723acf80efba43c7be0aef80a254cfcd2df912f5a663398d8d8795f981469582",
+    "tests/test_shout.py": null
+  },
+  "expires_at": 1797241500,
+  "reason": "rule 1 defers every edit of the workspace"
+}

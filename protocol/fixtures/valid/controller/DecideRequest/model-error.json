@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "run_42/3",
+  "run": "run_42",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {
+    "attempt": 1
+  },
+  "event": {
+    "type": "model",
+    "name": "coder",
+    "error": {
+      "code": "model_failed",
+      "message": "the provider returned HTTP 529",
+      "retryable": true,
+      "data": {
+        "provider": "anthropic",
+        "status": 529
+      }
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "type": "input.requested",
+  "run": "run_42",
+  "seq": 9,
+  "id": "req_9",
+  "prompt": "Which Python version must the fix support?",
+  "schema": {
+    "type": "object",
+    "properties": {
+      "target": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "target"
+    ]
+  },
+  "expires_at": "2026-12-14T09:40:00Z",
+  "effect": "run_42/3"
+}

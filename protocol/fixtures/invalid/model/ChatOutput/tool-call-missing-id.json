@@ -1,0 +1,29 @@
+{
+  "text": "",
+  "tool_calls": [
+    {
+      "name": "workspace.read",
+      "args": {
+        "path": "shout.py"
+      }
+    },
+    {
+      "id": "toolu_2",
+      "name": "exec.run",
+      "args": {
+        "command": [
+          "pytest",
+          "-q"
+        ]
+      }
+    }
+  ],
+  "stop": "tool_calls",
+  "usage": {
+    "input_tokens": 640,
+    "output_tokens": 96,
+    "cache_read_tokens": 512,
+    "cache_write_tokens": 0,
+    "cost_usd": 0.0031
+  }
+}

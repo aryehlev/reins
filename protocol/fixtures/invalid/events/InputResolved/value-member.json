@@ -1,0 +1,9 @@
+{
+  "type": "input.resolved",
+  "run": "run_42",
+  "seq": 10,
+  "id": "req_9",
+  "value": {
+    "target": "python3.12"
+  }
+}

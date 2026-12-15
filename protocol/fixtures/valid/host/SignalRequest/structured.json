@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "h11",
+  "op": "signal",
+  "params": {
+    "run": "run_42",
+    "input": {
+      "constraint": "python>=3.9",
+      "priority": "high"
+    }
+  }
+}

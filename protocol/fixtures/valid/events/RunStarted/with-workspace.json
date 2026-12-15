@@ -1,0 +1,9 @@
+{
+  "type": "run.started",
+  "run": "run_42",
+  "seq": 1,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "controller": "coding.repair",
+  "workspace": "ws_1",
+  "workspace_revision": "rev_5"
+}

@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "repair/2",
+  "state": {
+    "attempt": 1,
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "action": {
+    "type": "fail",
+    "error": {
+      "code": "blocked",
+      "message": "check_patch still fails after 1 attempts",
+      "data": {
+        "failure": "test_empty_input: expected '' but got '!'"
+      }
+    }
+  }
+}

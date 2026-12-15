@@ -1,0 +1,11 @@
+{
+  "type": "model.started",
+  "run": "run_42",
+  "seq": 6,
+  "call": "call_2",
+  "effect": "run_42/1",
+  "name": "coder",
+  "provider": "local",
+  "model": "qwen2.5-coder-32b",
+  "attempt": 2
+}

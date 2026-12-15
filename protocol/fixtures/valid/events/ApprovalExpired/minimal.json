@@ -1,0 +1,6 @@
+{
+  "type": "approval.expired",
+  "run": "run_42",
+  "seq": 19,
+  "id": "req_8"
+}

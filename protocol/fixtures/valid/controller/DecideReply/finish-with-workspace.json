@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "port/11",
+  "state": {
+    "phase": "finish"
+  },
+  "action": {
+    "type": "finish",
+    "output": {
+      "ported": [
+        "lexer",
+        "ast"
+      ]
+    },
+    "workspace": "ws_2"
+  }
+}

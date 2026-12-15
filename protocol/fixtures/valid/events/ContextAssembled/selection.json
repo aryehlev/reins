@@ -1,0 +1,40 @@
+{
+  "type": "context.assembled",
+  "run": "run_42",
+  "seq": 3,
+  "effect": "run_42/1",
+  "name": "coder",
+  "builder": "coding.repo",
+  "bytes": 9120,
+  "tokens": 2310,
+  "items": [
+    {
+      "source": "task",
+      "bytes": 46,
+      "tokens": 11,
+      "selected": true
+    },
+    {
+      "source": "rule",
+      "ref": "AGENTS.md",
+      "bytes": 1804,
+      "tokens": 420,
+      "selected": true
+    },
+    {
+      "source": "file",
+      "ref": "shout.py",
+      "bytes": 7270,
+      "tokens": 1879,
+      "selected": true,
+      "reason": "named by the failing test"
+    },
+    {
+      "source": "file",
+      "ref": "vendor/big_table.py",
+      "bytes": 912004,
+      "selected": false,
+      "reason": "exceeds the remaining budget"
+    }
+  ]
+}

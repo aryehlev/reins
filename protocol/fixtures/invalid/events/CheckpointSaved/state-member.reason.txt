@@ -1,0 +1,1 @@
+The event carries the controller state; state never appears in host-facing events.

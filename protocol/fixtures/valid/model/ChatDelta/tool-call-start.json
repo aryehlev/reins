@@ -1,0 +1,7 @@
+{
+  "tool_call": {
+    "index": 0,
+    "id": "toolu_1",
+    "name": "workspace.read"
+  }
+}

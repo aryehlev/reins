@@ -1,0 +1,8 @@
+{
+  "type": "approval.resolved",
+  "run": "run_42",
+  "seq": 19,
+  "id": "req_8",
+  "decision": "deny",
+  "reason": "wrong file"
+}

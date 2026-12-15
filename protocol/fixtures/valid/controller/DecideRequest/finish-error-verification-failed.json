@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/12",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "finish"
+  },
+  "event": {
+    "type": "finish",
+    "error": {
+      "code": "verification_failed",
+      "message": "no passing parity evidence for revision rev_9",
+      "data": {
+        "missing": [
+          "parity"
+        ],
+        "revision": "rev_9"
+      }
+    }
+  }
+}

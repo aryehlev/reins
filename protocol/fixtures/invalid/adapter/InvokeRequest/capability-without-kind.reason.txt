@@ -1,0 +1,1 @@
+capability lacks the kind prefix; the tool parity is tool:parity.

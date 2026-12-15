@@ -1,0 +1,4 @@
+{
+  "code": "denied",
+  "message": "policy denies fs.write outside src/"
+}

@@ -1,0 +1,1 @@
+The host operation cancel has no params; a cancel without params is the runtime's notification to an adapter.

@@ -1,0 +1,6 @@
+{
+  "type": "run.cancelled",
+  "run": "run_42",
+  "seq": 22,
+  "reason": "superseded by a newer request"
+}

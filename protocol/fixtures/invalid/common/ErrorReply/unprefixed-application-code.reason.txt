@@ -1,0 +1,1 @@
+An application-defined error code lacks the x_ prefix.

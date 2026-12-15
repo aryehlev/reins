@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "parity-checker",
+      "version": "1.0.0"
+    },
+    "capabilities": [],
+    "provides": {
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the Go and the Rust implementation on the same corpus and compare their outputs.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "baseline"
+            ],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "passed"
+            ]
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "code": "denied",
+  "message": "policy denies fs.write outside src/",
+  "stack": "at engine.rs:42"
+}

@@ -1,0 +1,1 @@
+A context item carries its content; the event records provenance, size and selection only.

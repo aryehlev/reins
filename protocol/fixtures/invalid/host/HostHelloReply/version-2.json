@@ -1,0 +1,25 @@
+{
+  "v": 2,
+  "id": "h1",
+  "result": {
+    "protocol": 1,
+    "runtime": {
+      "name": "reins",
+      "version": "0.1.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "input",
+      "checkpoint",
+      "signal",
+      "emit",
+      "children",
+      "verify",
+      "workspaces",
+      "budget"
+    ]
+  }
+}

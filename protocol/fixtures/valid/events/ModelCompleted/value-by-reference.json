@@ -1,0 +1,14 @@
+{
+  "type": "model.completed",
+  "run": "run_42",
+  "seq": 9,
+  "call": "call_3",
+  "effect": "run_42/3",
+  "name": "coder",
+  "usage": {
+    "input_tokens": 90211,
+    "output_tokens": 30102
+  },
+  "stop": "max_tokens",
+  "value_ref": "art_45"
+}

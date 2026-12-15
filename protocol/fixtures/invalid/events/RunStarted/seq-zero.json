@@ -1,0 +1,6 @@
+{
+  "type": "run.started",
+  "run": "run_42",
+  "seq": 0,
+  "controller": "one-pass"
+}

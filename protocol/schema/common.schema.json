@@ -1,0 +1,408 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/common.schema.json",
+  "title": "Reins protocol v1: shared data types",
+  "description": "Data types shared by the host, controller and adapter contracts. Each type is defined once, here. The specification is protocol/README.md.",
+  "$defs": {
+    "Version": {
+      "description": "Protocol major version, carried by every message as `v`. These schemas describe version 1.",
+      "const": 1
+    },
+    "Id": {
+      "description": "Opaque identifier: 1 to 200 printable ASCII characters (U+0021 to U+007E, no space). Receivers MUST NOT parse identifiers or derive meaning from their content.",
+      "type": "string",
+      "pattern": "^[!-~]{1,200}$"
+    },
+    "MessageId": {
+      "description": "Identifier that correlates a request with its reply and stream items. Unique among the requests in flight in one direction of one connection.",
+      "$ref": "#/$defs/Id"
+    },
+    "RunId": {"description": "Identifier of a run.", "$ref": "#/$defs/Id"},
+    "RequestId": {"description": "Identifier of a pending approval or input request, unique within its run.", "$ref": "#/$defs/Id"},
+    "CallId": {
+      "description": "Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request.",
+      "$ref": "#/$defs/Id"
+    },
+    "EffectId": {
+      "description": "Stable identifier of the effect of one accepted decision. It equals the `id` of the decide request whose reply proposed the action, and it does not change when the effect is attempted again.",
+      "$ref": "#/$defs/Id"
+    },
+    "SignalId": {"description": "Identifier of an accepted signal, unique within its run.", "$ref": "#/$defs/Id"},
+    "SubscriptionId": {"description": "Identifier of an event subscription on one host connection.", "$ref": "#/$defs/Id"},
+    "ArtifactId": {
+      "description": "Reference to an artifact stored by the runtime, scoped to the run that produced it.",
+      "$ref": "#/$defs/Id"
+    },
+    "WorkspaceId": {"description": "Identifier of a workspace handle, scoped to a run.", "$ref": "#/$defs/Id"},
+    "RevisionId": {
+      "description": "Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content.",
+      "$ref": "#/$defs/Id"
+    },
+    "Name": {
+      "description": "Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+    },
+    "CapabilityName": {
+      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget. Receivers MUST ignore names they do not know.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "Capabilities": {
+      "description": "Protocol capabilities a peer supports.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/CapabilityName"},
+      "uniqueItems": true
+    },
+    "AdapterCapability": {
+      "description": "Target of an `invoke` request: `<kind>:<name>` with kind one of tool, model, policy, context, verifier, observer.",
+      "type": "string",
+      "pattern": "^(tool|model|policy|context|verifier|observer):[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+    },
+    "EffectClass": {
+      "description": "Side-effect class that policy reasons about.",
+      "enum": ["fs.read", "fs.write", "exec", "net", "model"]
+    },
+    "EffectClasses": {
+      "description": "Set of side-effect classes.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/EffectClass"},
+      "uniqueItems": true
+    },
+    "IsolationLevel": {
+      "description": "Minimum isolation a tool requires: `none` (may run inside a trusted process), `process` (a child process with a scrubbed environment, confined working directory, timeout and output cap) or `sandbox` (filesystem and network containment).",
+      "enum": ["none", "process", "sandbox"]
+    },
+    "RunStatus": {
+      "description": "State of a run.",
+      "enum": ["running", "awaiting_approval", "awaiting_input", "completed", "failed", "cancelled"]
+    },
+    "TerminalStatus": {"description": "Final state of a run.", "enum": ["completed", "failed", "cancelled"]},
+    "ActionType": {
+      "description": "Type of a controller action in version 1.",
+      "enum": ["model", "tool", "finish", "fail", "input", "checkpoint", "spawn", "join"]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 date-time.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$"
+    },
+    "Digest": {
+      "description": "SHA-256 digest written as `sha256:` followed by 64 lowercase hexadecimal digits.",
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "JsonSchema": {
+      "description": "An embedded JSON Schema (draft 2020-12). It MUST NOT reference resources outside itself.",
+      "anyOf": [{"type": "object"}, {"type": "boolean"}]
+    },
+    "ProtocolRange": {
+      "description": "Inclusive range of protocol major versions a peer can speak.",
+      "type": "object",
+      "properties": {"min": {"type": "integer", "minimum": 1}, "max": {"type": "integer", "minimum": 1}},
+      "required": ["min", "max"],
+      "additionalProperties": false
+    },
+    "PeerInfo": {
+      "description": "Name and version of an implementation, for diagnostics only.",
+      "type": "object",
+      "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "version": {"type": "string", "minLength": 1, "maxLength": 64}
+      },
+      "required": ["name", "version"],
+      "additionalProperties": false
+    },
+    "NamedItem": {
+      "description": "A named controller, model or policy that a peer provides.",
+      "type": "object",
+      "properties": {"name": {"$ref": "#/$defs/Name"}, "description": {"description": "What it is, for people.", "type": "string"}},
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "ErrorCode": {
+      "description": "Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools).",
+      "anyOf": [
+        {
+          "enum": [
+            "invalid_message",
+            "unsupported_version",
+            "unsupported_op",
+            "unsupported_action",
+            "unsupported_capability",
+            "mismatched_reply",
+            "not_found",
+            "conflict",
+            "stale_revision",
+            "request_not_pending",
+            "already_resolved",
+            "request_expired",
+            "request_invalidated",
+            "denied",
+            "budget_exceeded",
+            "deadline_exceeded",
+            "cancelled",
+            "isolation_unavailable",
+            "validation_failed",
+            "verification_failed",
+            "tool_failed",
+            "model_failed",
+            "controller_failed",
+            "unknown_outcome",
+            "lease_expired",
+            "unauthorized",
+            "blocked",
+            "internal"
+          ]
+        },
+        {"type": "string", "pattern": "^x_[a-z0-9_]{1,62}$"}
+      ]
+    },
+    "Error": {
+      "description": "Structured error.",
+      "type": "object",
+      "properties": {
+        "code": {"$ref": "#/$defs/ErrorCode"},
+        "message": {"description": "Human-readable explanation. It MUST NOT contain credentials.", "type": "string"},
+        "retryable": {"description": "True when repeating the same request may succeed. Absent means false.", "type": "boolean"},
+        "data": {
+          "description": "Machine-readable details. Members defined per code in the specification; otherwise free-form.",
+          "type": "object"
+        }
+      },
+      "required": ["code", "message"],
+      "additionalProperties": false
+    },
+    "ErrorReply": {
+      "description": "Reply that reports the failure of a request, in any of the three contracts.",
+      "type": "object",
+      "properties": {"v": {"$ref": "#/$defs/Version"}, "id": {"$ref": "#/$defs/MessageId"}, "error": {"$ref": "#/$defs/Error"}},
+      "required": ["v", "id", "error"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "Usage": {
+      "description": "Resources consumed by a run so far.",
+      "type": "object",
+      "properties": {
+        "steps": {"description": "Accepted decisions.", "type": "integer", "minimum": 0},
+        "input_tokens": {"description": "Input tokens of all model calls.", "type": "integer", "minimum": 0},
+        "output_tokens": {"description": "Output tokens of all model calls.", "type": "integer", "minimum": 0},
+        "cost_usd": {"description": "Cost in US dollars; 0 when the providers report no price.", "type": "number", "minimum": 0},
+        "elapsed_ms": {
+          "description": "Active time in milliseconds. Time spent waiting for approval or input is not counted.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": ["steps", "input_tokens", "output_tokens", "cost_usd", "elapsed_ms"],
+      "additionalProperties": false
+    },
+    "ModelUsage": {
+      "description": "Resources consumed by one model call.",
+      "type": "object",
+      "properties": {
+        "input_tokens": {"description": "Tokens the model read.", "type": "integer", "minimum": 0},
+        "output_tokens": {"description": "Tokens the model wrote.", "type": "integer", "minimum": 0},
+        "cache_read_tokens": {"description": "Input tokens served from a provider cache.", "type": "integer", "minimum": 0},
+        "cache_write_tokens": {"description": "Input tokens written to a provider cache.", "type": "integer", "minimum": 0},
+        "reasoning_tokens": {
+          "description": "Output tokens spent on reasoning that is not part of the text.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost_usd": {
+          "description": "Cost of the call in US dollars, when the adapter knows the price.",
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": ["input_tokens", "output_tokens"],
+      "additionalProperties": false
+    },
+    "Evidence": {
+      "description": "Observation or check result as returned by a tool. The engine, not the tool, binds it to a call and a workspace revision.",
+      "type": "object",
+      "properties": {
+        "name": {"description": "Name that a verification requirement refers to.", "$ref": "#/$defs/Name"},
+        "passed": {"description": "Whether the check held.", "type": "boolean"},
+        "summary": {"description": "One line for people.", "type": "string"},
+        "data": {"description": "Free-form details."}
+      },
+      "required": ["name", "passed"],
+      "additionalProperties": false
+    },
+    "BoundEvidence": {
+      "description": "Evidence after the engine bound it to the call that produced it and to the workspace revision that the call was given.",
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/Name"},
+        "passed": {"description": "Whether the check held.", "type": "boolean"},
+        "summary": {"description": "One line for people.", "type": "string"},
+        "data": {"description": "Free-form details."},
+        "call": {"$ref": "#/$defs/CallId"},
+        "effect": {"$ref": "#/$defs/EffectId"},
+        "tool": {"description": "Tool that returned the evidence.", "$ref": "#/$defs/Name"},
+        "workspace": {"$ref": "#/$defs/WorkspaceId"},
+        "revision": {
+          "description": "Revision the workspace handle carried when the tool was invoked.",
+          "$ref": "#/$defs/RevisionId"
+        }
+      },
+      "required": ["name", "passed", "call", "effect", "tool"],
+      "additionalProperties": false,
+      "dependentRequired": {"workspace": ["revision"], "revision": ["workspace"]}
+    },
+    "ArtifactRef": {
+      "description": "Descriptor of an artifact stored by the runtime. Large logs and patches travel as references, never inline.",
+      "type": "object",
+      "properties": {
+        "ref": {"$ref": "#/$defs/ArtifactId"},
+        "kind": {
+          "description": "What the artifact holds. `json` is a stored event payload.",
+          "enum": ["diff", "log", "json", "text", "binary"]
+        },
+        "bytes": {"description": "Total size in bytes.", "type": "integer", "minimum": 0},
+        "media_type": {"description": "Media type of the content, when known.", "type": "string"},
+        "digest": {"$ref": "#/$defs/Digest"}
+      },
+      "required": ["ref", "kind", "bytes"],
+      "additionalProperties": false
+    },
+    "FileChange": {
+      "description": "One file touched by a diff.",
+      "type": "object",
+      "properties": {
+        "path": {"description": "Workspace-relative path with `/` separators.", "type": "string", "minLength": 1},
+        "change": {"enum": ["added", "modified", "deleted", "renamed"]},
+        "from": {"description": "Previous path, for `renamed`.", "type": "string", "minLength": 1}
+      },
+      "required": ["path", "change"],
+      "additionalProperties": false
+    },
+    "DiffRef": {
+      "description": "Reference to a unified diff artifact that turns `base_revision` into `revision`.",
+      "type": "object",
+      "properties": {
+        "ref": {"$ref": "#/$defs/ArtifactId"},
+        "workspace": {"$ref": "#/$defs/WorkspaceId"},
+        "base_revision": {"$ref": "#/$defs/RevisionId"},
+        "revision": {"$ref": "#/$defs/RevisionId"},
+        "bytes": {"description": "Size of the diff text in bytes.", "type": "integer", "minimum": 0},
+        "digest": {"$ref": "#/$defs/Digest"},
+        "files": {
+          "description": "The files the diff touches, when the runtime has listed them.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/FileChange"}
+        }
+      },
+      "required": ["ref", "workspace", "base_revision", "revision"],
+      "additionalProperties": false
+    },
+    "ToolSpec": {
+      "description": "Declaration of a tool: typed input, typed output and side effects.",
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/Name"},
+        "description": {"description": "What the tool does. It may be shown to a model.", "type": "string"},
+        "input_schema": {"description": "Schema the arguments are validated against before the call.", "$ref": "#/$defs/JsonSchema"},
+        "output_schema": {"description": "Schema the value is validated against after the call.", "$ref": "#/$defs/JsonSchema"},
+        "effects": {
+          "description": "Every side-effect class the tool can cause. Empty for a pure tool.",
+          "$ref": "#/$defs/EffectClasses"
+        },
+        "idempotent": {
+          "description": "True when executing the same call again is harmless. The runtime never blindly repeats a call to a tool that declares false.",
+          "type": "boolean"
+        },
+        "isolation": {"description": "Absent means `none`.", "$ref": "#/$defs/IsolationLevel"}
+      },
+      "required": ["name", "description", "input_schema", "effects", "idempotent"],
+      "additionalProperties": false
+    },
+    "WorkspaceKind": {
+      "description": "Kind of workspace. Version 1 defines `local` (operate in place on a directory) and `disposable` (operate on a private copy). Other kinds are implementation-defined and start with `x_`.",
+      "type": "string",
+      "pattern": "^(local|disposable|x_[a-z0-9_]{1,62})$"
+    },
+    "WorkspaceSpec": {
+      "description": "Workspace a host attaches to a task.",
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "#/$defs/WorkspaceKind"},
+        "root": {
+          "description": "Absolute path of the directory (`local`) or of the directory to copy (`disposable`).",
+          "type": "string",
+          "minLength": 1
+        },
+        "grants": {
+          "description": "Side-effect classes permitted on this workspace. Absent means none.",
+          "$ref": "#/$defs/EffectClasses"
+        },
+        "options": {"description": "Settings for implementation-defined kinds.", "type": "object"}
+      },
+      "required": ["kind"],
+      "additionalProperties": false,
+      "if": {"properties": {"kind": {"enum": ["local", "disposable"]}}, "required": ["kind"]},
+      "then": {"required": ["root"]}
+    },
+    "WorkspaceHandle": {
+      "description": "Scoped handle to a workspace, passed to an adapter for the duration of one call.",
+      "type": "object",
+      "properties": {
+        "id": {"$ref": "#/$defs/WorkspaceId"},
+        "kind": {"$ref": "#/$defs/WorkspaceKind"},
+        "root": {
+          "description": "Absolute path of the working directory, when the workspace is reachable through the local filesystem.",
+          "type": "string",
+          "minLength": 1
+        },
+        "revision": {"description": "Revision of the workspace when the call was dispatched.", "$ref": "#/$defs/RevisionId"},
+        "grants": {"description": "Side-effect classes the call may cause on this workspace.", "$ref": "#/$defs/EffectClasses"}
+      },
+      "required": ["id", "kind", "revision", "grants"],
+      "additionalProperties": false
+    },
+    "Handles": {
+      "description": "Scoped resource handles of one call.",
+      "type": "object",
+      "properties": {"workspace": {"$ref": "#/$defs/WorkspaceHandle"}},
+      "additionalProperties": false
+    },
+    "Budget": {
+      "description": "Limits of a run. An absent member means no limit.",
+      "type": "object",
+      "properties": {
+        "max_steps": {"description": "Accepted decisions.", "type": "integer", "minimum": 1},
+        "max_tokens": {"description": "Input plus output tokens over all model calls.", "type": "integer", "minimum": 1},
+        "max_elapsed_ms": {"description": "Active time in milliseconds.", "type": "integer", "minimum": 1},
+        "max_cost_usd": {"description": "Reported cost of all model calls in US dollars.", "type": "number", "minimum": 0},
+        "max_concurrency": {"description": "Child runs executing at the same time.", "type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "BudgetRemaining": {
+      "description": "What is left of each configured limit. A member is present only when the limit is configured.",
+      "type": "object",
+      "properties": {
+        "steps": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "elapsed_ms": {"type": "integer", "minimum": 0},
+        "cost_usd": {"type": "number", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "ApprovalDecision": {"description": "A host's answer to an approval request.", "enum": ["allow", "deny"]},
+    "PolicyDecisionKind": {"description": "Outcome of a policy evaluation.", "enum": ["allow", "deny", "defer"]},
+    "BaseHashes": {
+      "description": "Digest of each file an approval is bound to, by workspace-relative path. `null` binds to the absence of the file.",
+      "type": "object",
+      "additionalProperties": {"anyOf": [{"$ref": "#/$defs/Digest"}, {"type": "null"}]}
+    },
+    "Paths": {
+      "description": "Workspace-relative paths with `/` separators.",
+      "type": "array",
+      "items": {"type": "string", "minLength": 1}
+    }
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "h2",
+  "op": "start",
+  "params": {
+    "task": {
+      "input": "Rename the helper 𝒻′ to greet 👋🏽, keep the ñ and the é decomposed, and leave שלום עולם and مرحبا بالعالم untouched."
+    },
+    "config": {
+      "version": 1,
+      "controller": {
+        "kind": "builtin",
+        "name": "one-pass"
+      }
+    }
+  },
+  "x_locale": "he-IL"
+}

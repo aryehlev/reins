@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "repair/1",
+  "run": "repair",
+  "input": {
+    "task": "Return an empty string if the input is empty.",
+    "max_attempts": 2
+  },
+  "state": {
+    "attempt": 1
+  },
+  "event": {
+    "type": "finish",
+    "error": {
+      "code": "verification_failed",
+      "message": "parity is missing",
+      "data": {
+        "missing": [
+          "parity"
+        ]
+      }
+    }
+  }
+}

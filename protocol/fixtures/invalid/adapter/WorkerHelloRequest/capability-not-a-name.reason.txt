@@ -1,0 +1,1 @@
+A capability name contains capitals and a space.

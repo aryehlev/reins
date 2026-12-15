@@ -1,0 +1,15 @@
+{
+  "effect": "run_42/9",
+  "tool": 7,
+  "args": {
+    "command": [
+      "cargo",
+      "test"
+    ]
+  },
+  "args_hash": "sha256:3322532d8589f95c912a7c956aecd5b0d8847263b9021438c72a126041f612e8",
+  "effects": [
+    "exec",
+    "fs.read"
+  ]
+}

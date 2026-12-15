@@ -1,0 +1,10 @@
+{
+  "type": "model.started",
+  "run": "run_42",
+  "seq": 4,
+  "call": "call_1",
+  "effect": "run_42/1",
+  "name": "coder",
+  "model": "claude-opus-5-5",
+  "attempt": 1
+}

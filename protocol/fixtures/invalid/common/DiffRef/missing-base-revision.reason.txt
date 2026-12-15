@@ -1,0 +1,1 @@
+A diff reference does not name the revision it applies to.

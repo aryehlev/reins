@@ -1,0 +1,9 @@
+{
+  "type": "policy.decided",
+  "run": "run_42",
+  "seq": 15,
+  "effect": "run_42/5",
+  "tool": "workspace.apply_patch",
+  "decision": "defer",
+  "rule": 1
+}

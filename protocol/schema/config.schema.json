@@ -1,0 +1,237 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/config.schema.json",
+  "title": "Reins protocol v1: run configuration",
+  "description": "The versioned run configuration passed to `start`. The specification is protocol/README.md.",
+  "$ref": "#/$defs/RunConfig",
+  "$defs": {
+    "Controller": {
+      "description": "Which controller drives the run.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "`builtin`: compiled into the runtime. `host`: served by the host on its connection. `worker`: served by a worker process.",
+          "enum": ["builtin", "host", "worker"]
+        },
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "worker": {
+          "description": "Key in `workers`. Required when `kind` is `worker`, forbidden otherwise.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "options": {"description": "Settings for a built-in controller. Not sent on the wire.", "type": "object"}
+      },
+      "required": ["kind", "name"],
+      "additionalProperties": false,
+      "if": {"properties": {"kind": {"const": "worker"}}, "required": ["kind"]},
+      "then": {"required": ["worker"]},
+      "else": {"not": {"required": ["worker"]}}
+    },
+    "ModelTarget": {
+      "description": "One provider binding.",
+      "type": "object",
+      "properties": {
+        "provider": {
+          "description": "Model adapter: built into the runtime, or listed under `provides.models` by a worker or the host.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "model": {"description": "Provider's model identifier.", "type": "string", "minLength": 1},
+        "options": {
+          "description": "Provider options, for example `{\"api_key_env\": \"NAME\"}`. Never a credential.",
+          "type": "object"
+        }
+      },
+      "required": ["provider"],
+      "additionalProperties": false
+    },
+    "ModelBinding": {
+      "description": "Provider binding of a model role.",
+      "type": "object",
+      "properties": {
+        "provider": {
+          "description": "Model adapter: built into the runtime, or listed under `provides.models` by a worker or the host.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "model": {"description": "Provider's model identifier.", "type": "string", "minLength": 1},
+        "options": {
+          "description": "Provider options, for example `{\"api_key_env\": \"NAME\"}`. Never a credential.",
+          "type": "object"
+        },
+        "fallback": {
+          "description": "Bindings tried in order when the previous one fails with `model_failed` or `deadline_exceeded`.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/ModelTarget"}
+        }
+      },
+      "required": ["provider"],
+      "additionalProperties": false
+    },
+    "EnvValue": {
+      "description": "A literal, non-secret value, or `{\"from\": \"NAME\"}` to copy a variable from the runtime's own environment.",
+      "anyOf": [
+        {"type": "string"},
+        {
+          "type": "object",
+          "properties": {"from": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}},
+          "required": ["from"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Worker": {
+      "description": "A worker process the runtime starts and supervises.",
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Program and arguments. No shell is involved.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "minItems": 1
+        },
+        "handshake": {
+          "description": "Absent means true. With false the runtime sends no `hello` and uses only the base capabilities.",
+          "type": "boolean"
+        },
+        "env": {
+          "description": "Variables added to the environment of the worker. Beyond these and the fixed baseline the specification lists, nothing is inherited from the runtime.",
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"},
+          "additionalProperties": {"$ref": "#/$defs/EnvValue"}
+        },
+        "provides": {
+          "description": "What the worker serves. Required when `handshake` is false, forbidden otherwise.",
+          "$ref": "adapter.schema.json#/$defs/WorkerProvides"
+        }
+      },
+      "required": ["command"],
+      "additionalProperties": false,
+      "if": {"properties": {"handshake": {"const": false}}, "required": ["handshake"]},
+      "then": {"required": ["provides"]},
+      "else": {"not": {"required": ["provides"]}}
+    },
+    "PolicyRule": {
+      "description": "One rule. A rule matches a call when every selector that is present matches.",
+      "type": "object",
+      "properties": {
+        "tool": {
+          "description": "Tool name; `*` matches any run of characters.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "effect": {"$ref": "common.schema.json#/$defs/EffectClass"},
+        "paths": {
+          "description": "Globs over workspace-relative paths. The rule matches when every path of the call matches one of them.",
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "minItems": 1
+        },
+        "decision": {"$ref": "common.schema.json#/$defs/PolicyDecisionKind"},
+        "deadline_ms": {
+          "description": "With `defer`: milliseconds after which the approval request expires.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["decision"],
+      "additionalProperties": false
+    },
+    "StaticPolicy": {
+      "description": "Rules evaluated by the runtime.",
+      "type": "object",
+      "properties": {
+        "default": {"description": "Decision when no rule matches.", "$ref": "common.schema.json#/$defs/PolicyDecisionKind"},
+        "rules": {
+          "description": "Evaluated in order; the first rule that matches an effect class decides for it.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/PolicyRule"}
+        }
+      },
+      "required": ["default"],
+      "additionalProperties": false
+    },
+    "HostPolicy": {
+      "description": "Policy served by the host as adapter capability `policy:<name>`.",
+      "type": "object",
+      "properties": {"kind": {"const": "host"}, "name": {"$ref": "common.schema.json#/$defs/Name"}},
+      "required": ["kind", "name"],
+      "additionalProperties": false
+    },
+    "Policy": {"oneOf": [{"$ref": "#/$defs/StaticPolicy"}, {"$ref": "#/$defs/HostPolicy"}]},
+    "Verify": {
+      "description": "Verification gate.",
+      "type": "object",
+      "properties": {
+        "require": {
+          "description": "Evidence names that must have passed at exactly the candidate revision before `finish` is accepted.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/Name"},
+          "uniqueItems": true
+        }
+      },
+      "required": ["require"],
+      "additionalProperties": false
+    },
+    "Context": {
+      "description": "Context builder settings.",
+      "type": "object",
+      "properties": {
+        "builder": {
+          "description": "Context builder to use. Absent means the runtime's default.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "max_tokens": {"description": "Upper bound on the assembled context, in tokens.", "type": "integer", "minimum": 1},
+        "max_bytes": {"description": "Upper bound on the assembled context, in bytes.", "type": "integer", "minimum": 1},
+        "options": {"description": "Settings for the builder.", "type": "object"}
+      },
+      "additionalProperties": false
+    },
+    "Deadlines": {
+      "description": "Deadlines of single requests, in milliseconds.",
+      "type": "object",
+      "properties": {
+        "decide_ms": {"description": "Absent means 30000.", "type": "integer", "minimum": 1},
+        "model_ms": {"description": "Absent means 300000.", "type": "integer", "minimum": 1},
+        "tool_ms": {"description": "Absent means 120000.", "type": "integer", "minimum": 1}
+      },
+      "additionalProperties": false
+    },
+    "RunConfig": {
+      "description": "Versioned configuration of a run. It is persisted with the run and never contains credentials.",
+      "type": "object",
+      "properties": {
+        "version": {"description": "Version of this configuration format.", "const": 1},
+        "controller": {"$ref": "#/$defs/Controller"},
+        "models": {
+          "description": "Model roles, by role name.",
+          "type": "object",
+          "propertyNames": {"$ref": "common.schema.json#/$defs/Name"},
+          "additionalProperties": {"$ref": "#/$defs/ModelBinding"}
+        },
+        "tools": {
+          "description": "Tools the run may use. Absent means none.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/Name"},
+          "uniqueItems": true
+        },
+        "workers": {
+          "description": "Worker processes, by worker name.",
+          "type": "object",
+          "propertyNames": {"$ref": "common.schema.json#/$defs/Name"},
+          "additionalProperties": {"$ref": "#/$defs/Worker"}
+        },
+        "policy": {"description": "Absent means `{\"default\": \"deny\"}`.", "$ref": "#/$defs/Policy"},
+        "verify": {"$ref": "#/$defs/Verify"},
+        "context": {"$ref": "#/$defs/Context"},
+        "budget": {"$ref": "common.schema.json#/$defs/Budget"},
+        "grants": {
+          "description": "Side-effect classes the task may cause at all. Absent means none.",
+          "$ref": "common.schema.json#/$defs/EffectClasses"
+        },
+        "deadlines": {"$ref": "#/$defs/Deadlines"}
+      },
+      "required": ["version", "controller"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    }
+  }
+}

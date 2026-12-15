@@ -1,0 +1,10 @@
+{
+  "text": "مرحبا 👋🏽 — é",
+  "tool_calls": [],
+  "stop": "max_tokens",
+  "usage": {
+    "input_tokens": 12,
+    "output_tokens": 9,
+    "reasoning_tokens": 4
+  }
+}

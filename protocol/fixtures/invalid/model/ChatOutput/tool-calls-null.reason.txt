@@ -1,0 +1,1 @@
+tool_calls is null; an output without tool calls carries an empty array.

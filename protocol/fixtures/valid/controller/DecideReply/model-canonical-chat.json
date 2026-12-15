@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "id": "run_42/2",
+  "state": {
+    "turn": 1
+  },
+  "action": {
+    "type": "model",
+    "name": "coder",
+    "args": {
+      "system": "You fix failing tests. Propose one patch at a time.",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return an empty string if the input is empty."
+        }
+      ],
+      "tools": [
+        {
+          "name": "workspace.read",
+          "description": "Read a file.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "path"
+            ]
+          }
+        }
+      ],
+      "max_tokens": 2048
+    }
+  }
+}

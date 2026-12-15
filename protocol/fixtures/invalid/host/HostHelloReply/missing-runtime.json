@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "h1",
+  "result": {
+    "protocol": 1,
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "input",
+      "checkpoint",
+      "signal",
+      "emit",
+      "children",
+      "verify",
+      "workspaces",
+      "budget"
+    ]
+  }
+}

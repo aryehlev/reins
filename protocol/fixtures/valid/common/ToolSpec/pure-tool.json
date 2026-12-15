@@ -1,0 +1,8 @@
+{
+  "name": "outline",
+  "description": "List the symbols of a file. עברית, 中文 and emoji 🧭 are fine in descriptions.",
+  "input_schema": true,
+  "effects": [],
+  "idempotent": true,
+  "isolation": "none"
+}

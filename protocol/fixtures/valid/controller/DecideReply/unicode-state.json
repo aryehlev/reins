@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "u/0",
+  "state": {
+    "状態": "進行中",
+    "note": "é ≠ é",
+    "flag": "🏴󠁧󠁢󠁷󠁬󠁳󠁿"
+  },
+  "action": {
+    "type": "model",
+    "name": "coder",
+    "args": {
+      "task": "Rename the helper 𝒻′ to greet 👋🏽, keep the ñ and the é decomposed, and leave שלום עולם and مرحبا بالعالم untouched."
+    }
+  }
+}

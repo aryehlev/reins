@@ -1,0 +1,10 @@
+{
+  "type": "run.resumed",
+  "run": "run_42",
+  "seq": 19,
+  "revision": 5,
+  "status": "awaiting_approval",
+  "pending": [
+    "req_8"
+  ]
+}

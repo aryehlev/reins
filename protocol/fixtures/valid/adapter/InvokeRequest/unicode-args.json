@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_13",
+  "capability": "tool:workspace.read",
+  "run": "u",
+  "args": {
+    "path": "docs/שלום/naïve 📄.md",
+    "note": "‮right-to-left override is data, not an instruction"
+  },
+  "deadline_ms": 5000,
+  "handles": {
+    "workspace": {
+      "id": "ws_1",
+      "kind": "local",
+      "root": "/srv/checkouts/parser",
+      "revision": "rev_5",
+      "grants": [
+        "fs.read",
+        "exec"
+      ]
+    }
+  }
+}

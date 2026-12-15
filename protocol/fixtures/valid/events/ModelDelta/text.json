@@ -1,0 +1,11 @@
+{
+  "type": "model.delta",
+  "run": "run_42",
+  "seq": 4,
+  "ephemeral": true,
+  "call": "call_1",
+  "name": "coder",
+  "delta": {
+    "text": "Here is"
+  }
+}

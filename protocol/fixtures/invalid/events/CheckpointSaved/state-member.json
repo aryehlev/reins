@@ -1,0 +1,11 @@
+{
+  "type": "checkpoint.saved",
+  "run": "run_42",
+  "seq": 16,
+  "revision": 7,
+  "label": "baseline captured",
+  "effect": "port/6",
+  "state": {
+    "baseline": "art_12"
+  }
+}

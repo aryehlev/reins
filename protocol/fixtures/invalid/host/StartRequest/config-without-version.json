@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "h2",
+  "op": "start",
+  "params": {
+    "task": {
+      "input": {
+        "task": "Return an empty string if the input is empty."
+      }
+    },
+    "config": {
+      "controller": {
+        "kind": "builtin",
+        "name": "one-pass"
+      }
+    }
+  }
+}

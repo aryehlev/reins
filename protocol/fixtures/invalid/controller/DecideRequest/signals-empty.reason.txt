@@ -1,0 +1,1 @@
+signals is present but empty; omit it when there are none.

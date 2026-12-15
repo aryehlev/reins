@@ -1,0 +1,8 @@
+{
+  "v": 2,
+  "id": "h7",
+  "op": "unsubscribe",
+  "params": {
+    "sub": "sub_1"
+  }
+}

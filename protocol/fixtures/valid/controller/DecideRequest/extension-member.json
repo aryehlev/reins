@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "run_42/0",
+  "run": "run_42",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {},
+  "event": {
+    "type": "start"
+  },
+  "x_trace": {
+    "span": "00f067aa0ba902b7"
+  }
+}

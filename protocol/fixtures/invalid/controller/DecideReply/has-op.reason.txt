@@ -1,0 +1,1 @@
+A reply carries op; only requests and notifications do.

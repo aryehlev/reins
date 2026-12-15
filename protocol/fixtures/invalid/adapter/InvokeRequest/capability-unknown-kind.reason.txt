@@ -1,0 +1,1 @@
+plugin is not an adapter kind.

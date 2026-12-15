@@ -1,0 +1,7 @@
+{
+  "name": "lint",
+  "passed": true,
+  "call": "call_7",
+  "effect": "review/4",
+  "tool": "lint"
+}

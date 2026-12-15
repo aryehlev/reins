@@ -1,0 +1,1 @@
+coalesced is 1; an event that stands for a single delta omits the member.

@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "call_11",
+  "delta": {
+    "tool_call": {
+      "index": 0,
+      "args_delta": "{\"path\": \"sho"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "call_9",
+  "error": {
+    "code": "model_failed",
+    "message": "the provider is overloaded",
+    "retryable": true,
+    "data": {
+      "provider": "anthropic",
+      "status": 529
+    }
+  }
+}

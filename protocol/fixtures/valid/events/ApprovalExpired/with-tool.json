@@ -1,0 +1,9 @@
+{
+  "type": "approval.expired",
+  "run": "run_42",
+  "seq": 44,
+  "ts": "2026-12-14T09:45:00Z",
+  "id": "req_12",
+  "tool": "exec.run",
+  "effect": "run_42/11"
+}

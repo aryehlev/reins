@@ -1,0 +1,9 @@
+{
+  "v": 2,
+  "id": "h16",
+  "result": {
+    "run": "run_42",
+    "status": "cancelled",
+    "seq": 22
+  }
+}

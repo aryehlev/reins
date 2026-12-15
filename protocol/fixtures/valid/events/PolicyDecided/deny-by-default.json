@@ -1,0 +1,9 @@
+{
+  "type": "policy.decided",
+  "run": "run_42",
+  "seq": 30,
+  "effect": "run_42/10",
+  "tool": "http.fetch",
+  "decision": "deny",
+  "reason": "no rule matches; the default is deny"
+}

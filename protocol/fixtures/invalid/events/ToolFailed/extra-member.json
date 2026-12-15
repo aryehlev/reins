@@ -1,0 +1,18 @@
+{
+  "type": "tool.failed",
+  "run": "run_42",
+  "seq": 24,
+  "call": "call_6",
+  "effect": "run_42/6",
+  "tool": "exec.check",
+  "error": {
+    "code": "tool_failed",
+    "message": "the command exited with status 101",
+    "data": {
+      "exit_code": 101,
+      "log_ref": "art_31"
+    }
+  },
+  "duration_ms": 9120,
+  "stderr": "error[E0308]: mismatched types"
+}

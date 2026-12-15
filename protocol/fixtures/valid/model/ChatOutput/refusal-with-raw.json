@@ -1,0 +1,14 @@
+{
+  "text": "",
+  "tool_calls": [],
+  "stop": "refusal",
+  "usage": {
+    "input_tokens": 90,
+    "output_tokens": 0
+  },
+  "raw": {
+    "anthropic": {
+      "stop_reason": "refusal"
+    }
+  }
+}

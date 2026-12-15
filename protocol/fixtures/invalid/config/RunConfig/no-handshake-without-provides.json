@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "worker",
+    "name": "one-pass",
+    "worker": "jq"
+  },
+  "models": {
+    "coder": {
+      "provider": "scripted"
+    }
+  },
+  "workers": {
+    "jq": {
+      "command": [
+        "jq",
+        "--unbuffered",
+        "-c",
+        "-f",
+        "controller.jq"
+      ],
+      "handshake": false
+    }
+  }
+}

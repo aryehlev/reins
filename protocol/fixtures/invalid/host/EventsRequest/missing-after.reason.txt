@@ -1,0 +1,1 @@
+events has no cursor; 0 reads from the beginning.

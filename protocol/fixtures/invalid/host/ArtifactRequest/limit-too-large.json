@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "h21",
+  "op": "artifact",
+  "params": {
+    "run": "run_42",
+    "ref": "art_77",
+    "offset": 52363264,
+    "limit": 52428800
+  }
+}

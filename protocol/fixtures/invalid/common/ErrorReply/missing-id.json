@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "error": {
+    "code": "invalid_message",
+    "message": "params.after must be a non-negative integer",
+    "data": {
+      "path": "/params/after"
+    }
+  }
+}

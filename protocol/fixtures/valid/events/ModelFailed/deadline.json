@@ -1,0 +1,14 @@
+{
+  "type": "model.failed",
+  "run": "run_42",
+  "seq": 8,
+  "call": "call_2",
+  "effect": "run_42/1",
+  "name": "coder",
+  "provider": "local",
+  "model": "qwen2.5-coder-32b",
+  "error": {
+    "code": "deadline_exceeded",
+    "message": "no reply within 180000 ms"
+  }
+}

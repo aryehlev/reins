@@ -1,0 +1,1 @@
+run.failure is not the type of this event; the definition requires run.failed.

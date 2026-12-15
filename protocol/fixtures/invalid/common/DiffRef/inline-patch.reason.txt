@@ -1,0 +1,1 @@
+A diff reference carries the patch text inline; patches travel by reference.

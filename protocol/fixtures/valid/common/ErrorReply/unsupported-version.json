@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "hello",
+  "error": {
+    "code": "unsupported_version",
+    "message": "protocol version 2 is not supported",
+    "data": {
+      "received": 2,
+      "supported": {
+        "min": 1,
+        "max": 1
+      }
+    }
+  }
+}

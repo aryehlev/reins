@@ -1,0 +1,1 @@
+A context item does not say whether it was selected.

@@ -1,0 +1,9 @@
+{
+  "type": "policy.decided",
+  "run": "run_42",
+  "seq": 10,
+  "effect": "run_42/3",
+  "tool": "workspace.read",
+  "decision": "allow",
+  "rule": 0
+}

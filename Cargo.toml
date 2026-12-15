@@ -1,0 +1,63 @@
+# Workspace root and facade package. `reins` re-exports the member crates so that an application
+# can depend on one crate; each member is also usable on its own.
+
+[workspace]
+resolver = "2"
+members = ["protocol"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aryehlev/reins"
+homepage = "https://github.com/aryehlev/reins"
+keywords = ["agent", "coding", "harness", "sdk", "llm"]
+categories = ["development-tools"]
+
+[workspace.dependencies]
+# Member crates.
+reins-protocol = { path = "protocol", version = "0.1.0" }
+
+# Third-party crates, pinned once for the whole workspace.
+serde = { version = "1.0.200", features = ["derive"] }
+serde_json = "1.0.117"
+thiserror = "2.0"
+# Default features are off on purpose: they pull in HTTP and file retrieval of referenced schemas.
+# The protocol schemas are embedded and registered up front, so validation never touches the
+# network or the filesystem.
+jsonschema = { version = "0.66", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[package]
+name = "reins"
+description = "Headless SDK for building coding harnesses: build your own coding agent, in any language."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = ["protocol"]
+# The wire protocol: message types, embedded JSON Schemas, validation and the JSON Lines codec.
+protocol = ["dep:reins-protocol"]
+
+[dependencies]
+reins-protocol = { workspace = true, optional = true }
+
+[lints]
+workspace = true

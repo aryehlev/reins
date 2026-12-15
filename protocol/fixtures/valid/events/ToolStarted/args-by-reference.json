@@ -1,0 +1,10 @@
+{
+  "type": "tool.started",
+  "run": "run_42",
+  "seq": 33,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "call": "call_8",
+  "effect": "run_42/8",
+  "tool": "corpus.import",
+  "args_ref": "art_60"
+}

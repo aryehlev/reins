@@ -1,0 +1,8 @@
+{
+  "type": "run.resumed",
+  "run": "run_42",
+  "seq": 31,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "revision": 9,
+  "status": "running"
+}

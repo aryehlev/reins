@@ -1,0 +1,8 @@
+{
+  "role": "editor",
+  "model": "qwen2.5-coder-32b",
+  "options": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "api_key_env": "LOCAL_LLM_KEY"
+  }
+}

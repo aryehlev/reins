@@ -1,0 +1,66 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": "1",
+    "worker": {
+      "name": "port-worker",
+      "version": "0.3.1"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "emit",
+      "workspaces"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "port_package",
+          "description": "Port one Go package to Rust."
+        }
+      ],
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the Go and the Rust implementation on the same corpus and compare their outputs.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              },
+              "baseline": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package",
+              "baseline"
+            ],
+            "additionalProperties": false
+          },
+          "output_schema": {
+            "type": "object",
+            "properties": {
+              "passed": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "passed"
+            ]
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ]
+    }
+  }
+}

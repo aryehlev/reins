@@ -1,0 +1,8 @@
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 17,
+  "tool": "workspace.apply_patch",
+  "workspace_revision": "rev_5",
+  "patch_ref": "diff_21"
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "h8",
+  "op": "unsubscribe",
+  "params": {
+    "sub": "sub_2"
+  },
+  "x_reason": "tab closed"
+}

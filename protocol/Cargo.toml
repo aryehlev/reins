@@ -1,0 +1,23 @@
+[package]
+name = "reins-protocol"
+description = "The Reins wire protocol: message types, embedded JSON Schemas, validation and the JSON Lines codec."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+# The schemas are compiled into the crate with `include_str!`; the fixtures are test data.
+include = ["src/**", "schema/**", "README.md", "VERSIONING.md", "Cargo.toml"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+jsonschema = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

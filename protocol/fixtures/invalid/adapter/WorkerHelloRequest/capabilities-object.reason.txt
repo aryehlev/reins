@@ -1,0 +1,1 @@
+capabilities is an object instead of an array of names.

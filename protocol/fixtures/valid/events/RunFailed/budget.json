@@ -1,0 +1,21 @@
+{
+  "type": "run.failed",
+  "run": "run_42",
+  "seq": 40,
+  "error": {
+    "code": "budget_exceeded",
+    "message": "the run used all 24 steps",
+    "data": {
+      "limit": "max_steps",
+      "max": 24,
+      "used": 24
+    }
+  },
+  "usage": {
+    "steps": 5,
+    "input_tokens": 1840,
+    "output_tokens": 412,
+    "cost_usd": 0.0123,
+    "elapsed_ms": 9421
+  }
+}

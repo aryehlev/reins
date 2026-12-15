@@ -1,0 +1,9 @@
+{
+  "name": "check_patch",
+  "passed": true,
+  "summary": "2 of 2 tests passed",
+  "effect": "repair/3",
+  "tool": "check_patch",
+  "workspace": "ws_1",
+  "revision": "rev_6"
+}

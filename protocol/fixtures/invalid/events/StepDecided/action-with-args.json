@@ -1,0 +1,14 @@
+{
+  "type": "step.decided",
+  "run": "run_42",
+  "seq": 14,
+  "revision": 5,
+  "effect": "run_42/5",
+  "action": {
+    "type": "tool",
+    "name": "workspace.apply_patch",
+    "args": {
+      "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+    }
+  }
+}

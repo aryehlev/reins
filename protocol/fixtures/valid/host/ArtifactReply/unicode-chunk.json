@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "h24",
+  "result": {
+    "artifact": {
+      "ref": "art_81",
+      "kind": "text",
+      "bytes": 31
+    },
+    "offset": 0,
+    "next": 31,
+    "eof": true,
+    "encoding": "utf8",
+    "content": "שלום 😀 naïve 𝄞\n"
+  }
+}

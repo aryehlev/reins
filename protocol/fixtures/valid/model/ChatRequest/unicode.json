@@ -1,0 +1,9 @@
+{
+  "system": "ענה בעברית",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Rename the helper 𝒻′ to greet 👋🏽, keep the ñ and the é decomposed, and leave שלום עולם and مرحبا بالعالم untouched."
+    }
+  ]
+}

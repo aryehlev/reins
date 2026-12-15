@@ -1,0 +1,1 @@
+content is an array instead of a string.

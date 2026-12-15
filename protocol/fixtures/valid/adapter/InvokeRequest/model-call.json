@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_11",
+  "capability": "model:local",
+  "run": "run_42",
+  "args": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Return an empty string if the input is empty."
+      }
+    ],
+    "max_tokens": 1024
+  },
+  "deadline_ms": 300000,
+  "effect": "run_42/2",
+  "options": {
+    "role": "coder",
+    "model": "qwen2.5-coder-32b",
+    "options": {
+      "base_url": "http://127.0.0.1:8080/v1"
+    }
+  }
+}

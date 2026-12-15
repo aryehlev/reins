@@ -1,0 +1,1 @@
+signals requires the capability signal, which is not part of the base set.

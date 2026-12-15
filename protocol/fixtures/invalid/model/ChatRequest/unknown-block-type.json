@@ -1,0 +1,87 @@
+{
+  "system": "You fix failing tests.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Return an empty string if the input is empty."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "image",
+          "text": "I will read the file first."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_1",
+          "name": "workspace.read",
+          "input": {
+            "path": "shout.py"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_1",
+          "content": "def shout(text):\n    return text.upper() + \"!\"\n"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_2",
+          "name": "workspace.read",
+          "input": {
+            "path": "missing.py"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_2",
+          "content": [
+            {
+              "type": "text",
+              "text": "no such file"
+            }
+          ],
+          "is_error": true
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "workspace.read",
+      "description": "Read a file.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      }
+    }
+  ],
+  "max_tokens": 4096,
+  "temperature": 0,
+  "stop": [
+    "</patch>"
+  ]
+}

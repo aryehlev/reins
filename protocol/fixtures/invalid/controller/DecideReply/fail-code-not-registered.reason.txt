@@ -1,0 +1,1 @@
+A fail action uses an application code without the x_ prefix.

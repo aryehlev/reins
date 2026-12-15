@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "repair/1",
+  "run": "repair",
+  "input": {
+    "task": "Return an empty string if the input is empty.",
+    "max_attempts": 2
+  },
+  "state": {
+    "attempt": 1
+  },
+  "event": {
+    "type": "model",
+    "name": "coder",
+    "value": {
+      "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+    }
+  }
+}

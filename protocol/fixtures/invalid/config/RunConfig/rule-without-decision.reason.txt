@@ -1,0 +1,1 @@
+A policy rule has no decision.

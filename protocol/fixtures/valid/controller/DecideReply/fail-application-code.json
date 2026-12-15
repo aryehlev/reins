@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "port/3",
+  "state": {},
+  "action": {
+    "type": "fail",
+    "error": {
+      "code": "x_parity_failed",
+      "message": "outputs differ for 3 inputs"
+    }
+  }
+}

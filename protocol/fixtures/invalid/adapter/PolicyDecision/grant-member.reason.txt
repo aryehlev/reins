@@ -1,0 +1,1 @@
+A policy reply tries to add grants; a decision is allow, deny or defer and nothing else.

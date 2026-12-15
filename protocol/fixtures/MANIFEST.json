@@ -1,0 +1,4166 @@
+{
+  "manifest": 1,
+  "protocol": 1,
+  "schema_base": "https://github.com/aryehlev/reins/protocol/v1/schema/",
+  "schemas": {
+    "adapter": "schema/adapter.schema.json",
+    "common": "schema/common.schema.json",
+    "config": "schema/config.schema.json",
+    "controller": "schema/controller.schema.json",
+    "events": "schema/events.schema.json",
+    "host": "schema/host.schema.json",
+    "model": "schema/model.schema.json"
+  },
+  "definitions": [
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 6
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "kind": "message",
+      "valid": 6,
+      "invalid": 11
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "kind": "message",
+      "valid": 4,
+      "invalid": 5
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ModelCallOptions",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 15
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "kind": "message",
+      "valid": 18,
+      "invalid": 24
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "kind": "message",
+      "valid": 17,
+      "invalid": 21
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "kind": "type",
+      "valid": 4,
+      "invalid": 5
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "kind": "type",
+      "valid": 4,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunResumed",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelStarted",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelFailed",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolProgress",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalExpired",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalInvalidated",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "InputRequested",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "InputResolved",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "InputExpired",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalAccepted",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalDelivered",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "CheckpointSaved",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "EvidenceRecorded",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildStarted",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildFinished",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 6
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 8
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 6
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 5
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "kind": "message",
+      "valid": 4,
+      "invalid": 6
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 5
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 5
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "kind": "message",
+      "valid": 4,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "kind": "message",
+      "valid": 4,
+      "invalid": 6
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "kind": "message",
+      "valid": 5,
+      "invalid": 4
+    }
+  ],
+  "fixtures": {
+    "fixtures/valid/adapter/CancelNotification/cancel-call.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/CancelNotification/cancel-decide.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/CancelNotification/extension-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeDelta/text.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeDelta/tool-call-args.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeDelta/tool-progress.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeDelta/unicode-split-between-code-points.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeReply/model-output.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeReply/policy-decision.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeReply/unicode-value.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeReply/value-null.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeReply/value-with-evidence.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/large-args-by-reference.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/model-call.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/policy-query.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/tool-with-workspace.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/tool-without-handles.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/unicode-args.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ModelCallOptions/model-and-options.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ModelCallOptions",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ModelCallOptions/role-only.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ModelCallOptions",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyDecision/allow.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyDecision/defer-with-deadline.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyDecision/deny-with-reason.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyQuery/command.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyQuery/patch.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloReply/controller-and-model.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloReply/tool-only.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloRequest/all-capabilities.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloRequest/base-only.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloRequest/newer-runtime.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ArtifactRef/diff-with-digest.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ArtifactRef/large-log.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/BoundEvidence/bound-to-revision.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/BoundEvidence/no-workspace.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/DiffRef/large-diff.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/DiffRef/minimal.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Error/minimal.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Error/unicode-message.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Error/with-data.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/application-code.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/invalid-message.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/request-not-pending.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/retryable-model-failure.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/unsupported-version.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Evidence/minimal.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Evidence/with-data.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ToolSpec/apply-patch.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ToolSpec/parity.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ToolSpec/pure-tool.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Usage/typical.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/Usage/zero.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceHandle/disposable.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceHandle/implementation-defined-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceHandle/local.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceSpec/disposable.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceSpec/implementation-defined-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/WorkspaceSpec/local.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/coding-loop.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/migration.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/minimal.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/read-only-reviewer.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/worker-controller-without-handshake.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/checkpoint-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/emit.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/extension-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/fail-application-code.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/fail-blocked.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/finish-with-output.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/finish-with-workspace.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/finish-without-output.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/input-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/join-action-all.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/join-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/model-canonical-chat.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/plan-one-pass-0.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid",
+      "sha256": "ef8d8657e9ec283a9a54636853dc43abfd76497617b523515cbdbfcba275e201"
+    },
+    "fixtures/valid/controller/DecideReply/spawn-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/tool-action-with-workspace.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/tool-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReply/unicode-state.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReplyBase/fail-blocked.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReplyBase/finish-with-output.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReplyBase/plan-one-pass-0.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideReplyBase/tool-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/checkpoint-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/extension-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/finish-error-verification-failed.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/input-error-expired.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/input-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/join-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/model-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/model-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/plan-one-pass-0.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid",
+      "sha256": "d36089c749c29c22acf703687ca0d84345ec6dbe7ea5282552cf12a53fa35be9"
+    },
+    "fixtures/valid/controller/DecideRequest/signals-and-budget.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/spawn-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/start-with-op.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/tool-error-application-code.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/tool-error-denied.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/tool-value-large-output-by-reference.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/tool-value-with-evidence.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/unicode-escaped.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/unicode-input.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequestBase/model-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequestBase/plan-one-pass-0.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequestBase/tool-error-denied.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequestBase/tool-value-with-evidence.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalExpired/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalExpired",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalExpired/with-tool.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalExpired",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalInvalidated/file-changed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalInvalidated",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalInvalidated/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalInvalidated",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalRequested/command-with-large-args.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalRequested/fully-bound.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalRequested/plan-example.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "valid",
+      "sha256": "94cabbe11e93edb25cfa576faece71e9c2fa487a8555ac028d7dfdcc5dda31cd"
+    },
+    "fixtures/valid/events/ApprovalResolved/allowed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalResolved/denied.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/BudgetExceeded/cost.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/BudgetExceeded/steps.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/CheckpointSaved/labelled.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "CheckpointSaved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/CheckpointSaved/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "CheckpointSaved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ChildFinished/completed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildFinished",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ChildFinished/failed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildFinished",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ChildStarted/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ChildStarted/with-effect.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ContextAssembled/empty.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ContextAssembled/selection.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/Custom/parity-checked.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/Custom/unicode-data.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/Custom/without-data.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/EffectReconciled/applied.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/EffectReconciled/not-applied.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/EffectReconciled/unknown.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/EvidenceRecorded/failed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EvidenceRecorded",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/EvidenceRecorded/passed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EvidenceRecorded",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputExpired/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputExpired",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputExpired/with-timestamp.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputExpired",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputRequested/unicode-prompt.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputRequested",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputRequested/with-schema.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputRequested",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputResolved/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputResolved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/InputResolved/with-identity.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputResolved",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelCompleted/inline-value.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelCompleted/value-by-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelDelta/coalesced.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelDelta/text.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelDelta/unicode.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelFailed/deadline.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelFailed/with-fallback.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelStarted/fallback.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ModelStarted/primary.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/PolicyDecided/allow-by-rule.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/PolicyDecided/defer.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/PolicyDecided/deny-by-default.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunCancelled/with-reason.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunCancelled/without-reason.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunCompleted/large-diff-by-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunCompleted/review-without-diff.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunCompleted/with-diff-and-evidence.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunFailed/blocked.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunFailed/budget.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunFailed/controller-failed.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunResumed/nothing-pending.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunResumed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunResumed/with-pending-request.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunResumed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStarted/child-run.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStarted/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStarted/with-workspace.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStatusChanged/awaiting-approval.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStatusChanged/awaiting-input.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunStatusChanged/running-again.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/SignalAccepted/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalAccepted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/SignalAccepted/with-extension.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalAccepted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/SignalDelivered/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalDelivered",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/SignalDelivered/second-signal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalDelivered",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/StepDecided/finish.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/StepDecided/tool.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolCompleted/inline-value.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolCompleted/null-value.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolCompleted/value-by-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolFailed/denied-before-execution.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolFailed/failed-during-execution.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolFailed/unknown-outcome.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolProgress/coalesced.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolProgress",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolProgress/counter.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolProgress",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolStarted/args-by-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ToolStarted/inline-args.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/UnknownEvent/future-type.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/UnknownEvent/minimal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/binary.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/descriptor-only.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/middle-of-large-log.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/unicode-chunk.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/whole-diff.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactRequest/descriptor-only.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactRequest/first-chunk.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactRequest/range.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/CancelReply/already-completed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/CancelReply/cancelled.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/CancelRequest/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/CancelRequest/with-reason.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EndNotification/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EndNotification/with-extension.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventNotification/durable-event.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventNotification/ephemeral-delta.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventNotification/unknown-event-type-tolerated.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsReply/empty-and-done.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsReply/page.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsReply/unknown-event-type-tolerated.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsRequest/from-beginning.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsRequest/long-poll.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/HostHelloReply/base-only.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/HostHelloReply/negotiated.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/HostHelloRequest/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/HostHelloRequest/providing-controller-and-tool.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/HostHelloRequest/providing-policy-and-model.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveReply/running-again.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveReply/still-waiting.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveRequest/allow-with-identity.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveRequest/allow.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveRequest/deny-with-reason.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveRequest/input-value.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/awaiting-approval.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/awaiting-input.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/cancelled-with-partial-result.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/completed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/failed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultRequest/immediate.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultRequest/waiting.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResumeReply/awaiting-approval.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResumeReply/completed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResumeRequest/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResumeRequest/with-extension.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalReply/accepted.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalReply/second.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalRequest/correction.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalRequest/structured.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalRequest/unicode.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartReply/host-chosen-run-id.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartReply/running.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartRequest/coding-task.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartRequest/host-chosen-run-id.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartRequest/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartRequest/unicode-task.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/StartRequest/worker-controller.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SubscribeReply/second-subscription.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SubscribeReply/subscribed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SubscribeRequest/from-beginning.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SubscribeRequest/reconnect.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/UnsubscribeReply/empty.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/UnsubscribeReply/with-extension.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/UnsubscribeRequest/minimal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/UnsubscribeRequest/with-extension.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatDelta/combining-mark-alone.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatDelta/text.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatDelta/tool-call-args.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatDelta/tool-call-start.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatDelta/usage.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatOutput/refusal-with-raw.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatOutput/text-end.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatOutput/tool-calls.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatOutput/unicode-text.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/provider-options.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/simple.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/tools-and-results.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/unicode.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/invalid/adapter/CancelNotification/missing-id.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "invalid",
+      "reason": "The notification does not say which request to stop."
+    },
+    "fixtures/invalid/adapter/CancelNotification/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/adapter/CancelNotification/with-params.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "invalid",
+      "reason": "params belongs to the host operation cancel, not to the cancel notification."
+    },
+    "fixtures/invalid/adapter/CancelNotification/wrong-op.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "CancelNotification",
+      "expected": "invalid",
+      "reason": "abort is not an op."
+    },
+    "fixtures/invalid/adapter/InvokeDelta/delta-and-value.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "invalid",
+      "reason": "A stream item also carries value; the final reply is a separate message."
+    },
+    "fixtures/invalid/adapter/InvokeDelta/has-op.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "invalid",
+      "reason": "A stream item carries op; only requests and notifications do."
+    },
+    "fixtures/invalid/adapter/InvokeDelta/missing-delta.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "invalid",
+      "reason": "A stream item has no delta."
+    },
+    "fixtures/invalid/adapter/InvokeDelta/missing-id.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "invalid",
+      "reason": "A stream item has no id."
+    },
+    "fixtures/invalid/adapter/InvokeDelta/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeDelta",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/adapter/InvokeReply/evidence-object.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "evidence is an object instead of an array."
+    },
+    "fixtures/invalid/adapter/InvokeReply/forged-evidence-binding.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "A tool tries to bind its evidence to a revision; only the engine binds evidence."
+    },
+    "fixtures/invalid/adapter/InvokeReply/has-op.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "A reply carries op; only requests and notifications do."
+    },
+    "fixtures/invalid/adapter/InvokeReply/missing-id.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "A reply has no id."
+    },
+    "fixtures/invalid/adapter/InvokeReply/missing-value.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "A successful reply has no value; a call without a result returns null."
+    },
+    "fixtures/invalid/adapter/InvokeReply/value-and-error.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "A reply carries both value and error."
+    },
+    "fixtures/invalid/adapter/InvokeReply/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeReply",
+      "expected": "invalid",
+      "reason": "v is 2; the runtime rejects the reply with unsupported_version."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/args-array.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "args is an array instead of an object."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/capability-unknown-kind.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "plugin is not an adapter kind."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/capability-without-kind.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "capability lacks the kind prefix; the tool parity is tool:parity."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/deadline-zero.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "deadline_ms is 0."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/extra-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "timeout_ms is not a member of invoke; the deadline is deadline_ms."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/handle-missing-revision.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "The workspace handle does not state its revision."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/missing-deadline.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "An invoke has no deadline."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/missing-id.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "An invoke has no call id."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/missing-run.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "An invoke does not name its run."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/unknown-handle.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "network is not a handle of version 1."
+    },
+    "fixtures/invalid/adapter/InvokeRequest/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 worker answers unsupported_version."
+    },
+    "fixtures/invalid/adapter/ModelCallOptions/credential-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ModelCallOptions",
+      "expected": "invalid",
+      "reason": "api_key is not a member: credentials never travel in protocol messages."
+    },
+    "fixtures/invalid/adapter/ModelCallOptions/missing-role.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ModelCallOptions",
+      "expected": "invalid",
+      "reason": "The options do not name the role the controller asked for."
+    },
+    "fixtures/invalid/adapter/PolicyDecision/deadline-zero.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "invalid",
+      "reason": "deadline_ms is 0."
+    },
+    "fixtures/invalid/adapter/PolicyDecision/grant-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "invalid",
+      "reason": "A policy reply tries to add grants; a decision is allow, deny or defer and nothing else."
+    },
+    "fixtures/invalid/adapter/PolicyDecision/unknown-decision.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyDecision",
+      "expected": "invalid",
+      "reason": "ask is not a policy decision."
+    },
+    "fixtures/invalid/adapter/PolicyQuery/missing-args-hash.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "invalid",
+      "reason": "The query does not carry the digest of the exact arguments."
+    },
+    "fixtures/invalid/adapter/PolicyQuery/tool-number.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "invalid",
+      "reason": "tool is a number instead of a name."
+    },
+    "fixtures/invalid/adapter/PolicyQuery/unknown-effect.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "invalid",
+      "reason": "kernel is not a side-effect class."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/missing-provides.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "The worker does not say what it provides."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/missing-result.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "A reply carries no payload."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/protocol-string.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "result.protocol is a string instead of an integer."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/provides-policies.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "A worker lists policies; only the host can provide policies."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/tool-without-effects.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "A provided tool does not declare its effects."
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/capabilities-object.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "capabilities is an object instead of an array of names."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/capability-not-a-name.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "A capability name contains capitals and a space."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/extra-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "provides is not a member of the runtime's hello; the worker declares what it provides in its reply."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/missing-id.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "A request has no id."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/missing-protocol.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "The handshake does not state a protocol range."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/protocol-min-zero.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "protocol.min is 0; versions start at 1."
+    },
+    "fixtures/invalid/adapter/WorkerHelloRequest/version-2.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 worker answers unsupported_version."
+    },
+    "fixtures/invalid/common/ArtifactRef/bad-digest.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "expected": "invalid",
+      "reason": "digest is not sha256: followed by 64 lowercase hexadecimal digits."
+    },
+    "fixtures/invalid/common/ArtifactRef/negative-size.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "expected": "invalid",
+      "reason": "bytes is negative."
+    },
+    "fixtures/invalid/common/ArtifactRef/unknown-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactRef",
+      "expected": "invalid",
+      "reason": "patch is not an artifact kind."
+    },
+    "fixtures/invalid/common/BoundEvidence/missing-call.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "expected": "invalid",
+      "reason": "Bound evidence does not name the call that produced it."
+    },
+    "fixtures/invalid/common/BoundEvidence/missing-effect.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "expected": "invalid",
+      "reason": "Bound evidence does not name the effect it belongs to."
+    },
+    "fixtures/invalid/common/BoundEvidence/workspace-without-revision.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "BoundEvidence",
+      "expected": "invalid",
+      "reason": "workspace is present without revision."
+    },
+    "fixtures/invalid/common/DiffRef/inline-patch.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "expected": "invalid",
+      "reason": "A diff reference carries the patch text inline; patches travel by reference."
+    },
+    "fixtures/invalid/common/DiffRef/missing-base-revision.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "expected": "invalid",
+      "reason": "A diff reference does not name the revision it applies to."
+    },
+    "fixtures/invalid/common/DiffRef/unknown-change.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "DiffRef",
+      "expected": "invalid",
+      "reason": "moved is not a kind of file change."
+    },
+    "fixtures/invalid/common/Error/code-capitalized.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "invalid",
+      "reason": "Error codes are lower snake_case; Denied is not in the registry."
+    },
+    "fixtures/invalid/common/Error/data-array.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "invalid",
+      "reason": "data is an array instead of an object."
+    },
+    "fixtures/invalid/common/Error/extra-member.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "invalid",
+      "reason": "stack is not a member of the error object."
+    },
+    "fixtures/invalid/common/Error/message-number.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Error",
+      "expected": "invalid",
+      "reason": "message is a number instead of a string."
+    },
+    "fixtures/invalid/common/ErrorReply/error-is-string.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "error is a string instead of a structured error object."
+    },
+    "fixtures/invalid/common/ErrorReply/missing-id.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "A reply has no id, so it cannot be matched to a request."
+    },
+    "fixtures/invalid/common/ErrorReply/missing-message.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "error has no message."
+    },
+    "fixtures/invalid/common/ErrorReply/two-payload-forms.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "A reply carries both result and error; exactly one payload form is allowed."
+    },
+    "fixtures/invalid/common/ErrorReply/unknown-code.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "error.code is neither in the version 1 registry nor prefixed x_."
+    },
+    "fixtures/invalid/common/ErrorReply/unprefixed-application-code.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "An application-defined error code lacks the x_ prefix."
+    },
+    "fixtures/invalid/common/ErrorReply/version-2.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/common/Evidence/forged-binding.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "expected": "invalid",
+      "reason": "A tool tries to bind its own evidence to a revision; only the engine binds evidence."
+    },
+    "fixtures/invalid/common/Evidence/missing-name.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "expected": "invalid",
+      "reason": "Evidence has no name, so no requirement can refer to it."
+    },
+    "fixtures/invalid/common/Evidence/passed-string.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Evidence",
+      "expected": "invalid",
+      "reason": "passed is a string instead of a boolean."
+    },
+    "fixtures/invalid/common/ToolSpec/duplicate-effects.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "effects lists exec twice."
+    },
+    "fixtures/invalid/common/ToolSpec/input-schema-string.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "input_schema is a string instead of a JSON Schema."
+    },
+    "fixtures/invalid/common/ToolSpec/missing-idempotent.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "idempotent is required: the runtime must know whether a call may be repeated."
+    },
+    "fixtures/invalid/common/ToolSpec/name-non-ascii.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "A tool name contains a non-ASCII letter."
+    },
+    "fixtures/invalid/common/ToolSpec/name-with-space.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "A tool name contains a space."
+    },
+    "fixtures/invalid/common/ToolSpec/unknown-effect.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "fs.delete is not a side-effect class."
+    },
+    "fixtures/invalid/common/ToolSpec/unknown-isolation.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "vm is not an isolation level."
+    },
+    "fixtures/invalid/common/Usage/fractional-steps.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "expected": "invalid",
+      "reason": "steps is not an integer."
+    },
+    "fixtures/invalid/common/Usage/missing-elapsed.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "expected": "invalid",
+      "reason": "elapsed_ms is missing."
+    },
+    "fixtures/invalid/common/Usage/negative-tokens.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "Usage",
+      "expected": "invalid",
+      "reason": "input_tokens is negative."
+    },
+    "fixtures/invalid/common/WorkspaceHandle/missing-revision.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "invalid",
+      "reason": "A handle does not state the revision it was issued at."
+    },
+    "fixtures/invalid/common/WorkspaceHandle/unknown-grant.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "invalid",
+      "reason": "sudo is not a side-effect class."
+    },
+    "fixtures/invalid/common/WorkspaceHandle/unregistered-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceHandle",
+      "expected": "invalid",
+      "reason": "remote is neither a version 1 workspace kind nor prefixed x_."
+    },
+    "fixtures/invalid/common/WorkspaceSpec/local-without-root.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "expected": "invalid",
+      "reason": "A local workspace does not name its directory."
+    },
+    "fixtures/invalid/common/WorkspaceSpec/unknown-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "WorkspaceSpec",
+      "expected": "invalid",
+      "reason": "sandbox is neither a version 1 workspace kind nor prefixed x_."
+    },
+    "fixtures/invalid/config/RunConfig/budget-zero-steps.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "max_steps is 0; a limit is at least 1."
+    },
+    "fixtures/invalid/config/RunConfig/builtin-controller-with-worker.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A built-in controller names a worker."
+    },
+    "fixtures/invalid/config/RunConfig/credential-in-model-binding.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "api_key is not a member of a model binding: credentials never appear in configuration."
+    },
+    "fixtures/invalid/config/RunConfig/duplicate-tools.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "tools lists workspace.read twice."
+    },
+    "fixtures/invalid/config/RunConfig/empty-command.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A worker has an empty command."
+    },
+    "fixtures/invalid/config/RunConfig/env-name-invalid.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "An environment variable name starts with a digit."
+    },
+    "fixtures/invalid/config/RunConfig/missing-controller.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "The configuration does not name a controller."
+    },
+    "fixtures/invalid/config/RunConfig/no-handshake-without-provides.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A worker with handshake false does not declare what it provides."
+    },
+    "fixtures/invalid/config/RunConfig/rule-without-decision.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A policy rule has no decision."
+    },
+    "fixtures/invalid/config/RunConfig/static-and-host-policy.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "policy mixes a static policy with a host policy; it is one or the other."
+    },
+    "fixtures/invalid/config/RunConfig/unknown-grant.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "root is not a side-effect class."
+    },
+    "fixtures/invalid/config/RunConfig/unknown-member.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "max_steps is not a top-level member; limits live under budget."
+    },
+    "fixtures/invalid/config/RunConfig/unknown-policy-default.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "ask is not a policy decision."
+    },
+    "fixtures/invalid/config/RunConfig/version-2.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "version is 2; this is version 1 of the configuration format."
+    },
+    "fixtures/invalid/config/RunConfig/worker-controller-without-worker.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A controller of kind worker does not say which worker serves it."
+    },
+    "fixtures/invalid/controller/DecideReply/action-is-string.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "action is a string instead of an object."
+    },
+    "fixtures/invalid/controller/DecideReply/action-missing-type.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "The action has no type."
+    },
+    "fixtures/invalid/controller/DecideReply/emit-empty.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "emit is present but empty; omit it when there is nothing to publish."
+    },
+    "fixtures/invalid/controller/DecideReply/emit-missing-name.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "An emitted event has no name."
+    },
+    "fixtures/invalid/controller/DecideReply/extra-action-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "timeout_ms is not a member of a tool action."
+    },
+    "fixtures/invalid/controller/DecideReply/fail-code-not-registered.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A fail action uses an application code without the x_ prefix."
+    },
+    "fixtures/invalid/controller/DecideReply/fail-without-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A fail action has no error."
+    },
+    "fixtures/invalid/controller/DecideReply/finish-with-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A finish action carries an error; use a fail action to end the run as failed."
+    },
+    "fixtures/invalid/controller/DecideReply/has-op.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A reply carries op; only requests and notifications do."
+    },
+    "fixtures/invalid/controller/DecideReply/id-null.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "id is null instead of a string."
+    },
+    "fixtures/invalid/controller/DecideReply/input-without-prompt.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "An input action has no prompt."
+    },
+    "fixtures/invalid/controller/DecideReply/missing-action.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A decision does not propose an action."
+    },
+    "fixtures/invalid/controller/DecideReply/missing-id.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A reply has no id, so it cannot be matched to the outstanding request."
+    },
+    "fixtures/invalid/controller/DecideReply/missing-state.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A decision does not return the next state."
+    },
+    "fixtures/invalid/controller/DecideReply/model-missing-args.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A model action has no args."
+    },
+    "fixtures/invalid/controller/DecideReply/spawn-without-children.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A spawn action lists no children."
+    },
+    "fixtures/invalid/controller/DecideReply/tool-args-array.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "args is an array instead of an object."
+    },
+    "fixtures/invalid/controller/DecideReply/tool-missing-name.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A tool action does not name the tool."
+    },
+    "fixtures/invalid/controller/DecideReply/two-payload-forms.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "A reply carries a decision and an error; exactly one payload form is allowed."
+    },
+    "fixtures/invalid/controller/DecideReply/unknown-action-type.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "shell is not an action type; the runtime rejects it with unsupported_action."
+    },
+    "fixtures/invalid/controller/DecideReply/version-2.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReply",
+      "expected": "invalid",
+      "reason": "v is 2; the runtime rejects the reply with unsupported_version."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/checkpoint-action-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "A checkpoint action requires the capability checkpoint."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/emit-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "emit requires the capability emit; the runtime rejects it with unsupported_capability."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/input-action-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "An input action requires the capability input; the runtime rejects it with unsupported_action."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/join-action-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "A join action requires the capability children."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/spawn-action-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "A spawn action requires the capability children."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/version-2.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/controller/DecideReplyBase/workspace-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideReplyBase",
+      "expected": "invalid",
+      "reason": "workspace on an action requires the capability workspaces."
+    },
+    "fixtures/invalid/controller/DecideRequest/budget-negative.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "budget.steps is negative."
+    },
+    "fixtures/invalid/controller/DecideRequest/checkpoint-value-not-empty.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "The value of a checkpoint event is not the empty object."
+    },
+    "fixtures/invalid/controller/DecideRequest/event-value-and-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "An event carries both value and error."
+    },
+    "fixtures/invalid/controller/DecideRequest/event-without-outcome.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A model event carries neither value nor error."
+    },
+    "fixtures/invalid/controller/DecideRequest/evidence-with-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A tool event carries evidence together with an error."
+    },
+    "fixtures/invalid/controller/DecideRequest/extra-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "deadline_ms is not a member of a decide request."
+    },
+    "fixtures/invalid/controller/DecideRequest/id-empty.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "id is the empty string."
+    },
+    "fixtures/invalid/controller/DecideRequest/id-number.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "id is a number; identifiers are strings."
+    },
+    "fixtures/invalid/controller/DecideRequest/id-with-space.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "id contains a space; identifiers are printable ASCII without spaces."
+    },
+    "fixtures/invalid/controller/DecideRequest/missing-event.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A decide request has no event."
+    },
+    "fixtures/invalid/controller/DecideRequest/missing-id.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A request has no id."
+    },
+    "fixtures/invalid/controller/DecideRequest/missing-state.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "state is missing; the first request carries an empty object."
+    },
+    "fixtures/invalid/controller/DecideRequest/missing-version.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "v is missing."
+    },
+    "fixtures/invalid/controller/DecideRequest/model-event-missing-name.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A model event does not mirror the name of the action."
+    },
+    "fixtures/invalid/controller/DecideRequest/not-an-object.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "The message is a JSON array instead of an object."
+    },
+    "fixtures/invalid/controller/DecideRequest/op-invoke.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A decide request carries op invoke."
+    },
+    "fixtures/invalid/controller/DecideRequest/run-non-ascii.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "run contains a non-ASCII character; identifiers are printable ASCII."
+    },
+    "fixtures/invalid/controller/DecideRequest/signals-empty.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "signals is present but empty; omit it when there are none."
+    },
+    "fixtures/invalid/controller/DecideRequest/state-array.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "state is an array instead of an object."
+    },
+    "fixtures/invalid/controller/DecideRequest/state-null.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "state is null instead of an object."
+    },
+    "fixtures/invalid/controller/DecideRequest/tool-name-non-ascii.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "A tool name contains a non-ASCII letter."
+    },
+    "fixtures/invalid/controller/DecideRequest/unknown-event-type.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "timer is not an event type of version 1."
+    },
+    "fixtures/invalid/controller/DecideRequest/version-2.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 controller must answer unsupported_version."
+    },
+    "fixtures/invalid/controller/DecideRequest/version-string.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "v is the string \"1\" instead of the number 1."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/budget-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "budget requires the capability budget, which is not part of the base set."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/finish-event-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "A finish event requires the capability verify; without it the run fails instead."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/input-event-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "An input event requires the capability input."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/signals-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "signals requires the capability signal, which is not part of the base set."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/version-2.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/events/ApprovalExpired/missing-id.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalExpired",
+      "expected": "invalid",
+      "reason": "The event does not say which request expired."
+    },
+    "fixtures/invalid/events/ApprovalExpired/missing-run.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalExpired",
+      "expected": "invalid",
+      "reason": "The event does not name its run."
+    },
+    "fixtures/invalid/events/ApprovalInvalidated/missing-id.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalInvalidated",
+      "expected": "invalid",
+      "reason": "The event does not say which request was invalidated."
+    },
+    "fixtures/invalid/events/ApprovalInvalidated/paths-string.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalInvalidated",
+      "expected": "invalid",
+      "reason": "paths is a string instead of an array."
+    },
+    "fixtures/invalid/events/ApprovalRequested/args-and-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "The request carries the arguments inline and by reference."
+    },
+    "fixtures/invalid/events/ApprovalRequested/bad-args-hash.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "args_hash is not a sha256: digest."
+    },
+    "fixtures/invalid/events/ApprovalRequested/expires-at-number.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "expires_at is a number instead of an RFC 3339 date-time."
+    },
+    "fixtures/invalid/events/ApprovalRequested/inline-patch.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "The request carries the patch text inline; a patch travels as patch_ref."
+    },
+    "fixtures/invalid/events/ApprovalRequested/missing-id.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "An approval request has no id, so the host cannot resolve it."
+    },
+    "fixtures/invalid/events/ApprovalRequested/missing-tool.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "An approval request does not name the tool."
+    },
+    "fixtures/invalid/events/ApprovalRequested/seq-string.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "invalid",
+      "reason": "seq is a string instead of an integer."
+    },
+    "fixtures/invalid/events/ApprovalResolved/decision-defer.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "expected": "invalid",
+      "reason": "A host answers allow or deny; defer is not an answer."
+    },
+    "fixtures/invalid/events/ApprovalResolved/identity-empty.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "expected": "invalid",
+      "reason": "identity is the empty string."
+    },
+    "fixtures/invalid/events/ApprovalResolved/missing-decision.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalResolved",
+      "expected": "invalid",
+      "reason": "The event does not carry the decision."
+    },
+    "fixtures/invalid/events/BudgetExceeded/concurrency-limit.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "expected": "invalid",
+      "reason": "max_concurrency never fails a run: children beyond it wait."
+    },
+    "fixtures/invalid/events/BudgetExceeded/missing-used.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "expected": "invalid",
+      "reason": "The event does not carry the consumption."
+    },
+    "fixtures/invalid/events/BudgetExceeded/unknown-limit.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "BudgetExceeded",
+      "expected": "invalid",
+      "reason": "max_files is not a budget limit."
+    },
+    "fixtures/invalid/events/CheckpointSaved/missing-revision.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "CheckpointSaved",
+      "expected": "invalid",
+      "reason": "The event does not carry the revision of the checkpoint."
+    },
+    "fixtures/invalid/events/CheckpointSaved/state-member.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "CheckpointSaved",
+      "expected": "invalid",
+      "reason": "The event carries the controller state; state never appears in host-facing events."
+    },
+    "fixtures/invalid/events/ChildFinished/missing-key.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildFinished",
+      "expected": "invalid",
+      "reason": "The event does not carry the key of the child."
+    },
+    "fixtures/invalid/events/ChildFinished/status-not-final.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildFinished",
+      "expected": "invalid",
+      "reason": "running is not a final state."
+    },
+    "fixtures/invalid/events/ChildStarted/key-with-space.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildStarted",
+      "expected": "invalid",
+      "reason": "key contains a space."
+    },
+    "fixtures/invalid/events/ChildStarted/missing-child.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ChildStarted",
+      "expected": "invalid",
+      "reason": "The event does not carry the run ID of the child."
+    },
+    "fixtures/invalid/events/ContextAssembled/item-with-content.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "expected": "invalid",
+      "reason": "A context item carries its content; the event records provenance, size and selection only."
+    },
+    "fixtures/invalid/events/ContextAssembled/item-without-selection.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "expected": "invalid",
+      "reason": "A context item does not say whether it was selected."
+    },
+    "fixtures/invalid/events/ContextAssembled/missing-bytes.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ContextAssembled",
+      "expected": "invalid",
+      "reason": "The event does not carry the total size."
+    },
+    "fixtures/invalid/events/Custom/missing-name.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "invalid",
+      "reason": "A custom event has no name."
+    },
+    "fixtures/invalid/events/Custom/name-non-ascii.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "invalid",
+      "reason": "The name of a custom event contains non-ASCII letters."
+    },
+    "fixtures/invalid/events/Custom/type-as-name.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "Custom",
+      "expected": "invalid",
+      "reason": "The controller's event name is used as type; an emitted event has type custom and carries the name in name."
+    },
+    "fixtures/invalid/events/EffectReconciled/missing-effect.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "expected": "invalid",
+      "reason": "The event does not carry the effect ID."
+    },
+    "fixtures/invalid/events/EffectReconciled/unknown-outcome-value.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EffectReconciled",
+      "expected": "invalid",
+      "reason": "retried is not a reconciliation outcome."
+    },
+    "fixtures/invalid/events/EvidenceRecorded/evidence-array.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EvidenceRecorded",
+      "expected": "invalid",
+      "reason": "evidence is an array; the event records one item."
+    },
+    "fixtures/invalid/events/EvidenceRecorded/unbound.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "EvidenceRecorded",
+      "expected": "invalid",
+      "reason": "The recorded evidence is not bound to a call."
+    },
+    "fixtures/invalid/events/InputExpired/missing-id.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputExpired",
+      "expected": "invalid",
+      "reason": "The event does not say which request expired."
+    },
+    "fixtures/invalid/events/InputExpired/seq-fraction.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputExpired",
+      "expected": "invalid",
+      "reason": "seq is not an integer."
+    },
+    "fixtures/invalid/events/InputRequested/missing-prompt.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputRequested",
+      "expected": "invalid",
+      "reason": "An input request has no prompt."
+    },
+    "fixtures/invalid/events/InputRequested/schema-array.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputRequested",
+      "expected": "invalid",
+      "reason": "schema is an array instead of a JSON Schema."
+    },
+    "fixtures/invalid/events/InputResolved/missing-id.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputResolved",
+      "expected": "invalid",
+      "reason": "The event does not say which request was resolved."
+    },
+    "fixtures/invalid/events/InputResolved/value-member.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "InputResolved",
+      "expected": "invalid",
+      "reason": "The event carries the supplied value; the value goes to the controller only."
+    },
+    "fixtures/invalid/events/ModelCompleted/missing-call.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "expected": "invalid",
+      "reason": "The event does not carry the call ID."
+    },
+    "fixtures/invalid/events/ModelCompleted/usage-string.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "expected": "invalid",
+      "reason": "usage is a string instead of an object."
+    },
+    "fixtures/invalid/events/ModelCompleted/value-and-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelCompleted",
+      "expected": "invalid",
+      "reason": "The event carries the value inline and by reference."
+    },
+    "fixtures/invalid/events/ModelDelta/coalesced-one.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "invalid",
+      "reason": "coalesced is 1; an event that stands for a single delta omits the member."
+    },
+    "fixtures/invalid/events/ModelDelta/ephemeral-false.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "invalid",
+      "reason": "ephemeral is false; the member is either true or absent."
+    },
+    "fixtures/invalid/events/ModelDelta/not-marked-ephemeral.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelDelta",
+      "expected": "invalid",
+      "reason": "A delta event is not marked ephemeral."
+    },
+    "fixtures/invalid/events/ModelFailed/fallback-object.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelFailed",
+      "expected": "invalid",
+      "reason": "fallback is an object instead of a provider name."
+    },
+    "fixtures/invalid/events/ModelFailed/missing-error.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelFailed",
+      "expected": "invalid",
+      "reason": "A failure event carries no error."
+    },
+    "fixtures/invalid/events/ModelStarted/attempt-zero.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelStarted",
+      "expected": "invalid",
+      "reason": "attempt is 0; attempts are counted from 1."
+    },
+    "fixtures/invalid/events/ModelStarted/missing-provider.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ModelStarted",
+      "expected": "invalid",
+      "reason": "The event does not name the provider."
+    },
+    "fixtures/invalid/events/PolicyDecided/allow-with-request.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "invalid",
+      "reason": "An allow decision names an approval request; only defer creates one."
+    },
+    "fixtures/invalid/events/PolicyDecided/defer-without-request.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "invalid",
+      "reason": "A defer decision does not name the approval request it created."
+    },
+    "fixtures/invalid/events/PolicyDecided/unknown-decision.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "PolicyDecided",
+      "expected": "invalid",
+      "reason": "ask is not a policy decision."
+    },
+    "fixtures/invalid/events/RunCancelled/missing-usage.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "expected": "invalid",
+      "reason": "The event carries no usage."
+    },
+    "fixtures/invalid/events/RunCancelled/reason-object.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "expected": "invalid",
+      "reason": "reason is an object instead of a string."
+    },
+    "fixtures/invalid/events/RunCompleted/evidence-unbound.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "invalid",
+      "reason": "Evidence in a result is not bound to a call."
+    },
+    "fixtures/invalid/events/RunCompleted/inline-patch.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "invalid",
+      "reason": "A diff reference carries the patch text inline; patches travel by reference."
+    },
+    "fixtures/invalid/events/RunCompleted/missing-usage.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCompleted",
+      "expected": "invalid",
+      "reason": "The event carries no usage."
+    },
+    "fixtures/invalid/events/RunFailed/error-code-number.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "invalid",
+      "reason": "error.code is a number instead of a registered code."
+    },
+    "fixtures/invalid/events/RunFailed/missing-error.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "invalid",
+      "reason": "A failed run carries no error."
+    },
+    "fixtures/invalid/events/RunFailed/wrong-type.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "invalid",
+      "reason": "run.failure is not the type of this event; the definition requires run.failed."
+    },
+    "fixtures/invalid/events/RunResumed/missing-pending.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunResumed",
+      "expected": "invalid",
+      "reason": "The event does not list the pending requests; an empty array says there are none."
+    },
+    "fixtures/invalid/events/RunResumed/revision-negative.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunResumed",
+      "expected": "invalid",
+      "reason": "revision is negative."
+    },
+    "fixtures/invalid/events/RunStarted/missing-controller.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "invalid",
+      "reason": "The event does not name the controller."
+    },
+    "fixtures/invalid/events/RunStarted/seq-zero.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "invalid",
+      "reason": "seq is 0; sequence numbers start at 1."
+    },
+    "fixtures/invalid/events/RunStarted/timestamp-not-rfc3339.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStarted",
+      "expected": "invalid",
+      "reason": "ts is not an RFC 3339 date-time."
+    },
+    "fixtures/invalid/events/RunStatusChanged/final-status.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "invalid",
+      "reason": "A final state is announced by run.completed, run.failed or run.cancelled, not by run.status."
+    },
+    "fixtures/invalid/events/RunStatusChanged/missing-status.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "invalid",
+      "reason": "The event does not say which state the run entered."
+    },
+    "fixtures/invalid/events/RunStatusChanged/unknown-status.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunStatusChanged",
+      "expected": "invalid",
+      "reason": "paused is not a run state."
+    },
+    "fixtures/invalid/events/SignalAccepted/input-member.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalAccepted",
+      "expected": "invalid",
+      "reason": "The event carries the signal content; the content goes to the controller only."
+    },
+    "fixtures/invalid/events/SignalAccepted/missing-signal.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalAccepted",
+      "expected": "invalid",
+      "reason": "The event does not carry the signal ID."
+    },
+    "fixtures/invalid/events/SignalDelivered/missing-revision.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalDelivered",
+      "expected": "invalid",
+      "reason": "The event does not say which decide request carried the signal."
+    },
+    "fixtures/invalid/events/SignalDelivered/signal-number.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "SignalDelivered",
+      "expected": "invalid",
+      "reason": "signal is a number instead of an identifier."
+    },
+    "fixtures/invalid/events/StepDecided/action-with-args.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "expected": "invalid",
+      "reason": "The action summary carries args; the event names the action only."
+    },
+    "fixtures/invalid/events/StepDecided/missing-effect.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "expected": "invalid",
+      "reason": "The event does not carry the effect ID of the decision."
+    },
+    "fixtures/invalid/events/StepDecided/unknown-action-type.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "StepDecided",
+      "expected": "invalid",
+      "reason": "shell is not an action type."
+    },
+    "fixtures/invalid/events/ToolCompleted/duration-negative.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "invalid",
+      "reason": "duration_ms is negative."
+    },
+    "fixtures/invalid/events/ToolCompleted/missing-effect.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "invalid",
+      "reason": "The event does not carry the effect ID."
+    },
+    "fixtures/invalid/events/ToolCompleted/value-and-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolCompleted",
+      "expected": "invalid",
+      "reason": "The event carries the value inline and by reference."
+    },
+    "fixtures/invalid/events/ToolFailed/extra-member.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "expected": "invalid",
+      "reason": "stderr is not a member; large output travels as an artifact reference inside error.data."
+    },
+    "fixtures/invalid/events/ToolFailed/missing-error.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolFailed",
+      "expected": "invalid",
+      "reason": "A failure event carries no error."
+    },
+    "fixtures/invalid/events/ToolProgress/missing-delta.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolProgress",
+      "expected": "invalid",
+      "reason": "A progress event carries no delta."
+    },
+    "fixtures/invalid/events/ToolProgress/not-marked-ephemeral.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolProgress",
+      "expected": "invalid",
+      "reason": "A progress event is not marked ephemeral."
+    },
+    "fixtures/invalid/events/ToolStarted/args-and-reference.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "expected": "invalid",
+      "reason": "The event carries the arguments inline and by reference."
+    },
+    "fixtures/invalid/events/ToolStarted/args-string.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "expected": "invalid",
+      "reason": "args is a string instead of an object."
+    },
+    "fixtures/invalid/events/ToolStarted/missing-tool.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ToolStarted",
+      "expected": "invalid",
+      "reason": "The event does not name the tool."
+    },
+    "fixtures/invalid/events/UnknownEvent/known-type.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "expected": "invalid",
+      "reason": "run.started is defined by version 1, so it must satisfy its own definition instead."
+    },
+    "fixtures/invalid/events/UnknownEvent/missing-seq.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "expected": "invalid",
+      "reason": "An event of an unknown type still needs seq to keep the cursor consistent."
+    },
+    "fixtures/invalid/events/UnknownEvent/type-number.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "UnknownEvent",
+      "expected": "invalid",
+      "reason": "type is a number instead of a string."
+    },
+    "fixtures/invalid/host/ArtifactReply/content-array.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "invalid",
+      "reason": "content is an array instead of a string."
+    },
+    "fixtures/invalid/host/ArtifactReply/descriptor-without-size.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "invalid",
+      "reason": "The artifact descriptor has no size."
+    },
+    "fixtures/invalid/host/ArtifactReply/missing-eof.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "invalid",
+      "reason": "The reply does not say whether the artifact was read to its end."
+    },
+    "fixtures/invalid/host/ArtifactReply/unknown-encoding.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "invalid",
+      "reason": "gzip is not an encoding."
+    },
+    "fixtures/invalid/host/ArtifactReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/ArtifactRequest/limit-too-large.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "invalid",
+      "reason": "limit exceeds 1048576 bytes; a large artifact is read in chunks."
+    },
+    "fixtures/invalid/host/ArtifactRequest/missing-ref.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "invalid",
+      "reason": "artifact does not name a reference."
+    },
+    "fixtures/invalid/host/ArtifactRequest/offset-negative.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "invalid",
+      "reason": "offset is negative."
+    },
+    "fixtures/invalid/host/ArtifactRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/CancelReply/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "expected": "invalid",
+      "reason": "The reply does not name the run."
+    },
+    "fixtures/invalid/host/CancelReply/seq-negative.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "expected": "invalid",
+      "reason": "seq is negative."
+    },
+    "fixtures/invalid/host/CancelReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/CancelRequest/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "invalid",
+      "reason": "cancel does not name a run."
+    },
+    "fixtures/invalid/host/CancelRequest/notification-form.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "invalid",
+      "reason": "The host operation cancel has no params; a cancel without params is the runtime's notification to an adapter."
+    },
+    "fixtures/invalid/host/CancelRequest/reason-number.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "invalid",
+      "reason": "reason is a number instead of a string."
+    },
+    "fixtures/invalid/host/CancelRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/EndNotification/has-id.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "expected": "invalid",
+      "reason": "A notification carries an id; notifications are never answered and have none."
+    },
+    "fixtures/invalid/host/EndNotification/missing-sub.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "expected": "invalid",
+      "reason": "The notification does not name its subscription."
+    },
+    "fixtures/invalid/host/EndNotification/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EndNotification",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/EventNotification/event-array.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "invalid",
+      "reason": "event is an array; a notification delivers exactly one event."
+    },
+    "fixtures/invalid/host/EventNotification/event-without-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "invalid",
+      "reason": "The event does not name its run."
+    },
+    "fixtures/invalid/host/EventNotification/has-id.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "invalid",
+      "reason": "A notification carries an id; notifications are never answered and have none."
+    },
+    "fixtures/invalid/host/EventNotification/missing-sub.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "invalid",
+      "reason": "The notification does not name its subscription."
+    },
+    "fixtures/invalid/host/EventNotification/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/EventsReply/done-string.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "invalid",
+      "reason": "done is a string instead of a boolean."
+    },
+    "fixtures/invalid/host/EventsReply/event-without-seq.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "invalid",
+      "reason": "An event has no seq."
+    },
+    "fixtures/invalid/host/EventsReply/malformed-known-event.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "invalid",
+      "reason": "An approval.requested event has no id; a known type must satisfy its definition."
+    },
+    "fixtures/invalid/host/EventsReply/missing-next.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the next cursor."
+    },
+    "fixtures/invalid/host/EventsReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/EventsRequest/after-negative.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "after is negative."
+    },
+    "fixtures/invalid/host/EventsRequest/after-string.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "after is a string instead of an integer."
+    },
+    "fixtures/invalid/host/EventsRequest/limit-too-large.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "limit exceeds 1000."
+    },
+    "fixtures/invalid/host/EventsRequest/limit-zero.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "limit is 0."
+    },
+    "fixtures/invalid/host/EventsRequest/missing-after.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "events has no cursor; 0 reads from the beginning."
+    },
+    "fixtures/invalid/host/EventsRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/HostHelloReply/missing-runtime.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "invalid",
+      "reason": "The runtime does not identify itself."
+    },
+    "fixtures/invalid/host/HostHelloReply/protocol-zero.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "invalid",
+      "reason": "result.protocol is 0; versions start at 1."
+    },
+    "fixtures/invalid/host/HostHelloReply/result-and-error.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "invalid",
+      "reason": "A reply carries both result and error."
+    },
+    "fixtures/invalid/host/HostHelloReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/HostHelloRequest/missing-host.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "The host does not identify itself."
+    },
+    "fixtures/invalid/host/HostHelloRequest/missing-id.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "A request has no id."
+    },
+    "fixtures/invalid/host/HostHelloRequest/missing-params.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "A host request has no params."
+    },
+    "fixtures/invalid/host/HostHelloRequest/protocol-max-string.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "protocol.max is a string instead of an integer."
+    },
+    "fixtures/invalid/host/HostHelloRequest/provides-observers.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "observers cannot be provided over the wire in version 1."
+    },
+    "fixtures/invalid/host/HostHelloRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "HostHelloRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 runtime answers unsupported_version."
+    },
+    "fixtures/invalid/host/ResolveReply/missing-status.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the state of the run."
+    },
+    "fixtures/invalid/host/ResolveReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/ResolveRequest/allow-boolean.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "The response uses a boolean allow member; the wire form is decision."
+    },
+    "fixtures/invalid/host/ResolveRequest/decision-and-value.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "The response carries a decision and a value; a request takes one or the other."
+    },
+    "fixtures/invalid/host/ResolveRequest/missing-request.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "resolve does not name a request."
+    },
+    "fixtures/invalid/host/ResolveRequest/response-empty.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "The response is empty."
+    },
+    "fixtures/invalid/host/ResolveRequest/unknown-decision.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "approve is not a decision; a host answers allow or deny."
+    },
+    "fixtures/invalid/host/ResolveRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 runtime answers unsupported_version."
+    },
+    "fixtures/invalid/host/ResultReply/completed-with-error.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "A completed run carries an error; error is present exactly when status is failed."
+    },
+    "fixtures/invalid/host/ResultReply/failed-without-error.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "A failed run has no error."
+    },
+    "fixtures/invalid/host/ResultReply/inline-patch.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "A diff reference carries the patch text inline; patches travel by reference."
+    },
+    "fixtures/invalid/host/ResultReply/missing-pending.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "The result does not list pending requests; an empty array says there are none."
+    },
+    "fixtures/invalid/host/ResultReply/missing-usage.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "The result carries no usage."
+    },
+    "fixtures/invalid/host/ResultReply/pending-unknown-kind.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "confirmation is not a kind of pending request."
+    },
+    "fixtures/invalid/host/ResultReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/ResultRequest/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "expected": "invalid",
+      "reason": "result does not name a run."
+    },
+    "fixtures/invalid/host/ResultRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/ResultRequest/wait-negative.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultRequest",
+      "expected": "invalid",
+      "reason": "wait_ms is negative."
+    },
+    "fixtures/invalid/host/ResumeReply/extra-result-member.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "expected": "invalid",
+      "reason": "pending is not a member of this result; read pending requests with result."
+    },
+    "fixtures/invalid/host/ResumeReply/missing-status.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the state of the run."
+    },
+    "fixtures/invalid/host/ResumeReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/ResumeRequest/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "expected": "invalid",
+      "reason": "resume does not name a run."
+    },
+    "fixtures/invalid/host/ResumeRequest/run-number.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "expected": "invalid",
+      "reason": "run is a number instead of an identifier."
+    },
+    "fixtures/invalid/host/ResumeRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResumeRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/SignalReply/missing-signal.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the signal ID."
+    },
+    "fixtures/invalid/host/SignalReply/seq-zero.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "expected": "invalid",
+      "reason": "seq is 0; the signal.accepted event has a sequence number of at least 1."
+    },
+    "fixtures/invalid/host/SignalReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/SignalRequest/missing-input.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "invalid",
+      "reason": "A signal carries no input."
+    },
+    "fixtures/invalid/host/SignalRequest/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "invalid",
+      "reason": "signal does not name a run."
+    },
+    "fixtures/invalid/host/SignalRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/StartReply/missing-seq.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the event cursor."
+    },
+    "fixtures/invalid/host/StartReply/unknown-status.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "expected": "invalid",
+      "reason": "queued is not a run state."
+    },
+    "fixtures/invalid/host/StartReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/StartRequest/config-without-version.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "The run configuration does not state its version."
+    },
+    "fixtures/invalid/host/StartRequest/credential-in-config.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "api_key is not a member of the run configuration: credentials never appear in configuration."
+    },
+    "fixtures/invalid/host/StartRequest/local-workspace-without-root.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "A local workspace does not name its directory."
+    },
+    "fixtures/invalid/host/StartRequest/missing-config.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "start has no run configuration."
+    },
+    "fixtures/invalid/host/StartRequest/missing-task-input.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "The task has no input."
+    },
+    "fixtures/invalid/host/StartRequest/params-array.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "params is an array instead of an object."
+    },
+    "fixtures/invalid/host/StartRequest/run-id-empty.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "run is the empty string."
+    },
+    "fixtures/invalid/host/StartRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "StartRequest",
+      "expected": "invalid",
+      "reason": "v is 2; a version 1 runtime answers unsupported_version."
+    },
+    "fixtures/invalid/host/SubscribeReply/missing-sub.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "expected": "invalid",
+      "reason": "The reply does not carry the subscription ID."
+    },
+    "fixtures/invalid/host/SubscribeReply/sub-number.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "expected": "invalid",
+      "reason": "sub is a number instead of an identifier."
+    },
+    "fixtures/invalid/host/SubscribeReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/SubscribeRequest/after-negative.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "invalid",
+      "reason": "after is negative."
+    },
+    "fixtures/invalid/host/SubscribeRequest/missing-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "invalid",
+      "reason": "subscribe does not name a run."
+    },
+    "fixtures/invalid/host/SubscribeRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/SubscribeRequest/wrong-op-case.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SubscribeRequest",
+      "expected": "invalid",
+      "reason": "Subscribe is not the op of this request; op names are lower case."
+    },
+    "fixtures/invalid/host/UnsubscribeReply/result-not-empty.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "expected": "invalid",
+      "reason": "The result of unsubscribe has no members."
+    },
+    "fixtures/invalid/host/UnsubscribeReply/result-null.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "expected": "invalid",
+      "reason": "result is null instead of an empty object."
+    },
+    "fixtures/invalid/host/UnsubscribeReply/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeReply",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/UnsubscribeRequest/missing-sub.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "expected": "invalid",
+      "reason": "unsubscribe does not name a subscription."
+    },
+    "fixtures/invalid/host/UnsubscribeRequest/run-instead-of-sub.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "expected": "invalid",
+      "reason": "run is not a member of unsubscribe; a subscription is named by sub."
+    },
+    "fixtures/invalid/host/UnsubscribeRequest/version-2.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "UnsubscribeRequest",
+      "expected": "invalid",
+      "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/model/ChatDelta/empty.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "invalid",
+      "reason": "A delta carries nothing."
+    },
+    "fixtures/invalid/model/ChatDelta/text-number.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "invalid",
+      "reason": "text is a number instead of a string."
+    },
+    "fixtures/invalid/model/ChatDelta/tool-call-missing-index.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "invalid",
+      "reason": "A tool call delta does not say which call it extends."
+    },
+    "fixtures/invalid/model/ChatDelta/unknown-member.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatDelta",
+      "expected": "invalid",
+      "reason": "thinking is not a member of a canonical delta."
+    },
+    "fixtures/invalid/model/ChatOutput/missing-usage.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "A model output has no usage."
+    },
+    "fixtures/invalid/model/ChatOutput/tool-call-input-member.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "A proposed tool call carries input; in a model output the member is args."
+    },
+    "fixtures/invalid/model/ChatOutput/tool-call-missing-id.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "A proposed tool call has no id."
+    },
+    "fixtures/invalid/model/ChatOutput/tool-calls-null.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "tool_calls is null; an output without tool calls carries an empty array."
+    },
+    "fixtures/invalid/model/ChatOutput/unknown-stop.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "length is not a stop reason; the canonical value is max_tokens."
+    },
+    "fixtures/invalid/model/ChatOutput/usage-negative.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "invalid",
+      "reason": "output_tokens is negative."
+    },
+    "fixtures/invalid/model/ChatRequest/messages-empty.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "messages is empty."
+    },
+    "fixtures/invalid/model/ChatRequest/missing-messages.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "A chat request has no messages."
+    },
+    "fixtures/invalid/model/ChatRequest/model-member.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "model is not a member of a chat request; the run configuration binds roles to models."
+    },
+    "fixtures/invalid/model/ChatRequest/options-not-namespaced.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "A provider option sits directly under options instead of under options.<provider>."
+    },
+    "fixtures/invalid/model/ChatRequest/role-system.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "system is not a message role; the system prompt is the top-level member system."
+    },
+    "fixtures/invalid/model/ChatRequest/tool-missing-schema.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "A tool has no input_schema."
+    },
+    "fixtures/invalid/model/ChatRequest/unknown-block-type.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "image is not a content block type of version 1."
+    }
+  },
+  "malformed": {
+    "fixtures/malformed/bare-string.raw": {
+      "reason": "The line is a JSON string; a message is a JSON object."
+    },
+    "fixtures/malformed/byte-order-mark.raw": {
+      "reason": "The line starts with a UTF-8 byte order mark."
+    },
+    "fixtures/malformed/empty-line-content.raw": {
+      "reason": "The line holds only spaces."
+    },
+    "fixtures/malformed/invalid-utf8.raw": {
+      "reason": "The line is Latin-1, not UTF-8: byte 0xE9 is not a valid UTF-8 sequence."
+    },
+    "fixtures/malformed/message-spans-lines.raw": {
+      "reason": "A pretty-printed message spans several lines; no single line is a JSON text."
+    },
+    "fixtures/malformed/nan-literal.raw": {
+      "reason": "NaN is not a JSON value."
+    },
+    "fixtures/malformed/single-quotes.raw": {
+      "reason": "Strings are delimited with single quotes."
+    },
+    "fixtures/malformed/top-level-array.raw": {
+      "reason": "The line is a JSON array; a message is a JSON object."
+    },
+    "fixtures/malformed/trailing-comma.raw": {
+      "reason": "A trailing comma follows the last member."
+    },
+    "fixtures/malformed/truncated-object.raw": {
+      "reason": "The line ends in the middle of a string: the message was cut off."
+    },
+    "fixtures/malformed/two-objects-on-one-line.raw": {
+      "reason": "Two messages share one line; every message ends with its own line feed."
+    },
+    "fixtures/malformed/unescaped-control-character.raw": {
+      "reason": "A string contains an unescaped tab (U+0009)."
+    }
+  },
+  "exchanges": {
+    "fixtures/exchanges/one-pass.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "request": "DecideRequest",
+      "reply": "DecideReply",
+      "controller": "one-pass",
+      "pairs": 2
+    },
+    "fixtures/exchanges/repair-blocked.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "request": "DecideRequest",
+      "reply": "DecideReply",
+      "controller": "repair",
+      "pairs": 3
+    },
+    "fixtures/exchanges/repair-denied.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "request": "DecideRequest",
+      "reply": "DecideReply",
+      "controller": "repair",
+      "pairs": 3
+    },
+    "fixtures/exchanges/repair.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "request": "DecideRequest",
+      "reply": "DecideReply",
+      "controller": "repair",
+      "pairs": 5
+    }
+  }
+}

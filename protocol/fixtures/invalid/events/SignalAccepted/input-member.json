@@ -1,0 +1,7 @@
+{
+  "type": "signal.accepted",
+  "run": "run_42",
+  "seq": 13,
+  "signal": "sig_1",
+  "input": "Keep the signature."
+}

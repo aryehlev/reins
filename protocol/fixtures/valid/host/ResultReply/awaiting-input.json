@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "id": "h19",
+  "result": {
+    "run": "run_42",
+    "status": "awaiting_input",
+    "diffs": [],
+    "evidence": [],
+    "usage": {
+      "steps": 3,
+      "input_tokens": 700,
+      "output_tokens": 90,
+      "cost_usd": 0.004,
+      "elapsed_ms": 2900
+    },
+    "pending": [
+      {
+        "kind": "input",
+        "id": "req_9",
+        "seq": 9,
+        "prompt": "Which Python version must the fix support?",
+        "expires_at": "2026-12-14T09:40:00Z"
+      }
+    ]
+  }
+}

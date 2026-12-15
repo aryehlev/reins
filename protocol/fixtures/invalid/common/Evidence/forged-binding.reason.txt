@@ -1,0 +1,1 @@
+A tool tries to bind its own evidence to a revision; only the engine binds evidence.

@@ -1,0 +1,1 @@
+A pretty-printed message spans several lines; no single line is a JSON text.

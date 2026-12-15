@@ -1,0 +1,1 @@
+schema is an array instead of a JSON Schema.

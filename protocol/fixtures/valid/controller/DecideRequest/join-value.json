@@ -1,0 +1,60 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/9",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "join"
+  },
+  "event": {
+    "type": "join",
+    "value": {
+      "children": [
+        {
+          "key": "lexer",
+          "run": "port.lexer",
+          "status": "completed",
+          "output": {
+            "files": 3
+          },
+          "diffs": [
+            {
+              "ref": "diff_30",
+              "workspace": "ws_2",
+              "base_revision": "rev_5",
+              "revision": "rev_8"
+            }
+          ],
+          "evidence": [
+            {
+              "name": "parity",
+              "passed": true,
+              "call": "call_3",
+              "effect": "port.lexer/5",
+              "tool": "parity",
+              "workspace": "ws_2",
+              "revision": "rev_8"
+            }
+          ]
+        },
+        {
+          "key": "ast",
+          "run": "port.ast",
+          "status": "failed",
+          "diffs": [],
+          "evidence": [],
+          "error": {
+            "code": "budget_exceeded",
+            "message": "the child used all 8 steps",
+            "data": {
+              "limit": "max_steps"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

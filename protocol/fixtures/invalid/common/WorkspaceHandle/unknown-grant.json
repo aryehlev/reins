@@ -1,0 +1,10 @@
+{
+  "id": "ws_1",
+  "kind": "local",
+  "root": "/srv/checkouts/parser",
+  "revision": "rev_5",
+  "grants": [
+    "fs.read",
+    "sudo"
+  ]
+}

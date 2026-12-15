@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "u/0",
+  "run": "u",
+  "input": {
+    "task": "Rename the helper 𝒻′ to greet 👋🏽, keep the ñ and the é decomposed, and leave שלום עולם and مرحبا بالعالم untouched.",
+    "ключ": "значение",
+    "family": "👨‍👩‍👧",
+    "separators": "line separator and paragraph separator stay inside one JSON line",
+    "bidi": "‏abc אבג 123‎"
+  },
+  "state": {},
+  "event": {
+    "type": "start"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "repair/1",
+  "state": {
+    "attempt": 1,
+    "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+  },
+  "action": "finish"
+}

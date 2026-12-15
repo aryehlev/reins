@@ -1,0 +1,11 @@
+{
+  "type": "custom",
+  "run": "port",
+  "seq": 12,
+  "name": "parity.checked",
+  "data": {
+    "passed": false,
+    "mismatches": 3
+  },
+  "revision": 5
+}

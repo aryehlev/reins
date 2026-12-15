@@ -1,0 +1,1 @@
+fallback is an object instead of a provider name.

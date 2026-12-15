@@ -1,0 +1,14 @@
+{
+  "type": "tool.completed",
+  "run": "run_42",
+  "seq": 22,
+  "call": "call_5",
+  "effect": "run_42/5",
+  "tool": "workspace.apply_patch",
+  "value": {
+    "applied": true,
+    "diff_ref": "diff_21"
+  },
+  "workspace_revision": "rev_6",
+  "duration_ms": -18
+}

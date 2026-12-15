@@ -1,0 +1,10 @@
+{
+  "type": "approval.resolved",
+  "run": "run_42",
+  "seq": 19,
+  "id": "req_8",
+  "decision": "defer",
+  "identity": "user:dana",
+  "tool": "workspace.apply_patch",
+  "effect": "run_42/5"
+}

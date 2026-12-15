@@ -1,0 +1,12 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Return an empty string if the input is empty."
+    }
+  ],
+  "max_tokens": 1024,
+  "options": {
+    "top_k": 5
+  }
+}

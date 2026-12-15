@@ -1,0 +1,1 @@
+The controller's event name is used as type; an emitted event has type custom and carries the name in name.

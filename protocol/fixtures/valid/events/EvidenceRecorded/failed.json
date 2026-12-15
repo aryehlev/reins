@@ -1,0 +1,15 @@
+{
+  "type": "evidence.recorded",
+  "run": "run_42",
+  "seq": 11,
+  "evidence": {
+    "name": "check_patch",
+    "passed": false,
+    "summary": "1 of 2 tests failed",
+    "call": "call_2",
+    "effect": "run_42/1",
+    "tool": "check_patch",
+    "workspace": "ws_1",
+    "revision": "rev_5"
+  }
+}

@@ -1,0 +1,1 @@
+input_schema is a string instead of a JSON Schema.

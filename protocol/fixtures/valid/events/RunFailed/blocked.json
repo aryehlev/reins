@@ -1,0 +1,19 @@
+{
+  "type": "run.failed",
+  "run": "run_42",
+  "seq": 15,
+  "error": {
+    "code": "blocked",
+    "message": "check_patch still fails after 2 attempts",
+    "data": {
+      "failure": "test_empty_input: expected '' but got '!'"
+    }
+  },
+  "usage": {
+    "steps": 5,
+    "input_tokens": 1840,
+    "output_tokens": 412,
+    "cost_usd": 0.0123,
+    "elapsed_ms": 9421
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "type": "effect.reconciled",
+  "run": "run_42",
+  "seq": 23,
+  "effect": "run_42/7",
+  "tool": "deploy.preview",
+  "outcome": "unknown"
+}

@@ -1,0 +1,7 @@
+{
+  "type": "input.requested",
+  "run": "run_42",
+  "seq": 9,
+  "id": "req_9",
+  "prompt": "¿Qué versión? — איזו גרסה? 🤔"
+}

@@ -1,0 +1,1 @@
+The value of a checkpoint event is not the empty object.

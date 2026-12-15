@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "id": "h14",
+  "op": "resolve",
+  "params": {
+    "run": "run_42",
+    "request": "req_8",
+    "response": {
+      "decision": "deny",
+      "reason": "wrong file",
+      "identity": "user:dana"
+    }
+  }
+}

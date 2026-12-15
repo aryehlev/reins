@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "port-worker",
+      "version": "0.3.1"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "emit",
+      "workspaces"
+    ]
+  }
+}

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harness_demo"
+version = "0.1.0"
+description = "Importable in-memory prototype of the Reins harness: a mini runtime that speaks the wire protocol, with a worked repair example."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+# Needed only to run the tests. The package itself uses the standard library alone.
+test = ["pytest>=7", "jsonschema>=4.18"]
+
+# This directory is the package: `harness_demo/__init__.py` is the `__init__.py` next to
+# this file, so that `examples/` on `sys.path` and an installed copy import the same way.
+[tool.setuptools]
+packages = ["harness_demo"]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+harness_demo = "."
+
+[tool.setuptools.package-data]
+harness_demo = ["fixture/*.py", "workers/controller.*"]
+
+[tool.pytest.ini_options]
+minversion = "7.0"
+addopts = "-ra"

@@ -1,0 +1,16 @@
+{
+  "type": "approval.requested",
+  "run": "run_42",
+  "seq": 41,
+  "id": "req_12",
+  "tool": "exec.run",
+  "effect": "run_42/11",
+  "workspace": "ws_1",
+  "workspace_revision": "rev_6",
+  "args_ref": "art_90",
+  "args_hash": "sha256:2a21fe6d592a19b7de898b50eb53c429608de1a66f3e9f62da19714a770553d1",
+  "effects": [
+    "exec",
+    "net"
+  ]
+}

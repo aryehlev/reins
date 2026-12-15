@@ -1,0 +1,6 @@
+{
+  "type": "run.status",
+  "run": "run_42",
+  "seq": 20,
+  "previous": "awaiting_approval"
+}

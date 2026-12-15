@@ -1,0 +1,11 @@
+{
+  "type": "tool.failed",
+  "run": "run_42",
+  "seq": 26,
+  "effect": "run_42/7",
+  "tool": "deploy.preview",
+  "error": {
+    "code": "unknown_outcome",
+    "message": "the call started before the restart and its result was not recorded"
+  }
+}

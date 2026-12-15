@@ -1,0 +1,45 @@
+{
+  "v": 1,
+  "id": "h2",
+  "op": "start",
+  "params": {
+    "task": {
+      "input": {
+        "task": "Return an empty string if the input is empty."
+      }
+    },
+    "config": {
+      "version": 1,
+      "controller": {
+        "kind": "worker",
+        "name": "one-pass",
+        "worker": "jq"
+      },
+      "models": {
+        "coder": {
+          "provider": "scripted"
+        }
+      },
+      "workers": {
+        "jq": {
+          "command": [
+            "jq",
+            "--unbuffered",
+            "-c",
+            "-f",
+            "controller.jq"
+          ],
+          "handshake": false,
+          "provides": {
+            "controllers": [
+              {
+                "name": "one-pass"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "run": "one-pass"
+  }
+}

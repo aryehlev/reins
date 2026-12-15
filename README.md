@@ -1,1 +1,135 @@
-# reins
+# Reins
+
+Reins is a headless SDK for building coding harnesses: the programs that drive a model through reading a
+repository, proposing changes, running checks and repairing failures. A developer can start with a working
+coding loop, replace one decision in it, or write the whole loop, using the same primitives in each case.
+
+*Headless* means that Reins has no user interface, no terminal handling and no interactive input. The
+application that embeds it, the **host**, owns the user experience and every authorization decision. The
+Reins **runtime** owns what is hard to get right and tedious to rebuild: run state, permissions, budgets,
+durability and an ordered event log. A **controller** decides what happens next, and **adapters** (models,
+tools, policies) do the work.
+
+    host application ──(1)── runtime ──(2)── controller      decide(input, state, event) → (next_state, action)
+                                │
+                               (3)
+                                │
+                             adapters                        models, tools, policies
+
+## Status
+
+This repository is being built in steps. **Today it contains the protocol, its Rust types and an in-memory
+Python prototype.** There is no production engine, runtime binary, live model adapter or language binding yet.
+The prototype in `examples/harness_demo` runs one small repair workflow against fixed model responses, so the
+contracts are exercised end to end before the engine is built on them.
+
+| Part | Path | Status |
+|---|---|---|
+| Wire specification | [`protocol/README.md`](protocol/README.md) | Available |
+| Version rules | [`protocol/VERSIONING.md`](protocol/VERSIONING.md) | Available |
+| JSON Schemas (draft 2020-12) | [`protocol/schema/`](protocol/schema) | Available |
+| Valid, invalid and malformed fixtures, recorded exchanges, manifest | [`protocol/fixtures/`](protocol/fixtures) | Available |
+| Schema and fixture validator | [`protocol/tools/validate.py`](protocol/tools/validate.py) | Available |
+| OpenAPI description of the HTTP binding | `protocol/openapi.yaml` | Planned. The mapping is specified in prose in the wire specification, section 11. |
+| Rust types, embedded schemas, validation and JSON Lines codec (`reins-protocol`) | `protocol/src/` | Available |
+| Engine: session reducer, event log, budgets, policy, in-memory store (`reins-core`) | `core/` | Planned |
+| Model adapters, workspace and file tools, SQLite store, MCP client | `adapters/` | Planned |
+| Default coding loop and read-only reviewer (`reins-coding`) | `coding/` | Planned |
+| Runtime process: JSON Lines over pipes, worker supervisor, HTTP endpoint (`reins-runtime`) | `runtime/` | Planned |
+| Go, Python and TypeScript bindings | `bindings/` | Planned |
+| In-memory Python prototype with Python, TypeScript, Perl and jq controller workers | [`examples/harness_demo/`](examples/harness_demo) | Available (prototype) |
+| Other examples (migration harness, reviewer, raw protocol) | `examples/` | Planned |
+| Conformance suite for bindings and workers | `conformance/` | Planned |
+| Guides, capability matrix, benchmarks | `docs/` | Planned |
+
+The protocol was written first so that every later part, in any language, is built against one fixed
+description, and so that a language without an official binding can implement a controller or a tool from the
+specification alone.
+
+## The three contracts
+
+**1. Host and runtime.** The host starts a run with a task, a workspace and a versioned configuration, and
+then observes and steers it with a small set of operations: `start`, `events`, `subscribe`, `signal`,
+`resolve`, `cancel`, `resume`, `result` and `artifact`. Events are ordered and numbered, so a host can
+disconnect and continue from a cursor. Waiting for an approval or for input is a durable state, not a blocked
+thread: the host can come back later, in another process, and resolve the pending request through code. See
+[Contract 1](protocol/README.md#8-contract-1-host-and-runtime).
+
+**2. Runtime and controller.** A controller is one function, `decide(input, state, event)`, that returns its
+next state and exactly one action: call a model, run a tool, finish or fail, and with negotiated
+capabilities also ask for input, checkpoint, or spawn and join child runs. The controller has no side effects
+of its own. The runtime executes each action, subject to policy and budgets, and reports the outcome as the
+next event, which makes decisions replayable and lets a controller be a native function, a worker process in
+any language, or the host itself. See
+[Contract 2](protocol/README.md#6-contract-2-runtime-and-controller).
+
+**3. Runtime and adapter.** The runtime invokes models, tools and policies by name, with a call ID, validated
+arguments, a deadline and scoped handles such as a workspace at a known revision. A tool declares its typed
+input and output and the side effects it can cause, and returns a value plus evidence; the runtime, not the
+tool, binds that evidence to the exact workspace revision, so that a result can only be reported as verified
+for the revision that was actually checked. See
+[Contract 3](protocol/README.md#7-contract-3-runtime-and-adapter).
+
+On a pipe, all three use the same framing: one JSON object per line, each with `"v": 1`. The first decision
+of a run looks like this:
+
+```json
+{"v":1,"id":"one-pass/0","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{},"event":{"type":"start"}}
+{"v":1,"id":"one-pass/0","state":{"attempt":1},"action":{"type":"model","name":"coder","args":{"task":"Return an empty string if the input is empty."}}}
+```
+
+## Repository layout
+
+Paths marked *planned* do not exist yet.
+
+```
+protocol/                 the language-neutral protocol
+  README.md               normative wire specification: framing, the three contracts, capabilities,
+                          error codes, execution semantics, security rules
+  VERSIONING.md           what the version number means and what may change without changing it
+  schema/*.schema.json    JSON Schema draft 2020-12; shared data types are defined once
+  fixtures/valid/         single messages that must validate, one JSON document per file
+  fixtures/invalid/       single messages that must be rejected, each with a one-line reason next to it
+  fixtures/malformed/     lines that are not messages at all
+  fixtures/exchanges/     recorded decide conversations of two reference controllers
+  fixtures/MANIFEST.json  what every fixture is and what is expected of it
+  tools/validate.py       checks schemas, fixtures, manifest and the examples quoted in the specification
+  openapi.yaml            (planned) HTTP binding
+  src/, tests/            (planned) Rust crate reins-protocol
+core/                     (planned) reins-core: engine, event log, budgets, policy, in-memory store
+adapters/models/          (planned) reins-models: live model adapters, router, fallback
+adapters/tools/           (planned) reins-tools: workspaces, file tools, controlled execution, verified diffs
+adapters/sqlite/          (planned) reins-sqlite: durable store
+adapters/mcp/             (planned) reins-mcp: MCP tools as Reins tools
+coding/                   (planned) reins-coding: default coding loop and reviewer, built on the public API only
+runtime/                  (planned) reins-runtime: the machine-facing runtime process
+bindings/go/              (planned) Go package
+bindings/python/          (planned) Python package
+bindings/typescript/      (planned) TypeScript package
+examples/                 (planned) demo harnesses and raw-protocol workers
+conformance/              (planned) compatibility suite every binding and worker must pass
+docs/                     (planned) guides, missing-primitives list, transport and capability matrix
+```
+
+## Checking the protocol
+
+The schemas and fixtures check themselves. The validator needs Python 3 and the
+[`jsonschema`](https://pypi.org/project/jsonschema/) package (4.18 or later) and does not use the network.
+
+```
+python3 protocol/tools/validate.py
+```
+
+It verifies that every schema is valid draft 2020-12 and every reference resolves, that every valid fixture
+validates and every invalid fixture is rejected for exactly one reason, that the manifest and the files on
+disk agree, and that the specification has not drifted: every example quoted in it is an exact copy of a
+fixture and every member table matches its schema definition. It prints the number of fixtures per definition
+and exits with a non-zero status if anything is off.
+
+## Implementing against the protocol
+
+A controller or tool does not need any Reins package. A program that reads lines from standard input and
+writes lines to standard output can be a worker; the specification has a section for exactly this,
+[Implementing a worker from this document](protocol/README.md#13-implementing-a-worker-from-this-document),
+and `protocol/fixtures/MANIFEST.json` lists every fixture with the schema definition it belongs to, so the
+fixtures can drive tests in any language.

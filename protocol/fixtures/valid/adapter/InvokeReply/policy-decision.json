@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "call_12",
+  "value": {
+    "decision": "defer",
+    "reason": "edits need a human",
+    "deadline_ms": 900000
+  }
+}

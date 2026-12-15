@@ -1,0 +1,23 @@
+{
+  "ref": "diff_904",
+  "workspace": "ws_3",
+  "base_revision": "rev_40",
+  "revision": "rev_41",
+  "bytes": 7340032,
+  "digest": "sha256:3d8e9aa29b7e9c7c45c3b799f872e9c986c1f80337b76a5f75cd353defb67d0d",
+  "files": [
+    {
+      "path": "parser/src/lexer.rs",
+      "change": "moved"
+    },
+    {
+      "path": "parser/lexer.go",
+      "change": "deleted"
+    },
+    {
+      "path": "docs/שלום/naïve.md",
+      "change": "renamed",
+      "from": "docs/naive.md"
+    }
+  ]
+}

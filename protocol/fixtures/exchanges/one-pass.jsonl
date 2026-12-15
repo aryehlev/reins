@@ -1,0 +1,4 @@
+{"v":1,"id":"one-pass/0","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{},"event":{"type":"start"}}
+{"v":1,"id":"one-pass/0","state":{"attempt":1},"action":{"type":"model","name":"coder","args":{"task":"Return an empty string if the input is empty."}}}
+{"v":1,"id":"one-pass/1","run":"one-pass","input":{"task":"Return an empty string if the input is empty."},"state":{"attempt":1},"event":{"type":"model","name":"coder","value":{"patch":"--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"}}}
+{"v":1,"id":"one-pass/1","state":{"attempt":1},"action":{"type":"finish","output":{"patch":"--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"}}}

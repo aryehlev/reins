@@ -1,0 +1,1 @@
+Two messages share one line; every message ends with its own line feed.

@@ -1,0 +1,36 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "run_42/6",
+  "run": "run_42",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {
+    "phase": "apply"
+  },
+  "event": {
+    "type": "tool",
+    "name": "workspace.apply_patch",
+    "error": {
+      "code": "denied",
+      "message": "the host denied request req_8",
+      "data": {
+        "source": "host",
+        "request": "req_8"
+      }
+    },
+    "evidence": [
+      {
+        "name": "check_patch",
+        "passed": false,
+        "summary": "1 of 2 tests failed",
+        "call": "call_2",
+        "effect": "repair/1",
+        "tool": "check_patch",
+        "workspace": "ws_1",
+        "revision": "rev_5"
+      }
+    ]
+  }
+}

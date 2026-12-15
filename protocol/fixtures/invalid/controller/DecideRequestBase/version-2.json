@@ -1,0 +1,12 @@
+{
+  "v": 2,
+  "id": "one-pass/0",
+  "run": "one-pass",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {},
+  "event": {
+    "type": "start"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "call_7",
+  "value": {
+    "passed": true,
+    "compared": 128
+  },
+  "evidence": {
+    "parity": true
+  }
+}

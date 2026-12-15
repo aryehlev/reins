@@ -1,0 +1,6 @@
+{
+  "decision": "allow",
+  "grants": [
+    "net"
+  ]
+}

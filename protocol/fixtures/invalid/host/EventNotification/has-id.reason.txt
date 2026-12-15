@@ -1,0 +1,1 @@
+A notification carries an id; notifications are never answered and have none.

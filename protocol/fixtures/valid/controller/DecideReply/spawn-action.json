@@ -1,0 +1,32 @@
+{
+  "v": 1,
+  "id": "port/7",
+  "state": {
+    "phase": "fan_out"
+  },
+  "action": {
+    "type": "spawn",
+    "children": [
+      {
+        "key": "lexer",
+        "input": {
+          "package": "parser/lexer"
+        },
+        "budget": {
+          "max_steps": 8
+        },
+        "grants": [
+          "fs.read",
+          "fs.write"
+        ]
+      },
+      {
+        "key": "ast",
+        "controller": "port_package",
+        "input": {
+          "package": "parser/ast"
+        }
+      }
+    ]
+  }
+}

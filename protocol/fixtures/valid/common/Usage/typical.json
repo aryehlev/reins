@@ -1,0 +1,7 @@
+{
+  "steps": 5,
+  "input_tokens": 1840,
+  "output_tokens": 412,
+  "cost_usd": 0.0123,
+  "elapsed_ms": 9421
+}

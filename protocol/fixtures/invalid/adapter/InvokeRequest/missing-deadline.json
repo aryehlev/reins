@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_7",
+  "capability": "tool:parity",
+  "run": "run_1",
+  "args": {
+    "package": "parser",
+    "baseline": "art_12"
+  },
+  "effect": "run_1/6",
+  "handles": {
+    "workspace": {
+      "id": "ws_1",
+      "kind": "local",
+      "root": "/srv/checkouts/parser",
+      "revision": "rev_5",
+      "grants": [
+        "fs.read",
+        "exec"
+      ]
+    }
+  }
+}

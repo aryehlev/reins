@@ -1,0 +1,13 @@
+{
+  "type": "approval.invalidated",
+  "run": "run_42",
+  "seq": 19,
+  "id": "req_8",
+  "tool": "workspace.apply_patch",
+  "effect": "run_42/5",
+  "paths": [
+    "shout.py"
+  ],
+  "workspace_revision": "rev_7",
+  "reason": "shout.py changed after the request was created"
+}

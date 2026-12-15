@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "repair/0",
+  "run": "repair",
+  "controller": "repair",
+  "input": {
+    "task": "Return an empty string if the input is empty.",
+    "max_attempts": 2
+  },
+  "state": [],
+  "event": {
+    "type": "start"
+  }
+}

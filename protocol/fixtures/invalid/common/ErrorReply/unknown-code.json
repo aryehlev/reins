@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "h7",
+  "error": {
+    "code": "oops",
+    "message": "params.after must be a non-negative integer",
+    "data": {
+      "path": "/params/after"
+    }
+  }
+}

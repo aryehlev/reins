@@ -1,0 +1,1 @@
+emit requires the capability emit; the runtime rejects it with unsupported_capability.

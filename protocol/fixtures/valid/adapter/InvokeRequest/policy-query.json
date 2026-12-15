@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "call_12",
+  "capability": "policy:project",
+  "run": "run_42",
+  "args": {
+    "effect": "run_42/5",
+    "tool": "workspace.apply_patch",
+    "args": {
+      "patch_ref": "diff_21"
+    },
+    "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+    "effects": [
+      "fs.write"
+    ],
+    "workspace": "ws_1",
+    "workspace_revision": "rev_5",
+    "paths": [
+      "shout.py"
+    ],
+    "patch_ref": "diff_21"
+  },
+  "deadline_ms": 10000
+}

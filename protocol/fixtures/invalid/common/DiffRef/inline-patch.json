@@ -1,0 +1,7 @@
+{
+  "ref": "diff_21",
+  "workspace": "ws_1",
+  "base_revision": "rev_5",
+  "revision": "rev_6",
+  "patch": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+}

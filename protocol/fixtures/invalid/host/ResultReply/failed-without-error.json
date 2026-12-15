@@ -1,0 +1,44 @@
+{
+  "v": 1,
+  "id": "h18",
+  "result": {
+    "run": "run_42",
+    "status": "failed",
+    "diffs": [
+      {
+        "ref": "diff_21",
+        "workspace": "ws_1",
+        "base_revision": "rev_5",
+        "revision": "rev_6",
+        "bytes": 148,
+        "digest": "sha256:fa3ea0c49e006900111bd25c23cc19b2d4057e923ec93a1793f636a58ad44d1d",
+        "files": [
+          {
+            "path": "shout.py",
+            "change": "modified"
+          }
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "name": "check_patch",
+        "passed": false,
+        "summary": "1 of 2 tests failed",
+        "call": "call_2",
+        "effect": "run_42/1",
+        "tool": "check_patch",
+        "workspace": "ws_1",
+        "revision": "rev_5"
+      }
+    ],
+    "usage": {
+      "steps": 5,
+      "input_tokens": 1840,
+      "output_tokens": 412,
+      "cost_usd": 0.0123,
+      "elapsed_ms": 9421
+    },
+    "pending": []
+  }
+}

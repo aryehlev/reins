@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "run_42/9",
+  "run": "run_42",
+  "input": {
+    "task": "Return an empty string if the input is empty."
+  },
+  "state": {
+    "phase": "test"
+  },
+  "event": {
+    "type": "tool",
+    "name": "exec.run",
+    "value": {
+      "exit_code": 1,
+      "log_ref": "art_77",
+      "log_bytes": 52428800,
+      "tail": "FAILED tests/test_shout.py::test_empty_input - AssertionError"
+    }
+  }
+}

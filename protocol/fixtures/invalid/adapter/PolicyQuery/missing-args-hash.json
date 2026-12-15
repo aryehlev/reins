@@ -1,0 +1,14 @@
+{
+  "effect": "run_42/9",
+  "tool": "exec.run",
+  "args": {
+    "command": [
+      "cargo",
+      "test"
+    ]
+  },
+  "effects": [
+    "exec",
+    "fs.read"
+  ]
+}

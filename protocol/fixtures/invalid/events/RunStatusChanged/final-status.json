@@ -1,0 +1,7 @@
+{
+  "type": "run.status",
+  "run": "run_42",
+  "seq": 18,
+  "status": "completed",
+  "previous": "running"
+}

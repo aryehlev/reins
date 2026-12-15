@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/8",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "fan_out"
+  },
+  "event": {
+    "type": "spawn",
+    "value": {
+      "children": [
+        {
+          "key": "lexer",
+          "run": "port.lexer"
+        },
+        {
+          "key": "ast",
+          "run": "port.ast"
+        }
+      ]
+    }
+  }
+}

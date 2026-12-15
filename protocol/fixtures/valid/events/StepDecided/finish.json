@@ -1,0 +1,11 @@
+{
+  "type": "step.decided",
+  "run": "run_42",
+  "seq": 27,
+  "ts": "2026-12-14T09:30:00.250Z",
+  "revision": 9,
+  "effect": "run_42/9",
+  "action": {
+    "type": "finish"
+  }
+}

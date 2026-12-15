@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "h21",
+  "result": {
+    "artifact": {
+      "ref": "art_77",
+      "kind": "log",
+      "bytes": 52428800,
+      "media_type": "text/plain; charset=utf-8"
+    },
+    "offset": 52363264,
+    "next": 52363301,
+    "eof": false,
+    "encoding": "utf8",
+    "content": "test parser::lexer::unicode_idents ... "
+  }
+}

@@ -1,0 +1,1 @@
+A join action requires the capability children.

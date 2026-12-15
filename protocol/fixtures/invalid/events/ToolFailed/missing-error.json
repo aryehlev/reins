@@ -1,0 +1,7 @@
+{
+  "type": "tool.failed",
+  "run": "run_42",
+  "seq": 16,
+  "effect": "run_42/5",
+  "tool": "workspace.apply_patch"
+}

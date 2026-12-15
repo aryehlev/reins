@@ -1,0 +1,207 @@
+# Versioning of the Reins protocol
+
+This document is normative. It defines what the version number of the protocol means, what may change without
+changing it, how features are added, how packages relate to the protocol, and how a mismatch is reported. The
+key words MUST, MUST NOT, SHOULD and MAY are used as in [README.md](README.md), section 1.
+
+## 1. The three version numbers
+
+| Number | Where it appears | Current value | Changes when |
+|---|---|---|---|
+| Protocol major version | the member `v` of every message; the range `protocol: {min, max}` in `hello`; the `/v1/` segment of every schema `$id`; the `/v1` prefix of HTTP paths | `1` | the protocol changes in a breaking way (section 3) |
+| Protocol revision | this document's change log and package documentation; never on the wire | `1.0` | the documents of a major version gain something (section 4) |
+| Configuration version | the member `version` of the run configuration | `1` | the configuration format changes in a breaking way |
+
+`v` is an integer. There is no minor version on the wire: two peers find out what they have in common by
+negotiating *capabilities*, not by comparing numbers.
+
+The configuration version is separate from `v` because a configuration is persisted with a run and may be read
+by a later runtime. A runtime MUST refuse to start a run with a configuration whose `version` it does not
+know (section 7).
+
+## 2. What never changes
+
+The following holds in every major version, so that a peer can always report a mismatch to a peer that speaks
+another version:
+
+1. A message is one JSON object on one line, encoded as UTF-8 and terminated by a line feed.
+2. Every message has the member `v`, an integer.
+3. Every request, reply and stream item has the member `id`, a string, and a reply carries the `id` of its
+   request.
+4. An error reply has the member `error`, an object with the string members `code` and `message`.
+5. The code `unsupported_version` and its `data` members `received` and `supported` keep their meaning.
+6. The first exchange on a connection is `hello`, and its request states `protocol: {min, max}`.
+
+## 3. Breaking changes
+
+A change is *breaking* if a conforming peer of the old kind and a conforming peer of the new kind, negotiating
+only what both know, can misunderstand each other or reject each other's messages. A breaking change requires
+a new major version. In particular, each of these is breaking:
+
+* removing or renaming a member, an operation, an action type, an event type, a capability or an error code;
+* changing the JSON type, the format, the unit or the meaning of an existing member;
+* adding a required member to an existing message, or making an optional member required;
+* adding a member, even an optional one, to an existing message without gating it by a capability, because
+  the schemas are closed and a strict receiver rejects members it does not know;
+* allowing a sender to send values that the old schema rejects (a wider pattern, a larger limit, a new enum
+  value) without a capability, or forbidding values that the old schema accepts;
+* changing a default: what an absent member means;
+* changing which codes an existing situation produces, or whether a code is retryable;
+* changing the framing, the classification of messages, the order of validation, or the negotiation rule;
+* changing the base capability set;
+* changing an ordering or durability guarantee of the event stream or of the execution semantics;
+* giving a different meaning to a name that was used before, including the name of a removed feature.
+
+Not breaking, and therefore allowed within a major version:
+
+* adding a capability, and with it new operations, action types, controller events, members or error codes
+  that are used only when the capability is negotiated (section 4);
+* adding a host-facing event type. Hosts MUST ignore event types they do not know, so this needs no
+  negotiation. The members of an *existing* event type do not change within a major version; new information
+  about a run is published as a new event type;
+* adding a member to the `data` object of an error, or to another free-form slot the protocol defines;
+* adding a definition to a schema file, or restructuring a schema file, without changing which documents
+  each existing definition accepts;
+* clarifying the specification without changing the behaviour it requires;
+* adding fixtures.
+
+A correction of a defect is judged by the same rule: if the fix can make two conforming peers disagree, it is
+breaking, however small.
+
+## 4. Capabilities: how features are added
+
+Everything that is added to a major version is added as a named **protocol capability**.
+
+1. A capability has a name that matches `^[a-z][a-z0-9_]{0,63}$` and a definition in
+   [README.md](README.md), section 3.3, that says exactly which operations, action types, events and members
+   it permits.
+2. Both peers list the capabilities they support in `hello`. The negotiated set is the base set plus the names
+   that appear in both lists. A peer MUST ignore names it does not know.
+3. A peer MUST NOT send anything a capability permits unless that capability is in the negotiated set. A
+   peer that never offers a capability therefore never sees what it adds, and a strict validator built from
+   an older revision of the schemas keeps accepting everything it receives.
+4. A capability, once published in a revision, is never removed, renamed or redefined within the major
+   version. If its design turns out wrong, a new capability with a new name replaces it and the old one stays
+   valid.
+5. A capability MUST NOT change the meaning of anything that exists without it.
+6. A capability MAY require another one. The definition says so, and a peer that lists the first without the
+   second is treated as not having listed the first.
+7. The base set (`model`, `tool`, `finish`, `fail`) is fixed for the major version. Nothing is ever added to
+   it, so the smallest conforming controller stays conforming.
+8. Capability names that start with `x_` are for private agreements between peers. The protocol never assigns
+   one. The same holds for extension members (`x_…`) and application-defined error codes (`x_…`).
+
+Version 1 defines no capability that alters a host operation or its result. Should one be added, a host opts
+in through the `capabilities` of its `hello`; over HTTP, where a host sends no `hello`, the mechanism to opt in
+is defined together with that capability and the default is always *off*. A host that does not opt in never
+receives a member it does not know.
+
+**Revisions.** Each published state of the version 1 documents has a revision number `1.n`. A revision can only
+add: capabilities, event types, fixtures and clarifications. Revision `1.0` is the capability table of
+README.md section 3.3 as first published. Revisions exist for people; a program MUST NOT infer a peer's
+revision and MUST NOT behave differently because of a peer's name or package version, both of which are
+diagnostic.
+
+**Schemas and fixtures.** The schema files under `schema/` always describe the complete vocabulary of the
+latest revision, and every `$id` stays under `…/protocol/v1/schema/` for the whole major version. Within a
+major version:
+
+* a document that an existing definition accepted is still accepted, with the same meaning;
+* a valid fixture is never changed and never becomes invalid;
+* an invalid fixture stays invalid unless a new capability gives meaning to exactly what made it invalid; such
+  a fixture is replaced in the same change, and the change log names it;
+* the three fixtures that are the literal examples of the project plan are pinned by digest in
+  `fixtures/MANIFEST.json` and never change.
+
+A new major version gets its own directory of schemas with `$id`s under `…/protocol/v2/schema/`. The version 1
+files stay in place for as long as version 1 is supported.
+
+## 5. The compatibility promise
+
+1. **Any two revisions of the same major version interoperate.** A peer written against revision `1.a` and a
+   peer written against `1.b` complete the handshake and work together with the capabilities both implement.
+   Neither needs to know that the other is older or newer.
+2. **Old messages stay valid.** A message that is valid in revision `1.a` between peers that negotiated only
+   capabilities of `1.a` is valid, and means the same, in every later revision of version 1.
+3. **A minimal controller keeps working.** A controller that implements the base profile
+   (`DecideRequestBase`, `DecideReplyBase`) and nothing else works with every version 1 runtime, with or
+   without a handshake.
+4. **Hosts keep their place in the event stream.** Sequence numbers and the meaning of existing event types do
+   not change. A host skips event types it does not know and still advances its cursor.
+5. **Deprecation before removal.** A feature can be marked deprecated in a revision. It keeps working for the
+   rest of the major version and can be removed only in the next one.
+6. **Overlap between major versions.** Version negotiation exists so that the two ends of a connection can be
+   upgraded one at a time. A Reins runtime release that introduces major version *N + 1* MUST still speak
+   version *N*, and the official packages keep speaking version *N* for at least twelve months after the first
+   stable release that speaks *N + 1*.
+
+What the promise does not cover: the programming interfaces of the packages (section 6), the on-disk format of
+a store, the content of free-form slots, which is an agreement between a host and its controllers and tools,
+and anything in an `x_` extension.
+
+## 6. Packages and the protocol
+
+The protocol and the packages that implement it (the Rust crates, the language bindings, the runtime binary)
+are versioned independently.
+
+* Every package follows [Semantic Versioning](https://semver.org/) for **its own** programming interface. A
+  package can make a breaking change to its interface without any change of the protocol, and it can add
+  support for a new protocol revision in a minor release.
+* A package release MUST document: the protocol major versions it speaks (`min` and `max`), the capabilities
+  it implements, and the transports it was tested with (linked in-process, pipes, HTTP). The project publishes
+  this as one matrix per package.
+* A package MUST NOT tie its major version to `v`. Version 3 of a binding may speak protocol version 1.
+* Dropping a protocol major version, or a capability the package implemented before, is a breaking change of
+  the package and requires a new major version of that package.
+* Adding support for a capability is a minor release of the package. Because of rule 3 of section 4 it cannot
+  change what existing peers see.
+* The `name` and `version` that a host, runtime or worker reports in `hello` identify the package for logs and
+  support. They are not part of negotiation.
+* A package claims conformance to a revision by passing every entry of `fixtures/MANIFEST.json` of that
+  revision: it accepts each valid fixture, rejects each invalid fixture and each malformed line, and its
+  controllers reproduce the recorded exchanges. Later steps of the project add a behavioural conformance
+  suite; it is versioned with the same revision numbers.
+
+## 7. How a version mismatch is reported
+
+**In the handshake.** Each side states the range of major versions it speaks. The `hello` request is framed
+with `v` equal to the sender's `protocol.min`.
+
+* If the ranges overlap, the responder selects the highest common version, returns it as `protocol` in the
+  result, and both sides use it for every later message.
+* If they do not overlap, the responder replies with an error and the connection is not used:
+
+      {"v":1,"id":"hello","error":{"code":"unsupported_version","message":"…","data":{"received":2,"supported":{"min":1,"max":1}}}}
+
+  `data.received` is the `v` of the rejected message and `data.supported` is the responder's own range. The
+  error is framed with the highest version the responder speaks; by section 2 its `id`, `error.code` and
+  `error.data` are readable for every peer.
+
+**After the handshake, or without one.** A receiver that gets a message whose `v` is not the version of the
+connection (for a worker without a handshake: not 1) MUST NOT process it.
+
+* If the message is a request, the receiver replies `unsupported_version` with the same `data`.
+* If it is a reply or a stream item, it cannot be answered. The receiver treats the request it belongs to as
+  failed with `unsupported_version`; for a `decide` reply this fails the run with `controller_failed` and the
+  cause recorded in `error.data.cause`.
+* If it is a notification, the receiver discards it and describes the problem on its diagnostic channel.
+
+**In a configuration.** The schemas of version 1 accept `"version": 1` only, so a `start` request whose
+configuration has another version does not validate: the runtime replies `invalid_message` with `data.path`
+`/params/config/version` and creates no run.
+
+**Over HTTP.** The major version is the first path segment. A server that does not speak the requested version
+answers HTTP 400 with `{"error": {"code": "unsupported_version", …}}`.
+
+**In the schemas and fixtures.** The schemas of version 1 accept `"v": 1` only. Every message definition of
+the three contracts has an invalid fixture named `version-2.json` that differs from a valid message in `v`
+alone, and `fixtures/valid/common/ErrorReply/unsupported-version.json` shows the reply.
+
+`unsupported_version` is never retryable: sending the same message again cannot help. The remedy is to upgrade
+one of the two peers or to configure it to speak a version in the other's range.
+
+## 8. Change log
+
+| Revision | Changes |
+|---|---|
+| 1.0 | First publication. Base capabilities `model`, `tool`, `finish`, `fail`; optional capabilities `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |

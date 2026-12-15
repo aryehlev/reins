@@ -1,0 +1,1 @@
+event is an array; a notification delivers exactly one event.

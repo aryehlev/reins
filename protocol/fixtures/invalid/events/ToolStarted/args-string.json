@@ -1,0 +1,11 @@
+{
+  "type": "tool.started",
+  "run": "run_42",
+  "seq": 21,
+  "call": "call_5",
+  "effect": "run_42/5",
+  "tool": "workspace.apply_patch",
+  "args": "patch_ref=diff_21",
+  "workspace": "ws_1",
+  "workspace_revision": "rev_5"
+}

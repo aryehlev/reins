@@ -1,0 +1,1 @@
+identity is the empty string.
