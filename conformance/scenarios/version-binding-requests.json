@@ -1,0 +1,29 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "version-binding-requests",
+  "category": "version",
+  "title": "The binding answers requests of another version, or of an unknown op, with an error reply",
+  "description": "A fake runtime sends the host a request framed with v 2, and one with an op the host does not know. The binding must answer unsupported_version and unsupported_op, framed with the negotiated version 1, without handing either to a handler, and the connection stays usable.",
+  "spec": ["3.1", "2.7", "8.12"],
+  "capabilities": [],
+  "transport": "fake",
+  "host": {
+    "controllers": {"ctl": {"decisions": [{"action": {"type": "finish"}}]}}
+  },
+  "fake": [
+    {"recv": {"v": 1, "op": "hello", "params": {"provides": {"controllers": [{"name": "ctl"}]}}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1"}, "capabilities": ["model", "tool", "finish", "fail"]}}},
+    {"send": {"v": 2, "op": "decide", "id": "r/0", "run": "r", "input": {}, "state": {}, "event": {"type": "start"}}},
+    {"recv": {"$exact": {"v": 1, "id": "r/0", "error": {"code": "unsupported_version", "message": {"$type": "string"}, "data": {"received": 2, "supported": {"min": 1, "max": 1}}}}}},
+    {"send": {"v": 1, "op": "summarize", "id": "x1", "params": {}}},
+    {"recv": {"v": 1, "id": "x1", "error": {"code": "unsupported_op"}}},
+    {"recv": {"v": 1, "op": "result", "params": {"run": "r"}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"run": "r", "status": "running", "diffs": [], "evidence": [], "pending": [], "usage": {"steps": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "elapsed_ms": 0}}}}
+  ],
+  "steps": [
+    {"op": "result", "run": "r", "note": "The connection is still usable.", "expect": {"run": "r", "status": "running"}},
+    {"op": "transcript"},
+    {"op": "calls", "kind": "controller", "name": "ctl", "expect": {"invoked": 0}}
+  ]
+}

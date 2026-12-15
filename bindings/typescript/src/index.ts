@@ -1,0 +1,57 @@
+// Reins: the TypeScript binding of the Reins runtime.
+//
+// A host starts a reins-runtime process and drives runs over its standard input and output
+// (Client), serves controllers, tools, model providers and policies on that connection, writes
+// controllers as scripts (script), and composes agents from the runtime's building blocks
+// (Agent, tools, coding). Workers, processes the runtime starts for a run, use "reins/worker".
+
+export * from "./errors.ts";
+export * from "./types.ts";
+export * from "./events.ts";
+export * from "./config.ts";
+export * from "./served.ts";
+export {
+  DEFAULT_JOURNAL_LIMIT,
+  Outcome,
+  SCRIPT_CAPABILITIES,
+  ScriptContext,
+  ScriptController,
+  type ScriptFunction,
+  type ScriptWorkspaces,
+  ToolOutcome,
+  Trial,
+  TrialDiff,
+  script,
+} from "./script.ts";
+export { JsonNumber, type JsonObject, type JsonValue, type Tree, type TreeObject, jsonEqual, parseTree, stringify, toPlain, toTree } from "./json.ts";
+export { MAX_QUEUED_EPHEMERAL, Subscription } from "./subscription.ts";
+export {
+  Agent,
+  type AgentConfig,
+  type Loop,
+  Run,
+  type StartOptions,
+  type Store,
+  ToolSet,
+  builtinLoop,
+  builtinTools,
+  hostLoop,
+  hostTools,
+  memoryStore,
+  sqliteStore,
+  workerLoop,
+  workerTools,
+} from "./agent.ts";
+export {
+  Client,
+  type CallOptions,
+  type ClientOptions,
+  type EventsPage,
+  RUNTIME_ENV,
+  type RuntimeFlags,
+  type StartParams,
+  type Task,
+  controllerInput,
+  findRuntime,
+  runtimeArgs,
+} from "./client.ts";

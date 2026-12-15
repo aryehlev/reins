@@ -1,0 +1,1056 @@
+//! Running one scenario: its files, its runtime (or fake runtime, or raw channel), its host and
+//! its steps.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::pattern::{self, Vars};
+use crate::peer::{lock, negotiate, CallError, Host, Peer};
+
+/// How long a waiting step waits when it names no `timeout_ms`.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the runtime has to exit after its input ended.
+const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Run a scenario: `Ok` when it passed, the first problem otherwise.
+pub fn run(scenario: &Value, runtime: &Path) -> Result<(), String> {
+    let tmp = tempfile::tempdir().map_err(|error| format!("a scratch directory: {error}"))?;
+    let root = tmp
+        .path()
+        .canonicalize()
+        .map_err(|error| format!("the scratch directory: {error}"))?;
+    let scenario = substitute(scenario, &root.to_string_lossy());
+    for (path, content) in scenario["files"].as_object().cloned().unwrap_or_default() {
+        let target = root.join(&path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| format!("{path}: {error}"))?;
+        }
+        let content = content.as_str().unwrap_or_default();
+        std::fs::write(&target, content).map_err(|error| format!("{path}: {error}"))?;
+    }
+    let args: Vec<String> = scenario["runtime"]["args"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let host = Arc::new(Host::new(
+        scenario.get("host").cloned().unwrap_or(json!({})),
+    ));
+    let mut runner = Runner {
+        tmp: root,
+        runtime: runtime.to_owned(),
+        args,
+        host,
+        vars: Vars::new(),
+        conn: None,
+        raw: None,
+        fake: None,
+    };
+    let outcome = runner.play(&scenario);
+    let closing = runner.finish();
+    outcome?;
+    closing?;
+    match runner.host.problems().first() {
+        Some(problem) => Err(problem.clone()),
+        None => Ok(()),
+    }
+}
+
+/// Replace `{tmp}` in every string.
+fn substitute(value: &Value, tmp: &str) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace("{tmp}", tmp)),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| substitute(item, tmp)).collect())
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| (key.clone(), substitute(item, tmp)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// A runtime process the host is connected to.
+struct Conn {
+    peer: Arc<Peer>,
+    child: Option<Child>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    hello: Value,
+    negotiated: Vec<String>,
+}
+
+/// The fake runtime of transport `fake`.
+struct Fake {
+    writer: Arc<Mutex<Option<std::io::PipeWriter>>>,
+    state: Arc<(Mutex<FakeState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Clone, PartialEq)]
+enum FakeState {
+    Playing,
+    Done,
+    Failed(String),
+}
+
+/// A runtime process the runner writes raw lines to.
+struct Raw {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: mpsc::Receiver<RawItem>,
+    buffer: VecDeque<Value>,
+    eof: bool,
+    stderr: Arc<Mutex<Vec<u8>>>,
+}
+
+enum RawItem {
+    Message(Value),
+    Malformed(String),
+    End,
+}
+
+struct Runner {
+    tmp: PathBuf,
+    runtime: PathBuf,
+    args: Vec<String>,
+    host: Arc<Host>,
+    vars: Vars,
+    conn: Option<Conn>,
+    raw: Option<Raw>,
+    fake: Option<Fake>,
+}
+
+fn collect_stderr(stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+    let buffer: Arc<Mutex<Vec<u8>>> = Arc::default();
+    std::thread::spawn({
+        let buffer = buffer.clone();
+        move || {
+            let mut stream = stream;
+            let mut chunk = [0u8; 4096];
+            while let Ok(count) = stream.read(&mut chunk) {
+                if count == 0 {
+                    break;
+                }
+                lock(&buffer).extend_from_slice(&chunk[..count]);
+            }
+        }
+    });
+    buffer
+}
+
+fn tail(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = lock(buffer);
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.len().saturating_sub(2000);
+    let start = (start..text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(0);
+    text[start..].trim().to_owned()
+}
+
+/// Wait for a child to exit, killing it after `timeout`. The exit code, or None when it was
+/// killed by a signal.
+fn wait_exit(child: &mut Child, timeout: Duration) -> Result<Option<i32>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "the runtime did not exit within {} ms and was killed",
+                    timeout.as_millis()
+                ));
+            }
+            Err(error) => return Err(format!("waiting for the runtime: {error}")),
+        }
+    }
+}
+
+fn timeout_of(step: &Value) -> Duration {
+    step["timeout_ms"]
+        .as_u64()
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_TIMEOUT)
+}
+
+fn optional(params: &mut Value, step: &Value, members: &[&str]) {
+    for member in members {
+        if let Some(value) = step.get(*member) {
+            params[*member] = value.clone();
+        }
+    }
+}
+
+/// The outcome of a step: the result, or the error object the runtime answered with. A failure
+/// of the runner (a broken connection, a timeout) is the outer error.
+type StepOutcome = Result<Result<Value, Value>, String>;
+
+fn outcome_of(result: Result<Value, CallError>) -> StepOutcome {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(CallError::Protocol(error)) => Ok(Err(error)),
+        Err(CallError::Broken(reason)) => Err(reason),
+    }
+}
+
+impl Runner {
+    fn play(&mut self, scenario: &Value) -> Result<(), String> {
+        let transport = scenario["transport"].as_str().unwrap_or_default();
+        match transport {
+            "raw" => self.raw = Some(self.start_raw()?),
+            "fake" => {
+                let transcript = scenario["fake"].as_array().cloned().unwrap_or_default();
+                let (conn, fake) = self.start_fake(transcript);
+                self.fake = Some(fake);
+                match (conn, scenario.get("connect")) {
+                    (Ok(conn), None) => self.conn = Some(conn),
+                    (Ok(_), Some(_)) => {
+                        return Err(
+                            "connecting succeeded, but the scenario expects it to fail".into()
+                        )
+                    }
+                    (Err(CallError::Protocol(error)), Some(connect)) => {
+                        pattern::check(&connect["error"], Some(&error), "").map_err(
+                            |mismatch| format!("connecting failed differently: {mismatch}"),
+                        )?;
+                    }
+                    (Err(error), _) => return Err(format!("connecting failed: {error}")),
+                }
+            }
+            _ => match (self.start_runtime(), scenario.get("connect")) {
+                (Ok(conn), None) => self.conn = Some(conn),
+                (Ok(_), Some(_)) => {
+                    return Err("connecting succeeded, but the scenario expects it to fail".into())
+                }
+                (Err(CallError::Protocol(error)), Some(connect)) => {
+                    pattern::check(&connect["error"], Some(&error), "")
+                        .map_err(|mismatch| format!("connecting failed differently: {mismatch}"))?;
+                }
+                (Err(error), _) => return Err(format!("connecting failed: {error}")),
+            },
+        }
+        let steps = scenario["steps"].as_array().cloned().unwrap_or_default();
+        for (index, step) in steps.iter().enumerate() {
+            let op = step["op"].as_str().unwrap_or_default().to_owned();
+            self.step(step, &op, transport == "raw")
+                .map_err(|problem| match self.fake_failure() {
+                    Some(fake) if op != "transcript" => {
+                        format!("step {index} ({op}): {problem}; {fake}")
+                    }
+                    _ => format!("step {index} ({op}): {problem}"),
+                })?;
+            if let Some(problem) = self.host.problems().first() {
+                return Err(format!("after step {index} ({op}): {problem}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, step: &Value, op: &str, raw: bool) -> Result<(), String> {
+        let mut expanded = Map::new();
+        for (key, value) in step.as_object().cloned().unwrap_or_default() {
+            expanded.insert(key, pattern::expand(&value, &self.vars, None)?);
+        }
+        let step = Value::Object(expanded);
+        let outcome = if raw {
+            self.raw_step(op, &step)?
+        } else {
+            self.binding_step(op, &step)?
+        };
+        let Some(outcome) = outcome else {
+            return Ok(());
+        };
+        match (step.get("error"), outcome) {
+            (Some(pattern), Err(error)) => {
+                pattern::check(pattern, Some(&error), "").map_err(|mismatch| {
+                    format!("the error does not match: {mismatch}; it was {error}")
+                })
+            }
+            (Some(pattern), Ok(value)) => Err(format!(
+                "expected an error like {pattern}, but the step succeeded: {}",
+                brief(&value)
+            )),
+            (None, Err(error)) => Err(format!("failed: {error}")),
+            (None, Ok(value)) => {
+                if let Some(expect) = step.get("expect") {
+                    pattern::check(expect, Some(&value), "").map_err(|mismatch| {
+                        format!("{mismatch}; the outcome was {}", brief(&value))
+                    })?;
+                }
+                if let Some(types) = step.get("types") {
+                    let actual: Vec<Value> = value["events"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|event| event.get("ephemeral") != Some(&Value::Bool(true)))
+                        .map(|event| event["type"].clone())
+                        .collect();
+                    if !pattern::equal(&Value::Array(actual.clone()), types) {
+                        return Err(format!(
+                            "the event types are {}, expected {types}",
+                            Value::Array(actual)
+                        ));
+                    }
+                }
+                for (name, pointer) in step["save"].as_object().cloned().unwrap_or_default() {
+                    let pointer = pointer.as_str().unwrap_or_default();
+                    let saved = value.pointer(pointer).cloned().ok_or_else(|| {
+                        format!("save {name}: the outcome has nothing at {pointer:?}")
+                    })?;
+                    self.vars.insert(name, saved);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn conn(&self) -> Result<&Conn, String> {
+        self.conn
+            .as_ref()
+            .ok_or_else(|| "there is no connection".to_owned())
+    }
+
+    fn call(&self, op: &str, params: Value) -> StepOutcome {
+        outcome_of(self.conn()?.peer.call(op, params))
+    }
+
+    /// A step of transport `runtime` or `fake`. `None`: the step has no outcome to check.
+    fn binding_step(
+        &mut self,
+        op: &str,
+        step: &Value,
+    ) -> Result<Option<Result<Value, Value>>, String> {
+        let run = step.get("run").cloned().unwrap_or(Value::Null);
+        let outcome = match op {
+            "hello" => {
+                let conn = self.conn()?;
+                let mut hello = conn.hello.clone();
+                hello["negotiated"] = json!(conn.negotiated);
+                Ok(hello)
+            }
+            "start" => self.call(
+                "start",
+                json!({"run": run, "task": step["task"], "config": step["config"]}),
+            )?,
+            "events" => {
+                let mut params = json!({"run": run, "after": step["after"]});
+                optional(&mut params, step, &["limit", "wait_ms"]);
+                self.call("events", params)?
+            }
+            "subscribe" => {
+                let count = step["count"].as_u64().map(|count| count as usize);
+                outcome_of(self.conn()?.peer.subscribe(
+                    &run,
+                    &step["after"],
+                    count,
+                    timeout_of(step),
+                ))?
+            }
+            "signal" => self.call("signal", json!({"run": run, "input": step["input"]}))?,
+            "resolve" => self.call(
+                "resolve",
+                json!({"run": run, "request": step["request"], "response": step["response"]}),
+            )?,
+            "cancel" => {
+                let mut params = json!({"run": run});
+                optional(&mut params, step, &["reason"]);
+                self.call("cancel", params)?
+            }
+            "resume" => self.resume(&run, step["retry_ms"].as_u64())?,
+            "result" => {
+                let mut params = json!({"run": run});
+                optional(&mut params, step, &["wait_ms"]);
+                self.call("result", params)?
+            }
+            "artifact" => {
+                let mut params = json!({"run": run, "ref": step["ref"]});
+                optional(&mut params, step, &["offset", "limit"]);
+                self.call("artifact", params)?
+            }
+            "read_artifact" => self.read_artifact(&run, &step["ref"])?,
+            "await" => Ok(self.wait_for(&run, step)?),
+            "calls" => {
+                let kind = step["kind"].as_str().unwrap_or_default();
+                let name = step["name"].as_str().unwrap_or_default();
+                Ok(self
+                    .host
+                    .records
+                    .wait(kind, name, &step["expect"], timeout_of(step))?)
+            }
+            "restart" => {
+                self.restart(step["mode"].as_str().unwrap_or("close"))?;
+                return Ok(None);
+            }
+            "files" => {
+                let mut files = Map::new();
+                for path in step["expect"]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default()
+                    .keys()
+                {
+                    let content = match std::fs::read(self.tmp.join(path)) {
+                        Ok(bytes) => Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Value::Null,
+                        Err(error) => return Err(format!("{path}: {error}")),
+                    };
+                    files.insert(path.clone(), content);
+                }
+                Ok(Value::Object(files))
+            }
+            "transcript" => {
+                self.wait_transcript(timeout_of(step))?;
+                return Ok(None);
+            }
+            other => return Err(format!("unknown step {other:?}")),
+        };
+        Ok(Some(outcome))
+    }
+
+    fn resume(&self, run: &Value, retry_ms: Option<u64>) -> StepOutcome {
+        let deadline = Instant::now() + Duration::from_millis(retry_ms.unwrap_or(0));
+        loop {
+            let outcome = self.call("resume", json!({"run": run}))?;
+            let owned = matches!(&outcome, Err(error)
+                if error["code"] == "conflict" && error["data"]["reason"] == "run_owned");
+            if !owned || Instant::now() >= deadline {
+                return Ok(outcome);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn read_artifact(&self, run: &Value, reference: &Value) -> StepOutcome {
+        let mut bytes = Vec::new();
+        let mut offset = 0u64;
+        let descriptor = loop {
+            let chunk = match self.call(
+                "artifact",
+                json!({"run": run, "ref": reference, "offset": offset}),
+            )? {
+                Ok(chunk) => chunk,
+                Err(error) => return Ok(Err(error)),
+            };
+            if chunk["offset"].as_u64() != Some(offset) {
+                return Err(format!(
+                    "a chunk at {offset} says offset {}",
+                    chunk["offset"]
+                ));
+            }
+            let content = chunk["content"].as_str().unwrap_or_default();
+            match chunk["encoding"].as_str() {
+                Some("utf8") => bytes.extend_from_slice(content.as_bytes()),
+                Some("base64") => bytes.extend(base64_decode(content)?),
+                other => return Err(format!("a chunk with the encoding {other:?}")),
+            }
+            let next = chunk["next"].as_u64().unwrap_or(0);
+            if next != bytes.len() as u64 {
+                return Err(format!(
+                    "a chunk ends at {next}, but the content read so far has {} bytes",
+                    bytes.len()
+                ));
+            }
+            if chunk["eof"] == true {
+                break chunk["artifact"].clone();
+            }
+            if next == offset {
+                return Err("a chunk returned no bytes before the end".into());
+            }
+            offset = next;
+        };
+        if descriptor["bytes"].as_u64() != Some(bytes.len() as u64) {
+            return Err(format!(
+                "the artifact has {} bytes, its descriptor says {}",
+                bytes.len(),
+                descriptor["bytes"]
+            ));
+        }
+        if let Some(digest) = descriptor["digest"].as_str() {
+            let actual = format!("sha256:{}", reins_core::hash::sha256_hex(&bytes));
+            if actual != digest {
+                return Err(format!(
+                    "the artifact's digest is {actual}, its descriptor says {digest}"
+                ));
+            }
+        }
+        let text = String::from_utf8(bytes.clone()).ok();
+        let mut outcome = json!({"artifact": descriptor, "size": bytes.len(), "text": text});
+        if let Some(parsed) = text
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        {
+            outcome["json"] = parsed;
+        }
+        Ok(Ok(outcome))
+    }
+
+    fn wait_for(&self, run: &Value, step: &Value) -> Result<Value, String> {
+        let timeout = timeout_of(step);
+        let deadline = Instant::now() + timeout;
+        if let Some(status) = step.get("status") {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
+                let result = self
+                    .call("result", json!({"run": run, "wait_ms": wait}))?
+                    .map_err(|error| format!("result failed: {error}"))?;
+                if &result["status"] == status {
+                    return Ok(result);
+                }
+                let final_status = matches!(
+                    result["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                );
+                if final_status || Instant::now() >= deadline {
+                    return Err(format!(
+                        "the run did not become {status} (it is {}): {}",
+                        result["status"],
+                        brief(&result)
+                    ));
+                }
+                if result["status"] != "running" {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+        let wanted = &step["event"];
+        let mut after = 0u64;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
+            let page = self
+                .call(
+                    "events",
+                    json!({"run": run, "after": after, "limit": 1000, "wait_ms": wait}),
+                )?
+                .map_err(|error| format!("events failed: {error}"))?;
+            for event in page["events"].as_array().cloned().unwrap_or_default() {
+                if pattern::check(wanted, Some(&event), "").is_ok() {
+                    return Ok(event);
+                }
+                seen.push(event["type"].clone());
+            }
+            after = page["next"].as_u64().unwrap_or(after);
+            if page["done"] == true || Instant::now() >= deadline {
+                return Err(format!(
+                    "no event matches {wanted}; the run has {}",
+                    Value::Array(seen)
+                ));
+            }
+        }
+    }
+
+    fn start_runtime(&self) -> Result<Conn, CallError> {
+        let mut child = Command::new(&self.runtime)
+            .args(&self.args)
+            .current_dir(&self.tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                CallError::Broken(format!("starting {}: {error}", self.runtime.display()))
+            })?;
+        let stdin = child.stdin.take().expect("a piped stdin");
+        let stdout = child.stdout.take().expect("a piped stdout");
+        let stderr = collect_stderr(child.stderr.take().expect("a piped stderr"));
+        let peer = Peer::new(Box::new(stdout), Box::new(stdin), self.host.clone(), true);
+        let mut conn = Conn {
+            peer,
+            child: Some(child),
+            stderr,
+            hello: Value::Null,
+            negotiated: Vec::new(),
+        };
+        match self.handshake(&mut conn) {
+            Ok(()) => Ok(conn),
+            Err(error) => {
+                let _ = stop(&mut conn, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// Send hello, check the chosen version against the offered range (only 1) and record
+    /// the negotiated capability set (protocol section 3.2).
+    fn handshake(&self, conn: &mut Conn) -> Result<(), CallError> {
+        let hello = conn.peer.call("hello", self.host.hello_params())?;
+        if hello["protocol"] != json!(1) {
+            return Err(CallError::Protocol(json!({
+                "code": "unsupported_version",
+                "message": format!("the runtime chose protocol version {}, outside the offered range 1 to 1", hello["protocol"]),
+                "data": {"received": hello["protocol"], "supported": {"min": 1, "max": 1}}
+            })));
+        }
+        conn.negotiated = negotiate(&self.host.capabilities(), &hello["capabilities"]);
+        conn.hello = hello;
+        Ok(())
+    }
+
+    fn start_fake(&self, transcript: Vec<Value>) -> (Result<Conn, CallError>, Fake) {
+        let (host_reader, fake_writer) = std::io::pipe().expect("a pipe");
+        let (fake_reader, host_writer) = std::io::pipe().expect("a pipe");
+        let writer = Arc::new(Mutex::new(Some(fake_writer)));
+        let state = Arc::new((Mutex::new(FakeState::Playing), Condvar::new()));
+        let thread = std::thread::spawn({
+            let writer = writer.clone();
+            let state = state.clone();
+            move || play_fake(&transcript, fake_reader, &writer, &state)
+        });
+        let fake = Fake {
+            writer,
+            state,
+            thread: Some(thread),
+        };
+        let peer = Peer::new(
+            Box::new(host_reader),
+            Box::new(host_writer),
+            self.host.clone(),
+            false,
+        );
+        let mut conn = Conn {
+            peer,
+            child: None,
+            stderr: Arc::default(),
+            hello: Value::Null,
+            negotiated: Vec::new(),
+        };
+        let outcome = match self.handshake(&mut conn) {
+            Ok(()) => Ok(conn),
+            Err(error) => {
+                conn.peer.close_writer();
+                Err(error)
+            }
+        };
+        (outcome, fake)
+    }
+
+    /// How the fake runtime's transcript failed, if it did.
+    fn fake_failure(&self) -> Option<String> {
+        let fake = self.fake.as_ref()?;
+        match &*lock(&fake.state.0) {
+            FakeState::Failed(problem) => Some(problem.clone()),
+            _ => None,
+        }
+    }
+
+    fn wait_transcript(&self, timeout: Duration) -> Result<(), String> {
+        let fake = self.fake.as_ref().ok_or("there is no fake runtime")?;
+        let (state, changed) = &*fake.state;
+        let deadline = Instant::now() + timeout;
+        let mut current = lock(state);
+        loop {
+            match &*current {
+                FakeState::Done => return Ok(()),
+                FakeState::Failed(problem) => return Err(problem.clone()),
+                FakeState::Playing => {}
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "the fake runtime's transcript did not end within {} ms",
+                    timeout.as_millis()
+                ));
+            }
+            current = changed
+                .wait_timeout(current, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn restart(&mut self, mode: &str) -> Result<(), String> {
+        if let Some(raw) = self.raw.take() {
+            close_raw(raw)?;
+            self.raw = Some(self.start_raw()?);
+            return Ok(());
+        }
+        let mut conn = self.conn.take().ok_or("there is no runtime to restart")?;
+        stop(&mut conn, mode == "kill")?;
+        self.conn = Some(
+            self.start_runtime()
+                .map_err(|error| format!("the new runtime: {error}"))?,
+        );
+        Ok(())
+    }
+
+    fn start_raw(&self) -> Result<Raw, String> {
+        let mut child = Command::new(&self.runtime)
+            .args(&self.args)
+            .current_dir(&self.tmp)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("starting {}: {error}", self.runtime.display()))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("a piped stdout");
+        let stderr = collect_stderr(child.stderr.take().expect("a piped stderr"));
+        let (sender, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) | Err(_) => {
+                        let _ = sender.send(RawItem::End);
+                        return;
+                    }
+                    Ok(_) => {}
+                }
+                let text = String::from_utf8_lossy(&line)
+                    .trim_end_matches(['\n', '\r'])
+                    .to_owned();
+                let item = match serde_json::from_str::<Value>(&text) {
+                    Ok(message @ Value::Object(_)) => RawItem::Message(message),
+                    _ => RawItem::Malformed(text),
+                };
+                if sender.send(item).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Raw {
+            child,
+            stdin,
+            lines,
+            buffer: VecDeque::new(),
+            eof: false,
+            stderr,
+        })
+    }
+
+    /// A step of transport `raw`.
+    fn raw_step(&mut self, op: &str, step: &Value) -> Result<Option<Result<Value, Value>>, String> {
+        if op == "restart" {
+            self.restart("close")?;
+            return Ok(None);
+        }
+        let raw = self.raw.as_mut().ok_or("there is no runtime")?;
+        match op {
+            "send" => {
+                let mut bytes = if let Some(line) = step.get("line") {
+                    line.as_str().unwrap_or_default().as_bytes().to_vec()
+                } else if let Some(message) = step.get("message") {
+                    message.to_string().into_bytes()
+                } else {
+                    base64_decode(step["base64"].as_str().unwrap_or_default())?
+                };
+                if step.get("newline") != Some(&Value::Bool(false)) {
+                    bytes.push(b'\n');
+                }
+                let stdin = raw.stdin.as_mut().ok_or("the runtime's input is closed")?;
+                stdin
+                    .write_all(&bytes)
+                    .and_then(|()| stdin.flush())
+                    .map_err(|error| format!("writing to the runtime: {error}"))?;
+                Ok(None)
+            }
+            "close_input" => {
+                raw.stdin.take();
+                Ok(None)
+            }
+            "receive" => {
+                let wanted = step.get("match").cloned().unwrap_or(json!({}));
+                let message = raw.receive(&wanted, timeout_of(step))?;
+                Ok(Some(Ok(message)))
+            }
+            "closed" => {
+                let deadline = Instant::now() + timeout_of(step);
+                while !raw.eof {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match raw.lines.recv_timeout(left) {
+                        Ok(RawItem::Message(message)) => raw.buffer.push_back(message),
+                        Ok(RawItem::Malformed(text)) => {
+                            return Err(format!(
+                                "the runtime wrote a line that is not a message: {text}"
+                            ));
+                        }
+                        Ok(RawItem::End) => raw.eof = true,
+                        Err(_) => return Err("the runtime did not end its output".into()),
+                    }
+                }
+                let code = wait_exit(
+                    &mut raw.child,
+                    deadline.saturating_duration_since(Instant::now()),
+                )?;
+                if let Some(expected) = step.get("exit_code") {
+                    if code.map(i64::from) != expected.as_i64() {
+                        return Err(format!(
+                            "the runtime exited with {code:?}, expected {expected}; it wrote {}",
+                            tail(&raw.stderr)
+                        ));
+                    }
+                }
+                if !raw.buffer.is_empty() {
+                    let left: Vec<String> = raw.buffer.iter().map(brief).collect();
+                    return Err(format!("messages no step received: {}", left.join(", ")));
+                }
+                Ok(None)
+            }
+            other => Err(format!("unknown raw step {other:?}")),
+        }
+    }
+
+    /// Close everything; the first problem.
+    fn finish(&mut self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        if let Some(fake) = self.fake.as_mut() {
+            lock(&fake.writer).take();
+        }
+        if let Some(mut conn) = self.conn.take() {
+            if let Err(problem) = stop(&mut conn, false) {
+                problems.push(problem);
+            }
+        }
+        if let Some(mut fake) = self.fake.take() {
+            if let Some(thread) = fake.thread.take() {
+                let _ = thread.join();
+            }
+        }
+        if let Some(raw) = self.raw.take() {
+            if let Err(problem) = close_raw(raw) {
+                problems.push(problem);
+            }
+        }
+        match problems.into_iter().next() {
+            Some(problem) => Err(problem),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Raw {
+    fn receive(&mut self, wanted: &Value, timeout: Duration) -> Result<Value, String> {
+        if let Some(index) = self
+            .buffer
+            .iter()
+            .position(|message| pattern::check(wanted, Some(message), "").is_ok())
+        {
+            return Ok(self.buffer.remove(index).expect("an index of the buffer"));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.eof {
+                return Err(format!(
+                    "the runtime ended its output without a message like {wanted}; {}",
+                    tail(&self.stderr)
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(RawItem::Message(message)) => {
+                    if pattern::check(wanted, Some(&message), "").is_ok() {
+                        return Ok(message);
+                    }
+                    self.buffer.push_back(message);
+                }
+                Ok(RawItem::Malformed(text)) => {
+                    return Err(format!(
+                        "the runtime wrote a line that is not a message: {text}"
+                    ));
+                }
+                Ok(RawItem::End) => self.eof = true,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "no message like {wanted} within {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => self.eof = true,
+            }
+        }
+    }
+}
+
+fn close_raw(mut raw: Raw) -> Result<(), String> {
+    raw.stdin.take();
+    wait_exit(&mut raw.child, EXIT_TIMEOUT).map(|_| ())
+}
+
+/// Stop a connected runtime: kill it at once, or close its input and wait for it to exit with
+/// status 0.
+fn stop(conn: &mut Conn, kill: bool) -> Result<(), String> {
+    let Some(mut child) = conn.child.take() else {
+        conn.peer.close_writer();
+        conn.peer.join();
+        return Ok(());
+    };
+    if kill {
+        let _ = child.kill();
+        let _ = child.wait();
+        conn.peer.close_writer();
+        conn.peer.join();
+        return Ok(());
+    }
+    conn.peer.close_writer();
+    let code = wait_exit(&mut child, EXIT_TIMEOUT)?;
+    conn.peer.join();
+    if code != Some(0) {
+        return Err(format!(
+            "the runtime exited with {code:?} after the end of its input: {}",
+            tail(&conn.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Play a fake runtime's transcript on its side of the pipes.
+fn play_fake(
+    transcript: &[Value],
+    reader: std::io::PipeReader,
+    writer: &Mutex<Option<std::io::PipeWriter>>,
+    state: &(Mutex<FakeState>, Condvar),
+) {
+    let mut reader = BufReader::new(reader);
+    let mut last = Value::Null;
+    let set = |next: FakeState| {
+        *lock(&state.0) = next;
+        state.1.notify_all();
+    };
+    let write = |line: &str| -> Result<(), String> {
+        let mut writer = lock(writer);
+        let writer = writer
+            .as_mut()
+            .ok_or("the fake runtime's output is closed")?;
+        writer
+            .write_all(format!("{line}\n").as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|error| format!("the fake runtime could not write: {error}"))
+    };
+    let vars = Vars::new();
+    // Messages of the binding that no `recv` took yet: the binding's requests and replies may
+    // interleave with the steps' requests in any order.
+    let mut unmatched: Vec<Value> = Vec::new();
+    for (index, item) in transcript.iter().enumerate() {
+        let outcome = if let Some(wanted) = item.get("recv") {
+            let position = unmatched
+                .iter()
+                .position(|message| pattern::check(wanted, Some(message), "").is_ok());
+            if let Some(position) = position {
+                last = unmatched.remove(position);
+                Ok(())
+            } else {
+                loop {
+                    let mut line = Vec::new();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => {
+                            break Err(format!(
+                                "the binding ended the connection without a message like {}; unmatched: {}",
+                                brief(wanted),
+                                brief(&Value::Array(unmatched.clone()))
+                            ))
+                        }
+                        Ok(_) => match serde_json::from_slice::<Value>(&line) {
+                            Ok(message) if pattern::check(wanted, Some(&message), "").is_ok() => {
+                                last = message;
+                                break Ok(());
+                            }
+                            Ok(message) => unmatched.push(message),
+                            Err(error) => {
+                                break Err(format!(
+                                    "the binding sent a line that is not JSON ({error}): {}",
+                                    String::from_utf8_lossy(&line)
+                                ))
+                            }
+                        },
+                    }
+                }
+            }
+        } else if let Some(message) = item.get("send") {
+            pattern::expand(message, &vars, Some(&last))
+                .and_then(|message| write(&message.to_string()))
+        } else {
+            write(item["send_line"].as_str().unwrap_or_default())
+        };
+        if let Err(problem) = outcome {
+            set(FakeState::Failed(format!(
+                "fake transcript item {index}: {problem}"
+            )));
+            // The binding sees the end of the connection, so its calls fail at once.
+            lock(writer).take();
+            break;
+        }
+    }
+    if matches!(*lock(&state.0), FakeState::Playing) {
+        set(FakeState::Done);
+    }
+    let mut line = Vec::new();
+    while matches!(reader.read_until(b'\n', &mut line), Ok(count) if count > 0) {
+        line.clear();
+    }
+}
+
+fn brief(value: &Value) -> String {
+    let text = value.to_string();
+    if text.len() > 600 {
+        let end = (0..=600)
+            .rev()
+            .find(|index| text.is_char_boundary(*index))
+            .unwrap_or(0);
+        format!("{}... ({} bytes)", &text[..end], text.len())
+    } else {
+        text
+    }
+}
+
+/// Decode standard base64 (RFC 4648, with padding).
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut values = Vec::with_capacity(text.len());
+    for byte in text.bytes().filter(|byte| *byte != b'=') {
+        let value = ALPHABET
+            .iter()
+            .position(|candidate| *candidate == byte)
+            .ok_or_else(|| format!("not base64: {text:?}"))?;
+        values.push(value as u32);
+    }
+    let mut bytes = Vec::with_capacity(values.len() * 3 / 4);
+    for group in values.chunks(4) {
+        let mut accumulator = 0u32;
+        for (index, value) in group.iter().enumerate() {
+            accumulator |= value << (18 - 6 * index);
+        }
+        let count = match group.len() {
+            4 => 3,
+            3 => 2,
+            2 => 1,
+            _ => return Err(format!("not base64: {text:?}")),
+        };
+        for index in 0..count {
+            bytes.push((accumulator >> (16 - 8 * index)) as u8);
+        }
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64() {
+        assert_eq!(super::base64_decode("aGk=").unwrap(), b"hi");
+        assert_eq!(super::base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(super::base64_decode("/w==").unwrap(), [255]);
+        assert_eq!(super::base64_decode("").unwrap(), b"");
+    }
+}

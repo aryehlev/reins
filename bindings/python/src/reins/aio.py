@@ -1,0 +1,705 @@
+"""The asyncio API: start ``reins-runtime``, drive runs, serve extensions.
+
+::
+
+    client = await reins.aio.connect()
+    snapshot = await client.start(reins.Task(goal="Fix the failing test", workspace=reins.disposable(path)), config)
+    async with await client.subscribe(snapshot.run) as events:
+        async for event in events:
+            ...
+    result = await client.wait(snapshot.run)
+    await client.close()
+
+Cancelling the task that awaits a call, or a timeout around it, abandons the wait: the request stays
+answered on the wire and its reply is discarded. Only :meth:`Client.cancel` cancels a run.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import hashlib
+import os
+import shutil
+import time
+from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Sequence
+
+from . import _peer
+from .config import RunConfig
+from .errors import Code, ConnectionClosed, Error
+from .events import Event, EventsPage
+from .types import (
+    ALL_CAPABILITIES,
+    BASE_CAPABILITIES,
+    ArtifactChunk,
+    ArtifactRef,
+    HelloResult,
+    PeerInfo,
+    ResolveResult,
+    Response,
+    RunResult,
+    RunSnapshot,
+    SignalReceipt,
+    Status,
+    Task,
+)
+
+__all__ = [
+    "RUNTIME_ENV",
+    "VERSION",
+    "PROTOCOL_VERSION",
+    "MAX_QUEUED_EPHEMERAL",
+    "find_runtime",
+    "runtime_args",
+    "connect",
+    "attach",
+    "Client",
+    "Subscription",
+    "negotiate",
+    "served_capabilities",
+]
+
+#: The environment variable that names the runtime binary.
+RUNTIME_ENV = "REINS_RUNTIME"
+#: The version of this package, sent in hello.
+VERSION = "0.1.0"
+PROTOCOL_VERSION = _peer.PROTOCOL_VERSION
+#: A subscription drops ephemeral events while this many events wait to be read.
+MAX_QUEUED_EPHEMERAL = 1024
+
+_LONG_POLL = 60.0
+_MARGIN = 0.05
+#: A long poll shorter than this is not worth a request near a deadline.
+_SHORTEST_WAIT = 0.01
+
+
+def find_runtime(path: str | os.PathLike[str] | None = None) -> str:
+    """The runtime binary: path, else ``$REINS_RUNTIME``, else ``reins-runtime`` on PATH."""
+    text = os.fspath(path) if path is not None else ""
+    if not text:
+        text = os.environ.get(RUNTIME_ENV, "")
+    if not text:
+        found = shutil.which("reins-runtime")
+        if found is None:
+            raise FileNotFoundError(
+                f"no runtime: the runtime argument and {RUNTIME_ENV} are empty and reins-runtime is not in PATH"
+            )
+        return found
+    if os.sep in text or (os.altsep and os.altsep in text):
+        if not os.path.exists(text):
+            raise FileNotFoundError(f"the runtime {text} does not exist")
+        if os.path.isdir(text):
+            raise IsADirectoryError(f"the runtime {text} is a directory")
+        return text
+    found = shutil.which(text)
+    if found is None:
+        raise FileNotFoundError(f"the runtime {text} is not in PATH")
+    return found
+
+
+def runtime_args(
+    *,
+    settings: str | os.PathLike[str] | None = None,
+    store: str | None = None,
+    state_dir: str | os.PathLike[str] | None = None,
+    recover: bool = False,
+    lease_ms: int | None = None,
+    allow_endpoints: Iterable[str] = (),
+    allow_endpoint_keys: Mapping[str, str | Iterable[str]] | Iterable[tuple[str, str]] = (),
+    allow_key_env: Iterable[str] = (),
+    allow_env_from: Iterable[str] = (),
+    log: bool = False,
+) -> list[str]:
+    """The command-line arguments of ``reins-runtime`` for its process settings (runtime/README.md).
+
+    ``store`` is ``memory`` or ``sqlite:PATH``. The allowlists are the runtime's own: ``allow_endpoints``
+    (``--allow-endpoint URL``: an endpoint that receives no credential), ``allow_endpoint_keys``
+    (``--allow-endpoint-key NAME=URL``: an endpoint and a credential variable that may be sent to it, given
+    as pairs ``(NAME, URL)`` or a mapping ``{NAME: URL}``), ``allow_key_env`` (``--allow-key-env NAME``) and
+    ``allow_env_from`` (``--allow-env-from NAME``: a variable that a worker's ``{"from": NAME}`` may copy).
+    The binding passes them through and never works around the runtime's refusals.
+    """
+    args: list[str] = []
+    if settings is not None:
+        args += ["--settings", os.fspath(settings)]
+    if store is not None:
+        args += ["--store", store]
+    if state_dir is not None:
+        args += ["--state-dir", os.fspath(state_dir)]
+    if recover:
+        args.append("--recover")
+    if lease_ms is not None:
+        args += ["--lease-ms", str(int(lease_ms))]
+    for url in allow_endpoints:
+        args += ["--allow-endpoint", url]
+    pairs: Iterable[tuple[str, Any]]
+    if isinstance(allow_endpoint_keys, Mapping):
+        pairs = allow_endpoint_keys.items()
+    else:
+        pairs = allow_endpoint_keys
+    for name, urls in pairs:
+        for url in [urls] if isinstance(urls, str) else urls:
+            args += ["--allow-endpoint-key", f"{name}={url}"]
+    for name in allow_key_env:
+        args += ["--allow-key-env", name]
+    for name in allow_env_from:
+        args += ["--allow-env-from", name]
+    if log:
+        args.append("--log")
+    return args
+
+
+def served_capabilities(controllers: Mapping[str, Any] | None) -> list[str]:
+    """The capabilities a connection offers by default: all of version 1, narrowed by every served
+    controller that declares the ones it handles (attribute ``capabilities``), as a script controller
+    does."""
+    offered = list(ALL_CAPABILITIES)
+    for controller in (controllers or {}).values():
+        declared = getattr(controller, "capabilities", None)
+        if declared is None or callable(declared):
+            declared = declared() if callable(declared) else None
+        if declared is None:
+            continue
+        handled = set(declared)
+        offered = [name for name in offered if name in handled]
+    return offered
+
+
+def negotiate(offered: Sequence[str], answered: Sequence[str]) -> list[str]:
+    """The negotiated capabilities: the base ones and those both sides named."""
+    chosen = set(BASE_CAPABILITIES) | (set(offered) & set(answered))
+    out: list[str] = []
+    for name in list(ALL_CAPABILITIES) + list(offered):
+        if name in chosen and name not in out:
+            out.append(name)
+    return out
+
+
+class _Process:
+    def __init__(self, process: asyncio.subprocess.Process, stderr: Any):
+        self.process = process
+        self.tail = bytearray()
+        self._stderr = stderr
+        self.stderr_task = asyncio.get_running_loop().create_task(self._read_stderr())
+
+    async def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        while True:
+            chunk = await self.process.stderr.read(1 << 14)
+            if not chunk:
+                return
+            self.tail += chunk
+            if len(self.tail) > 8192:
+                del self.tail[: len(self.tail) - 8192]
+            if self._stderr is not None:
+                try:
+                    if callable(self._stderr):
+                        self._stderr(chunk.decode("utf-8", "replace"))
+                    else:
+                        self._stderr.write(chunk.decode("utf-8", "replace"))
+                except Exception:  # pragma: no cover - a broken sink must not stop the reading
+                    pass
+
+    @property
+    def exited(self) -> bool:
+        return self.process.returncode is not None
+
+    def note(self) -> str:
+        text = self.tail.decode("utf-8", "replace").strip()
+        return f"; its last diagnostics: {text}" if text else ""
+
+    def status(self) -> str:
+        code = self.process.returncode
+        if code is None:
+            return "is running"
+        if code < 0:
+            return f"was killed by signal {-code}"
+        return f"exited with status {code}"
+
+    async def wait(self, limit: float) -> bool:
+        try:
+            await asyncio.wait_for(self.process.wait(), limit)
+        except (asyncio.TimeoutError, TimeoutError):
+            return False
+        try:
+            await asyncio.wait_for(asyncio.shield(self.stderr_task), 1)
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+        return True
+
+    def kill(self) -> None:
+        if self.process.returncode is None:
+            try:
+                self.process.kill()
+            except ProcessLookupError:
+                pass
+
+
+async def connect(
+    runtime: str | os.PathLike[str] | None = None,
+    *,
+    args: Sequence[str] = (),
+    store: str | None = None,
+    settings: str | os.PathLike[str] | None = None,
+    state_dir: str | os.PathLike[str] | None = None,
+    recover: bool = False,
+    lease_ms: int | None = None,
+    allow_endpoints: Iterable[str] = (),
+    allow_endpoint_keys: Mapping[str, str | Iterable[str]] | Iterable[tuple[str, str]] = (),
+    allow_key_env: Iterable[str] = (),
+    allow_env_from: Iterable[str] = (),
+    log: bool = False,
+    env: Mapping[str, str] | None = None,
+    cwd: str | os.PathLike[str] | None = None,
+    stderr: Any = None,
+    shutdown_timeout: float = 10.0,
+    host: PeerInfo | None = None,
+    capabilities: Sequence[str] | None = None,
+    controllers: Mapping[str, Any] | None = None,
+    tools: Any = None,
+    models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
+    logger: Callable[[str], None] | None = None,
+    trace: Callable[[str, bytes], None] | None = None,
+) -> "Client":
+    """Start the runtime and say hello.
+
+    ``runtime`` is the binary (else ``$REINS_RUNTIME``, else ``reins-runtime`` on PATH). The process
+    settings (``store``, ``settings``, ``state_dir``, ``recover``, ``lease_ms``, the allowlists and ``log``)
+    become its arguments (:func:`runtime_args`), followed by ``args``. ``env`` replaces its environment
+    (default: this process's). ``stderr`` receives its diagnostics (a callable taking text, or a file);
+    the last 8 KiB are kept to describe an exit.
+
+    ``controllers``, ``tools`` (a list or a mapping of tools), ``models`` and ``policies`` are what this
+    host serves (section 8.12). ``capabilities`` are offered in hello; by default every capability of
+    version 1 narrowed by the served controllers (:func:`served_capabilities`). ``trace`` sees every line
+    (``"send"`` or ``"recv"``, the bytes without the line feed); ``logger`` gets diagnostics.
+    """
+    path = find_runtime(runtime)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    argv = runtime_args(
+        settings=settings,
+        store=store,
+        state_dir=state_dir,
+        recover=recover,
+        lease_ms=lease_ms,
+        allow_endpoints=allow_endpoints,
+        allow_endpoint_keys=allow_endpoint_keys,
+        allow_key_env=allow_key_env,
+        allow_env_from=allow_env_from,
+        log=log,
+    ) + list(args)
+    process = await asyncio.create_subprocess_exec(
+        path,
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=dict(env) if env is not None else None,
+        cwd=os.fspath(cwd) if cwd is not None else None,
+    )
+    assert process.stdout is not None and process.stdin is not None
+    proc = _Process(process, stderr)
+    transport = _peer.StreamTransport(process.stdout, process.stdin)
+    client = Client(
+        transport,
+        handlers,
+        proc=proc,
+        shutdown_timeout=shutdown_timeout,
+        logger=logger,
+        trace=trace,
+    )
+    await client._handshake(host, capabilities, controllers)
+    return client
+
+
+async def attach(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    shutdown_timeout: float = 1.0,
+    host: PeerInfo | None = None,
+    capabilities: Sequence[str] | None = None,
+    controllers: Mapping[str, Any] | None = None,
+    tools: Any = None,
+    models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
+    logger: Callable[[str], None] | None = None,
+    trace: Callable[[str, bytes], None] | None = None,
+) -> "Client":
+    """Say hello to a runtime this process did not start, over existing streams."""
+    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    client = Client(
+        _peer.StreamTransport(reader, writer),
+        handlers,
+        proc=None,
+        shutdown_timeout=shutdown_timeout,
+        logger=logger,
+        trace=trace,
+    )
+    await client._handshake(host, capabilities, controllers)
+    return client
+
+
+class Client:
+    """A connection to a runtime. Make one with :func:`connect` or :func:`attach`."""
+
+    def __init__(
+        self,
+        transport: _peer.Transport,
+        handlers: _peer.Handlers,
+        *,
+        proc: _Process | None,
+        shutdown_timeout: float,
+        logger: Callable[[str], None] | None,
+        trace: Callable[[str, bytes], None] | None,
+    ):
+        self._proc = proc
+        self._shutdown_timeout = shutdown_timeout
+        self._conn = _peer.Connection(transport, handlers, role="host", peer="the runtime", trace=trace, log=logger)
+        self._conn.describe = self._describe
+        self._described = False
+        self._closing: asyncio.Task[None] | None = None
+        self.hello: HelloResult | None = None
+        self.capabilities: list[str] = []
+
+    # -- lifecycle --
+
+    async def _handshake(self, host: PeerInfo | None, capabilities: Sequence[str] | None, controllers: Any) -> None:
+        offered = list(capabilities) if capabilities is not None else served_capabilities(controllers)
+        params: dict[str, Any] = {
+            "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
+            "host": (host or PeerInfo("reins-python", VERSION)).to_json(),
+            "capabilities": offered,
+        }
+        provides = self._conn.handlers.provides()
+        if provides:
+            params["provides"] = provides
+        try:
+            result = await self._conn.request("hello", params)
+        except BaseException as exc:
+            failure = exc
+            if self._proc is not None and isinstance(exc, Error):
+                # The runtime may have refused to start: wait briefly so its exit can be described.
+                await self._proc.wait(2.0)
+                failure = await self._describe(exc)
+            await self._terminate(failure if isinstance(failure, Error) else ConnectionClosed(str(failure)), kill=True)
+            raise failure from None
+        hello = HelloResult.from_json(result)
+        if hello.protocol != PROTOCOL_VERSION:
+            # The runtime chose a version outside the range this host offered (section 3.2): nothing it sends
+            # can be read as version 1, so the connection is not used.
+            failure = Error(
+                Code.UNSUPPORTED_VERSION,
+                f"the runtime chose protocol version {hello.protocol}, outside the offered range "
+                f"{PROTOCOL_VERSION}..{PROTOCOL_VERSION}",
+                data={"received": hello.protocol, "supported": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION}},
+            )
+            await self._terminate(failure, kill=True)
+            raise failure
+        self.hello = hello
+        self.capabilities = negotiate(offered, self.hello.capabilities)
+
+    async def _describe(self, cause: Error) -> Error:
+        """cause, with the runtime's exit and its last diagnostics, once."""
+        if self._proc is None or self._described:
+            return cause
+        if not self._proc.exited:
+            await self._proc.wait(2.0)
+        if not self._proc.exited:
+            return cause
+        if isinstance(cause, Error) and "(the runtime " in cause.message:
+            return cause
+        self._described = True
+        described = ConnectionClosed(f"{cause.message} (the runtime {self._proc.status()}{self._proc.note()})")
+        described.code = cause.code
+        described.data = cause.data
+        return described
+
+    @property
+    def error(self) -> Error | None:
+        """Why the connection ended, or None while it is open."""
+        return self._conn.error
+
+    @property
+    def closed(self) -> bool:
+        return self._conn.error is not None
+
+    async def wait_closed(self) -> Error:
+        """Wait until the connection ends; return why."""
+        await self._conn.closed.wait()
+        assert self._conn.error is not None
+        return self._conn.error
+
+    def has_capability(self, name: str) -> bool:
+        return name in self.capabilities
+
+    async def close(self) -> None:
+        """Close the runtime's input and wait for it to exit (killing it after the shutdown timeout).
+        Raises :class:`Error` when the runtime exited with a failure status or had to be killed."""
+        await self._terminate(ConnectionClosed("the connection to the runtime is closed: close was called"), kill=False)
+
+    async def kill(self) -> None:
+        """Kill the runtime at once, as a crash would."""
+        await self._terminate(ConnectionClosed("the connection to the runtime is closed: kill was called"), kill=True, quiet=True)
+
+    async def __aenter__(self) -> "Client":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        try:
+            await self.close()
+        except Error:
+            # An exception already on its way out is the one to report; how the runtime exited is in
+            # the error of the failed call (described once).
+            if exc_type is None:
+                raise
+
+    async def _terminate(self, cause: Error, *, kill: bool, quiet: bool = False) -> None:
+        if self._closing is None:
+            self._closing = asyncio.get_running_loop().create_task(self._shutdown(cause, kill, quiet))
+        await asyncio.shield(self._closing)
+
+    async def _shutdown(self, cause: Error, kill: bool, quiet: bool) -> None:
+        self._described = True  # the cause of a deliberate close needs no description
+        self._conn.fail(cause)
+        if self._proc is None:
+            await self._conn.aclose_io(self._shutdown_timeout)
+            await self._conn.wait_handlers(self._shutdown_timeout)
+            return
+        if kill:
+            self._proc.kill()
+        exited = await self._proc.wait(self._shutdown_timeout)
+        if not exited:
+            self._proc.kill()
+            await self._proc.wait(5.0)
+            await self._conn.aclose_io(1.0)
+            raise Error(
+                Code.INTERNAL,
+                f"the runtime did not exit within {self._shutdown_timeout}s of the end of its input and was killed",
+            )
+        await self._conn.aclose_io(1.0)
+        await self._conn.wait_handlers(self._shutdown_timeout)
+        code = self._proc.process.returncode
+        if not quiet and not kill and code not in (0, None):
+            raise Error(Code.INTERNAL, f"the runtime {self._proc.status()}{self._proc.note()}")
+
+    # -- host operations --
+
+    async def _call(self, op: str, params: Any, subscription: Any = None) -> Any:
+        return await self._conn.request(op, params, subscription)
+
+    async def start(
+        self,
+        task: Task | Mapping[str, Any],
+        config: RunConfig | Mapping[str, Any],
+        *,
+        run: str | None = None,
+    ) -> RunSnapshot:
+        """Start a run (section 8.3). ``run`` is a host-chosen run ID; a run with that ID that exists
+        already fails with ``conflict`` (``data.reason`` ``run_exists``)."""
+        params: dict[str, Any] = {
+            "task": task.to_json() if isinstance(task, Task) else dict(task),
+            "config": config.to_json() if isinstance(config, RunConfig) else dict(config),
+        }
+        if run is not None:
+            params["run"] = run
+        return RunSnapshot.from_json(await self._call("start", params))
+
+    async def events(
+        self, run: str, after: int = 0, *, limit: int | None = None, wait: float | None = None
+    ) -> EventsPage:
+        """Read events after the seq ``after`` (section 8.4). ``wait`` seconds long-polls for the first
+        event."""
+        params: dict[str, Any] = {"run": run, "after": after}
+        if limit is not None:
+            params["limit"] = limit
+        if wait is not None and wait > 0:
+            params["wait_ms"] = max(1, int(wait * 1000))
+        return EventsPage.from_json(await self._call("events", params))
+
+    async def subscribe(self, run: str, after: int = 0) -> "Subscription":
+        """Subscribe to the run's events after ``after`` (section 8.5): an async iterator of events. It ends
+        after the run's final event (``ended`` is then true), and raises the error that ended it otherwise
+        (the connection closed, or an invalid notification)."""
+        subscription = Subscription(self, run, after)
+        await self._call("subscribe", {"run": run, "after": after}, subscription)
+        return subscription
+
+    async def unsubscribe(self, sub: str) -> None:
+        await self._call("unsubscribe", {"sub": sub})
+
+    async def signal(self, run: str, input: Any) -> SignalReceipt:
+        """Send a signal (section 8.6)."""
+        from ._record import encode
+
+        return SignalReceipt.from_json(await self._call("signal", {"run": run, "input": encode(input)}))
+
+    async def resolve(self, run: str, request: str, response: Response | Mapping[str, Any]) -> ResolveResult:
+        """Answer a pending request (section 8.7): :func:`reins.allow`, :func:`reins.deny` or
+        :func:`reins.value`."""
+        body = response.to_json() if isinstance(response, Response) else dict(response)
+        return ResolveResult.from_json(await self._call("resolve", {"run": run, "request": request, "response": body}))
+
+    async def cancel(self, run: str, *, reason: str | None = None) -> RunSnapshot:
+        """Cancel the run (section 8.8)."""
+        params: dict[str, Any] = {"run": run}
+        if reason is not None:
+            params["reason"] = reason
+        return RunSnapshot.from_json(await self._call("cancel", params))
+
+    async def resume(self, run: str) -> RunSnapshot:
+        """Recover a run from the store (section 8.9)."""
+        return RunSnapshot.from_json(await self._call("resume", {"run": run}))
+
+    async def result(self, run: str, *, wait: float | None = None) -> RunResult:
+        """The run's result (section 8.10); ``wait`` seconds waits for the run to leave ``running``."""
+        params: dict[str, Any] = {"run": run}
+        if wait is not None and wait > 0:
+            params["wait_ms"] = max(1, int(wait * 1000))
+        return RunResult.from_json(await self._call("result", params))
+
+    async def artifact(self, run: str, ref: str, *, offset: int | None = None, limit: int | None = None) -> ArtifactChunk:
+        """Read one chunk of an artifact (section 8.11)."""
+        params: dict[str, Any] = {"run": run, "ref": ref}
+        if offset is not None:
+            params["offset"] = offset
+        if limit is not None:
+            params["limit"] = limit
+        return ArtifactChunk.from_json(await self._call("artifact", params))
+
+    async def read_artifact(self, run: str, ref: str) -> tuple[bytes, ArtifactRef]:
+        """Read a whole artifact in 1 MiB chunks, checking every chunk's offset and length and the total
+        size and digest against the descriptor. A mismatch is ``internal`` with ``data.reason``
+        ``artifact_mismatch``."""
+
+        def mismatch(text: str) -> Error:
+            return Error(Code.INTERNAL, f"the artifact {ref} {text}", data={"ref": ref, "reason": "artifact_mismatch"})
+
+        content = bytearray()
+        offset = 0
+        while True:
+            chunk = await self.artifact(run, ref, offset=offset, limit=1 << 20)
+            try:
+                data = chunk.data()
+            except ValueError as exc:
+                raise Error(Code.INVALID_MESSAGE, f"the artifact content cannot be decoded: {exc}") from None
+            if chunk.offset != offset or len(data) != chunk.next - chunk.offset:
+                raise mismatch(
+                    f"was read at {offset} with {len(data)} bytes of content, but the chunk says it runs from "
+                    f"{chunk.offset} to {chunk.next}"
+                )
+            content += data
+            if chunk.eof:
+                if len(content) != chunk.artifact.bytes:
+                    raise mismatch(f"has {len(content)} bytes; its descriptor says {chunk.artifact.bytes}")
+                if chunk.artifact.digest:
+                    got = "sha256:" + hashlib.sha256(content).hexdigest()
+                    if got != chunk.artifact.digest:
+                        raise mismatch(f"has the digest {got}; its descriptor says {chunk.artifact.digest}")
+                return bytes(content), chunk.artifact
+            if chunk.next <= offset:
+                raise Error(Code.INTERNAL, "the artifact read made no progress")
+            offset = chunk.next
+
+    async def wait(self, run: str, timeout: float | None = None) -> RunResult:
+        """Wait until the run is no longer ``running`` (final, or awaiting approval or input) and return its
+        result. Long-polls with ``result``; with a timeout, raises :class:`TimeoutError` when it passes
+        (the run goes on). Near the deadline it asks once more and then sleeps; it never polls in a loop."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            wait: float | None = _LONG_POLL
+            if deadline is not None:
+                wait = min(_LONG_POLL, deadline - time.monotonic() - _MARGIN)
+                if wait < _SHORTEST_WAIT:
+                    wait = None
+            result = await self.result(run, wait=wait)
+            if result.status != Status.RUNNING:
+                return result
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if wait is None or left < _MARGIN + _SHORTEST_WAIT:
+                    # Another long poll would be too short to be worth a request: sleep out the rest.
+                    if left > 0:
+                        await asyncio.sleep(left)
+                    raise TimeoutError(f"the run {run} is still running")
+
+
+class Subscription:
+    """The events of a subscription, as an async iterator. ``cursor`` is the seq of the last durable event
+    read; ``dropped`` counts ephemeral events dropped because the reader was slow."""
+
+    def __init__(self, client: Client, run: str, after: int):
+        self._client = client
+        self.run = run
+        self.after = after
+        self.id: str | None = None
+        self.cursor = after
+        self.dropped = 0
+        self.ended = False
+        self.error: Error | None = None
+        self._queue: collections.deque[Event] = collections.deque()
+        self._wake = asyncio.Event()
+        self._finished = False
+        self._closed = False
+
+    def _start(self, sub_id: str) -> None:
+        self.id = sub_id
+
+    def _push(self, event: Event) -> None:
+        if self._finished:
+            return
+        if event.is_ephemeral and len(self._queue) >= MAX_QUEUED_EPHEMERAL:
+            self.dropped += 1
+            return
+        self._queue.append(event)
+        self._wake.set()
+
+    def _finish(self, error: Error | None, ended: bool) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self.error = error
+        self.ended = ended
+        self._wake.set()
+
+    def __aiter__(self) -> AsyncIterator[Event]:
+        return self
+
+    async def __anext__(self) -> Event:
+        while True:
+            if self._queue:
+                event = self._queue.popleft()
+                if not event.is_ephemeral:
+                    self.cursor = event.seq
+                return event
+            if self._finished or self._closed:
+                if self.error is not None and not self._closed:
+                    raise self.error
+                raise StopAsyncIteration
+            self._wake.clear()
+            await self._wake.wait()
+
+    async def close(self) -> None:
+        """Unsubscribe and stop the iteration. Events already queued are dropped."""
+        if self._closed:
+            return
+        self._closed = True
+        self._queue.clear()
+        self._wake.set()
+        if not self._finished and self.id is not None:
+            self._client._conn.drop_subscription(self.id, self)
+            self._finished = True
+            try:
+                await asyncio.wait_for(self._client.unsubscribe(self.id), 5)
+            except Error as exc:
+                if exc.code != Code.NOT_FOUND and not self._client.closed:
+                    raise
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+    async def __aenter__(self) -> "Subscription":
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()

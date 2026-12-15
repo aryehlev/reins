@@ -25,7 +25,17 @@
 //!     "allow_key_env": ["TEAM_ANTHROPIC_KEY"],
 //!     "replay": {"recorded": {"file": "/var/lib/reins/model.jsonl", "sequential": false}}
 //!   },
-//!   "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]}
+//!   "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]},
+//!   "mcp": {
+//!     "servers": {
+//!       "tracker": {
+//!         "command": ["python3", "-m", "tracker_mcp"],
+//!         "env": {"TRACKER_TOKEN": {"from": "TRACKER_TOKEN"}},
+//!         "effects": ["net"],
+//!         "tools": {"create_issue": {"idempotent": false}}
+//!       }
+//!     }
+//!   }
 //! }
 //! ```
 //!
@@ -36,6 +46,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use reins_mcp::{ServerConfig, ToolConfig};
+use reins_protocol::common::EffectClass;
+use reins_protocol::config::{EnvName, EnvValue};
 use reins_tools::ExecRule;
 use serde::de::{self, Deserializer};
 use serde::Deserialize;
@@ -137,6 +150,9 @@ pub struct Settings {
     /// Worker processes.
     #[serde(default)]
     pub workers: WorkerSettings,
+    /// MCP servers whose tools runs may use, as `mcp.<server>.<tool>`.
+    #[serde(default)]
+    pub mcp: McpSettings,
 }
 
 /// Settings of the built-in tools (`reins-tools`).
@@ -293,6 +309,116 @@ fn default_max_restarts() -> u32 {
 
 fn default_stop_ms() -> u64 {
     DEFAULT_STOP_MS
+}
+
+/// MCP servers (`reins-mcp`): processes the runtime starts and speaks the Model Context
+/// Protocol with over stdio. Their tools are named `mcp.<server>.<tool>`; a run uses one by
+/// listing it in `config.tools`. What a tool may do is what its entry here says, never what the
+/// server says: without `effects`, a tool declares every effect class.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpSettings {
+    /// The servers, by name (`[A-Za-z0-9_-]`, at most 64 characters, not starting with `-`).
+    #[serde(default)]
+    pub servers: BTreeMap<String, McpServerSetting>,
+    /// How long starting a server may take, in milliseconds: the process, the version probe,
+    /// the handshake and the tool listing.
+    #[serde(default = "default_mcp_init_ms")]
+    pub init_ms: u64,
+    /// How long the `server/discover` probe waits before a server is taken to be legacy and
+    /// sent `initialize`, in milliseconds.
+    #[serde(default = "default_mcp_probe_ms")]
+    pub probe_ms: u64,
+    /// How long a server has to exit after its input was closed, and again after SIGTERM, in
+    /// milliseconds.
+    #[serde(default = "default_mcp_stop_ms")]
+    pub stop_ms: u64,
+    /// How many bytes of content a tool's value holds inline; larger content is stored as an
+    /// artifact of the run.
+    #[serde(default = "default_mcp_max_inline_bytes")]
+    pub max_inline_bytes: usize,
+}
+
+impl Default for McpSettings {
+    fn default() -> Self {
+        Self {
+            servers: BTreeMap::new(),
+            init_ms: reins_mcp::DEFAULT_INIT_MS,
+            probe_ms: reins_mcp::DEFAULT_PROBE_MS,
+            stop_ms: reins_mcp::DEFAULT_STOP_MS,
+            max_inline_bytes: reins_mcp::DEFAULT_MAX_INLINE_BYTES,
+        }
+    }
+}
+
+fn default_mcp_init_ms() -> u64 {
+    reins_mcp::DEFAULT_INIT_MS
+}
+
+fn default_mcp_probe_ms() -> u64 {
+    reins_mcp::DEFAULT_PROBE_MS
+}
+
+fn default_mcp_stop_ms() -> u64 {
+    reins_mcp::DEFAULT_STOP_MS
+}
+
+fn default_mcp_max_inline_bytes() -> usize {
+    reins_mcp::DEFAULT_MAX_INLINE_BYTES
+}
+
+/// One MCP server: [`reins_mcp::ServerConfig`] and its scope.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerSetting {
+    /// The argument vector. Never run through a shell; the first item is looked up on the
+    /// runtime's `PATH` when it holds no path separator.
+    pub command: Vec<String>,
+    /// Variables added to the baseline of protocol section 9: literals, or `{"from": NAME}` to
+    /// copy a variable of the runtime's environment, which must then be set. The settings are
+    /// the operator's, so no allowlist applies (unlike `workers.allow_env_from`).
+    #[serde(default)]
+    pub env: BTreeMap<EnvName, EnvValue>,
+    /// The effects of every tool the server offers that `tools` does not classify. Absent:
+    /// every effect class.
+    #[serde(default)]
+    pub effects: Option<Vec<EffectClass>>,
+    /// Whether the tools are idempotent unless `tools` says otherwise. Absent: false.
+    #[serde(default)]
+    pub idempotent: Option<bool>,
+    /// Settings of single tools, by their MCP name: `effects`, `idempotent`.
+    #[serde(default)]
+    pub tools: BTreeMap<String, ToolConfig>,
+    /// Who shares a process of the server: `runtime` (the default) or `run`.
+    #[serde(default)]
+    pub scope: McpScope,
+}
+
+impl McpServerSetting {
+    /// The server's configuration for `reins-mcp`.
+    pub fn config(&self) -> ServerConfig {
+        ServerConfig {
+            command: self.command.clone(),
+            env: self.env.clone(),
+            effects: self.effects.clone(),
+            idempotent: self.idempotent,
+            tools: self.tools.clone(),
+        }
+    }
+}
+
+/// Who shares a process of an MCP server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpScope {
+    /// One process for every run of the runtime, started when the first run that uses the server
+    /// becomes active, and stopped when the runtime shuts down. The protocol is stateless (every
+    /// request carries what the server needs), so one process can serve calls of many runs.
+    #[default]
+    Runtime,
+    /// One process for each active run, started when the run becomes active here and stopped
+    /// when it is no longer: for servers that keep state between calls.
+    Run,
 }
 
 /// What the command line asks for.
@@ -486,6 +612,18 @@ impl Settings {
                 return Err(format!("models.replay: {name:?} is not a provider name"));
             }
         }
+        let mcp = &self.mcp;
+        if mcp.init_ms == 0 || mcp.probe_ms == 0 || mcp.stop_ms == 0 {
+            return Err("mcp.init_ms, mcp.probe_ms and mcp.stop_ms must be positive".to_owned());
+        }
+        for (name, server) in &mcp.servers {
+            server.config().check(name).map_err(|error| {
+                format!(
+                    "mcp.servers.{name}{}: {error}",
+                    error.path.replace('/', ".")
+                )
+            })?;
+        }
         Ok(())
     }
 }
@@ -598,9 +736,46 @@ mod tests {
             r#"{"models": {"allow_endpoints": [{"url": "https://x.example", "key_env": [""]}]}}"#,
             r#"{"models": {"allow_endpoints": [7]}}"#,
             r#"{"workers": {"allow_env_from": ["A=B"]}}"#,
+            r#"{"mcp": {"servers": {"fx": {"command": []}}}}"#,
+            r#"{"mcp": {"servers": {"f.x": {"command": ["x"]}}}}"#,
+            r#"{"mcp": {"servers": {"fx": {"command": ["x"], "shell": true}}}}"#,
+            r#"{"mcp": {"servers": {"fx": {"command": ["x"], "effects": ["fs.delete"]}}}}"#,
+            r#"{"mcp": {"servers": {"fx": {"command": ["x"], "scope": "process"}}}}"#,
+            r#"{"mcp": {"servers": {"fx": {"command": ["x"], "tools": {"a b": {}}}}}}"#,
+            r#"{"mcp": {"init_ms": 0}}"#,
+            r#"{"mcp": {"timeout": 1}}"#,
         ] {
             assert!(Settings::from_json(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn mcp_servers() {
+        let settings = Settings::from_json(
+            r#"{"mcp": {"stop_ms": 700, "servers": {
+                "fx": {"command": ["python3", "server.py"], "env": {"A": "1", "B": {"from": "C"}},
+                       "effects": ["net"], "idempotent": true,
+                       "tools": {"write": {"effects": ["fs.write"], "idempotent": false}}},
+                "other": {"command": ["/opt/mcp"], "scope": "run"}
+            }}}"#,
+        )
+        .unwrap();
+        let mcp = &settings.mcp;
+        assert_eq!(mcp.stop_ms, 700);
+        assert_eq!(mcp.init_ms, reins_mcp::DEFAULT_INIT_MS);
+        assert_eq!(mcp.servers["fx"].scope, McpScope::Runtime);
+        assert_eq!(mcp.servers["other"].scope, McpScope::Run);
+        let config = mcp.servers["fx"].config();
+        assert_eq!(config.effects_of("write"), [EffectClass::FsWrite]);
+        assert_eq!(config.effects_of("read"), [EffectClass::Net]);
+        assert!(config.idempotent_of("read") && !config.idempotent_of("write"));
+        assert_eq!(
+            config.env[&EnvName::new("B").unwrap()],
+            EnvValue::FromEnvironment(EnvName::new("C").unwrap())
+        );
+        let config = mcp.servers["other"].config();
+        assert_eq!(config.effects_of("any"), EffectClass::ALL);
+        assert_eq!(Settings::default().mcp, McpSettings::default());
     }
 
     #[test]

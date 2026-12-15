@@ -5,8 +5,9 @@ The Reins runtime process. It serves **one host** over **one JSON Lines connecti
 standard input and output, the library over any pair of byte streams. Behind the connection it runs a
 `reins_core::Engine` with the built-ins of this repository registered (store, directory workspaces, repository
 tools, model adapters, reference and coding controllers), serves the controllers, tools, models and policies the
-host itself provides on the same connection (section 8.12), and starts, talks to and stops the worker processes
-that run configurations name (contract 3, sections 7 and 9).
+host itself provides on the same connection (section 8.12), starts, talks to and stops the worker processes
+that run configurations name (contract 3, sections 7 and 9), and offers the tools of the MCP servers its settings
+list ([MCP servers](#mcp-servers)).
 
 ```sh
 reins-runtime --store sqlite:/var/lib/reins/runs.db --state-dir /var/lib/reins/state --recover
@@ -27,8 +28,9 @@ serve(reader, writer, RuntimeOptions::new(Settings::default())).await?;
 * **Standard error is silent unless `--log` (setting `log`) is given**, with one exception: the single line that
   explains why the binary could not start (bad arguments, a store that cannot be opened). With `--log`, every
   diagnostic line starts with `reins-runtime: `, and each line a worker writes to its standard error is forwarded
-  as `reins-runtime: [the worker <name> of run <run>] <line>`; without it, workers' standard error is discarded.
-  Either way it is always read, so a worker never blocks on it: bytes that are not UTF-8 are replaced (U+FFFD), a
+  as `reins-runtime: [the worker <name> of run <run>] <line>` (an MCP server's as
+  `reins-runtime: [the MCP server <name>] stderr: <line>`); without it, their standard error is discarded.
+  Either way it is always read, so a worker or server never blocks on it: bytes that are not UTF-8 are replaced (U+FFFD), a
   line longer than 8 KiB is cut (`... (<n> more bytes)`), and a last line without a line feed is still forwarded.
   Diagnostic lines are written synchronously: with `--log`, the host must read the runtime's standard error.
 * **Exit status:** `0` after a clean shutdown (end of input, SIGTERM, SIGINT, a connection fault, or `--help` and
@@ -105,7 +107,19 @@ A settings file is one JSON object; unknown members are refused, everything is o
     "allow_key_env": ["TEAM_ANTHROPIC_KEY"],
     "replay": {"recorded": {"file": "/var/lib/reins/coder.jsonl", "sequential": false}}
   },
-  "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]}
+  "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]},
+  "mcp": {
+    "servers": {
+      "tracker": {
+        "command": ["python3", "-m", "tracker_mcp"],
+        "env": {"TRACKER_URL": "http://127.0.0.1:9000", "TRACKER_TOKEN": {"from": "TRACKER_TOKEN"}},
+        "effects": ["net"],
+        "tools": {"search": {"effects": [], "idempotent": true}}
+      },
+      "scratch": {"command": ["/opt/scratch-mcp/bin/server", "--stdio"], "scope": "run"}
+    },
+    "init_ms": 10000
+  }
 }
 ```
 
@@ -125,6 +139,17 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `workers.max_restarts` | integer ≥ 0 | `3` | How often a worker that exited is started again, per run and worker. |
 | `workers.stop_ms` | integer > 0 | `2000` | How long a worker has to exit after its standard input was closed before it is killed. |
 | `workers.allow_env_from` | array of variable names | `[]` | The variables of the runtime's environment that a worker's `{"from": NAME}` may copy. Any other `{"from"}` fails `start` with `denied`, `data.path` `/workers/<worker>/env/<KEY>`, `data.reason` `env_not_allowed`, whether the variable is set or not; a listed variable that is not set is `validation_failed` (section 9). |
+| `mcp.servers` | object: server name → server (below) | `{}` | The MCP servers whose tools runs may use, as `mcp.<server>.<tool>` ([MCP servers](#mcp-servers)). A name is 1 to 64 of `A-Z a-z 0-9 _ -`, not starting with `-`. |
+| `mcp.servers.<name>.command` | non-empty array of strings | (required) | The argument vector, never run through a shell. The first item is looked up on the runtime's `PATH` unless it holds a path separator; a program that is not found fails the setup (exit status 1, `mcp.servers.<name>.command.0`). |
+| `mcp.servers.<name>.env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the environment baseline of section 9. `{"from": NAME}` copies a variable of the runtime's environment; these settings are the operator's, so no allowlist applies, but the variable must be set (else the setup fails, `mcp.servers.<name>.env.<KEY>`). |
+| `mcp.servers.<name>.effects` | array of effect classes | every class | The effects of the server's tools that `tools` does not classify. What a server says about its tools (`readOnlyHint` and the like) never changes them. |
+| `mcp.servers.<name>.idempotent` | bool | `false` | Whether the server's tools may be sent again after the server exited during a call, unless `tools` says otherwise. |
+| `mcp.servers.<name>.tools` | object: MCP tool name → `{"effects": [...], "idempotent": bool}` | `{}` | Settings of single tools; each member is optional and falls back to the server's. |
+| `mcp.servers.<name>.scope` | `"runtime"` or `"run"` | `"runtime"` | `runtime`: one process serves every run. `run`: each active run gets a process of its own. |
+| `mcp.init_ms` | integer > 0 | `10000` | How long starting a server may take: the process, the version probe, the handshake and listing its tools. |
+| `mcp.probe_ms` | integer > 0 | `3000` | How long the `server/discover` probe waits before the server is taken to be a legacy one and sent `initialize`. |
+| `mcp.stop_ms` | integer > 0 | `2000` | How long a server has to exit after its standard input was closed, and again after SIGTERM, before it is killed. |
+| `mcp.max_inline_bytes` | integer | `32768` | How many bytes of content a tool's value holds inline; larger content is stored as an artifact of the run. |
 
 Settings configure the process. A run configuration arrives with each `start` and cannot change them.
 
@@ -255,6 +280,42 @@ per run and worker.
   group). Requests in flight end with `internal`. At shutdown the runtime also waits for workers whose run was
   closing at that moment, and for the rest of each worker's standard error.
 
+## MCP servers
+
+The tools of the servers in `mcp.servers` are offered through [`reins-mcp`](../adapters/mcp), an MCP client over
+stdio that implements MCP revision 2026-07-28 and falls back to `initialize` for servers of earlier revisions
+(2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05). Only the operator registers servers: a run configuration cannot
+start one, it can only use the tools of the registered ones.
+
+* **Names.** The tool `search` of the server `tracker` is `mcp.tracker.search`; a run uses it by listing that
+  name in `config.tools`. A tool whose MCP name cannot be part of a reins name, or whose input schema is not a JSON
+  Schema object the engine can check, is not offered.
+* **Effects come from the settings.** Without `effects`, a tool declares every effect class, so the engine's
+  grants check needs every class in `config.grants` (and `fs.read`, `fs.write` and `exec` in the workspace's
+  grants), and a policy decides on each class. Classify the tools you know (`"effects": []` for a pure lookup,
+  `["net"]` for a remote service): what a server says about its own tools is never trusted.
+* **Start.** When a run becomes active here (`start`, or a recovery), the servers its tools name are started
+  unless they run already, and their tools are listed. A server that cannot be started within `mcp.init_ms`, or
+  that does not offer a tool the run names, refuses `start` with `validation_failed`, stage `config`, `data.path`
+  `/tools/<i>`, and a message that says why ("could not be started: ...", "does not offer a tool ...", "lists the
+  tool ..., which cannot be used: ..."). At recovery the tool is missing instead, and the reason is logged. A
+  name that the host or a worker provides as well is provided twice (below).
+* **Scope.** `runtime`: one process serves every run, from the first run that needs it until the runtime shuts
+  down; the protocol is stateless, so this is the default. `run`: each active run has a process of its own,
+  stopped when the run is no longer active here.
+* **Processes.** As for workers: no shell, the environment baseline plus `env`, a process group of its own (on
+  Unix), and on Linux the binary starts servers through its worker launcher, so a killed runtime takes its servers
+  with it. A server that exits is started again on the next call. Stopping closes its standard input, waits
+  `mcp.stop_ms`, sends SIGTERM to its group, waits again, then kills the group. With `log`, its standard error is
+  forwarded as `reins-runtime: [the MCP server <name>] stderr: <line>`, together with what the client notices about it
+  (log messages it sends, requests it makes, late replies); otherwise both are discarded.
+* **Calls.** Deadlines and cancellation send `notifications/cancelled`; progress notifications become
+  `tool.progress`. Results become values (`{"content": [...], "structured": ...}`), with content beyond
+  `mcp.max_inline_bytes` stored as artifacts of the run. A tool that reports an error (`isError`) fails with
+  `tool_failed`, arguments the server refuses with `validation_failed`, a server that exits during a call with
+  `unknown_outcome` unless the tool is idempotent (then the call is sent once more to a new process). The
+  [reins-mcp README](../adapters/mcp/README.md) lists every shape and error.
+
 ## Where names come from
 
 A run's controller, tools, model providers and policies are resolved per run (`reins_core::Extensions`):
@@ -262,7 +323,8 @@ A run's controller, tools, model providers and policies are resolved per run (`r
 * controller kind `builtin`: `one-pass` and `repair` (the reference controllers), `coding.repair` and
   `coding.review` (from `reins-coding`, built with the specifications of exactly the run's tools);
 * kind `host`: the host's `provides.controllers`; kind `worker`: the named worker's;
-* tools and model providers: the host's `provides`, the run's workers', and the built-ins;
+* tools and model providers: the host's `provides`, the run's workers', and the built-ins; tools also from the
+  MCP servers of the settings (`mcp.<server>.<tool>`);
 * policies of kind `host`: the host's `provides.policies` (workers provide none in version 1).
 
 A name the run refers to that two of these sources provide refuses `start` with `validation_failed`, stage
@@ -342,7 +404,7 @@ adapter's default one). `prices` is not checked: it changes reported costs, not 
 | `RuntimeOptions { settings, store, worker_launcher }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)` | What `serve` needs; `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly). |
 | `LAUNCH_WORKER`, `launch_worker(args) -> String` (Linux) | The launcher's side: a program whose first argument is `--launch-worker` passes the rest to `launch_worker`, which sets `PR_SET_PDEATHSIG` and executes the worker, returning only the reason it could not. |
 | `RuntimeError::Setup(String)` | The runtime could not be set up. |
-| `Settings`, `StoreSetting`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
+| `Settings`, `StoreSetting`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
 | `Invocation::{Serve, Help, Version}` | What a command line asks for. |
 | `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS}` | The usage text and defaults. |
 | `builtins::REPO_CONTEXT` | `"coding.repo"`. |
@@ -357,6 +419,7 @@ writes to a host, and every message the test worker receives, is validated again
 | `tests/host.rs` | `hello` (versions, capabilities, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
 | `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, host tools, models (`model.delta`) and policies, error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
 | `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping. |
+| `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the worker launcher, refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable). |
 | `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`. |
 | `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
 | `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers. |
@@ -373,7 +436,11 @@ The worker tests use `python3` and skip a language whose interpreter (`node` 22.
 ## Limits and decisions
 
 * One host per process, one connection per host; the HTTP binding (section 11) is not implemented here.
-* Workers are per run: two runs naming the same command get two processes.
+* Workers are per run: two runs naming the same command get two processes. MCP servers are shared unless their
+  `scope` is `run`.
+* MCP servers are reached over stdio only (no Streamable HTTP), and the client declares no capabilities: servers
+  that ask for sampling, elicitation or roots get `method not found`, and a result that needs more input
+  (`input_required`) fails the call with `tool_failed`.
 * Policies cannot be served by workers in version 1, and the engine's `Policy` trait has no deadline, so policy
   queries to the host use `decide_ms` as their `deadline_ms`.
 * `children` is not offered: the engine does not implement child runs yet.

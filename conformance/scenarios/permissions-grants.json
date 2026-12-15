@@ -1,0 +1,65 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-grants",
+  "category": "permissions",
+  "title": "Grants bound what any policy can allow",
+  "description": "A tool whose declared effects are not all in the run's grants, or (for fs.* and exec) not in the grants of its workspace, is denied with data.source grants before the policy is consulted, even when the policy allows everything.",
+  "spec": ["10.4", "9"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}},
+          {
+            "expect": {"event": {"type": "tool", "error": {"code": "denied", "data": {"source": "grants"}}}},
+            "action": {"type": "finish", "output": {"$from": "/event/error/data/source"}}
+          }
+        ]
+      }
+    },
+    "policies": {
+      "trusting": {"rules": [{"decision": "allow"}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "task-scope",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read"],
+        "policy": {"kind": "host", "name": "trusting"}
+      }
+    },
+    {"op": "await", "run": "task-scope", "status": "completed", "expect": {"output": "grants"}},
+    {
+      "op": "start",
+      "run": "workspace-scope",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow"}
+      }
+    },
+    {"op": "await", "run": "workspace-scope", "status": "completed", "expect": {"output": "grants"}},
+    {"op": "files", "expect": {"repo/notes.txt": "old\n"}},
+    {"op": "calls", "kind": "policy", "name": "trusting", "expect": {"invoked": 0}},
+    {
+      "op": "events",
+      "run": "workspace-scope",
+      "after": 0,
+      "types": ["run.started", "step.decided", "tool.failed", "step.decided", "run.completed"],
+      "expect": {"events": [{}, {}, {"tool": "workspace.apply_patch", "error": {"code": "denied", "data": {"source": "grants"}}}, {}, {}]}
+    }
+  ]
+}

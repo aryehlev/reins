@@ -1,0 +1,91 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-host-denies-writes",
+  "category": "permissions",
+  "title": "A host policy that denies every write leaves the files unchanged",
+  "description": "Reads are allowed; a patch and a new file are denied by the policy (data.source policy). Proposing the identical denied action again is denied without asking the policy (data.source previous). No file changes.",
+  "spec": ["7.8", "10.4", "6.2"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.read", "args": {"path": "notes.txt"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.read", "value": {"$type": "object"}}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "error": {"code": "denied", "data": {"source": "policy"}}}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "error": {"code": "denied", "data": {"source": "previous"}}}},
+            "action": {"type": "tool", "name": "workspace.write", "args": {"path": "created.txt", "content": "should not exist\n", "base_hash": null}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.write", "error": {"code": "denied", "data": {"source": "policy"}}}},
+            "action": {"type": "finish", "output": "nothing written"}
+          }
+        ]
+      }
+    },
+    "policies": {
+      "readonly": {
+        "rules": [
+          {"when": {"effects": {"$contains": "fs.write"}}, "decision": "deny", "reason": "this host never writes"},
+          {"decision": "allow", "reason": "reading is fine"}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.read", "workspace.apply_patch", "workspace.write"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"kind": "host", "name": "readonly"}
+      }
+    },
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "nothing written", "diffs": []}},
+    {"op": "files", "expect": {"repo/notes.txt": "old\n", "repo/created.txt": null}},
+    {
+      "op": "calls",
+      "kind": "policy",
+      "name": "readonly",
+      "note": "The repeated patch is denied without a query.",
+      "expect": {"invoked": 3, "requests": [{"tool": "workspace.read"}, {"tool": "workspace.apply_patch"}, {"tool": "workspace.write", "paths": ["created.txt"]}]}
+    },
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": [
+        "run.started",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "policy.decided", "tool.failed",
+        "step.decided", "tool.failed",
+        "step.decided", "policy.decided", "tool.failed",
+        "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {},
+          {}, {"decision": "allow"}, {}, {},
+          {}, {"decision": "deny", "reason": "this host never writes"}, {"error": {"code": "denied", "data": {"source": "policy"}}},
+          {}, {"error": {"code": "denied", "data": {"source": "previous"}}},
+          {}, {"decision": "deny"}, {"tool": "workspace.write"},
+          {}, {}
+        ]
+      }
+    }
+  ]
+}

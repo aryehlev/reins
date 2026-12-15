@@ -1,0 +1,36 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-isolation-unavailable",
+  "category": "permissions",
+  "title": "A workspace kind the runtime cannot provide is refused with isolation_unavailable",
+  "description": "start with a workspace of a kind this runtime does not have fails with isolation_unavailable; no run is created and no controller is asked anything.",
+  "spec": ["8.3", "10.10", "10.12"],
+  "capabilities": [],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "idle": {"decisions": [{"action": {"type": "finish"}}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "boxed",
+      "task": {"input": {}, "workspace": {"kind": "x_container", "options": {"image": "example/none:latest"}}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "idle"}},
+      "error": {"code": "isolation_unavailable"}
+    },
+    {"op": "result", "run": "boxed", "note": "Nothing was created.", "error": {"code": "not_found"}},
+    {
+      "op": "start",
+      "run": "boxed",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "idle"}},
+      "note": "The run ID is still free.",
+      "expect": {"run": "boxed", "status": "running"}
+    },
+    {"op": "await", "run": "boxed", "status": "completed"},
+    {"op": "calls", "kind": "controller", "name": "idle", "expect": {"invoked": 1}}
+  ]
+}

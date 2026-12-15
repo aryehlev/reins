@@ -1,0 +1,84 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "results-events-cursor",
+  "category": "results",
+  "title": "Read the durable event log with a cursor and limits",
+  "description": "events returns durable events in seq order after a cursor; next is the cursor for the following read, done tells when nothing follows a final run, and a read is repeatable.",
+  "spec": ["8.4", "8.13"],
+  "capabilities": ["model", "finish"],
+  "transport": "runtime",
+  "host": {
+    "models": {
+      "scripted": {
+        "replies": [{"progress": [{"text": "draft "}, {"text": "answer"}], "value": {"text": "draft answer"}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "log",
+      "task": {"input": {"task": "Answer briefly."}},
+      "config": {"version": 1, "controller": {"kind": "builtin", "name": "one-pass"}, "models": {"coder": {"provider": "scripted"}}}
+    },
+    {"op": "await", "run": "log", "status": "completed"},
+    {
+      "op": "events",
+      "run": "log",
+      "after": 0,
+      "limit": 2,
+      "types": ["run.started", "step.decided"],
+      "expect": {
+        "events": [
+          {"type": "run.started", "run": "log", "seq": 1, "ts": {"$type": "string"}},
+          {"type": "step.decided", "run": "log", "seq": 2}
+        ],
+        "next": 2,
+        "status": "completed",
+        "done": false
+      }
+    },
+    {
+      "op": "events",
+      "run": "log",
+      "after": 2,
+      "limit": 3,
+      "note": "Model deltas are ephemeral: they are never in the log.",
+      "types": ["model.started", "model.completed", "step.decided"],
+      "expect": {"events": [{"seq": 3}, {"seq": 4, "value": {"text": "draft answer"}}, {"seq": 5}], "next": 5, "done": false}
+    },
+    {
+      "op": "events",
+      "run": "log",
+      "after": 5,
+      "limit": 100,
+      "types": ["run.completed"],
+      "expect": {"events": [{"seq": 6, "output": {"$exact": {"text": "draft answer"}}}], "next": 6, "done": true}
+    },
+    {
+      "op": "events",
+      "run": "log",
+      "after": 6,
+      "note": "Nothing follows the final event: the cursor stays where it is.",
+      "expect": {"$exact": {"events": [], "next": 6, "status": "completed", "done": true}}
+    },
+    {
+      "op": "events",
+      "run": "log",
+      "after": 2,
+      "limit": 1,
+      "note": "A read is repeatable.",
+      "types": ["model.started"],
+      "expect": {"next": 3, "done": false}
+    },
+    {
+      "op": "events",
+      "run": "log",
+      "after": 0,
+      "types": ["run.started", "step.decided", "model.started", "model.completed", "step.decided", "run.completed"],
+      "expect": {"next": 6, "done": true}
+    },
+    {"op": "events", "run": "nobody", "after": 0, "error": {"code": "not_found"}}
+  ]
+}

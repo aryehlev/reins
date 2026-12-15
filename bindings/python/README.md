@@ -1,0 +1,385 @@
+# Reins for Python
+
+`reins` is the Python binding of Reins. It starts a `reins-runtime` process and speaks the Reins protocol
+([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output. It also
+serves controllers, tools and models from a worker process that the runtime starts (`reins.worker`). Python 3.10
+or later, standard library only at run time; `pytest` for the tests.
+
+```sh
+PYTHONPATH=bindings/python/src python3 -c "import reins"      # from a source checkout
+python3 -m pip install bindings/python                         # or as a package (setuptools backend)
+```
+
+| Module | What it holds |
+|---|---|
+| `reins.aio` | The primary asyncio API: `connect` (starts the runtime), `attach` (any stream pair), `Client` with every host operation, `Subscription` (an async iterator), `find_runtime`, `runtime_args`, `served_capabilities`. |
+| `reins` | Typed messages, events and errors; `reins.Client`, a blocking wrapper of `reins.aio` for scripts; served controllers, tools, models and policies; the script controller (`Script`); the composition layer (`Agent`, `Loop`, `ToolSet`, `Run`). |
+| `reins.tools` | Names of the runtime's built-in tools, the sets `read_only()` and `editing()`, `host()`, `worker()` and `combine()` for built-in, host and worker tools, and `grants()`. |
+| `reins.coding` | The built-in coding loops: `repair()` (`coding.repair`), `review()` (`coding.review`), their options, `require()` for the verification gate, and `repo_context()` (`coding.repo`). |
+| `reins.worker` | The worker SDK: `serve(controllers=..., tools=..., models=...)` over standard input and output (section 13). |
+| `reins.events`, `reins.chat`, `reins.script` | Every event class, the canonical chat shapes of model adapters, and the script controller's helpers. |
+
+## Finding the runtime
+
+`reins.aio.connect(runtime)` and `reins.Client(runtime)` start `runtime`; when it is `None`, the path in
+`REINS_RUNTIME`; otherwise `reins-runtime` from `PATH` (`reins.aio.find_runtime`, which raises
+`FileNotFoundError` or `IsADirectoryError`). Build it from this repository with `cargo build -p reins-runtime`
+(the binary is `target/debug/reins-runtime`).
+
+The runtime's process settings are keyword arguments that become its flags (`reins.aio.runtime_args`), followed by
+`args`:
+
+| Argument | Flag |
+|---|---|
+| `store="sqlite:/path/runs.db"` (`reins.sqlite_store(path)`, `reins.memory_store()`) | `--store` |
+| `settings=`, `state_dir=`, `recover=True`, `lease_ms=`, `log=True` | `--settings`, `--state-dir`, `--recover`, `--lease-ms`, `--log` |
+| `allow_endpoints=["https://llm.internal/v1"]` | `--allow-endpoint URL`, once each |
+| `allow_endpoint_keys={"LLM_KEY": "https://llm.internal/v1"}` | `--allow-endpoint-key NAME=URL`, once each pair |
+| `allow_key_env=["SOME_KEY"]` | `--allow-key-env NAME`, once each |
+| `allow_env_from=["SOME_VAR"]` | `--allow-env-from NAME`, once each |
+
+Model credentials are never part of a configuration, an event or a result. The runtime's adapters read them from
+the runtime's environment, which is this process's environment unless `env=` replaces it. The runtime's settings
+decide which variable may be sent where: a binding with a `base_url` (`reins.openai(model, base_url)`) needs an
+allowed endpoint, or an allowed endpoint key when it names a credential with `api_key_env`; any other
+`api_key_env` needs `allow_key_env`; a worker variable copied with `reins.env_from(NAME)` needs `allow_env_from`.
+Otherwise `start` fails with `denied` (see [`runtime/README.md`](../../runtime/README.md)). The binding passes
+these flags through and does nothing else about credentials.
+
+The runtime is silent on standard error unless `log=True`; `stderr=` (a callable taking text, or a file) receives
+what it writes, and the last 8 KiB are quoted, once, in the error that describes an unexpected exit ("exited with
+status 2", "was killed by signal 9").
+
+## Host operations
+
+```python
+import asyncio
+import reins
+from reins import aio
+
+async def main() -> None:
+    async with await aio.connect(controllers={"mine": mine}, tools=[lint], policies={"gate": gate}) as client:
+        snapshot = await client.start(
+            reins.Task(goal="Fix the failing test", workspace=reins.disposable("/src/app", reins.Effect.FS_READ)),
+            reins.RunConfig(controller=reins.hosted("mine"), tools=["lint"], policy=reins.host_policy("gate"),
+                            grants=[reins.Effect.FS_READ]),
+        )
+        page = await client.events(snapshot.run, 0, limit=100, wait=1.0)
+        async with await client.subscribe(snapshot.run, page.next) as events:
+            async for event in events:
+                if isinstance(event, reins.events.ApprovalRequested):
+                    await client.resolve(snapshot.run, event.id, reins.allow(reason="reviewed"))
+                elif isinstance(event, reins.events.InputRequested):
+                    await client.resolve(snapshot.run, event.id, reins.value("yes"))
+        result = await client.wait(snapshot.run, timeout=60)
+
+asyncio.run(main())
+```
+
+The synchronous wrapper takes the same arguments and runs the asyncio client on an event loop in a background
+thread; every method blocks, and takes `timeout=` (seconds):
+
+```python
+with reins.Client(store=reins.sqlite_store("/var/lib/app/runs.db")) as client:
+    snapshot = client.start(task, config)
+    for event in client.subscribe(snapshot.run):
+        print(event.type, event.seq)
+    result = client.wait(snapshot.run, timeout=60)
+```
+
+| Operation (section) | Method (`reins.aio.Client`; `reins.Client` is the same, blocking) |
+|---|---|
+| `hello` (3.1) | `connect` / `attach`; `client.hello`, `client.capabilities`, `client.has_capability(name)` |
+| `start` (8.3) | `start(task, config, *, run=None)`; `run` is an ID the host chose (`conflict`, `run_exists` the second time) |
+| `events` (8.4) | `events(run, after=0, *, limit=None, wait=None)` returns an `EventsPage` (`events`, `next`, `status`, `done`) |
+| `subscribe`, `unsubscribe` (8.5) | `subscribe(run, after=0)` returns a `Subscription`: an async iterator (`id`, `cursor`, `dropped`, `ended`, `error`, `close()`, `async with`); `unsubscribe(sub)` |
+| `signal` (8.6) | `signal(run, input)` |
+| `resolve` (8.7) | `resolve(run, request, reins.allow() / reins.deny() / reins.value(v))`, with `reason=` and `identity=` |
+| `cancel` (8.8) | `cancel(run, *, reason=None)`, idempotent: a final run returns its snapshot |
+| `resume` (8.9) | `resume(run)`, idempotent; `conflict` with `data.reason` `run_owned` while another process holds the lease |
+| `result` (8.10) | `result(run, *, wait=None)`; `wait(run, timeout=None)` waits until the run is final |
+| `artifact` (8.11) | `artifact(run, ref, *, offset=None, limit=None)` returns an `ArtifactChunk` whose `data()` decodes it as its `encoding` says (a text artifact whose bytes are not UTF-8 comes as `base64`); `read_artifact(run, ref)` returns all its bytes and the descriptor after checking each chunk spans `offset` to `next` and the whole has the descriptor's `bytes` and `digest` (otherwise `internal`, `data.reason` `artifact_mismatch`) |
+
+**Cancellation.** Cancelling the asyncio task of a call, or reaching a timeout (`asyncio.wait_for`, `asyncio.timeout`,
+the `timeout=` of `reins.Client`), abandons the wait: nothing more is sent and the reply, when it comes, is
+discarded. Abandoning a wait never cancels a run; only `cancel` does. A subscribe that is abandoned is unsubscribed
+as soon as its reply arrives. `wait(run, timeout)` long-polls `result` with waits that end before its deadline;
+within 50 ms of the deadline it asks once without a wait, then sleeps until the deadline and raises
+`TimeoutError` instead of polling.
+
+**One reader, one writer.** A connection has one task that reads lines and one that writes them; calls, served
+handlers and subscriptions only queue lines. Every call may be made from any task of the connection's loop.
+
+**Subscriptions** deliver events in order from a queue that never blocks the connection. Durable events are always
+queued; an ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events are undelivered
+is dropped and counted in `dropped`. The iteration ends when the run ends (`ended` is true) or `close()` is called;
+when the connection ends it raises the error that ended it.
+
+**Events** are classes of `reins.events` (`RunCompleted`, `ToolFailed`, ... one for each of the 33 types) with the
+type, run, seq, timestamp and `is_ephemeral`; an event type this version does not know is an `UnknownEvent`. Every
+event keeps the object it was read from in `raw`, unknown members included, and `to_json()` writes it back
+unchanged. Messages are dataclasses; the members a message class does not know are kept in its `extra` and written
+back (a chat `Message` keeps its whole object in `raw`).
+
+## Errors
+
+Protocol errors are `reins.Error(code, message, *, retryable=None, data=None)`, an exception, with a constant for
+every registered code (section 4.2) on `reins.Code` (`reins.Code.CONFLICT`, ...), the tuple `reins.CODES`, and
+`reins.code_of(exc)` (the code of an exception, or `""`):
+
+```python
+try:
+    await client.resume(run)
+except reins.Error as failure:
+    if failure.code == reins.Code.CONFLICT and failure.data_str("reason") == "run_owned":
+        ...
+```
+
+When the connection ends, every pending and later call raises `reins.ConnectionClosed` (a `reins.Error`) with the
+cause: `invalid_message` for a malformed line, or how the process exited and its last diagnostics. `close()` is
+bounded by `shutdown_timeout`: it cancels served handlers, waits for them and for the runtime, and returns even
+when a plain-function handler ignores `call.cancelled` (its thread is left running). `async with` and `with`
+close the client; an error from closing does not hide an exception that is already propagating.
+
+## Serving controllers, tools, models and policies
+
+```python
+def mine(call: reins.DecideCall) -> reins.Decision:
+    if call.event.type == "start":
+        return reins.Decision(reins.call_tool("lint", {}))
+    return reins.Decision(reins.finish(call.event.value))
+
+@reins.tool("lint", description="Lint.", effects=[reins.Effect.FS_READ])
+async def lint(call: reins.ToolCall, progress) -> reins.ToolResult:
+    progress({"files": 3})
+    return reins.ToolResult({"warnings": 0}, [reins.Evidence("lint", True)])
+
+async def model(call: reins.ModelCall, delta) -> reins.ChatOutput:
+    delta({"text": "..."})
+    return reins.ChatOutput(text="...", stop=reins.chat.STOP_END)
+
+def gate(query: reins.PolicyQuery) -> reins.PolicyDecision:
+    if query.tool == "workspace.apply_patch":
+        return reins.policy_defer("patches need review")
+    return reins.policy_allow()
+```
+
+A controller is an object with `decide(call)` or a function `(call) -> Decision`; a tool a `reins.Tool(spec,
+handler)` or the `@reins.tool` decorator; a model an object with `call(call, delta)` or a function; a policy an
+object with `decide(query)` or a function. Actions are built with `call_model`, `call_tool`, `finish`, `fail`,
+`fail_with`, `blocked`, `ask_input`, `checkpoint`, `spawn` and `join`. A model receives the canonical chat request
+(`call.chat()`) and returns a `ChatOutput` or its JSON object; `delta(item)` streams `model.delta` events, and a
+tool's `progress(item)` streams `tool.progress` events.
+
+Coroutine functions run as tasks on the connection's loop; plain functions run in threads. Every request runs
+concurrently with the others. The runtime's `cancel` notification (deadline passed, run cancelled, reply no
+longer wanted) cancels the handler's task, after which nothing more is sent for that request; a plain function
+sees `call.cancelled` (a `threading.Event`) set. A request's `deadline_ms` ends the handler with
+`deadline_exceeded` (`call.deadline` is on the `time.monotonic()` clock, `call.remaining()` the seconds left).
+
+What a handler raises is mapped as follows: a `reins.Error` whose code is registered or an application code
+(`x_...`) is sent as it is; another code becomes the handler's fallback code with the note; `CancelledError`
+becomes `cancelled`; any other exception `tool_failed` (tools), `model_failed` (models) or `internal` (controllers,
+policies), and is logged with its traceback. A value, evidence or error data that cannot be encoded (NaN, an
+object that is not JSON) gets exactly one error reply; the connection carries on. The runtime then restricts what
+each extension may report (section 4.4).
+
+The binding also answers what a correct runtime never sends: requests of another version get
+`unsupported_version`, unknown ops `unsupported_op`, requests that do not match the schema `invalid_message` with
+`data.path` (an unpaired surrogate escape fails that request only), invokes of a capability nobody serves
+`unsupported_capability`. A line that is not a JSON object, or has no usable `id`, is a connection fault. A cancel
+or a reply for an ID that is not in flight is ignored and logged.
+
+**Capabilities** are negotiated per connection. `connect` without `capabilities=` offers every capability of
+version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): a controller that declares
+`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`: no `signal`, `verify` or `budget`) removes what
+it does not handle. So a signal to a script's run fails with `unsupported_capability` instead of reaching a script
+that would drop it. `capabilities=` sets the offer exactly.
+
+## Script controllers
+
+The plan's sample, made real:
+
+```python
+async def port_package(ctx: reins.ScriptContext, package: str) -> reins.Outcome:
+    baseline = await ctx.tool("capture_go", package=package)
+    feedback = None
+    for attempt in range(3):
+        patch = await ctx.model("editor").propose_patch(package=package, baseline=baseline, feedback=feedback)
+        async with ctx.workspace.trial(patch) as trial:
+            report = await trial.tool("parity", baseline=baseline)
+            await ctx.emit("parity.checked", report.summary)
+            if report.passed:
+                return ctx.success(diff=trial.diff, evidence=report)
+            feedback = report.smallest_mismatch
+    return ctx.blocked(reason="parity_failed", evidence=feedback)
+
+grants = [reins.Effect.FS_READ, reins.Effect.FS_WRITE, reins.Effect.EXEC]
+async with await aio.connect(controllers={"port": reins.Script(port_package)}, tools=[capture_go, parity]) as client:
+    snapshot = await client.start(
+        reins.Task(goal="Port ini", input={"package": "ini"}, workspace=reins.disposable("/src/port", *grants)),
+        reins.RunConfig(
+            controller=reins.hosted("port"),
+            tools=["capture_go", "parity", tools.FORK, tools.APPLY_PATCH],
+            models={"editor": reins.anthropic("model-name")},
+            policy=reins.static_policy(reins.ALLOW),
+            grants=grants,
+        ),
+    )
+```
+
+`capture_go` and `parity` are host tools (`@reins.tool`), and `tools` is `reins.tools`.
+
+The parameters after `ctx` are filled from the members of the task input (`ctx.task` is the whole input). The
+context offers `tool(name, args, **kwargs)`, `tool_in(workspace, ...)`, `model(role, args)` (await it, or call a
+method on it for a structured request), `workspace.trial(patch)`, `emit(name, data)`, `input(prompt)`,
+`checkpoint(label)`, `success(output, **fields)`, `success_in(workspace, ...)`, `blocked(message, **fields)` and
+`fail(error)`. A tool outcome's value members read as attributes (`report.passed`), and its bound evidence is
+`evidence`.
+
+A script runs again from the start at each decision; the outcomes of its earlier actions come from a journal in
+the controller state. The journal format is exactly that of `core/src/script.rs` and the Go binding:
+`{"journal": [...], "pending": {...}}`, each entry the controller event plus `"args": "sha256:<hex>"` of the RFC
+8785 form of the arguments, with the same determinism checks, the same error messages and the same 1 MiB default
+bound (measured as `serde_json` writes the state; `Script(fn, journal_limit=...)`). A state written by Rust, Go or
+Python is continued by any of them (`tests/test_script_journal.py`).
+
+A script must be deterministic and must await only its context: no clock, random numbers, files or network.
+Python detects a script that awaits anything else (a sleep, a task, a future) and fails the decision with
+`internal` ("the script awaited something other than its context"). A script is suspended at its first action
+without a journal entry by closing its coroutine, so `finally` blocks run, but actions they ask for are not
+recorded. A `reins.Error` that escapes the script ends the run with `blocked`; any other exception fails the
+decision with `internal`.
+
+Where the plan's sketch has no meaning on the wire, the binding says what it does instead:
+
+* `ctx.model("editor").propose_patch(**fields)` is a canonical chat request with one user message (the RFC 8785
+  JSON of the fields) and one offered tool named `propose_patch`; its answer is the arguments of the model's call
+  of that tool, and a model that calls no such tool raises `validation_failed`. The protocol has no structured
+  model call.
+* `ctx.workspace.trial(patch)` forks the run's workspace (`workspace.fork`) and applies the patch to the fork
+  (`workspace.apply_patch`). The fork is not discarded at the end of the block: the runtime cannot discard a
+  workspace (P7 in `docs/missing-primitives.md`); the script never uses it again.
+* `trial.diff` is `{"workspace": <id>}` as output, and `ctx.success(diff=trial.diff, ...)` finishes in that
+  workspace. The diff itself reaches the host as the run result's `diffs`, not inside the output.
+* `ctx.emit(name, data)` publishes with the next decision. It can be awaited, as in the sketch, or not.
+
+## Composing an agent
+
+```python
+from reins import coding, tools
+
+tool_set = tools.combine(tools.editing(), tools.host(parity))
+agent = reins.Agent(
+    model=reins.anthropic("model-name"),
+    context=coding.repo_context(),
+    tools=tool_set,
+    loop=coding.repair(coding.max_repairs(2)),       # or coding.repair(max_repairs=2)
+    verify=coding.require("parity"),
+    policy=reins.static_policy(reins.ALLOW),
+    grants=tools.grants(tool_set),
+    store=reins.sqlite_store("/var/lib/app/runs.db"),
+    max_steps=24,
+)
+async with agent:
+    run = await agent.start(reins.Task(goal="Make add() add.", workspace=reins.disposable("/src/calc",
+        reins.Effect.FS_READ, reins.Effect.FS_WRITE, reins.Effect.EXEC)))
+    result = await run.wait(timeout=600)
+```
+
+`Agent` is asynchronous only (`reins.Client` covers scripts that only drive runs). `agent.run_config()` is the run
+configuration the agent sends: the loop's controller and options, the model bound to the loop's role (`coder` for
+`repair`, `reviewer` for `review`), the tools, workers, policy, gate, context builder, grants and budget
+(`max_steps`). `coding.repair` keeps its checks and the gate in step as the Rust `Repair::configure` does: a gate
+name whose check tool is a tool of the run becomes a check of the loop, and every check's evidence joins the gate.
+Loops are `coding.repair()`, `coding.review()`, `reins.builtin_loop(name)`, `reins.host_loop(name, controller)`
+(for example a `reins.Script`) and `reins.worker_loop(name, worker_name, worker)`.
+
+`agent.start(task)` starts the runtime on first use (`runtime=`, `runtime_options=` for the other arguments of
+`connect`) and serves what the configuration needs: host controllers of the loop, host tools, `served_model`
+models and `served_policy` policies. `agent.start_with(task, run_id)` starts a run with an ID the host chose, so a
+host that lost a `start` reply can send it again (`conflict`, `run_exists`, starts nothing twice). The runtime the
+agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`), and
+an agent refuses a connection that negotiated more. A `Run` handle carries every host operation for its run;
+`agent.run(run_id)` makes one for an existing run.
+
+Two parts of the plan's sketch are not settings of a run, and the binding does not pretend they are:
+
+* `store` is a setting of the runtime process (`--store`, G1). The agent passes it to the runtime it starts;
+  combined with an existing `client=` it is a `validation_failed` error.
+* What a host serves is fixed by its `hello` (G2). An agent given an existing `client=` checks that the client
+  already serves the configuration's controllers, tools, models and policies, and refuses otherwise.
+
+## Workers
+
+```python
+import reins
+from reins import worker
+
+@reins.tool("parity", description="Compare with the Go package.", effects=[reins.Effect.FS_READ])
+def parity(call, progress):
+    progress({"step": "build"})
+    return reins.ToolResult({"passed": True}, [reins.Evidence("parity", True)])
+
+async def echo(call, delta):
+    return reins.ChatOutput(text="...")
+
+if __name__ == "__main__":
+    worker.serve(controllers={"port": reins.Script(port_package)}, tools=[parity], models={"echo": echo},
+                 name="parity-worker")
+```
+
+A run uses it through `RunConfig.workers` (`{"py": reins.Worker(command=["python3", "worker.py"], env={...})}`):
+`reins.from_worker("port", "py")` as the controller, `"parity"` in `tools`, and
+`ModelBinding(provider="echo")` for a role. The runtime passes only a baseline environment (`PATH`, `HOME`,
+`LANG`, `LC_ALL`, `TZ`, `TMPDIR`) plus the worker's `env`, so a worker that imports `reins` from a source checkout
+needs `PYTHONPATH` there.
+
+`serve` answers `hello` with the protocol version, the worker's name and version, its capabilities (by default
+every capability narrowed by its controllers, as for a host) and what it provides; a range that excludes version
+1 gets `unsupported_version`. It then serves `decide` (with or without `op`) and `invoke` requests concurrently,
+exactly as a host serves them: the same handler types, cancellation, deadlines, streamed deltas and error mapping.
+A line that is not a request is described on standard error and the worker goes on. Standard output carries
+protocol lines only: `serve` moves the protocol to a duplicate of file descriptor 1 and points 1 at standard error,
+so `print` and the output of subprocesses cannot corrupt the protocol (`protect_stdout=False` turns this off).
+
+When standard input ends, the worker cancels what is in flight (coroutine handlers are cancelled, plain functions
+see `call.cancelled` set), waits up to `grace` seconds (default 5) for its handlers and returns. A thread that is
+still running then cannot be stopped from Python, so `serve` ends the process with `os._exit(0)` after flushing
+standard error. `serve_async(...)` is the same on a running loop with any file descriptors, and returns whether
+every handler stopped.
+
+## Tests
+
+`cd bindings/python && python3 -m pytest -q` runs everything, offline, without credentials, a terminal or
+interactive input. The tests need a runtime: `REINS_RUNTIME` when it is set (it must exist); otherwise they run
+`cargo build --quiet -p reins-runtime --bin reins-runtime` in the repository root once and use
+`target/debug/reins-runtime`; without cargo they use that binary if it exists. Tests that need the runtime skip,
+saying why, only when there is none of these; a build that fails fails them. The cross-language journal tests also
+build a Rust program against `reins-core` (`bindings/go/testdata/scriptjournal/src/main.rs`, with a manifest
+generated in `target/reins-py-journal-check`, `cargo build --offline`) and the Go helper in `tests/gojournal`
+(`go build` with `GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly`), and skip only without cargo or go.
+
+Every line the binding sends in the tests is validated against the protocol's schemas. The packaged schemas
+(`src/reins/schema`) are copies of `protocol/schema`; a test fails when they drift, and
+`python3 tests/sync_schemas.py` copies them again.
+
+| File | What it covers |
+|---|---|
+| `test_json.py`, `test_schema.py` | RFC 8785 canonical JSON, strict parsing, `serde_json` number text, unpaired surrogates found by path, the line splitter and encoder at 16 MiB, the schema validator against the protocol's fixtures, schema drift. |
+| `test_client.py` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`, the synchronous client. |
+| `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
+| `test_fake.py` | A fake runtime over a socket pair (`aio.attach`): lines of 16 MiB and one byte more, `unsupported_version`, `unsupported_op`, `invalid_message` with `data.path`, decide without `op`, ignored cancels and replies, connection faults, unknown event types and members, ephemeral floods, no deltas after `cancel`, handlers that raise, return bad codes, values, evidence or data, block, or ignore their deadline, duplicate request IDs, artifact reads that are not the artifact, `wait` near its deadline (one `result` request), every registry code. |
+| `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
+| `test_script_journal.py` | Rust, Go and Python script controllers on the same journals, each continuing the others' state (repair, probe, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts), and the recorded exchanges of `protocol/fixtures`. |
+| `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing. |
+| `test_worker.py` | A Python worker (`tests/workers/sample_worker.py`) started by the runtime: its script controller, tool and model complete a run. The same worker driven line by line: `hello`, malformed lines on standard error, `invalid_message`, `unsupported_op`, `unsupported_version`, concurrency, `cancel`, `deadline_exceeded`, streamed deltas, `unsupported_capability`, `not_found`, a `print` kept off the protocol; exit at end of input once a thread handler honours `call.cancelled`, and after the grace with a thread that does not stop. |
+
+## Gaps
+
+What the protocol and the runtime lack for this binding is recorded in
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md): G1 (the store is a process setting), G2 (what a
+host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request carries no deadline),
+G5 (the specification's example `args_hash`), G8 (the journal format is specified only by `core/src/script.rs`)
+and P7 (a trial workspace cannot be discarded) apply to Python as they do to Go. G7 does not: Python detects a
+script that awaits something other than its context.

@@ -1,0 +1,72 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "unknown-event-types",
+  "category": "unknown-types",
+  "title": "Events of unknown types, and unknown extension members, are kept",
+  "description": "A fake runtime returns events of types version 1 does not define (a newer minor release may add them) and events with x_ extension members. The binding hands them to the host with every member intact, both from events and from a subscription, and the cursor advances past them.",
+  "spec": ["8.13", "8.4", "8.5", "2.5"],
+  "capabilities": [],
+  "transport": "fake",
+  "fake": [
+    {"recv": {"v": 1, "op": "hello", "params": {"protocol": {"min": 1, "max": 1}}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1.9.0"}, "capabilities": ["model", "tool", "finish", "fail"]}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 0}}},
+    {
+      "send": {
+        "v": 1,
+        "id": {"$from": "/id"},
+        "x_trace": "abc",
+        "result": {
+          "events": [
+            {"type": "run.started", "run": "r", "seq": 1, "ts": "2026-12-15T10:00:00Z", "controller": "loop", "x_origin": {"zone": "eu"}},
+            {"type": "run.paused", "run": "r", "seq": 2, "reason": "a future event type", "until": 5},
+            {"type": "x_acme.audit", "run": "r", "seq": 3, "data": {"who": "operator", "nested": [1, {"deep": null}]}}
+          ],
+          "next": 3,
+          "status": "running",
+          "done": false
+        }
+      }
+    },
+    {"recv": {"v": 1, "op": "subscribe", "params": {"run": "r", "after": 3}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"sub": "sub_9"}}},
+    {"send": {"v": 1, "op": "event", "sub": "sub_9", "event": {"type": "run.quota", "run": "r", "seq": 4, "remaining": {"calls": 3}}}},
+    {"send": {"v": 1, "op": "event", "sub": "sub_9", "event": {"type": "model.thinking", "run": "r", "seq": 4, "ephemeral": true, "text": "..."}}},
+    {"send": {"v": 1, "op": "event", "sub": "sub_9", "event": {"type": "run.completed", "run": "r", "seq": 5, "output": null, "diffs": [], "evidence": [], "usage": {"steps": 1, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "elapsed_ms": 1}, "x_note": "kept"}}},
+    {"send": {"v": 1, "op": "end", "sub": "sub_9"}}
+  ],
+  "steps": [
+    {
+      "op": "events",
+      "run": "r",
+      "after": 0,
+      "types": ["run.started", "run.paused", "x_acme.audit"],
+      "expect": {
+        "events": [
+          {"$exact": {"type": "run.started", "run": "r", "seq": 1, "ts": "2026-12-15T10:00:00Z", "controller": "loop", "x_origin": {"zone": "eu"}}},
+          {"$exact": {"type": "run.paused", "run": "r", "seq": 2, "reason": "a future event type", "until": 5}},
+          {"$exact": {"type": "x_acme.audit", "run": "r", "seq": 3, "data": {"who": "operator", "nested": [1, {"deep": null}]}}}
+        ],
+        "next": 3,
+        "status": "running",
+        "done": false
+      }
+    },
+    {
+      "op": "subscribe",
+      "run": "r",
+      "after": 3,
+      "types": ["run.quota", "run.completed"],
+      "expect": {
+        "ended": true,
+        "events": [
+          {"$exact": {"type": "run.quota", "run": "r", "seq": 4, "remaining": {"calls": 3}}},
+          {"type": "run.completed", "seq": 5, "x_note": "kept"}
+        ],
+        "ephemeral": [{"$exact": {"type": "model.thinking", "run": "r", "seq": 4, "ephemeral": true, "text": "..."}}]
+      }
+    },
+    {"op": "transcript"}
+  ]
+}

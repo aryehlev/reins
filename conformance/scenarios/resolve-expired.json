@@ -1,0 +1,97 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "resolve-expired",
+  "category": "resolution",
+  "title": "Approval and input requests that expire",
+  "description": "A request with a deadline that passes without a response expires: the deferred tool never runs, the controller receives request_expired for the tool call and for the input, and a late resolve gets request_not_pending with data.state expired.",
+  "spec": ["8.7", "10.4", "10.5", "9"],
+  "capabilities": ["tool", "input", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "late": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "now"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "note", "error": {"code": "request_expired"}}},
+            "action": {"type": "input", "prompt": "Still there?", "deadline_ms": 300}
+          },
+          {
+            "expect": {"event": {"type": "input", "value": {"$absent": true}, "error": {"code": "request_expired"}}},
+            "action": {"type": "finish", "output": "nobody answered"}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "late",
+      "task": {"input": {}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "late"},
+        "tools": ["note"],
+        "policy": {"default": "deny", "rules": [{"tool": "note", "decision": "defer", "deadline_ms": 300}]}
+      }
+    },
+    {
+      "op": "await",
+      "run": "late",
+      "event": {"type": "approval.requested"},
+      "expect": {"expires_at": {"$type": "string"}},
+      "save": {"approval": "/id"}
+    },
+    {
+      "op": "await",
+      "run": "late",
+      "event": {"type": "input.requested"},
+      "expect": {"prompt": "Still there?", "expires_at": {"$type": "string"}},
+      "save": {"input": "/id"}
+    },
+    {"op": "await", "run": "late", "status": "completed", "expect": {"output": "nobody answered", "pending": []}},
+    {
+      "op": "events",
+      "run": "late",
+      "after": 0,
+      "types": [
+        "run.started", "step.decided", "policy.decided", "approval.requested", "run.status",
+        "approval.expired", "run.status", "tool.failed", "step.decided",
+        "input.requested", "run.status", "input.expired", "run.status", "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {}, {}, {"decision": "defer"}, {}, {"status": "awaiting_approval"},
+          {"id": {"$var": "approval"}}, {"status": "running"}, {"tool": "note", "error": {"code": "request_expired"}}, {},
+          {}, {"status": "awaiting_input"}, {"id": {"$var": "input"}}, {"status": "running"}, {}, {}
+        ]
+      }
+    },
+    {
+      "op": "resolve",
+      "run": "late",
+      "request": {"$var": "approval"},
+      "response": {"decision": "allow"},
+      "error": {"code": "request_not_pending", "data": {"state": "expired"}}
+    },
+    {
+      "op": "resolve",
+      "run": "late",
+      "request": {"$var": "input"},
+      "response": {"value": "here"},
+      "error": {"code": "request_not_pending", "data": {"state": "expired"}}
+    },
+    {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 0}}
+  ]
+}

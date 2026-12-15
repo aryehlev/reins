@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/conformance/v1/result.schema.json",
+  "title": "Reins conformance results of one runner",
+  "description": "What a runner writes to <REINS_CONFORMANCE_RESULTS>/<runner>.json; conformance/tools/matrix.py turns these files into MATRIX.md.",
+  "type": "object",
+  "properties": {
+    "format": {
+      "const": 1
+    },
+    "runner": {
+      "description": "Short name of the runner, also the file stem.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,31}$"
+    },
+    "package": {
+      "description": "The package under test.",
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "description": "Its version.",
+      "type": "string",
+      "minLength": 1
+    },
+    "language": {
+      "description": "Language and toolchain the runner ran with.",
+      "type": "string",
+      "minLength": 1
+    },
+    "transports": {
+      "description": "How the package reached the runtime in this run.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "pipes",
+          "attach",
+          "raw",
+          "http"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "scenarios": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "$ref": "#/$defs/ScenarioName"
+          },
+          "outcome": {
+            "enum": [
+              "passed",
+              "failed",
+              "unsupported",
+              "expected_failure",
+              "unexpected_pass"
+            ]
+          },
+          "detail": {
+            "description": "Why it failed or is unsupported: the first problem, for people.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "outcome"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "format",
+    "runner",
+    "package",
+    "version",
+    "language",
+    "transports",
+    "scenarios"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "ScenarioName": {
+      "description": "Name of a scenario: the stem of its file name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,79}$"
+    }
+  }
+}

@@ -1,0 +1,1569 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/conformance/v1/scenario.schema.json",
+  "title": "Reins conformance scenario",
+  "description": "One scenario of the language-neutral compatibility suite (conformance/README.md).",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "format": {
+      "description": "Version of this scenario format.",
+      "const": 1
+    },
+    "name": {
+      "$ref": "#/$defs/ScenarioName"
+    },
+    "category": {
+      "$ref": "#/$defs/Category"
+    },
+    "title": {
+      "description": "One line for people and for the matrix.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string"
+    },
+    "spec": {
+      "description": "Sections of protocol/README.md the scenario exercises.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[0-9]+(\\.[0-9]+)?$"
+      },
+      "minItems": 1
+    },
+    "capabilities": {
+      "description": "Protocol capabilities the scenario exercises, for the capability matrix.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Capability"
+      },
+      "uniqueItems": true
+    },
+    "transport": {
+      "description": "`runtime`: the binding starts the runtime and talks to it. `raw`: the runner writes lines to a runtime process itself. `fake`: the binding is attached to a fake runtime that plays `fake`.",
+      "enum": [
+        "runtime",
+        "raw",
+        "fake"
+      ]
+    },
+    "optional": {
+      "description": "A binding that cannot express the scenario may report it as unsupported instead of failed.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "expected_failure": {
+      "description": "A known defect makes the scenario fail, for the runners listed in `runners` (absent: every runner). Those runners still run it: a failure is reported as `expected_failure`, a pass as `unexpected_pass` (which fails the runner). MATRIX.md shows both, with the reason.",
+      "type": "object",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "runners": {
+          "description": "Names of the runners (as in their results files) the defect affects.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "runtime": {
+      "description": "How the runtime is started.",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments of reins-runtime. `{tmp}` is replaced by the scenario's directory.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "files": {
+      "description": "Files created under the scenario's directory before the runtime starts: relative path to UTF-8 content.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./-]*$",
+        "not": {
+          "pattern": "(^|/)\\.\\.(/|$)"
+        }
+      },
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "host": {
+      "$ref": "#/$defs/Host"
+    },
+    "connect": {
+      "description": "Connecting must fail with an error that matches `error`; the steps then run without a connection.",
+      "type": "object",
+      "properties": {
+        "error": {
+          "$ref": "#/$defs/Pattern"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "fake": {
+      "description": "The transcript of the fake runtime (transport `fake`).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FakeItem"
+      },
+      "minItems": 1
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1
+    }
+  },
+  "required": [
+    "format",
+    "name",
+    "category",
+    "title",
+    "spec",
+    "capabilities",
+    "transport",
+    "steps"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "transport": {
+            "const": "raw"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/RawStep"
+            }
+          },
+          "host": false,
+          "fake": false,
+          "connect": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transport": {
+            "const": "runtime"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/BindingStep"
+            }
+          },
+          "fake": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "transport": {
+            "const": "fake"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/BindingStep"
+            }
+          },
+          "runtime": false,
+          "files": false
+        },
+        "required": [
+          "fake"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "ScenarioName": {
+      "description": "Name of a scenario: the stem of its file name.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,79}$"
+    },
+    "Name": {
+      "description": "A protocol name (section 2.4).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+    },
+    "Category": {
+      "description": "What part of the suite a scenario belongs to. Each category the step 6 brief lists has at least one scenario.",
+      "enum": [
+        "results",
+        "signals",
+        "resolution",
+        "cancellation",
+        "recovery",
+        "permissions",
+        "host-extensions",
+        "malformed",
+        "unknown-types",
+        "payloads",
+        "version"
+      ]
+    },
+    "Capability": {
+      "description": "A protocol capability of version 1 (protocol section 3.3).",
+      "enum": [
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "input",
+        "checkpoint",
+        "signal",
+        "emit",
+        "children",
+        "verify",
+        "workspaces",
+        "budget"
+      ]
+    },
+    "Template": {
+      "description": "Any JSON value. Objects of exactly one member named `$var`, `$repeat` or `$from` are expanded before use (README: Templates)."
+    },
+    "Pattern": {
+      "description": "Any JSON value matched against an outcome: objects match subsets, arrays match element by element, objects of one member named `$any`, `$absent`, `$type`, `$contains`, `$exact`, `$len` or `$prefix` are matchers (README: Patterns); inside `$exact` objects must not have members the pattern does not list. Templates are expanded first."
+    },
+    "TimeoutMs": {
+      "description": "How long a waiting step waits before it fails. Absent means 10000.",
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 120000
+    },
+    "Save": {
+      "description": "Values to remember for later steps: variable name to JSON Pointer into the outcome of the step.",
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^(/.*)?$"
+      }
+    },
+    "Types": {
+      "description": "The exact list of the `type`s of the durable events of the outcome, in order.",
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "ErrorObject": {
+      "description": "A protocol error object (protocol section 4.1) that a host-served handler replies with.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "data": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "Reply": {
+      "description": "What a host-served tool or model does for one invocation: reply with a value (and evidence), reply with an error, or block until the runtime cancels the call. `progress` items are sent as stream items (`delta`) first.",
+      "type": "object",
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/Template",
+          "description": "The value of the reply. `$from` reads the invocation (README: Requests)."
+        },
+        "evidence": {
+          "description": "Evidence of a tool reply (protocol section 5.3).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/Name"
+              },
+              "passed": {
+                "type": "boolean"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "data": {}
+            },
+            "required": [
+              "name",
+              "passed"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorObject"
+        },
+        "progress": {
+          "description": "Stream items sent before the reply, in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Template"
+          }
+        },
+        "block": {
+          "description": "Never reply: wait until the call is cancelled (the runner then counts it as cancelled), at most until its deadline.",
+          "const": true
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "value"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        },
+        {
+          "required": [
+            "block"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "Replies": {
+      "description": "Replies in invocation order: the n-th invocation of this handler (counted over the whole scenario, across restarts of the runtime) gets item n; once the list is exhausted, every further invocation gets the last item.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/Reply"
+      }
+    },
+    "Tool": {
+      "description": "A tool the host serves: its specification (protocol section 5.2, the name is the key) and its replies.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string"
+        },
+        "input_schema": {
+          "type": "object"
+        },
+        "output_schema": {
+          "type": "object"
+        },
+        "effects": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "fs.read",
+              "fs.write",
+              "exec",
+              "net",
+              "model"
+            ]
+          },
+          "uniqueItems": true
+        },
+        "idempotent": {
+          "type": "boolean"
+        },
+        "isolation": {
+          "enum": [
+            "none",
+            "process",
+            "sandbox"
+          ]
+        },
+        "replies": {
+          "$ref": "#/$defs/Replies"
+        }
+      },
+      "required": [
+        "description",
+        "input_schema",
+        "effects",
+        "idempotent",
+        "replies"
+      ],
+      "additionalProperties": false
+    },
+    "Model": {
+      "description": "A model provider the host serves.",
+      "type": "object",
+      "properties": {
+        "replies": {
+          "$ref": "#/$defs/Replies"
+        }
+      },
+      "required": [
+        "replies"
+      ],
+      "additionalProperties": false
+    },
+    "Decision": {
+      "description": "What a host-served controller answers to one decide request. The request's `state.step` (0 when absent) selects the decision; the reply's state is `{\"step\": n + 1}` plus `state`.",
+      "type": "object",
+      "properties": {
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The decide request must match this (README: Requests). Otherwise the runner records a failure and replies with an `internal` error."
+        },
+        "state": {
+          "description": "Further members of the reply's state. Must not contain `step`.",
+          "type": "object",
+          "not": {
+            "required": [
+              "step"
+            ]
+          }
+        },
+        "action": {
+          "$ref": "#/$defs/Template",
+          "description": "The action of the reply (protocol section 6.4). `$from` reads the decide request."
+        },
+        "emit": {
+          "$ref": "#/$defs/Template",
+          "description": "The `emit` member of the reply (capability `emit`)."
+        },
+        "error": {
+          "$ref": "#/$defs/ErrorObject",
+          "description": "Reply with this error instead of a decision."
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "action"
+          ]
+        },
+        {
+          "required": [
+            "error"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    },
+    "Controller": {
+      "description": "A controller the host serves.",
+      "type": "object",
+      "properties": {
+        "decisions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/Decision"
+          }
+        }
+      },
+      "required": [
+        "decisions"
+      ],
+      "additionalProperties": false
+    },
+    "PolicyRule": {
+      "description": "A rule of a host-served policy. The first rule whose `when` matches the policy query decides; a rule without `when` matches every query.",
+      "type": "object",
+      "properties": {
+        "when": {
+          "$ref": "#/$defs/Pattern"
+        },
+        "decision": {
+          "enum": [
+            "allow",
+            "deny",
+            "defer"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "decision"
+      ],
+      "additionalProperties": false
+    },
+    "Policy": {
+      "description": "A policy the host serves. A query no rule matches is denied.",
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/PolicyRule"
+          }
+        }
+      },
+      "required": [
+        "rules"
+      ],
+      "additionalProperties": false
+    },
+    "Host": {
+      "description": "What the host offers and serves on its connection (protocol sections 8.2 and 8.12).",
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "description": "The capabilities the host offers in hello. Absent means all twelve of version 1.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "uniqueItems": true
+        },
+        "controllers": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Controller"
+          }
+        },
+        "tools": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Tool"
+          }
+        },
+        "models": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Model"
+          }
+        },
+        "policies": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Policy"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HelloStep": {
+      "description": "The runtime's answer to the binding's hello, and the negotiated capabilities.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "hello"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "StartStep": {
+      "description": "Start a run with a host-chosen run ID (protocol section 8.3).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "start"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "task": {
+          "type": "object"
+        },
+        "config": {
+          "type": "object"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "task",
+        "config"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "EventsStep": {
+      "description": "A bounded read of durable events (protocol section 8.4).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "events"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "types": {
+          "$ref": "#/$defs/Types"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "after"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "SubscribeStep": {
+      "description": "Subscribe after a cursor and collect events until the subscription ends, or until `count` durable events arrived, then close the subscription (protocol section 8.5).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "subscribe"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "after": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "types": {
+          "$ref": "#/$defs/Types"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "after"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "SignalStep": {
+      "description": "Send a signal (protocol section 8.6).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "signal"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "input": {
+          "$ref": "#/$defs/Template"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "input"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "ResolveStep": {
+      "description": "Resolve a pending request (protocol section 8.7). `response` is the wire form: `{decision, reason?, identity?}` or `{value, identity?}`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "resolve"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "request": {
+          "$ref": "#/$defs/Template"
+        },
+        "response": {
+          "$ref": "#/$defs/Template"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "request",
+        "response"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "CancelStep": {
+      "description": "Cancel a run (protocol section 8.8).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "cancel"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "ResumeStep": {
+      "description": "Resume a run (protocol section 8.9). With `retry_ms`, repeat while it fails with `conflict` and `data.reason` `run_owned`, for at most that long.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "resume"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "retry_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "ResultStep": {
+      "description": "Read the result (protocol section 8.10).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "result"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "wait_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "ArtifactStep": {
+      "description": "Read one chunk of an artifact (protocol section 8.11).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "artifact"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "ref": {
+          "$ref": "#/$defs/Template"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "ref"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "ReadArtifactStep": {
+      "description": "Read a whole artifact with the binding's own reader, which checks it against its descriptor.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "read_artifact"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "ref": {
+          "$ref": "#/$defs/Template"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op",
+        "run",
+        "ref"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "AwaitStep": {
+      "description": "Wait until the run has the status, or until a durable event that matches `event` exists. The outcome is the result, or the first matching event.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "await"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "run": {
+          "description": "The run ID.",
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "enum": [
+            "running",
+            "awaiting_approval",
+            "awaiting_input",
+            "completed",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "event": {
+          "$ref": "#/$defs/Pattern"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op",
+        "run"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      },
+      "oneOf": [
+        {
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "required": [
+            "event"
+          ]
+        }
+      ]
+    },
+    "CallsStep": {
+      "description": "Wait until what the host's handler has seen matches `expect`. The outcome is `{invoked, cancelled, requests}`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "calls"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "controller",
+            "tool",
+            "model",
+            "policy"
+          ]
+        },
+        "name": {
+          "$ref": "#/$defs/Name"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op",
+        "kind",
+        "name",
+        "expect"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
+    "RestartStep": {
+      "description": "Stop the runtime (`kill`: at once, as a crash would; `close`: by closing its input) and connect a new runtime process with the same arguments and the same host.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "restart"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "mode": {
+          "enum": [
+            "kill",
+            "close"
+          ]
+        }
+      },
+      "required": [
+        "op",
+        "mode"
+      ],
+      "additionalProperties": false
+    },
+    "FilesStep": {
+      "description": "Read files under the scenario's directory. The outcome maps every path named in `expect` to its content as text, or to null when it does not exist.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "files"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "expect": {
+          "description": "Path relative to the scenario directory to expected content, or null for a file that must not exist.",
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "required": [
+        "op",
+        "expect"
+      ],
+      "additionalProperties": false
+    },
+    "TranscriptStep": {
+      "description": "Wait until the fake runtime has played its transcript to the end.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "transcript"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "SendStep": {
+      "description": "Write one line to the runtime's input: `line` as it is, `message` serialized compactly, or the bytes of `base64`. A line feed is added unless `newline` is false.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "send"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "line": {
+          "type": "string"
+        },
+        "message": {
+          "$ref": "#/$defs/Template"
+        },
+        "base64": {
+          "type": "string",
+          "contentEncoding": "base64"
+        },
+        "newline": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "line"
+          ]
+        },
+        {
+          "required": [
+            "message"
+          ]
+        },
+        {
+          "required": [
+            "base64"
+          ]
+        }
+      ]
+    },
+    "ReceiveStep": {
+      "description": "Take the first message the runtime wrote (or writes within the timeout) that matches `match` (any message when absent); it must match `expect`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "receive"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "match": {
+          "$ref": "#/$defs/Pattern"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "error"
+        ]
+      }
+    },
+    "CloseInputStep": {
+      "description": "Close the runtime's input (end of input).",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "close_input"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "ClosedStep": {
+      "description": "The runtime must end its output and exit (with `exit_code` when given), and every message it wrote must have been taken by a `receive`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "closed"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "RawRestartStep": {
+      "description": "Make sure the runtime process has exited (closing its input) and start a new one with the same arguments.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "restart"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false
+    },
+    "BindingStep": {
+      "description": "A step of a scenario whose transport is `runtime` or `fake`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/HelloStep"
+        },
+        {
+          "$ref": "#/$defs/StartStep"
+        },
+        {
+          "$ref": "#/$defs/EventsStep"
+        },
+        {
+          "$ref": "#/$defs/SubscribeStep"
+        },
+        {
+          "$ref": "#/$defs/SignalStep"
+        },
+        {
+          "$ref": "#/$defs/ResolveStep"
+        },
+        {
+          "$ref": "#/$defs/CancelStep"
+        },
+        {
+          "$ref": "#/$defs/ResumeStep"
+        },
+        {
+          "$ref": "#/$defs/ResultStep"
+        },
+        {
+          "$ref": "#/$defs/ArtifactStep"
+        },
+        {
+          "$ref": "#/$defs/ReadArtifactStep"
+        },
+        {
+          "$ref": "#/$defs/AwaitStep"
+        },
+        {
+          "$ref": "#/$defs/CallsStep"
+        },
+        {
+          "$ref": "#/$defs/RestartStep"
+        },
+        {
+          "$ref": "#/$defs/FilesStep"
+        },
+        {
+          "$ref": "#/$defs/TranscriptStep"
+        }
+      ]
+    },
+    "RawStep": {
+      "description": "A step of a scenario whose transport is `raw`.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SendStep"
+        },
+        {
+          "$ref": "#/$defs/ReceiveStep"
+        },
+        {
+          "$ref": "#/$defs/CloseInputStep"
+        },
+        {
+          "$ref": "#/$defs/ClosedStep"
+        },
+        {
+          "$ref": "#/$defs/RawRestartStep"
+        }
+      ]
+    },
+    "FakeItem": {
+      "description": "One item of a fake runtime's transcript: `recv` takes the first message from the binding, received earlier or now, that matches (messages that match no `recv` yet are kept for later ones); `send` writes a message (`$from` reads the message the last `recv` took); `send_line` writes a line as it is.",
+      "type": "object",
+      "properties": {
+        "recv": {
+          "$ref": "#/$defs/Pattern"
+        },
+        "send": {
+          "$ref": "#/$defs/Template"
+        },
+        "send_line": {
+          "type": "string"
+        },
+        "note": {
+          "type": "string"
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "recv"
+          ]
+        },
+        {
+          "required": [
+            "send"
+          ]
+        },
+        {
+          "required": [
+            "send_line"
+          ]
+        }
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "coding", "runtime"]
+members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "adapters/mcp", "coding", "runtime"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,7 @@ reins-core = { path = "core", version = "0.1.0" }
 reins-models = { path = "adapters/models", version = "0.1.0" }
 reins-tools = { path = "adapters/tools", version = "0.1.0" }
 reins-sqlite = { path = "adapters/sqlite", version = "0.1.0" }
+reins-mcp = { path = "adapters/mcp", version = "0.1.0" }
 # Without its default feature `tools`: the facade turns it on with its own `tools` feature, so
 # `features = ["core", "coding"]` gives the loop without the repository tools.
 reins-coding = { path = "coding", version = "0.1.0", default-features = false }
@@ -91,6 +92,10 @@ coding = ["dep:reins-coding"]
 # and needs Rust 1.89; the engine runs without it on `MemoryStore` or on an application's own
 # store.
 sqlite = ["dep:reins-sqlite"]
+# An MCP client over stdio: the tools of Model Context Protocol servers as reins tools
+# (`mcp.<server>.<tool>`), with effects taken from configuration. Not a default feature: it starts
+# the server programs its configuration names, and most applications do not use MCP.
+mcp = ["dep:reins-mcp"]
 
 [dependencies]
 reins-protocol = { workspace = true, optional = true }
@@ -99,6 +104,7 @@ reins-models = { workspace = true, optional = true }
 reins-tools = { workspace = true, optional = true }
 reins-coding = { workspace = true, optional = true }
 reins-sqlite = { workspace = true, optional = true }
+reins-mcp = { workspace = true, optional = true }
 
 [lints]
 workspace = true

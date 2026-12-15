@@ -1,0 +1,337 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "payloads-large-output",
+  "category": "payloads",
+  "title": "Payloads over 64 KiB travel as artifacts and read back byte for byte",
+  "description": "A tool returns 1.1 MB of multi-byte text and the controller passes it on as tool arguments. The controller receives both inline, but the events carry value_ref and args_ref to json artifacts instead of the payload. Reading an artifact in chunks never splits a UTF-8 sequence in a utf8 chunk, a chunk that starts inside a character comes as base64, and the joined chunks have the descriptor's size and digest.",
+  "spec": [
+    "5.4",
+    "8.11",
+    "8.14"
+  ],
+  "capabilities": [
+    "tool",
+    "finish"
+  ],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "bulk": {
+        "decisions": [
+          {
+            "action": {
+              "type": "tool",
+              "name": "dump",
+              "args": {
+                "units": 110000
+              }
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "dump",
+                "value": {
+                  "text": {
+                    "$len": 440000
+                  }
+                }
+              }
+            },
+            "action": {
+              "type": "tool",
+              "name": "take",
+              "args": {
+                "blob": {
+                  "$from": "/event/value/text"
+                }
+              }
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "take",
+                "value": {
+                  "$exact": {
+                    "received": true
+                  }
+                }
+              }
+            },
+            "action": {
+              "type": "finish",
+              "output": {
+                "ok": true
+              }
+            }
+          }
+        ]
+      }
+    },
+    "tools": {
+      "dump": {
+        "description": "Return a large text.",
+        "input_schema": {
+          "type": "object"
+        },
+        "effects": [],
+        "idempotent": true,
+        "replies": [
+          {
+            "value": {
+              "text": {
+                "$repeat": [
+                  "é€😀x",
+                  110000
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "take": {
+        "description": "Accept a large argument.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "blob": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "blob"
+          ]
+        },
+        "effects": [],
+        "idempotent": true,
+        "replies": [
+          {
+            "value": {
+              "received": true
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "bulk",
+      "task": {
+        "input": {}
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "host",
+          "name": "bulk"
+        },
+        "tools": [
+          "dump",
+          "take"
+        ],
+        "policy": {
+          "default": "allow"
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "bulk",
+      "status": "completed",
+      "timeout_ms": 30000,
+      "expect": {
+        "output": {
+          "$exact": {
+            "ok": true
+          }
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "bulk",
+      "event": {
+        "type": "tool.completed",
+        "tool": "dump"
+      },
+      "expect": {
+        "value": {
+          "$absent": true
+        },
+        "value_ref": {
+          "$type": "string"
+        }
+      },
+      "save": {
+        "value_ref": "/value_ref"
+      }
+    },
+    {
+      "op": "await",
+      "run": "bulk",
+      "event": {
+        "type": "tool.started",
+        "tool": "take"
+      },
+      "expect": {
+        "args": {
+          "$absent": true
+        },
+        "args_ref": {
+          "$type": "string"
+        }
+      },
+      "save": {
+        "args_ref": "/args_ref"
+      }
+    },
+    {
+      "op": "read_artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "expect": {
+        "artifact": {
+          "ref": {
+            "$var": "value_ref"
+          },
+          "kind": "json",
+          "bytes": {
+            "$type": "integer"
+          },
+          "digest": {
+            "$prefix": "sha256:"
+          }
+        },
+        "json": {
+          "$exact": {
+            "text": {
+              "$repeat": [
+                "é€😀x",
+                110000
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "op": "read_artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "args_ref"
+      },
+      "expect": {
+        "artifact": {
+          "kind": "json"
+        },
+        "json": {
+          "$exact": {
+            "blob": {
+              "$repeat": [
+                "é€😀x",
+                110000
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "offset": 0,
+      "limit": 0,
+      "note": "limit 0 returns the descriptor only.",
+      "expect": {
+        "offset": 0,
+        "next": 0,
+        "content": "",
+        "artifact": {
+          "kind": "json"
+        }
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "offset": 0,
+      "limit": 10,
+      "note": "The tenth byte is the first of é: the chunk stops before it.",
+      "expect": {
+        "$exact": {
+          "artifact": {
+            "$any": true
+          },
+          "offset": 0,
+          "next": 9,
+          "eof": false,
+          "encoding": "utf8",
+          "content": "{\"text\":\""
+        }
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "offset": 9,
+      "limit": 1,
+      "note": "At least one whole character when limit is greater than 0.",
+      "expect": {
+        "offset": 9,
+        "next": 11,
+        "encoding": "utf8",
+        "content": "é"
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "offset": 10,
+      "limit": 4,
+      "note": "A chunk that starts inside é is not valid UTF-8: it comes as base64, never with replaced bytes.",
+      "expect": {
+        "offset": 10,
+        "encoding": "base64"
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": {
+        "$var": "value_ref"
+      },
+      "offset": 99999999,
+      "error": {
+        "code": "invalid_message"
+      }
+    },
+    {
+      "op": "artifact",
+      "run": "bulk",
+      "ref": "art_404",
+      "error": {
+        "code": "not_found"
+      }
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "version-hello-out-of-range",
+  "category": "version",
+  "title": "A hello reply that chooses a version outside the offered range fails the connection",
+  "description": "The binding offers version 1 only. A fake runtime answers hello, framed with v 1, choosing protocol 2. A host must not go on with a version it does not speak: connecting fails with an error.",
+  "spec": ["3.2", "8.2"],
+  "capabilities": [],
+  "transport": "fake",
+  "expected_failure": {
+    "reason": "The Go binding's handshake (bindings/go/conn.go) accepts the protocol version a hello reply chooses without checking it against the range it offered, and connects.",
+    "runners": ["go"]
+  },
+  "connect": {"error": {"code": {"$type": "string"}}},
+  "fake": [
+    {"recv": {"v": 1, "op": "hello"}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 2, "runtime": {"name": "fake-runtime", "version": "2"}, "capabilities": ["model", "tool", "finish", "fail"]}}}
+  ],
+  "steps": [{"op": "transcript"}]
+}

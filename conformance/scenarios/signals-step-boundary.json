@@ -1,0 +1,97 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "signals-step-boundary",
+  "category": "signals",
+  "title": "Signals are queued and delivered at the next step boundary",
+  "description": "Signals sent while the run waits for input are recorded at once but neither wake the run nor reach the controller; they travel, oldest first, in the next decide request, and are recorded as delivered when that decision is accepted. A run in a final state refuses signals.",
+  "spec": ["8.6", "10.6", "6.1"],
+  "capabilities": ["input", "signal", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "steer": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}, "signals": {"$absent": true}}, "action": {"type": "input", "prompt": "Proceed?"}},
+          {
+            "expect": {
+              "event": {"type": "input", "value": {"$exact": {"go": true}}},
+              "signals": [
+                {"id": {"$type": "string"}, "input": {"$exact": {"note": "first"}}},
+                {"id": {"$type": "string"}, "input": {"$exact": ["second", 2]}}
+              ]
+            },
+            "action": {"type": "finish", "output": {"signals": {"$from": "/signals"}}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "steer",
+      "task": {"input": {"task": "wait for the host"}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "steer"}}
+    },
+    {"op": "await", "run": "steer", "status": "awaiting_input", "save": {"input_request": "/pending/0/id"}},
+    {
+      "op": "signal",
+      "run": "steer",
+      "input": {"note": "first"},
+      "expect": {"signal": {"$type": "string"}, "seq": 5},
+      "save": {"first": "/signal"}
+    },
+    {
+      "op": "signal",
+      "run": "steer",
+      "input": ["second", 2],
+      "expect": {"signal": {"$type": "string"}, "seq": 6},
+      "save": {"second": "/signal"}
+    },
+    {
+      "op": "result",
+      "run": "steer",
+      "note": "A signal does not wake a run that waits for input.",
+      "expect": {"status": "awaiting_input", "pending": [{"kind": "input", "id": {"$var": "input_request"}, "prompt": "Proceed?"}]}
+    },
+    {"op": "calls", "kind": "controller", "name": "steer", "expect": {"invoked": 1}},
+    {
+      "op": "events",
+      "run": "steer",
+      "after": 4,
+      "types": ["signal.accepted", "signal.accepted"],
+      "note": "Events never contain signal content.",
+      "expect": {"events": [{"signal": {"$var": "first"}, "input": {"$absent": true}}, {"signal": {"$var": "second"}, "input": {"$absent": true}}]}
+    },
+    {"op": "resolve", "run": "steer", "request": {"$var": "input_request"}, "response": {"value": {"go": true}}},
+    {
+      "op": "await",
+      "run": "steer",
+      "status": "completed",
+      "expect": {
+        "output": {
+          "signals": [
+            {"id": {"$var": "first"}, "input": {"$exact": {"note": "first"}}},
+            {"id": {"$var": "second"}, "input": {"$exact": ["second", 2]}}
+          ]
+        }
+      }
+    },
+    {
+      "op": "events",
+      "run": "steer",
+      "after": 6,
+      "types": ["input.resolved", "run.status", "step.decided", "signal.delivered", "signal.delivered", "run.completed"],
+      "expect": {"events": [{}, {"status": "running"}, {"seq": 9}, {"signal": {"$var": "first"}, "revision": {"$type": "integer"}}, {"signal": {"$var": "second"}}, {}]}
+    },
+    {"op": "calls", "kind": "controller", "name": "steer", "expect": {"invoked": 2}},
+    {
+      "op": "signal",
+      "run": "steer",
+      "input": "too late",
+      "error": {"code": "conflict", "data": {"reason": "run_final", "status": "completed"}}
+    },
+    {"op": "signal", "run": "nobody", "input": {}, "error": {"code": "not_found"}}
+  ]
+}

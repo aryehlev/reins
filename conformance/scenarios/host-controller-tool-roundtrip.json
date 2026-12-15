@@ -1,0 +1,128 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-controller-tool-roundtrip",
+  "category": "host-extensions",
+  "title": "A controller, a model, a tool and a policy served by the host on its own connection",
+  "description": "The runtime sends decide requests to the host's controller (input, state, event, budget), invoke requests to its model and tool with stream items that become model.delta and tool.progress events, and a policy query; emit items become custom events; tool evidence is bound and reported.",
+  "spec": ["8.12", "6.1", "6.3", "6.4", "7.3", "7.8", "10.9"],
+  "capabilities": ["model", "tool", "finish", "input", "emit", "budget"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "loop": {
+        "decisions": [
+          {
+            "expect": {
+              "id": {"$prefix": "words/"},
+              "run": "words",
+              "input": {"$exact": {"task": "count words", "text": "a b c"}},
+              "state": {"$exact": {}},
+              "event": {"$exact": {"type": "start"}},
+              "budget": {"steps": 10}
+            },
+            "action": {"type": "input", "prompt": "Wait a moment.", "deadline_ms": 1500},
+            "state": {"phase": "waiting"}
+          },
+          {
+            "expect": {"state": {"$exact": {"step": 1, "phase": "waiting"}}, "event": {"type": "input", "error": {"code": "request_expired"}}, "budget": {"steps": 9}},
+            "action": {"type": "model", "name": "coder", "args": {"prompt": {"$from": "/input/text"}}},
+            "emit": [{"name": "phase", "data": {"phase": "thinking"}}],
+            "state": {"phase": "model"}
+          },
+          {
+            "expect": {"state": {"phase": "model"}, "event": {"$exact": {"type": "model", "name": "coder", "value": {"count": 3}}}},
+            "action": {"type": "tool", "name": "count", "args": {"text": {"$from": "/input/text"}}},
+            "emit": [{"name": "phase", "data": {"phase": "checking", "claimed": {"$from": "/event/value/count"}}}, {"name": "checked"}]
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "count",
+                "value": {"$exact": {"words": 3}},
+                "evidence": [{"name": "count", "passed": true, "summary": "3 words", "tool": "count", "call": {"$type": "string"}, "effect": {"$prefix": "words/"}}]
+              }
+            },
+            "action": {"type": "finish", "output": {"words": {"$from": "/event/value/words"}}}
+          }
+        ]
+      }
+    },
+    "models": {
+      "counter": {"replies": [{"progress": [{"text": "1 "}, {"text": "2 "}, {"text": "3"}], "value": {"count": 3}}]}
+    },
+    "tools": {
+      "count": {
+        "description": "Count the words of a text.",
+        "input_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+        "output_schema": {"type": "object", "properties": {"words": {"type": "integer"}}, "required": ["words"]},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"progress": [{"counted": 1}, {"counted": 3}], "value": {"words": 3}, "evidence": [{"name": "count", "passed": true, "summary": "3 words"}]}]
+      }
+    },
+    "policies": {
+      "open": {"rules": [{"when": {"tool": "count"}, "decision": "allow", "reason": "counting is harmless"}]}
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"negotiated": {"$contains": "emit"}}},
+    {
+      "op": "start",
+      "run": "words",
+      "task": {"input": {"task": "count words", "text": "a b c"}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "loop"},
+        "models": {"coder": {"provider": "counter", "model": "tiny"}},
+        "tools": ["count"],
+        "policy": {"kind": "host", "name": "open"},
+        "budget": {"max_steps": 10}
+      }
+    },
+    {
+      "op": "subscribe",
+      "run": "words",
+      "after": 0,
+      "timeout_ms": 15000,
+      "note": "The input request expires 1.5 s after it was made, so the model and tool calls happen while the subscription is live. Model deltas are checked by results-subscribe-end.",
+      "expect": {
+        "ended": true,
+        "ephemeral": {"$contains": {"type": "tool.progress", "ephemeral": true, "tool": "count", "call": {"$type": "string"}, "delta": {"$type": "object"}}}
+      }
+    },
+    {
+      "op": "events",
+      "run": "words",
+      "after": 0,
+      "types": [
+        "run.started", "step.decided", "input.requested", "run.status", "input.expired", "run.status",
+        "step.decided", "custom", "model.started", "model.completed",
+        "step.decided", "custom", "custom", "policy.decided", "tool.started", "tool.completed", "evidence.recorded",
+        "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {}, {}, {}, {}, {}, {},
+          {}, {"name": "phase", "data": {"$exact": {"phase": "thinking"}}}, {"name": "coder"}, {"name": "coder", "value": {"$exact": {"count": 3}}},
+          {}, {"name": "phase", "data": {"$exact": {"phase": "checking", "claimed": 3}}}, {"name": "checked", "data": {"$absent": true}},
+          {"tool": "count", "decision": "allow", "reason": "counting is harmless"},
+          {"tool": "count", "args": {"$exact": {"text": "a b c"}}},
+          {"tool": "count", "value": {"$exact": {"words": 3}}},
+          {"evidence": {"name": "count", "passed": true, "tool": "count"}},
+          {}, {"output": {"$exact": {"words": 3}}}
+        ]
+      }
+    },
+    {
+      "op": "result",
+      "run": "words",
+      "expect": {"status": "completed", "output": {"$exact": {"words": 3}}, "evidence": [{"name": "count", "passed": true, "summary": "3 words", "tool": "count"}], "usage": {"steps": 4}}
+    },
+    {"op": "calls", "kind": "controller", "name": "loop", "expect": {"invoked": 4}},
+    {"op": "calls", "kind": "model", "name": "counter", "expect": {"invoked": 1, "requests": [{"args": {"$exact": {"prompt": "a b c"}}}]}},
+    {"op": "calls", "kind": "tool", "name": "count", "expect": {"invoked": 1, "requests": [{"args": {"$exact": {"text": "a b c"}}}]}},
+    {"op": "calls", "kind": "policy", "name": "open", "expect": {"invoked": 1, "requests": [{"tool": "count", "args": {"$exact": {"text": "a b c"}}, "effects": []}]}}
+  ]
+}

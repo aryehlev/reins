@@ -1,0 +1,41 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "cancel-model-call",
+  "category": "cancellation",
+  "title": "Cancel a run during a model call",
+  "description": "cancel takes effect when accepted: the run is cancelled durably, the model call in flight is sent a cancel notification, no further decide request is sent, and run.cancelled is the last event, with the reason.",
+  "spec": ["8.8", "10.7", "8.12"],
+  "capabilities": ["model"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "think": {"decisions": [{"action": {"type": "model", "name": "coder", "args": {"prompt": "think for a long time"}}}]}
+    },
+    "models": {
+      "slow": {"replies": [{"progress": [{"text": "hmm"}], "block": true}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "think",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "think"}, "models": {"coder": {"provider": "slow"}}}
+    },
+    {"op": "await", "run": "think", "event": {"type": "model.started"}},
+    {"op": "calls", "kind": "model", "name": "slow", "expect": {"invoked": 1, "cancelled": 0}},
+    {"op": "cancel", "run": "think", "reason": "the user pressed stop", "expect": {"$exact": {"run": "think", "status": "cancelled", "seq": 4}}},
+    {"op": "calls", "kind": "model", "name": "slow", "expect": {"invoked": 1, "cancelled": 1}},
+    {"op": "result", "run": "think", "expect": {"status": "cancelled", "output": {"$absent": true}, "error": {"$absent": true}, "pending": []}},
+    {
+      "op": "events",
+      "run": "think",
+      "after": 0,
+      "types": ["run.started", "step.decided", "model.started", "run.cancelled"],
+      "expect": {"events": [{}, {}, {"name": "coder"}, {"reason": "the user pressed stop", "usage": {"steps": 1}}], "done": true}
+    },
+    {"op": "cancel", "run": "think", "note": "cancel is idempotent.", "expect": {"status": "cancelled"}},
+    {"op": "calls", "kind": "controller", "name": "think", "expect": {"invoked": 1}}
+  ]
+}

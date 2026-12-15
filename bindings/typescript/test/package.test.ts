@@ -1,0 +1,177 @@
+// The package as a consumer gets it: dist/ built with tsc (ESM and declarations), imported
+// through node_modules by its name and subpath exports ("reins", "reins/worker", "reins/tools",
+// "reins/coding"), type-checked by a consumer's tsc, and a worker written against dist that
+// answers hello.
+
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+
+import { packageDir } from "./paths.ts";
+
+const tsc = join(packageDir, "node_modules", "typescript", "bin", "tsc");
+const consumer = mkdtempSync(join(tmpdir(), "reins-ts-consumer-"));
+
+describe("the built package", () => {
+  before(() => {
+    execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json"], { cwd: packageDir, stdio: ["ignore", "pipe", "pipe"] });
+    mkdirSync(join(consumer, "node_modules", "@types"), { recursive: true });
+    symlinkSync(packageDir, join(consumer, "node_modules", "reins"), "dir");
+    symlinkSync(join(packageDir, "node_modules", "@types", "node"), join(consumer, "node_modules", "@types", "node"), "dir");
+    writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", private: true, type: "module" }));
+  });
+  after(() => rmSync(consumer, { recursive: true, force: true }));
+
+  test("dist holds JavaScript and declarations for every export, with no TypeScript sources", () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")) as {
+      exports: Record<string, { types: string; default: string } | string>;
+      dependencies?: unknown;
+      files: string[];
+    };
+    assert.equal(manifest.dependencies, undefined, "the package has no runtime dependencies");
+    assert.deepEqual(manifest.files, ["dist", "README.md"]);
+    for (const [path, target] of Object.entries(manifest.exports)) {
+      if (typeof target === "string") continue;
+      assert.ok(existsSync(join(packageDir, target.types)), `${path}: ${target.types}`);
+      assert.ok(existsSync(join(packageDir, target.default)), `${path}: ${target.default}`);
+    }
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+        entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name).slice(packageDir.length + 1)],
+      );
+    const files = walk(join(packageDir, "dist"));
+    assert.deepEqual(
+      files.filter((file) => !file.endsWith(".js") && !file.endsWith(".d.ts")),
+      [],
+    );
+    for (const file of files.filter((name) => name.endsWith(".js"))) {
+      const text = readFileSync(join(packageDir, file), "utf8");
+      assert.doesNotMatch(text, /from "\.{1,2}\/[^"]*\.ts"/, `${file} imports a .ts file`);
+    }
+  });
+
+  test("npm pack holds dist, the README and package.json, and nothing else", () => {
+    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+    const output = execFileSync(npm, ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: packageDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const files = (JSON.parse(output) as { files: { path: string }[] }[])[0]!.files.map((file) => file.path);
+    for (const needed of ["README.md", "package.json", "dist/index.js", "dist/index.d.ts", "dist/worker.js", "dist/worker.d.ts", "dist/tools.js", "dist/coding.js"]) {
+      assert.ok(files.includes(needed), `${needed} is not packed: ${files.join(" ")}`);
+    }
+    assert.deepEqual(
+      files.filter((file) => !file.startsWith("dist/") && file !== "README.md" && file !== "package.json"),
+      [],
+    );
+  });
+
+  test("a consumer imports the package by name and its subpath exports", () => {
+    writeFileSync(
+      join(consumer, "imports.mjs"),
+      `import * as reins from "reins";
+import { serve } from "reins/worker";
+import * as tools from "reins/tools";
+import * as coding from "reins/coding";
+const agent = new reins.Agent({ tools: tools.editing(), loop: coding.repair({ maxRepairs: 1 }), verify: coding.requireEvidence("tests") });
+console.log(JSON.stringify({
+  serve: typeof serve,
+  client: typeof reins.Client.connect,
+  script: typeof reins.script,
+  error: new reins.ReinsError("not_found", "x").code,
+  codes: reins.Code.NotFound,
+  config: agent.runConfig(),
+}));
+`,
+    );
+    const output = execFileSync(process.execPath, ["imports.mjs"], { cwd: consumer, encoding: "utf8" });
+    const value = JSON.parse(output) as Record<string, unknown>;
+    assert.equal(value["serve"], "function");
+    assert.equal(value["client"], "function");
+    assert.equal(value["script"], "function");
+    assert.equal(value["error"], "not_found");
+    assert.equal(value["codes"], "not_found");
+    assert.deepEqual((value["config"] as { controller: unknown }).controller, {
+      kind: "builtin",
+      name: "coding.repair",
+      options: { max_repairs: 1, checks: ["tests"] },
+    });
+  });
+
+  test("a consumer's tsc type-checks against the declarations", () => {
+    writeFileSync(
+      join(consumer, "consumer.ts"),
+      `import { Agent, type ChatOutput, type ModelCall, ReinsError, script, servedModel, staticPolicy, tool } from "reins";
+import { serve, type ServeOptions } from "reins/worker";
+import * as tools from "reins/tools";
+import * as coding from "reins/coding";
+
+const lint = tool({ name: "lint", description: "Lint.", effects: ["fs.read"] }, async (call) => ({ value: { run: call.run } }));
+const controller = script(async (ctx) => {
+  const reply = await ctx.model("coder", { messages: [] });
+  const linted = await ctx.tool("lint", {});
+  if (linted.evidence === null) return ctx.blocked("no evidence", { reply });
+  return ctx.success({ linted: linted.value });
+});
+const model = (call: ModelCall): ChatOutput => ({ text: call.role, tool_calls: [], stop: "end", usage: { input_tokens: 0, output_tokens: 0 } });
+export const agent: Agent = new Agent({
+  model: servedModel("local", model),
+  tools: tools.combine(tools.readOnly(), tools.host(lint)),
+  loop: coding.review({ maxCorrections: 1 }),
+  policy: staticPolicy("allow"),
+});
+export const options: ServeOptions = { controllers: { controller }, tools: [lint], graceMs: 10 };
+export const started: (options?: ServeOptions) => Promise<boolean> = serve;
+export const code: string = new ReinsError("x_mine", "m").code;
+`,
+    );
+    writeFileSync(
+      join(consumer, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          target: "es2023",
+          lib: ["es2024", "esnext.disposable"],
+          module: "nodenext",
+          moduleResolution: "nodenext",
+          types: ["node"],
+          strict: true,
+          noEmit: true,
+          skipLibCheck: false,
+        },
+        files: ["consumer.ts"],
+      }),
+    );
+    const result = spawnSync(process.execPath, [tsc, "-p", "tsconfig.json"], { cwd: consumer, encoding: "utf8" });
+    assert.equal(result.status, 0, `tsc failed:\n${result.stdout}${result.stderr}`);
+  });
+
+  test("a worker written against dist answers hello and exits at the end of its input", () => {
+    writeFileSync(
+      join(consumer, "worker.mjs"),
+      `import { tool } from "reins";
+import { serve } from "reins/worker";
+const ping = tool({ name: "ping", description: "Pong.", effects: [] }, () => ({ value: "pong" }));
+await serve({ tools: [ping], name: "dist-worker" });
+`,
+    );
+    const input =
+      JSON.stringify({ v: 1, op: "hello", id: "hello", protocol: { min: 1, max: 1 }, runtime: { name: "t", version: "0" }, capabilities: [] }) +
+      "\n" +
+      JSON.stringify({ v: 1, op: "invoke", id: "c1", capability: "tool:ping", run: "r", args: {}, deadline_ms: 1000 }) +
+      "\n";
+    const result = spawnSync(process.execPath, ["worker.mjs"], { cwd: consumer, input, encoding: "utf8", timeout: 20_000 });
+    assert.equal(result.status, 0, result.stderr);
+    const lines = result.stdout.trimEnd().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.deepEqual(lines[0], {
+      v: 1,
+      id: "hello",
+      result: {
+        protocol: 1,
+        worker: { name: "dist-worker", version: "0.1.0" },
+        capabilities: ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "children", "verify", "workspaces", "budget"],
+        provides: { tools: [{ name: "ping", description: "Pong.", input_schema: { type: "object" }, effects: [], idempotent: false }] },
+      },
+    });
+    assert.deepEqual(lines[1], { v: 1, id: "c1", value: "pong" });
+  });
+});

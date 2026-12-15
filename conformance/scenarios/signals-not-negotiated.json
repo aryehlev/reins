@@ -1,0 +1,30 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "signals-not-negotiated",
+  "category": "signals",
+  "title": "A signal to a run whose controller did not negotiate signal is refused",
+  "description": "Capabilities are negotiated per connection. A host that does not offer signal serves a controller that never receives signals, so signal fails with unsupported_capability and nothing is recorded.",
+  "spec": ["8.2", "8.6"],
+  "capabilities": ["input"],
+  "transport": "runtime",
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "input"],
+    "controllers": {
+      "plain": {"decisions": [{"action": {"type": "input", "prompt": "Wait."}}]}
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "signal"}, "negotiated": {"$exact": ["model", "tool", "finish", "fail", "input"]}}},
+    {
+      "op": "start",
+      "run": "plain",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "plain"}}
+    },
+    {"op": "await", "run": "plain", "status": "awaiting_input"},
+    {"op": "signal", "run": "plain", "input": {"note": "ignored"}, "error": {"code": "unsupported_capability"}},
+    {"op": "events", "run": "plain", "after": 0, "types": ["run.started", "step.decided", "input.requested", "run.status"]},
+    {"op": "cancel", "run": "plain", "expect": {"status": "cancelled"}}
+  ]
+}

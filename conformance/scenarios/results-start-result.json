@@ -1,0 +1,74 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "results-start-result",
+  "category": "results",
+  "title": "Start a run and read its structured result, with no interactive I/O",
+  "description": "The plan's week-1 exit test: a host starts a task and receives a structured result. The built-in one-pass controller asks a model the host serves once and finishes with its answer.",
+  "spec": ["3.2", "8.2", "8.3", "8.10", "8.12"],
+  "capabilities": ["model", "finish"],
+  "transport": "runtime",
+  "host": {
+    "models": {
+      "scripted": {
+        "replies": [{"value": {"patch": "--- a/shout.py\n+++ b/shout.py\n"}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "hello",
+      "expect": {
+        "protocol": 1,
+        "runtime": {"name": "reins", "version": {"$type": "string"}},
+        "capabilities": {"$contains": "model"},
+        "negotiated": {"$contains": "finish"}
+      }
+    },
+    {
+      "op": "start",
+      "run": "one",
+      "task": {"input": {"task": "Return an empty string if the input is empty."}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "one-pass"},
+        "models": {"coder": {"provider": "scripted"}}
+      },
+      "expect": {"$exact": {"run": "one", "status": "running", "seq": 1}}
+    },
+    {
+      "op": "result",
+      "run": "one",
+      "wait_ms": 10000,
+      "expect": {
+        "run": "one",
+        "status": "completed",
+        "output": {"$exact": {"patch": "--- a/shout.py\n+++ b/shout.py\n"}},
+        "diffs": [],
+        "evidence": [],
+        "pending": [],
+        "error": {"$absent": true},
+        "usage": {"steps": 2, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "elapsed_ms": {"$type": "integer"}}
+      }
+    },
+    {
+      "op": "calls",
+      "kind": "model",
+      "name": "scripted",
+      "expect": {"invoked": 1, "cancelled": 0, "requests": [{"args": {"$exact": {"task": "Return an empty string if the input is empty."}}}]}
+    },
+    {
+      "op": "start",
+      "run": "one",
+      "task": {"input": {"task": "again"}},
+      "config": {"version": 1, "controller": {"kind": "builtin", "name": "one-pass"}, "models": {"coder": {"provider": "scripted"}}},
+      "note": "A host that lost the reply of start sends it again: the run exists, nothing starts twice.",
+      "error": {"code": "conflict", "data": {"reason": "run_exists"}}
+    },
+    {
+      "op": "result",
+      "run": "nobody",
+      "error": {"code": "not_found"}
+    }
+  ]
+}

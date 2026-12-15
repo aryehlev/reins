@@ -29,6 +29,8 @@ reins-tools = { workspace = true }
 reins-coding = { workspace = true, features = ["tools"] }
 # The durable store of `--store sqlite:<path>`.
 reins-sqlite = { workspace = true }
+# The MCP servers of `mcp.servers`, whose tools runs use as `mcp.<server>.<tool>`.
+reins-mcp = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

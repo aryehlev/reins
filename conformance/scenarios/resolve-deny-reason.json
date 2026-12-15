@@ -1,0 +1,61 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "resolve-deny-reason",
+  "category": "resolution",
+  "title": "A denial with a reason and an identity",
+  "description": "The reason and the identity the host gives are recorded in approval.resolved; the controller still receives denied from the host and the tool never runs.",
+  "spec": ["8.7", "10.4"],
+  "capabilities": ["tool", "fail"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "rm -rf"}}},
+          {
+            "expect": {"event": {"type": "tool", "error": {"code": "denied", "data": {"source": "host"}}}},
+            "action": {"type": "fail", "error": {"code": "blocked", "message": "the host refused the only plan"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "act",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}}
+    },
+    {"op": "await", "run": "act", "status": "awaiting_approval", "save": {"request": "/pending/0/id"}},
+    {
+      "op": "resolve",
+      "run": "act",
+      "request": {"$var": "request"},
+      "response": {"decision": "deny", "reason": "Destructive commands need a ticket. ✋", "identity": "reviewer:42"}
+    },
+    {
+      "op": "await",
+      "run": "act",
+      "status": "failed",
+      "expect": {"error": {"code": "blocked", "message": "the host refused the only plan"}, "output": {"$absent": true}}
+    },
+    {
+      "op": "await",
+      "run": "act",
+      "event": {"type": "approval.resolved"},
+      "expect": {"id": {"$var": "request"}, "decision": "deny", "reason": "Destructive commands need a ticket. ✋", "identity": "reviewer:42", "tool": "note"}
+    },
+    {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 0}}
+  ]
+}

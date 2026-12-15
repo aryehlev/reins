@@ -1,0 +1,98 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-handler-errors",
+  "category": "host-extensions",
+  "title": "Errors from host-served tools, models and controllers",
+  "description": "A tool's x_ code passes through unchanged; a reserved code a tool may not use becomes tool_failed with the original in data.cause; a model's reserved code becomes model_failed; output and input schemas are enforced; a tool the run does not have is not_found; an error reply from the controller fails the run with controller_failed and the error in data.cause.",
+  "spec": ["4.4", "6.2", "6.5", "7.3", "8.12"],
+  "capabilities": ["model", "tool"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "errs": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "flaky", "args": {"attempt": 1}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "flaky", "error": {"$exact": {"code": "x_rate_limited", "message": "slow down", "retryable": true, "data": {"retry_after_ms": 50}}}}},
+            "action": {"type": "tool", "name": "flaky", "args": {"attempt": 2}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "flaky", "error": {"code": "tool_failed", "data": {"cause": {"code": "denied", "message": "I deny myself"}}}}},
+            "action": {"type": "model", "name": "coder", "args": {"prompt": "hello"}}
+          },
+          {
+            "expect": {"event": {"type": "model", "name": "coder", "error": {"code": "model_failed", "data": {"cause": {"code": "conflict"}}}}},
+            "action": {"type": "tool", "name": "typed", "args": {"n": 1}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "typed", "error": {"code": "validation_failed", "data": {"stage": "output"}}}},
+            "action": {"type": "tool", "name": "typed", "args": {"n": "one"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "typed", "error": {"code": "validation_failed", "data": {"stage": "input"}}}},
+            "action": {"type": "tool", "name": "missing", "args": {}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "missing", "error": {"code": "not_found"}}},
+            "error": {"code": "x_gave_up", "message": "nothing works today"}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "flaky": {
+        "description": "Fails in two ways.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [
+          {"error": {"code": "x_rate_limited", "message": "slow down", "retryable": true, "data": {"retry_after_ms": 50}}},
+          {"error": {"code": "denied", "message": "I deny myself"}}
+        ]
+      },
+      "typed": {
+        "description": "Returns a value that does not satisfy its output schema.",
+        "input_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+        "output_schema": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"n": "not a number"}}]
+      }
+    },
+    "models": {
+      "broken": {"replies": [{"error": {"code": "conflict", "message": "a model may not claim this"}}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "errs",
+      "task": {"input": {}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "errs"},
+        "models": {"coder": {"provider": "broken"}},
+        "tools": ["flaky", "typed"],
+        "policy": {"default": "allow"}
+      }
+    },
+    {
+      "op": "await",
+      "run": "errs",
+      "status": "failed",
+      "expect": {"error": {"code": "controller_failed", "data": {"cause": {"code": "x_gave_up", "message": "nothing works today"}}}}
+    },
+    {"op": "calls", "kind": "tool", "name": "flaky", "expect": {"invoked": 2}},
+    {"op": "calls", "kind": "tool", "name": "typed", "note": "Arguments that fail input_schema never reach the tool.", "expect": {"invoked": 1}},
+    {"op": "calls", "kind": "model", "name": "broken", "expect": {"invoked": 1}},
+    {
+      "op": "await",
+      "run": "errs",
+      "event": {"type": "tool.failed", "tool": "flaky"},
+      "expect": {"error": {"code": "x_rate_limited", "retryable": true, "data": {"retry_after_ms": 50}}}
+    },
+    {"op": "await", "run": "errs", "event": {"type": "model.failed"}, "expect": {"name": "coder", "error": {"code": "model_failed", "data": {"cause": {"code": "conflict"}}}}},
+    {"op": "await", "run": "errs", "event": {"type": "run.failed"}, "expect": {"error": {"code": "controller_failed"}}}
+  ]
+}

@@ -1,0 +1,238 @@
+"""A thin synchronous wrapper of :mod:`reins.aio`, for scripts.
+
+The wrapper runs the asyncio client on an event loop in a background thread. Every method blocks until the
+call returns; ``timeout`` (seconds) abandons the wait, as cancelling an asyncio task does: the run is not
+affected. Served handlers run on that loop (coroutine functions) or in threads (plain functions).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import threading
+from typing import Any, Coroutine, Iterator, Mapping, TypeVar
+
+from . import aio
+from .config import RunConfig
+from .errors import Error
+from .events import Event, EventsPage
+from .types import (
+    ArtifactChunk,
+    ArtifactRef,
+    HelloResult,
+    ResolveResult,
+    Response,
+    RunResult,
+    RunSnapshot,
+    SignalReceipt,
+    Task,
+)
+
+__all__ = ["Client", "Subscription"]
+
+T = TypeVar("T")
+
+
+class _Loop:
+    def __init__(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._main, name="reins-loop", daemon=True)
+        self.thread.start()
+
+    def _main(self) -> None:
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    def run(self, coroutine: Coroutine[Any, Any, T], timeout: float | None = None) -> T:
+        future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+        try:
+            return future.result(timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError("the call did not return in time; the wait was abandoned") from None
+        except BaseException:
+            future.cancel()
+            raise
+
+    def stop(self) -> None:
+        if self.loop.is_closed():
+            return
+
+        async def drain() -> None:
+            tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            asyncio.run_coroutine_threadsafe(drain(), self.loop).result(5)
+        except (concurrent.futures.TimeoutError, RuntimeError):
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(5)
+        if not self.thread.is_alive():
+            self.loop.close()
+
+
+class Client:
+    """A blocking connection to a runtime it starts. Takes the arguments of :func:`reins.aio.connect`."""
+
+    def __init__(self, runtime: Any = None, **options: Any):
+        self._loop = _Loop()
+        try:
+            self._client: aio.Client = self._loop.run(aio.connect(runtime, **options))
+        except BaseException:
+            self._loop.stop()
+            raise
+
+    @property
+    def aio(self) -> aio.Client:
+        """The asyncio client underneath."""
+        return self._client
+
+    @property
+    def hello(self) -> HelloResult | None:
+        return self._client.hello
+
+    @property
+    def capabilities(self) -> list[str]:
+        return list(self._client.capabilities)
+
+    @property
+    def error(self) -> Error | None:
+        return self._client.error
+
+    def has_capability(self, name: str) -> bool:
+        return self._client.has_capability(name)
+
+    def start(
+        self,
+        task: Task | Mapping[str, Any],
+        config: RunConfig | Mapping[str, Any],
+        *,
+        run: str | None = None,
+        timeout: float | None = None,
+    ) -> RunSnapshot:
+        return self._loop.run(self._client.start(task, config, run=run), timeout)
+
+    def events(
+        self,
+        run: str,
+        after: int = 0,
+        *,
+        limit: int | None = None,
+        wait: float | None = None,
+        timeout: float | None = None,
+    ) -> EventsPage:
+        return self._loop.run(self._client.events(run, after, limit=limit, wait=wait), timeout)
+
+    def subscribe(self, run: str, after: int = 0, *, timeout: float | None = None) -> "Subscription":
+        return Subscription(self, self._loop.run(self._client.subscribe(run, after), timeout))
+
+    def unsubscribe(self, sub: str, *, timeout: float | None = None) -> None:
+        self._loop.run(self._client.unsubscribe(sub), timeout)
+
+    def signal(self, run: str, input: Any, *, timeout: float | None = None) -> SignalReceipt:
+        return self._loop.run(self._client.signal(run, input), timeout)
+
+    def resolve(
+        self, run: str, request: str, response: Response | Mapping[str, Any], *, timeout: float | None = None
+    ) -> ResolveResult:
+        return self._loop.run(self._client.resolve(run, request, response), timeout)
+
+    def cancel(self, run: str, *, reason: str | None = None, timeout: float | None = None) -> RunSnapshot:
+        return self._loop.run(self._client.cancel(run, reason=reason), timeout)
+
+    def resume(self, run: str, *, timeout: float | None = None) -> RunSnapshot:
+        return self._loop.run(self._client.resume(run), timeout)
+
+    def result(self, run: str, *, wait: float | None = None, timeout: float | None = None) -> RunResult:
+        return self._loop.run(self._client.result(run, wait=wait), timeout)
+
+    def artifact(
+        self, run: str, ref: str, *, offset: int | None = None, limit: int | None = None, timeout: float | None = None
+    ) -> ArtifactChunk:
+        return self._loop.run(self._client.artifact(run, ref, offset=offset, limit=limit), timeout)
+
+    def read_artifact(self, run: str, ref: str, *, timeout: float | None = None) -> tuple[bytes, ArtifactRef]:
+        return self._loop.run(self._client.read_artifact(run, ref), timeout)
+
+    def wait(self, run: str, timeout: float | None = None) -> RunResult:
+        """Wait until the run is no longer running; :class:`TimeoutError` after timeout seconds."""
+        return self._loop.run(self._client.wait(run, timeout))
+
+    def close(self) -> None:
+        """Close the runtime's input, wait for it to exit and stop the background loop."""
+        try:
+            self._loop.run(self._client.close())
+        finally:
+            self._loop.stop()
+
+    def kill(self) -> None:
+        try:
+            self._loop.run(self._client.kill())
+        finally:
+            self._loop.stop()
+
+    def __enter__(self) -> "Client":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        try:
+            self.close()
+        except Error:
+            if exc_type is None:
+                raise
+
+
+class Subscription:
+    """A subscription as a blocking iterator of events."""
+
+    def __init__(self, client: Client, subscription: aio.Subscription):
+        self._client = client
+        self._subscription = subscription
+
+    @property
+    def id(self) -> str | None:
+        return self._subscription.id
+
+    @property
+    def cursor(self) -> int:
+        return self._subscription.cursor
+
+    @property
+    def dropped(self) -> int:
+        return self._subscription.dropped
+
+    @property
+    def ended(self) -> bool:
+        return self._subscription.ended
+
+    @property
+    def error(self) -> Error | None:
+        return self._subscription.error
+
+    def __iter__(self) -> Iterator[Event]:
+        return self
+
+    def __next__(self) -> Event:
+        try:
+            return self._client._loop.run(self._subscription.__anext__())
+        except StopAsyncIteration:
+            raise StopIteration from None
+
+    def next(self, timeout: float | None = None) -> Event:
+        """The next event; StopIteration at the end; TimeoutError after timeout seconds."""
+        try:
+            return self._client._loop.run(self._subscription.__anext__(), timeout)
+        except StopAsyncIteration:
+            raise StopIteration from None
+
+    def close(self) -> None:
+        self._client._loop.run(self._subscription.close())
+
+    def __enter__(self) -> "Subscription":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()

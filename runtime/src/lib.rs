@@ -24,6 +24,7 @@ mod allow;
 pub mod builtins;
 mod host;
 mod log;
+mod mcp;
 mod peer;
 mod remote;
 mod resolver;
@@ -49,6 +50,7 @@ use crate::allow::Allowlist;
 use crate::builtins::StateDir;
 use crate::host::Connection;
 use crate::log::Log;
+use crate::mcp::McpRegistry;
 use crate::peer::{Outbox, Peer, Queue};
 use crate::resolver::{HostLink, Resolver};
 
@@ -161,6 +163,11 @@ where
     };
     let state = StateDir::new(settings.state_dir.as_deref())?;
     let (builder, builtin) = builtins::engine_builder(&settings, store.clone(), &state).await?;
+    let launcher = options
+        .worker_launcher
+        .filter(|_| cfg!(target_os = "linux"));
+    let mcp = McpRegistry::new(&settings.mcp, store.clone(), launcher.clone(), log)
+        .map_err(RuntimeError::Setup)?;
 
     let (outbox, queue) = Outbox::new();
     let broken = Arc::new(Notify::new());
@@ -168,17 +175,18 @@ where
     let writing = tokio::spawn(write(writer, queue, broken.clone(), finish.clone()));
 
     let host = HostLink::new(Peer::new("the host", outbox.clone(), log));
-    let resolver = Arc::new(Resolver::new(
-        host.clone(),
-        store,
-        builtin,
-        Allowlist::new(&settings.models, &settings.workers),
-        settings.workers.clone(),
-        options
-            .worker_launcher
-            .filter(|_| cfg!(target_os = "linux")),
-        log,
-    ));
+    let resolver = Arc::new(
+        Resolver::new(
+            host.clone(),
+            store,
+            builtin,
+            Allowlist::new(&settings.models, &settings.workers),
+            settings.workers.clone(),
+            launcher,
+            log,
+        )
+        .with_mcp(mcp),
+    );
     let engine = builder
         .extensions(resolver.clone())
         .build()

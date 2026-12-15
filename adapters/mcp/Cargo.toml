@@ -1,0 +1,36 @@
+[package]
+name = "reins-mcp"
+description = "Reins MCP adapter: a Model Context Protocol client over stdio that offers the tools of MCP servers as Reins tools."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+reins-protocol = { workspace = true }
+reins-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+# Server processes and their pipes: the workspace's tokio plus `process` and `io-util`.
+tokio = { workspace = true, features = ["process", "io-util"] }
+# MCP carries image, audio and blob content in base64; it is checked and decoded before it is
+# stored as an artifact. The version already in the lock file (through reqwest).
+base64 = "0.22.1"
+
+[target.'cfg(unix)'.dependencies]
+# A server runs in a process group of its own; stopping it signals the whole group (safe wrappers
+# over kill(2) and waitid(2): the workspace forbids `unsafe`).
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+# Scratch directories for the fixture server's records.
+tempfile = "3.10"
+
+[lints]
+workspace = true

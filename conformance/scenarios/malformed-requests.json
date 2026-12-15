@@ -1,0 +1,388 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "malformed-requests",
+  "category": "malformed",
+  "title": "Malformed requests get error replies and the connection stays open",
+  "description": "Through the raw channel: hello must come first and only once, unknown operations, requests that do not validate (missing and out-of-range members, closed nested objects, invalid identifiers, unpaired surrogate escapes, a configuration of another version) each get an error reply naming the problem; empty lines, a carriage return before the line feed and raw U+2028, U+2029 and U+0085 inside strings are framing the runtime must tolerate.",
+  "spec": [
+    "2.1",
+    "2.4",
+    "2.5",
+    "2.6",
+    "2.7",
+    "8.2"
+  ],
+  "capabilities": [],
+  "transport": "raw",
+  "steps": [
+    {
+      "op": "send",
+      "line": "",
+      "note": "An empty line is ignored."
+    },
+    {
+      "op": "send",
+      "line": " \t ",
+      "note": "So is a line of JSON whitespace."
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "early",
+        "op": "result",
+        "params": {
+          "run": "x"
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "early"
+      },
+      "expect": {
+        "v": 1,
+        "error": {
+          "code": "conflict",
+          "message": {
+            "$type": "string"
+          },
+          "data": {
+            "reason": "hello_required"
+          }
+        },
+        "result": {
+          "$absent": true
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "{\"v\":1,\"id\":\"h1\",\"op\":\"hello\",\"params\":{\"protocol\":{\"min\":1,\"max\":1},\"host\":{\"name\":\"raw-conformance\",\"version\":\"1\"},\"capabilities\":[\"model\",\"tool\",\"finish\",\"fail\"]}}\r",
+      "note": "A carriage return before the line feed is tolerated."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "v": 1,
+        "result": {
+          "protocol": 1,
+          "runtime": {
+            "name": "reins"
+          },
+          "capabilities": {
+            "$contains": "input"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h2",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h2"
+      },
+      "expect": {
+        "error": {
+          "code": "conflict",
+          "data": {
+            "reason": "hello_repeated"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "op1",
+        "op": "frobnicate",
+        "params": {}
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "op1"
+      },
+      "expect": {
+        "error": {
+          "code": "unsupported_op"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p1",
+        "op": "events",
+        "params": {
+          "run": "x"
+        }
+      },
+      "note": "A required member is missing."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p1"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message",
+          "data": {
+            "path": "/params/after"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p2",
+        "op": "events",
+        "params": {
+          "run": "x",
+          "after": -1
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p2"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message",
+          "data": {
+            "path": "/params/after"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p3",
+        "op": "result",
+        "params": {
+          "run": "x",
+          "x_extra": 1
+        }
+      },
+      "note": "Nested objects are closed: an extension member is allowed only at the top level."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p3"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message",
+          "data": {
+            "path": "/params/x_extra"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p4",
+        "op": "result",
+        "params": {
+          "run": "has space"
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p4"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message",
+          "data": {
+            "path": "/params/run"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p5",
+        "op": "result",
+        "params": {
+          "run": "nobody"
+        },
+        "x_trace": "abc"
+      },
+      "note": "An extension member of the message is ignored."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p5"
+      },
+      "expect": {
+        "error": {
+          "code": "not_found"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "{\"v\":1,\"id\":\"s1\",\"op\":\"result\",\"params\":{\"run\":\"\\ud83d\"}}",
+      "note": "An unpaired surrogate escape fails the request at step 7, not the connection."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "s1"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message",
+          "data": {
+            "path": "/params/run"
+          }
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "{\"v\":1,\"id\":\"u1\",\"op\":\"signal\",\"params\":{\"run\":\"nobody\",\"input\":\"a b cd\"}}",
+      "note": "U+2028, U+2029 and U+0085 written raw inside a string do not split the line."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "u1"
+      },
+      "expect": {
+        "error": {
+          "code": "not_found"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p6",
+        "op": "result",
+        "params": "nobody"
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p6"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "p7",
+        "op": "start",
+        "params": {
+          "task": {
+            "input": {}
+          },
+          "config": {
+            "version": 2,
+            "controller": {
+              "kind": "builtin",
+              "name": "one-pass"
+            }
+          }
+        }
+      },
+      "note": "A configuration of another version does not validate."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "p7"
+      },
+      "expect": {
+        "error": {
+          "code": "invalid_message"
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "still-open",
+        "op": "result",
+        "params": {
+          "run": "nobody"
+        }
+      },
+      "note": "After all of these the connection is still open."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "still-open"
+      },
+      "expect": {
+        "error": {
+          "code": "not_found"
+        }
+      }
+    },
+    {
+      "op": "close_input"
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    }
+  ]
+}

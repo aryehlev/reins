@@ -1,0 +1,87 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "resolve-input-value",
+  "category": "resolution",
+  "title": "Answer an input request with a value that satisfies its schema",
+  "description": "A response of the wrong form, and a value that does not satisfy the request's schema, are refused with validation_failed (data.stage response) and the request stays pending. The accepted value reaches the controller and is never echoed in events.",
+  "spec": ["8.7", "10.5"],
+  "capabilities": ["input", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "ask": {
+        "decisions": [
+          {
+            "action": {
+              "type": "input",
+              "prompt": "How many retries?",
+              "schema": {"type": "object", "properties": {"retries": {"type": "integer", "minimum": 0}}, "required": ["retries"], "additionalProperties": false}
+            }
+          },
+          {
+            "expect": {"event": {"type": "input", "value": {"$exact": {"retries": 3}}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "ask",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}}
+    },
+    {
+      "op": "await",
+      "run": "ask",
+      "status": "awaiting_input",
+      "expect": {"pending": [{"kind": "input", "prompt": "How many retries?", "schema": {"required": ["retries"]}, "expires_at": {"$absent": true}}]},
+      "save": {"request": "/pending/0/id"}
+    },
+    {
+      "op": "resolve",
+      "run": "ask",
+      "request": {"$var": "request"},
+      "response": {"decision": "allow"},
+      "note": "An approval response to an input request.",
+      "error": {"code": "validation_failed", "data": {"stage": "response"}}
+    },
+    {
+      "op": "resolve",
+      "run": "ask",
+      "request": {"$var": "request"},
+      "response": {"value": {"retries": "three"}},
+      "error": {"code": "validation_failed", "data": {"stage": "response"}}
+    },
+    {"op": "result", "run": "ask", "expect": {"status": "awaiting_input", "pending": [{"id": {"$var": "request"}}]}},
+    {
+      "op": "resolve",
+      "run": "ask",
+      "request": {"$var": "request"},
+      "response": {"value": {"retries": 3}, "identity": "operator"},
+      "expect": {"run": "ask", "request": {"$var": "request"}}
+    },
+    {"op": "await", "run": "ask", "status": "completed", "expect": {"output": {"$exact": {"retries": 3}}}},
+    {
+      "op": "events",
+      "run": "ask",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "input.resolved", "run.status", "step.decided", "run.completed"],
+      "expect": {
+        "events": [
+          {},
+          {},
+          {"id": {"$var": "request"}, "prompt": "How many retries?", "schema": {"type": "object"}},
+          {},
+          {"id": {"$var": "request"}, "identity": "operator", "value": {"$absent": true}},
+          {},
+          {},
+          {}
+        ]
+      }
+    }
+  ]
+}

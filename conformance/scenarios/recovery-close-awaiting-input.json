@@ -1,0 +1,37 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "recovery-close-awaiting-input",
+  "category": "recovery",
+  "title": "Shut the runtime down cleanly while a run awaits input, answer it from a new process",
+  "description": "Closing the runtime's input shuts it down and releases its leases (exit status 0). A new runtime process on the same store recovers the run automatically when the host resolves its pending input request, without an explicit resume.",
+  "spec": ["10.3", "8.7", "10.5"],
+  "capabilities": ["input", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state"]},
+  "host": {
+    "controllers": {
+      "ask": {
+        "decisions": [
+          {"action": {"type": "input", "prompt": "Name?"}},
+          {"expect": {"event": {"type": "input", "value": "Ada"}}, "action": {"type": "finish", "output": {"greeting": "hello", "name": {"$from": "/event/value"}}}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "ask",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}}
+    },
+    {"op": "await", "run": "ask", "status": "awaiting_input", "save": {"request": "/pending/0/id"}},
+    {"op": "restart", "mode": "close"},
+    {"op": "result", "run": "ask", "note": "The store is shared: the new process sees the run as it was.", "expect": {"status": "awaiting_input", "pending": [{"id": {"$var": "request"}}]}},
+    {"op": "resolve", "run": "ask", "request": {"$var": "request"}, "response": {"value": "Ada"}},
+    {"op": "await", "run": "ask", "status": "completed", "expect": {"output": {"$exact": {"greeting": "hello", "name": "Ada"}}}},
+    {"op": "await", "run": "ask", "event": {"type": "run.resumed"}},
+    {"op": "calls", "kind": "controller", "name": "ask", "expect": {"invoked": 2}}
+  ]
+}

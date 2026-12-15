@@ -8,6 +8,8 @@
 //!   the host connection (section 8.12), with the capability set negotiated in its `hello`.
 //! * Kind `worker`, and what workers provide: the processes of `config.workers`, started when
 //!   the run becomes active here and stopped when it is no longer.
+//! * Tools named `mcp.<server>.<tool>` of a server of the settings (`mcp.servers`): the tools of
+//!   MCP servers, started when a run that names them becomes active (see [`crate::mcp`]).
 //! * Everything else: the runtime's built-in tools and model adapters.
 //!
 //! A name the run refers to that more than one of these sources provides refuses the run
@@ -38,6 +40,7 @@ use reins_protocol::{ErrorCode, ErrorObject};
 
 use crate::allow::Allowlist;
 use crate::log::Log;
+use crate::mcp::{McpRegistry, RunMcp};
 use crate::peer::Peer;
 use crate::remote::{
     Channel, HostChannel, RemoteController, RemoteModel, RemotePolicy, RemoteTool,
@@ -93,6 +96,23 @@ pub(crate) struct Builtin {
 
 type RunWorkers = BTreeMap<String, Arc<WorkerHandle>>;
 
+/// What one `open` of a run started: its workers, and the MCP servers its tools name.
+#[derive(Default)]
+struct Opened {
+    workers: RunWorkers,
+    mcp: RunMcp,
+}
+
+impl Opened {
+    /// Stop the workers and the MCP servers of scope `run`.
+    async fn stop(&self) {
+        for worker in self.workers.values() {
+            worker.stop().await;
+        }
+        self.mcp.stop().await;
+    }
+}
+
 /// The runtime's resolver.
 pub(crate) struct Resolver {
     host: Arc<HostLink>,
@@ -102,14 +122,16 @@ pub(crate) struct Resolver {
     workers: WorkerSettings,
     /// The launcher every worker is started through (`RuntimeOptions::worker_launcher`).
     launcher: Option<PathBuf>,
+    /// The MCP servers of the settings.
+    mcp: Arc<McpRegistry>,
     log: Log,
-    /// The workers of every open run: one entry per `open` not yet followed by its `close`,
-    /// oldest first.
-    runs: Mutex<HashMap<String, VecDeque<Arc<RunWorkers>>>>,
-    /// Workers a `close` is stopping right now. The engine closes a run's extensions in a task
-    /// of its own, so a shutdown must find these too and wait for them: otherwise the process
-    /// can exit while one is still being stopped, and what it started is left behind.
-    closing: Mutex<Vec<Arc<RunWorkers>>>,
+    /// The workers and MCP servers of every open run: one entry per `open` not yet followed by
+    /// its `close`, oldest first.
+    runs: Mutex<HashMap<String, VecDeque<Arc<Opened>>>>,
+    /// What a `close` is stopping right now. The engine closes a run's extensions in a task of
+    /// its own, so a shutdown must find these too and wait for them: otherwise the process can
+    /// exit while one is still being stopped, and what it started is left behind.
+    closing: Mutex<Vec<Arc<Opened>>>,
 }
 
 /// Where a name comes from, for messages.
@@ -117,6 +139,7 @@ pub(crate) struct Resolver {
 enum Source {
     Host,
     Worker(String),
+    Mcp(String),
     Runtime,
 }
 
@@ -125,6 +148,7 @@ impl std::fmt::Display for Source {
         match self {
             Source::Host => formatter.write_str("the host"),
             Source::Worker(name) => write!(formatter, "the worker {name}"),
+            Source::Mcp(name) => write!(formatter, "the MCP server {name}"),
             Source::Runtime => formatter.write_str("the runtime"),
         }
     }
@@ -147,33 +171,51 @@ impl Resolver {
             allow,
             workers,
             launcher,
+            mcp: Arc::new(McpRegistry::empty(log)),
             log,
             runs: Mutex::new(HashMap::new()),
             closing: Mutex::new(Vec::new()),
         }
     }
 
-    fn closing(&self) -> MutexGuard<'_, Vec<Arc<RunWorkers>>> {
+    /// Serve the tools of the MCP servers of `mcp`.
+    pub(crate) fn with_mcp(mut self, mcp: McpRegistry) -> Self {
+        self.mcp = Arc::new(mcp);
+        self
+    }
+
+    fn closing(&self) -> MutexGuard<'_, Vec<Arc<Opened>>> {
         self.closing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, VecDeque<Arc<RunWorkers>>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, VecDeque<Arc<Opened>>>> {
         self.runs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The workers of the run's latest `open`.
-    fn current(&self, run: &RunId) -> Arc<RunWorkers> {
+    /// What the run's latest `open` started.
+    fn current(&self, run: &RunId) -> Arc<Opened> {
         self.lock()
             .get(run.as_str())
             .and_then(|opens| opens.back().cloned())
             .unwrap_or_default()
     }
 
-    fn tool_sources(&self, workers: &RunWorkers, name: &str) -> Vec<Source> {
+    fn tool_sources(&self, opened: &Opened, name: &str) -> Vec<Source> {
+        let mut sources = self.other_tool_sources(&opened.workers, name);
+        if opened.mcp.tool(name).is_some() {
+            if let Some((server, _)) = reins_mcp::split_tool_name(name) {
+                sources.push(Source::Mcp(server.to_owned()));
+            }
+        }
+        sources
+    }
+
+    /// The sources of a tool other than the MCP servers.
+    fn other_tool_sources(&self, workers: &RunWorkers, name: &str) -> Vec<Source> {
         let mut sources = Vec::new();
         if self
             .host
@@ -229,7 +271,8 @@ impl Resolver {
 
     /// Refuse names provided by more than one source, and a worker controller that does not
     /// exist.
-    fn check_sources(&self, config: &RunConfig, workers: &RunWorkers) -> Result<(), ErrorObject> {
+    fn check_sources(&self, config: &RunConfig, opened: &Opened) -> Result<(), ErrorObject> {
+        let workers = &opened.workers;
         let twice = |what: &str, name: &str, path: String, sources: &[Source]| {
             let list: Vec<String> = sources.iter().map(ToString::to_string).collect();
             errors::validation_failed_at(
@@ -242,7 +285,7 @@ impl Resolver {
             )
         };
         for (index, name) in config.tools.iter().flatten().enumerate() {
-            let sources = self.tool_sources(workers, name.as_str());
+            let sources = self.tool_sources(opened, name.as_str());
             if sources.len() > 1 {
                 return Err(twice(
                     "tool",
@@ -287,7 +330,8 @@ impl Resolver {
     }
 
     /// The specifications of the run's tools, from wherever they come.
-    fn run_tool_specs(&self, config: &RunConfig, workers: &RunWorkers) -> Vec<ToolSpec> {
+    fn run_tool_specs(&self, config: &RunConfig, opened: &Opened) -> Vec<ToolSpec> {
+        let workers = &opened.workers;
         let mut specs = Vec::new();
         for name in config.tools.iter().flatten() {
             let name = name.as_str();
@@ -308,6 +352,7 @@ impl Resolver {
                             .cloned()
                     })
                 })
+                .or_else(|| opened.mcp.spec(name))
                 .or_else(|| self.builtin.tools.get(name).cloned());
             specs.extend(spec);
         }
@@ -349,20 +394,19 @@ impl Resolver {
         }
     }
 
-    /// Stop every worker of every open run, and wait for those a `close` is stopping (the
-    /// runtime is shutting down).
+    /// Stop every worker and MCP server of every open run, wait for those a `close` is
+    /// stopping, then stop the MCP servers every run shares (the runtime is shutting down).
     pub(crate) async fn stop_all(&self) {
-        let mut opens: Vec<Arc<RunWorkers>> = self
+        let mut opens: Vec<Arc<Opened>> = self
             .lock()
             .drain()
             .flat_map(|(_, opens)| opens.into_iter())
             .collect();
         opens.extend(self.closing().iter().cloned());
-        for workers in opens {
-            for worker in workers.values() {
-                worker.stop().await;
-            }
+        for opened in opens {
+            opened.stop().await;
         }
+        self.mcp.stop_all().await;
     }
 
     async fn stop(workers: &RunWorkers) {
@@ -407,14 +451,29 @@ impl Extensions for Resolver {
                 }
             }
         }
-        if let Err(error) = self.check_sources(config, &workers) {
-            Self::stop(&workers).await;
+        let tools: Vec<Name> = config.tools.iter().flatten().cloned().collect();
+        let mcp = match self
+            .mcp
+            .open(info.run, &tools, info.recovering, |name| {
+                !self.other_tool_sources(&workers, name).is_empty()
+            })
+            .await
+        {
+            Ok(mcp) => mcp,
+            Err(error) => {
+                Self::stop(&workers).await;
+                return Err(error);
+            }
+        };
+        let opened = Opened { workers, mcp };
+        if let Err(error) = self.check_sources(config, &opened) {
+            opened.stop().await;
             return Err(error);
         }
         self.lock()
             .entry(info.run.as_str().to_owned())
             .or_default()
-            .push_back(Arc::new(workers));
+            .push_back(Arc::new(opened));
         Ok(())
     }
 
@@ -453,12 +512,12 @@ impl Extensions for Resolver {
                 ))))
             }
             ControllerKind::Worker => {
-                let workers = self.current(info.run);
+                let opened = self.current(info.run);
                 let Some(worker) = config
                     .controller
                     .worker
                     .as_ref()
-                    .and_then(|worker| workers.get(worker.as_str()))
+                    .and_then(|worker| opened.workers.get(worker.as_str()))
                 else {
                     return Ok(None);
                 };
@@ -494,18 +553,27 @@ impl Extensions for Resolver {
                 false,
             )));
         }
-        let workers = self.current(info.run);
-        workers.values().find_map(|worker| {
-            let spec = worker
-                .served()
-                .provides
-                .tools
-                .iter()
-                .flatten()
-                .find(|spec| spec.name == *name)?
-                .clone();
-            Some(Arc::new(RemoteTool::new(worker.clone(), spec, true)) as Arc<dyn Tool>)
-        })
+        let opened = self.current(info.run);
+        opened
+            .workers
+            .values()
+            .find_map(|worker| {
+                let spec = worker
+                    .served()
+                    .provides
+                    .tools
+                    .iter()
+                    .flatten()
+                    .find(|spec| spec.name == *name)?
+                    .clone();
+                Some(Arc::new(RemoteTool::new(worker.clone(), spec, true)) as Arc<dyn Tool>)
+            })
+            .or_else(|| {
+                opened
+                    .mcp
+                    .tool(name.as_str())
+                    .map(|tool| tool as Arc<dyn Tool>)
+            })
     }
 
     async fn model_provider(
@@ -525,8 +593,8 @@ impl Extensions for Resolver {
                 false,
             )));
         }
-        let workers = self.current(info.run);
-        workers.values().find_map(|worker| {
+        let opened = self.current(info.run);
+        opened.workers.values().find_map(|worker| {
             worker
                 .served()
                 .provides
@@ -562,21 +630,21 @@ impl Extensions for Resolver {
     }
 
     async fn close(&self, run: &RunId) {
-        let workers = {
+        let opened = {
             let mut runs = self.lock();
-            let workers = runs
+            let opened = runs
                 .get_mut(run.as_str())
                 .and_then(|opens| opens.pop_front());
             if runs.get(run.as_str()).is_some_and(VecDeque::is_empty) {
                 runs.remove(run.as_str());
             }
-            workers
+            opened
         };
-        if let Some(workers) = workers {
-            self.closing().push(workers.clone());
-            Self::stop(&workers).await;
+        if let Some(opened) = opened {
+            self.closing().push(opened.clone());
+            opened.stop().await;
             self.closing()
-                .retain(|closing| !Arc::ptr_eq(closing, &workers));
+                .retain(|closing| !Arc::ptr_eq(closing, &opened));
         }
     }
 }

@@ -1,0 +1,308 @@
+"""The composition API: reins.Agent with reins.tools and reins.coding, as the Go binding's agent tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import reins
+from reins import _json, _schema, coding, tools
+
+from conftest import Tracer, run
+
+
+@reins.tool("lint", description="Lint the workspace.", effects=[reins.Effect.FS_READ])
+def lint_tool(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+    return reins.ToolResult({"ok": True}, [reins.Evidence("lint", True, summary="clean")])
+
+
+def finisher(call: reins.DecideCall) -> reins.Decision:
+    return reins.Decision(reins.finish({"echo": call.input}))
+
+
+def config_json(config: reins.RunConfig) -> dict[str, Any]:
+    """The configuration as JSON, validated against the protocol's schema."""
+    value = _json.loads(_json.dumps_text(config.to_json()))
+    _schema.default().check(_schema.definition("config.schema.json", "RunConfig"), value)
+    return value
+
+
+def test_the_composed_configuration_of_the_plans_sketch() -> None:
+    agent = reins.Agent(
+        model=reins.anthropic("model-a"),
+        context=coding.repo_context(coding.max_entries(200), rules=["AGENTS.md"]),
+        tools=tools.combine(tools.editing(), tools.host(lint_tool), tools.builtin(tools.CHECK)),
+        loop=coding.repair(coding.max_repairs(2), checks=["lint"]),
+        verify=coding.require("parity"),
+        policy=reins.static_policy(reins.ALLOW),
+        grants=[reins.Effect.FS_READ, reins.Effect.FS_WRITE, reins.Effect.EXEC],
+        max_steps=24,
+    )
+    value = config_json(agent.run_config())
+    controller = value["controller"]
+    assert controller["kind"] == "builtin" and controller["name"] == "coding.repair"
+    # The loop's own check comes first, then the gate's name: "parity" resolves to the tool check,
+    # which the run has, so it becomes a check of the loop (Repair::configure).
+    assert controller["options"] == {"max_repairs": 2, "checks": ["lint", "parity"]}
+    assert value["verify"]["require"] == ["parity", "lint"]
+    assert value["models"]["coder"]["provider"] == "anthropic"
+    assert value["budget"] == {"max_steps": 24}
+    assert value["tools"] == [
+        "workspace.read", "workspace.list", "workspace.search", "workspace.diff", "git.status", "git.diff", "git.log",
+        "git.show", "check.list", "workspace.write", "workspace.apply_patch", "check", "lint",
+    ]
+    assert value["context"] == {"builder": "coding.repo", "options": {"repo_context": {"max_entries": 200, "rules": ["AGENTS.md"]}}}
+    assert tools.grants(tools.combine(tools.read_only(), tools.host(lint_tool))) == ["exec", "fs.read"]
+    assert tools.builtins()[0] == "check" and tools.is_builtin(tools.EXEC_RUN) and tools.effects(tools.WRITE) == ["fs.write"]
+
+
+@pytest.mark.parametrize(
+    "options, want",
+    [
+        ({}, "the agent has no loop"),
+        ({"tools": tools.read_only(), "loop": coding.repair(coding.check_call("fmt", "exec.run"))}, "the loop uses the tool exec.run"),
+        ({"tools": tools.read_only(), "loop": coding.review(offer_tools=[tools.READ, tools.WRITE])}, "the loop uses the tool workspace.write"),
+        ({"tools": tools.read_only(), "loop": coding.review(max_repairs=1)}, "max_repairs is not an option of coding.review"),
+        ({"tools": tools.read_only(), "loop": coding.repair(coding.max_corrections(1))}, "max_corrections is not an option of coding.repair"),
+        ({"tools": tools.read_only(), "loop": coding.repair(no_such_option=1)}, "no_such_option is not an option of coding.repair"),
+        (
+            {"tools": tools.combine(tools.host(lint_tool), tools.host(reins.Tool(lint_tool.spec, lambda call, progress: None))),
+             "loop": reins.builtin_loop("one-pass")},
+            "two different host tools are named 'lint'",
+        ),
+        (
+            {"model": reins.replay("recorded"), "models": {"coder": reins.replay("other")}, "loop": coding.repair()},
+            "the model role 'coder' is bound by model and models",
+        ),
+    ],
+)
+def test_composition_errors(options: dict[str, Any], want: str) -> None:
+    with pytest.raises(reins.Error) as failure:
+        reins.Agent(**options).run_config()
+    assert failure.value.code == reins.Code.VALIDATION_FAILED and want in failure.value.message
+
+
+def test_composition_details() -> None:
+    # The same host tool given twice is one tool.
+    joined = tools.combine(tools.host(lint_tool), tools.host(lint_tool))
+    assert joined.error is None and len(joined.served) == 1
+    # The reviewer's role defaults to "reviewer".
+    config = reins.Agent(model=reins.replay("recorded"), tools=tools.read_only(), loop=coding.review(max_corrections=1)).run_config()
+    assert list(config.models or {}) == ["reviewer"]
+    config_json(config)
+    # Worker tools bring their worker; options with model_options per provider.
+    worker = reins.Worker(command=["python3", "-m", "lintworker"])
+    config = reins.Agent(
+        tools=tools.combine(tools.read_only(), tools.worker("linter", worker, "lint")),
+        loop=coding.review(model_options={"anthropic": {"thinking": False}}, offer_tools=[tools.READ, "lint"]),
+    ).run_config()
+    value = config_json(config)
+    assert value["workers"] == {"linter": {"command": ["python3", "-m", "lintworker"]}}
+    assert value["controller"]["options"] == {"model_options": {"anthropic": {"thinking": False}}, "tools": ["workspace.read", "lint"]}
+
+
+def test_an_agent_rejects_a_store_for_a_given_client(runtime: str) -> None:
+    async def main() -> None:
+        client = await reins.aio.connect(runtime, logger=lambda text: None)
+        try:
+            agent = reins.Agent(client=client, store=reins.memory_store(), loop=reins.builtin_loop("one-pass"))
+            with pytest.raises(reins.Error, match="store is a setting of the runtime process"):
+                await agent.start(reins.Task(goal="x"))
+            agent = reins.Agent(client=client, loop=reins.host_loop("finisher", finisher))
+            with pytest.raises(reins.Error, match="controller finisher"):
+                await agent.start(reins.Task(goal="x"))
+            await agent.close()
+            assert not client.closed
+        finally:
+            await client.close()
+
+    run(main())
+
+
+def test_an_agent_starts_a_run_with_the_hosts_id(runtime: str, tracer: Tracer) -> None:
+    async def main() -> None:
+        async with reins.Agent(runtime=runtime, runtime_options={"trace": tracer}, loop=reins.host_loop("finisher", finisher)) as agent:
+            started = await agent.start_with(reins.Task(goal="echo"), "chosen-1")
+            assert started.id == "chosen-1"
+            result = await started.wait()
+            assert result.status == reins.Status.COMPLETED and result.output == {"echo": {"task": "echo"}}
+            with pytest.raises(reins.Error) as again:
+                await agent.start(reins.Task(goal="echo"), run="chosen-1")
+            assert again.value.code == reins.Code.CONFLICT and again.value.data_str("reason") == "run_exists"
+            handle = await agent.run("chosen-1")
+            assert (await handle.result()).output == result.output
+        tracer.check()
+
+    run(main())
+
+
+BROKEN_CALC = "def add(a, b):\n    return a - b\n"
+FIX_CALC = """--- a/calc.py
++++ b/calc.py
+@@ -1,2 +1,2 @@
+ def add(a, b):
+-    return a - b
++    return a + b
+"""
+
+
+@reins.tool("parity", description="Checks that add adds.", effects=[reins.Effect.FS_READ])
+def parity_tool(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+    if call.workspace is None or not call.workspace.root:
+        raise reins.Error(reins.Code.TOOL_FAILED, "no workspace root")
+    passed = "a + b" in (Path(call.workspace.root) / "calc.py").read_text()
+    return reins.ToolResult({"passed": passed}, [reins.Evidence("parity", passed, summary="add adds" if passed else "add subtracts")])
+
+
+class Fixer:
+    """A served model: it patches calc.py, then ends its turn."""
+
+    def __init__(self) -> None:
+        self.requests: list[reins.ChatRequest] = []
+
+    async def call(self, call: reins.ModelCall, delta: Any) -> reins.ChatOutput:
+        self.requests.append(call.chat())
+        if len(self.requests) == 1:
+            return reins.ChatOutput(
+                tool_calls=[reins.ProposedCall(id="toolu_1", name=tools.APPLY_PATCH, args={"patch": FIX_CALC})],
+                stop=reins.chat.STOP_TOOL_CALLS,
+                usage=reins.ModelUsage(input_tokens=100, output_tokens=20),
+            )
+        return reins.ChatOutput(text="Fixed add.", stop=reins.chat.STOP_END, usage=reins.ModelUsage(input_tokens=150, output_tokens=5))
+
+
+def test_the_composed_agent_repairs_in_a_disposable_workspace(runtime: str, tracer: Tracer, tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "calc.py").write_text(BROKEN_CALC)
+    model = Fixer()
+    tool_set = tools.combine(tools.editing(), tools.host(parity_tool))
+
+    async def main() -> None:
+        agent = reins.Agent(
+            runtime=runtime,
+            runtime_options={"trace": tracer},
+            store=reins.memory_store(),
+            model=reins.served_model("scripted", model),
+            context=coding.repo_context(),
+            tools=tool_set,
+            loop=coding.repair(max_repairs=1, max_turns=5),
+            verify=coding.require("parity"),
+            policy=reins.static_policy(reins.ALLOW),
+            grants=tools.grants(tool_set),
+            max_steps=40,
+        )
+        async with agent:
+            started = await agent.start(
+                reins.Task(goal="Make add() add.", workspace=reins.disposable(str(source), reins.Effect.FS_READ, reins.Effect.FS_WRITE, reins.Effect.EXEC))
+            )
+            result = await started.wait()
+            if result.status != reins.Status.COMPLETED:
+                page = await started.events(limit=1000)
+                raise AssertionError(f"{result}\n{[event.type for event in page.events]}\n{page.events[-1].raw}")
+            output = result.output
+            assert output["summary"] == "Fixed add." and output["attempts"] == 1
+            assert [(check["name"], check["passed"]) for check in output["checks"]] == [("parity", True)]
+            assert len(result.diffs) == 1 and [change.path for change in result.diffs[0].files] == ["calc.py"]
+            diff, descriptor = await started.read_artifact(result.diffs[0].ref)
+            assert b"+    return a + b" in diff and descriptor.kind == "diff"
+            assert any(evidence.name == "parity" and evidence.passed for evidence in result.evidence)
+            assert (source / "calc.py").read_text() == BROKEN_CALC
+            first = model.requests[0]
+            assert "calc.py" in (first.system or "") and tools.APPLY_PATCH in [tool.name for tool in first.tools or []]
+            assert result.usage.input_tokens == 250
+        tracer.check()
+
+    run(main())
+
+
+def test_the_reviewer_starts_with_its_options(runtime: str, tracer: Tracer, tmp_path: Path) -> None:
+    (tmp_path / "calc.py").write_text(BROKEN_CALC)
+    roles: list[str | None] = []
+
+    def unavailable(call: reins.ModelCall, delta: Any) -> Any:
+        roles.append(call.role)
+        raise reins.Error(reins.Code.MODEL_FAILED, "no model in this test")
+
+    async def main() -> None:
+        async with reins.Agent(
+            runtime=runtime,
+            runtime_options={"trace": tracer},
+            model=reins.served_model("unavailable", unavailable),
+            tools=tools.read_only(),
+            loop=coding.review(max_corrections=1, offer_tools=[tools.READ, tools.LIST], max_turns=3),
+            policy=reins.static_policy(reins.ALLOW),
+            grants=tools.grants(tools.read_only()),
+        ) as agent:
+            started = await agent.start(reins.Task(goal="Review the change.", workspace=reins.disposable(str(tmp_path), reins.Effect.FS_READ, reins.Effect.EXEC)))
+            result = await started.wait()
+            assert result.status == reins.Status.FAILED and result.error is not None and result.error.code == reins.Code.MODEL_FAILED
+            assert roles == ["reviewer"]
+        # Options the controller does not accept refuse the start, with the path of the option.
+        async with reins.Agent(runtime=runtime, runtime_options={"trace": tracer}, tools=tools.read_only(), loop=coding.review(max_corrections=1000)) as bad:
+            with pytest.raises(reins.Error) as refused:
+                await bad.start(reins.Task(goal="x"))
+            assert refused.value.code == reins.Code.VALIDATION_FAILED and "max_corrections" in _json.dumps_text(refused.value.to_json())
+        tracer.check()
+
+    run(main())
+
+
+async def ask_then_finish(ctx: reins.ScriptContext) -> reins.Outcome:
+    answer = await ctx.input("go on?")
+    return ctx.success({"answer": answer})
+
+
+def test_a_composed_script_run_refuses_signals(runtime: str, tracer: Tracer) -> None:
+    async def main() -> None:
+        async with reins.Agent(runtime=runtime, runtime_options={"trace": tracer}, loop=reins.host_loop("s", reins.Script(ask_then_finish))) as agent:
+            started = await agent.start(reins.Task(goal="ask"))
+            waiting = await started.wait()
+            assert waiting.status == reins.Status.AWAITING_INPUT and len(waiting.pending) == 1
+            for capability in (reins.Capability.SIGNAL, reins.Capability.VERIFY, reins.Capability.BUDGET):
+                assert not started.client.has_capability(capability), started.client.capabilities
+            with pytest.raises(reins.Error) as refused:
+                await started.signal({"note": "stop"})
+            assert refused.value.code == reins.Code.UNSUPPORTED_CAPABILITY
+            await started.resolve(waiting.pending[0].id, reins.value(True))
+            result = await started.wait()
+            assert result.status == reins.Status.COMPLETED and result.output == {"answer": True}
+            page = await started.events(limit=1000)
+            assert "signal.accepted" not in [event.type for event in page.events]
+        tracer.check()
+
+    run(main())
+
+
+def test_served_controllers_narrow_the_offered_capabilities(runtime: str) -> None:
+    script = reins.Script(ask_then_finish)
+
+    async def negotiated(**options: Any) -> list[str]:
+        client = await reins.aio.connect(runtime, logger=lambda text: None, **options)
+        try:
+            return client.capabilities
+        finally:
+            await client.close()
+
+    async def main() -> None:
+        got = await negotiated(controllers={"script": script, "finisher": finisher})
+        assert {"input", "checkpoint", "emit", "workspaces"} <= set(got) and not {"signal", "verify", "budget"} & set(got)
+        got = await negotiated(controllers={"finisher": finisher})
+        assert {"signal", "verify", "budget"} <= set(got)
+        got = await negotiated(controllers={"script": script}, capabilities=list(reins.ALL_CAPABILITIES))
+        assert {"signal", "verify"} <= set(got)
+        wide = await reins.aio.connect(runtime, logger=lambda text: None, controllers={"s": script}, capabilities=list(reins.ALL_CAPABILITIES))
+        try:
+            given = reins.Agent(client=wide, loop=reins.host_loop("s", script))
+            with pytest.raises(reins.Error, match="which the controller 's' does not handle"):
+                await given.start(reins.Task(goal="ask"))
+        finally:
+            await wide.close()
+        owned = reins.Agent(runtime=runtime, runtime_options={"capabilities": list(reins.ALL_CAPABILITIES)}, loop=reins.host_loop("s", script))
+        with pytest.raises(reins.Error, match="does not handle"):
+            await owned.start(reins.Task(goal="ask"))
+        await owned.close()
+
+    run(main())

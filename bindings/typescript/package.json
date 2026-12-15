@@ -1,0 +1,45 @@
+{
+  "name": "reins",
+  "version": "0.1.0",
+  "description": "TypeScript binding of the Reins runtime: the host client, host-served controllers, tools, models and policies, script controllers, the composition API and the worker SDK.",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./tools": {
+      "types": "./dist/tools.d.ts",
+      "default": "./dist/tools.js"
+    },
+    "./coding": {
+      "types": "./dist/coding.d.ts",
+      "default": "./dist/coding.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc --noEmit",
+    "sync-schemas": "node scripts/sync-schemas.ts",
+    "test": "node --test --test-timeout=300000 --test-reporter=spec \"test/**/*.test.ts\"",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "~22.20.8",
+    "typescript": "~5.9.3"
+  }
+}

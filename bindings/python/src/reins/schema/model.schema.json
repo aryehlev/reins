@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/model.schema.json",
+  "title": "Reins protocol v1: canonical chat shapes",
+  "description": "Shapes used by the live model adapters and the default coding loop. Scripted providers may use any JSON. The specification is protocol/README.md.",
+  "anyOf": [{"$ref": "#/$defs/ChatRequest"}, {"$ref": "#/$defs/ChatOutput"}, {"$ref": "#/$defs/ChatDelta"}],
+  "$defs": {
+    "TextBlock": {
+      "type": "object",
+      "properties": {"type": {"const": "text"}, "text": {"type": "string"}},
+      "required": ["type", "text"],
+      "additionalProperties": false
+    },
+    "ToolUseBlock": {
+      "description": "A tool call the model proposed in an earlier turn.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool_use"},
+        "id": {"type": "string", "minLength": 1},
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "input": {"description": "Arguments the model proposed.", "type": "object"}
+      },
+      "required": ["type", "id", "name", "input"],
+      "additionalProperties": false
+    },
+    "ToolResultBlock": {
+      "description": "Result of a proposed tool call, fed back to the model.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool_result"},
+        "tool_use_id": {"type": "string", "minLength": 1},
+        "content": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/TextBlock"}}]},
+        "is_error": {"type": "boolean"}
+      },
+      "required": ["type", "tool_use_id", "content"],
+      "additionalProperties": false
+    },
+    "ContentBlock": {"oneOf": [{"$ref": "#/$defs/TextBlock"}, {"$ref": "#/$defs/ToolUseBlock"}, {"$ref": "#/$defs/ToolResultBlock"}]},
+    "Message": {
+      "description": "One message of the conversation.",
+      "type": "object",
+      "properties": {
+        "role": {"description": "Who wrote the message.", "enum": ["user", "assistant"]},
+        "content": {
+          "description": "A string, or an array of content blocks.",
+          "anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/ContentBlock"}}]
+        },
+        "raw": {
+          "description": "Provider-specific content of this message, one member per provider name. An adapter for that provider sends it instead of `content`; other adapters ignore it.",
+          "type": "object"
+        }
+      },
+      "required": ["role", "content"],
+      "additionalProperties": false
+    },
+    "ChatTool": {
+      "description": "A tool the model may propose to call.",
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "description": {"description": "What the tool does, for the model.", "type": "string"},
+        "input_schema": {"$ref": "common.schema.json#/$defs/JsonSchema"}
+      },
+      "required": ["name", "description", "input_schema"],
+      "additionalProperties": false
+    },
+    "ToolCall": {
+      "description": "A tool call proposed by the model. It is a proposal only: nothing runs until the controller issues its own `tool` action.",
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "name": {"description": "Tool name as the model wrote it. Untrusted.", "type": "string"},
+        "args": {"description": "Arguments as the model wrote them. Untrusted.", "type": "object"}
+      },
+      "required": ["id", "name", "args"],
+      "additionalProperties": false
+    },
+    "ChatRequest": {
+      "description": "Canonical `args` of a `model` action.",
+      "type": "object",
+      "properties": {
+        "system": {"description": "System prompt.", "type": "string"},
+        "messages": {
+          "description": "The conversation so far, oldest first.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/Message"},
+          "minItems": 1
+        },
+        "tools": {
+          "description": "Tools the model may propose to call.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/ChatTool"}
+        },
+        "max_tokens": {"description": "Upper bound on output tokens.", "type": "integer", "minimum": 1},
+        "temperature": {
+          "description": "Sampling temperature. Omitted from the provider request when the bound model does not accept it.",
+          "type": "number",
+          "minimum": 0
+        },
+        "stop": {"description": "Stop sequences.", "type": "array", "items": {"type": "string", "minLength": 1}},
+        "options": {
+          "description": "Provider-specific options, one member per provider name. An adapter reads only its own member.",
+          "type": "object",
+          "additionalProperties": {"type": "object"}
+        }
+      },
+      "required": ["messages"],
+      "additionalProperties": false
+    },
+    "ChatOutput": {
+      "description": "Canonical `value` of a `model` event.",
+      "type": "object",
+      "properties": {
+        "text": {"description": "Concatenated text output; empty when the model produced none.", "type": "string"},
+        "tool_calls": {
+          "description": "Tool calls the model proposed; empty when there are none.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/ToolCall"}
+        },
+        "stop": {
+          "description": "Why the model stopped.",
+          "enum": ["end", "tool_calls", "max_tokens", "stop_sequence", "refusal"]
+        },
+        "usage": {"$ref": "common.schema.json#/$defs/ModelUsage"},
+        "raw": {"description": "Provider-specific output, one member per provider name.", "type": "object"}
+      },
+      "required": ["text", "tool_calls", "stop", "usage"],
+      "additionalProperties": false
+    },
+    "ToolCallDelta": {
+      "description": "Increment of one proposed tool call.",
+      "type": "object",
+      "properties": {
+        "index": {"description": "Position of the call in `tool_calls`.", "type": "integer", "minimum": 0},
+        "id": {"type": "string", "minLength": 1},
+        "name": {"type": "string"},
+        "args_delta": {"description": "Next fragment of the JSON text of the arguments.", "type": "string"}
+      },
+      "required": ["index"],
+      "additionalProperties": false
+    },
+    "ChatDelta": {
+      "description": "Canonical `delta` of a model adapter.",
+      "type": "object",
+      "properties": {
+        "text": {"description": "Next fragment of text.", "type": "string"},
+        "tool_call": {"$ref": "#/$defs/ToolCallDelta"},
+        "usage": {"$ref": "common.schema.json#/$defs/ModelUsage"}
+      },
+      "additionalProperties": false,
+      "minProperties": 1
+    }
+  }
+}

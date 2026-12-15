@@ -1,0 +1,344 @@
+// The composition API: the configuration an Agent composes (the plan's sketch, mirrored from the
+// Go binding's tests), its errors, and agents against the runtime: a host loop with served
+// models, tools and policy, the host's run ID, the capability check, a given client, and the
+// SQLite store shared by two agents.
+
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import {
+  Agent,
+  type AgentConfig,
+  type ChatOutput,
+  type ModelCall,
+  type PolicyQuery,
+  ReinsError,
+  SCRIPT_CAPABILITIES,
+  ToolSet,
+  anthropic,
+  builtinLoop,
+  builtinTools,
+  disposable,
+  finish,
+  hostLoop,
+  hostTools,
+  isCode,
+  memoryStore,
+  policyAllow,
+  replay,
+  script,
+  servedModel,
+  servedPolicy,
+  sqliteStore,
+  staticPolicy,
+  tool,
+  userText,
+  workerTools,
+} from "../src/index.ts";
+import * as coding from "../src/coding.ts";
+import * as tools from "../src/tools.ts";
+import { configWire } from "../src/client.ts";
+import { toPlain } from "../src/json.ts";
+import { def, validator } from "../src/internal/schema.ts";
+import { ALL_CAPABILITIES } from "../src/types.ts";
+import { connect, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
+
+const lint = tool({ name: "lint", description: "Lint.", input_schema: { type: "object" }, effects: ["fs.read", "exec"] }, () => ({
+  value: { warnings: 0 },
+  evidence: [{ name: "lint", passed: true }],
+}));
+
+/** The configuration's wire form, validated against config.schema.json. */
+function configJSON(config: AgentConfig | Agent): Record<string, unknown> {
+  const agent = config instanceof Agent ? config : new Agent(config);
+  const tree = configWire(agent.runConfig());
+  const problem = validator().validate(def("config.schema.json", "RunConfig"), tree);
+  assert.equal(problem, undefined, `the composed configuration does not validate: ${problem?.message}`);
+  return toPlain(tree) as Record<string, unknown>;
+}
+
+const finisher = script(async (ctx) => ctx.success({ echoed: (ctx.task as { task?: string }).task ?? null }));
+
+describe("composition", () => {
+  test("the composed configuration of the plan's sketch", () => {
+    const value = configJSON({
+      model: anthropic("model-a"),
+      context: coding.repoContext({ maxEntries: 200, rules: ["AGENTS.md"] }),
+      tools: tools.combine(tools.editing(), tools.host(lint), tools.builtin(tools.CHECK)),
+      loop: coding.repair({ maxRepairs: 2, checks: ["lint"] }),
+      verify: coding.requireEvidence("parity"),
+      policy: staticPolicy("allow"),
+      grants: ["fs.read", "fs.write", "exec"],
+      maxSteps: 24,
+    });
+    const controller = value["controller"] as Record<string, unknown>;
+    assert.equal(controller["kind"], "builtin");
+    assert.equal(controller["name"], "coding.repair");
+    // The loop's own check comes first, then the gate's name: "parity" resolves to the tool
+    // check, which the run has, so it becomes a check of the loop (Repair::configure).
+    const options = controller["options"] as Record<string, unknown>;
+    assert.deepEqual(options["checks"], ["lint", "parity"]);
+    assert.equal(options["max_repairs"], 2);
+    assert.deepEqual((value["verify"] as { require: string[] }).require, ["parity", "lint"]);
+    assert.deepEqual(value["models"], { coder: { provider: "anthropic", model: "model-a" } });
+    assert.deepEqual(value["budget"], { max_steps: 24 });
+    assert.deepEqual(value["tools"], [
+      "workspace.read",
+      "workspace.list",
+      "workspace.search",
+      "workspace.diff",
+      "git.status",
+      "git.diff",
+      "git.log",
+      "git.show",
+      "check.list",
+      "workspace.write",
+      "workspace.apply_patch",
+      "check",
+      "lint",
+    ]);
+    assert.deepEqual(value["context"], { builder: "coding.repo", options: { repo_context: { max_entries: 200, rules: ["AGENTS.md"] } } });
+    assert.deepEqual(value["policy"], { default: "allow" });
+    assert.deepEqual(value["grants"], ["fs.read", "fs.write", "exec"]);
+    assert.equal(value["version"], 1);
+    assert.deepEqual(tools.grants(tools.combine(tools.readOnly(), tools.host(lint))), ["exec", "fs.read"]);
+  });
+
+  test("composition errors", () => {
+    const cases: [string, AgentConfig, RegExp][] = [
+      ["no loop", {} as AgentConfig, /AgentConfig\.loop is empty/],
+      ["a check tool the run lacks", { tools: tools.readOnly(), loop: coding.repair({ checks: [coding.checkCall("fmt", "exec.run")] }) }, /the loop uses the tool exec\.run/],
+      [
+        "an offered tool the run lacks",
+        { tools: tools.readOnly(), loop: coding.review({ offerTools: [tools.READ, tools.WRITE] }) },
+        /the loop uses the tool workspace\.write/,
+      ],
+      [
+        "a repair option given to the reviewer",
+        { tools: tools.readOnly(), loop: coding.review({ maxRepairs: 1 } as coding.ReviewOptions) },
+        /max_repairs is not an option of coding\.review/,
+      ],
+      [
+        "a review option given to the loop",
+        { tools: tools.readOnly(), loop: coding.repair({ maxCorrections: 1 } as coding.RepairOptions) },
+        /max_corrections is not an option of coding\.repair/,
+      ],
+      ["an unknown option", { loop: coding.repair({ maxRepair: 1 } as coding.RepairOptions) }, /maxRepair is not an option of coding\.repair/],
+      [
+        "two host tools of one name",
+        {
+          tools: tools.combine(tools.host(lint), tools.host(tool(lint.spec, () => ({ value: null })))),
+          loop: builtinLoop("one-pass"),
+        },
+        /two different host tools are named "lint"/,
+      ],
+      [
+        "a role bound twice",
+        { model: replay("recorded"), models: { coder: replay("other") }, loop: coding.repair() },
+        /the model role "coder" is bound by AgentConfig\.model and AgentConfig\.models/,
+      ],
+      ["a missing host tool", { tools: hostTools(undefined as unknown as typeof lint), loop: builtinLoop("one-pass") }, /a host tool is missing/],
+    ];
+    for (const [name, config, want] of cases) {
+      assert.throws(() => new Agent(config).runConfig(), want, name);
+    }
+    // The same host tool given twice is one tool.
+    const set = tools.combine(tools.host(lint), tools.host(lint));
+    assert.equal(set.error, undefined);
+    assert.equal(set.served.length, 1);
+    // The reviewer's role defaults to "reviewer"; the loop's to "coder"; modelRole moves both.
+    const reviewer = configJSON({ model: replay("recorded"), tools: tools.readOnly(), loop: coding.review({ maxCorrections: 1 }) });
+    assert.deepEqual(Object.keys(reviewer["models"] as object), ["reviewer"]);
+    const moved = configJSON({ model: replay("recorded"), loop: coding.repair({ modelRole: "editor" }) });
+    assert.deepEqual(moved["models"], { editor: { provider: "recorded" } });
+    assert.deepEqual((moved["controller"] as { options: unknown }).options, { model: "editor" });
+  });
+
+  test("checks alone, and a gate name that becomes a check", () => {
+    // Checks without any other option (the Go binding's coding.Repair panics on this; see the report).
+    const only = configJSON({ tools: tools.editing(), loop: coding.repair({ checks: ["check"] }) });
+    assert.deepEqual(only["controller"], { kind: "builtin", name: "coding.repair", options: { checks: ["check"] } });
+    assert.deepEqual(only["verify"], { require: ["check"] });
+    const gate = configJSON({ tools: tools.editing(), loop: coding.repair(), verify: coding.requireEvidence("tests") });
+    assert.deepEqual((gate["controller"] as { options: unknown }).options, { checks: ["tests"] });
+    // A name whose own tool is in the run calls that tool; an explicit call keeps its arguments.
+    const named = configJSON({
+      tools: tools.combine(tools.editing(), tools.host(lint)),
+      loop: coding.repair({ checks: ["lint", coding.checkCall("fmt", tools.CHECK, { name: "fmt" })], baseline: false }),
+    });
+    assert.deepEqual((named["controller"] as { options: unknown }).options, {
+      baseline: false,
+      checks: ["lint", { evidence: "fmt", tool: "check", args: { name: "fmt" } }],
+    });
+    assert.deepEqual(named["verify"], { require: ["lint", "fmt"] });
+    // Without the tool check, a gate name that has no tool stays a gate name only.
+    const plain = configJSON({ tools: tools.readOnly(), loop: coding.repair(), verify: coding.requireEvidence("tests") });
+    assert.deepEqual(plain["controller"], { kind: "builtin", name: "coding.repair" });
+    assert.deepEqual(plain["verify"], { require: ["tests"] });
+    // Every option reaches the wire under its schema name.
+    const all = configJSON({
+      tools: tools.editing(),
+      loop: coding.repair({
+        system: "s",
+        instructions: "i",
+        offerTools: [tools.READ],
+        maxTurns: 3,
+        maxToolResultBytes: 100,
+        maxHistoryBytes: 1000,
+        maxTokens: 64,
+        modelOptions: { anthropic: { temperature: 0 } },
+        maxRepairs: 1,
+        baseline: true,
+        maxDenials: 2,
+      }),
+    });
+    assert.deepEqual((all["controller"] as { options: unknown }).options, {
+      system: "s",
+      instructions: "i",
+      tools: ["workspace.read"],
+      max_turns: 3,
+      max_tool_result_bytes: 100,
+      max_history_bytes: 1000,
+      max_tokens: 64,
+      model_options: { anthropic: { temperature: 0 } },
+      max_repairs: 1,
+      baseline: true,
+      max_denials: 2,
+    });
+    const review = configJSON({ tools: tools.readOnly(), loop: coding.review({ allowEffects: ["exec"], maxCorrections: 0 }) });
+    assert.deepEqual((review["controller"] as { options: unknown }).options, { allow_effects: ["exec"], max_corrections: 0 });
+    assert.deepEqual(coding.repoContext(), { builder: "coding.repo" });
+    assert.deepEqual(coding.repoContext({ maxMapBytes: 10, maxRuleBytes: 20 }).options, { repo_context: { max_map_bytes: 10, max_rule_bytes: 20 } });
+  });
+
+  test("tool sets, the built-in tools and loops", () => {
+    assert.deepEqual(tools.builtins(), [...tools.builtins()].sort());
+    assert.equal(tools.builtins().length, 14);
+    assert.ok(tools.isBuiltin(tools.EXEC_RUN) && !tools.isBuiltin("lint"));
+    assert.deepEqual(tools.effects(tools.EXEC_RUN), ["fs.read", "fs.write", "exec"]);
+    assert.deepEqual(tools.effects("lint"), []);
+    const worker = { command: ["/bin/true"] };
+    const set = tools.combine(builtinTools("a", "b"), workerTools("w", worker, "b", "c"), hostTools(lint));
+    assert.deepEqual(set.names, ["a", "b", "c", "lint"]);
+    assert.deepEqual(set.workers, { w: worker });
+    assert.ok(set.has("c") && !set.has("d"));
+    assert.ok(set instanceof ToolSet);
+    // A set cannot be changed through what it returns.
+    set.names.push("x");
+    assert.equal(set.has("x"), false);
+    const value = configJSON({ tools: set, loop: hostLoop("finisher", finisher), workers: { extra: { command: ["/bin/false"] } } });
+    assert.deepEqual(value["controller"], { kind: "host", name: "finisher" });
+    assert.deepEqual(Object.keys(value["workers"] as object).sort(), ["extra", "w"]);
+    assert.deepEqual(new Agent({ loop: builtinLoop("one-pass", { x: 1 }) }).runConfig().controller, { kind: "builtin", name: "one-pass", options: { x: 1 } });
+    assert.deepEqual(memoryStore(), { spec: "memory" });
+    assert.deepEqual(sqliteStore("/tmp/x.db"), { spec: "sqlite:/tmp/x.db" });
+  });
+});
+
+describe("agents with the runtime", { skip: noRuntime }, () => {
+  test("a host loop with a served model, tool and policy; the host's run ID", async (t) => {
+    const modelCalls: ModelCall[] = [];
+    const queries: PolicyQuery[] = [];
+    const controller = script(async (ctx) => {
+      const reply = (await ctx.model("coder", { messages: [userText("hi")], max_tokens: 8 })) as unknown as ChatOutput;
+      const linted = await ctx.tool("lint", {});
+      return ctx.success({ text: reply.text, lint: linted.value });
+    });
+    const agent = new Agent({
+      runtime: { runtime: needRuntime(), log: (message) => t.diagnostic(message) },
+      model: servedModel("local", (call: ModelCall): ChatOutput => {
+        modelCalls.push(call);
+        return { text: "hello", tool_calls: [], stop: "end", usage: { input_tokens: 1, output_tokens: 1 } };
+      }),
+      tools: tools.host(lint),
+      loop: hostLoop("scripted", controller),
+      policy: servedPolicy("gate", (query) => {
+        queries.push(query);
+        return policyAllow("fine");
+      }),
+      grants: tools.grants(tools.host(lint)),
+    });
+    t.after(() => agent.close());
+    const workspace = { workspace: disposable(tempDir(t, "reins-ts-agent-"), "fs.read", "exec") };
+    const run = await agent.start({ goal: "go", ...workspace }, { run: "chosen-1", ...step() });
+    assert.equal(run.id, "chosen-1");
+    const result = await run.wait(step());
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    assert.deepEqual(result.output, { text: "hello", lint: { warnings: 0 } });
+    assert.deepEqual(modelCalls.map((call) => [call.provider, call.role]), [["local", "coder"]]);
+    assert.deepEqual(queries.map((query) => query.tool), ["lint"]);
+    // The same ID again is run_exists and starts nothing.
+    await assert.rejects(agent.start({ goal: "go", ...workspace }, { run: "chosen-1", ...step() }), (error) => {
+      return isCode(error, "conflict") && (error as ReinsError).data?.["reason"] === "run_exists";
+    });
+    const other = await agent.start({ goal: "go", ...workspace }, step());
+    assert.ok(other.id !== "" && other.id !== "chosen-1");
+    // The script negotiated what it handles: a signal is refused.
+    const client = await agent.connect();
+    assert.deepEqual(client.capabilities, ALL_CAPABILITIES.filter((name) => SCRIPT_CAPABILITIES.includes(name)));
+    await assert.rejects(run.signal({ stop: true }, step()), (error) => isCode(error, "unsupported_capability"));
+    const again = await agent.run("chosen-1");
+    assert.equal(again.client, client);
+    assert.equal((await again.result(step())).status, "completed");
+    // Closing the agent closes its connection; the next use starts another runtime.
+    await agent.close();
+    assert.ok(client.error !== undefined);
+    const fresh = await agent.connect();
+    assert.notEqual(fresh, client);
+    await assert.rejects(fresh.result("chosen-1", step()), (error) => isCode(error, "not_found"));
+  });
+
+  test("an agent refuses a connection that negotiated more than its script handles", async () => {
+    const agent = new Agent({
+      runtime: { runtime: needRuntime(), capabilities: ALL_CAPABILITIES },
+      loop: hostLoop("scripted", finisher),
+    });
+    await assert.rejects(agent.connect(), /the connection negotiated \[.*"signal".*\], which the controller "scripted" does not handle/);
+    await agent.close();
+  });
+
+  test("a given client must serve what the configuration needs, and the agent does not close it", async (t) => {
+    const { client } = await connect(t, { controllers: { finisher } });
+    await assert.rejects(new Agent({ client, store: memoryStore(), loop: builtinLoop("one-pass") }).start({ goal: "x" }), /AgentConfig\.store/);
+    await assert.rejects(new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), /\(controller missing\)/);
+    await assert.rejects(
+      new Agent({ client, model: servedModel("m", () => null), tools: tools.host(lint), loop: hostLoop("finisher", finisher) }).start({ goal: "x" }),
+      /\(model m, tool lint\)/,
+    );
+    const agent = new Agent({ client, loop: hostLoop("finisher", finisher) });
+    const run = await agent.start({ goal: "echo" }, step());
+    assert.deepEqual((await run.wait(step())).output, { echoed: "echo" });
+    await agent.close();
+    assert.equal(client.error, undefined, "the agent closed a client it did not open");
+    // A host loop over a plain controller function declares nothing: nothing is refused.
+    const plain = new Agent({ client, loop: hostLoop("finisher", { decide: () => ({ action: finish("plain") }) }) });
+    assert.equal((await plain.connect()).error, undefined);
+  });
+
+  test("two agents share runs through a SQLite store", async (t) => {
+    const path = join(tempDir(t, "reins-ts-store-"), "runs.db");
+    const config = (): AgentConfig => ({
+      runtime: { runtime: needRuntime(), log: (message) => t.diagnostic(message) },
+      store: sqliteStore(path),
+      model: servedModel("fixed", () => ({ text: "done", tool_calls: [], stop: "end", usage: { input_tokens: 1, output_tokens: 1 } })),
+      loop: builtinLoop("one-pass"),
+    });
+    const first = new Agent(config());
+    const run = await first.start({ goal: "x" }, { run: "stored-1", ...step() });
+    const result = await run.wait(step());
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    await first.close();
+    const second = new Agent(config());
+    t.after(() => second.close());
+    const again = await second.run("stored-1", step());
+    const stored = await again.result(step());
+    assert.equal(stored.status, "completed");
+    assert.deepEqual(stored.output, result.output);
+    const events = await again.events(0, { limit: 1000, ...step() });
+    assert.ok(events.events.some((event) => event.type === "run.completed"));
+    // runtime.store and store must agree.
+    const clash = new Agent({ ...config(), runtime: { runtime: needRuntime(), store: "memory" } });
+    await assert.rejects(clash.connect(), /AgentConfig\.store .* and AgentConfig\.runtime\.store .* disagree/);
+  });
+});

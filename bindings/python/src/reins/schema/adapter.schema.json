@@ -1,0 +1,177 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/adapter.schema.json",
+  "title": "Reins protocol v1: runtime to adapter contract",
+  "description": "Worker handshake, invoke, reply, delta and cancel. The specification is protocol/README.md.",
+  "anyOf": [
+    {"$ref": "#/$defs/WorkerHelloRequest"},
+    {"$ref": "#/$defs/WorkerHelloReply"},
+    {"$ref": "#/$defs/InvokeRequest"},
+    {"$ref": "#/$defs/InvokeReply"},
+    {"$ref": "#/$defs/InvokeDelta"},
+    {"$ref": "#/$defs/CancelNotification"},
+    {"$ref": "common.schema.json#/$defs/ErrorReply"}
+  ],
+  "$defs": {
+    "WorkerProvides": {
+      "description": "What a worker serves.",
+      "type": "object",
+      "properties": {
+        "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}},
+        "tools": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/ToolSpec"}},
+        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}}
+      },
+      "additionalProperties": false
+    },
+    "WorkerHelloResult": {
+      "type": "object",
+      "properties": {
+        "protocol": {"description": "Version chosen from the offered range.", "type": "integer", "minimum": 1},
+        "worker": {"$ref": "common.schema.json#/$defs/PeerInfo"},
+        "capabilities": {"$ref": "common.schema.json#/$defs/Capabilities"},
+        "provides": {"$ref": "#/$defs/WorkerProvides"}
+      },
+      "required": ["protocol", "worker", "capabilities", "provides"],
+      "additionalProperties": false
+    },
+    "WorkerHelloRequest": {
+      "description": "Handshake, the first message the runtime sends to a worker.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "op": {"const": "hello"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "protocol": {"$ref": "common.schema.json#/$defs/ProtocolRange"},
+        "runtime": {"$ref": "common.schema.json#/$defs/PeerInfo"},
+        "capabilities": {"$ref": "common.schema.json#/$defs/Capabilities"}
+      },
+      "required": ["v", "op", "id", "protocol", "runtime", "capabilities"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "WorkerHelloReply": {
+      "description": "A worker's answer to the handshake.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "result": {"$ref": "#/$defs/WorkerHelloResult"}
+      },
+      "required": ["v", "id", "result"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InvokeRequest": {
+      "description": "Invoke a named adapter capability.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "op": {"const": "invoke"},
+        "id": {"description": "Call ID, unique per attempt.", "$ref": "common.schema.json#/$defs/CallId"},
+        "capability": {"$ref": "common.schema.json#/$defs/AdapterCapability"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "args": {"description": "Arguments. For tools they were validated against `input_schema`.", "type": "object"},
+        "deadline_ms": {"description": "Milliseconds the receiver has to send the final reply.", "type": "integer", "minimum": 1},
+        "effect": {
+          "description": "Effect this call executes. It is the same in every attempt of that effect.",
+          "$ref": "common.schema.json#/$defs/EffectId"
+        },
+        "handles": {"$ref": "common.schema.json#/$defs/Handles"},
+        "options": {"description": "Static configuration of the adapter taken from the run configuration.", "type": "object"}
+      },
+      "required": ["v", "op", "id", "capability", "run", "args", "deadline_ms"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InvokeReply": {
+      "description": "Successful final reply to an `invoke`.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/CallId"},
+        "value": {"description": "Result. For tools it is validated against `output_schema`."},
+        "evidence": {
+          "description": "Observations of the call. The engine binds them.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/Evidence"}
+        }
+      },
+      "required": ["v", "id", "value"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InvokeDelta": {
+      "description": "Stream item: partial output of an `invoke` that is still running.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/CallId"},
+        "delta": {"description": "Increment. Model adapters with canonical shapes send ChatDelta."}
+      },
+      "required": ["v", "id", "delta"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "CancelNotification": {
+      "description": "Tells the receiver to stop working on a request that is in flight. Never answered.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "op": {"const": "cancel"},
+        "id": {"description": "The `id` of the request to stop.", "$ref": "common.schema.json#/$defs/MessageId"}
+      },
+      "required": ["v", "op", "id"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ModelCallOptions": {
+      "description": "`options` of an `invoke` that targets `model:<provider>`.",
+      "type": "object",
+      "properties": {
+        "role": {"description": "Model role the controller named.", "$ref": "common.schema.json#/$defs/Name"},
+        "model": {"description": "Provider's model identifier from the run configuration.", "type": "string", "minLength": 1},
+        "options": {"description": "Provider options from the run configuration.", "type": "object"}
+      },
+      "required": ["role"],
+      "additionalProperties": false
+    },
+    "PolicyQuery": {
+      "description": "`args` of an `invoke` that targets `policy:<name>`: the effect to decide on.",
+      "type": "object",
+      "properties": {
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Exact arguments of the tool action.", "type": "object"},
+        "args_hash": {
+          "description": "Digest of the RFC 8785 canonical form of `args`.",
+          "$ref": "common.schema.json#/$defs/Digest"
+        },
+        "effects": {"description": "Declared effects of the tool.", "$ref": "common.schema.json#/$defs/EffectClasses"},
+        "workspace": {"$ref": "common.schema.json#/$defs/WorkspaceId"},
+        "workspace_revision": {"$ref": "common.schema.json#/$defs/RevisionId"},
+        "paths": {"description": "Paths the call touches, when the tool can tell.", "$ref": "common.schema.json#/$defs/Paths"},
+        "patch_ref": {
+          "description": "Diff the call would apply, when it is a patch.",
+          "$ref": "common.schema.json#/$defs/ArtifactId"
+        }
+      },
+      "required": ["effect", "tool", "args", "args_hash", "effects"],
+      "additionalProperties": false
+    },
+    "PolicyDecision": {
+      "description": "`value` of a reply from `policy:<name>`.",
+      "type": "object",
+      "properties": {
+        "decision": {"$ref": "common.schema.json#/$defs/PolicyDecisionKind"},
+        "reason": {"description": "Why, for people. Reported in `policy.decided`.", "type": "string"},
+        "deadline_ms": {
+          "description": "With `defer`: milliseconds after which the approval request expires.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["decision"],
+      "additionalProperties": false
+    }
+  }
+}

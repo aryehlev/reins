@@ -1,0 +1,450 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "malformed-connection-faults",
+  "category": "malformed",
+  "title": "Lines that are malformed or have no usable id are faults of the connection",
+  "description": "Through the raw channel. A line that is not well-formed (not JSON, not an object, not UTF-8, two members of one name, longer than 16 MiB) or has no string id the runtime can read cannot be answered: the runtime discards it, closes its own requests in flight, stops reading and exits with status 0. Each fault is sent to a fresh runtime process. A line of exactly 16 MiB is accepted.",
+  "spec": [
+    "2.1",
+    "2.3",
+    "2.6",
+    "2.7",
+    "10.7"
+  ],
+  "capabilities": [],
+  "transport": "raw",
+  "steps": [
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "this is not JSON",
+      "note": "A connection fault: not a JSON text."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "[1,2,3]",
+      "note": "A connection fault: a JSON array."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "op": "result",
+        "params": {
+          "run": "x"
+        }
+      },
+      "note": "A connection fault: no id."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": 7,
+        "op": "result",
+        "params": {
+          "run": "x"
+        }
+      },
+      "note": "A connection fault: an id that is not a string."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "base64": "eyJ2IjoxLCJpZCI6InUxIiwib3AiOiJyZXN1bHQiLCJwYXJhbXMiOnsicnVuIjoi//4ifX0=",
+      "newline": true,
+      "note": "A connection fault: bytes that are not UTF-8."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "{\"v\":1,\"id\":\"\\ud800\",\"op\":\"result\",\"params\":{\"run\":\"x\"}}",
+      "note": "A connection fault: an unpaired surrogate escape in the id."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "line": "{\"v\":1,\"id\":\"d1\",\"id\":\"d2\",\"op\":\"result\",\"params\":{\"run\":\"x\"}}",
+      "note": "A connection fault: two members with the same name."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0
+    },
+    {
+      "op": "restart"
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "h1",
+        "op": "hello",
+        "params": {
+          "protocol": {
+            "min": 1,
+            "max": 1
+          },
+          "host": {
+            "name": "raw-conformance",
+            "version": "1"
+          },
+          "capabilities": [
+            "model",
+            "tool",
+            "finish",
+            "fail"
+          ]
+        }
+      }
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "h1"
+      },
+      "expect": {
+        "result": {
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "big",
+        "op": "signal",
+        "params": {
+          "run": "nobody",
+          "input": {
+            "$repeat": [
+              "a",
+              16777146
+            ]
+          }
+        }
+      },
+      "note": "Exactly 16 MiB including the line feed: a receiver MUST accept it."
+    },
+    {
+      "op": "receive",
+      "match": {
+        "id": "big"
+      },
+      "expect": {
+        "error": {
+          "code": "not_found"
+        }
+      },
+      "timeout_ms": 60000
+    },
+    {
+      "op": "send",
+      "message": {
+        "v": 1,
+        "id": "bigger",
+        "op": "signal",
+        "params": {
+          "run": "nobody",
+          "input": {
+            "$repeat": [
+              "a",
+              16777147
+            ]
+          }
+        }
+      },
+      "note": "One byte more than 16 MiB: malformed, a connection fault."
+    },
+    {
+      "op": "closed",
+      "exit_code": 0,
+      "timeout_ms": 60000
+    }
+  ]
+}

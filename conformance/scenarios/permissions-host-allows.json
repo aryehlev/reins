@@ -1,0 +1,69 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-host-allows",
+  "category": "permissions",
+  "title": "A host policy that authorizes everything",
+  "description": "With a host-served policy the runtime asks the host before every tool action that passed the grants check, with a policy query bound to the exact action. An allow lets the patch run at once, without an approval request.",
+  "spec": ["7.8", "10.4", "8.12"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}},
+          {"expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "value": {"$type": "object"}}}, "action": {"type": "finish", "output": "patched"}}
+        ]
+      }
+    },
+    "policies": {
+      "trusting": {"rules": [{"decision": "allow", "reason": "the host authorizes everything"}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"kind": "host", "name": "trusting"}
+      }
+    },
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "patched", "diffs": [{"$any": true}]}},
+    {"op": "files", "expect": {"repo/notes.txt": "new\n"}},
+    {
+      "op": "calls",
+      "kind": "policy",
+      "name": "trusting",
+      "expect": {
+        "invoked": 1,
+        "requests": [
+          {
+            "effect": {"$prefix": "edit/"},
+            "tool": "workspace.apply_patch",
+            "args": {"$exact": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}},
+            "args_hash": {"$prefix": "sha256:"},
+            "effects": ["fs.write"],
+            "paths": ["notes.txt"],
+            "patch_ref": {"$type": "string"},
+            "workspace": {"$type": "string"},
+            "workspace_revision": {"$type": "string"}
+          }
+        ]
+      }
+    },
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": ["run.started", "step.decided", "policy.decided", "tool.started", "tool.completed", "step.decided", "run.completed"],
+      "expect": {"events": [{}, {}, {"tool": "workspace.apply_patch", "decision": "allow", "reason": "the host authorizes everything"}, {}, {}, {}, {}]}
+    }
+  ]
+}

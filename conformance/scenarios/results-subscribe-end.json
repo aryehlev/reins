@@ -1,0 +1,73 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "results-subscribe-end",
+  "category": "results",
+  "title": "Subscribe to a run: replay, live durable and ephemeral events, end, unsubscribe",
+  "description": "A subscription replays the durable events after its cursor, delivers live events including ephemeral model deltas, and ends with one end notification once the run is final. A subscription closed early is unsubscribed; a subscription to a final run replays and ends.",
+  "spec": ["8.5", "8.13", "10.5"],
+  "capabilities": ["model", "finish", "input"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "watch": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": "Anything to add?", "deadline_ms": 2000}},
+          {"expect": {"event": {"type": "input", "error": {"code": "request_expired"}}}, "action": {"type": "model", "name": "coder", "args": {"prompt": "write"}}},
+          {"expect": {"event": {"type": "model", "name": "coder", "value": {"text": "one two"}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}
+        ]
+      }
+    },
+    "models": {
+      "streamer": {
+        "replies": [{"progress": [{"text": "one "}, {"text": "two"}], "value": {"text": "one two"}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "live",
+      "task": {"input": {"task": "stream"}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "watch"}, "models": {"coder": {"provider": "streamer"}}}
+    },
+    {
+      "op": "subscribe",
+      "run": "live",
+      "after": 0,
+      "timeout_ms": 15000,
+      "note": "The input request expires two seconds after it was made; the model call, with its deltas, happens while the subscription is live.",
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "input.expired", "run.status", "step.decided", "model.started", "model.completed", "step.decided", "run.completed"],
+      "expect": {
+        "ended": true,
+        "events": [{"seq": 1}, {"seq": 2}, {"seq": 3}, {"seq": 4, "status": "awaiting_input"}, {"seq": 5}, {"seq": 6, "status": "running"}, {"seq": 7}, {"seq": 8}, {"seq": 9}, {"seq": 10}, {"seq": 11}],
+        "ephemeral": {"$contains": {"type": "model.delta", "run": "live", "ephemeral": true, "seq": 8, "name": "coder", "call": {"$type": "string"}, "delta": {"$type": "object"}}}
+      }
+    },
+    {
+      "op": "subscribe",
+      "run": "live",
+      "after": 0,
+      "count": 3,
+      "note": "Closing a subscription before its end unsubscribes it.",
+      "types": ["run.started", "step.decided", "input.requested"],
+      "expect": {"ended": false}
+    },
+    {
+      "op": "subscribe",
+      "run": "live",
+      "after": 9,
+      "note": "A subscription to a final run delivers the remaining events, without ephemeral ones, then ends.",
+      "types": ["step.decided", "run.completed"],
+      "expect": {"events": {"$len": 2}, "ephemeral": [], "ended": true}
+    },
+    {
+      "op": "subscribe",
+      "run": "live",
+      "after": 11,
+      "expect": {"$exact": {"events": [], "ephemeral": [], "ended": true}}
+    },
+    {"op": "result", "run": "live", "expect": {"status": "completed", "output": {"$exact": {"text": "one two"}}}},
+    {"op": "subscribe", "run": "nobody", "after": 0, "error": {"code": "not_found"}}
+  ]
+}

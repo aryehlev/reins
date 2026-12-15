@@ -1,0 +1,346 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "payloads-unicode",
+  "category": "payloads",
+  "title": "Unicode content passes through every slot unchanged",
+  "description": "Text with characters from several planes, combining marks, right-to-left marks, a zero-width-joiner sequence, U+2028, U+2029, U+0085, a NUL, a byte order mark and quotes travels through the task input, a decide request, a model call, a tool call, a signal, a custom event and the result without being normalized, trimmed or re-encoded. Precomposed and decomposed forms stay different strings.",
+  "spec": [
+    "2.6",
+    "2.1",
+    "6.1",
+    "7.3"
+  ],
+  "capabilities": [
+    "model",
+    "tool",
+    "finish",
+    "signal",
+    "emit",
+    "input"
+  ],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "echo": {
+        "decisions": [
+          {
+            "expect": {
+              "input": {
+                "$exact": {
+                  "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞",
+                  "pre": "é",
+                  "de": "é"
+                }
+              }
+            },
+            "action": {
+              "type": "input",
+              "prompt": "Ünïcödé prompt ✓"
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "input",
+                "value": {
+                  "$exact": {
+                    "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+                  }
+                }
+              },
+              "signals": [
+                {
+                  "input": {
+                    "$exact": {
+                      "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+                    }
+                  }
+                }
+              ]
+            },
+            "action": {
+              "type": "model",
+              "name": "coder",
+              "args": {
+                "text": {
+                  "$from": "/input/text"
+                }
+              }
+            },
+            "emit": [
+              {
+                "name": "echo",
+                "data": {
+                  "text": {
+                    "$from": "/input/text"
+                  },
+                  "pre": {
+                    "$from": "/input/pre"
+                  },
+                  "de": {
+                    "$from": "/input/de"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "model",
+                "value": {
+                  "$exact": {
+                    "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+                  }
+                }
+              }
+            },
+            "action": {
+              "type": "tool",
+              "name": "echo",
+              "args": {
+                "text": {
+                  "$from": "/event/value/text"
+                }
+              }
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "value": {
+                  "$exact": {
+                    "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+                  }
+                }
+              }
+            },
+            "action": {
+              "type": "finish",
+              "output": {
+                "text": {
+                  "$from": "/event/value/text"
+                },
+                "pre": {
+                  "$from": "/input/pre"
+                },
+                "de": {
+                  "$from": "/input/de"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "models": {
+      "mirror": {
+        "replies": [
+          {
+            "progress": [
+              {
+                "text": {
+                  "$from": "/args/text"
+                }
+              }
+            ],
+            "value": {
+              "text": {
+                "$from": "/args/text"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "tools": {
+      "echo": {
+        "description": "Return the text.",
+        "input_schema": {
+          "type": "object"
+        },
+        "effects": [],
+        "idempotent": true,
+        "replies": [
+          {
+            "progress": [
+              {
+                "text": {
+                  "$from": "/args/text"
+                }
+              }
+            ],
+            "value": {
+              "text": {
+                "$from": "/args/text"
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "unicode",
+      "task": {
+        "input": {
+          "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞",
+          "pre": "é",
+          "de": "é"
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "host",
+          "name": "echo"
+        },
+        "models": {
+          "coder": {
+            "provider": "mirror"
+          }
+        },
+        "tools": [
+          "echo"
+        ],
+        "policy": {
+          "default": "allow"
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "unicode",
+      "status": "awaiting_input",
+      "expect": {
+        "pending": [
+          {
+            "prompt": "Ünïcödé prompt ✓"
+          }
+        ]
+      },
+      "save": {
+        "request": "/pending/0/id"
+      }
+    },
+    {
+      "op": "signal",
+      "run": "unicode",
+      "input": {
+        "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+      }
+    },
+    {
+      "op": "resolve",
+      "run": "unicode",
+      "request": {
+        "$var": "request"
+      },
+      "response": {
+        "value": {
+          "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "unicode",
+      "status": "completed",
+      "expect": {
+        "output": {
+          "$exact": {
+            "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞",
+            "pre": "é",
+            "de": "é"
+          }
+        }
+      }
+    },
+    {
+      "op": "result",
+      "run": "unicode",
+      "note": "Code points are counted, not bytes or UTF-16 units: the decomposed form has two, the G clef one.",
+      "expect": {
+        "output": {
+          "pre": {
+            "$len": 1
+          },
+          "de": {
+            "$len": 2
+          },
+          "text": {
+            "$len": 111
+          }
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "unicode",
+      "event": {
+        "type": "custom",
+        "name": "echo"
+      },
+      "expect": {
+        "data": {
+          "$exact": {
+            "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞",
+            "pre": "é",
+            "de": "é"
+          }
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "unicode",
+      "event": {
+        "type": "tool.completed"
+      },
+      "expect": {
+        "args": {
+          "$absent": true
+        },
+        "value": {
+          "$exact": {
+            "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+          }
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "unicode",
+      "event": {
+        "type": "model.completed"
+      },
+      "expect": {
+        "value": {
+          "$exact": {
+            "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+          }
+        }
+      }
+    },
+    {
+      "op": "calls",
+      "kind": "tool",
+      "name": "echo",
+      "expect": {
+        "requests": [
+          {
+            "args": {
+              "$exact": {
+                "text": "Ελληνικά · עברית ‏RTL‏ · 中文 · 😀 👩‍👩‍👧 · é ≠ é ·  line paranext · tab\t · quote\" · backslash\\ · nul\u0000 · bom﻿ · 𝄞"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ]
+}
