@@ -43,7 +43,7 @@
 //! | [`hash`] | SHA-256 digests and RFC 8785 canonical JSON for argument hashes. |
 //! | [`diff`] | Unified diffs: parse, apply, reverse, produce. |
 //! | [`wire`] | A tap on every message the engine produces, and a schema check built on it. |
-//! | [`testing`] | Failure injection for stores. |
+//! | [`testing`] | Failure injection for stores, and a conformance suite for store implementations ([`testing::store_suite`]). |
 //! | [`error`] | [`Error`], the structured error objects of the specification. |
 //!
 //! The crate's `README.md` describes the durability model and the host API in prose.

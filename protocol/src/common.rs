@@ -584,9 +584,11 @@ impl Evidence {
 /// that the call was given.
 ///
 /// `workspace` and `revision` are present together, or both absent when the call had no
-/// workspace handle.
+/// workspace handle; deserialization refuses one without the other, as the schema does
+/// (`dependentRequired`), so that every reader (a script journal read in Rust or in another
+/// language) sees the same evidence.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "BoundEvidenceWire")]
 pub struct BoundEvidence {
     /// Name that a verification requirement refers to.
     pub name: Name,
@@ -614,6 +616,48 @@ pub struct BoundEvidence {
     /// Revision the workspace handle carried when the tool was invoked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<RevisionId>,
+}
+
+/// The members of [`BoundEvidence`] as they arrive, before the pairing check.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundEvidenceWire {
+    name: Name,
+    passed: bool,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    data: Option<Value>,
+    call: CallId,
+    effect: EffectId,
+    tool: Name,
+    #[serde(default)]
+    workspace: Option<WorkspaceId>,
+    #[serde(default)]
+    revision: Option<RevisionId>,
+}
+
+impl TryFrom<BoundEvidenceWire> for BoundEvidence {
+    type Error = &'static str;
+
+    fn try_from(wire: BoundEvidenceWire) -> Result<Self, Self::Error> {
+        match (&wire.workspace, &wire.revision) {
+            (Some(_), None) => return Err("bound evidence with a workspace needs its revision"),
+            (None, Some(_)) => return Err("bound evidence with a revision needs its workspace"),
+            _ => {}
+        }
+        Ok(Self {
+            name: wire.name,
+            passed: wire.passed,
+            summary: wire.summary,
+            data: wire.data,
+            call: wire.call,
+            effect: wire.effect,
+            tool: wire.tool,
+            workspace: wire.workspace,
+            revision: wire.revision,
+        })
+    }
 }
 
 string_enum! {
@@ -1093,6 +1137,38 @@ mod tests {
         // A tool cannot bind evidence itself.
         let forged = json!({"name": "tests", "passed": true, "revision": "rev_9"});
         assert!(serde_json::from_value::<Evidence>(forged).is_err());
+    }
+
+    #[test]
+    fn bound_evidence_has_its_workspace_and_revision_together() {
+        let base =
+            json!({"name": "c", "passed": true, "call": "c1", "effect": "run/1", "tool": "read"});
+        let with = |members: Value| {
+            let mut value = base.clone();
+            for (key, member) in members.as_object().unwrap() {
+                value[key] = member.clone();
+            }
+            serde_json::from_value::<BoundEvidence>(value)
+        };
+        for half in [json!({"workspace": "ws_2"}), json!({"revision": "rev_2"})] {
+            let error = with(half.clone()).unwrap_err().to_string();
+            assert!(error.contains("needs its"), "{half}: {error}");
+        }
+        let both = with(json!({"workspace": "ws_2", "revision": "rev_2", "data": null})).unwrap();
+        assert_eq!(
+            (
+                both.workspace.unwrap().as_str(),
+                both.revision.unwrap().as_str()
+            ),
+            ("ws_2", "rev_2")
+        );
+        assert_eq!(both.data, Some(Value::Null), "null data is kept");
+        let neither = with(json!({})).unwrap();
+        assert_eq!(serde_json::to_value(&neither).unwrap(), base);
+        assert!(
+            with(json!({"extra": 1})).is_err(),
+            "unknown members are errors"
+        );
     }
 
     #[test]

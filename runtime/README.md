@@ -1,0 +1,381 @@
+# reins-runtime
+
+The Reins runtime process. It serves **one host** over **one JSON Lines connection** (contract 1,
+[protocol section 8](../protocol/README.md#8-contract-1-host-and-runtime)): the binary `reins-runtime` on its
+standard input and output, the library over any pair of byte streams. Behind the connection it runs a
+`reins_core::Engine` with the built-ins of this repository registered (store, directory workspaces, repository
+tools, model adapters, reference and coding controllers), serves the controllers, tools, models and policies the
+host itself provides on the same connection (section 8.12), and starts, talks to and stops the worker processes
+that run configurations name (contract 3, sections 7 and 9).
+
+```sh
+reins-runtime --store sqlite:/var/lib/reins/runs.db --state-dir /var/lib/reins/state --recover
+```
+
+```rust
+use reins_runtime::{serve, RuntimeOptions, Settings};
+
+let (reader, writer) = (tokio::io::stdin(), tokio::io::stdout());
+serve(reader, writer, RuntimeOptions::new(Settings::default())).await?;
+```
+
+## Guarantees
+
+* **Machine-facing.** No prompts, no colours, no terminal handling, nothing interactive.
+* **Standard output carries protocol messages only**, one JSON object per line, each followed by a line feed and
+  flushed. `--help` and `--version` are the only exceptions (they print text and exit).
+* **Standard error is silent unless `--log` (setting `log`) is given**, with one exception: the single line that
+  explains why the binary could not start (bad arguments, a store that cannot be opened). With `--log`, every
+  diagnostic line starts with `reins-runtime: `, and each line a worker writes to its standard error is forwarded
+  as `reins-runtime: [the worker <name> of run <run>] <line>`; without it, workers' standard error is discarded.
+  Either way it is always read, so a worker never blocks on it: bytes that are not UTF-8 are replaced (U+FFFD), a
+  line longer than 8 KiB is cut (`... (<n> more bytes)`), and a last line without a line feed is still forwarded.
+  Diagnostic lines are written synchronously: with `--log`, the host must read the runtime's standard error.
+* **Exit status:** `0` after a clean shutdown (end of input, SIGTERM, SIGINT, a connection fault, or `--help` and
+  `--version`); `1` when the runtime could not be set up (store, state directory, settings that only fail when
+  applied, such as an unreadable replay file); `2` for bad arguments or a bad settings file.
+* **Credentials come only from the runtime's own environment.** Settings name no credentials; run configurations
+  can name the *variable* an adapter reads (`api_key_env`), never a value, and only a variable the settings allow
+  for that endpoint; nothing on the wire carries one. A run configuration cannot point a built-in model adapter at
+  another endpoint, nor send a credential to an endpoint, unless the settings allow it
+  ([Model endpoint allowlist](#model-endpoint-allowlist)), and cannot copy a variable of the runtime's environment
+  into a worker unless `workers.allow_env_from` lists it ([Workers](#workers-sections-7-and-9)). The runtime itself writes no
+  credential into any message, event, error, artifact or diagnostic line (tests/adversarial_process.rs plants
+  credentials in the runtime's environment and looks for them everywhere).
+* **What a run configuration is trusted with.** A configuration that names `workers` starts programs of its
+  choice as the runtime's user. Such a program gets none of the runtime's environment beyond the baseline and
+  what `workers.allow_env_from` allows, and on Linux the binary makes itself non-dumpable
+  (`PR_SET_DUMPABLE` 0) at start, so a worker without `CAP_SYS_PTRACE` cannot read `/proc/<runtime>/environ`.
+  But it can read every file and reach every service the runtime's user can, and what it returns travels on
+  the wire like any tool value. Accept `workers` only from parties you would let run code as that user, or run
+  the runtime as a user (or in a container) that holds nothing else of value; a runtime run as root gives its
+  workers `CAP_SYS_PTRACE` and so every process's environment. Embedders of `serve` set the process's
+  dumpability themselves.
+* **Runs outlive the connection.** Nothing in flight is recorded as failed because the connection ended, whatever
+  the reason: runs stay in the store as they were, and the leases of active runs are released at shutdown so
+  another process can recover them at once.
+
+## Command line
+
+```
+reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir DIR]
+              [--recover] [--lease-ms N] [--allow-endpoint URL]...
+              [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
+              [--allow-env-from NAME]... [--log]
+reins-runtime --help | --version
+```
+
+| Flag | Setting | Meaning |
+|---|---|---|
+| `--settings FILE` | | Read the settings file first (JSON, below). Flags override it. |
+| `--store memory` / `--store sqlite:PATH` | `store` | Where runs are stored. |
+| `--state-dir DIR` | `state_dir` | The state directory of the directory workspaces. |
+| `--recover` | `recover: true` | Recover the store's non-final runs after `hello`. |
+| `--lease-ms N` | `lease_ms` | The ownership lease of active runs, N > 0. |
+| `--allow-endpoint URL` | `models.allow_endpoints` (appended: `URL`) | An endpoint run configurations may name, which receives no credential. Repeatable. |
+| `--allow-endpoint-key NAME=URL` | `models.allow_endpoints` (appended: `{"url": URL, "key_env": [NAME]}`) | An endpoint run configurations may name, and a credential variable that may be sent to it. Repeatable; entries for one URL are merged. |
+| `--allow-key-env NAME` | `models.allow_key_env` (appended) | A credential variable a binding of a provider's own endpoint may name in `api_key_env`. Repeatable. |
+| `--allow-env-from NAME` | `workers.allow_env_from` (appended) | A variable of the runtime's environment that `{"from": NAME}` may copy into a worker. Repeatable. |
+| `--log` | `log: true` | Diagnostics on standard error. |
+| `--help`, `-h` / `--version` | | Print the usage / `reins-runtime <version>` and exit with 0. |
+
+`--flag=value` works as well as `--flag value`. Unknown flags, a missing value, a value for a flag that takes none,
+`--settings` given twice and settings that fail the checks below exit with 2.
+
+## Settings
+
+A settings file is one JSON object; unknown members are refused, everything is optional.
+
+```json
+{
+  "store": "sqlite:/var/lib/reins/runs.db",
+  "state_dir": "/var/lib/reins/state",
+  "recover": true,
+  "lease_ms": 30000,
+  "log": false,
+  "tools": {
+    "checks": {"detect": "base", "timeout_ms": 600000},
+    "exec": [{"argv": ["cargo", "fmt", "--check"]}, {"argv": ["cargo", "test"], "extra_args": true}]
+  },
+  "models": {
+    "allow_endpoints": [
+      "http://127.0.0.1:8000/v1",
+      {"url": "https://llm-gateway.internal.example/v1", "key_env": ["LLM_GATEWAY_KEY"]}
+    ],
+    "allow_key_env": ["TEAM_ANTHROPIC_KEY"],
+    "replay": {"recorded": {"file": "/var/lib/reins/coder.jsonl", "sequential": false}}
+  },
+  "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]}
+}
+```
+
+| Setting | Type | Default | Meaning |
+|---|---|---|---|
+| `store` | `"memory"` or `"sqlite:<path>"` | `"memory"` | `memory`: runs end with the process. `sqlite:<path>`: the durable store of [`reins-sqlite`](../adapters/sqlite) in that file (created if missing; its directory must exist), shared by every runtime process that opens it. A file that cannot be opened exits with 1 and names the reason (`schema_too_new`, `not_a_reins_store`, ...). |
+| `state_dir` | path | a private temporary directory | Where `DirWorkspaces` keeps its state (`<state_dir>/workspaces`: object stores, revision manifests, disposable copies). Created if missing and never removed. Without it the runtime uses a fresh directory under the system's temporary directory (mode 0700), removed when the runtime stops, so workspaces do not survive the process: **set it whenever runs must be recovered by another process.** |
+| `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). |
+| `lease_ms` | integer > 0 | the engine's (60000) | The ownership lease of active runs. A process that crashes keeps its runs leased for at most this long. |
+| `log` | bool | `false` | Diagnostics and the workers' standard error on standard error. |
+| `tools.checks` | object | detection from marker files | Options of the built-in `check` tool, as `reins_tools::CheckTool::from_options` reads them: `detect` (`"base"`, `"current"`, `"off"` or a bool), `profiles` (explicit check profiles), `isolation` (`"process"`, `"sandbox"`, `"none"`), `timeout_ms`. |
+| `tools.exec` | array of `{"argv": [...], "extra_args": bool}` | `[]` | The argument vectors `exec.run` may run (an `ExecRule` each: a call must start with `argv`; further arguments only with `extra_args`). Empty: there is no `exec.run` tool. |
+| `models.allow_endpoints` | array of URLs or `{"url": URL, "key_env": [NAME, ...]}` | `[]` | The `base_url` values run configurations may set for `anthropic` and `openai`, each with the credential variables that may be sent to it (none for a bare URL; below). Each URL must be an `http` or `https` URL with a host and without credentials; trailing slashes are ignored. |
+| `models.allow_key_env` | array of variable names | `[]` | The variables a binding *without* `base_url` (the provider's own endpoint) may name in `api_key_env`, besides the provider's own: `ANTHROPIC_API_KEY` for `anthropic`, `OPENAI_API_KEY` for `openai` (below). |
+| `models.replay` | object: provider name → `{"file": path, "sequential": bool}` | `{}` | Extra model providers that answer from a recording (`reins_models::ReplayProvider`, the JSON Lines a `RecordingProvider` writes): by request key, or in file order with `sequential`. No network, no credentials. A name may not be `anthropic` or `openai`. |
+| `workers.hello_ms` | integer > 0 | `10000` | How long a worker has to answer `hello`. |
+| `workers.max_restarts` | integer ≥ 0 | `3` | How often a worker that exited is started again, per run and worker. |
+| `workers.stop_ms` | integer > 0 | `2000` | How long a worker has to exit after its standard input was closed before it is killed. |
+| `workers.allow_env_from` | array of variable names | `[]` | The variables of the runtime's environment that a worker's `{"from": NAME}` may copy. Any other `{"from"}` fails `start` with `denied`, `data.path` `/workers/<worker>/env/<KEY>`, `data.reason` `env_not_allowed`, whether the variable is set or not; a listed variable that is not set is `validation_failed` (section 9). |
+
+Settings configure the process. A run configuration arrives with each `start` and cannot change them.
+
+## The host connection
+
+* **Framing and validation.** Lines are split on the line feed byte only and may be at most 16 MiB. Every line is
+  checked in the order of section 2.7: well-formed JSON object, usable `id`, `v`, known `op`, then the request's
+  schema (embedded in `reins-protocol`). A malformed request gets an error reply (`invalid_message` with
+  `data.path`, `unsupported_version`, `unsupported_op`); a line that is not well-formed, or has no usable `id`, is
+  a **connection fault**: the runtime stops reading and shuts down as at the end of input (below); then it fails
+  its requests still in flight to the host with `invalid_message`. Because the engine has already stopped by
+  then, no run records that failure: a new connection recovers those runs. A string with an unpaired surrogate
+  escape (`"\ud83d"` alone) does not make the line malformed (section 2.6): a request that holds one gets
+  `invalid_message` with `data.path` at the string, a reply or stream item that holds one fails only its request,
+  and the connection stays open; only an unpaired escape in the `id` itself is a connection fault.
+* **`hello` first, once.** Any other request before it fails with `conflict`, `data.reason` `hello_required`; a
+  second `hello` with `conflict`, `data.reason` `hello_repeated`. The version is the highest both sides speak (else
+  `unsupported_version` with `data.supported`). The runtime offers every capability of version 1 except
+  `children`; the connection's set is the base set plus what both offered. `hello` is handled before the next line
+  is read, so requests pipelined after it see its outcome. The reply's `runtime` is `{"name": "reins", "version":
+  <crate version>}`. A name listed twice in one list of `provides` fails `hello` with `invalid_message` and
+  `data.path` at the second one.
+* **Operations.** `start`, `events`, `subscribe`, `unsubscribe`, `signal`, `resolve`, `cancel`, `resume`,
+  `result`, `artifact` map to the engine's host API one to one, with its errors (section 8 lists them).
+  Every request after `hello` runs as a task of its own: no operation blocks the connection (section 8.1), so a
+  `result` with `wait_ms` or a `start` that waits for a worker's handshake never delays other requests, and replies
+  are written in the order they complete.
+* **Subscriptions** write `event` notifications one at a time, each after the previous one was written; the engine
+  coalesces ephemeral events (`model.delta`, `tool.progress`) for a subscriber that falls behind (`coalesced`
+  counts them), so a slow host never makes the runtime buffer without bound. A subscription ends with `end`.
+  After the reply to `unsubscribe` nothing more is written for it. `unsubscribe` is idempotent: a `sub` that
+  ended (by `end` or an earlier `unsubscribe`) gets `{}` again, for the last 4096 ended subscriptions of the
+  connection; any other `sub` is `not_found` with `data.sub`.
+* **A host that does not read.** Lines waiting to be written to the host are counted; while they exceed
+  `OUTPUT_BACKLOG_BYTES` (16 MiB, one line of the largest size) the runtime reads no further request, and resumes
+  when the host catches up. Replies whose size the host chooses (`artifact`, `events`) are prepared at most 16 at
+  a time (`LARGE_REPLIES`), each place freed only once its reply was written; an `events` request with `wait_ms`
+  waits for its first event without taking a place. Pipelining requests therefore never makes the runtime hold
+  more than a bounded amount of output, and a host that stops reading stalls only itself: runs go on.
+* **Bounds and duplicate ids.** At most 4096 requests are in flight and 4096 subscriptions open on a connection;
+  one more fails with `internal`, `retryable: true`, `data.reason` `too_many_requests` or
+  `too_many_subscriptions` and `data.limit`. A request whose `id` equals one still in flight is refused with
+  `invalid_message`, `data.path` `/id`, and not executed (section 2.3); its reply carries that `id`, and the
+  first request still gets its own reply. Once a request's reply is queued, its `id` may come again.
+
+## What the host serves (section 8.12)
+
+Whatever the host lists under `provides` in `hello` is served on the same connection, in the other direction,
+with the runtime's own id space: the runtime sends `decide` and `invoke` requests and `cancel` notifications, the
+host replies.
+
+* **Controllers** (`config.controller.kind` `host`): `decide` requests always carry `"op": "decide"`, and
+  `controller` when the host provides more than one. The connection's negotiated capability set governs them.
+  Replies are checked as section 6.5 says, in that order: an error reply is the controller's own error; a reply
+  whose `v` is wrong, an action of an unknown type or one that needs a capability the connection did not negotiate
+  (`unsupported_action`), a member that needs one (`unsupported_capability`), and a reply that fails the schema
+  (`invalid_message`) fail the run with `controller_failed` and the reason in `data.cause`; so does the absence of
+  a reply within `config.deadlines.decide_ms` (`deadline_exceeded`).
+* **Tools, models and policies** (`provides.tools`, `.models`, `.policies`): `invoke` with `tool:<name>`,
+  `model:<name>` (with `options` `{"role", "model"?, "options"?}` from the binding) or `policy:<name>` (with a
+  `PolicyQuery` as `args` and no `effect`). Stream items (`delta`) become `tool.progress` and `model.delta`
+  events. Deadlines are `tool_ms`, `model_ms`, and for policy queries `decide_ms`. A failing policy query, or a
+  reply that is not a policy decision, denies.
+* **Ids.** `decide`: `<run>/<revision>`. `invoke`: `<run>/<call>`, where `<call>` is the engine's call ID
+  (`call_<n>`, the `call` of events and evidence); policy queries: `<effect>/policy`. An id is never reused on one
+  connection for a different request: should one come up twice (a run recovered on the same connection), the
+  runtime appends `~<n>`. A `decide` sent again after a recovery reuses its id, as section 6 requires.
+* **Late and mismatched replies** (sections 7.5 and 10.7). When a deadline passes or the run no longer needs a
+  result (cancelled, finished, shut down), the runtime sends `cancel` and remembers the id for the lifetime of the
+  connection: a reply or delta that arrives later is discarded (logged with `--log`). A reply to an id that was
+  never sent, or a second reply, is a mismatched reply: it is discarded, and every `decide` in flight on the
+  connection fails with `mismatched_reply` and is cancelled; other requests continue.
+
+## Workers (sections 7 and 9)
+
+The workers of `config.workers` are started when the run becomes active in this process (`start`, or a recovery)
+and stopped when it is no longer (it ends, another process takes it over, or the runtime shuts down): one process
+per run and worker.
+
+* **No shell.** `command` is the argument vector. Its first item is looked up on the runtime's own `PATH` unless
+  it contains a path separator; a program that is not found fails `start` with `validation_failed`, stage
+  `config`, `data.path` `/workers/<name>/command/0`.
+* **Environment.** Nothing is inherited but the baseline the specification lists: `PATH`, `HOME`, `LANG`,
+  `LC_ALL`, `TZ`, `TMPDIR` (on Windows also `SystemRoot`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`), where the
+  runtime has them, copied as they are (a value that is not UTF-8 is copied, not dropped). `env` adds literals
+  and `{"from": "NAME"}` copies of the runtime's variables (overriding the baseline). `NAME` must be listed in
+  `workers.allow_env_from`, else `start` fails with `denied`, `data.reason` `env_not_allowed`; a listed `NAME`
+  that is not set fails `start` with `validation_failed`, `data.path` `/workers/<name>/env/<KEY>`.
+* **Handshake.** `hello` first (`id` `"hello"`, the runtime's capability offer), unless `handshake` is false; a
+  worker that does not answer within `workers.hello_ms`, refuses, or exits fails `start` with
+  `validation_failed`, `data.path` `/workers/<name>`. Without a handshake the connection has the base capabilities
+  and the worker serves what the configuration's `provides` says.
+* **Requests.** `decide` for a worker controller (`controller` member when the worker provides more than one),
+  `invoke` for its tools and models with the bare call ID as `id` (a worker connection serves one run), `cancel`
+  notifications on deadlines and cancellation, the same reply checks, late and mismatched handling as on the host
+  connection. Stream items become `tool.progress` and `model.delta`.
+* **Restarts.** A worker that exits is started again on the next request, at most `workers.max_restarts` times
+  per run, with a new handshake. A request in flight when it exited is sent again when that is safe — `decide`,
+  model calls, and tools declared idempotent. A `decide` is sent as it was, with the same `id` (section 6.5); an
+  `invoke` sent again is a new attempt of the same `effect`, with an `id` of its own (the first one with `~<n>`)
+  and, as `deadline_ms`, what is left of the first attempt's deadline (section 7.3). A call of a tool that is not
+  idempotent ends
+  with `unknown_outcome` (section 10.3), which the controller receives as it is. Errors a worker's tool replies
+  with are restricted as section 4.4 says (a reserved code becomes `tool_failed` with the original in
+  `data.cause`); `unknown_outcome` from the runtime itself is not (`Tool::restricts_errors`). Without a restart
+  left, requests fail with `internal`.
+* **Malformed output.** A line that is not well-formed fails every request in flight on that worker with
+  `invalid_message`, and the process is killed; the next request restarts it. A reply or stream item whose
+  string holds an unpaired surrogate escape (for example from a Python worker that read a file name with
+  `surrogateescape`) is not malformed: it fails only its call (`invalid_message` with `data.path`), and the
+  worker keeps running.
+* **Process group.** On Unix each worker leads a process group of its own. When the worker exits, is killed, or
+  the runtime drops it, the whole group is killed: nothing a worker started outlives it.
+* **Death of the runtime.** A runtime that is killed (SIGKILL) or crashes cannot stop anything, and a kill of
+  the host's process group does not reach workers, which run in groups of their own. On Linux the binary
+  therefore starts every worker through itself (`/proc/self/exe --launch-worker <runtime pid> -- <program>
+  ...`, an internal form): the launcher asks the kernel to send it SIGKILL when the runtime dies
+  (`PR_SET_PDEATHSIG`, which survives `exec`), checks that the runtime is still its parent, and executes the
+  worker in its place, with the environment, streams and process group the runtime set. So a worker busy in a
+  long call, or one that ignores the end of its input, does not go on acting on a workspace while another
+  process recovers the run. Processes a worker starts are its own to end the same way (examples/port's
+  parity worker gives its builds `PR_SET_PDEATHSIG`): a worker killed by the kernel cannot kill its group.
+  An embedder of `serve` gets this only with `RuntimeOptions::with_worker_launcher` and a program that passes
+  the arguments after `--launch-worker` to `launch_worker`; otherwise workers are started directly and
+  outlive a killed runtime until they see their input end. On other platforms workers are always started
+  directly.
+* **Stopping.** The runtime closes the worker's standard input, waits `workers.stop_ms`, then kills it (and its
+  group). Requests in flight end with `internal`. At shutdown the runtime also waits for workers whose run was
+  closing at that moment, and for the rest of each worker's standard error.
+
+## Where names come from
+
+A run's controller, tools, model providers and policies are resolved per run (`reins_core::Extensions`):
+
+* controller kind `builtin`: `one-pass` and `repair` (the reference controllers), `coding.repair` and
+  `coding.review` (from `reins-coding`, built with the specifications of exactly the run's tools);
+* kind `host`: the host's `provides.controllers`; kind `worker`: the named worker's;
+* tools and model providers: the host's `provides`, the run's workers', and the built-ins;
+* policies of kind `host`: the host's `provides.policies` (workers provide none in version 1).
+
+A name the run refers to that two of these sources provide refuses `start` with `validation_failed`, stage
+`config`, `data.path` at the reference (`/tools/<i>`, `/models/<role>/provider`,
+`/models/<role>/fallback/<i>/provider`): a run never depends on an order of precedence. A controller name nobody
+provides is `validation_failed` at stage `config`, as the engine reports it.
+
+## Built-ins
+
+| What | Registered |
+|---|---|
+| Store | `memory` (`reins_core::store::MemoryStore`) or `sqlite:<path>` (`reins_sqlite::SqliteStore`). Embedders can pass their own (`RuntimeOptions::with_store`). |
+| Workspaces | `reins_tools::DirWorkspaces` over `<state_dir>/workspaces`: kinds `local` and `disposable`; other kinds go to `reins_core::workspace::MemoryWorkspaces` (`x_memory`). |
+| Tools | The `reins_tools::Toolbox`: `workspace.read`, `workspace.list`, `workspace.search`, `workspace.diff`, `workspace.write`, `workspace.apply_patch`, `workspace.fork`, `git.status`, `git.diff`, `git.log`, `git.show`, `check` (configured by `tools.checks`), `check.list`, and `exec.run` when `tools.exec` lists commands. Full logs and diffs are stored as artifacts in the run's store. |
+| Models | `reins_models::Router::builtin()`: `anthropic` and `openai` (which needs a `base_url` in its binding, so the allowlist must list it), plus the providers of `models.replay`. Credentials are read by the adapters from the runtime's environment (see the [reins-models README](../adapters/models/README.md)). |
+| Controllers | `one-pass`, `repair`, `coding.repair`, `coding.review`. |
+| Context builders | The engine's `default`, and `coding.repo` (`reins_coding::RepoContext`; the constant `reins_runtime::builtins::REPO_CONTEXT`). |
+| Isolation | The levels `reins_tools::Executor::available()` finds on this machine (`none`, `process`, and `sandbox` where `unshare` works). |
+
+## Model endpoint allowlist
+
+The built-in live adapters send the runtime's credential to their endpoint, and a run configuration arrives over the
+wire. A binding of `anthropic` or `openai` — primary or any fallback — whose `options` set `base_url` (the only
+endpoint-changing option of both adapters) is therefore refused unless `models.allow_endpoints` lists that URL:
+
+```json
+{"code": "denied", "message": "the run configuration sets a model endpoint this runtime does not allow; ...",
+ "data": {"path": "/models/coder/options/base_url", "reason": "endpoint_not_allowed"}}
+```
+
+`start` fails and no run is created. The URL is not repeated in the error. The default endpoint (Anthropic's, or
+`ANTHROPIC_BASE_URL` in the runtime's own environment) is chosen by whoever starts the runtime and is always
+allowed; `openai` has no default endpoint, so every `openai` binding needs a listed `base_url`. Providers the host
+or a worker serves are not checked: they use their own credentials, not the runtime's. The code is `denied`
+because the closed error registry has no `permission_denied` (see
+[docs/missing-primitives.md](../docs/missing-primitives.md)).
+
+`api_key_env` names the variable of the runtime's environment whose value the adapter sends as its credential. A
+configuration that could name any variable, or send a variable to any allowed endpoint, could have the runtime
+send a secret of its environment (a cloud key, a repository token, the other provider's key) to a server it was
+not meant for. Each credential is therefore tied to where it may go:
+
+| Binding | May send |
+|---|---|
+| No `base_url` (the provider's own endpoint) | `anthropic`: `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` when it names none, or a variable of `models.allow_key_env`. `openai`: no endpoint without `base_url`; it may name `OPENAI_API_KEY` or a variable of `models.allow_key_env`. The other provider's variable is refused. |
+| `base_url` of an entry of `models.allow_endpoints` | Only the variables of the entry's `key_env`; `api_key_env` must name one of them. An `anthropic` binding that names none would send `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`, so it is allowed only when the entry lists both. An `openai` binding that names none sends no credential. A bare URL entry (`--allow-endpoint`) receives no credential at all. |
+
+Anything else is refused the same way, `denied` with `data.reason` `key_env_not_allowed` and `data.path`
+`/models/<role>/options/api_key_env` (or `.../base_url` when the binding names no variable and would send the
+adapter's default one). `prices` is not checked: it changes reported costs, not where anything is sent.
+
+## Lifecycle and recovery
+
+* **Shutdown** happens at the end of input, on SIGTERM or SIGINT (the binary installs the handlers before it
+  starts serving), after a connection fault, when writing to the host fails, or when the future given to `serve_until`
+  completes. In that order the runtime: stops reading; aborts the connection's operations and subscriptions;
+  shuts the engine down (`Engine::shutdown`: run tasks stop, leases are released, extensions are closed); stops
+  every worker that is left; ends the requests still in flight to the host (they are told to stop with `cancel`);
+  writes what is still queued (for at most 5 s); removes the temporary state directory. Runs stay in the store as
+  they were.
+* **Recovery on a new connection** (the `recover` setting, `resume`, or another operation that recovers a run
+  that is not active here, such as `resolve`) is served by the *new* connection: a run whose controller is the host's is recovered only when
+  this host provides the same controller name and negotiated every capability the run uses (the run keeps its
+  capability set, section 3.3); otherwise recovery fails with `internal` and the run stays as it was. Worker
+  controllers are recovered with freshly started workers. A tool, model provider or policy that the new host no
+  longer provides is missing for the run, as the engine documents. Workspaces are reopened from the state
+  directory, which must therefore be the same (and durable) for every process that recovers a run. Its objects,
+  manifests and metadata are flushed to disk with their directories; the copy of a disposable workspace is not
+  flushed file by file, so after a power cut it can differ from its base revision ([reins-tools](../adapters/tools)).
+
+## Public API
+
+| Item | What it is |
+|---|---|
+| `serve(reader, writer, RuntimeOptions) -> Result<(), RuntimeError>` | Serve one host connection until the end of input, then shut down cleanly. `reader: AsyncRead`, `writer: AsyncWrite`, both `Unpin + Send + 'static`. |
+| `serve_until(reader, writer, RuntimeOptions, shutdown)` | The same, also stopping when `shutdown` (a `Future<Output = ()>`) completes. |
+| `RuntimeOptions { settings, store, worker_launcher }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)` | What `serve` needs; `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly). |
+| `LAUNCH_WORKER`, `launch_worker(args) -> String` (Linux) | The launcher's side: a program whose first argument is `--launch-worker` passes the rest to `launch_worker`, which sets `PR_SET_PDEATHSIG` and executes the worker, returning only the reason it could not. |
+| `RuntimeError::Setup(String)` | The runtime could not be set up. |
+| `Settings`, `StoreSetting`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
+| `Invocation::{Serve, Help, Version}` | What a command line asks for. |
+| `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS}` | The usage text and defaults. |
+| `builtins::REPO_CONTEXT` | `"coding.repo"`. |
+
+## Tests
+
+Everything runs offline, without credentials, against in-process pipes or the built binary; every line the runtime
+writes to a host, and every message the test worker receives, is validated against the embedded schemas.
+
+| File | What it covers |
+|---|---|
+| `tests/host.rs` | `hello` (versions, capabilities, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
+| `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, host tools, models (`model.delta`) and policies, error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
+| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping. |
+| `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`. |
+| `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
+| `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers. |
+| `tests/allowlist.rs` | The model endpoint allowlist. |
+| `tests/adversarial_host.rs` | A host that does not read (reading pauses, bounded backlog), pipelined `artifact` and `events` (16 at a time, a long `wait_ms` takes no place), duplicate ids in flight, the bounds on requests and subscriptions, idempotent `unsubscribe`, many interleaved requests on a multi-threaded runtime, end of input inside a request, lines of exactly 16 MiB (LF and CRLF) and longer, input without a line feed, a table of lines that are not messages, strings with an unpaired surrogate escape (the request fails, the connection stays; one in the `id` is a fault), and every error of section 8 where the specification puts it. |
+| `tests/adversarial_served.rs` | Host-served extensions: a reply sent twice (mismatched; the tool counts once), replies of the wrong kind or form, replies racing `cancel`, a `cancel` from another connection followed by a late reply, recovery on a connection without the controller, replies, stream items and decisions with an unpaired surrogate escape (only their request fails). |
+| `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
+| `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL (Linux). |
+| `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, and a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third. |
+
+The worker tests use `python3` and skip a language whose interpreter (`node` 22.6 or later, `perl`, `jq`) is not on
+`PATH`, saying so on standard error.
+
+## Limits and decisions
+
+* One host per process, one connection per host; the HTTP binding (section 11) is not implemented here.
+* Workers are per run: two runs naming the same command get two processes.
+* Policies cannot be served by workers in version 1, and the engine's `Policy` trait has no deadline, so policy
+  queries to the host use `decide_ms` as their `deadline_ms`.
+* `children` is not offered: the engine does not implement child runs yet.
+* The gaps found while building the runtime are listed in
+  [docs/missing-primitives.md](../docs/missing-primitives.md#step-5-reins-runtime).

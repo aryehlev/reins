@@ -242,15 +242,28 @@ fn read_tree(dir: &Path, parsed: &Parsed) -> Result<Tree, ErrorObject> {
             }
         } else if meta.is_dir() {
             return Err(error::bad_path(&rel, "is a directory"));
+        } else if !meta.is_file() {
+            // A named pipe would block the read; a socket or a device is no file to patch.
+            return Err(error::not_regular(&rel));
         } else {
+            let content = match fsutil::read_regular(&full) {
+                Ok(content) => content,
+                Err(problem) if problem.kind() == io::ErrorKind::NotFound => {
+                    tree.insert(rel, None);
+                    continue;
+                }
+                Err(problem) if fsutil::is_not_regular(&problem) => {
+                    return Err(error::not_regular(&rel))
+                }
+                Err(problem) => return Err(error::io(&format!("reading {rel}"), &problem)),
+            };
             Node {
                 kind: if fsutil::is_executable(&meta) {
                     Kind::Exec
                 } else {
                     Kind::File
                 },
-                content: fs::read(&full)
-                    .map_err(|problem| error::io(&format!("reading {rel}"), &problem))?,
+                content,
             }
         };
         tree.insert(rel, Some(node));

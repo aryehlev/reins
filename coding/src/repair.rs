@@ -359,8 +359,9 @@ impl Repair {
     /// give the preset to `CodingAgentBuilder::verify` (feature `tools`), or resolve it with
     /// `Verify::for_repository` first).
     pub fn build_loop(&self) -> Result<RepairLoop, ErrorObject> {
-        // The member's pointer is in data.path and, for hosts that only see the message (an
-        // engine wraps a factory's error), in the message too.
+        // The member's pointer is in data.path (an engine keeps it, relative to the run
+        // configuration) and in the message too, which then reads on its own: many reasons
+        // (a name that is not valid, say) do not name the option.
         let config = |path: &str, reason: String| {
             let reason = if path.is_empty() {
                 reason

@@ -205,7 +205,7 @@ one of the two peers or to configure it to speak a version in the other's range.
 | Revision | Changes |
 |---|---|
 | 1.0 | First publication. Base capabilities `model`, `tool`, `finish`, `fail`; optional capabilities `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |
-| 1.1 | Canonical chat shapes (README.md section 7.7): `Message` gains the optional member `raw`, provider content sent back unchanged on later turns, with fixtures `valid/model/ChatRequest/assistant-raw.json`, `invalid/model/ChatRequest/raw-array.json` and `invalid/model/ChatRequest/raw-string.json`. Clarifications, with no change of behaviour: the input counts of `ModelUsage` do not overlap (section 5.1); a context builder keeps a `ChatRequest` canonical (section 7.7); the reference controllers of section 6.7 send task-shaped model arguments, not chat requests; `WorkspaceSpec.options` holds settings for every workspace kind, not only implementation-defined ones. |
+| 1.1 | Canonical chat shapes (README.md section 7.7): `Message` gains the optional member `raw`, provider content sent back unchanged on later turns, with fixtures `valid/model/ChatRequest/assistant-raw.json`, `invalid/model/ChatRequest/raw-array.json` and `invalid/model/ChatRequest/raw-string.json`. Clarifications, with no change of behaviour: the input counts of `ModelUsage` do not overlap (section 5.1); a context builder keeps a `ChatRequest` canonical (section 7.7); the reference controllers of section 6.7 send task-shaped model arguments, not chat requests; `WorkspaceSpec.options` holds settings for every workspace kind, not only implementation-defined ones; a line whose string holds an unpaired surrogate escape is a JSON text, not a malformed line, and fails its message at step 7 of section 2.7 (section 2.6); an `artifact` chunk of a text kind whose bytes are not valid UTF-8 is returned as `base64`, because `content` is always the stored bytes and revision 1.0 could not keep both rules for such an artifact (section 8.11), with fixture `valid/host/ArtifactReply/log-not-utf8.json`. |
 
 **Why 1.1 is not breaking.** The canonical chat shapes of section 7.7 describe the content of the `args` of a
 `model` action and the `value` of its event, which the wire protocol treats as free-form slots (section 3): no
@@ -214,3 +214,7 @@ so every chat request of revision 1.0 is still valid with the same meaning. What
 receiver built strictly against the 1.0 `Message` definition (which is closed) would reject. A controller
 therefore sends `raw` only back to the adapter that produced it, which documents that it reads it; an adapter
 that does not know `raw` never produced one, and a conversation without `raw` stays valid in every revision.
+The `artifact` clarification changes no message either: `encoding` is a required member of every 1.0
+`artifact` reply and `base64` one of its two values, so a host that decodes `content` as `encoding` says, which
+1.0 already requires, reads such a chunk correctly. A 1.0 runtime that replaced the bytes it could not send as
+`utf8` sent content that was not the artifact.

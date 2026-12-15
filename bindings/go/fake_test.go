@@ -1,0 +1,260 @@
+package reins_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	reins "github.com/aryehlev/reins/bindings/go"
+)
+
+// fakeRuntime plays the runtime's side of a connection, line by line, so that tests can send
+// what a correct runtime never sends.
+type fakeRuntime struct {
+	t      *testing.T
+	lines  chan map[string]any
+	writer *io.PipeWriter
+	mu     sync.Mutex
+	logs   []string
+}
+
+// attachFake connects a client to a fake runtime that answers hello with every capability
+// but children.
+func attachFake(t *testing.T, opts reins.Options) (*reins.Client, *fakeRuntime) {
+	t.Helper()
+	hostReader, hostWriter := io.Pipe()
+	runtimeReader, runtimeWriter := io.Pipe()
+	fake := &fakeRuntime{t: t, lines: make(chan map[string]any, 64), writer: runtimeWriter}
+	go func() {
+		defer close(fake.lines)
+		scanner := bufio.NewScanner(hostReader)
+		scanner.Buffer(make([]byte, 1<<20), 1<<24)
+		for scanner.Scan() {
+			var message map[string]any
+			if err := json.Unmarshal(scanner.Bytes(), &message); err != nil {
+				t.Errorf("the host sent a line that is not JSON: %q", scanner.Text())
+				continue
+			}
+			fake.lines <- message
+		}
+	}()
+	go func() {
+		hello := <-fake.lines
+		fake.send(map[string]any{"v": 1, "id": hello["id"], "result": map[string]any{
+			"protocol":     1,
+			"runtime":      map[string]any{"name": "fake", "version": "0"},
+			"capabilities": []string{"model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "verify", "workspaces", "budget"},
+		}})
+	}()
+	opts.Logf = func(format string, args ...any) {
+		fake.mu.Lock()
+		defer fake.mu.Unlock()
+		fake.logs = append(fake.logs, strings.SplitN(sprintf(format, args...), "\n", 2)[0])
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := reins.Attach(ctx, runtimeReader, hostWriter, opts)
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(func() {
+		runtimeWriter.Close()
+		client.Close()
+	})
+	return client, fake
+}
+
+func (f *fakeRuntime) send(message any) {
+	data, err := json.Marshal(message)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.sendLine(string(data))
+}
+
+func (f *fakeRuntime) sendLine(line string) {
+	if _, err := io.WriteString(f.writer, line+"\n"); err != nil {
+		f.t.Errorf("writing to the host: %v", err)
+	}
+}
+
+// next is the next line the host sent.
+func (f *fakeRuntime) next() map[string]any {
+	f.t.Helper()
+	select {
+	case message, open := <-f.lines:
+		if !open {
+			f.t.Fatal("the host closed the connection")
+		}
+		return message
+	case <-time.After(10 * time.Second):
+		f.t.Fatal("the host sent nothing")
+	}
+	return nil
+}
+
+func (f *fakeRuntime) logged() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.logs...)
+}
+
+func sprintf(format string, args ...any) string {
+	return strings.TrimSpace(fmt.Sprintf(format, args...))
+}
+
+func errorCode(message map[string]any) string {
+	failure, _ := message["error"].(map[string]any)
+	code, _ := failure["code"].(string)
+	return code
+}
+
+func TestHostSideValidationOfRuntimeRequests(t *testing.T) {
+	var decided sync.WaitGroup
+	decided.Add(1)
+	controller := reins.ControllerFunc(func(ctx context.Context, call reins.DecideCall) (reins.Decision, error) {
+		defer decided.Done()
+		return reins.Decision{State: map[string]any{"seen": call.Event.Type}, Action: reins.Finish(nil)}, nil
+	})
+	client, fake := attachFake(t, reins.Options{Controllers: map[string]reins.Controller{"only": controller}})
+	if client.Hello().Runtime.Name != "fake" || client.HasCapability(reins.CapChildren) {
+		t.Fatalf("hello %+v", client.Hello())
+	}
+
+	// A request of another protocol version.
+	fake.send(map[string]any{"v": 2, "id": "r1", "op": "decide", "run": "run_1", "event": map[string]any{"type": "start"}, "state": map[string]any{}})
+	if reply := fake.next(); reply["id"] != "r1" || errorCode(reply) != "unsupported_version" {
+		t.Fatalf("v 2: %v", reply)
+	}
+	// An op a host does not answer.
+	fake.send(map[string]any{"v": 1, "id": "r2", "op": "start"})
+	if reply := fake.next(); errorCode(reply) != "unsupported_op" || reply["error"].(map[string]any)["data"].(map[string]any)["op"] != "start" {
+		t.Fatalf("an unknown op: %v", reply)
+	}
+	// A decide request that does not match the schema: invalid_message with the path.
+	fake.send(map[string]any{"v": 1, "id": "r3", "op": "decide", "run": "run_1", "event": map[string]any{"type": "nonsense"}, "state": map[string]any{}})
+	reply := fake.next()
+	if errorCode(reply) != "invalid_message" || reply["error"].(map[string]any)["data"].(map[string]any)["path"] == "" {
+		t.Fatalf("an invalid decide: %v", reply)
+	}
+	// An invoke of a capability this host does not serve.
+	fake.send(map[string]any{"v": 1, "id": "run_1/call_1", "op": "invoke", "run": "run_1", "capability": "tool:nothing",
+		"effect": "run_1/0", "args": map[string]any{}, "deadline_ms": 1000})
+	if reply := fake.next(); errorCode(reply) != "unsupported_capability" {
+		t.Fatalf("an unknown capability: %v", reply)
+	}
+	// A cancel of an unknown request and a reply nobody asked for are ignored.
+	fake.send(map[string]any{"v": 1, "op": "cancel", "id": "nothing"})
+	fake.send(map[string]any{"v": 1, "id": "h999", "result": map[string]any{}})
+	// A decide request in the form without op, which the host answers.
+	fake.send(map[string]any{"v": 1, "id": "run_1/0", "run": "run_1", "event": map[string]any{"type": "start"}, "state": map[string]any{}, "input": nil})
+	decided.Wait()
+	reply = fake.next()
+	if reply["id"] != "run_1/0" || reply["action"].(map[string]any)["type"] != "finish" ||
+		reply["state"].(map[string]any)["seen"] != "start" {
+		t.Fatalf("the decide reply: %v", reply)
+	}
+	if logs := fake.logged(); len(logs) == 0 || !strings.Contains(strings.Join(logs, "\n"), "h999") {
+		t.Fatalf("the unknown reply was not logged: %v", logs)
+	}
+	if client.Err() != nil {
+		t.Fatalf("the connection failed: %v", client.Err())
+	}
+
+	// A line that is not JSON is a connection fault: requests fail with ErrClosed.
+	fake.sendLine("{not json")
+	select {
+	case <-client.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the connection survived a malformed line")
+	}
+	if !errors.Is(client.Err(), reins.ErrClosed) || !reins.IsCode(client.Err(), reins.CodeInvalidMessage) {
+		t.Fatalf("Err: %v", client.Err())
+	}
+	if _, err := client.Start(context.Background(), reins.StartParams{}); !errors.Is(err, reins.ErrClosed) {
+		t.Fatalf("a request after the fault: %v", err)
+	}
+}
+
+func TestUnknownEventTypesAreKept(t *testing.T) {
+	client, fake := attachFake(t, reins.Options{})
+	ctx := timeout(t)
+	go func() {
+		request := fake.next()
+		if request["op"] != "subscribe" {
+			t.Errorf("expected subscribe, got %v", request)
+			return
+		}
+		fake.send(map[string]any{"v": 1, "id": request["id"], "result": map[string]any{"sub": "sub_1"}})
+		fake.send(map[string]any{"v": 1, "op": "event", "sub": "sub_1", "event": map[string]any{
+			"type": "x_vendor.thing", "run": "run_1", "seq": 1, "ts": "2026-01-01T00:00:00Z", "x_detail": map[string]any{"n": 1},
+		}})
+		fake.send(map[string]any{"v": 1, "op": "event", "sub": "sub_1", "event": map[string]any{
+			"type": "run.started", "run": "run_1", "seq": 2, "ts": "2026-01-01T00:00:00Z", "controller": "c",
+		}})
+		fake.send(map[string]any{"v": 1, "op": "end", "sub": "sub_1"})
+	}()
+	sub, err := client.Subscribe(ctx, "run_1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []reins.Event
+	for event := range sub.Events() {
+		events = append(events, event)
+	}
+	if len(events) != 2 || !sub.Ended() {
+		t.Fatalf("events %v, ended %v", types(events), sub.Ended())
+	}
+	if events[0].Known() || events[0].Type != "x_vendor.thing" || events[0].Seq != 1 {
+		t.Fatalf("the unknown event: %+v", events[0])
+	}
+	typed, err := events[0].Decode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown, ok := typed.(*reins.UnknownEvent)
+	if !ok || string(unknown.Members["x_detail"]) != `{"n":1}` || unknown.Run != "run_1" {
+		t.Fatalf("decoded %#v", typed)
+	}
+	// The raw event is kept and written back unchanged.
+	data, err := json.Marshal(events[0])
+	if err != nil || !strings.Contains(string(data), `"x_detail":{"n":1}`) {
+		t.Fatalf("re-encoded %s %v", data, err)
+	}
+	if started, err := events[1].Decode(); err != nil || started.(*reins.RunStarted).Controller != "c" {
+		t.Fatalf("run.started %#v %v", started, err)
+	}
+}
+
+func TestDeltasStopWhenTheRequestIsCancelled(t *testing.T) {
+	release := make(chan struct{})
+	model := reins.ModelFunc(func(ctx context.Context, call reins.ModelCall, delta func(any)) (any, error) {
+		delta(map[string]any{"text": "a"})
+		<-ctx.Done()
+		delta(map[string]any{"text": "after cancel"})
+		close(release)
+		return reins.ChatOutput{Text: "late"}, nil
+	})
+	client, fake := attachFake(t, reins.Options{Models: map[string]reins.Model{"m": model}})
+	_ = client
+	fake.send(map[string]any{"v": 1, "id": "run_1/call_1", "op": "invoke", "run": "run_1", "capability": "model:m",
+		"effect": "run_1/0", "args": map[string]any{"messages": []any{}}, "deadline_ms": 60000, "options": map[string]any{"role": "coder"}})
+	if delta := fake.next(); delta["id"] != "run_1/call_1" || delta["delta"].(map[string]any)["text"] != "a" {
+		t.Fatalf("the first delta: %v", delta)
+	}
+	fake.send(map[string]any{"v": 1, "op": "cancel", "id": "run_1/call_1"})
+	<-release
+	// Nothing more is written for the cancelled request: the next line is the answer to a new
+	// request.
+	fake.send(map[string]any{"v": 1, "id": "r9", "op": "bogus"})
+	if next := fake.next(); next["id"] != "r9" {
+		t.Fatalf("a line after cancel: %v", next)
+	}
+}

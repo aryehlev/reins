@@ -1,0 +1,421 @@
+//! Controllers, tools, model providers and policies served on another connection: by the host
+//! (section 8.12) or by a worker process (section 7). Each implements the core trait by sending
+//! `decide` or `invoke` requests and checking the replies as sections 6.5 and 7.4 require.
+//!
+//! Deadlines and cancellation are the engine's: it drops a call at its deadline and cancels it
+//! with the run. Dropping a call closes its request and sends the receiver a `cancel`
+//! notification (see [`peer`](crate::peer)).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use reins_core::call::{CancelToken, DeltaSink, ProgressSink};
+use reins_core::controller::{Controller, DecideCall, Decision};
+use reins_core::error::errors;
+use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
+use reins_core::policy::Policy;
+use reins_core::tool::{Tool, ToolCall, ToolOutput};
+use reins_protocol::adapter::{
+    InvokeReply, InvokeRequest, ModelCallOptions, PolicyDecision, PolicyQuery,
+};
+use reins_protocol::capability::CapabilitySet;
+use reins_protocol::common::{AdapterCapability, Handles, PolicyDecisionKind, ToolSpec};
+use reins_protocol::controller::DecideReply;
+use reins_protocol::ident::{EffectId, Name, RunId};
+use reins_protocol::schema::{self, Definition};
+use reins_protocol::{ErrorCode, ErrorObject};
+use serde_json::{Map, Value};
+
+use crate::peer::{error_of, payload, Outcome, Peer};
+
+/// What to do with a request whose connection ended while it was in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Resend {
+    /// Send it again on a new connection (a `decide`, a model call, an idempotent tool).
+    Yes,
+    /// Never send it again; the outcome is unknown (a tool that is not idempotent).
+    Unknown,
+    /// Never send it again (a policy query, anything on the host connection).
+    No,
+}
+
+/// One request to send.
+pub(crate) struct Request {
+    /// Its `id`, also the `id` member of `message`.
+    pub id: String,
+    /// Whether it is a `decide` request.
+    pub decide: bool,
+    /// The complete message.
+    pub message: Value,
+    /// Where the stream items of an `invoke` go.
+    pub deltas: Option<DeltaSink>,
+    /// What to do when the connection ends while it is in flight.
+    pub resend: Resend,
+}
+
+/// A connection that serves extensions: the host's or a worker's.
+#[async_trait]
+pub(crate) trait Channel: Send + Sync {
+    /// Who serves, for messages.
+    fn label(&self) -> String;
+
+    /// The request `id` of the `invoke` that executes call `call` of `run`.
+    fn invoke_id(&self, run: &RunId, call: &str) -> String;
+
+    /// The request `id` of a policy query about `effect`.
+    fn policy_id(&self, effect: &EffectId) -> String;
+
+    /// Send the request and wait for its reply message. Dropping the future closes the request.
+    async fn call(&self, request: Request) -> Result<Value, ErrorObject>;
+}
+
+/// The host connection as a [`Channel`]. Identifiers of the runtime's requests to the host are
+/// scoped to the connection, which carries the requests of every run: an `invoke` is
+/// `<run>/<call>`, a policy query `<effect>/policy`, a `decide` keeps its `<run>/<revision>`.
+pub(crate) struct HostChannel {
+    pub(crate) peer: Arc<Peer>,
+}
+
+#[async_trait]
+impl Channel for HostChannel {
+    fn label(&self) -> String {
+        self.peer.label().to_owned()
+    }
+
+    fn invoke_id(&self, run: &RunId, call: &str) -> String {
+        self.peer.unique_id(&format!("{run}/{call}"))
+    }
+
+    fn policy_id(&self, effect: &EffectId) -> String {
+        self.peer.unique_id(&format!("{effect}/policy"))
+    }
+
+    async fn call(&self, request: Request) -> Result<Value, ErrorObject> {
+        let call = match self.peer.request(
+            &request.id,
+            request.decide,
+            &request.message,
+            request.deltas,
+        ) {
+            Ok(call) => call,
+            Err(Outcome::Failed(error) | Outcome::Gone(error)) => return Err(error),
+            Err(Outcome::Reply(_)) => unreachable!("a request that was not sent has no reply"),
+        };
+        match call.outcome().await {
+            Outcome::Reply(reply) => Ok(reply),
+            Outcome::Failed(error) | Outcome::Gone(error) => Err(error),
+        }
+    }
+}
+
+fn internal(message: impl Into<String>) -> ErrorObject {
+    ErrorObject::new(ErrorCode::Internal, message)
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// A controller served by the host or a worker (kinds `host` and `worker`).
+pub(crate) struct RemoteController {
+    channel: Arc<dyn Channel>,
+    capabilities: CapabilitySet,
+    /// The `controller` member: set when the server provides more than one controller.
+    name: Option<Name>,
+}
+
+impl RemoteController {
+    pub(crate) fn new(
+        channel: Arc<dyn Channel>,
+        capabilities: CapabilitySet,
+        name: Option<Name>,
+    ) -> Self {
+        Self {
+            channel,
+            capabilities,
+            name,
+        }
+    }
+}
+
+#[async_trait]
+impl Controller for RemoteController {
+    async fn decide(&self, call: DecideCall) -> Result<Decision, ErrorObject> {
+        let mut request = call.to_request();
+        request.controller = self.name.clone();
+        let message = serde_json::to_value(&request)
+            .map_err(|error| internal(format!("the decide request cannot be written: {error}")))?;
+        let reply = self
+            .channel
+            .call(Request {
+                id: call.id.as_str().to_owned(),
+                decide: true,
+                message,
+                deltas: None,
+                resend: Resend::Yes,
+            })
+            .await?;
+        // Section 6.5, in the order of section 2.7: an error reply is the controller's own
+        // error; then the action and the capabilities; then the schema.
+        if reply.get("error").is_some() {
+            return Err(error_of(&reply));
+        }
+        self.capabilities.check_decide_reply_value(&reply)?;
+        Definition::DECIDE_REPLY
+            .validate(&reply)
+            .map_err(|issues| schema::invalid_message(&issues))?;
+        let reply: DecideReply = serde_json::from_value(reply)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+        Ok(Decision::from_reply(reply))
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        self.capabilities
+    }
+}
+
+/// Wait for `call`, unless `cancel` fires first (then the call is dropped, which closes it).
+async fn cancellable(
+    call: impl std::future::Future<Output = Result<Value, ErrorObject>>,
+    cancel: &CancelToken,
+    what: &str,
+) -> Result<Value, ErrorObject> {
+    tokio::select! {
+        result = call => result,
+        () = cancel.cancelled() => Err(errors::cancelled(what)),
+    }
+}
+
+/// A tool served by the host or a worker.
+pub(crate) struct RemoteTool {
+    channel: Arc<dyn Channel>,
+    spec: ToolSpec,
+    /// Whether the connection may be a worker's that is restarted: then a call in flight is sent
+    /// again when the tool is idempotent, and is `unknown_outcome` otherwise.
+    restartable: bool,
+}
+
+impl RemoteTool {
+    pub(crate) fn new(channel: Arc<dyn Channel>, spec: ToolSpec, restartable: bool) -> Self {
+        Self {
+            channel,
+            spec,
+            restartable,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for RemoteTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        progress: ProgressSink,
+        cancel: CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        let id = self.channel.invoke_id(&call.run, call.call.as_str());
+        let mut request = InvokeRequest::new(
+            id.parse()
+                .map_err(|_| internal("the invoke id is not an identifier"))?,
+            AdapterCapability::tool(self.spec.name.clone()),
+            call.run.clone(),
+            call.args.clone(),
+            call.deadline_ms.max(1),
+        );
+        request.effect = Some(call.effect.clone());
+        request.handles = call.handle.clone().map(|handle| Handles {
+            workspace: Some(handle),
+        });
+        let message = serde_json::to_value(&request)
+            .map_err(|error| internal(format!("the invoke request cannot be written: {error}")))?;
+        let resend = match (self.restartable, self.spec.idempotent) {
+            (false, _) => Resend::No,
+            (true, true) => Resend::Yes,
+            (true, false) => Resend::Unknown,
+        };
+        // What the connection itself reports passes as it is when it is `unknown_outcome`, which
+        // only the runtime can know (the worker exited during the call); everything else, and
+        // every error the tool's server sent, is restricted as section 4.4 says.
+        let reply = cancellable(
+            self.channel.call(Request {
+                id,
+                decide: false,
+                message,
+                deltas: Some(progress),
+                resend,
+            }),
+            &cancel,
+            "the tool call",
+        )
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::UnknownOutcome {
+                error
+            } else {
+                error.from_tool()
+            }
+        })?;
+        let reply = payload(reply, Definition::INVOKE_REPLY).map_err(ErrorObject::from_tool)?;
+        let reply: InvokeReply = serde_json::from_value(reply)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None).from_tool())?;
+        Ok(ToolOutput {
+            value: reply.value,
+            evidence: reply.evidence.unwrap_or_default(),
+        })
+    }
+
+    fn restricts_errors(&self) -> bool {
+        true
+    }
+}
+
+/// A model provider served by the host or a worker.
+pub(crate) struct RemoteModel {
+    channel: Arc<dyn Channel>,
+    provider: Name,
+    restartable: bool,
+}
+
+impl RemoteModel {
+    pub(crate) fn new(channel: Arc<dyn Channel>, provider: Name, restartable: bool) -> Self {
+        Self {
+            channel,
+            provider,
+            restartable,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for RemoteModel {
+    async fn call(
+        &self,
+        call: ModelCall,
+        deltas: DeltaSink,
+        cancel: CancelToken,
+    ) -> Result<ModelOutput, ErrorObject> {
+        let id = self.channel.invoke_id(&call.run, call.call.as_str());
+        let mut request = InvokeRequest::new(
+            id.parse()
+                .map_err(|_| internal("the invoke id is not an identifier"))?,
+            AdapterCapability::model(self.provider.clone()),
+            call.run.clone(),
+            call.args.clone(),
+            call.deadline_ms.max(1),
+        );
+        request.effect = Some(call.effect.clone());
+        let options = ModelCallOptions {
+            role: call.role.clone(),
+            model: call.model.clone(),
+            options: call.options.clone(),
+        };
+        request.options = Some(object(serde_json::to_value(&options).map_err(|error| {
+            internal(format!("the model options cannot be written: {error}"))
+        })?));
+        let message = serde_json::to_value(&request)
+            .map_err(|error| internal(format!("the invoke request cannot be written: {error}")))?;
+        let reply = cancellable(
+            self.channel.call(Request {
+                id,
+                decide: false,
+                message,
+                deltas: Some(deltas),
+                resend: if self.restartable {
+                    Resend::Yes
+                } else {
+                    Resend::No
+                },
+            }),
+            &cancel,
+            "the model call",
+        )
+        .await?;
+        let reply: InvokeReply = serde_json::from_value(payload(reply, Definition::INVOKE_REPLY)?)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+        Ok(ModelOutput::new(reply.value))
+    }
+}
+
+/// A policy served by the host (`config.policy` is `{"kind": "host", "name": ...}`). A query
+/// that fails, or a reply that is not a policy decision, denies.
+pub(crate) struct RemotePolicy {
+    channel: Arc<dyn Channel>,
+    name: Name,
+    run: RunId,
+    deadline_ms: u64,
+}
+
+impl RemotePolicy {
+    /// `deadline_ms` is the `deadline_ms` of the queries; the engine waits for the policy
+    /// within the run's decide deadline.
+    pub(crate) fn new(channel: Arc<dyn Channel>, name: Name, run: RunId, deadline_ms: u64) -> Self {
+        Self {
+            channel,
+            name,
+            run,
+            deadline_ms,
+        }
+    }
+
+    async fn ask(&self, query: PolicyQuery) -> Result<PolicyDecision, ErrorObject> {
+        let id = self.channel.policy_id(&query.effect);
+        let args =
+            object(serde_json::to_value(&query).map_err(|error| {
+                internal(format!("the policy query cannot be written: {error}"))
+            })?);
+        let request = InvokeRequest::new(
+            id.parse()
+                .map_err(|_| internal("the policy query id is not an identifier"))?,
+            AdapterCapability::policy(self.name.clone()),
+            self.run.clone(),
+            args,
+            self.deadline_ms.max(1),
+        );
+        let message = serde_json::to_value(&request)
+            .map_err(|error| internal(format!("the policy query cannot be written: {error}")))?;
+        let reply = self
+            .channel
+            .call(Request {
+                id,
+                decide: false,
+                message,
+                deltas: None,
+                resend: Resend::No,
+            })
+            .await?;
+        let reply = payload(reply, Definition::INVOKE_REPLY)?;
+        let value = &reply["value"];
+        Definition::POLICY_DECISION
+            .validate(value)
+            .map_err(|issues| schema::invalid_message(&issues))?;
+        serde_json::from_value(value.clone())
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), Some("/value")))
+    }
+}
+
+#[async_trait]
+impl Policy for RemotePolicy {
+    async fn decide(&self, query: PolicyQuery) -> PolicyDecision {
+        match self.ask(query).await {
+            Ok(decision) => decision,
+            Err(error) => PolicyDecision {
+                decision: PolicyDecisionKind::Deny,
+                reason: Some(format!(
+                    "the policy {} of {} did not decide: {} ({})",
+                    self.name,
+                    self.channel.label(),
+                    error.message,
+                    error.code
+                )),
+                deadline_ms: None,
+            },
+        }
+    }
+}

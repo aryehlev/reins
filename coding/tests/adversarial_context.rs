@@ -380,6 +380,167 @@ async fn links_directories_and_unreadable_files_do_not_fail_the_model_call() {
     assert!(system(&assembled).contains("Be brief."));
 }
 
+/// Named pipes as rules files and in the map: opening one for reading would wait for a writer
+/// and hang the model call. The context is assembled on a thread of its own; should it block,
+/// the pipes are opened for writing (which lets a blocked open return) and the test fails
+/// instead of hanging.
+#[cfg(unix)]
+#[test]
+fn named_pipes_as_rules_files_do_not_hang_the_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    let pipes = [root.join("AGENTS.md"), root.join("docs/rules.pipe")];
+    for pipe in &pipes {
+        let status = std::process::Command::new("mkfifo")
+            .arg(pipe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    // CLAUDE.md leads to the second pipe; the map lists the link.
+    std::os::unix::fs::symlink("docs/rules.pipe", root.join("CLAUDE.md")).unwrap();
+    let state = dir.path().join("state");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let assembled = runtime.block_on(async move {
+            let provider = DirWorkspaces::new(state).unwrap();
+            let workspace = provider
+                .open_dir(OpenWorkspace {
+                    run: RunId::new("run_1").unwrap(),
+                    id: WorkspaceId::new("ws_1").unwrap(),
+                    spec: DirWorkspaces::spec(
+                        WorkspaceKind::Local,
+                        &root,
+                        vec![EffectClass::FsRead],
+                    ),
+                    parent: None,
+                    reopen: false,
+                })
+                .await
+                .unwrap();
+            RepoContext::new()
+                .assemble(request(workspace, None, None))
+                .await
+        });
+        let _ = sender.send(assembled);
+    });
+    let assembled = match receiver.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(assembled) => assembled.expect("a pipe does not fail the model call"),
+        Err(_) => {
+            for pipe in pipes {
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        let _ = fs::OpenOptions::new().write(true).open(&pipe);
+                    }
+                });
+            }
+            panic!("assembling the context blocked on a named pipe");
+        }
+    };
+    let text = system(&assembled);
+    assert!(text.contains("calc.py (32 bytes)"), "{text}");
+    assert!(text.contains("CLAUDE.md (not readable)"), "{text}");
+    assert!(!text.contains("<project_rules"), "{text}");
+    for rules in ["AGENTS.md", "CLAUDE.md"] {
+        let item = assembled
+            .items
+            .iter()
+            .find(|item| item.reference.as_deref() == Some(rules))
+            .unwrap_or_else(|| panic!("an item for {rules}: {:?}", assembled.items));
+        assert!(!item.selected);
+        let reason = item.reason.as_deref().unwrap();
+        assert!(
+            reason.starts_with("not readable (validation_failed: ")
+                && reason.contains("not a regular file"),
+            "{item:?}"
+        );
+    }
+}
+
+/// Review finding: a named pipe called `.gitignore` blocked every walk of the repository (the
+/// workspace's own, the context's map, the detection of test profiles) until a writer came. It
+/// is now skipped like any other pipe, and the rules of a regular `.gitignore` still apply.
+#[cfg(unix)]
+#[test]
+fn a_named_pipe_called_gitignore_does_not_hang_the_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    fs::write(root.join("pyproject.toml"), "[project]\nname = \"calc\"\n").unwrap();
+    fs::write(root.join("tests/.gitignore"), "*.tmp\n").unwrap();
+    fs::write(
+        root.join("tests/test_calc.py"),
+        "def test_add():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/scratch.tmp"), "left out\n").unwrap();
+    let pipes = [root.join(".gitignore"), root.join("tests/data.gitignore.d")];
+    let status = std::process::Command::new("mkfifo")
+        .arg(&pipes[0])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // A directory whose `.gitignore` is a link to the pipe.
+    fs::create_dir_all(&pipes[1]).unwrap();
+    std::os::unix::fs::symlink("../../.gitignore", pipes[1].join(".gitignore")).unwrap();
+    let state = dir.path().join("state");
+    let repo = root.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let profiles = reins_coding::agent::detected_test_profiles(&repo);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let assembled = runtime.block_on(async move {
+            let provider = DirWorkspaces::new(state).unwrap();
+            let workspace = provider
+                .open_dir(OpenWorkspace {
+                    run: RunId::new("run_1").unwrap(),
+                    id: WorkspaceId::new("ws_1").unwrap(),
+                    spec: DirWorkspaces::spec(
+                        WorkspaceKind::Local,
+                        &repo,
+                        vec![EffectClass::FsRead],
+                    ),
+                    parent: None,
+                    reopen: false,
+                })
+                .await
+                .unwrap();
+            RepoContext::new()
+                .assemble(request(workspace, None, None))
+                .await
+        });
+        let _ = sender.send((profiles, assembled));
+    });
+    let (profiles, assembled) = match receiver.recv_timeout(std::time::Duration::from_secs(20)) {
+        Ok(done) => done,
+        Err(_) => {
+            let pipe = pipes[0].clone();
+            std::thread::spawn(move || {
+                for _ in 0..8 {
+                    let _ = fs::OpenOptions::new().write(true).open(&pipe);
+                }
+            });
+            panic!("walking the repository blocked on a named pipe called .gitignore");
+        }
+    };
+    assert!(
+        profiles
+            .expect("the profiles are detected")
+            .iter()
+            .any(|name| name.ends_with(".test")),
+        "a python test profile is detected"
+    );
+    let assembled = assembled.expect("a pipe does not fail the model call");
+    let text = system(&assembled);
+    assert!(text.contains("calc.py (32 bytes)"), "{text}");
+    assert!(text.contains("tests/test_calc.py"), "{text}");
+    assert!(!text.contains("scratch.tmp"), "{text}");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Breaking out of the section
 

@@ -344,7 +344,7 @@ impl AnthropicProvider {
             Value::from(request.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS)),
         );
         body.insert("stream".into(), Value::Bool(true));
-        if let Some(system) = &request.system {
+        if let Some(system) = request.system.as_ref().filter(|system| !blank(system)) {
             body.insert("system".into(), Value::from(system.clone()));
         }
         let names = ToolNames::for_request(&request);
@@ -493,25 +493,46 @@ impl ModelProvider for AnthropicProvider {
 }
 
 /// The messages of the request in the API's shape.
+///
+/// The API refuses a text block whose text is empty or white space only, and a message without
+/// content. Such text blocks are left out (of canonical content and of raw content alike), and a
+/// message with nothing left is left out: the API joins consecutive turns of one role into one
+/// turn, so the conversation it sees is the same. A request with no message left is refused
+/// before sending.
 fn messages(
     request: &ChatRequest,
     namespace: &str,
     names: &ToolNames,
 ) -> Result<Vec<Value>, ErrorObject> {
-    request
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| translate(index, message, namespace, names))
-        .collect()
+    let mut out = Vec::with_capacity(request.messages.len());
+    for (index, message) in request.messages.iter().enumerate() {
+        if let Some(message) = translate(index, message, namespace, names)? {
+            out.push(message);
+        }
+    }
+    if out.is_empty() {
+        return Err(invalid(
+            "input",
+            "/messages",
+            "no message has content the API accepts: text that is empty or white space only is \
+             never sent",
+        ));
+    }
+    Ok(out)
 }
 
+/// Whether text is empty or white space only, which the API refuses as a text block.
+fn blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+/// One message in the API's shape; `None` when nothing of it can be sent.
 fn translate(
     index: usize,
     message: &Message,
     namespace: &str,
     names: &ToolNames,
-) -> Result<Value, ErrorObject> {
+) -> Result<Option<Value>, ErrorObject> {
     let role = message.role.as_str();
     if let Some(own) = message.raw.as_ref().and_then(|raw| raw.get(namespace)) {
         let path = format!("/messages/{index}/raw/{namespace}/content");
@@ -526,37 +547,61 @@ fn translate(
                     "raw content of this provider must be an array of content blocks",
                 )
             })?;
-        return Ok(json!({"role": role, "content": echo_content(blocks)}));
+        let content = echo_content(blocks);
+        return Ok((!content.is_empty()).then(|| json!({"role": role, "content": content})));
     }
     let content = match &message.content {
+        TextOr::Text(text) if blank(text) => return Ok(None),
         TextOr::Text(text) => Value::from(text.clone()),
         TextOr::Blocks(blocks) => {
-            Value::Array(blocks.iter().map(|item| block(item, names)).collect())
+            let blocks: Vec<Value> = blocks
+                .iter()
+                .filter_map(|item| block(item, names))
+                .collect();
+            if blocks.is_empty() {
+                return Ok(None);
+            }
+            Value::Array(blocks)
         }
     };
-    Ok(json!({"role": role, "content": content}))
+    Ok(Some(json!({"role": role, "content": content})))
 }
 
-fn block(block: &ContentBlock, names: &ToolNames) -> Value {
+/// One content block in the API's shape; `None` for a text block that is empty or white space
+/// only. A tool result keeps only its text parts that are not, and is sent without `content`
+/// (which the API makes optional) when none is left.
+fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
     match block {
-        ContentBlock::Text { text } => json!({"type": "text", "text": text}),
-        ContentBlock::ToolUse { id, name, input } => {
-            json!({"type": "tool_use", "id": id, "name": names.api(name.as_str()), "input": input})
-        }
+        ContentBlock::Text { text } if blank(text) => None,
+        ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+        ContentBlock::ToolUse { id, name, input } => Some(
+            json!({"type": "tool_use", "id": id, "name": names.api(name.as_str()), "input": input}),
+        ),
         ContentBlock::ToolResult {
             tool_use_id,
             content,
             is_error,
         } => {
-            let mut result = json!({
-                "type": "tool_result",
-                "tool_use_id": tool_use_id,
-                "content": serde_json::to_value(content).unwrap_or(Value::Null),
-            });
+            let mut result = json!({"type": "tool_result", "tool_use_id": tool_use_id});
+            let content = match content {
+                TextOr::Text(text) if blank(text) => None,
+                TextOr::Text(text) => Some(Value::from(text.clone())),
+                TextOr::Blocks(parts) => {
+                    let parts: Vec<Value> = parts
+                        .iter()
+                        .filter(|part| !blank(&part.text))
+                        .map(|part| serde_json::to_value(part).unwrap_or(Value::Null))
+                        .collect();
+                    (!parts.is_empty()).then_some(Value::Array(parts))
+                }
+            };
+            if let Some(content) = content {
+                result["content"] = content;
+            }
             if let Some(is_error) = is_error {
                 result["is_error"] = Value::Bool(*is_error);
             }
-            result
+            Some(result)
         }
     }
 }
@@ -565,9 +610,16 @@ fn kind(block: &Value) -> Option<&str> {
     block.get("type").and_then(Value::as_str)
 }
 
+/// Whether a raw block is a `text` block the API refuses: one whose `text` is missing, empty or
+/// white space only.
+fn blank_text_block(block: &Value) -> bool {
+    kind(block) == Some("text") && block.get("text").and_then(Value::as_str).is_none_or(blank)
+}
+
 /// The content blocks of an assistant turn as they must be sent back.
 ///
-/// Blocks are sent exactly as received, except around a server-side refusal fallback: before
+/// Blocks are sent exactly as received, except that `text` blocks that are empty or white space
+/// only (which the API refuses) are left out, and around a server-side refusal fallback: before
 /// the last `fallback` block, only `text` blocks, the `fallback` blocks themselves and
 /// server-tool blocks that come with their result are kept; `thinking`, `redacted_thinking`,
 /// `tool_use`, unpaired server-tool blocks and block types the adapter does not know are left
@@ -577,7 +629,11 @@ pub fn echo_content(blocks: &[Value]) -> Vec<Value> {
         .iter()
         .rposition(|block| kind(block) == Some("fallback"))
     else {
-        return blocks.to_vec();
+        return blocks
+            .iter()
+            .filter(|block| !blank_text_block(block))
+            .cloned()
+            .collect();
     };
     let before = &blocks[..boundary];
     let server_use = |block: &Value| {
@@ -600,6 +656,7 @@ pub fn echo_content(blocks: &[Value]) -> Vec<Value> {
     blocks
         .iter()
         .enumerate()
+        .filter(|(_, block)| !blank_text_block(block))
         .filter(|(position, block)| {
             *position >= boundary
                 || matches!(kind(block), Some("text" | "fallback"))

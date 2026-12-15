@@ -1193,6 +1193,7 @@ impl Inner {
             .closed_by(token.clone());
         let began = self.clock.now_ms();
         let tool = registered.tool.clone();
+        let restricted = tool.restricts_errors();
         let invoking = {
             let (sink, stop, name) = (sink.clone(), token.clone(), name.clone());
             stoppable(
@@ -1234,7 +1235,7 @@ impl Inner {
                     active,
                     &mut cell,
                     Input::ToolFailed {
-                        error: error.from_tool(),
+                        error: if restricted { error } else { error.from_tool() },
                         duration_ms,
                     },
                 )

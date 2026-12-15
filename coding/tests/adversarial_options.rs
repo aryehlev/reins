@@ -369,8 +369,20 @@ async fn an_engine_refuses_to_start_a_run_with_bad_options() {
         assert_eq!(error.code().as_str(), "validation_failed", "{options}");
         let error = error.into_object();
         assert_eq!(error.data_member("stage"), Some(&json!("config")));
-        // The engine wraps the factory's error and keeps only its message (with the member's
-        // path in it), not its data.path: see OUTSIDE ISSUES of this step.
+        // The engine keeps the factory's pointer, relative to the run configuration, and the
+        // factory's error as the cause; the message names the member as well.
+        assert_eq!(
+            error.data_member("path"),
+            Some(&json!(format!("/controller/options{path}"))),
+            "{controller} {options}: {error:?}"
+        );
+        assert_eq!(
+            error
+                .cause()
+                .and_then(|cause| cause.data_member("path").cloned()),
+            Some(json!(path)),
+            "{controller} {options}: {error:?}"
+        );
         assert!(
             error.message.contains(path),
             "{controller} {options}: {}",

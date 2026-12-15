@@ -1,0 +1,50 @@
+[package]
+name = "reins-runtime"
+description = "The Reins runtime process: serves hosts over JSON Lines on stdio, supervises worker processes, and registers the built-in store, workspaces, tools, model adapters and controllers."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+# reins-sqlite (rusqlite 0.44) needs Rust 1.89, above the workspace's declared minimum.
+rust-version = "1.89"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "reins-runtime"
+path = "src/main.rs"
+
+[dependencies]
+reins-protocol = { workspace = true }
+reins-core = { workspace = true }
+reins-models = { workspace = true }
+reins-tools = { workspace = true }
+# With `tools`: the run's tool specifications reach `coding.repair` and `coding.review`, and the
+# repository context builder works over directory workspaces.
+reins-coding = { workspace = true, features = ["tools"] }
+# The durable store of `--store sqlite:<path>`.
+reins-sqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+async-trait = { workspace = true }
+# The runtime is the one member that does I/O of its own: the host connection on stdin and stdout
+# (`io-std`, `io-util`), worker processes (`process`), and SIGTERM (`signal`).
+tokio = { workspace = true, features = ["io-util", "io-std", "process", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+# Workers run in a process group of their own; stopping one kills the whole group (a safe wrapper
+# over kill(2) and waitid(2): the workspace forbids `unsafe`).
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+# State directories and scratch files of the tests.
+tempfile = "3.10"
+
+[lints]
+workspace = true

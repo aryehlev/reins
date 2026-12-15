@@ -1,0 +1,872 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/events.schema.json",
+  "title": "Reins protocol v1: host-facing events",
+  "description": "Events a host reads with `events` or receives after `subscribe`. The specification is protocol/README.md.",
+  "$ref": "#/$defs/Event",
+  "$defs": {
+    "ActionSummary": {
+      "description": "Type and name of a decided action.",
+      "type": "object",
+      "properties": {
+        "type": {"$ref": "common.schema.json#/$defs/ActionType"},
+        "name": {"description": "Model role or tool name.", "$ref": "common.schema.json#/$defs/Name"}
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "ContextItem": {
+      "description": "One candidate input of a model call.",
+      "type": "object",
+      "properties": {
+        "source": {
+          "description": "Provenance class, for example file, rule, memory, tool, signal or task.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "ref": {"description": "Where the item came from: a path or an identifier.", "type": "string"},
+        "bytes": {"type": "integer", "minimum": 0},
+        "tokens": {"type": "integer", "minimum": 0},
+        "selected": {"description": "True when the item was included.", "type": "boolean"},
+        "reason": {"description": "Why the item was selected or dropped.", "type": "string"}
+      },
+      "required": ["source", "bytes", "selected"],
+      "additionalProperties": false
+    },
+    "RunStarted": {
+      "description": "The run was created. Always `seq` 1.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.started"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "controller": {"$ref": "common.schema.json#/$defs/Name"},
+        "workspace": {"description": "Default workspace of the run.", "$ref": "common.schema.json#/$defs/WorkspaceId"},
+        "workspace_revision": {"description": "Base revision of the default workspace.", "$ref": "common.schema.json#/$defs/RevisionId"},
+        "parent": {"description": "Parent run, for a child run.", "$ref": "common.schema.json#/$defs/RunId"}
+      },
+      "required": ["type", "run", "seq", "controller"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "RunStatusChanged": {
+      "description": "The run moved between `running`, `awaiting_approval` and `awaiting_input`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.status"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "status": {"enum": ["running", "awaiting_approval", "awaiting_input"]},
+        "previous": {"enum": ["running", "awaiting_approval", "awaiting_input"]}
+      },
+      "required": ["type", "run", "seq", "status"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "RunResumed": {
+      "description": "The run was rebuilt from the store and continues.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.resumed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "revision": {"description": "State revision the run continues from.", "type": "integer", "minimum": 0},
+        "status": {"$ref": "common.schema.json#/$defs/RunStatus"},
+        "pending": {
+          "description": "Requests that are still pending.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/RequestId"}
+        }
+      },
+      "required": ["type", "run", "seq", "revision", "status", "pending"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "RunCompleted": {
+      "description": "A `finish` action was accepted. Last durable event of the run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.completed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "output": {"description": "Output of the `finish` action."},
+        "diffs": {
+          "description": "Diffs of the candidate revision.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/DiffRef"}
+        },
+        "evidence": {
+          "description": "Evidence bound to the candidate revision.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/BoundEvidence"}
+        },
+        "usage": {"$ref": "common.schema.json#/$defs/Usage"}
+      },
+      "required": ["type", "run", "seq", "diffs", "evidence", "usage"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "RunFailed": {
+      "description": "The run ended with an error. Last durable event of the run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.failed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "error": {"$ref": "common.schema.json#/$defs/Error"},
+        "usage": {"$ref": "common.schema.json#/$defs/Usage"}
+      },
+      "required": ["type", "run", "seq", "error", "usage"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "RunCancelled": {
+      "description": "The run was cancelled. Last durable event of the run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "run.cancelled"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "reason": {"type": "string"},
+        "usage": {"$ref": "common.schema.json#/$defs/Usage"}
+      },
+      "required": ["type", "run", "seq", "usage"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "StepDecided": {
+      "description": "A decision was accepted and recorded together with the intent to run its action.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "step.decided"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "revision": {"description": "State revision the decision was made from.", "type": "integer", "minimum": 0},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "action": {"$ref": "#/$defs/ActionSummary"}
+      },
+      "required": ["type", "run", "seq", "revision", "effect", "action"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ModelStarted": {
+      "description": "A model adapter was invoked.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model.started"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "name": {"description": "Model role.", "$ref": "common.schema.json#/$defs/Name"},
+        "provider": {"$ref": "common.schema.json#/$defs/Name"},
+        "model": {"type": "string", "minLength": 1},
+        "attempt": {
+          "description": "1 for the primary binding, 2 for the first fallback, and so on.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["type", "run", "seq", "call", "effect", "name", "provider"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ModelDelta": {
+      "description": "Partial model output. Ephemeral.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model.delta"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {"description": "Sequence number of the last durable event of the run.", "type": "integer", "minimum": 1},
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "ephemeral": {"const": true},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "name": {"description": "Model role.", "$ref": "common.schema.json#/$defs/Name"},
+        "delta": {"description": "Increment as the adapter sent it, or the merge of several."},
+        "coalesced": {"description": "Number of adapter deltas merged into this event.", "type": "integer", "minimum": 2}
+      },
+      "required": ["type", "run", "seq", "ephemeral", "call", "name", "delta"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ModelCompleted": {
+      "description": "A model call returned its complete output.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model.completed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "name": {"description": "Model role.", "$ref": "common.schema.json#/$defs/Name"},
+        "provider": {"$ref": "common.schema.json#/$defs/Name"},
+        "model": {"type": "string", "minLength": 1},
+        "usage": {"$ref": "common.schema.json#/$defs/ModelUsage"},
+        "stop": {"description": "Why the model stopped.", "type": "string"},
+        "value": {"description": "Output, when it fits the inline limit."},
+        "value_ref": {
+          "description": "Artifact holding the output as JSON, when it does not.",
+          "$ref": "common.schema.json#/$defs/ArtifactId"
+        },
+        "duration_ms": {"type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "call", "effect", "name"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false,
+      "not": {"required": ["value", "value_ref"]}
+    },
+    "ModelFailed": {
+      "description": "A model call failed.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model.failed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "name": {"description": "Model role.", "$ref": "common.schema.json#/$defs/Name"},
+        "provider": {"$ref": "common.schema.json#/$defs/Name"},
+        "model": {"type": "string", "minLength": 1},
+        "error": {"$ref": "common.schema.json#/$defs/Error"},
+        "fallback": {"description": "Provider that is tried next, when there is one.", "$ref": "common.schema.json#/$defs/Name"}
+      },
+      "required": ["type", "run", "seq", "call", "effect", "name", "error"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ToolStarted": {
+      "description": "Execution of a tool began. For a tool that is not idempotent this is the durable started mark.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool.started"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Arguments, when they fit the inline limit.", "type": "object"},
+        "args_ref": {
+          "description": "Artifact holding the arguments as JSON, when they do not.",
+          "$ref": "common.schema.json#/$defs/ArtifactId"
+        },
+        "workspace": {"$ref": "common.schema.json#/$defs/WorkspaceId"},
+        "workspace_revision": {"$ref": "common.schema.json#/$defs/RevisionId"}
+      },
+      "required": ["type", "run", "seq", "call", "effect", "tool"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false,
+      "not": {"required": ["args", "args_ref"]}
+    },
+    "ToolProgress": {
+      "description": "Partial tool output. Ephemeral.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool.progress"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {"description": "Sequence number of the last durable event of the run.", "type": "integer", "minimum": 1},
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "ephemeral": {"const": true},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "delta": {"description": "Increment as the adapter sent it, or the latest of several."},
+        "coalesced": {"description": "Number of adapter deltas this event stands for.", "type": "integer", "minimum": 2}
+      },
+      "required": ["type", "run", "seq", "ephemeral", "call", "tool", "delta"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ToolCompleted": {
+      "description": "A tool returned a value.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool.completed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "value": {"description": "Value, when it fits the inline limit."},
+        "value_ref": {
+          "description": "Artifact holding the value as JSON, when it does not.",
+          "$ref": "common.schema.json#/$defs/ArtifactId"
+        },
+        "workspace_revision": {"description": "Revision of the workspace after the call.", "$ref": "common.schema.json#/$defs/RevisionId"},
+        "duration_ms": {"type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "call", "effect", "tool"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false,
+      "not": {"required": ["value", "value_ref"]}
+    },
+    "ToolFailed": {
+      "description": "A tool action ended with an error, whether or not execution began.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool.failed"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "call": {"description": "Absent when the tool was never invoked.", "$ref": "common.schema.json#/$defs/CallId"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "error": {"$ref": "common.schema.json#/$defs/Error"},
+        "duration_ms": {"type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "effect", "tool", "error"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "PolicyDecided": {
+      "description": "Policy was evaluated for a tool action.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "policy.decided"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "decision": {"$ref": "common.schema.json#/$defs/PolicyDecisionKind"},
+        "reason": {"type": "string"},
+        "rule": {"description": "Index of the matching rule in `policy.rules`.", "type": "integer", "minimum": 0},
+        "request": {
+          "description": "Approval request created by a `defer`. Present exactly when `decision` is `defer`.",
+          "$ref": "common.schema.json#/$defs/RequestId"
+        }
+      },
+      "required": ["type", "run", "seq", "effect", "tool", "decision"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false,
+      "if": {"properties": {"decision": {"const": "defer"}}, "required": ["decision"]},
+      "then": {"required": ["request"]},
+      "else": {"not": {"required": ["request"]}}
+    },
+    "ApprovalRequested": {
+      "description": "Policy deferred a tool action. Nothing runs until the host allows it.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "approval.requested"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "workspace": {"$ref": "common.schema.json#/$defs/WorkspaceId"},
+        "workspace_revision": {"description": "Revision the approval is bound to.", "$ref": "common.schema.json#/$defs/RevisionId"},
+        "patch_ref": {"description": "Diff the tool would apply.", "$ref": "common.schema.json#/$defs/ArtifactId"},
+        "args": {"description": "Exact arguments, when they fit the inline limit.", "type": "object"},
+        "args_ref": {
+          "description": "Artifact holding the arguments as JSON, when they do not.",
+          "$ref": "common.schema.json#/$defs/ArtifactId"
+        },
+        "args_hash": {
+          "description": "Digest of the RFC 8785 canonical form of the arguments.",
+          "$ref": "common.schema.json#/$defs/Digest"
+        },
+        "effects": {"description": "Declared effects of the tool.", "$ref": "common.schema.json#/$defs/EffectClasses"},
+        "paths": {"description": "Resource scope of the call.", "$ref": "common.schema.json#/$defs/Paths"},
+        "base_hashes": {"$ref": "common.schema.json#/$defs/BaseHashes"},
+        "expires_at": {
+          "description": "When the request expires. Absent means it never does.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "reason": {"description": "Why policy deferred.", "type": "string"}
+      },
+      "required": ["type", "run", "seq", "id", "tool"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false,
+      "not": {"required": ["args", "args_ref"]}
+    },
+    "ApprovalResolved": {
+      "description": "The host answered an approval request.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "approval.resolved"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "decision": {"$ref": "common.schema.json#/$defs/ApprovalDecision"},
+        "identity": {"description": "Who authorized the decision.", "type": "string", "minLength": 1},
+        "reason": {"type": "string"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"}
+      },
+      "required": ["type", "run", "seq", "id", "decision"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ApprovalExpired": {
+      "description": "An approval request reached its deadline unanswered. The action does not run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "approval.expired"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"}
+      },
+      "required": ["type", "run", "seq", "id"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ApprovalInvalidated": {
+      "description": "Something an approval was bound to changed. The action does not run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "approval.invalidated"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "paths": {"description": "Files whose content no longer matches.", "$ref": "common.schema.json#/$defs/Paths"},
+        "workspace_revision": {"description": "Revision the workspace has now.", "$ref": "common.schema.json#/$defs/RevisionId"},
+        "reason": {"type": "string"}
+      },
+      "required": ["type", "run", "seq", "id"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InputRequested": {
+      "description": "The controller asked the host for information.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "input.requested"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "prompt": {"type": "string"},
+        "schema": {"description": "Schema the response value must satisfy.", "$ref": "common.schema.json#/$defs/JsonSchema"},
+        "expires_at": {
+          "description": "When the request expires. Absent means it never does.",
+          "$ref": "common.schema.json#/$defs/Timestamp"
+        },
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"}
+      },
+      "required": ["type", "run", "seq", "id", "prompt"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InputResolved": {
+      "description": "The host answered an input request.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "input.resolved"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"},
+        "identity": {"description": "Who supplied the value.", "type": "string", "minLength": 1}
+      },
+      "required": ["type", "run", "seq", "id"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "InputExpired": {
+      "description": "An input request reached its deadline unanswered.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "input.expired"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "id": {"$ref": "common.schema.json#/$defs/RequestId"}
+      },
+      "required": ["type", "run", "seq", "id"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "SignalAccepted": {
+      "description": "A signal was queued.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "signal.accepted"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "signal": {"$ref": "common.schema.json#/$defs/SignalId"}
+      },
+      "required": ["type", "run", "seq", "signal"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "SignalDelivered": {
+      "description": "A signal was handed to the controller.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "signal.delivered"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "signal": {"$ref": "common.schema.json#/$defs/SignalId"},
+        "revision": {"description": "State revision of the decide request that carried it.", "type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "signal", "revision"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "CheckpointSaved": {
+      "description": "A `checkpoint` action was recorded.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "checkpoint.saved"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "revision": {"description": "State revision after the checkpoint.", "type": "integer", "minimum": 0},
+        "label": {"type": "string", "maxLength": 256},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"}
+      },
+      "required": ["type", "run", "seq", "revision"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "EvidenceRecorded": {
+      "description": "The engine added an item to the evidence ledger.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "evidence.recorded"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "evidence": {"$ref": "common.schema.json#/$defs/BoundEvidence"}
+      },
+      "required": ["type", "run", "seq", "evidence"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ContextAssembled": {
+      "description": "A context builder assembled the input of a model call.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "context.assembled"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "name": {"description": "Model role.", "$ref": "common.schema.json#/$defs/Name"},
+        "builder": {"$ref": "common.schema.json#/$defs/Name"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/ContextItem"}},
+        "bytes": {"description": "Total size of the selected items.", "type": "integer", "minimum": 0},
+        "tokens": {"description": "Total tokens of the selected items, when known.", "type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "effect", "name", "items", "bytes"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "EffectReconciled": {
+      "description": "After a restart the engine determined what happened to an effect that had started without a recorded result.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "effect.reconciled"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"},
+        "tool": {"$ref": "common.schema.json#/$defs/Name"},
+        "outcome": {"enum": ["applied", "not_applied", "unknown"]}
+      },
+      "required": ["type", "run", "seq", "effect", "tool", "outcome"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "BudgetExceeded": {
+      "description": "A limit was reached. The run fails with `budget_exceeded`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "budget.exceeded"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "limit": {"enum": ["max_steps", "max_tokens", "max_elapsed_ms", "max_cost_usd"]},
+        "max": {"description": "Configured limit.", "type": "number", "minimum": 0},
+        "used": {"description": "Consumption when the limit was hit.", "type": "number", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "limit", "max", "used"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ChildStarted": {
+      "description": "A child run was created.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "child.started"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "child": {"$ref": "common.schema.json#/$defs/RunId"},
+        "key": {"$ref": "common.schema.json#/$defs/Name"},
+        "effect": {"$ref": "common.schema.json#/$defs/EffectId"}
+      },
+      "required": ["type", "run", "seq", "child", "key"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ChildFinished": {
+      "description": "A child run ended.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "child.finished"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "child": {"$ref": "common.schema.json#/$defs/RunId"},
+        "key": {"$ref": "common.schema.json#/$defs/Name"},
+        "status": {"$ref": "common.schema.json#/$defs/TerminalStatus"}
+      },
+      "required": ["type", "run", "seq", "child", "key", "status"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "Custom": {
+      "description": "An event the controller published with `emit`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "custom"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {
+          "description": "Position of this event in the run's durable event log, starting at 1 with no gaps.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "ts": {"$ref": "common.schema.json#/$defs/Timestamp"},
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "data": {"description": "Free-form payload."},
+        "revision": {"description": "State revision of the decision that emitted it.", "type": "integer", "minimum": 0}
+      },
+      "required": ["type", "run", "seq", "name"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "Event": {
+      "description": "Any host-facing event type defined by version 1.",
+      "oneOf": [
+        {"$ref": "#/$defs/RunStarted"},
+        {"$ref": "#/$defs/RunStatusChanged"},
+        {"$ref": "#/$defs/RunResumed"},
+        {"$ref": "#/$defs/RunCompleted"},
+        {"$ref": "#/$defs/RunFailed"},
+        {"$ref": "#/$defs/RunCancelled"},
+        {"$ref": "#/$defs/StepDecided"},
+        {"$ref": "#/$defs/ModelStarted"},
+        {"$ref": "#/$defs/ModelDelta"},
+        {"$ref": "#/$defs/ModelCompleted"},
+        {"$ref": "#/$defs/ModelFailed"},
+        {"$ref": "#/$defs/ToolStarted"},
+        {"$ref": "#/$defs/ToolProgress"},
+        {"$ref": "#/$defs/ToolCompleted"},
+        {"$ref": "#/$defs/ToolFailed"},
+        {"$ref": "#/$defs/PolicyDecided"},
+        {"$ref": "#/$defs/ApprovalRequested"},
+        {"$ref": "#/$defs/ApprovalResolved"},
+        {"$ref": "#/$defs/ApprovalExpired"},
+        {"$ref": "#/$defs/ApprovalInvalidated"},
+        {"$ref": "#/$defs/InputRequested"},
+        {"$ref": "#/$defs/InputResolved"},
+        {"$ref": "#/$defs/InputExpired"},
+        {"$ref": "#/$defs/SignalAccepted"},
+        {"$ref": "#/$defs/SignalDelivered"},
+        {"$ref": "#/$defs/CheckpointSaved"},
+        {"$ref": "#/$defs/EvidenceRecorded"},
+        {"$ref": "#/$defs/ContextAssembled"},
+        {"$ref": "#/$defs/EffectReconciled"},
+        {"$ref": "#/$defs/BudgetExceeded"},
+        {"$ref": "#/$defs/ChildStarted"},
+        {"$ref": "#/$defs/ChildFinished"},
+        {"$ref": "#/$defs/Custom"}
+      ]
+    },
+    "UnknownEvent": {
+      "description": "An event whose `type` version 1 does not define. Hosts MUST ignore it.",
+      "type": "object",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "run.started",
+              "run.status",
+              "run.resumed",
+              "run.completed",
+              "run.failed",
+              "run.cancelled",
+              "step.decided",
+              "model.started",
+              "model.delta",
+              "model.completed",
+              "model.failed",
+              "tool.started",
+              "tool.progress",
+              "tool.completed",
+              "tool.failed",
+              "policy.decided",
+              "approval.requested",
+              "approval.resolved",
+              "approval.expired",
+              "approval.invalidated",
+              "input.requested",
+              "input.resolved",
+              "input.expired",
+              "signal.accepted",
+              "signal.delivered",
+              "checkpoint.saved",
+              "evidence.recorded",
+              "context.assembled",
+              "effect.reconciled",
+              "budget.exceeded",
+              "child.started",
+              "child.finished",
+              "custom"
+            ]
+          }
+        },
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "seq": {"type": "integer", "minimum": 1}
+      },
+      "required": ["type", "run", "seq"],
+      "additionalProperties": true
+    },
+    "AnyEvent": {
+      "description": "What a host MUST accept where an event is expected: a defined event, or an event of an unknown type.",
+      "anyOf": [{"$ref": "#/$defs/Event"}, {"$ref": "#/$defs/UnknownEvent"}]
+    }
+  }
+}

@@ -1,0 +1,218 @@
+package reins_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	reins "github.com/aryehlev/reins/bindings/go"
+	"github.com/aryehlev/reins/bindings/go/coding"
+	"github.com/aryehlev/reins/bindings/go/internal/jsonx"
+	"github.com/aryehlev/reins/bindings/go/internal/schema"
+	"github.com/aryehlev/reins/bindings/go/tools"
+)
+
+// lintTool is a host tool that reports a passing "lint" evidence.
+var lintTool = reins.NewTool(reins.ToolSpec{
+	Name:        "lint",
+	Description: "Lint the workspace.",
+	InputSchema: map[string]any{"type": "object"},
+	Effects:     []string{reins.EffectFSRead},
+}, func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+	return reins.ToolResult{
+		Value:    map[string]any{"ok": true},
+		Evidence: []reins.Evidence{{Name: "lint", Passed: true, Summary: "clean"}},
+	}, nil
+})
+
+// configJSON is the run configuration as JSON, validated against the protocol's schema.
+func configJSON(t *testing.T, config reins.RunConfig) map[string]any {
+	t.Helper()
+	data, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value map[string]any
+	if err := json.Unmarshal(data, &value); err != nil {
+		t.Fatal(err)
+	}
+	tree, err := jsonx.Decode(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Default().Validate(schema.Def("config.schema.json", "RunConfig"), tree); err != nil {
+		t.Fatalf("the composed configuration does not validate: %v\n%s", err, data)
+	}
+	return value
+}
+
+func TestTheComposedConfigurationOfThePlansSketch(t *testing.T) {
+	agent := reins.New(reins.Config{
+		Model:    reins.Anthropic("model-a"),
+		Context:  coding.RepoContext(coding.MaxEntries(200), coding.Rules("AGENTS.md")),
+		Tools:    tools.Combine(tools.Editing(), tools.Host(lintTool), tools.Builtin(tools.Check)),
+		Loop:     coding.Repair(coding.MaxRepairs(2), coding.Checks("lint")),
+		Verify:   coding.Require("parity"),
+		Policy:   reins.StaticPolicy(reins.DecisionAllow),
+		Grants:   []string{reins.EffectFSRead, reins.EffectFSWrite, reins.EffectExec},
+		MaxSteps: 24,
+	})
+	config, err := agent.RunConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := configJSON(t, config)
+	controller := value["controller"].(map[string]any)
+	if controller["kind"] != "builtin" || controller["name"] != "coding.repair" {
+		t.Fatalf("controller %v", controller)
+	}
+	options := controller["options"].(map[string]any)
+	// The loop's own check comes first, then the gate's name: "parity" resolves to the tool
+	// check, which the run has, so it becomes a check of the loop (Repair::configure).
+	if !reflect.DeepEqual(options["checks"], []any{"lint", "parity"}) || options["max_repairs"] != float64(2) {
+		t.Fatalf("options %v", options)
+	}
+	if verify := value["verify"].(map[string]any)["require"]; !reflect.DeepEqual(verify, []any{"parity", "lint"}) {
+		t.Fatalf("verify %v", verify)
+	}
+	if models := value["models"].(map[string]any); models["coder"].(map[string]any)["provider"] != "anthropic" {
+		t.Fatalf("models %v", models)
+	}
+	if budget := value["budget"].(map[string]any); budget["max_steps"] != float64(24) {
+		t.Fatalf("budget %v", budget)
+	}
+	wantTools := []any{"workspace.read", "workspace.list", "workspace.search", "workspace.diff", "git.status",
+		"git.diff", "git.log", "git.show", "check.list", "workspace.write", "workspace.apply_patch", "check", "lint"}
+	if !reflect.DeepEqual(value["tools"], wantTools) {
+		t.Fatalf("tools %v", value["tools"])
+	}
+	contextSettings := value["context"].(map[string]any)
+	if contextSettings["builder"] != "coding.repo" ||
+		!reflect.DeepEqual(contextSettings["options"], map[string]any{"repo_context": map[string]any{
+			"max_entries": float64(200), "rules": []any{"AGENTS.md"}}}) {
+		t.Fatalf("context %v", contextSettings)
+	}
+	if got := tools.Grants(tools.Combine(tools.ReadOnly(), tools.Host(lintTool))); !reflect.DeepEqual(got, []string{"exec", "fs.read"}) {
+		t.Fatalf("grants %v", got)
+	}
+}
+
+func TestCompositionErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		config reins.Config
+		want   string
+	}{
+		{"no loop", reins.Config{}, "Config.Loop is empty"},
+		{"a check tool the run lacks", reins.Config{
+			Tools: tools.ReadOnly(),
+			Loop:  coding.Repair(coding.CheckCall("fmt", "exec.run", nil)),
+		}, "the loop uses the tool exec.run"},
+		{"an offered tool the run lacks", reins.Config{
+			Tools: tools.ReadOnly(),
+			Loop:  coding.Review(coding.OfferTools(tools.Read, tools.Write)),
+		}, "the loop uses the tool workspace.write"},
+		{"a repair option given to the reviewer", reins.Config{
+			Tools: tools.ReadOnly(),
+			Loop:  coding.Review(coding.MaxRepairs(1)),
+		}, "max_repairs is not an option of coding.review"},
+		{"a review option given to the loop", reins.Config{
+			Tools: tools.ReadOnly(),
+			Loop:  coding.Repair(coding.MaxCorrections(1)),
+		}, "max_corrections is not an option of coding.repair"},
+		{"two host tools of one name", reins.Config{
+			Tools: tools.Combine(tools.Host(lintTool), tools.Host(reins.NewTool(lintTool.Spec(), nil))),
+			Loop:  reins.BuiltinLoop("one-pass", nil),
+		}, `two different host tools are named "lint"`},
+		{"a role bound twice", reins.Config{
+			Model:  reins.Replay("recorded"),
+			Models: map[string]reins.ModelBinding{"coder": reins.Replay("other")},
+			Loop:   coding.Repair(),
+		}, `the model role "coder" is bound by Config.Model and Config.Models`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := reins.New(tc.config).RunConfig()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want an error with %q", err, tc.want)
+			}
+		})
+	}
+	// The same host tool given twice is one tool.
+	set := tools.Combine(tools.Host(lintTool), tools.Host(lintTool))
+	if set.Err() != nil || len(set.Served()) != 1 {
+		t.Fatalf("%v %d", set.Err(), len(set.Served()))
+	}
+	// The reviewer's role defaults to "reviewer".
+	config, err := reins.New(reins.Config{
+		Model: reins.Replay("recorded"), Tools: tools.ReadOnly(), Loop: coding.Review(coding.MaxCorrections(1)),
+	}).RunConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := config.Models["reviewer"]; !ok {
+		t.Fatalf("models %v", config.Models)
+	}
+	configJSON(t, config)
+}
+
+func TestAnAgentRejectsAStoreForAGivenClient(t *testing.T) {
+	client, _ := connect(t, reins.Options{})
+	agent := reins.New(reins.Config{
+		Client: client,
+		Store:  reins.MemoryStore(),
+		Loop:   reins.BuiltinLoop("one-pass", nil),
+	})
+	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil || !strings.Contains(err.Error(), "Config.Store") {
+		t.Fatalf("got %v", err)
+	}
+	agent = reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
+	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil ||
+		!strings.Contains(err.Error(), "controller finisher") {
+		t.Fatalf("got %v", err)
+	}
+	if err := agent.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if client.Err() != nil {
+		t.Fatalf("the agent closed a client it did not open: %v", client.Err())
+	}
+}
+
+// StartWith starts a run with the ID the host chose; the same ID again is run_exists and starts
+// nothing, so a host that lost a start reply can send it again.
+func TestAgentStartsARunWithTheHostsID(t *testing.T) {
+	needRuntime(t)
+	tr := newTracer(t)
+	agent := reins.New(reins.Config{
+		Runtime: reins.Options{Runtime: runtimePath, Trace: tr.trace, Logf: t.Logf, Stderr: testWriter{t}},
+		Loop:    reins.HostLoop("finisher", finisher),
+	})
+	t.Cleanup(func() {
+		if err := agent.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+		tr.check()
+	})
+	ctx := timeout(t)
+	run, err := agent.StartWith(ctx, reins.Task{Goal: "echo"}, reins.StartOptions{Run: "chosen-1"})
+	if err != nil || run.ID != "chosen-1" {
+		t.Fatalf("StartWith: %+v, %v", run, err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.Status != reins.StatusCompleted {
+		t.Fatalf("%+v %v", result, err)
+	}
+	_, err = agent.StartWith(ctx, reins.Task{Goal: "echo"}, reins.StartOptions{Run: "chosen-1"})
+	var failure *reins.Error
+	if !errors.As(err, &failure) || failure.Code != reins.CodeConflict || failure.DataString("reason") != "run_exists" {
+		t.Fatalf("the same ID again: %v", err)
+	}
+	other, err := agent.Start(ctx, reins.Task{Goal: "echo"})
+	if err != nil || other.ID == "" || other.ID == "chosen-1" {
+		t.Fatalf("Start: %+v, %v", other, err)
+	}
+}

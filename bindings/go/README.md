@@ -1,0 +1,256 @@
+# Reins for Go
+
+`github.com/aryehlev/reins/bindings/go` is the Go binding of Reins. It starts a `reins-runtime` process and
+speaks the Reins protocol ([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard
+input and output. It uses the standard library only. Go 1.24 or later.
+
+| Package | What it holds |
+|---|---|
+| `reins` | The connection (`Connect`, `Attach`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`Script`), and the composition layer (`New`, `Config`, `Agent`). |
+| `reins/tools` | Names of the runtime's built-in tools, the sets `ReadOnly` and `Editing`, and `Combine` for built-in, host and worker tools. |
+| `reins/coding` | The built-in coding controllers: `Repair` (`coding.repair`), `Review` (`coding.review`), their options, `Require` for the verification gate, and `RepoContext` (`coding.repo`). |
+
+## Finding the runtime
+
+`Connect` starts `Options.Runtime`; when it is empty, the path in `REINS_RUNTIME`; otherwise `reins-runtime` from
+`PATH` (`FindRuntime`). Build it from this repository with `cargo build -p reins-runtime` (the binary is
+`target/debug/reins-runtime`). `Options.Args` are its flags, for example `--store sqlite:/path/runs.db`,
+`--state-dir /path/state`, `--settings /path/settings.json`, `--lease-ms 30000` (see
+[`runtime/README.md`](../../runtime/README.md)). The runtime is silent on standard error unless `--log` is given;
+`Options.Stderr` receives what it writes, and the last 8 KiB are quoted in the error when it exits unexpectedly.
+
+Model credentials are never part of a configuration, an event or a result. The runtime's adapters read them from
+the runtime's environment, which is this process's environment unless `Options.Env` sets another one. The
+runtime's settings decide which variable may be sent where: a binding with a `base_url` (`reins.OpenAI`) needs
+`--allow-endpoint URL`, or `--allow-endpoint-key NAME=URL` when it names a credential with `api_key_env`; any
+other `api_key_env` for a provider's own endpoint needs `--allow-key-env NAME`; and a worker variable copied with
+`reins.EnvFrom(NAME)` needs `--allow-env-from NAME`. Otherwise `start` fails with `denied` (see
+[`runtime/README.md`](../../runtime/README.md)).
+
+## Host operations
+
+```go
+client, err := reins.Connect(ctx, reins.Options{
+	Controllers: map[string]reins.Controller{"mine": mine},
+	Tools:       []reins.Tool{lint},
+	Policies:    map[string]reins.Policy{"gate": gate},
+})
+if err != nil { ... }
+defer client.Close()
+
+run, err := client.Start(ctx, reins.StartParams{
+	Task:   reins.Task{Goal: "Fix the failing test", Workspace: reins.Disposable("/src/app", reins.EffectFSRead, reins.EffectFSWrite)},
+	Config: reins.RunConfig{Controller: reins.Hosted("mine"), Tools: []string{"lint"}, Policy: reins.HostPolicy("gate")},
+})
+events, next, err := client.Events(ctx, run.Run, 0, reins.Limit(100), reins.Wait(time.Second))
+sub, err := client.Subscribe(ctx, run.Run, next)
+for event := range sub.Events() {
+	switch e, _ := event.Decode(); e := e.(type) {
+	case *reins.ApprovalRequested:
+		client.Resolve(ctx, run.Run, e.ID, reins.Allow().WithReason("reviewed"))
+	case *reins.InputRequested:
+		client.Resolve(ctx, run.Run, e.ID, reins.Value("yes"))
+	}
+}
+result, err := client.Result(ctx, run.Run, reins.Wait(time.Minute))
+```
+
+| Operation (section) | Method |
+|---|---|
+| `hello` (3.1) | `Connect` / `Attach`; `Hello()`, `Capabilities()`, `HasCapability()` |
+| `start` (8.3) | `Start(ctx, StartParams{Task, Config, Run})` |
+| `events` (8.4) | `Events(ctx, run, after, Limit(n), Wait(d))` returns events and the next cursor; `EventsPage` also returns `status` and `done` |
+| `subscribe`, `unsubscribe` (8.5) | `Subscribe(ctx, run, after)` returns a `*Subscription` (`Events()`, `Done()`, `Ended()`, `Err()`, `Cursor()`, `Dropped()`, `Close()`); `Unsubscribe(ctx, sub)` |
+| `signal` (8.6) | `Signal(ctx, run, input)` |
+| `resolve` (8.7) | `Resolve(ctx, run, request, Allow() / Deny() / Value(v))`, with `WithReason`, `WithIdentity` |
+| `cancel` (8.8) | `Cancel(ctx, run, Reason("..."))`, idempotent: a final run returns its snapshot |
+| `resume` (8.9) | `Resume(ctx, run)`, idempotent; `conflict` with `data.reason` `run_owned` while another process holds the lease |
+| `result` (8.10) | `Result(ctx, run, Wait(d))`; `Wait(ctx, run)` waits until the run is final or waits for the host (within 50 ms of `ctx`'s deadline it asks once without a wait, then waits for the deadline instead of polling) |
+| `artifact` (8.11) | `Artifact(ctx, run, ref, Offset(n), Limit(n))`, with `ArtifactChunk.Bytes()` decoding each chunk as its `encoding` says (a text artifact whose bytes are not UTF-8 comes as `base64`); `ReadArtifact(ctx, run, ref)` reads all of it and checks it against the descriptor: each chunk spans `offset` to `next`, and the whole has the descriptor's `bytes` and `digest` (otherwise `internal`, `data.reason` `artifact_mismatch`) |
+
+**Contexts.** Every method returns when its context ends, with `ctx.Err()`; the reply, when it comes, is
+discarded. Abandoning a wait never cancels a run; only `Cancel` does. A `Wait` option is capped by the context's
+deadline (less 50 ms), so the result arrives before the deadline. A subscribe that is abandoned is unsubscribed as
+soon as its reply arrives.
+
+**Subscriptions** deliver events in order on a channel fed from a queue that never blocks the connection. Durable
+events are always queued; an ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events
+are undelivered is dropped and counted in `Dropped()`. The channel closes when the run ends (`Ended()` is true), when `Close` is called, or when the
+connection ends (`Err()` says why).
+
+**Events** are `reins.Event` values with the type, run, seq, timestamp, the ephemeral flag and the raw JSON.
+`Decode()` returns a typed struct for each of the 33 event types (`*reins.RunCompleted`, `*reins.ToolFailed`, ...)
+and `*reins.UnknownEvent` with every member for a type this version does not know. Marshalling an event writes the
+raw object unchanged.
+
+## Errors
+
+Protocol errors are `*reins.Error{Code, Message, Retryable, Data}`, with a `Code` constant for every registered
+code (section 4.2). They work with `errors.As`, and `errors.Is` compares codes:
+
+```go
+var failure *reins.Error
+if errors.As(err, &failure) && failure.Code == reins.CodeConflict && failure.DataString("reason") == "run_owned" { ... }
+if reins.IsCode(err, reins.CodeNotFound) { ... }
+```
+
+When the connection ends, every pending and later call fails with an error that wraps `reins.ErrClosed` and the
+cause (for example `invalid_message` for a malformed line, or how the process exited and its last diagnostics).
+`Close` is bounded by `Options.ShutdownTimeout`: it cancels the contexts of served handlers, waits for them and for
+the runtime within that time, and returns even when a handler ignores its context (the handler is left running).
+With `Attach`, a reader or writer that is an `io.Closer` is closed when the peer does not end its output in time.
+A served handler that panics, calls `runtime.Goexit`, returns an error code outside the registry (not `x_`) or a
+value or error data that cannot be encoded gets exactly one error reply; the connection carries on.
+
+## Serving controllers, tools, models and policies
+
+```go
+mine := reins.ControllerFunc(func(ctx context.Context, call reins.DecideCall) (reins.Decision, error) {
+	if call.Event.Type == reins.EventTypeStart {
+		return reins.Decision{Action: reins.CallTool("lint", map[string]any{})}, nil
+	}
+	return reins.Decision{Action: reins.Finish(call.Event.Value)}, nil
+})
+lint := reins.NewTool(reins.ToolSpec{Name: "lint", Description: "Lint.", Effects: []string{reins.EffectFSRead}},
+	func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+		progress(map[string]any{"files": 3})
+		return reins.ToolResult{Value: map[string]any{"warnings": 0},
+			Evidence: []reins.Evidence{{Name: "lint", Passed: true}}}, nil
+	})
+gate := reins.PolicyFunc(func(ctx context.Context, q reins.PolicyQuery) (reins.PolicyDecision, error) {
+	if q.Tool == "workspace.apply_patch" {
+		return reins.PolicyDefer("patches need review", 0), nil
+	}
+	return reins.PolicyAllow(""), nil
+})
+```
+
+Actions are built with `CallModel`, `CallTool`, `CallToolIn`, `Finish`, `FinishIn`, `Fail`, `FailWith`, `Blocked`,
+`AskInput`, `Checkpoint`, `Spawn` and `Join`. A model is a `reins.Model` (`ModelFunc`) whose `Call` receives the
+canonical `ChatRequest` (`call.Chat()`) and returns a `ChatOutput`; its delta function streams `model.delta`
+events. Every request runs in its own goroutine, so implementations must be safe for concurrent use. The context
+of a request is cancelled by the runtime's `cancel` notification (deadline passed, run cancelled, reply no longer
+wanted) and when the connection ends; tool, model and policy contexts carry the request's `deadline_ms`.
+
+What a handler returns is mapped as follows: a `*reins.Error` is sent as it is; `context.Canceled` becomes
+`cancelled`, `context.DeadlineExceeded` `deadline_exceeded`; any other error `tool_failed` (tools),
+`model_failed` (models) or `internal` (controllers, policies); a panic `internal`. The runtime then restricts what
+each extension may report (section 4.4): a tool error with a code a tool may not use reaches the controller as
+`tool_failed` with the original as `data.cause`, a controller error fails the run with `controller_failed`, and a
+policy that fails denies.
+
+The binding also answers what a correct runtime never sends: requests of another version get
+`unsupported_version`, unknown ops `unsupported_op`, requests that do not match the schema `invalid_message` with
+`data.path`, invokes of a capability nobody serves `unsupported_capability`. A line that is not a JSON object, or
+has no usable `id`, is a connection fault.
+
+## Script controllers
+
+```go
+fix := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+	reply, err := ctx.Model("coder", reins.ChatRequest{Messages: []reins.Message{reins.UserText("...")}})
+	if err != nil { return reins.Outcome{}, err }
+	checked, err := ctx.Tool("check", map[string]any{"name": "tests"})
+	if err != nil { return reins.Outcome{}, err }
+	ctx.Emit("checked", map[string]any{"passed": len(checked.Evidence)})
+	return ctx.Success(map[string]any{"reply": reply})
+})
+client, err := reins.Connect(ctx, reins.Options{
+	Controllers: map[string]reins.Controller{"fix": fix},
+})
+```
+
+Capabilities are negotiated per connection, not per controller (G3 in `docs/missing-primitives.md`). A script
+declares the capabilities it handles (`CapabilityDeclarer`; `ScriptCapabilities`, the same set as the Rust script
+controller: not `signal`, `verify` or `budget`), and `Connect` with `Options.Capabilities` nil offers only what
+every served controller that declares its capabilities handles. So a signal to a script's run fails with
+`unsupported_capability` instead of reaching a script that would drop it. A host that sets
+`Options.Capabilities` gets exactly that set; on a wider connection a Go script ignores signals and budgets, and
+fails the run with the gate's error when a `finish` is rejected. An `Agent` refuses a connection, its own or a
+`Config.Client`, that negotiated more than a script of its loop handles.
+
+A script runs again from the start at each decision; the outcomes of its earlier actions come from a journal in the
+controller state. The journal format is exactly that of `core/src/script.rs`: `{"journal": [...], "pending":
+{...}}`, each entry the controller event plus `"args": "sha256:<hex>"` of the RFC 8785 form of the arguments, with
+the same determinism checks, error messages and 1 MiB default bound (measured as `serde_json` writes the state).
+`script_journal_test.go` builds a small Rust program against `reins-core` and checks, step by step, that Rust and
+Go make the same decisions from journals written by either.
+
+A script must be deterministic and must reach the outside world only through its `ScriptContext`. Go cannot detect
+a script that waits on something else (a channel, a lock, the network); the decide request then waits until the
+runtime's decide deadline cancels it. A script that panics fails the decision with `internal`.
+
+## Composing an agent
+
+```go
+toolSet := tools.Combine(tools.Editing(), tools.Host(parity))
+agent := reins.New(reins.Config{
+	Model:    reins.Anthropic("model-name"),
+	Context:  coding.RepoContext(),
+	Tools:    toolSet,
+	Loop:     coding.Repair(coding.MaxRepairs(2)),
+	Verify:   coding.Require("parity"),
+	Policy:   reins.StaticPolicy(reins.DecisionAllow),
+	Grants:   tools.Grants(toolSet),
+	Store:    reins.SQLiteStore("/var/lib/app/runs.db"),
+	MaxSteps: 24,
+})
+defer agent.Close()
+run, err := agent.Start(ctx, reins.Task{Goal: "Make add() add.", Workspace: reins.Disposable("/src/calc",
+	reins.EffectFSRead, reins.EffectFSWrite, reins.EffectExec)})
+result, err := run.Wait(ctx)
+```
+
+`Agent.RunConfig()` is the run configuration the agent sends: the loop's controller and options, the model bound to
+the loop's role (`coder` for `Repair`, `reviewer` for `Review`), the tools, workers, policy, gate, context builder,
+grants and budget (`MaxSteps`). `coding.Repair` keeps its checks and the gate in step as the Rust
+`Repair::configure` does: a gate name whose check tool is a tool of the run becomes a check of the loop, and every
+check's evidence joins the gate. `Agent.Start` starts the runtime on first use (`Config.Runtime`) and serves what the
+configuration needs: host controllers of the loop (`HostLoop`), host tools, `ServedModel` models and `ServedPolicy`
+policies. `Agent.StartWith(ctx, task, reins.StartOptions{Run: id})` starts a run with an ID the host chose, so a
+host that lost a `start` reply can send it again (`conflict`, `run_exists`, starts nothing twice). The runtime the
+agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`), and
+an agent refuses a connection that negotiated more. A `*Run` handle carries every host operation for its run.
+
+Two parts of the plan's sketch are not settings of a run, and the binding does not pretend they are:
+
+* `Store` is a setting of the runtime process (`--store`). The agent passes it to the runtime it starts; combined
+  with an existing `Config.Client` it is an error.
+* What a host serves is fixed by its `hello`. An agent given an existing `Config.Client` checks that the client
+  already serves the configuration's controllers, tools, models and policies, and refuses otherwise.
+
+## Tests
+
+`go test ./...` runs everything; `go test -race ./...` too. The tests need a runtime: `REINS_RUNTIME` when it is set;
+otherwise they run `cargo build -p reins-runtime --bin reins-runtime` in the repository root and use
+`target/debug/reins-runtime`; without cargo they use that binary if it exists. They skip, saying why, only when
+there is no cargo and no binary; a build that fails, or a `REINS_RUNTIME` that does not exist, fails them. The
+cross-language journal test also builds `testdata/scriptjournal` (a Rust program against `reins-core`, built into
+`target/` with `--offline`) and skips only without cargo.
+
+Everything runs offline, without credentials or a terminal. Every line the binding sends is validated against the
+protocol's schemas. The embedded schemas (`internal/schema/v1`) are copies of `protocol/schema`; a test fails when
+they drift, and `go generate ./internal/schema` copies them again.
+
+| File | What it covers |
+|---|---|
+| `client_test.go` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`. |
+| `run_test.go` | A Go script served through the runtime with host tools (progress), a host model (deltas), a host policy that defers, approval and input resolution, checkpoints, emits, subscriptions with ephemeral events; closing and abandoning subscriptions; `signal` and `cancel` (the tool's context is cancelled), abandoned and deadline-bounded waits; `unsupported_capability` for signals; scripts with and without `verify`; finding the runtime; concurrent runs on one connection. |
+| `recovery_test.go` | `resume` in a second process after `Close`, and after `Kill` once the lease expires (SQLite store, state directory); artifacts of values beyond the inline limit. |
+| `errors_test.go` | How handler errors, panics and extension codes reach the run; `invalid_message` with `data.path`; `validation_failed`; a runtime that refuses its arguments or its store, its exit described once. |
+| `fake_test.go` | A fake runtime through `Attach`: `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`. |
+| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors, an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
+| `script_journal_test.go` | Rust and Go script controllers on the same journals, and the recorded exchanges of `protocol/fixtures`. |
+| `contexts_test.go`, `wirefake_test.go` | Every call with a cancelled, expired or in-flight-cancelled context sends nothing or abandons cleanly (late replies discarded, abandoned subscriptions unsubscribed), goroutines back to their baseline; `Close` during in-flight calls and racing calls, with a handler that ignores its context. |
+| `process_test.go` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls: every pending call, served handler and subscription ends promptly with the exit status; a runtime that dies after `hello`; 32 runs from many goroutines on one runtime, closed while calls wait. |
+| `subscriptions_test.go` | Subscriptions ended by the runtime, by concurrent `Close` calls (one `unsubscribe`), by an invalid notification and by the connection; ephemeral floods; unknown events and members kept byte for byte; every registry code and application codes mapped to `*Error`. |
+| `handlers_test.go` | Served tools, models, policies and controllers that panic, call `runtime.Goexit`, block, ignore their deadline, are cancelled, or return bad codes, values, evidence or data; duplicate request IDs. |
+| `script_edge_test.go` | Rust and Go scripts on Unicode names, keys and values, numbers at the edges of 64 bits and doubles, deep nesting, long strings, custom events, rejected arguments, hand-written journals and the journal bound to the byte; scripts that reorder effects, change arguments, ask for fewer or more actions (the same determinism error in both); Go-only misuse (panics, foreign goroutines, blocking, values that are not JSON). |
+| `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
+| `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
+| `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
+
+## Gaps
+
+What the protocol and the runtime lack for this binding is recorded in
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 5: the Go binding".

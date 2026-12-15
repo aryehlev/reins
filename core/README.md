@@ -7,9 +7,9 @@ models, tools, policies, context, workspaces, a store and observers.
 
 The crate does no I/O of its own. Store, workspaces and adapters are traits; the implementations it ships are
 in memory (`MemoryStore`, `MemoryWorkspace`) or scripted (`ScriptedProvider`, `ScriptedTool`,
-`ScriptedController`), which is enough to run, suspend, resume and test harnesses deterministically. A SQLite
-store, directory workspaces, live model adapters, real file and exec tools and the runtime process are later
-steps; they plug into the traits below.
+`ScriptedController`), which is enough to run, suspend, resume and test harnesses deterministically. The SQLite
+store (`reins-sqlite`), directory workspaces and real file and exec tools (`reins-tools`), live model adapters
+(`reins-models`) and the runtime process are separate crates that plug into the traits below.
 
 It is re-exported by the facade crate as `reins::core` (default feature `core`).
 
@@ -59,7 +59,8 @@ for pending in &result.pending {
   `result`. `models` binds each role to its own provider; `providers` plus `bindings` bind roles to shared
   providers with a model name, options and `fallback`; `context_settings` passes the limits of
   `config.context`. The agent adds no behaviour: everything goes through the engine, which `agent.engine()`
-  exposes.
+  exposes. `agent.shutdown().await` shuts that engine down (see the host API below), also while `Run`
+  handles are held.
 * **Write the loop.** Implement `Controller` (one async `decide` function from `DecideCall` to `Decision`), use
   `FnController` for a closure, or write straight-line async code with `script::controller`:
 
@@ -94,13 +95,13 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 
 | Trait | Role | In this crate |
 |---|---|---|
-| `Controller` | `decide(DecideCall) -> Decision`; `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
+| `Controller` | `decide(DecideCall) -> Decision`; `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`); when it refuses them, `start` fails with `validation_failed` (stage `config`) carrying the factory's error as `data.cause` and its JSON pointer, made relative to the run configuration, as `data.path` (`/max_repairs` becomes `/controller/options/max_repairs`) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
 | `ModelProvider` | `call(ModelCall, DeltaSink, CancelToken) -> ModelOutput { value, usage }` | `ScriptedProvider` |
 | `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
 | `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run. `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context` | `WorkspaceFiles` |
 | `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork | `MemoryWorkspace`, `MemoryWorkspaces` |
-| `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load` | `MemoryStore`, `testing::FaultyStore` |
+| `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load` | `MemoryStore`, `testing::FaultyStore`; `testing::store_suite` checks any implementation against every behaviour `MemoryStore` guarantees |
 | `Observer` | receives every event after redaction | `FnObserver` |
 | `Clock`, `IdSource` | time and identifiers (default `RandomIds`; `start` draws again if a drawn run ID exists) | `SystemClock`, `ManualClock`, `SeqIds`, `RandomIds` |
 | `Extensions` | per-run resolver: `open` (accepts `config.workers`), `controller` (kinds `host` and `worker`, or a built-in name nothing registers), `tool`, `model_provider`, `policy`, `context_builder`, `close`. Asked when a run starts and again when an engine recovers it; what it serves is used for that run only, before anything registered statically is consulted | `StaticOnly` (serves nothing) |
@@ -128,6 +129,10 @@ wraps an `ErrorObject`).
 * `resolve` follows the outcome table of section 8.7: `already_resolved` for a repeated equal response,
   `request_not_pending` with `data.state` for stale ones, and binding verification for approvals.
 * `resolve` and `signal` recover a stored run implicitly; `cancel` works on a stored run without recovering it.
+* `shutdown(&self)` stops the engine's tasks and gives up the leases of its runs at once, as a clean process
+  exit would; it works on an engine shared behind an `Arc` (`Agent::shutdown` calls it). Afterwards the engine
+  starts, resumes and changes no run (`internal`, "the engine has shut down") instead of taking a lease again;
+  reads of the store still work, and a second call does nothing more.
 
 Engine-wide settings: `isolation(&[..])` lists the isolation levels the application can provide to tools
 (default `none`); `lease_ms` sets the ownership lease (default 60 s); `watch_ms` sets how often (in real time)
@@ -195,15 +200,17 @@ time.
 * Controllers of kind `host` or `worker`, and `config.workers`, without a resolver: `start` rejects them with
   `validation_failed`. The runtime process is expected to install an `Extensions` resolver that serves them
   from its host connection and its worker processes; the crate ships none.
-* Durable stores and real workspaces, model adapters and tools (later steps, behind the traits above).
-* The run record is one document rewritten by every commit; a SQLite store may want to split the hot fields
-  (phase, counters, status) from the cold ones (task, configuration, evidence ledger). `Store::head` is the
-  first step; the split itself is left to the store implementation.
+* Durable stores and real workspaces, model adapters and tools: they are other crates (`reins-sqlite`,
+  `reins-tools`, `reins-models`) behind the traits above.
+* The run record is one document rewritten by every commit. `reins-sqlite` answers `head` and `active_runs`
+  from columns of their own, and measured whether to keep the fields that never change after `start` apart
+  from the others; it does not, because the bytes saved cost no measurable time (its README has the numbers).
 * A non-idempotent tool that panics is reported as `tool_failed`, not reconciled: the engine cannot tell
   whether the panic happened before or after the effect.
 * `max_elapsed_ms` counts from the run's start in the engine's clock; time spent while no engine was alive
   counts too, but an engine that restarts does not know how long a call in flight had already run.
-* Drop without `shutdown` leaves the lease to expire; `shutdown` releases it at once.
+* Drop without `shutdown` leaves the lease of a `running` run to expire; `shutdown` releases it at once. (A run
+  that waits for the host holds no lease.)
 * A tool that ignores its `CancelToken` can still complete an effect during the one-second grace period
   after a cancellation; its result is discarded, but the effect is not undone. In-process tools should
   observe the token, as out-of-process ones are expected to honour a `cancel` notification.
@@ -220,7 +227,8 @@ time.
 | `tests/recovery.rs` | Failure and crash at every persistence boundary; reconciliation `applied`, `not_applied`, `unknown`; re-execution of idempotent tools; leases. |
 | `tests/control.rs` | Cancellation during a model stream and a tool call, late results, every budget limit, signals, the verification gate, capability gating, model fallback, values over 64 KiB as artifact references. |
 | `tests/script.rs` | A script controller decides exactly like the hand-written `repair` controller, and survives a new engine. |
-| `tests/agent.rs` | The `Agent` layer through `Run` handles only. |
+| `tests/agent.rs` | The `Agent` layer through `Run` handles only; `Agent::shutdown` with handles held gives a `running` run's lease up at once (a second agent resumes it without the clock moving) and refuses to start or take back runs afterwards; a `start` in progress at the shutdown leaves its run in the store without a lease (the host is told) for another agent to resume. |
+| `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases. |
 | `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result. |
 | `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call. |
 | `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, scripts that break the replay rule. |
@@ -228,4 +236,4 @@ time.
 | `tests/permissions.rs` | Automatic, deferring and denying hosts; the permission order; a host policy that never answers; isolation; approval bindings; an input request that expires while no engine runs. |
 | `tests/gate.rs` | The verification gate against evidence that should not count. |
 | `tests/resilience.rs` | A store that is unavailable for one commit or for a while, panicking workspaces, observers and taps, a cancellation by another engine during a call, a restarted process drawing run IDs, readers that back off. |
-| `tests/extensions.rs` | Controllers built from their options, a resolver serving a worker controller, workers, tools, providers and policies at start and at recovery, the default context builder, every workspace for a builder, a patch readable by its policy and applied only on the authorized content, agent bindings with fallback. |
+| `tests/extensions.rs` | Controllers built from their options (a factory's refusal keeps its `data.path`, relative to the run configuration, and its error as `data.cause`), a resolver serving a worker controller, workers, tools, providers and policies at start and at recovery, the default context builder, every workspace for a builder, a patch readable by its policy and applied only on the authorized content, agent bindings with fallback. |

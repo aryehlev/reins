@@ -1,0 +1,6 @@
+{
+  "package": "ini",
+  "go": {"module": "go", "command": "./cmd/inidump"},
+  "rust": {"crate": "rust", "bin": "inidump"},
+  "corpus": "corpus"
+}

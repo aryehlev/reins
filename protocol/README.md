@@ -242,6 +242,14 @@ plane, including combining marks, right-to-left text and format characters. A se
 directly as UTF-8 or as JSON escapes; characters outside the Basic Multilingual Plane are escaped as a surrogate
 pair. The two spellings are the same string. A sender MUST NOT emit an unpaired surrogate escape.
 
+A line that holds one anyway (`"\ud83d"` alone, as `JSON.stringify` writes for half of a pair) is still a JSON
+text, so it is not malformed (section 2.1), but the string it spells is not a sequence of scalar values. A receiver
+that can read the message's `id` rejects the message at step 7 of section 2.7 with `invalid_message`, `data.path`
+pointing at the string (at the object, when the escape is in a member name): a request gets an error reply, a
+reply or stream item fails its request, and the connection stays open. An unpaired escape in the `id` itself
+leaves no `id` to read: a failure of step 2. The runtime does this on every connection; a host or worker that
+cannot read such a line MAY treat it as a fault of the connection.
+
 Implementations MUST preserve strings exactly: they MUST NOT normalize (NFC, NFD or otherwise), trim, change
 case or reorder them, and they compare strings code point by code point. `"é"` and `"é"` are different
 strings. A stream of text deltas MAY split a user-perceived character between two deltas, but never a code point.
@@ -2110,7 +2118,12 @@ whichever comes first. This lets a host loop "wait, resolve what is pending, wai
 sequence: it shortens the chunk to the preceding character boundary, and it returns at least one whole
 character when `limit` is greater than 0 and the artifact has bytes left. A host reads a whole artifact by
 starting at 0 and passing `next` as the following `offset` until `eof` is true. The runtime chooses `utf8` for
-artifacts of kind `diff`, `log`, `json` and `text`, and `base64` for `binary`.
+artifacts of kind `diff`, `log`, `json` and `text`, and `base64` for `binary`. `content` is always exactly the
+stored bytes from `offset` to `next`: when those bytes of a text kind are not valid UTF-8 (a log of a command
+that printed Latin-1, or an `offset` inside a character), the runtime MUST return that chunk as `base64` rather
+than replace bytes, so the joined chunks have the descriptor's `bytes` and `digest`. A host therefore decodes
+every chunk as its `encoding` says, whatever the artifact's kind, and MAY check the joined bytes against the
+descriptor.
 
 Errors: `not_found` when the reference does not belong to the run; `invalid_message` when `offset` is beyond
 the end.
@@ -3135,7 +3148,7 @@ follows. Each is normative where it is stated above; the list is an index.
 | A policy query and decision are defined for host policies; failure to answer means `deny`. | 7.8 |
 | `resolve`: an equal response to a resolved request is `already_resolved`; a different one is `request_not_pending` with `data.state` `resolved`. | 8.7 |
 | `result` with `wait_ms` returns when the run leaves `running`. `end` is sent only when a run in a final state has been delivered completely. | 8.5, 8.10 |
-| `artifact` reads byte ranges and never splits a UTF-8 sequence. | 8.11 |
+| `artifact` reads byte ranges, never splits a UTF-8 sequence, and returns a text chunk that is not valid UTF-8 as `base64`. | 8.11 |
 | The durable event log has no gaps. Hosts accept unknown event types (`AnyEvent`). | 8.13 |
 | The members of every event type. | 8.14 |
 | Configuration: `deadlines`; `workers.<name>.provides`; the baseline environment of a worker and `env` values that copy from the runtime's environment; `fallback` as an ordered list; `context` members; absent `policy` means deny. | 9 |

@@ -253,16 +253,18 @@ async fn an_approval_answered_after_a_restart_applies_the_patch_once() {
     let request = waiting.pending[0].id().clone();
     let id = run.id().clone();
     assert_eq!(executions.load(Ordering::SeqCst), 0);
-    // The process stops. A run that waits for the host holds no lease, so a second process can
-    // take the answer at once: the clock does not move. The engine is shut down the way a host
-    // shuts down an `Agent`'s engine: the last handle is taken back from the agent and its runs.
-    drop(run);
-    let engine = first.agent().engine().clone();
-    drop(first);
-    let Ok(engine) = Arc::try_unwrap(engine) else {
-        panic!("the agent and its runs were the only holders of the engine");
-    };
-    engine.shutdown().await;
+    // The process stops: its agent shuts down while the run's handle is still held. A run that
+    // waits for the host holds no lease, so a second process can take the answer at once: the
+    // clock does not move. The stopped process takes no answer any more (it would hold the
+    // lease again); nothing ran.
+    first.agent().shutdown().await;
+    let refused = run
+        .resolve(&request, ApprovalResponse::allow().into())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), &ErrorCode::Internal, "{refused:?}");
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    drop((run, first));
 
     // The second process, over the same store and state directory, receives the answer.
     let second_model = scripted("coder", &[out("Applied the fix.", &[], "end")]);

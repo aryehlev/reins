@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "id": "h22",
+  "result": {
+    "artifact": {
+      "ref": "log_ad8deccd17c8743b",
+      "kind": "log",
+      "bytes": 68,
+      "media_type": "text/plain",
+      "digest": "sha256:ad8deccd17c8743ba1874b3f1b09e9d311b885ab6dd9555742c924d177734cb1"
+    },
+    "offset": 0,
+    "next": 68,
+    "eof": true,
+    "encoding": "base64",
+    "content": "JCBtYWtlCiMgY3dkOiAuCiMgZXhpdDogMAotLS0gc3Rkb3V0IC0tLQpjYWbpIGNy6G1lCgotLS0gc3RkZXJyIC0tLQo="
+  }
+}

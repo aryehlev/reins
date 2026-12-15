@@ -47,9 +47,132 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
 
-/// The SHA-256 of a file's content in hexadecimal, read in chunks, and its size.
+/// The reason given for a path that is not a regular file (`data.reason` of the error).
+pub(crate) const NOT_REGULAR: &str = "not a regular file";
+
+/// The error of [`open_regular`] for a path that is not a regular file.
+#[derive(Debug)]
+struct NotRegular;
+
+impl std::fmt::Display for NotRegular {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(NOT_REGULAR)
+    }
+}
+
+impl std::error::Error for NotRegular {}
+
+fn not_regular() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, NotRegular)
+}
+
+/// Whether `error` is the refusal of [`open_regular`] (and of the functions built on it).
+pub(crate) fn is_not_regular(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NotRegular>())
+}
+
+/// Open the regular file at `path` (links followed) for reading, without ever blocking, and
+/// return it with its metadata.
+///
+/// Opening a named pipe for reading waits until a writer opens it, and opening a device can do
+/// things of its own, so anything but a regular file (a directory, a pipe, a socket, a device) is
+/// refused before it is opened ([`is_not_regular`]). The check and the open are separate system
+/// calls, so on Unix the file is opened with `O_NONBLOCK` (a pipe swapped in meanwhile opens at
+/// once instead of waiting) and what was opened is checked again; the flag is cleared before the
+/// file is returned.
+pub(crate) fn open_regular(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = open_nonblocking(path, true)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(not_regular());
+    }
+    clear_nonblocking(&file)?;
+    Ok((file, meta))
+}
+
+/// The content of the rules file at `path` (a `.gitignore`) when it is a regular file of at most
+/// `limit` bytes that is not a symbolic link; `None` when it is absent, a link, a directory, a
+/// pipe, a socket or a device, larger than `limit` or unreadable. Never blocks: the file is
+/// checked before it is opened, opened without following a link and without blocking (Unix), and
+/// checked again.
+pub(crate) fn read_rules_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    let file = open_nonblocking(path, false).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > limit {
+        return None;
+    }
+    clear_nonblocking(&file).ok()?;
+    let mut content = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut content)
+        .ok()?;
+    (content.len() as u64 <= limit).then_some(content)
+}
+
+#[cfg(unix)]
+fn open_nonblocking(path: &Path, follow: bool) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut flags = rustix::fs::OFlags::NONBLOCK;
+    if !follow {
+        flags |= rustix::fs::OFlags::NOFOLLOW;
+    }
+    let flag =
+        i32::try_from(flags.bits()).map_err(|_| io::Error::other("the open flags do not fit"))?;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flag)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_nonblocking(path: &Path, _follow: bool) -> io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(unix)]
+fn clear_nonblocking(file: &File) -> io::Result<()> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let flags = fcntl_getfl(file)?;
+    fcntl_setfl(file, flags.difference(OFlags::NONBLOCK))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn clear_nonblocking(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+/// The whole content of the regular file at `path` ([`open_regular`]).
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let (mut file, meta) = open_regular(path)?;
+    let mut content = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut content)?;
+    Ok(content)
+}
+
+/// Copy the regular file at `src` ([`open_regular`]) to a new file at `dst`, with its permission
+/// bits, as `fs::copy` would (which opens the source without these checks). Returns the size.
+pub(crate) fn copy_regular(src: &Path, dst: &Path) -> io::Result<u64> {
+    let (mut source, meta) = open_regular(src)?;
+    let mut target = File::create(dst)?;
+    let size = io::copy(&mut source, &mut target)?;
+    drop(target);
+    fs::set_permissions(dst, meta.permissions())?;
+    Ok(size)
+}
+
+/// The SHA-256 of a regular file's content in hexadecimal, read in chunks, and its size.
 pub(crate) fn hash_file(path: &Path) -> io::Result<(String, u64)> {
-    let mut file = File::open(path)?;
+    let (mut file, _) = open_regular(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut size = 0u64;
@@ -64,8 +187,80 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<(String, u64)> {
     Ok((hex(&hasher.finalize()), size))
 }
 
-/// Write `content` to `path` atomically: a temporary file in the same directory, flushed to disk,
-/// then renamed over `path`. With `mode` the file gets those permission bits (Unix).
+/// Flush the entries of the directory `dir` to disk, so that a rename, creation or removal in it
+/// survives a crash of the operating system or a power cut, not only a crash of the process
+/// (Unix; elsewhere a no-op). A file system that cannot flush a directory is accepted as it is.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    synced::record(dir);
+    match File::open(dir)?.sync_all() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The directories [`sync_dir`] flushed, for the crate's tests.
+#[cfg(test)]
+pub(crate) mod synced {
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(dir: &Path) {
+        DIRS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(dir.to_path_buf());
+    }
+
+    /// Whether `dir` was flushed since the process started.
+    pub(crate) fn contains(dir: &Path) -> bool {
+        DIRS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|synced| synced == dir)
+    }
+}
+
+/// `fs::create_dir_all`, with each directory it creates flushed into its parent ([`sync_dir`]).
+pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    while !current.is_dir() {
+        missing.push(current.to_path_buf());
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent,
+            _ => break,
+        }
+    }
+    fs::create_dir_all(dir)?;
+    for created in &missing {
+        if let Some(parent) = created
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            sync_dir(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `content` to `path` atomically and durably: a temporary file in the same directory,
+/// flushed to disk, renamed over `path`, and the directory flushed ([`sync_dir`]). With `mode`
+/// the file gets those permission bits (Unix).
 pub(crate) fn atomic_write(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<()> {
     let temp = temp_beside(path);
     let result = (|| {
@@ -81,11 +276,19 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8], mode: Option<u32>) -> io
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
-    result
+    result?;
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
+    }
 }
 
-/// Write `content` to a new temporary file beside `path` and return its location; the caller
-/// renames it into place (or removes it).
+/// Write `content` to a new temporary file beside `path`, flushed to disk, and return its
+/// location; the caller renames it into place (or removes it) and flushes the directory
+/// ([`sync_dir`]).
 pub(crate) fn stage(path: &Path, content: &[u8], mode: Option<u32>) -> io::Result<PathBuf> {
     let temp = temp_beside(path);
     let result = (|| {
@@ -277,6 +480,75 @@ mod tests {
         }
         assert!(base64_decode("a").is_err());
         assert!(base64_decode("@@@@").is_err());
+    }
+
+    /// Review finding: a rename or a new directory reached the disk only when the operating
+    /// system got round to it, so a power cut could lose a manifest or an object the durable run
+    /// journal already names. The directories are now flushed.
+    #[cfg(unix)]
+    #[test]
+    fn writes_reach_the_disk_with_their_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let nested = root.join("a/b");
+        create_dirs(&nested).unwrap();
+        assert!(nested.is_dir());
+        assert!(synced::contains(&root), "a was created in the root");
+        assert!(synced::contains(&root.join("a")), "b was created in a");
+        let file = nested.join("f");
+        atomic_write(&file, b"x", None).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        assert!(synced::contains(&nested), "f was renamed into b");
+        // Directories that exist are left alone.
+        create_dirs(&root).unwrap();
+    }
+
+    /// The second line of defence of [`open_regular`]: a named pipe that is opened all the same
+    /// (as one swapped in after the type check would be) opens at once and is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_named_pipe_opens_without_blocking_and_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let opened = pipe.clone();
+        std::thread::spawn(move || {
+            let file = open_nonblocking(&opened, true);
+            let _ = sender.send(file.map(|file| file.metadata().map(|meta| meta.is_file())));
+        });
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(20));
+        if result.is_err() {
+            // Let the blocked open return before failing.
+            let _ = fs::OpenOptions::new().write(true).open(&pipe);
+            panic!("opening a named pipe blocked");
+        }
+        assert!(
+            !result.unwrap().unwrap().unwrap(),
+            "a pipe is no regular file"
+        );
+        let refused = open_regular(&pipe).unwrap_err();
+        assert!(is_not_regular(&refused), "{refused}");
+        assert_eq!(refused.to_string(), NOT_REGULAR);
+        assert!(is_not_regular(&read_regular(&pipe).unwrap_err()));
+        assert!(is_not_regular(&hash_file(&pipe).unwrap_err()));
+        assert!(is_not_regular(&read_regular(dir.path()).unwrap_err()));
+        // A regular file reads, and its descriptor is a blocking one again.
+        let file = dir.path().join("file");
+        fs::write(&file, b"content").unwrap();
+        let (opened, meta) = open_regular(&file).unwrap();
+        assert_eq!(meta.len(), 7);
+        let flags = rustix::fs::fcntl_getfl(&opened).unwrap();
+        assert!(!flags.contains(rustix::fs::OFlags::NONBLOCK));
+        assert_eq!(read_regular(&file).unwrap(), b"content");
+        let copy = dir.path().join("copy");
+        assert_eq!(copy_regular(&file, &copy).unwrap(), 7);
+        assert_eq!(fs::read(&copy).unwrap(), b"content");
+        assert!(is_not_regular(&copy_regular(&pipe, &copy).unwrap_err()));
     }
 
     #[test]

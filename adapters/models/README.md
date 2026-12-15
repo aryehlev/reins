@@ -166,11 +166,11 @@ comma-separated) plus the fallback beta when it applies.
 | binding `model` (else the provider's `.model(..)`, else `claude-opus-5-5`) | `model`, exactly as given (no date suffix is ever added) |
 | `max_tokens` (else 64000) | `max_tokens` |
 | — | `stream: true` |
-| `system` | `system` (a string) |
+| `system` | `system` (a string; left out when empty or white space only) |
 | `messages[].content` string | `content` string |
 | `text` block | `{"type": "text", "text"}` |
 | `tool_use` block | `{"type": "tool_use", "id", "name", "input"}` |
-| `tool_result` block | `{"type": "tool_result", "tool_use_id", "content", "is_error"?}` |
+| `tool_result` block | `{"type": "tool_result", "tool_use_id", "content"?, "is_error"?}` |
 | `messages[i].raw.anthropic.content` | sent *instead of* `content` (see below) |
 | `tools[]` | `{"name", "description", "input_schema"}` (a `true` schema becomes `{"type": "object"}`; a `false` schema is refused, see below) |
 | `stop` | `stop_sequences` |
@@ -182,6 +182,18 @@ current models reject) is dropped too; `auto` and `none` pass. Every dropped mem
 `raw.anthropic.omitted`. `thinking` is not sent unless the options set it; reasoning depth is
 `output_config.effort`, passed through like any other option, for example
 `{"output_config": {"effort": "high"}}`.
+
+**Empty text is never sent.** The API refuses a text block whose text is empty (its `text` has a
+minimum length of 1) and, as text of white space only, counts it as empty; an empty turn (an
+assistant turn built from an output with no text and no tool call, a blank user string) would fail
+the whole request. So the adapter leaves out every text block that is empty or white space only —
+in canonical content, in the text parts of a tool result and in raw content echoed back — and a
+string `content` that is. A tool result with no text left is sent without `content`, which the API
+makes optional. A message with nothing left is left out: the API combines consecutive turns of one
+role into one turn, so the conversation it sees is the same. (When that leaves an assistant turn
+last, the API reads it as a prefill, which models without prefill refuse; the request was not
+valid before either.) A request with no message left fails before sending with `validation_failed`
+(`data.stage` `input`, `data.path` `/messages`).
 
 **Refusal fallbacks.** For `claude-opus-5-5`, `claude-fable-5-2`, `claude-fable-5-1`,
 `claude-opus-5` and `claude-sonnet-5-5` the adapter sends `fallbacks: "default"` and the beta
@@ -204,8 +216,8 @@ After a fallback the content holds the declined attempt's text, a `fallback` blo
 types the adapter does not know), with deltas applied. To continue a conversation, append
 `reins_models::chat::assistant_message(&output)`: its `content` is the canonical form, its `raw`
 the output's `raw`. When the adapter sends a message with `raw.anthropic.content`, it sends those
-blocks instead of `content` — signed thinking blocks survive the round trip — applying the API's
-rule for fallbacks: before the last `fallback` block only `text`, `fallback` and server-tool
+blocks instead of `content` — signed thinking blocks survive the round trip — leaving out empty
+text blocks (see above) and applying the API's rule for fallbacks: before the last `fallback` block only `text`, `fallback` and server-tool
 blocks that have their result are kept (`thinking`, `redacted_thinking`, `tool_use`, unpaired
 server-tool blocks and unknown blocks are dropped). Other providers ignore `raw.anthropic`, and
 this adapter ignores other providers' members.
@@ -281,7 +293,7 @@ without `api_key_env` no credential is sent (local servers).
 |---|---|
 | `system` | the first message, `{"role": "system", "content"}` |
 | user / assistant string content | `{"role", "content"}` |
-| user `text` blocks | one user message, the texts joined with a blank line |
+| user `text` blocks | one user message, the texts joined with a blank line; text blocks that are empty or white space only are left out first (in assistant messages too), so they add no blank separators and no empty user message after tool results. The adapter sends `content` as a string, never as an array of parts: a message with no text left keeps the string content `""` the chat API accepts for its role, an assistant message with tool calls only gets `content` `null` |
 | `tool_result` blocks | one `{"role": "tool", "tool_call_id", "content"}` message each, **before** the rest of the user message's text (the API wants tool messages right after the assistant message); text blocks of a result are joined with `\n`; `is_error` has no equivalent and is not sent |
 | assistant `tool_use` blocks | `tool_calls: [{"id", "type": "function", "function": {"name", "arguments": "<JSON text>"}}]`, `content` `null` when there is no text |
 | `messages[i].raw.openai.message` | sent as that message, verbatim |
@@ -369,7 +381,8 @@ in random pieces, every stop and finish reason, usage and cost, every HTTP error
 backoff with `retry-after`, error events mid-stream, cancellation (the server sees the connection
 close), deadlines with a manual clock, malformed streams, missing credentials, redaction, refused
 redirects (the second host receives nothing), tool-call indexes around a fallback, the raw
-round trip, recording and replay, the router and an agent run through it. No test needs network
+round trip, empty and white-space-only text left out of every request (no empty text block or
+content array is ever sent), recording and replay, the router and an agent run through it. No test needs network
 access, a key or a terminal.
 
 Live smoke tests are ignored by default:
@@ -396,7 +409,15 @@ REINS_LIVE_OPENAI_BASE_URL=https://api.openai.com/v1 REINS_LIVE_OPENAI_MODEL=…
   `api_key_env`. Bindings are host configuration; a host that accepts run configurations from
   less trusted parties must check `base_url`, `api_key_env` and `prices` in every binding before
   it calls `start` (the adapters cannot tell a trusted binding from another); requests can never
-  set them.
+  set them. `reins-runtime` checks `base_url` and `api_key_env` for its hosts, in every binding of
+  `anthropic` or `openai` (primary or fallback), and fails `start` with `denied` and `data.path`
+  at the option otherwise (see [runtime/README.md](../../runtime/README.md)). A `base_url` must be
+  listed in the runtime's `models.allow_endpoints` (empty by default; `data.reason`
+  `endpoint_not_allowed`), and only the variables its entry lists may be sent there. Without
+  `base_url`, `api_key_env` may name only the provider's own variable (`ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`) or one `models.allow_key_env` lists, so a configuration cannot send one
+  provider's key to another (`data.reason` `key_env_not_allowed`). `base_url` is the only
+  endpoint-changing option of both adapters; `prices` is not checked by the runtime.
 * Images, documents and other non-text content are not part of the canonical request yet; send
   them through `raw` (Anthropic) or as a verbatim `raw.openai.message`.
 * `max_tokens` defaults to 64000 for Anthropic because calls always stream; lower it per request

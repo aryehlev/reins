@@ -318,6 +318,16 @@ impl Agent {
             id,
         }
     }
+
+    /// Shut the engine down ([`Engine::shutdown`]): stop its tasks and give up the leases of its
+    /// runs at once, as a clean process exit would, so that another agent over the same store
+    /// resumes them without waiting for a lease to expire. Works while [`Run`] handles (which
+    /// share the engine) are alive. Afterwards this agent and its handles start, resume and
+    /// change no run (`internal`, "the engine has shut down"); their reads of the store still
+    /// work. Dropping the agent without it leaves each lease to expire.
+    pub async fn shutdown(&self) {
+        self.engine.shutdown().await;
+    }
 }
 
 fn run_config(config: &AgentConfig) -> Result<RunConfig> {

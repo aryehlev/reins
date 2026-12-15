@@ -1,0 +1,212 @@
+# reins-sqlite
+
+A durable `Store` for the Reins engine on SQLite. The runs of an engine live in one file, and several processes
+on one machine can open that file at the same time: a run that waits for an approval in one process is resumed,
+resolved and finished by another, and a process that crashes leaves behind exactly what it had committed.
+
+`SqliteStore` implements the store contract of [`reins-core`](../../core) (`reins_core::store::Store`) with the
+same semantics as `MemoryStore`, the reference implementation, and passes the same conformance suite
+(`reins_core::testing::store_suite`). It is re-exported by the facade crate as `reins::sqlite` behind the
+feature `sqlite`, which is not a default feature because it compiles SQLite from C source.
+
+```rust
+use std::sync::Arc;
+use reins_core::engine::Engine;
+use reins_sqlite::{Durability, SqliteOptions, SqliteStore};
+
+let store = SqliteStore::open("/var/lib/my-harness/runs.db").await?;
+let engine = Engine::builder().store(Arc::new(store)).build()?;
+
+// Or with settings:
+let store = SqliteStore::open_with(
+    "/var/lib/my-harness/runs.db",
+    SqliteOptions::default()
+        .with_durability(Durability::Full)
+        .with_busy_timeout(std::time::Duration::from_secs(5)),
+)
+.await?;
+```
+
+## Public API
+
+| Item | What it is |
+|---|---|
+| `SqliteStore::open(path) -> impl Future<Output = Result<SqliteStore, reins_protocol::ErrorObject>> + Send + 'static` | Open (and create, if the file does not exist; its directory must) a store with the default settings. |
+| `SqliteStore::open_with(path, SqliteOptions)` | The same with explicit settings. |
+| `impl Store for SqliteStore` | Every method of the trait, including `head` and `active_runs` answered from indexed columns. `SqliteStore` is `Clone + Send + Sync + 'static`; clones share the connections. |
+| `SqliteStore::effects(run)` | Every effect record of a run, for tests and inspection (like `MemoryStore::effects`). |
+| `SqliteStore::path()`, `options()`, `schema_version()` | The file, the settings, the schema version stored in the file. |
+| `SqliteOptions { durability, busy_timeout, max_idle_readers }` | Settings, `#[non_exhaustive]`; build them with `SqliteOptions::default().with_…()`. Defaults: `Durability::Full`, 5 s, 4. |
+| `Durability::{Full, Normal}` | What a returned commit survives (below). |
+| `SCHEMA_VERSION` | The schema version this release writes and the newest it opens (1). |
+| `MAX_JSON_DEPTH` | The deepest JSON document the store accepts (127 levels; below). |
+
+Opening fails with an `internal` error object whose `data.reason` says why and whose `data.path` names the file:
+`schema_too_new` (with `data.found` and `data.supported`), `not_a_reins_store` (an SQLite database of another
+application; nothing is written to it), `schema_incomplete` (a Reins store of the current version that lacks some
+of its tables), `not_a_database`, `corrupt` (a damaged file: truncated, or pages overwritten where SQLite notices),
+`wal_unavailable` (`:memory:`, or a file system without the shared memory WAL needs), `busy` (locked beyond the busy
+timeout; `retryable: true`) or `sqlite` (anything else SQLite reports, such as a missing directory). A path is always
+a path: one that starts with `file:` is not read as an SQLite URI.
+
+While SQLite reports the file busy, opening tries again with short pauses until the busy timeout has passed. When
+several processes open one *new* file at the same moment, SQLite answers some of their switches to WAL mode with
+`SQLITE_BUSY` at once, without waiting (it does not wait where waiting could deadlock); before this retry such an
+open failed within a millisecond about once in twenty races.
+
+The store must be used inside a Tokio runtime: the trait is asynchronous and SQLite is not, so every operation runs
+on Tokio's blocking pool (`spawn_blocking`) and never blocks an async thread.
+
+## File layout
+
+The file is an SQLite 3 database in WAL mode, so it comes with two companion files while it is open, `<file>-wal`
+and `<file>-shm`; copy or back up all three, or use SQLite's backup API. The database header's `application_id` is
+`0x5245494E` (the bytes `REIN`), which marks the file as a Reins store.
+
+| Table | Key | Columns |
+|---|---|---|
+| `meta` | `key` | `value`. Holds `schema_version`. |
+| `runs` | `run` | `version`, `seq` (last durable event), `status` (the record's `status`, if it is a run status), `final` (1 for `completed`, `failed`, `cancelled`), `lease_owner`, `lease_expires_ms`, `record` (the run record as JSON text, last). A partial index over `run WHERE final = 0` answers `active_runs`. |
+| `events` | `(run, seq)` | `event`: the durable event as JSON text. |
+| `effects` | `(run, effect)` | `record`: the effect record (`EffectRecord`) as JSON text. |
+| `artifacts` | `(run, ref)` | `descriptor` (the `ArtifactRef` as JSON text), `content` (the bytes, a BLOB). |
+
+INTEGER columns that hold a `u64` (versions, sequence numbers, lease expiry) store its bits as an `i64`, so every
+value round-trips; a lease until `u64::MAX` reads as `-1` in the SQLite shell.
+
+**Schema versions.** Opening a file runs, in one `BEGIN IMMEDIATE` transaction, the migrations from the stored
+`schema_version` up to `SCHEMA_VERSION`. The migrations are written in code (`src/schema.rs`), are append-only
+(entry *n* turns version *n* into *n + 1*) and are never edited once released. A file with a newer version than the
+crate knows is refused with `schema_too_new` rather than read wrongly. Processes that share a file must be upgraded
+together: a process that opened the file before a newer release migrated it keeps its own assumptions.
+
+## Concurrency
+
+* **Between processes.** WAL mode lets readers proceed while a writer commits; writers take turns. Every write
+  (`create`, `commit`, `put_artifact`, `acquire`, `release`) is one `BEGIN IMMEDIATE` transaction that reads the
+  run's version and lease and then writes, so two processes can never both read version *n* and both commit on it:
+  the second waits for the first (up to the busy timeout) and then fails the compare-and-swap with
+  `VersionMismatch`. Lease checks happen inside the same transaction. The multi-process tests prove this with real
+  processes.
+* **Within a process.** A handle has one writer connection behind a mutex, so in-process writers queue there rather
+  than in SQLite's busy handler, and a pool of reader connections (`max_idle_readers` stay open). Clones of a handle
+  share both. Several handles on one file in one process behave like several processes.
+* **Busy.** A lock held by another connection beyond `busy_timeout` fails the operation with
+  `StoreError::Unavailable`, which the engine treats as transient: it retries the commit a few times (reading the
+  run to find out whether an unanswered commit was applied) and otherwise recovers the run later. Hosts see
+  `internal` with `retryable: true`.
+* **Leases and clocks.** A lease is a row value (`lease_owner`, `lease_expires_ms`) compared with the `now_ms` the
+  committing engine passes. The engines sharing a file must therefore use clocks that agree, which processes on one
+  machine using the system clock do.
+* **Cancellation.** An operation whose future is dropped still runs to its end on the blocking pool. Like a process
+  that crashes right after a commit, the engine learns the outcome by reading the run again.
+
+## Durability
+
+Each commit of the engine is one SQLite transaction: its record, events, effect records, artifacts and lease change
+become visible together or not at all, to every process. What a commit that *returned* survives depends on
+`Durability`:
+
+* `Durability::Full` (default; `PRAGMA synchronous = FULL`). The write-ahead log is flushed with `fsync` before
+  the commit returns. The commit survives a crash of the process, a crash of the operating system and a power cut,
+  as far as the disk honours flushes (a disk or virtual machine that acknowledges writes it has only cached can
+  still lose them).
+* `Durability::Normal` (`PRAGMA synchronous = NORMAL`). The log is flushed only at checkpoints. A commit survives a
+  crash of the process; a crash of the operating system or a power cut can lose the most recent commits, but the
+  file stays consistent. This weakens the engine's guarantees: if the commit of a started mark is lost after the
+  tool ran, the recovery sees an intent without a start and executes a non-idempotent tool again instead of
+  reconciling it. Use it for runs whose tools are idempotent or for tests.
+
+A process that dies in the middle of a transaction leaves nothing of it behind: SQLite ignores the uncommitted
+part of the log when the file is next opened. The crash-matrix test interrupts a run at every write, reopens the
+file in a fresh "process" (new handle, new connections, new engine) and checks that the result is the one the
+same run has on `MemoryStore` without interruption.
+
+**JSON.** Records, events and effect records are stored as JSON text and parsed again on reading. Two details make
+that exact: serde_json's `float_roundtrip` feature is enabled (without it about a third of all doubles read back
+one unit in the last place off, and the engine compares a reloaded record with the one it committed), and a
+document nested deeper than `MAX_JSON_DEPTH` (127) levels of arrays and objects, which serde_json would refuse to
+read back, is rejected at commit time with `StoreError::Rejected` instead of being stored unreadable.
+`MemoryStore` has no such limit. Wire messages are parsed with the same limit, but the engine nests what they carry
+a few levels deeper (a tool's value sits three levels down in the record), so a value within two or three levels of
+the limit can still be refused; the engine then stops executing the run at that step, as it does with any commit a
+store rejects.
+
+A row that does not hold valid JSON (a file edited by hand, say) is reported as `Unavailable` with the run and the
+column; it is never trusted or silently skipped.
+
+**Damage.** SQLite keeps no checksums of its pages. It notices damage to the structure of the file (a truncated file
+is refused with `corrupt`; an operation that reads a damaged page fails with `Unavailable`, "damaged"), but not
+bytes changed inside a stored value. Artifacts are therefore checked against their own descriptor on every read:
+content whose size or SHA-256 differs from the descriptor's `bytes` and `digest` is reported as `Unavailable`
+instead of served. In return the store refuses (`Rejected`) to store an artifact whose descriptor contradicts its
+content, which `ArtifactRecord::new` never produces; `MemoryStore` accepts one. A JSON document damaged so that it
+still parses is not detected.
+
+## Hot and cold fields: not split
+
+The engine rewrites the whole run record with every commit. `reins-core` left open whether a SQL store should keep
+the fields that never change after `start` (task, configuration, capabilities, controller) apart from the hot ones,
+and write only the latter. This crate does **not** split the record, because the split is not measurably useful:
+
+* The fields that polling readers need are already separate: `version`, `seq`, `status`, `final` and the lease are
+  columns of their own in front of the record, so `head` and `active_runs` (what waiting readers and `recover_all`
+  ask for) never read the record's pages.
+* A commit's cost does not depend on the record's size in the range that matters. `cargo run --release -p
+  reins-sqlite --example record_split` measures both sides. On the development machine (Linux virtual machine,
+  local disk) one run gave:
+
+  | Record size | Commit, `Full` | Commit, `Normal` |
+  |---|---|---|
+  | 1 000 bytes | 256 µs | 89 µs |
+  | 2 000 bytes | 205 µs | 117 µs |
+  | 4 000 bytes | 217 µs | 79 µs |
+  | 8 000 bytes | 202 µs | 83 µs |
+  | 16 000 bytes | 217 µs | 90 µs |
+  | 64 000 bytes | 270 µs | 140 µs |
+
+  A commit's time is dominated by the transaction and the flush, not by the bytes: the differences up to 16 KB are
+  smaller than the noise between neighbouring rows.
+* The unchanging part is small in absolute terms. In the measured run (a model call, a deferred patch with its
+  approval, three checks with evidence, a verified finish, and a configuration of the size a coding run has) the
+  record grows from 1.7 KB to 3.8 KB over 22 commits and the unchanging part is a constant 1.2 KB. That is 44 % of
+  the bytes of that short run, but saving 1.2 KB per commit saves no measurable time (see the table). What grows in
+  longer runs is hot: the controller state (a script's journal, the coding loop's history), the evidence ledger and
+  the requests.
+* A split would cost complexity in the one place that must be right: the store would have to know the record's
+  member names (it only sees a JSON value), detect whether the cold part changed on every commit (serialising and
+  comparing it, which costs about what writing it does), and assemble two rows into one record on every load.
+
+If records ever grow large *and* mostly cold, the split can be added by a schema migration without changing the
+`Store` trait.
+
+## Limits
+
+* **One machine, local file systems.** WAL mode needs shared memory between the processes (`<file>-shm`), so all
+  processes must run on the same host and the file must not be on a network file system (NFS, SMB). Use another
+  store (or the runtime's HTTP binding, later) to share runs between machines.
+* **One writer at a time.** Commits of all processes are serialised by SQLite's write lock: with `Durability::Full`
+  a few thousand commits per second on a fast local disk, far fewer on slow disks. Readers do not wait for writers.
+* **Nothing is ever deleted.** The `Store` trait has no operation that deletes a run, an event or an artifact, so
+  the file only grows; artifacts (diffs, large outputs) are stored inline as BLOBs. Archiving or deleting old runs
+  is an application's job (for example, with SQL while no engine has them active), and `VACUUM` reclaims the space.
+* **Sizes.** A single record, event or artifact is limited by SQLite's maximum string or BLOB length (1 000 000 000
+  bytes by default); a commit that exceeds it is `Rejected` (it can never succeed, so it is not reported as
+  `Unavailable`). JSON documents are limited by `MAX_JSON_DEPTH`. An artifact is read whole (the `Store` trait reads
+  artifacts whole), so a host that reads a large artifact in many small chunks makes the store read it once per
+  chunk.
+* **Toolchain.** Rust 1.89 or newer (`rusqlite` 0.44) and a C compiler: SQLite 3.55 is compiled into the crate
+  (`bundled`), so no system library is used and every platform runs the same SQLite.
+* **Runtime.** Every operation needs a Tokio runtime (the blocking pool).
+
+## Tests
+
+`cargo test -p reins-sqlite` runs:
+
+| File | What it proves |
+|---|---|
+| `tests/store.rs` | The conformance suite of `reins-core` on a file opened twice (two handles sharing the data), on one and several threads, with both durability settings and without idle readers; everything survives closing and reopening; a new file is marked, versioned and in WAL mode; newer schemas, foreign databases, non-database files, missing directories and `:memory:` are refused with their reasons; eight handles creating one file at once agree on its schema; a lock held beyond the busy timeout is `Unavailable` and retryable while readers carry on, and one released in time is waited for; documents too deep to read back are rejected without changing anything; unreadable rows are reported; a dropped operation still completes. |
+| `tests/crash_matrix.rs` | The crash matrix of `reins-core` on a file: a failure and a crash at every single write of a run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, then the same at the first and second write of the recovery; every engine opens the file anew; each case ends with the same result as the run on `MemoryStore`, the patch and the changelog entry applied exactly once, and the file, read by yet another handle, agreeing with the engine. |
+| `tests/multiprocess.rs` | Real processes (the test binary re-executing itself): the lease, a forced commit, the compare-and-swap and the event order between two processes in a deterministic interleaving; three processes and the parent creating a new file at once and appending 160 events with retries on conflicts into one contiguous log; and the exit test of weeks 4–5: a run waits for an approval in one process, which then exits cleanly or is killed, and a host in another process resolves it, the approved effect happens once, a second answer is `already_resolved`, and both endings give the same result. |
+| `tests/adversarial.rs` | Twelve handles racing to create one new file, a hundred times, never fail as busy; an open blocked beyond the busy timeout fails `busy` and retryable only after the timeout, and one released in time succeeds; sixteen writers on four handles retrying their compare-and-swap build one contiguous log with every append once; twelve contenders for a lease have exactly one winner, and the others can neither commit nor release it; a process killed ten times in the middle of committing (three events, an effect, an artifact and the record per transaction) leaves every commit whole or absent; truncated files are refused as `corrupt`; changed artifact bytes and overwritten pages are reported, never served; a file that lost tables is refused; a 48 MiB artifact round trips and stays content-addressed; 30 000 events (20 000 in one commit) stay ordered and pageable, and a gap in a 5 000-event commit stores nothing. |
+| `src/lib.rs` | The JSON depth limit is exactly serde_json's; `u64` values keep every bit; `SQLITE_TOOBIG` is `Rejected`, busy and damage are `Unavailable`; artifacts are checked against their descriptor. |

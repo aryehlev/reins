@@ -6,7 +6,10 @@
 //!   [`Rules::default_ignores`] is off (`.git` is always excluded);
 //! * paths excluded by `.gitignore` files inside the root (git's syntax and precedence; files
 //!   above the root, the global excludes file and `.git/info/exclude` are not read, so that a
-//!   disposable copy and its original have the same content);
+//!   disposable copy and its original have the same content). Only a `.gitignore` that is a
+//!   regular file of at most [`MAX_GITIGNORE_BYTES`] is read: one that is a symbolic link is not
+//!   followed (as in git), and a named pipe, socket or device of that name is never opened (it
+//!   is skipped like any other); lines that are not UTF-8 or not valid patterns are left out;
 //! * paths matched by [`Rules::extra`] (lines in `.gitignore` syntax);
 //! * names a unified diff cannot carry ([`crate::path::representable`]) and file types other
 //!   than regular files and links (sockets, FIFOs, devices); these are reported as skipped.
@@ -18,13 +21,14 @@
 //!
 //! Symbolic links are entries of their own and are never followed by the walk.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::WalkBuilder;
+use ignore::{Match, WalkBuilder};
 
+use crate::fsutil::read_rules_file;
 use crate::path::representable;
 
 /// Directory names that are never content by default: version-control data, build output,
@@ -33,6 +37,12 @@ pub const DEFAULT_IGNORES: [&str; 5] = [".git", "target", "node_modules", "__pyc
 
 /// Prefix of the temporary files the crate writes before renaming them into place.
 pub(crate) const TEMP_PREFIX: &str = ".reins-tmp.";
+
+/// The size above which a `.gitignore` is not read.
+pub const MAX_GITIGNORE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// The name of the files that hold ignore rules.
+const GITIGNORE: &str = ".gitignore";
 
 /// The ignore rules of a workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,6 +132,83 @@ fn extra_matcher(root: &Path, rules: &Rules) -> Result<Option<Gitignore>, String
         .map_err(|error| format!("bad ignore patterns: {error}"))
 }
 
+/// The `.gitignore` rules of the directories a walk enters, read by the crate itself: the `ignore`
+/// crate's own reader opens a `.gitignore` whatever it is, so a named pipe of that name would
+/// block the walk until a writer came (forever, as a rule) and a link would be followed out of
+/// the root.
+struct GitignoreRules {
+    root: PathBuf,
+    /// The rules of each directory read so far (`None`: it has no `.gitignore` that is read).
+    dirs: Mutex<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
+}
+
+impl GitignoreRules {
+    fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            dirs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The rules of `dir`, read on first use.
+    fn of(&self, dir: &Path) -> Option<Arc<Gitignore>> {
+        let mut dirs = self.dirs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rules) = dirs.get(dir) {
+            return rules.clone();
+        }
+        let rules = read_gitignore(dir).map(Arc::new);
+        dirs.insert(dir.to_path_buf(), rules.clone());
+        rules
+    }
+
+    /// Whether `path` is excluded: the `.gitignore` of the deepest directory (from the path's
+    /// own up to the root) with a pattern that matches it decides, and within one file the last
+    /// matching pattern does (git's precedence).
+    fn excludes(&self, path: &Path, is_dir: bool) -> bool {
+        let mut dir = path.parent();
+        while let Some(current) = dir {
+            if !current.starts_with(&self.root) {
+                break;
+            }
+            if let Some(rules) = self.of(current) {
+                match rules.matched(path, is_dir) {
+                    Match::Ignore(_) => return true,
+                    Match::Whitelist(_) => return false,
+                    Match::None => {}
+                }
+            }
+            if current == self.root {
+                break;
+            }
+            dir = current.parent();
+        }
+        false
+    }
+}
+
+/// The patterns of `dir/.gitignore` ([`crate::fsutil::read_rules_file`]), as the `ignore` crate
+/// reads them: one per line, a byte order mark before the first left out, lines that are not
+/// UTF-8 or not valid patterns skipped.
+fn read_gitignore(dir: &Path) -> Option<Gitignore> {
+    let file = dir.join(GITIGNORE);
+    let content = read_rules_file(&file, MAX_GITIGNORE_BYTES)?;
+    let mut builder = GitignoreBuilder::new(dir);
+    for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Ok(line) = std::str::from_utf8(line) else {
+            continue;
+        };
+        let line = if index == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        // A pattern that does not parse is left out, as the `ignore` crate does.
+        let _ = builder.add_line(Some(file.clone()), line);
+    }
+    builder.build().ok()
+}
+
 /// Walk `root` (which must be canonical) under `rules`: the content of a workspace. With
 /// `include_ignored` only `.git` and the excluded directories are left out (used to copy build
 /// caches into a disposable workspace on request). Directories are reported by
@@ -148,11 +235,14 @@ fn walk_inner(
     };
     let default_ignores = rules.default_ignores && !include_ignored;
     let exclude: Arc<Vec<PathBuf>> = Arc::new(rules.exclude_dirs.clone());
+    let gitignore =
+        (rules.gitignore && !include_ignored).then(|| Arc::new(GitignoreRules::new(root)));
     let mut builder = WalkBuilder::new(root);
+    // The `ignore` crate reads no file at all: `.gitignore` files are read by `GitignoreRules`.
     builder
         .standard_filters(false)
         .follow_links(false)
-        .git_ignore(rules.gitignore && !include_ignored)
+        .git_ignore(false)
         .require_git(false);
     let filter_root = root.to_path_buf();
     builder.filter_entry(move |entry| {
@@ -174,6 +264,11 @@ fn walk_inner(
         }
         if name.to_string_lossy().starts_with(TEMP_PREFIX) {
             return false;
+        }
+        if let Some(gitignore) = &gitignore {
+            if gitignore.excludes(entry.path(), is_dir) {
+                return false;
+            }
         }
         if let Some(extra) = &extra {
             if let Ok(relative) = entry.path().strip_prefix(&filter_root) {
@@ -280,4 +375,74 @@ fn walk_inner(
     }
     walk.entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(walk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(root: &Path) -> Vec<String> {
+        walk(root, &Rules::default())
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
+    }
+
+    /// The `.gitignore` files of the walk are read as the `ignore` crate read them (a byte order
+    /// mark, CRLF line ends and lines that are not UTF-8 or not patterns), deeper files take
+    /// precedence, and one that is a link is content but not rules.
+    #[test]
+    fn gitignore_files_are_read_with_gits_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonical(dir.path());
+        let files: [(&str, &[u8]); 11] = [
+            (
+                ".gitignore",
+                b"\xef\xbb\xbf*.tmp\r\n\xff\xfe\n[unclosed\n*.bak\nkeep/\n",
+            ),
+            ("a.tmp", b"x"),
+            ("a.bak", b"x"),
+            ("a.txt", b"x"),
+            ("keep/k.txt", b"x"),
+            ("sub/.gitignore", b"!*.tmp\n*.txt\n"),
+            ("sub/b.tmp", b"x"),
+            ("sub/b.txt", b"x"),
+            ("sub/b.md", b"x"),
+            ("other/c.md", b"x"),
+            ("rules", b"*.md\n"),
+        ];
+        for (path, content) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../rules", root.join("other/.gitignore")).unwrap();
+        let mut expected = vec![
+            ".gitignore",
+            "a.txt",
+            "other/c.md",
+            "rules",
+            "sub/.gitignore",
+            "sub/b.md",
+            "sub/b.tmp",
+        ];
+        if cfg!(unix) {
+            expected.insert(1, "other/.gitignore");
+            expected.sort_unstable();
+        }
+        assert_eq!(paths(&root), expected);
+        let off = Rules {
+            gitignore: false,
+            ..Rules::default()
+        };
+        let all = walk(&root, &off).unwrap().entries.len();
+        assert_eq!(all, expected.len() + 4);
+    }
+
+    fn canonical(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap()
+    }
 }

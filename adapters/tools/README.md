@@ -76,7 +76,11 @@ workspace, a scripted controller and model, `workspace.apply_patch` → `check` 
 `DirWorkspaces` keeps its state under one directory (the *state directory*): per run, an object
 store and the manifests of the revisions it computed; per workspace, its metadata and, for
 disposable workspaces and forks, the copy. A provider over the same state directory in another
-process reopens a run's workspaces (`OpenWorkspace::reopen`), forks included. Kinds other than
+process reopens a run's workspaces (`OpenWorkspace::reopen`), forks included. Objects, manifests
+and metadata are written to a temporary file that is flushed to disk and renamed into place, and
+the directory is flushed after the rename (Unix), so what the state directory holds survives a
+crash of the operating system or a power cut as a durable run journal does; a change of a
+workspace flushes its files and the directories it touched the same way. Kinds other than
 `local` and `disposable` go to an optional fallback provider (`DirWorkspacesBuilder::fallback`,
 for example `MemoryWorkspaces` for `x_memory`) or fail with `isolation_unavailable`.
 
@@ -115,8 +119,21 @@ Unknown options fail with `validation_failed` (stage `config`).
 **Content** is every regular file and symbolic link the ignore rules admit, plus the files in
 `keep`; `.git` never counts. Directories count only through their files. Entries whose names
 cannot be represented exactly (not UTF-8, control characters, backslashes, trailing whitespace)
-and special files (sockets, devices) are skipped; `DirWorkspace::skipped()` lists what the last
-scan skipped.
+and special files (named pipes, sockets, devices) are skipped; `DirWorkspace::skipped()` lists what
+the last scan skipped.
+
+**Special files are never waited on.** Opening a named pipe for reading waits until something
+writes to it, so no read of a workspace opens a path that is not a regular file: it is checked
+first, opened without waiting (`O_NONBLOCK`) and checked again on the open handle, so a pipe
+swapped in meanwhile is caught as well. A direct read, digest or change of such a path (also
+through a link that leads to it) fails at once with `validation_failed`, `data.reason`
+`not a regular file` and `data.file` the path; `workspace.read` and `workspace.write` add
+`data.path` `/path`. Listings, revisions, diffs, disposable copies and forks leave such files out
+(`skipped()` names them), `workspace.search` counts them in `files_skipped`, and
+`VerifiedDiff::check`/`apply_to` refuse a checkout whose file is one. The walk reads the
+`.gitignore` files itself, the same way: one that is a named pipe, socket or device is skipped
+and never opened, one that is a symbolic link is content but its target is not read as rules (as
+in git), and one larger than 100 MiB is not read.
 
 **Tracked files.** git's ignore rules apply only to untracked files: a file that is committed
 stays tracked even when a later `.gitignore` line matches it, and the project's checks read it.
@@ -187,7 +204,7 @@ says so (`internal`).
 |---|---|---|---|---|
 | `workspace.read` | `fs.read` | yes | `none` | `path`, `start_line`/`end_line`, `max_bytes` (64 KiB default, 1 MiB max). Text as UTF-8, other files base64. Returns the file's digest, usable as `base_hash`. Of a file over 16 MiB only the first 16 MiB are read (memory stays bounded): lines are counted within them, `total_lines` is left out and `truncated` is set when the selection reaches the end of what was read; the digest is still that of the whole file. |
 | `workspace.list` | `fs.read` | yes | `none` | `glob` (no `/`: file names; with `/`: whole paths, `**` crosses directories), `max_entries`. Ignore rules apply. |
-| `workspace.search` | `fs.read` | yes | `none` | `pattern` (Rust regex) or `literal`, `case_insensitive`, `glob`, `context` (0–20 lines), `max_matches`. Ignored files, binary files and files over 4 MiB are skipped (a larger file is never loaded). |
+| `workspace.search` | `fs.read` | yes | `none` | `pattern` (Rust regex) or `literal`, `case_insensitive`, `glob`, `context` (0–20 lines), `max_matches`. Ignored files, binary files, files over 4 MiB (a larger file is never loaded) and paths that are not regular files (a link to a named pipe, never opened) are skipped. |
 | `workspace.diff` | `fs.read` | yes | `none` | The verified diff from `from` (default: the workspace's base revision); inline up to `max_inline_bytes`, whole as an artifact. |
 | `workspace.write` | `fs.write` | no | `none` | `path`, `content` (null deletes), `encoding` (`utf-8`/`base64`), `base_hash` (required: current digest, or null for a new file). |
 | `workspace.apply_patch` | `fs.write` | no | `none` | `patch`: a unified diff (plain, git format, or a verified diff). Declares `paths()` (both sides of renames) and `patch()`, so approvals bind to the base hashes. |
@@ -370,6 +387,11 @@ with `validation_failed`.
   on very large repositories.
 * The stat cache lives in memory; the first revision after a restart rehashes every file.
 * The object store keeps every content a run has seen until `remove_run`.
+* The copy of a disposable workspace or fork is not flushed file by file (that would cost one
+  `fsync` per file of the repository): it survives a crash of the process, but after a crash of
+  the operating system or a power cut during or shortly after the copy, a reopened copy can lack
+  files or hold truncated ones. Its base revision's manifest is durable, so such damage shows in
+  the copy's diff as changed or deleted files.
 * Tested on Linux. The code builds on other Unix systems (process groups via `rustix`); `sandbox` is
   Linux-only. Windows is not supported: file modes and symbolic links are treated as on Unix.
 * `workspace.*` tools that change files expect a directory workspace (they send verified diffs to
@@ -388,4 +410,5 @@ outcomes of the sandbox are tested.
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files. |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
+| `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |

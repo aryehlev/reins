@@ -179,6 +179,106 @@ async fn a_controller_is_constructed_from_its_options_at_start_and_at_recovery()
     harness.check.assert_clean();
 }
 
+/// A factory that refuses its options says where (`data.path`, a JSON pointer into the
+/// options): the engine's error at `start` keeps it, relative to the run configuration, and
+/// keeps the factory's whole error as `data.cause`, so that a host can point at the member.
+#[tokio::test]
+async fn a_factory_that_refuses_its_options_points_at_the_member() {
+    let harness = Harness::new();
+    let factory: Arc<ControllerFactory> = Arc::new(
+        |options: Option<&Map<String, Value>>| -> Result<Arc<dyn Controller>, ErrorObject> {
+            let options = options.cloned().unwrap_or_default();
+            if let Some(limit) = options.get("max_repairs") {
+                return Err(reins_core::error::errors::validation_failed_at(
+                    "config",
+                    "/max_repairs",
+                    format!("max_repairs must be at most 5, not {limit}"),
+                )
+                .with_data("x_limit", 5));
+            }
+            if options.contains_key("whole") {
+                return Err(reins_core::error::errors::validation_failed_at(
+                    "config",
+                    "",
+                    "these options are refused as a whole",
+                ));
+            }
+            if options.contains_key("broken") {
+                return Err(ErrorObject::new(ErrorCode::Internal, "the factory broke"));
+            }
+            Ok(Arc::new(FnController::new(|call: DecideCall| {
+                Ok(Decision::new(
+                    call.state,
+                    action(json!({"type": "finish", "output": {}})),
+                ))
+            })))
+        },
+    );
+    let engine = harness
+        .builder()
+        .controller_factory("coding.repair", factory)
+        .build()
+        .unwrap();
+    let start = |run: &str, options: Value| {
+        start_params(
+            run,
+            json!({}),
+            None,
+            config(
+                json!({"version": 1, "controller": {"kind": "builtin", "name": "coding.repair", "options": options}, "policy": {"default": "deny"}}),
+            ),
+        )
+    };
+
+    let refused = engine
+        .start(start("too-many", json!({"max_repairs": 9})))
+        .await
+        .unwrap_err()
+        .into_object();
+    assert_eq!(refused.code, ErrorCode::ValidationFailed);
+    assert_eq!(refused.data_member("stage"), Some(&json!("config")));
+    assert_eq!(
+        refused.data_member("path"),
+        Some(&json!("/controller/options/max_repairs"))
+    );
+    assert!(
+        refused
+            .message
+            .contains("max_repairs must be at most 5, not 9"),
+        "{}",
+        refused.message
+    );
+    let cause = refused.cause().expect("the factory's error is the cause");
+    assert_eq!(cause.code, ErrorCode::ValidationFailed);
+    assert_eq!(cause.data_member("path"), Some(&json!("/max_repairs")));
+    assert_eq!(cause.data_member("x_limit"), Some(&json!(5)));
+
+    // The empty pointer names the options themselves.
+    let refused = engine
+        .start(start("whole", json!({"whole": true})))
+        .await
+        .unwrap_err()
+        .into_object();
+    assert_eq!(
+        refused.data_member("path"),
+        Some(&json!("/controller/options"))
+    );
+    // An error without a pointer gives no path, and is still the cause.
+    let refused = engine
+        .start(start("broken", json!({"broken": true})))
+        .await
+        .unwrap_err()
+        .into_object();
+    assert_eq!(refused.code, ErrorCode::ValidationFailed);
+    assert_eq!(refused.data_member("path"), None);
+    assert_eq!(refused.cause().unwrap().code, ErrorCode::Internal);
+    for run in ["too-many", "whole", "broken"] {
+        assert!(harness.store.load(&run_id(run)).await.unwrap().is_none());
+    }
+    // Good options start.
+    engine.start(start("fine", json!({}))).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // A resolver
 

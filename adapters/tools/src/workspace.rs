@@ -38,7 +38,7 @@
 //! `git` (`"clone"` or `"none"`), `keep` (array of paths that count despite the ignore rules). They are stored with the workspace, so a reopened workspace
 //! computes revisions under the same rules.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -226,6 +226,18 @@ fn io_error(what: &str) -> impl Fn(io::Error) -> ErrorObject + '_ {
     move |error| error::io(what, &error)
 }
 
+/// A failed read of the workspace path `rel`: `Ok` when there is no file (it was removed
+/// meanwhile), `validation_failed` when it is not a regular file, `internal` otherwise.
+fn read_failure(rel: &str, error: &io::Error) -> Result<(), ErrorObject> {
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(())
+    } else if fsutil::is_not_regular(error) {
+        Err(error::not_regular(rel))
+    } else {
+        Err(error::io(&format!("reading {rel}"), error))
+    }
+}
+
 impl Core {
     fn rel(&self, path: &str) -> Result<String, ErrorObject> {
         let rel = path::normalize(path).map_err(|reason| error::bad_path(path, reason))?;
@@ -296,6 +308,12 @@ impl Core {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                         Err(error) => return Err(error::io("reading file metadata", &error)),
                     };
+                    // Replaced by something else since the walk (a named pipe would block the
+                    // read): left out, as the walk leaves special files out.
+                    if !meta.is_file() {
+                        lock(&self.skipped).push(entry.path.clone());
+                        continue;
+                    }
                     let kind = if fsutil::is_executable(&meta) {
                         Kind::Exec
                     } else {
@@ -312,6 +330,10 @@ impl Core {
                             let (hex, size) = match self.objects.put_file(&entry.full) {
                                 Ok(stored) => stored,
                                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                                Err(error) if fsutil::is_not_regular(&error) => {
+                                    lock(&self.skipped).push(entry.path.clone());
+                                    continue;
+                                }
                                 Err(error) => {
                                     return Err(error::io(
                                         &format!("reading {}", entry.path),
@@ -363,10 +385,9 @@ impl Core {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
         }
-        match fs::read(&full) {
+        match fsutil::read_regular(&full) {
             Ok(bytes) => Ok(Some(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error::io(&format!("reading {rel}"), &error)),
+            Err(error) => read_failure(&rel, &error).map(|()| None),
         }
     }
 
@@ -374,17 +395,16 @@ impl Core {
         use std::io::Read as _;
         let rel = self.rel(path)?;
         let full = self.resolve(&rel, Access::Read)?;
-        let file = match fs::File::open(&full) {
-            Ok(file) => file,
+        match fs::metadata(&full) {
+            Ok(meta) if meta.is_dir() => return Ok(None),
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
-        };
-        let meta = file
-            .metadata()
-            .map_err(|error| error::io(&format!("reading {rel}"), &error))?;
-        if meta.is_dir() {
-            return Ok(None);
         }
+        let (file, meta) = match fsutil::open_regular(&full) {
+            Ok(opened) => opened,
+            Err(error) => return read_failure(&rel, &error).map(|()| None),
+        };
         let mut content = Vec::with_capacity(usize::try_from(meta.len().min(limit)).unwrap_or(0));
         file.take(limit)
             .read_to_end(&mut content)
@@ -406,14 +426,14 @@ impl Core {
                     &fsutil::link_bytes(&target),
                 ))));
             }
+            Ok(meta) if !meta.is_file() => return Err(error::not_regular(&rel)),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error::io(&format!("reading {rel}"), &error)),
         }
         match fsutil::hash_file(&full) {
             Ok((hex, _)) => Ok(Some(digest_of_hex(&hex))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error::io(&format!("reading {rel}"), &error)),
+            Err(error) => read_failure(&rel, &error).map(|()| None),
         }
     }
 
@@ -440,7 +460,13 @@ impl Core {
         if meta.is_dir() {
             return Err(error::bad_path(rel, "is a directory"));
         }
-        let content = fs::read(&full).map_err(io_error("reading a file"))?;
+        if !meta.is_file() {
+            return Err(error::not_regular(rel));
+        }
+        let content = match fsutil::read_regular(&full) {
+            Ok(content) => content,
+            Err(error) => return read_failure(rel, &error).map(|()| None),
+        };
         Ok(Some(Node {
             kind: if fsutil::is_executable(&meta) {
                 Kind::Exec
@@ -773,7 +799,7 @@ fn write_tree(
             let parent = location
                 .parent()
                 .ok_or_else(|| errors::internal("a file without a directory"))?;
-            fs::create_dir_all(parent)
+            fsutil::create_dirs(parent)
                 .map_err(|error| error::bad_path(rel, format!("cannot be created: {error}")))?;
             // The directories were resolved without links; a link swapped in since then by
             // another process must not take the write elsewhere.
@@ -827,8 +853,8 @@ fn write_tree(
             )));
         }
     }
-    for location in deletions {
-        match fs::remove_file(&location) {
+    for location in &deletions {
+        match fs::remove_file(location) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -841,6 +867,33 @@ fn write_tree(
         if let Some(parent) = location.parent() {
             fsutil::remove_empty_parents(root, parent.to_path_buf());
         }
+    }
+    // The renames and removals reach the disk with their directories (a directory that empty
+    // parents removed is flushed through the nearest one that is left).
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for location in staged
+        .iter()
+        .map(|(_, location)| location)
+        .chain(&deletions)
+    {
+        let mut dir = location.parent();
+        while let Some(current) = dir {
+            if current.is_dir() || !current.starts_with(root) {
+                break;
+            }
+            dir = current.parent();
+        }
+        if let Some(dir) = dir.filter(|dir| dir.starts_with(root)) {
+            dirs.insert(dir.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        fsutil::sync_dir(&dir).map_err(|error| {
+            errors::internal(format!(
+                "the change was written but {} cannot be flushed to disk: {error}",
+                dir.display()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1040,7 +1093,13 @@ fn copy_tree(src: &Path, dst: &Path, rules: &Rules, include_ignored: bool) -> Re
             EntryKind::Dir => fs::create_dir_all(&target).map_err(named)?,
             EntryKind::File => {
                 fs::create_dir_all(parent).map_err(named)?;
-                fs::copy(&full, &target).map_err(named)?;
+                match fsutil::copy_regular(&full, &target) {
+                    Ok(_) => {}
+                    // No longer a regular file (a named pipe swapped in since the walk): left
+                    // out, as the walk leaves special files out.
+                    Err(error) if fsutil::is_not_regular(&error) => {}
+                    Err(error) => return Err(named(error)),
+                }
             }
             EntryKind::Link => {
                 fs::create_dir_all(parent).map_err(named)?;
@@ -1141,7 +1200,7 @@ impl DirWorkspacesBuilder {
 
     /// The provider. Creates the state directory.
     pub fn build(self) -> io::Result<DirWorkspaces> {
-        fs::create_dir_all(&self.state)?;
+        fsutil::create_dirs(&self.state)?;
         let state = fs::canonicalize(&self.state)?;
         Ok(DirWorkspaces {
             shared: Arc::new(Shared {
@@ -1259,7 +1318,7 @@ impl DirWorkspaces {
         lock(&self.shared.open).remove(&key);
         let dir = self.shared.workspace_dir(&request.run, &request.id);
         fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
-        fs::create_dir_all(&dir).map_err(io_error("creating the state directory"))?;
+        fsutil::create_dirs(&dir).map_err(io_error("creating the state directory"))?;
         let (working, origin, git) = match spec.kind {
             WorkspaceKind::Local => (root.clone(), None, root.join(".git").is_dir()),
             _ => {
@@ -1650,7 +1709,7 @@ impl Workspace for DirWorkspace {
         lock(&shared.open).remove(&(self.run.to_string(), id.to_string()));
         let dir = shared.workspace_dir(&self.run, &id);
         fsutil::remove_tree(&dir).map_err(io_error("clearing a workspace"))?;
-        fs::create_dir_all(&dir).map_err(io_error("creating the state directory"))?;
+        fsutil::create_dirs(&dir).map_err(io_error("creating the state directory"))?;
         let tree = dir.join("tree");
         let cloned = shared.copy(&self.core.root, &tree, &self.options).await?;
         let tree = fs::canonicalize(&tree).map_err(io_error("opening the copy"))?;
@@ -1672,5 +1731,60 @@ impl Workspace for DirWorkspace {
         .await?;
         lock(&shared.open).insert((self.run.to_string(), id.to_string()), workspace.clone());
         Ok(workspace)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn node(content: &str) -> Option<Node> {
+        Some(Node {
+            kind: Kind::File,
+            content: content.as_bytes().to_vec(),
+        })
+    }
+
+    /// Review finding: the files a change renamed into place, the directories it created and the
+    /// files it removed reached the disk only when the operating system got round to it. Every
+    /// directory the change touched is now flushed (a removed one through the nearest that is
+    /// left).
+    #[test]
+    fn a_change_reaches_the_disk_with_its_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for (path, content) in [
+            ("old/gone.txt", "x"),
+            ("kept/gone.txt", "x"),
+            ("kept/keep.txt", "x"),
+        ] {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), content).unwrap();
+        }
+        let before: Tree = [
+            ("old/gone.txt".to_owned(), node("x")),
+            ("kept/gone.txt".to_owned(), node("x")),
+            ("new/dir/file.txt".to_owned(), None),
+        ]
+        .into_iter()
+        .collect();
+        let after: Tree = [
+            ("old/gone.txt".to_owned(), None),
+            ("kept/gone.txt".to_owned(), None),
+            ("new/dir/file.txt".to_owned(), node("y")),
+        ]
+        .into_iter()
+        .collect();
+        apply_tree(&root, &before, &after, |rel| Ok(root.join(rel))).unwrap();
+        assert_eq!(fs::read(root.join("new/dir/file.txt")).unwrap(), b"y");
+        assert!(!root.join("old").exists());
+        assert!(!root.join("kept/gone.txt").exists());
+        for flushed in ["new/dir", "new", "kept"] {
+            assert!(fsutil::synced::contains(&root.join(flushed)), "{flushed}");
+        }
+        assert!(
+            fsutil::synced::contains(&root),
+            "the root, for new/ and old/"
+        );
     }
 }

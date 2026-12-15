@@ -144,7 +144,8 @@ impl Tool for ReadTool {
         // the workspace (which streams it) and its content is read from the start only.
         let (mut bytes, size) = workspace
             .read_limited(&path, READ_WHOLE_MAX)
-            .await?
+            .await
+            .map_err(error::at_path_argument)?
             .ok_or_else(|| error::no_file(&path))?;
         let whole = bytes.len() as u64 == size;
         let file_digest = if whole {
@@ -393,12 +394,16 @@ impl Tool for SearchTool {
             if !glob.as_ref().is_none_or(|glob| glob.matches(&path)) {
                 continue;
             }
-            // Never more than the limit in memory: a larger file is skipped unread.
-            let Some((bytes, size)) = workspace
-                .read_limited(&path, SEARCH_FILE_MAX as u64)
-                .await?
-            else {
-                continue;
+            // Never more than the limit in memory: a larger file is skipped unread. A link to
+            // something other than a file (a named pipe) is skipped unopened.
+            let (bytes, size) = match workspace.read_limited(&path, SEARCH_FILE_MAX as u64).await {
+                Ok(Some(read)) => read,
+                Ok(None) => continue,
+                Err(problem) if error::is_not_regular(&problem) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(problem) => return Err(problem),
             };
             if size > SEARCH_FILE_MAX as u64 || !fsutil::is_text(&bytes) {
                 skipped += 1;
@@ -705,7 +710,10 @@ impl Tool for WriteTool {
         let path = path_arg(&call.args)?;
         let content = decode_content(&call.args)?;
         let base = base_hash_arg(&call.args)?;
-        let current = workspace.read(&path).await?;
+        let current = workspace
+            .read(&path)
+            .await
+            .map_err(error::at_path_argument)?;
         if current.as_deref().map(digest) != base {
             let revision = workspace.revision().await.ok();
             return Err(error::stale(vec![path], revision.as_ref()));

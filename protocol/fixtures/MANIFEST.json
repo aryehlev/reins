@@ -569,7 +569,7 @@
       "schema": "schema/host.schema.json",
       "definition": "ArtifactReply",
       "kind": "message",
-      "valid": 5,
+      "valid": 6,
       "invalid": 5
     },
     {
@@ -1543,6 +1543,11 @@
       "expected": "valid"
     },
     "fixtures/valid/host/ArtifactReply/descriptor-only.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ArtifactReply/log-not-utf8.json": {
       "schema": "schema/host.schema.json",
       "definition": "ArtifactReply",
       "expected": "valid"

@@ -150,19 +150,22 @@ impl Objects {
         let path = self.object_path(&hex);
         if !path.is_file() {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                fsutil::create_dirs(parent)?;
             }
             fsutil::atomic_write(&path, bytes, None)?;
         }
         Ok(hex)
     }
 
-    /// Store the content of the file at `path`; returns its hexadecimal SHA-256 and size. The
-    /// digest is that of exactly the bytes stored, even if the file changes meanwhile.
+    /// Store the content of the regular file at `path`; returns its hexadecimal SHA-256 and
+    /// size. The digest is that of exactly the bytes stored, even if the file changes meanwhile.
+    /// Anything but a regular file (a named pipe, which would block the read) is refused with an
+    /// `InvalidInput` error, reason "not a regular file", without being opened in a way that
+    /// waits.
     pub fn put_file(&self, path: &Path) -> io::Result<(String, u64)> {
         let size = fs::metadata(path)?.len();
         if size <= IN_MEMORY {
-            let bytes = fs::read(path)?;
+            let bytes = fsutil::read_regular(path)?;
             let length = bytes.len() as u64;
             return Ok((self.put_bytes(&bytes)?, length));
         }
@@ -175,7 +178,7 @@ impl Objects {
         fs::create_dir_all(&staging)?;
         let temp = temp_beside(&staging.join("x"));
         let copied = (|| {
-            let mut source = File::open(path)?;
+            let (mut source, _) = fsutil::open_regular(path)?;
             let mut target = File::create(&temp)?;
             let mut hasher = Sha256::new();
             let mut buffer = vec![0u8; 64 * 1024];
@@ -203,10 +206,14 @@ impl Objects {
         if final_path.is_file() {
             let _ = fs::remove_file(&temp);
         } else {
-            if let Some(parent) = final_path.parent() {
-                fs::create_dir_all(parent)?;
+            let parent = final_path.parent();
+            if let Some(parent) = parent {
+                fsutil::create_dirs(parent)?;
             }
             fs::rename(&temp, &final_path)?;
+            if let Some(parent) = parent {
+                fsutil::sync_dir(parent)?;
+            }
         }
         Ok((hex, total))
     }
@@ -222,7 +229,7 @@ impl Objects {
         let path = self.manifest_path(revision.as_str());
         if !path.is_file() {
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
+                fsutil::create_dirs(parent)?;
             }
             let entries: Vec<Value> = manifest
                 .iter()
@@ -281,6 +288,39 @@ fn hex_of(hasher: Sha256) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Objects and manifests reach the disk with the directories they were renamed into.
+    #[cfg(unix)]
+    #[test]
+    fn objects_and_manifests_are_flushed_with_their_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fs::canonicalize(dir.path()).unwrap();
+        let objects = Objects::new(store.clone());
+        let hex = objects.put_bytes(b"bytes\n").unwrap();
+        let path = objects.object_path(&hex);
+        assert!(fsutil::synced::contains(path.parent().unwrap()));
+        assert!(fsutil::synced::contains(
+            path.parent().unwrap().parent().unwrap()
+        ));
+        let source = store.join("source.txt");
+        fs::write(&source, "from a file\n").unwrap();
+        let (hex, _) = objects.put_file(&source).unwrap();
+        assert!(fsutil::synced::contains(
+            objects.object_path(&hex).parent().unwrap()
+        ));
+        let mut manifest = Manifest::new();
+        manifest.insert(
+            "a.txt".into(),
+            Item {
+                kind: Kind::File,
+                hex,
+                size: 12,
+            },
+        );
+        let revision = objects.save(&manifest).unwrap();
+        let path = objects.manifest_path(revision.as_str());
+        assert!(fsutil::synced::contains(path.parent().unwrap()));
+    }
 
     #[test]
     fn manifests_round_trip_and_name_their_content() {

@@ -436,6 +436,9 @@ fn translate(message: &Message, names: &ToolNames, out: &mut Vec<Value>) {
     let mut results = Vec::new();
     for block in blocks {
         match block {
+            // Text that is empty or white space only carries nothing; left out, it adds no blank
+            // separators and no empty user message after tool results.
+            ContentBlock::Text { text } if text.trim().is_empty() => {}
             ContentBlock::Text { text } => texts.push(text),
             ContentBlock::ToolUse { id, name, input } => calls.push(json!({
                 "id": id,

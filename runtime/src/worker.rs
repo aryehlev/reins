@@ -1,0 +1,1050 @@
+//! Worker processes (protocol sections 7 and 9): started for the runs whose configuration lists
+//! them, spoken to over their standard input and output, restarted when they exit, stopped when
+//! their run is no longer active here.
+//!
+//! * **No shell.** `command` is the argument vector; its first item is looked up on the
+//!   runtime's own `PATH` when it contains no path separator.
+//! * **Environment.** Nothing is inherited but the baseline the specification lists (`PATH`,
+//!   `HOME`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR`, and on Windows `SystemRoot`, `PATHEXT`, `TEMP`,
+//!   `TMP`, `USERPROFILE`), where the runtime has them; `env` adds literals and
+//!   `{"from": NAME}` copies, which fail the start with `validation_failed` when `NAME` is not
+//!   set.
+//! * **Handshake.** `hello` first unless `handshake` is false; then the connection has the base
+//!   capabilities and the worker serves what the configuration's `provides` says.
+//! * **Restarts.** A worker that exits is started again, at most `workers.max_restarts` times
+//!   per run. A request in flight when it exited is sent again with the same `id` if it has no
+//!   effects or may be repeated (`decide`, model calls, idempotent tools); a call of a tool that
+//!   is not idempotent ends with `unknown_outcome` (section 10.3); without a restart left,
+//!   requests fail with `internal`.
+//! * **Malformed output.** A line that is not well-formed fails every request in flight with
+//!   `invalid_message` and ends the connection; the process is killed (section 2.7).
+//! * **Process group.** On Unix a worker runs in a process group of its own. When the runtime
+//!   kills a worker, and once a worker has exited, whatever is left of its group (processes it
+//!   started, such as test runners) is killed too, so a stopped worker leaves nothing running.
+//! * **Death of the runtime.** On Linux, with a launcher ([`RuntimeOptions::worker_launcher`],
+//!   which the `reins-runtime` binary always sets), every worker is started through
+//!   [`launch_worker`]: it asks the kernel to send it SIGKILL when the runtime dies
+//!   (`PR_SET_PDEATHSIG`) and then executes the worker in its place. A runtime that is killed
+//!   or crashes therefore leaves no worker behind to go on acting on a workspace while another
+//!   process recovers its runs. Processes a worker starts are its own to end the same way (a
+//!   worker killed so leaves them running unless they asked for the same signal). A kill of the
+//!   host's process group does not reach workers, which run in groups of their own.
+//!
+//! [`RuntimeOptions::worker_launcher`]: crate::RuntimeOptions::worker_launcher
+//! * **Standard error** is read whatever it holds and logged with `--log`, lossily as UTF-8, a line
+//!   at most [`STDERR_LINE_BYTES`] long (the rest of a longer line is counted, not kept); without
+//!   `--log` it goes nowhere.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use reins_protocol::adapter::{WorkerHelloRequest, WorkerHelloResult, WorkerProvides};
+use reins_protocol::capability::{Capability, CapabilitySet};
+use reins_protocol::codec::{self, Disposition, LineBuffer, MessageClass, Receiver};
+use reins_protocol::common::{PeerInfo, ProtocolRange};
+use reins_protocol::config::{EnvValue, Worker};
+use reins_protocol::envelope::ErrorReply;
+use reins_protocol::ident::{EffectId, Name, RunId};
+use reins_protocol::schema::Definition;
+use reins_protocol::{ErrorCode, ErrorObject};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::{Mutex, Notify};
+use tokio::task::JoinHandle;
+
+use crate::log::Log;
+use crate::peer::{payload, Outbox, Outcome, Peer};
+use crate::remote::{Channel, Request, Resend};
+use crate::settings::WorkerSettings;
+
+/// The longest line of a worker's standard error that is logged whole.
+pub(crate) const STDERR_LINE_BYTES: usize = 8 * 1024;
+
+/// The variables a worker gets from the runtime's environment without asking.
+#[cfg(not(windows))]
+pub(crate) const BASELINE: &[&str] = &["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+/// The variables a worker gets from the runtime's environment without asking.
+#[cfg(windows)]
+pub(crate) const BASELINE: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "SystemRoot",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+];
+
+/// The `runtime` member of `hello`.
+pub(crate) fn runtime_info() -> PeerInfo {
+    PeerInfo::new("reins", env!("CARGO_PKG_VERSION"))
+}
+
+/// What the engine implements, which the runtime offers in every `hello`: every capability of
+/// version 1 but `children`.
+pub(crate) fn supported() -> CapabilitySet {
+    CapabilitySet::all()
+        .iter()
+        .filter(|capability| *capability != Capability::Children)
+        .collect()
+}
+
+/// A worker of a run's configuration, ready to start.
+#[derive(Clone, Debug)]
+pub(crate) struct Launch {
+    /// The run.
+    pub run: RunId,
+    /// The key in `config.workers`.
+    pub name: Name,
+    /// The program, resolved on the runtime's `PATH`.
+    pub program: PathBuf,
+    /// The arguments after the program.
+    pub args: Vec<String>,
+    /// The complete environment.
+    pub env: Vec<(String, OsString)>,
+    /// Whether `hello` is sent.
+    pub handshake: bool,
+    /// `provides` of the configuration (handshake false).
+    pub provides: Option<WorkerProvides>,
+    /// The program that starts the worker with its life tied to the runtime's
+    /// ([`launch_worker`]); `None` starts it directly.
+    pub launcher: Option<PathBuf>,
+}
+
+/// The first argument that makes the `reins-runtime` binary a worker launcher:
+/// `reins-runtime --launch-worker <runtime pid> -- <program> <arguments>...`. Internal to the
+/// runtime: it is how the runtime starts its own workers (see [`launch_worker`]).
+pub const LAUNCH_WORKER: &str = "--launch-worker";
+
+/// The launcher's part of starting a worker, for a binary whose first argument was
+/// [`LAUNCH_WORKER`]; `args` are the arguments after it: the runtime's process ID, `--`, the
+/// program and its arguments.
+///
+/// It asks the kernel to kill this process with SIGKILL when its parent, the runtime, dies
+/// (`PR_SET_PDEATHSIG`, which survives `exec`), checks that the parent is still the runtime (it
+/// may have died before the request), and then executes the program in its place, with the
+/// environment, standard streams and process group the runtime gave it. It returns only when
+/// that fails, with the reason; the caller then exits with a failure status, and the runtime
+/// sees a worker that ended before its handshake.
+#[cfg(target_os = "linux")]
+pub fn launch_worker(args: Vec<OsString>) -> String {
+    use std::os::unix::process::CommandExt;
+    let mut args = args.into_iter();
+    let parent = args
+        .next()
+        .and_then(|pid| pid.to_str().and_then(|pid| pid.parse::<i32>().ok()));
+    let separator = args.next();
+    let (Some(parent), Some("--"), Some(program)) = (
+        parent,
+        separator.as_ref().and_then(|s| s.to_str()),
+        args.next(),
+    ) else {
+        return format!("usage: {LAUNCH_WORKER} <runtime pid> -- <program> [arguments]");
+    };
+    if let Err(error) =
+        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
+    {
+        return format!("cannot tie the worker to the runtime: {error}");
+    }
+    if rustix::process::getppid().map(rustix::process::Pid::as_raw_nonzero)
+        != std::num::NonZeroI32::new(parent)
+    {
+        return "the runtime ended before its worker started".to_owned();
+    }
+    let error = std::process::Command::new(&program).args(args).exec();
+    format!(
+        "{} cannot be started: {error}",
+        Path::new(&program).display()
+    )
+}
+
+fn config_error(path: String, reason: String) -> ErrorObject {
+    reins_core::error::errors::validation_failed_at("config", &path, reason)
+}
+
+impl Launch {
+    /// Resolve the program and the environment of `worker`. `environment` reads the runtime's
+    /// own environment.
+    pub(crate) fn prepare(
+        run: &RunId,
+        name: &Name,
+        worker: &Worker,
+        environment: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, ErrorObject> {
+        let Some(first) = worker.command.first() else {
+            return Err(config_error(
+                format!("/workers/{name}/command"),
+                format!("the worker {name} has an empty command"),
+            ));
+        };
+        let program = find_program(first, environment("PATH")).ok_or_else(|| {
+            config_error(
+                format!("/workers/{name}/command/0"),
+                format!("the program {first:?} of the worker {name} is not on the runtime's PATH"),
+            )
+        })?;
+        // Values stay OsStrings: a variable that is set to bytes that are not UTF-8 (a TMPDIR
+        // in a Latin-1 directory) is copied as it is, not dropped.
+        let mut env: Vec<(String, OsString)> = Vec::new();
+        let mut set = |key: &str, value: OsString| {
+            env.retain(|(existing, _)| existing != key);
+            env.push((key.to_owned(), value));
+        };
+        for key in BASELINE {
+            if let Some(value) = environment(key) {
+                set(key, value);
+            }
+        }
+        for (key, value) in worker.env.iter().flatten() {
+            let value = match value {
+                EnvValue::Literal(value) => OsString::from(value),
+                EnvValue::FromEnvironment(from) => environment(from.as_str())
+                    .ok_or_else(|| {
+                        config_error(
+                            format!("/workers/{name}/env/{key}"),
+                            format!(
+                                "the variable {from} that the worker {name} copies into {key} is not set in the runtime's environment"
+                            ),
+                        )
+                    })?,
+            };
+            set(key.as_str(), value);
+        }
+        Ok(Self {
+            run: run.clone(),
+            name: name.clone(),
+            program,
+            args: worker.command[1..].to_vec(),
+            env,
+            handshake: worker.handshake(),
+            provides: worker.provides.clone(),
+            launcher: None,
+        })
+    }
+
+    /// Start the worker through `launcher` ([`launch_worker`]) rather than directly.
+    pub(crate) fn with_launcher(mut self, launcher: Option<PathBuf>) -> Self {
+        self.launcher = launcher;
+        self
+    }
+
+    fn label(&self) -> String {
+        format!("the worker {} of run {}", self.name, self.run)
+    }
+}
+
+fn find_program(program: &str, path: Option<OsString>) -> Option<PathBuf> {
+    let separator = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+    if separator {
+        return Some(PathBuf::from(program));
+    }
+    std::env::split_paths(&path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| {
+            let mut candidates = vec![dir.join(program)];
+            if cfg!(windows) {
+                candidates.push(dir.join(format!("{program}.exe")));
+            }
+            candidates
+        })
+        .find(|candidate| is_executable(candidate))
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+/// What a worker serves: from its `hello` reply, or from the configuration.
+#[derive(Clone, Debug)]
+pub(crate) struct Served {
+    /// The negotiated capability set of the connection.
+    pub capabilities: CapabilitySet,
+    /// What it provides.
+    pub provides: WorkerProvides,
+}
+
+/// One process and its connection.
+struct Connection {
+    peer: Arc<Peer>,
+    close_input: Arc<Notify>,
+    kill: Arc<Notify>,
+    reader: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+impl Connection {
+    fn start(launch: &Launch, log: Log) -> Result<Self, String> {
+        let mut command = match &launch.launcher {
+            #[cfg(target_os = "linux")]
+            Some(launcher) => {
+                // The launcher reports a program it cannot execute only by exiting; refuse
+                // one that is plainly not executable here, as a direct start would.
+                if !is_executable(&launch.program) {
+                    return Err(format!(
+                        "{} cannot be started: it is not an executable file",
+                        launch.program.display()
+                    ));
+                }
+                let mut command = Command::new(launcher);
+                command
+                    .arg(LAUNCH_WORKER)
+                    .arg(std::process::id().to_string())
+                    .arg("--")
+                    .arg(&launch.program);
+                command
+            }
+            _ => Command::new(&launch.program),
+        };
+        command
+            .args(&launch.args)
+            .env_clear()
+            .envs(launch.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if log.enabled() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("{} cannot be started: {error}", launch.program.display()))?;
+        let label = launch.label();
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(log_stderr(stderr, label.clone(), log)));
+        let (outbox, mut queue) = Outbox::new();
+        let peer = Peer::new(label.clone(), outbox.clone(), log);
+        let close_input = Arc::new(Notify::new());
+        let kill = Arc::new(Notify::new());
+        let writer = tokio::spawn({
+            let close_input = close_input.clone();
+            async move {
+                let mut stdin = stdin;
+                loop {
+                    let outgoing = tokio::select! {
+                        outgoing = queue.recv() => outgoing,
+                        () = close_input.notified() => None,
+                    };
+                    let Some(outgoing) = outgoing else { break };
+                    if stdin.write_all(outgoing.line.as_bytes()).await.is_err()
+                        || stdin.flush().await.is_err()
+                    {
+                        break;
+                    }
+                    if let Some(written) = outgoing.written {
+                        let _ = written.send(());
+                    }
+                }
+                // Dropping stdin closes the worker's input.
+            }
+        });
+        let reader = tokio::spawn(read(
+            child,
+            stdout,
+            stderr,
+            peer.clone(),
+            outbox,
+            kill.clone(),
+            log,
+        ));
+        Ok(Self {
+            peer,
+            close_input,
+            kill,
+            reader,
+            writer,
+        })
+    }
+
+    /// Close the input, give the process `grace` to exit, then kill it.
+    async fn stop(mut self, grace: Duration, reason: &str) {
+        self.peer.end(ErrorObject::new(ErrorCode::Internal, reason));
+        self.close_input.notify_one();
+        if tokio::time::timeout(grace, &mut self.reader).await.is_err() {
+            self.kill.notify_one();
+            let _ = (&mut self.reader).await;
+        }
+        self.writer.abort();
+    }
+}
+
+/// Log a worker's standard error line by line until it ends. Every byte is read, so the worker
+/// never blocks on a full pipe; bytes that are not UTF-8 are replaced, and a line longer than
+/// [`STDERR_LINE_BYTES`] is cut there.
+async fn log_stderr(mut stderr: ChildStderr, label: String, log: Log) {
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut line: Vec<u8> = Vec::new();
+    let mut cut = 0usize;
+    let say = |line: &mut Vec<u8>, cut: &mut usize| {
+        let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
+        if *cut > 0 {
+            log.say(format_args!("[{label}] {text} ... ({cut} more bytes)"));
+        } else {
+            log.say(format_args!("[{label}] {text}"));
+        }
+        line.clear();
+        *cut = 0;
+    };
+    loop {
+        let count = match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        for piece in chunk[..count].split_inclusive(|byte| *byte == b'\n') {
+            let (text, complete) = match piece.strip_suffix(b"\n") {
+                Some(text) => (text, true),
+                None => (piece, false),
+            };
+            let room = STDERR_LINE_BYTES.saturating_sub(line.len());
+            line.extend_from_slice(&text[..text.len().min(room)]);
+            cut += text.len().saturating_sub(room);
+            if complete {
+                say(&mut line, &mut cut);
+            }
+        }
+    }
+    if !line.is_empty() || cut > 0 {
+        say(&mut line, &mut cut);
+    }
+}
+
+/// Kill what is left of the worker's process group (Unix), then the worker itself.
+async fn kill_worker(child: &mut Child) {
+    kill_group(child.id());
+    let _ = child.kill().await;
+}
+
+/// Kill every process of the group `leader` started (the worker runs in a group of its own).
+#[cfg(unix)]
+fn kill_group(leader: Option<u32>) {
+    if let Some(pid) = leader
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_group(_leader: Option<u32>) {}
+
+/// Kills the worker's process group when dropped while armed: if the task that owns the worker
+/// is dropped (the runtime is going away), nothing the worker started outlives it.
+struct GroupGuard(Option<u32>);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_group(self.0.take());
+    }
+}
+
+/// How long the reader waits, once the worker is gone, for its standard error to be logged.
+const STDERR_FLUSH: Duration = Duration::from_millis(500);
+
+/// Read the worker's output until it ends, then wait for the process (or kill it), then for
+/// the rest of its standard error.
+async fn read(
+    child: Child,
+    stdout: ChildStdout,
+    stderr: Option<JoinHandle<()>>,
+    peer: Arc<Peer>,
+    outbox: Outbox,
+    kill: Arc<Notify>,
+    log: Log,
+) {
+    let mut guard = GroupGuard(child.id());
+    supervise(child, stdout, peer, outbox, kill, log).await;
+    guard.0 = None;
+    if let Some(stderr) = stderr {
+        let _ = tokio::time::timeout(STDERR_FLUSH, stderr).await;
+    }
+}
+
+async fn supervise(
+    mut child: Child,
+    mut stdout: ChildStdout,
+    peer: Arc<Peer>,
+    outbox: Outbox,
+    kill: Arc<Notify>,
+    log: Log,
+) {
+    let mut buffer = LineBuffer::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut killed = false;
+    'reading: loop {
+        let read = tokio::select! {
+            read = stdout.read(&mut chunk) => read,
+            () = kill.notified() => {
+                killed = true;
+                break 'reading;
+            }
+        };
+        let count = match read {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        buffer.push(&chunk[..count]);
+        while let Some(line) = buffer.next_line() {
+            let decoded = match line {
+                Ok(line) => codec::decode(&line, Receiver::RuntimeFromWorker),
+                Err(error) => Err(codec::Rejection::connection_fault(&error)),
+            };
+            match decoded {
+                Ok(None) => {}
+                Ok(Some(frame)) => match frame.class() {
+                    MessageClass::Reply | MessageClass::StreamItem => peer.deliver(frame),
+                    MessageClass::Request | MessageClass::Notification => {}
+                },
+                Err(rejection) => match rejection.disposition {
+                    Disposition::ConnectionFault => {
+                        log.say(format_args!(
+                            "{} wrote a line that is not well-formed ({}); its requests fail and it is stopped",
+                            peer.label(),
+                            rejection.error.message
+                        ));
+                        peer.fault(rejection.error);
+                        killed = true;
+                        break 'reading;
+                    }
+                    Disposition::Reply(id) => {
+                        outbox.message(&ErrorReply::new(id, rejection.error));
+                    }
+                    Disposition::FailRequest(id) => peer.fail(id.as_str(), rejection.error),
+                    Disposition::Discard => log.say(format_args!(
+                        "discarded a notification from {}: {}",
+                        peer.label(),
+                        rejection.error.message
+                    )),
+                },
+            }
+        }
+    }
+    if !killed && !buffer.into_remainder().is_empty() {
+        log.say(format_args!(
+            "{} ended its output in the middle of a line",
+            peer.label()
+        ));
+    }
+    peer.end(ErrorObject::new(
+        ErrorCode::Internal,
+        format!("{} exited", peer.label()),
+    ));
+    if killed {
+        kill_worker(&mut child).await;
+        return;
+    }
+    // The group of the worker is still reserved while the exited worker is not reaped: kill what
+    // is left of it first, then reap.
+    let group = child.id();
+    tokio::select! {
+        status = exited(&mut child) => {
+            kill_group(group);
+            if let Ok(status) = child.wait().await {
+                log.say(format_args!("{} exited: {status}", peer.label()));
+            }
+            let _ = status;
+        }
+        () = kill.notified() => {
+            kill_worker(&mut child).await;
+        }
+    }
+}
+
+/// Wait until the worker has exited, without reaping it (Unix), so that its process group can
+/// still be killed by its id.
+#[cfg(unix)]
+async fn exited(child: &mut Child) -> std::io::Result<()> {
+    let Some(pid) = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        return Ok(());
+    };
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match rustix::process::waitid(
+            rustix::process::WaitId::Pid(pid),
+            rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOWAIT
+                | rustix::process::WaitIdOptions::NOHANG,
+        ) {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) => return Err(error.into()),
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(unix))]
+async fn exited(child: &mut Child) -> std::io::Result<()> {
+    child.wait().await.map(|_| ())
+}
+
+struct State {
+    connection: Option<Arc<Connection>>,
+    restarts: u32,
+    stopped: bool,
+}
+
+/// One worker of one run.
+pub(crate) struct WorkerHandle {
+    launch: Launch,
+    settings: WorkerSettings,
+    log: Log,
+    served: Served,
+    state: Mutex<State>,
+    /// Set once a `stop` has finished: a later `stop` waits for the first one.
+    stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl WorkerHandle {
+    /// Start the worker and complete the handshake.
+    pub(crate) async fn start(
+        launch: Launch,
+        settings: WorkerSettings,
+        log: Log,
+    ) -> Result<Arc<Self>, String> {
+        let connection = Connection::start(&launch, log)?;
+        let served = if launch.handshake {
+            match hello(&connection, &launch, &settings).await {
+                Ok(served) => served,
+                Err(reason) => {
+                    connection
+                        .stop(Duration::from_millis(settings.stop_ms), &reason)
+                        .await;
+                    return Err(reason);
+                }
+            }
+        } else {
+            Served {
+                capabilities: CapabilitySet::base(),
+                provides: launch.provides.clone().unwrap_or_default(),
+            }
+        };
+        log.say(format_args!(
+            "started {} ({})",
+            launch.label(),
+            launch.program.display()
+        ));
+        Ok(Arc::new(Self {
+            launch,
+            settings,
+            log,
+            served,
+            state: Mutex::new(State {
+                connection: Some(Arc::new(connection)),
+                restarts: 0,
+                stopped: false,
+            }),
+            stopped: tokio::sync::watch::Sender::new(false),
+        }))
+    }
+
+    /// What the worker serves.
+    pub(crate) fn served(&self) -> &Served {
+        &self.served
+    }
+
+    /// The live connection, restarting the worker when it exited.
+    async fn connection(&self) -> Result<Arc<Connection>, ErrorObject> {
+        let mut state = self.state.lock().await;
+        if state.stopped {
+            return Err(ErrorObject::new(
+                ErrorCode::Internal,
+                format!("{} was stopped", self.launch.label()),
+            ));
+        }
+        if let Some(connection) = &state.connection {
+            if !connection.peer.is_gone() {
+                return Ok(connection.clone());
+            }
+        }
+        if let Some(old) = state.connection.take() {
+            old.kill.notify_one();
+        }
+        if state.restarts >= self.settings.max_restarts {
+            return Err(ErrorObject::new(
+                ErrorCode::Internal,
+                format!(
+                    "{} exited and was already restarted {} time(s); it is not started again",
+                    self.launch.label(),
+                    state.restarts
+                ),
+            ));
+        }
+        state.restarts += 1;
+        self.log.say(format_args!(
+            "restarting {} (restart {} of at most {})",
+            self.launch.label(),
+            state.restarts,
+            self.settings.max_restarts
+        ));
+        let connection = Connection::start(&self.launch, self.log)
+            .map_err(|reason| ErrorObject::new(ErrorCode::Internal, reason))?;
+        if self.launch.handshake {
+            if let Err(reason) = hello(&connection, &self.launch, &self.settings).await {
+                connection
+                    .stop(Duration::from_millis(self.settings.stop_ms), &reason)
+                    .await;
+                return Err(ErrorObject::new(ErrorCode::Internal, reason));
+            }
+        }
+        let connection = Arc::new(connection);
+        state.connection = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Stop the worker: close its input, give it `workers.stop_ms` to exit, then kill it (and
+    /// what is left of its process group). Requests in flight end with `internal`. Idempotent: a
+    /// second `stop` returns once the first one is done, so a shutdown that stops every worker
+    /// also waits for the stops other tasks began.
+    pub(crate) async fn stop(&self) {
+        let (connection, first) = {
+            let mut state = self.state.lock().await;
+            let first = !state.stopped;
+            state.stopped = true;
+            (state.connection.take(), first)
+        };
+        if !first {
+            let mut done = self.stopped.subscribe();
+            let patience = Duration::from_millis(self.settings.stop_ms) + Duration::from_secs(1);
+            let _ = tokio::time::timeout(patience, done.wait_for(|done| *done)).await;
+            return;
+        }
+        if let Some(connection) = connection {
+            let grace = Duration::from_millis(self.settings.stop_ms);
+            match Arc::try_unwrap(connection) {
+                Ok(connection) => {
+                    connection
+                        .stop(
+                            grace,
+                            "the worker was stopped: its run is no longer active here",
+                        )
+                        .await
+                }
+                Err(shared) => {
+                    // A request is still being sent on it: end the connection the same way.
+                    shared.peer.end(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "the worker was stopped: its run is no longer active here",
+                    ));
+                    shared.close_input.notify_one();
+                    tokio::time::sleep(grace).await;
+                    shared.kill.notify_one();
+                }
+            }
+            self.log
+                .say(format_args!("stopped {}", self.launch.label()));
+        }
+        self.stopped.send_replace(true);
+    }
+}
+
+/// Send `hello` and read what the worker serves.
+async fn hello(
+    connection: &Connection,
+    launch: &Launch,
+    settings: &WorkerSettings,
+) -> Result<Served, String> {
+    let offered = supported();
+    let request = WorkerHelloRequest::new(
+        "hello".parse().expect("a valid identifier"),
+        ProtocolRange::SUPPORTED,
+        runtime_info(),
+        offered.to_names(),
+    );
+    let message = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+    let call = match connection.peer.request("hello", false, &message, None) {
+        Ok(call) => call,
+        Err(Outcome::Failed(error) | Outcome::Gone(error)) => return Err(error.message),
+        Err(Outcome::Reply(_)) => unreachable!("a request that was not sent has no reply"),
+    };
+    let label = launch.label();
+    let outcome = tokio::time::timeout(Duration::from_millis(settings.hello_ms), call.outcome())
+        .await
+        .map_err(|_| {
+            format!(
+                "{label} did not answer hello within {} ms",
+                settings.hello_ms
+            )
+        })?;
+    let reply = match outcome {
+        Outcome::Reply(reply) => reply,
+        Outcome::Failed(error) | Outcome::Gone(error) => {
+            return Err(format!("{label} failed the handshake: {}", error.message))
+        }
+    };
+    let reply = payload(reply, Definition::WORKER_HELLO_REPLY)
+        .map_err(|error| format!("{label} refused hello: {} ({})", error.message, error.code))?;
+    let result: WorkerHelloResult = serde_json::from_value(reply["result"].clone())
+        .map_err(|error| format!("{label} answered hello with an invalid result: {error}"))?;
+    if result.protocol < ProtocolRange::SUPPORTED.min
+        || result.protocol > ProtocolRange::SUPPORTED.max
+    {
+        return Err(format!(
+            "{label} selected protocol version {}, which was not offered",
+            result.protocol
+        ));
+    }
+    let capabilities = CapabilitySet::negotiate(&offered.to_names(), &result.capabilities);
+    Ok(Served {
+        capabilities,
+        provides: result.provides,
+    })
+}
+
+/// The `id` of attempt `attempt` (from 2) of the `invoke` request whose first attempt had
+/// `first`: `first~<attempt>`, the stem cut so that the identifier stays within
+/// [`MAX_ID_LENGTH`](reins_protocol::ident::MAX_ID_LENGTH).
+fn attempt_id(first: &str, attempt: u32) -> String {
+    let suffix = format!("~{attempt}");
+    let room = reins_protocol::ident::MAX_ID_LENGTH.saturating_sub(suffix.len());
+    let stem: String = first.chars().take(room).collect();
+    format!("{stem}{suffix}")
+}
+
+#[async_trait]
+impl Channel for WorkerHandle {
+    fn label(&self) -> String {
+        self.launch.label()
+    }
+
+    /// A worker connection serves one run: the call ID is the request `id`.
+    fn invoke_id(&self, _run: &RunId, call: &str) -> String {
+        call.to_owned()
+    }
+
+    fn policy_id(&self, effect: &EffectId) -> String {
+        format!("{effect}/policy")
+    }
+
+    /// A request in flight when the worker exits is sent again to the restarted worker when
+    /// [`Resend::Yes`] allows it. A `decide` request is sent again as it was, with the same `id`
+    /// (section 6.5). An `invoke` sent again is a new attempt: it gets an `id` of its own (section
+    /// 7.3: "every attempt has its own"), and its `deadline_ms` is what is left of the first
+    /// attempt's, since the engine's deadline covers all attempts and `deadline_ms` is measured
+    /// from the moment the request is written.
+    async fn call(&self, mut request: Request) -> Result<Value, ErrorObject> {
+        let first_id = request.id.clone();
+        let deadline_ms = request.message.get("deadline_ms").and_then(Value::as_u64);
+        let mut first_written: Option<Instant> = None;
+        let mut attempt = 1u32;
+        loop {
+            let connection = self.connection().await?;
+            if attempt > 1 && !request.decide {
+                request.id = attempt_id(&first_id, attempt);
+                if let Some(message) = request.message.as_object_mut() {
+                    message.insert("id".to_owned(), Value::String(request.id.clone()));
+                    if let (Some(deadline_ms), Some(written)) = (deadline_ms, first_written) {
+                        let spent =
+                            u64::try_from(written.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let left = deadline_ms.saturating_sub(spent).max(1);
+                        message.insert("deadline_ms".to_owned(), Value::from(left));
+                    }
+                }
+            }
+            let call = match connection.peer.request(
+                &request.id,
+                request.decide,
+                &request.message,
+                request.deltas.clone(),
+            ) {
+                Ok(call) => call,
+                // It exited a moment ago: the next round restarts it.
+                Err(Outcome::Gone(_)) => continue,
+                Err(Outcome::Failed(error)) => return Err(error),
+                Err(Outcome::Reply(_)) => unreachable!("a request that was not sent has no reply"),
+            };
+            first_written.get_or_insert_with(Instant::now);
+            drop(connection);
+            match call.outcome().await {
+                Outcome::Reply(reply) => return Ok(reply),
+                Outcome::Failed(error) => return Err(error),
+                Outcome::Gone(error) => match request.resend {
+                    Resend::Yes => {
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    Resend::Unknown => {
+                        return Err(ErrorObject::new(
+                            ErrorCode::UnknownOutcome,
+                            format!(
+                                "{} exited while a call of a tool that is not idempotent was in flight; whether it took effect is unknown",
+                                self.launch.label()
+                            ),
+                        ))
+                    }
+                    Resend::No => return Err(error),
+                },
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn worker(value: serde_json::Value) -> Worker {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        move |key| map.get(key).map(OsString::from)
+    }
+
+    /// The `id` of a resent `invoke` is the first one with `~<attempt>`, cut to stay an
+    /// identifier.
+    #[test]
+    fn attempt_ids_are_new_identifiers() {
+        assert_eq!(attempt_id("call_7", 2), "call_7~2");
+        let long = "c".repeat(reins_protocol::ident::MAX_ID_LENGTH);
+        let id = attempt_id(&long, 12);
+        assert_eq!(id.len(), reins_protocol::ident::MAX_ID_LENGTH);
+        assert!(id.ends_with("c~12"), "{id}");
+        assert!(id.parse::<reins_protocol::ident::Id>().is_ok());
+    }
+
+    /// Variables that are set to bytes that are not UTF-8 are copied as they are (section 9:
+    /// "copied from its own environment where set"), for the baseline and for `{"from"}`.
+    #[cfg(unix)]
+    #[test]
+    fn values_that_are_not_utf8_are_copied_not_dropped() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let latin = OsString::from_vec(b"/tmp/caf\xe9dir".to_vec());
+        let value = OsString::from_vec(b"caf\xe9".to_vec());
+        let environment = {
+            let (latin, value) = (latin.clone(), value.clone());
+            move |key: &str| match key {
+                "TMPDIR" => Some(latin.clone()),
+                "LATIN_X" => Some(value.clone()),
+                _ => None,
+            }
+        };
+        let launch = Launch::prepare(
+            &"run_1".parse().unwrap(),
+            &"w".parse().unwrap(),
+            &worker(json!({"command": ["./worker"], "env": {"LX": {"from": "LATIN_X"}}})),
+            &environment,
+        )
+        .unwrap();
+        let seen: BTreeMap<_, _> = launch.env.iter().cloned().collect();
+        assert_eq!(
+            seen,
+            BTreeMap::from([("TMPDIR".to_owned(), latin), ("LX".to_owned(), value),])
+        );
+    }
+
+    #[test]
+    fn the_environment_is_the_baseline_and_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tool");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = dir.path().to_str().unwrap().to_owned();
+        let environment = env(&[
+            ("PATH", &path),
+            ("HOME", "/home/someone"),
+            ("SECRET", "s3"),
+            ("OTHER", "o"),
+        ]);
+        let launch = Launch::prepare(
+            &"run_1".parse().unwrap(),
+            &"w".parse().unwrap(),
+            &worker(json!({"command": ["tool", "--flag"], "env": {"TOKEN": {"from": "SECRET"}, "HOME": "/elsewhere", "MODE": "x"}})),
+            &environment,
+        )
+        .unwrap();
+        assert_eq!(launch.program, program);
+        assert_eq!(launch.args, ["--flag"]);
+        let seen: BTreeMap<_, _> = launch.env.iter().cloned().collect();
+        assert_eq!(
+            seen,
+            BTreeMap::from([
+                ("PATH".to_owned(), OsString::from(&path)),
+                ("HOME".to_owned(), OsString::from("/elsewhere")),
+                ("TOKEN".to_owned(), OsString::from("s3")),
+                ("MODE".to_owned(), OsString::from("x")),
+            ])
+        );
+
+        let error = Launch::prepare(
+            &"run_1".parse().unwrap(),
+            &"w".parse().unwrap(),
+            &worker(json!({"command": ["tool"], "env": {"TOKEN": {"from": "MISSING"}}})),
+            &environment,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert_eq!(
+            error.data_member("path"),
+            Some(&json!("/workers/w/env/TOKEN"))
+        );
+        assert_eq!(error.data_member("stage"), Some(&json!("config")));
+
+        let error = Launch::prepare(
+            &"run_1".parse().unwrap(),
+            &"w".parse().unwrap(),
+            &worker(json!({"command": ["not-a-program-anywhere"]})),
+            &environment,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.data_member("path"),
+            Some(&json!("/workers/w/command/0"))
+        );
+
+        // A path is used as it is; the runtime's PATH is not consulted.
+        let launch = Launch::prepare(
+            &"run_1".parse().unwrap(),
+            &"w".parse().unwrap(),
+            &worker(
+                json!({"command": ["./bin/worker"], "handshake": false, "provides": {"tools": []}}),
+            ),
+            &env(&[]),
+        )
+        .unwrap();
+        assert_eq!(launch.program, PathBuf::from("./bin/worker"));
+        assert!(launch.env.is_empty() && !launch.handshake);
+    }
+}

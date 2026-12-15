@@ -286,6 +286,10 @@ pub trait Store: Send + Sync {
 
     /// Store an artifact outside a commit: content-addressed, so storing it again is a no-op.
     /// Used for the diffs of a partial result, which a host may read while the run is active.
+    ///
+    /// A store may refuse ([`StoreError::Rejected`]) an artifact whose descriptor contradicts its
+    /// content (`bytes`, a SHA-256 `digest`), here and in a commit, so that it can verify what it
+    /// reads back; [`ArtifactRecord::new`] always describes its content truthfully.
     async fn put_artifact(&self, run: &RunId, artifact: ArtifactRecord) -> Result<(), StoreError>;
 
     /// Take or renew the lease of a run for `owner` until `until_ms`. Fails with

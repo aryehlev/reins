@@ -34,6 +34,38 @@ pub(crate) fn bad_path(path: &str, reason: impl Into<String>) -> ErrorObject {
         .with_data("file", path)
 }
 
+/// `validation_failed` at stage `input` for a workspace path that leads to something other than
+/// a regular file or a directory (a named pipe, a socket, a device), which is never opened:
+/// `data.file` names the path and `data.reason` is `not a regular file`.
+pub(crate) fn not_regular(path: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ValidationFailed,
+        format!(
+            "input validation failed: the path {path:?} is {}",
+            crate::fsutil::NOT_REGULAR
+        ),
+    )
+    .with_data("stage", "input")
+    .with_data("reason", crate::fsutil::NOT_REGULAR)
+    .with_data("file", path)
+}
+
+/// Whether `error` is [`not_regular`].
+pub(crate) fn is_not_regular(error: &ErrorObject) -> bool {
+    error.code == ErrorCode::ValidationFailed
+        && error.data_member("reason").and_then(Value::as_str) == Some(crate::fsutil::NOT_REGULAR)
+}
+
+/// `error` for a read of the path in the tool argument `path`: a [`not_regular`] error also gets
+/// `data.path` (the argument's JSON pointer), as other errors about an argument do.
+pub(crate) fn at_path_argument(error: ErrorObject) -> ErrorObject {
+    if is_not_regular(&error) && error.data_member("path").is_none() {
+        error.with_data("path", "/path")
+    } else {
+        error
+    }
+}
+
 /// `validation_failed` at stage `config`.
 pub(crate) fn config(reason: impl Into<String>) -> ErrorObject {
     errors::validation_failed("config", reason)

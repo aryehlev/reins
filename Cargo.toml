@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "adapters/models", "adapters/tools", "coding"]
+members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "coding", "runtime"]
 
 [workspace.package]
 version = "0.1.0"
@@ -21,6 +21,7 @@ reins-protocol = { path = "protocol", version = "0.1.0" }
 reins-core = { path = "core", version = "0.1.0" }
 reins-models = { path = "adapters/models", version = "0.1.0" }
 reins-tools = { path = "adapters/tools", version = "0.1.0" }
+reins-sqlite = { path = "adapters/sqlite", version = "0.1.0" }
 # Without its default feature `tools`: the facade turns it on with its own `tools` feature, so
 # `features = ["core", "coding"]` gives the loop without the repository tools.
 reins-coding = { path = "coding", version = "0.1.0", default-features = false }
@@ -85,6 +86,11 @@ tools = ["dep:reins-tools", "reins-coding?/tools"]
 # brings the `CodingAgent`/`ReviewAgent` conveniences over the repository tools; without `tools`
 # it does not depend on `reins-tools`.
 coding = ["dep:reins-coding"]
+# The durable store on SQLite: runs that outlive the process and that several processes on one
+# machine share. Not a default feature: it compiles SQLite from C source (a C compiler is needed)
+# and needs Rust 1.89; the engine runs without it on `MemoryStore` or on an application's own
+# store.
+sqlite = ["dep:reins-sqlite"]
 
 [dependencies]
 reins-protocol = { workspace = true, optional = true }
@@ -92,6 +98,7 @@ reins-core = { workspace = true, optional = true }
 reins-models = { workspace = true, optional = true }
 reins-tools = { workspace = true, optional = true }
 reins-coding = { workspace = true, optional = true }
+reins-sqlite = { workspace = true, optional = true }
 
 [lints]
 workspace = true

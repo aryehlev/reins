@@ -410,8 +410,9 @@ pub(crate) struct Inner {
     recovering: tokio::sync::Mutex<()>,
     hubs: Mutex<HashMap<RunId, Arc<Hub>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Set when the [`Engine`] is dropped. Aborting a task takes effect only when it next
-    /// yields, so a task in the middle of a poll checks this before it takes or extends a lease.
+    /// Set when the [`Engine`] shuts down or is dropped. Aborting a task takes effect only when
+    /// it next yields, so a task in the middle of a poll checks this before it takes or extends a
+    /// lease; no task is spawned once it is set.
     closed: AtomicBool,
     /// Runs this engine gave up after the store was unavailable and tries to recover.
     retrying: Mutex<HashSet<RunId>>,
@@ -852,20 +853,66 @@ impl Engine {
 
     /// Stop every task of the engine and give up the leases of its runs, as a clean process exit
     /// would. Runs stay in the store and can be resumed by another engine at once.
-    pub async fn shutdown(self) {
+    ///
+    /// Takes `&self`, so that an engine shared behind an `Arc` (an [`Agent`](crate::Agent), its
+    /// `Run` handles) can be shut down while other references are alive. Afterwards the engine
+    /// starts, resumes and changes no run: such calls fail with `internal` ("the engine has shut
+    /// down") instead of taking a lease again; a `start` in progress creates its run, leaves it
+    /// in the store without a lease for another engine to resume, and fails the same way. Reads of
+    /// the store (`events`, `result`, ...) still work. A second call does nothing more.
+    pub async fn shutdown(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
-        let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
         for task in lock(&self.inner.tasks).drain(..) {
             task.abort();
         }
+        // A `start` or a recovery in progress makes its run active and then checks `closed`:
+        // either the run is listed here, or that check sees the engine closed and gives the run
+        // up itself.
+        let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
         for run in runs {
-            run.cancel.cancel();
             // Under the run's lock: a lease renewal or commit that was in the middle of a poll
             // when its task was aborted finishes first, and none follows (`closed`).
-            let _cell = run.cell.lock().await;
+            let mut cell = run.cell.lock().await;
+            if !cell.alive {
+                continue;
+            }
+            self.inner.evict(&run, &mut cell);
             let _ = self.inner.store.release(&run.id, &self.inner.owner).await;
-            self.inner.release_extensions(&run);
         }
+    }
+}
+
+/// The error of an operation that would change a run after [`Engine::shutdown`] (or while the
+/// engine is dropped): it must not take or extend a lease.
+fn shut_down() -> ErrorObject {
+    errors::internal("the engine has shut down")
+}
+
+/// The error of `start` for a controller factory that refused `config.controller.options`:
+/// `validation_failed` (stage `config`) with the factory's message, the factory's whole error as
+/// `data.cause`, and, when the factory's error has a JSON pointer in `data.path` (into the
+/// options it was given), that pointer relative to the run configuration
+/// (`/controller/options/max_repairs` for `/max_repairs`), so that a host can point at the
+/// member.
+fn refused_options(controller: &Name, error: ErrorObject) -> ErrorObject {
+    let path = error
+        .data_member("path")
+        .and_then(Value::as_str)
+        .filter(|path| path.is_empty() || path.starts_with('/'))
+        .map(|path| format!("/controller/options{path}"));
+    let mut refused = errors::validation_failed(
+        "config",
+        format!(
+            "the controller {controller} cannot be constructed from its options: {}",
+            error.message
+        ),
+    );
+    if let Some(path) = path {
+        refused = refused.with_data("path", path);
+    }
+    match serde_json::to_value(&error) {
+        Ok(cause) => refused.with_data("cause", cause),
+        Err(_) => refused,
     }
 }
 
@@ -894,8 +941,16 @@ fn any_event(event: Value) -> AnyEvent {
 }
 
 /// Encode a chunk of an artifact (section 8.11).
+///
+/// `content` is always exactly the bytes from `offset` to `next`. Text kinds (`diff`, `log`,
+/// `json`, `text`) are returned as `utf8` when those bytes are valid UTF-8; the chunk is then
+/// shortened to the preceding character boundary, and holds at least one whole character when
+/// `limit` is greater than 0. A text artifact whose stored bytes are not valid UTF-8 (a log of a
+/// command that printed Latin-1, say) is returned as `base64` for the chunks that hold such bytes,
+/// so a host that joins the chunks gets the stored bytes, of the descriptor's size and digest.
 fn chunk(artifact: &ArtifactRecord, offset: u64, limit: u64) -> Result<ArtifactResult> {
-    let size = artifact.content.len() as u64;
+    let bytes = &artifact.content;
+    let size = bytes.len() as u64;
     if offset > size {
         return Err(ErrorObject::invalid_message(
             "offset is beyond the end of the artifact",
@@ -904,35 +959,42 @@ fn chunk(artifact: &ArtifactRecord, offset: u64, limit: u64) -> Result<ArtifactR
         .into());
     }
     let start = offset as usize;
-    let mut end = (offset.saturating_add(limit)).min(size) as usize;
+    let limited = (offset.saturating_add(limit)).min(size) as usize;
     let text = !matches!(artifact.descriptor.kind, ArtifactKind::Binary);
-    let content = if text {
-        let bytes = &artifact.content;
-        // Do not split a UTF-8 sequence; return at least one whole character when possible.
+    let utf8 = if text {
+        // Do not split a UTF-8 sequence; return at least one whole character when possible. A
+        // character takes at most 4 bytes, so the chunk never grows past that to find one.
         let boundary = |index: usize| index >= bytes.len() || (bytes[index] & 0xC0) != 0x80;
+        let mut end = limited;
         while end > start && !boundary(end) {
             end -= 1;
         }
         if end == start && limit > 0 && start < bytes.len() {
             end = start + 1;
-            while !boundary(end) {
+            while end < bytes.len() && end < start + 4 && !boundary(end) {
                 end += 1;
             }
         }
-        String::from_utf8_lossy(&bytes[start..end]).into_owned()
+        std::str::from_utf8(&bytes[start..end])
+            .ok()
+            .map(|content| (content.to_owned(), end))
     } else {
-        base64(&artifact.content[start..end])
+        None
+    };
+    let (encoding, content, end) = match utf8 {
+        Some((content, end)) => (ArtifactEncoding::Utf8, content, end),
+        None => (
+            ArtifactEncoding::Base64,
+            base64(&bytes[start..limited]),
+            limited,
+        ),
     };
     Ok(ArtifactResult {
         artifact: artifact.descriptor.clone(),
         offset,
         next: end as u64,
         eof: end as u64 == size,
-        encoding: if text {
-            ArtifactEncoding::Utf8
-        } else {
-            ArtifactEncoding::Base64
-        },
+        encoding,
         content,
     })
 }
@@ -964,10 +1026,14 @@ impl Inner {
         self: &Arc<Self>,
         future: impl std::future::Future<Output = ()> + Send + 'static,
     ) {
-        let handle = tokio::spawn(future);
+        // Under the lock that `shutdown` drains the tasks under: a task is either aborted there
+        // or never started.
         let mut tasks = lock(&self.tasks);
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         tasks.retain(|task| !task.is_finished());
-        tasks.push(handle);
+        tasks.push(tokio::spawn(future));
     }
 
     /// The wire form of a message, to the tap. A tap that panics changes nothing.
@@ -1146,7 +1212,7 @@ impl Inner {
         // the lease of a run its host considers abandoned for another lease period.
         if self.closed.load(Ordering::SeqCst) {
             self.evict(active, cell);
-            return Err(errors::internal("the engine was dropped"));
+            return Err(shut_down());
         }
         let mut base = cell.record.clone();
         if base.status == RunStatus::Running {
@@ -1563,12 +1629,7 @@ impl Inner {
                 let built = CatchUnwind::new(async { factory(options) })
                     .await
                     .unwrap_or_else(|message| Err(errors::internal(message)));
-                built.map_err(|error| {
-                    missing(format!(
-                        "the controller {} cannot be constructed from its options: {}",
-                        info.controller, error.message
-                    ))
-                })?
+                built.map_err(|error| refused_options(info.controller, error))?
             }
         };
         let mut ext = RunExtensions::default();
@@ -1659,6 +1720,9 @@ impl Inner {
     }
 
     async fn start(self: &Arc<Self>, params: StartParams) -> Result<RunSnapshot> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(shut_down().into());
+        }
         let StartParams { task, config, run } = params;
         let controller_name = task
             .controller
@@ -1698,31 +1762,42 @@ impl Inner {
             recovering: false,
         };
         self.extensions.open(info).await.map_err(Error::from)?;
-        let (controller, ext) = match self.resolve_extensions(info).await {
+        let resolved = match self.resolve_extensions(info).await {
             Ok(resolved) => resolved,
             Err(error) => {
                 self.close_failed(&run);
                 return Err(error.into());
             }
         };
+        let mut activated = false;
         let created = self
-            .create(run.clone(), task, config, controller_name, controller, ext)
+            .create(
+                run.clone(),
+                task,
+                config,
+                controller_name,
+                resolved,
+                &mut activated,
+            )
             .await;
-        if created.is_err() {
+        // A run that became active is given back to the resolver when it is given up (once per
+        // `open`); one that did not is given back here.
+        if created.is_err() && !activated {
             self.close_failed(&run);
         }
         created
     }
 
     /// The second half of `start`: open the default workspace, negotiate, create the run.
+    /// `activated` is set once the run is active here.
     async fn create(
         self: &Arc<Self>,
         run: RunId,
         task: reins_protocol::host::Task,
         config: reins_protocol::config::RunConfig,
         controller_name: Name,
-        controller: Arc<dyn Controller>,
-        ext: RunExtensions,
+        (controller, ext): (Arc<dyn Controller>, RunExtensions),
+        activated: &mut bool,
     ) -> Result<RunSnapshot> {
         // The default workspace.
         let mut workspaces = HashMap::new();
@@ -1822,6 +1897,22 @@ impl Inner {
             released: AtomicBool::new(false),
         });
         lock(&self.runs).insert(run.clone(), active.clone());
+        *activated = true;
+        // Checked after the run is listed as active, and `shutdown` lists the active runs after
+        // it closes the engine: a `shutdown` meanwhile either gives this run up itself or is
+        // seen here. The run stays in the store, its lease given up, and the host is told.
+        if self.closed.load(Ordering::SeqCst) {
+            let mut cell = active.cell.lock().await;
+            if cell.alive {
+                self.evict(&active, &mut cell);
+            }
+            drop(cell);
+            let _ = self.store.release(&run, &self.owner).await;
+            return Err(errors::internal(format!(
+                "the engine has shut down: the run {run} was created and is left to be resumed"
+            ))
+            .into());
+        }
         self.published(&run, &reduced.events);
         self.spawn_timer(&active);
         self.ensure_driver(&active);
@@ -1834,11 +1925,21 @@ impl Inner {
 
     /// The active run, recovering it from the store when it is not active here (section 10.3).
     /// `Ok(None)` for a run in a final state, which is never made active.
+    /// After `shutdown` it fails (`shut_down`) instead of taking the lease again.
     async fn active_or_recover(self: &Arc<Self>, run: &RunId) -> Result<Option<Arc<ActiveRun>>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(shut_down().into());
+        }
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
         let _guard = self.recovering.lock().await;
+        // A recovery that passes this check and races a `shutdown` is stopped by `apply`, which
+        // checks `closed` after the run is listed as active (and `shutdown` lists after it
+        // closes the engine).
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(shut_down().into());
+        }
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
@@ -2574,6 +2675,129 @@ mod tests {
         assert_eq!(
             (encoded.content.as_str(), encoded.next, encoded.encoding),
             ("", 0, ArtifactEncoding::Base64)
+        );
+    }
+
+    /// RFC 4648 base64 with padding, decoded (the test's own reading of `chunk`'s output).
+    fn unbase64(text: &str) -> Vec<u8> {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = Vec::new();
+        for group in text.as_bytes().chunks(4) {
+            let mut n = 0u32;
+            let mut count = 0;
+            for &c in group {
+                n <<= 6;
+                if c != b'=' {
+                    n |= ALPHABET.iter().position(|&a| a == c).expect("base64") as u32;
+                    count += 1;
+                }
+            }
+            n <<= 6 * (4 - group.len() as u32);
+            out.extend_from_slice(&n.to_be_bytes()[1..count]);
+        }
+        out
+    }
+
+    /// Read a whole artifact the way section 8.11 tells a host to: from 0, following `next`.
+    fn read_whole(artifact: &ArtifactRecord, limit: u64) -> (Vec<u8>, Vec<ArtifactEncoding>) {
+        let (mut bytes, mut encodings, mut offset) = (Vec::new(), Vec::new(), 0);
+        loop {
+            let part = chunk(artifact, offset, limit).unwrap();
+            let decoded = match part.encoding {
+                ArtifactEncoding::Utf8 => part.content.as_bytes().to_vec(),
+                ArtifactEncoding::Base64 => unbase64(&part.content),
+            };
+            assert_eq!(
+                decoded.len() as u64,
+                part.next - part.offset,
+                "content is exactly the bytes from offset to next"
+            );
+            assert!(
+                part.next - part.offset <= limit.max(4),
+                "the chunk stays bounded"
+            );
+            bytes.extend(decoded);
+            encodings.push(part.encoding);
+            if part.eof {
+                return (bytes, encodings);
+            }
+            assert!(part.next > offset, "every read makes progress");
+            offset = part.next;
+        }
+    }
+
+    #[test]
+    fn text_artifacts_that_are_not_utf8_are_served_as_their_bytes() {
+        let mut latin1 = Vec::new();
+        for _ in 0..50 {
+            latin1.extend_from_slice(b"ok \xff\xfe latin1 caf\xe9 ");
+        }
+        let cases: Vec<Vec<u8>> = vec![
+            latin1,
+            "aé€😀 plain".as_bytes().to_vec(),
+            b"truncated \xe2\x82".to_vec(),
+            b"\x80\x80\x80\x80\x80\x80 stray continuation bytes".to_vec(),
+            b"\xc3".to_vec(),
+            [
+                b"mixed ".as_slice(),
+                "é".as_bytes(),
+                b"\xa9\xa9 and ",
+                "€".as_bytes(),
+            ]
+            .concat(),
+        ];
+        for content in cases {
+            for kind in [ArtifactKind::Log, ArtifactKind::Diff, ArtifactKind::Text] {
+                let artifact = ArtifactRecord::new(kind, None, content.clone());
+                for limit in [1, 2, 3, 5, 7, 64, 1_048_576] {
+                    let (bytes, encodings) = read_whole(&artifact, limit);
+                    assert_eq!(bytes, content, "limit {limit}");
+                    assert_eq!(
+                        crate::hash::digest(&bytes),
+                        artifact.descriptor.digest.clone().unwrap(),
+                        "the joined chunks have the descriptor's digest"
+                    );
+                    if std::str::from_utf8(&content).is_ok() {
+                        assert!(encodings.iter().all(|e| *e == ArtifactEncoding::Utf8));
+                    }
+                }
+            }
+        }
+        let latin1 = ArtifactRecord::new(ArtifactKind::Log, None, b"caf\xe9".to_vec());
+        let whole = chunk(&latin1, 0, 100).unwrap();
+        assert_eq!(
+            (
+                whole.encoding,
+                whole.content.as_str(),
+                whole.next,
+                whole.eof
+            ),
+            (ArtifactEncoding::Base64, "Y2Fm6Q==", 4, true)
+        );
+        let valid_part = chunk(&latin1, 0, 3).unwrap();
+        assert_eq!(
+            (valid_part.encoding, valid_part.content.as_str()),
+            (ArtifactEncoding::Utf8, "caf"),
+            "a chunk whose bytes are valid UTF-8 stays utf8"
+        );
+        let mid_character = chunk(
+            &ArtifactRecord::new(ArtifactKind::Text, None, "é".as_bytes().to_vec()),
+            1,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            (mid_character.encoding, mid_character.content.as_str()),
+            (ArtifactEncoding::Base64, "qQ=="),
+            "an offset inside a character returns that byte, not U+FFFD"
+        );
+        let continuation = ArtifactRecord::new(ArtifactKind::Log, None, vec![0x80; 100_000]);
+        let one = chunk(&continuation, 0, 1).unwrap();
+        assert_eq!(
+            (one.encoding, one.next),
+            (ArtifactEncoding::Base64, 1),
+            "the search for a whole character never runs past the limit's neighbourhood"
         );
     }
 }

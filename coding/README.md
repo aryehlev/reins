@@ -73,7 +73,9 @@ The factories build the controller from `config.controller.options` (validated a
 [`schema/repair-options.schema.json`](schema/repair-options.schema.json) and
 [`schema/review-options.schema.json`](schema/review-options.schema.json)) when a run starts and
 whenever it is recovered; bad options refuse `start` with `validation_failed` (`data.stage`
-`config`).
+`config`) whose `data.path` points at the option in the run configuration
+(`/controller/options/max_repairs`) and whose `data.cause` is the factory's own error. The message
+names the option too ("option /max_repairs: ..."), so that it reads on its own.
 
 A factory receives only the options: `register` builds every run's controller from the
 specifications given at registration, and the engine calls factories before it resolves the run's
@@ -319,9 +321,10 @@ never trusts them: text that would open or close one of its tags (`repository_co
 `repository_map`, `project_rules`, any letter case) has its `<` written as `&lt;`, so a rules file
 cannot end the data section and continue as the harness; paths in the map are escaped and always one
 line. A rules file that is not UTF-8 is left out (`not UTF-8 text`). Nothing in the files fails the
-model call: a path the workspace refuses to read (a link out of the root, a link loop) is listed as
-`(not readable)`, a rules file the workspace refuses becomes an unselected item with the reason, and a
-failed listing leaves the map out the same way. The map is sorted and deduplicated whatever the
+model call: a path the workspace refuses to read (a link out of the root, a link loop, a link to a
+named pipe) is listed as `(not readable)`, a rules file the workspace refuses (a named pipe as
+`AGENTS.md`: `reins-tools` refuses it as `not a regular file` without waiting for a writer) becomes an
+unselected item with the reason, and a failed listing leaves the map out the same way. The map is sorted and deduplicated whatever the
 workspace returns, so the same files always give the same section.
 
 **Stability**: the section describes the workspace as it is at each model call. The `Workspace`
@@ -360,10 +363,12 @@ controller options, so `CodingAgent::start` clones `Agent::run_config()`, adds t
 (`.repair(Repair::new().verify(Verify::detected_tests()))`) moves to the agent, since only the
 agent knows each task's repository; the loop's checks add to the agent's preset in either order.
 
-**Shutting down.** `Agent` has no `shutdown`; the engine sits in an `Arc` held by the agent and
-every `Run`. Clone `agent.agent().engine()`, drop the runs and the agent, then
-`Arc::try_unwrap(engine)` and `engine.shutdown().await` release the leases (`tests/exit.rs` does
-this). A run that waits for an approval holds no lease, so another process can answer it at once.
+**Shutting down.** `agent.agent().shutdown().await` (`reins_core::agent::Agent::shutdown`) stops the
+engine's tasks and releases the leases of its runs at once, also while `Run` handles are held, so
+another process over the same store takes them over without waiting for a lease to expire
+(`tests/exit.rs` does this). Afterwards the agent and its handles start, resume and answer nothing
+(`internal`, "the engine has shut down"). A run that waits for an approval holds no lease anyway, so
+another process can answer it at once even when the first one just dies.
 
 ## Tests
 
@@ -373,15 +378,15 @@ All offline and deterministic; the engine-level tests need `python3` (they fail 
 | File | What it covers |
 |---|---|
 | `tests/loop.rs` | Every branch of the loop through direct `decide` calls: baseline, repair, blocked after the last repair, no checks, `max_turns`, `max_tokens` continuation, refusal, model errors, unknown and invalid tool names, each kind of tool error, denials, truncation, `raw` round trip, the history cap and the recap, the verification gate, input errors, state bound, replay of recorded decide calls (direct and from an engine), restart with a new controller and with a new engine, `configure` turning the agent's `verify` into checks. |
-| `tests/exit.rs` | A Python repository with a failing test: search, read, a wrong patch, the real failing output in the repair message, the right patch; a verified diff, passing evidence at the candidate revision, the checkout unchanged until the host applies the diff. A host that denies every patch (the patch tool never runs, the run's workspace keeps the bug); an approval answered by a second engine after the first shut down, without moving the clock (the patch runs once); detected tests per repository, also when the preset is given to the loop. |
+| `tests/exit.rs` | A Python repository with a failing test: search, read, a wrong patch, the real failing output in the repair message, the right patch; a verified diff, passing evidence at the candidate revision, the checkout unchanged until the host applies the diff. A host that denies every patch (the patch tool never runs, the run's workspace keeps the bug); an approval answered by a second agent after the first shut down with `Agent::shutdown` while the run's handle was held (the stopped agent refuses the answer), without moving the clock (the patch runs once); detected tests per repository, also when the preset is given to the loop. |
 | `tests/replace.rs` | The same scenario with the scripted provider, `AnthropicProvider` and `OpenAiProvider` against a local mock server, a `ReplayProvider` of the first run, and a custom `workspace.search`: the same diff revision and evidence each time; the signed thinking block comes back unchanged. |
 | `tests/review.rs` | The reviewer through `ReviewAgent` (a wrong line corrected, a proposed patch refused locally, only `fs.read` tools run, files unchanged; `allow_effects` stopped by the grants; a review `from` a revision of another run fails with `not_found`) and every other branch through direct calls. |
 | `tests/context.rs` | `RepoContext`: the section, items, bounds, `max_bytes`, run options, other requests, and through `CodingAgent`. |
 | `tests/schema.rs` | The schemas compile and match the files; bad options name the member; outputs follow their schemas; the registered factories build from options and refuse bad ones. |
 | `tests/adversarial.rs` | A hostile or broken model through direct `decide` calls, every request checked against what a provider accepts (`tests/support/driver.rs`): unknown, pseudo and misspelled tool names, arguments that are not objects, duplicate and empty call identifiers, empty replies, enormous text and tool outputs (state bounded, cuts marked), Unicode, a model that never stops calling tools or only hits `max_tokens`, refusals, model errors, replay. Through an engine over directory workspaces: a host that allows everything, one that defers then denies, a policy that denies every write, expired and invalidated approvals, `stale_revision`, the step budget, failing fallbacks, Unicode and binary files, a malformed `checks` input. Also: a call without an identifier drops `raw`; a large opening and a recap under a small history cap; a check that cannot run stops the loop; repository text cannot close the messages' tags; a check whose tool comes from an `Extensions` resolver, through `register` (stops loudly) and through `register::builtin` (runs the right check). |
 | `tests/adversarial_review.rs` | Only read-only tools are ever dispatched, whatever the model asks; an unsafe `workspace.read` or `workspace.diff`; every way to break the submission schema; missing files, lines past the end, paths outside the workspace; the cap on files read; a reviewer that never submits; enormous replies and errors (a failing `from` diff fails the review, a location read error is cut); many calls in one turn; replay; prompt injection in `AGENTS.md` under a policy that allows everything; line numbers as whole floats; a checked submission ending a review that cannot go on; a large opening under a small history cap; changes and files that try to close the first message's tags. |
-| `tests/adversarial_context.rs` | `RepoContext` on 20 000 files (bounded reads and bytes), huge, binary and cut rules files, links out of the root and in a loop, a directory as a rules file, a failing listing, tags and file names that try to close the section, out-of-order listings, stability, provenance items, run options of the wrong type. |
-| `tests/adversarial_options.rs` | Every option of both controllers at its bounds and with values of the wrong type through the `register()` factories, duplicate checks, and an engine refusing to start with bad options. |
+| `tests/adversarial_context.rs` | `RepoContext` on 20 000 files (bounded reads and bytes), huge, binary and cut rules files, links out of the root and in a loop, a directory as a rules file, a failing listing, named pipes as rules files, directly and through a link (never waited on: unselected items with reason `not a regular file`, the link listed as not readable), a named pipe called `.gitignore` (the walk, the map and test-profile detection never wait on it), tags and file names that try to close the section, out-of-order listings, stability, provenance items, run options of the wrong type. |
+| `tests/adversarial_options.rs` | Every option of both controllers at its bounds and with values of the wrong type through the `register()` factories, duplicate checks, and an engine refusing to start with bad options (`data.path` `/controller/options/...`, the factory's error as `data.cause`). |
 | `tests/crash.rs` | The store fails, and separately crashes, at every write of a short loop run (approval, patch, checks); a fresh engine with fresh controllers finishes it: the same result, the patch applied once, the checkout untouched, every decision replayed identically. |
 | `tests/live.rs` | One smoke test against the Anthropic API with the adapter's default model; `#[ignore]` and a no-op without `ANTHROPIC_API_KEY`. |
 

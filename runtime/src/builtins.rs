@@ -1,0 +1,174 @@
+//! What the runtime registers on its engine: the store, directory workspaces, the repository
+//! tools, the model adapters, the reference and coding controllers, the repository context
+//! builder and the isolation levels of this machine.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use reins_core::reference::{OnePass, Repair};
+use reins_core::store::{MemoryStore, Store};
+use reins_core::workspace::{MemoryWorkspaces, WorkspaceProvider};
+use reins_core::{Engine, EngineBuilder};
+use reins_models::{ReplayProvider, Router};
+use reins_tools::{CheckTool, DirWorkspaces, Executor, StoreArtifacts, Toolbox};
+
+use crate::resolver::Builtin;
+use crate::settings::{Settings, StoreSetting};
+use crate::RuntimeError;
+
+/// The name of the repository context builder (`config.context.builder`).
+pub const REPO_CONTEXT: &str = "coding.repo";
+
+/// The workspace state directory of one runtime: the configured one, or a private temporary
+/// directory that is removed when the runtime stops.
+#[derive(Debug)]
+pub(crate) struct StateDir {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl StateDir {
+    pub(crate) fn new(configured: Option<&Path>) -> Result<Self, RuntimeError> {
+        if let Some(path) = configured {
+            std::fs::create_dir_all(path).map_err(|error| {
+                RuntimeError::Setup(format!(
+                    "the state directory {} cannot be created: {error}",
+                    path.display()
+                ))
+            })?;
+            return Ok(Self {
+                path: path.to_owned(),
+                temporary: false,
+            });
+        }
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos())
+            .unwrap_or_default();
+        let path = std::env::temp_dir().join(format!(
+            "reins-runtime-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).map_err(|error| {
+            RuntimeError::Setup(format!(
+                "a temporary state directory cannot be created at {}: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            path,
+            temporary: true,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+/// Open the store the settings name.
+pub(crate) async fn open_store(setting: &StoreSetting) -> Result<Arc<dyn Store>, RuntimeError> {
+    match setting {
+        StoreSetting::Memory => Ok(Arc::new(MemoryStore::new())),
+        StoreSetting::Sqlite(path) => reins_sqlite::SqliteStore::open(path.clone())
+            .await
+            .map(|store| Arc::new(store) as Arc<dyn Store>)
+            .map_err(|error| {
+                let reason = error
+                    .data_member("reason")
+                    .and_then(|reason| reason.as_str())
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default();
+                RuntimeError::Setup(format!(
+                    "the store sqlite:{} cannot be opened: {}{reason}",
+                    path.display(),
+                    error.message
+                ))
+            }),
+    }
+}
+
+/// The engine builder with every built-in registered, and what the resolver needs to know about
+/// them.
+pub(crate) async fn engine_builder(
+    settings: &Settings,
+    store: Arc<dyn Store>,
+    state: &StateDir,
+) -> Result<(EngineBuilder, Builtin), RuntimeError> {
+    let executor = Arc::new(Executor::new());
+    let isolation = executor.available().await;
+    let workspaces = DirWorkspaces::builder(state.path().join("workspaces"))
+        .executor(executor.clone())
+        .fallback(Arc::new(MemoryWorkspaces::new()))
+        .build()
+        .map_err(|error| {
+            RuntimeError::Setup(format!(
+                "the workspace state directory cannot be prepared: {error}"
+            ))
+        })?;
+    let mut toolbox = Toolbox::new(executor.clone())
+        .artifacts(StoreArtifacts::new(store.clone()))
+        .exec_rules(settings.tools.exec.clone());
+    if let Some(checks) = &settings.tools.checks {
+        let checks = CheckTool::from_options(executor.clone(), checks)
+            .map_err(|error| RuntimeError::Setup(format!("tools.checks: {}", error.message)))?;
+        toolbox = toolbox.checks(checks);
+    }
+    let mut builtin = Builtin::default();
+    let mut builder = Engine::builder()
+        .store(store)
+        .workspaces(Arc::new(workspaces) as Arc<dyn WorkspaceProvider>)
+        .isolation(&isolation)
+        .controller("one-pass", Arc::new(OnePass))
+        .controller("repair", Arc::new(Repair))
+        .context_builder(REPO_CONTEXT, Arc::new(reins_coding::RepoContext::new()));
+    if let Some(lease_ms) = settings.lease_ms {
+        builder = builder.lease_ms(lease_ms);
+    }
+    for tool in toolbox.tools() {
+        let spec = tool.spec();
+        builtin.tools.insert(spec.name.as_str().to_owned(), spec);
+        builder = builder.tool(tool);
+    }
+    let router = Router::builtin();
+    for name in router.providers().keys() {
+        builtin.providers.insert(name.clone());
+        builtin.live.insert(name.clone());
+    }
+    builder = router.register(builder);
+    for (name, replay) in &settings.models.replay {
+        let mut provider = ReplayProvider::from_file(&replay.file).map_err(|error| {
+            RuntimeError::Setup(format!(
+                "models.replay.{name}: {}: {error}",
+                replay.file.display()
+            ))
+        })?;
+        if replay.sequential {
+            provider = provider.sequential();
+        }
+        if !builtin.providers.insert(name.clone()) {
+            return Err(RuntimeError::Setup(format!(
+                "models.replay.{name}: the provider {name} is built in"
+            )));
+        }
+        builder = builder.model_provider(name, Arc::new(provider));
+    }
+    Ok((builder, builtin))
+}

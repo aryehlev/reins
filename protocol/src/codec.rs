@@ -12,6 +12,12 @@
 //! [`decode`] runs stages 2 and 3 on one line. What comes out is a [`Frame`], which is then
 //! validated against its schema and turned into a typed message with [`Frame::decode`].
 //!
+//! A line whose strings hold an unpaired surrogate escape such as `"\ud83d"` is a JSON text, so
+//! it is not malformed, but it holds no valid string (section 2.6). [`parse_line`] cannot build
+//! an object from it and reports it as not a JSON text; [`decode`] reads it anyway, with U+FFFD in
+//! place of each unpaired escape, so that the message can be answered: its [`Frame`] carries the
+//! defect, and [`Frame::validate`] reports it at step 7 as `invalid_message` with `data.path`.
+//!
 //! When a stage fails the result is a [`Rejection`]: the structured error together with what
 //! the specification says to do about it, which depends on the class of the message. A request
 //! is answered with an error reply; a reply fails the request it belongs to; a line that is not
@@ -236,6 +242,10 @@ pub fn parse_text(text: &str) -> Result<Map<String, Value>, LineError> {
 /// A line is refused when it is longer than [`MAX_LINE_BYTES`], starts with a byte order mark,
 /// is not UTF-8, holds a raw line feed or carriage return, is not a JSON text, is not a JSON
 /// object, or holds an object with two members of the same name.
+///
+/// A string with an unpaired surrogate escape cannot be read into an object either, and is
+/// reported as [`LineError::NotJson`] here. Such a line is not malformed (section 2.6): a
+/// receiver of messages uses [`decode`], which answers it at step 7 instead.
 pub fn parse_line(line: &[u8]) -> Result<Option<Map<String, Value>>, LineError> {
     let (content, length) = match line.strip_suffix(b"\n") {
         Some(content) => (content, line.len()),
@@ -390,6 +400,9 @@ pub struct Frame {
     op: Option<&'static str>,
     id: Option<MessageId>,
     message: Value,
+    /// Why the message fails step 7 whatever its schema says: a string with an unpaired
+    /// surrogate escape.
+    defect: Option<ErrorObject>,
 }
 
 impl Frame {
@@ -415,8 +428,20 @@ impl Frame {
     }
 
     /// The message: a JSON object.
+    ///
+    /// When the line held an unpaired surrogate escape, the message holds U+FFFD in its place
+    /// and [`defect`](Frame::defect) says so: act on the message only after
+    /// [`validate`](Frame::validate) or [`decode`](Frame::decode) accepted it.
     pub fn message(&self) -> &Value {
         &self.message
+    }
+
+    /// The `invalid_message` error of a message that cannot be accepted whatever its schema
+    /// says, because a string in it holds an unpaired surrogate escape (section 2.6). `data.path`
+    /// points at the string, or at the object when the escape is in a member name.
+    /// [`validate`](Frame::validate) reports it at step 7.
+    pub fn defect(&self) -> Option<&ErrorObject> {
+        self.defect.as_ref()
     }
 
     /// The message: a JSON object.
@@ -463,8 +488,11 @@ impl Frame {
     }
 
     /// Step 7: validate the message against a schema definition. A violation is
-    /// `invalid_message` with `data.path`.
+    /// `invalid_message` with `data.path`, and so is a [`defect`](Frame::defect).
     pub fn validate(&self, definition: Definition) -> Result<(), Rejection> {
+        if let Some(defect) = &self.defect {
+            return Err(self.reject(defect.clone()));
+        }
         definition
             .validate(&self.message)
             .map_err(|issues| self.reject(schema::invalid_message(&issues)))
@@ -617,18 +645,264 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
         op,
         id,
         message: Value::Object(message),
+        defect: None,
     })
 }
 
 /// Steps 1 to 4 of section 2.7 on one line: [`parse_line`], then [`classify`].
 ///
 /// `Ok(None)` is a line that is empty or holds only JSON whitespace, which a receiver ignores.
+///
+/// A line that is a JSON object except that a string holds an unpaired surrogate escape is
+/// read with U+FFFD in place of each such escape and classified as usual, so that it can be
+/// answered. The [`Frame`] carries the defect ([`Frame::defect`]) and fails step 7. When the
+/// escape is in the `id` itself, the `id` cannot be read: a fault of the connection (step 2).
 pub fn decode(line: &[u8], receiver: Receiver) -> Result<Option<Frame>, Rejection> {
     match parse_line(line) {
         Ok(Some(message)) => classify(message, receiver).map(Some),
         Ok(None) => Ok(None),
+        Err(error @ LineError::NotJson { .. }) => match read_unpaired(line) {
+            Some((message, unpaired)) => {
+                if unpaired.pointer == "/id" && !unpaired.in_name {
+                    return Err(Rejection {
+                        error: ErrorObject::invalid_message(
+                            format!(
+                                "the member `id` holds the unpaired surrogate escape {}, so it cannot be read",
+                                unpaired.escape
+                            ),
+                            Some("/id"),
+                        ),
+                        disposition: Disposition::ConnectionFault,
+                    });
+                }
+                let mut frame = classify(message, receiver)?;
+                frame.defect = Some(unpaired.error());
+                Ok(Some(frame))
+            }
+            None => Err(Rejection::connection_fault(&error)),
+        },
         Err(error) => Err(Rejection::connection_fault(&error)),
     }
+}
+
+/// The first unpaired surrogate escape of a JSON text.
+#[derive(Debug, PartialEq, Eq)]
+struct Unpaired {
+    /// JSON Pointer of the string that holds it; of the object, when the string is a member
+    /// name.
+    pointer: String,
+    /// Whether the string is a member name.
+    in_name: bool,
+    /// The escape as written, such as `\ud83d`.
+    escape: String,
+}
+
+impl Unpaired {
+    fn error(&self) -> ErrorObject {
+        let place = if self.pointer.is_empty() {
+            "the message".to_owned()
+        } else {
+            format!("{:?}", self.pointer)
+        };
+        let what = if self.in_name {
+            format!("a member name of the object at {place}")
+        } else {
+            format!("the string at {place}")
+        };
+        ErrorObject::invalid_message(
+            format!(
+                "{what} holds the unpaired surrogate escape {}; a string is a sequence of Unicode scalar values (section 2.6)",
+                self.escape
+            ),
+            Some(&self.pointer),
+        )
+    }
+}
+
+/// Read a line that [`parse_line`] refused as not a JSON text, in case the only fault is an
+/// unpaired surrogate escape: the object, with U+FFFD in place of every unpaired escape, and
+/// where the first one is.
+fn read_unpaired(line: &[u8]) -> Option<(Map<String, Value>, Unpaired)> {
+    let content = line.strip_suffix(b"\n").unwrap_or(line);
+    let content = content.strip_suffix(b"\r").unwrap_or(content);
+    let text = std::str::from_utf8(content).ok()?;
+    let (unpaired, offsets) = find_unpaired(text)?;
+    let mut replaced = String::with_capacity(text.len());
+    let mut copied = 0;
+    for offset in offsets {
+        replaced.push_str(&text[copied..offset]);
+        replaced.push_str("\\ufffd");
+        copied = offset + 6;
+    }
+    replaced.push_str(&text[copied..]);
+    let message = parse_text(&replaced).ok()?;
+    Some((message, unpaired))
+}
+
+/// Where a JSON text is while [`find_unpaired`] scans it.
+enum Container {
+    /// An object, with the name of its last member and whether a name comes next.
+    Object {
+        name: Option<String>,
+        expects_name: bool,
+    },
+    /// An array, with the index of its current element.
+    Array { index: usize },
+}
+
+/// Find the unpaired surrogate escapes in the strings of a JSON text: the first one, and the
+/// byte offsets of all of them. `None` when there is none, or when the text is not JSON enough
+/// to tell (the parser reports such a text).
+fn find_unpaired(text: &str) -> Option<(Unpaired, Vec<usize>)> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Container> = Vec::new();
+    let mut first = None;
+    let mut offsets = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'{' => stack.push(Container::Object {
+                name: None,
+                expects_name: true,
+            }),
+            b'[' => stack.push(Container::Array { index: 0 }),
+            b'}' | b']' => {
+                stack.pop()?;
+            }
+            b',' => match stack.last_mut() {
+                Some(Container::Object { expects_name, .. }) => *expects_name = true,
+                Some(Container::Array { index }) => *index += 1,
+                None => return None,
+            },
+            b':' => match stack.last_mut() {
+                Some(Container::Object { expects_name, .. }) => *expects_name = false,
+                _ => return None,
+            },
+            b'"' => {
+                let (end, decoded, unpaired) = read_string(text, at)?;
+                let in_name = matches!(
+                    stack.last(),
+                    Some(Container::Object {
+                        expects_name: true,
+                        ..
+                    })
+                );
+                if let (None, Some(&offset)) = (&first, unpaired.first()) {
+                    first = Some(Unpaired {
+                        pointer: pointer(&stack, in_name),
+                        in_name,
+                        escape: text[offset..offset + 6].to_owned(),
+                    });
+                }
+                offsets.extend(unpaired);
+                if in_name {
+                    if let Some(Container::Object { name, .. }) = stack.last_mut() {
+                        *name = Some(decoded);
+                    }
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    first.map(|first| (first, offsets))
+}
+
+/// The JSON Pointer of the value the scan is in: of the containing object for a member name.
+fn pointer(stack: &[Container], in_name: bool) -> String {
+    let mut pointer = String::new();
+    let levels = if in_name {
+        stack.len().saturating_sub(1)
+    } else {
+        stack.len()
+    };
+    for container in &stack[..levels] {
+        pointer.push('/');
+        match container {
+            Container::Object { name, .. } => pointer.push_str(
+                &name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .replace('~', "~0")
+                    .replace('/', "~1"),
+            ),
+            Container::Array { index } => pointer.push_str(&index.to_string()),
+        }
+    }
+    pointer
+}
+
+/// Read the string that starts with the quotation mark at `start`: the offset after it, its
+/// content (U+FFFD for an unpaired escape), and the offsets of its unpaired escapes.
+fn read_string(text: &str, start: usize) -> Option<(usize, String, Vec<usize>)> {
+    let bytes = text.as_bytes();
+    let mut content = String::new();
+    let mut unpaired = Vec::new();
+    let mut at = start + 1;
+    let mut run = at;
+    loop {
+        match *bytes.get(at)? {
+            b'"' => {
+                content.push_str(&text[run..at]);
+                return Some((at + 1, content, unpaired));
+            }
+            b'\\' => {
+                content.push_str(&text[run..at]);
+                let simple = match *bytes.get(at + 1)? {
+                    b'"' => Some('"'),
+                    b'\\' => Some('\\'),
+                    b'/' => Some('/'),
+                    b'b' => Some('\u{8}'),
+                    b'f' => Some('\u{c}'),
+                    b'n' => Some('\n'),
+                    b'r' => Some('\r'),
+                    b't' => Some('\t'),
+                    b'u' => None,
+                    _ => return None,
+                };
+                if let Some(character) = simple {
+                    content.push(character);
+                    at += 2;
+                } else {
+                    let unit = hex_unit(bytes.get(at + 2..at + 6)?)?;
+                    let low = if bytes.get(at + 6..at + 8) == Some(&b"\\u"[..]) {
+                        bytes.get(at + 8..at + 12).and_then(hex_unit)
+                    } else {
+                        None
+                    };
+                    match (unit, low) {
+                        (0xD800..=0xDBFF, Some(low @ 0xDC00..=0xDFFF)) => {
+                            let scalar = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                            content.push(char::from_u32(scalar)?);
+                            at += 12;
+                        }
+                        (0xD800..=0xDFFF, _) => {
+                            unpaired.push(at);
+                            content.push('\u{fffd}');
+                            at += 6;
+                        }
+                        _ => {
+                            content.push(char::from_u32(unit)?);
+                            at += 6;
+                        }
+                    }
+                }
+                run = at;
+            }
+            _ => at += 1,
+        }
+    }
+}
+
+/// The value of four hexadecimal digits.
+fn hex_unit(digits: &[u8]) -> Option<u32> {
+    let digits = std::str::from_utf8(digits).ok()?;
+    if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
 }
 
 /// Splits a byte stream into lines on the byte 0x0A and on nothing else.
@@ -872,6 +1146,113 @@ mod tests {
             Receiver::Host,
         );
         assert_eq!(notification.unwrap_err().disposition, Disposition::Discard);
+    }
+
+    #[test]
+    fn an_unpaired_surrogate_fails_its_message_at_step_7_not_the_connection() {
+        // A request: answered with `invalid_message` at the string, after steps 2 to 4.
+        let line =
+            br#"{"v":1,"id":"g1","op":"signal","params":{"run":"r","input":{"text":"abc\ud83d"}}}"#;
+        let frame = decode(line, Receiver::RuntimeFromHost).unwrap().unwrap();
+        assert_eq!(frame.class(), MessageClass::Request);
+        assert_eq!(frame.op(), Some("signal"));
+        assert_eq!(frame.message()["params"]["input"]["text"], "abc\u{fffd}");
+        let defect = frame.defect().unwrap();
+        assert_eq!(defect.code, ErrorCode::InvalidMessage);
+        assert_eq!(defect.data.as_ref().unwrap()["path"], "/params/input/text");
+        assert!(defect.message.contains("\\ud83d"), "{}", defect.message);
+        let rejection = frame
+            .validate(Definition::host_request("signal").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            rejection.disposition,
+            Disposition::Reply("g1".parse().unwrap())
+        );
+        assert_eq!(rejection.error, *defect);
+
+        // A reply of a worker: fails only its request.
+        let line = br#"{"v":1,"id":"call_1","value":{"name":"caf\udce9","list":["ok","\udce9x"]}}"#;
+        let frame = decode(line, Receiver::RuntimeFromWorker).unwrap().unwrap();
+        assert_eq!(frame.class(), MessageClass::Reply);
+        assert_eq!(
+            frame.defect().unwrap().data.as_ref().unwrap()["path"],
+            "/value/name"
+        );
+        let rejection = frame.validate(Definition::INVOKE_REPLY).unwrap_err();
+        assert_eq!(
+            rejection.disposition,
+            Disposition::FailRequest("call_1".parse().unwrap())
+        );
+
+        // Later strings, array elements, member names and pointer escapes.
+        let cases = [
+            (
+                r#"{"v":1,"id":"a","value":["x","y\udfff"]}"#,
+                "/value/1",
+                false,
+            ),
+            (
+                r#"{"v":1,"id":"a","value":{"a/b~c":[0,{"k":"\ud800\ud800"}]}}"#,
+                "/value/a~1b~0c/1/k",
+                false,
+            ),
+            (r#"{"v":1,"id":"a","value":{"n\ud800":1}}"#, "/value", true),
+            (r#"{"v":1,"id":"a","x\udc00":1}"#, "", true),
+            (
+                r#"{"v":1,"id":"a","value":"\u00e9\ud83d\ude00\\ud800 \ud800"}"#,
+                "/value",
+                false,
+            ),
+        ];
+        for (text, path, in_name) in cases {
+            let frame = decode(text.as_bytes(), Receiver::RuntimeFromWorker)
+                .unwrap_or_else(|rejection| panic!("{text}: {rejection}"))
+                .unwrap();
+            let defect = frame.defect().unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(defect.data.as_ref().unwrap()["path"], path, "{text}");
+            assert_eq!(defect.message.contains("member name"), in_name, "{text}");
+        }
+        // Pairs, escaped backslashes and the escape spelled in other ways are not unpaired.
+        let paired = decode(
+            br#"{"v":1,"id":"a","value":"\ud83d\ude00 \\ud800 \u00e9"}"#,
+            Receiver::RuntimeFromWorker,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(paired.defect(), None);
+        assert_eq!(paired.message()["value"], "\u{1f600} \\ud800 \u{e9}");
+
+        // An unpaired escape in the `id` leaves no id to answer: step 2.
+        let rejection = decode(
+            br#"{"v":1,"id":"g\ud800","op":"result","params":{"run":"r"}}"#,
+            Receiver::RuntimeFromHost,
+        )
+        .unwrap_err();
+        assert!(rejection.is_connection_fault());
+        assert_eq!(rejection.error.data.as_ref().unwrap()["path"], "/id");
+        // Steps 2 to 4 still come first.
+        let rejection = decode(
+            br#"{"v":2,"id":"g","op":"result","params":{"run":"\ud800"}}"#,
+            Receiver::RuntimeFromHost,
+        )
+        .unwrap_err();
+        assert_eq!(rejection.error.code, ErrorCode::UnsupportedVersion);
+        // Text that is wrong in another way as well stays a fault of the connection.
+        for text in [
+            r#"{"v":1,"id":"a","value":"\ud800",}"#,
+            r#"{"v":1,"id":"a","value":"\ud800""#,
+            r#"["\ud800"]"#,
+            r#"{"v":1,"id":"a","value":"\ud800","value":1}"#,
+            r#"{"v":1,"id":"a","value":"\ud80"}"#,
+        ] {
+            let rejection = decode(text.as_bytes(), Receiver::RuntimeFromHost).unwrap_err();
+            assert!(rejection.is_connection_fault(), "{text}");
+        }
+        // parse_line and parse_text, which must build an object, still refuse the line.
+        assert!(matches!(
+            parse_line(br#"{"a":"\ud800"}"#),
+            Err(LineError::NotJson { .. })
+        ));
     }
 
     #[test]

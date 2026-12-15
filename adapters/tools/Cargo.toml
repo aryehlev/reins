@@ -32,8 +32,9 @@ sha1 = "0.10.6"
 
 [target.'cfg(unix)'.dependencies]
 # Killing a command's whole process group on timeout or cancellation (safe wrapper over kill(2);
-# the workspace forbids `unsafe`).
-rustix = { version = "1", features = ["process"] }
+# the workspace forbids `unsafe`), and opening files with `O_NONBLOCK` so that a named pipe never
+# blocks a read (`fs`: the flag's value for the platform, and fcntl(2) to clear it again).
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dev-dependencies]
 # Temporary repositories and state directories for the tests.

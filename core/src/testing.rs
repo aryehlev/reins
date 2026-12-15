@@ -9,6 +9,9 @@
 //!
 //! Without a fault the wrapper only counts writes, which tells a test how many boundaries a run
 //! has.
+//!
+//! [`store_suite`] is a conformance suite for store implementations: it checks every behaviour
+//! [`MemoryStore`](crate::store::MemoryStore) guarantees against any [`Store`].
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -18,6 +21,8 @@ use reins_protocol::ident::{EffectId, RunId};
 use serde_json::Value;
 
 use crate::store::{ArtifactRecord, Commit, EffectRecord, Store, StoreError, StoredRun};
+
+pub mod store_suite;
 
 /// How a [`FaultyStore`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

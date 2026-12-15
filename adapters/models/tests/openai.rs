@@ -173,6 +173,54 @@ async fn request_body_golden() {
     assert_eq!(output.stop, StopReason::End);
 }
 
+/// Text blocks that are empty or white space only carry nothing: they are left out before the
+/// texts of a message are joined, so they add no blank separators, an assistant turn with only
+/// calls gets `content` null, and a user turn with only tool results adds no empty user message
+/// after the tool messages.
+#[tokio::test]
+async fn blank_text_blocks_are_left_out() {
+    let server = MockServer::start(vec![MockResponse::sse(simple("Done.", "stop"))]).await;
+    let (provider, _) = mock_provider(&server);
+    let args = json!({
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "First."},
+                {"type": "text", "text": " \n "},
+                {"type": "text", "text": "Second."}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "  "},
+                {"type": "tool_use", "id": "call_a", "name": "finish", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call_a", "content": "done"},
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "\t"}
+            ]}
+        ],
+        "tools": [{"name": "finish", "description": "Finish.", "input_schema": {"type": "object"}}]
+    });
+    provider
+        .call(
+            call_with(args, Some("test-model"), None),
+            DeltaSink::discard(),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].json()["messages"],
+        json!([
+            {"role": "user", "content": "First.\n\nSecond."},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_a", "type": "function", "function": {"name": "finish", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_a", "content": "done"}
+        ])
+    );
+}
+
 #[tokio::test]
 async fn streaming_text_tool_calls_usage_and_raw_round_trip() {
     let body = sse_data(&[

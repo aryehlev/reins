@@ -1530,6 +1530,128 @@ async fn invalid_requests_and_options_are_refused_before_sending() {
     assert!(server.requests().is_empty());
 }
 
+/// The API refuses a text block whose text is empty or white space only, and a message without
+/// content (but for a final assistant prefill, which current models refuse as well). Such blocks
+/// are left out, of canonical content and of `raw.anthropic.content` alike; a message with
+/// nothing left is left out (the API joins the turns around it); a tool result with nothing left
+/// is sent without `content`, which the API makes optional.
+#[tokio::test]
+async fn empty_and_white_space_text_is_never_sent() {
+    let server = MockServer::start(vec![MockResponse::sse(simple("ok", "end_turn"))]).await;
+    let (provider, _) = mock_provider(&server);
+    let empty_output = ChatOutput {
+        text: String::new(),
+        tool_calls: Vec::new(),
+        stop: StopReason::End,
+        usage: Default::default(),
+        raw: None,
+    };
+    let args = json!({
+        "system": "  ",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "text", "text": ""},
+                {"type": "text", "text": "Fix it."},
+                {"type": "text", "text": " \n\t "}
+            ]},
+            // An empty turn, as `assistant_message` builds it for an empty output.
+            assistant_message(&empty_output).unwrap(),
+            {"role": "user", "content": "   "},
+            {"role": "user", "content": "Try again."},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "\n"},
+                {"type": "tool_use", "id": "toolu_1", "name": "exec.run", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": ""},
+                {"type": "text", "text": ""}
+            ]},
+            // Raw content as the API returned it, with an empty text block before the call.
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_2", "name": "exec.run", "input": {}}
+            ], "raw": {"anthropic": {"content": [
+                {"type": "text", "text": ""},
+                {"type": "tool_use", "id": "toolu_2", "name": "exec_run", "input": {}},
+                {"type": "text", "text": "  "}
+            ]}}},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true, "content": [
+                    {"type": "text", "text": " "},
+                    {"type": "text", "text": "exit 1"},
+                    {"type": "text", "text": ""}
+                ]},
+                {"type": "tool_result", "tool_use_id": "toolu_3", "content": [{"type": "text", "text": ""}]}
+            ]},
+            // Raw content with nothing to send, and a final empty assistant turn.
+            {"role": "assistant", "content": "", "raw": {"anthropic": {"content": []}}},
+            {"role": "user", "content": "Go on."},
+            {"role": "assistant", "content": [{"type": "text", "text": "  "}]}
+        ],
+        "tools": [{"name": "exec.run", "description": "Run.", "input_schema": {"type": "object"}}]
+    });
+    reins_protocol::schema::Definition::CHAT_REQUEST
+        .validate(&args)
+        .unwrap_or_else(|issues| panic!("{issues:?}"));
+    provider
+        .call(call(args), DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap();
+    let sent = server.requests()[0].json();
+    assert!(sent.get("system").is_none(), "{sent}");
+    assert_eq!(
+        sent["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "Fix it."}]},
+            {"role": "user", "content": "Try again."},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "exec_run", "input": {}}
+            ]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1"}]},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_2", "name": "exec_run", "input": {}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_2", "is_error": true,
+                 "content": [{"type": "text", "text": "exit 1"}]},
+                {"type": "tool_result", "tool_use_id": "toolu_3"}
+            ]},
+            {"role": "user", "content": "Go on."}
+        ])
+    );
+    // No text block anywhere in the request is empty or white space only.
+    fn blank_text(value: &Value) -> bool {
+        match value {
+            Value::Object(members) => {
+                (members.get("type") == Some(&json!("text"))
+                    && members
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_none_or(|text| text.trim().is_empty()))
+                    || members.values().any(blank_text)
+            }
+            Value::Array(items) => items.iter().any(blank_text),
+            _ => false,
+        }
+    }
+    assert!(!blank_text(&sent["messages"]), "{sent}");
+
+    // A request with nothing to send is refused before sending.
+    let server = MockServer::start(vec![]).await;
+    let (provider, _) = mock_provider(&server);
+    let args = json!({"messages": [
+        {"role": "user", "content": [{"type": "text", "text": " "}]},
+        {"role": "assistant", "content": ""}
+    ]});
+    let error = provider
+        .call(call(args), DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(error.data_member("stage"), Some(&json!("input")));
+    assert_eq!(error.data_member("path"), Some(&json!("/messages")));
+    assert!(server.requests().is_empty());
+}
+
 #[tokio::test]
 async fn prices_from_options_and_unknown_models() {
     let server = MockServer::start(vec![

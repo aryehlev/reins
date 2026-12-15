@@ -1,0 +1,437 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/protocol/v1/schema/controller.schema.json",
+  "title": "Reins protocol v1: runtime to controller contract",
+  "description": "Messages of decide(input, state, event) -> (next_state, action). The specification is protocol/README.md.",
+  "anyOf": [
+    {"$ref": "#/$defs/DecideRequest"},
+    {"$ref": "#/$defs/DecideReply"},
+    {"$ref": "common.schema.json#/$defs/ErrorReply"}
+  ],
+  "$defs": {
+    "Signal": {
+      "description": "A correction or new constraint supplied by the host.",
+      "type": "object",
+      "properties": {
+        "id": {"$ref": "common.schema.json#/$defs/SignalId"},
+        "input": {"description": "Host-defined content, verbatim."}
+      },
+      "required": ["id", "input"],
+      "additionalProperties": false
+    },
+    "StartEvent": {
+      "description": "First event of every run.",
+      "type": "object",
+      "properties": {"type": {"const": "start"}},
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "ModelEvent": {
+      "description": "Outcome of a `model` action.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model"},
+        "name": {"description": "Role named by the action.", "$ref": "common.schema.json#/$defs/Name"},
+        "value": {"description": "Complete model output."},
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["type", "name"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}]
+    },
+    "ToolEvent": {
+      "description": "Outcome of a `tool` action.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool"},
+        "name": {"description": "Tool named by the action.", "$ref": "common.schema.json#/$defs/Name"},
+        "value": {"description": "Tool output."},
+        "error": {"$ref": "common.schema.json#/$defs/Error"},
+        "evidence": {
+          "description": "Evidence the tool returned, bound by the engine.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/BoundEvidence"}
+        }
+      },
+      "required": ["type", "name"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}],
+      "dependentRequired": {"evidence": ["value"]}
+    },
+    "InputEvent": {
+      "description": "Outcome of an `input` action. Capability `input`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "input"},
+        "value": {"description": "The host's response."},
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["type"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}]
+    },
+    "CheckpointEvent": {
+      "description": "Outcome of a `checkpoint` action. Capability `checkpoint`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "checkpoint"},
+        "value": {"description": "Empty object.", "type": "object", "maxProperties": 0},
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["type"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}]
+    },
+    "SpawnedChild": {
+      "description": "A child run that was created.",
+      "type": "object",
+      "properties": {"key": {"$ref": "common.schema.json#/$defs/Name"}, "run": {"$ref": "common.schema.json#/$defs/RunId"}},
+      "required": ["key", "run"],
+      "additionalProperties": false
+    },
+    "SpawnEvent": {
+      "description": "Outcome of a `spawn` action. Capability `children`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "spawn"},
+        "value": {
+          "type": "object",
+          "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/SpawnedChild"}}},
+          "required": ["children"],
+          "additionalProperties": false
+        },
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["type"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}]
+    },
+    "ChildResult": {
+      "description": "Final result of a child run, returned to its parent.",
+      "type": "object",
+      "properties": {
+        "key": {"$ref": "common.schema.json#/$defs/Name"},
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "status": {"$ref": "common.schema.json#/$defs/TerminalStatus"},
+        "output": {"description": "Output of the child's `finish` action."},
+        "diffs": {
+          "description": "Diffs from the base revision of the child's workspace to its final revision.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/DiffRef"}
+        },
+        "evidence": {
+          "description": "Evidence of the child, with its original binding.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/BoundEvidence"}
+        },
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["key", "run", "status", "diffs", "evidence"],
+      "additionalProperties": false
+    },
+    "JoinEvent": {
+      "description": "Outcome of a `join` action. Capability `children`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "join"},
+        "value": {
+          "type": "object",
+          "properties": {"children": {"type": "array", "items": {"$ref": "#/$defs/ChildResult"}}},
+          "required": ["children"],
+          "additionalProperties": false
+        },
+        "error": {"$ref": "common.schema.json#/$defs/Error"}
+      },
+      "required": ["type"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}]
+    },
+    "FinishEvent": {
+      "description": "A `finish` action that the verification gate rejected. Capability `verify`.",
+      "type": "object",
+      "properties": {"type": {"const": "finish"}, "error": {"$ref": "common.schema.json#/$defs/Error"}},
+      "required": ["type", "error"],
+      "additionalProperties": false
+    },
+    "ControllerEvent": {
+      "description": "Event delivered to a controller. After `start`, each event mirrors the `type` (and `name`) of the action that produced it and carries exactly one of `value` or `error`.",
+      "oneOf": [
+        {"$ref": "#/$defs/StartEvent"},
+        {"$ref": "#/$defs/ModelEvent"},
+        {"$ref": "#/$defs/ToolEvent"},
+        {"$ref": "#/$defs/InputEvent"},
+        {"$ref": "#/$defs/CheckpointEvent"},
+        {"$ref": "#/$defs/SpawnEvent"},
+        {"$ref": "#/$defs/JoinEvent"},
+        {"$ref": "#/$defs/FinishEvent"}
+      ]
+    },
+    "BaseControllerEvent": {
+      "description": "Events possible when only the base capabilities are negotiated.",
+      "oneOf": [{"$ref": "#/$defs/StartEvent"}, {"$ref": "#/$defs/ModelEvent"}, {"$ref": "#/$defs/ToolEvent"}]
+    },
+    "ModelAction": {
+      "description": "Ask a model role for output.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "model"},
+        "name": {"description": "Model role from the run configuration.", "$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Request for the model adapter.", "type": "object"}
+      },
+      "required": ["type", "name", "args"],
+      "additionalProperties": false
+    },
+    "BaseToolAction": {
+      "description": "Execute a tool on the run's default workspace.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool"},
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Arguments, validated against the tool's `input_schema`.", "type": "object"}
+      },
+      "required": ["type", "name", "args"],
+      "additionalProperties": false
+    },
+    "ToolAction": {
+      "description": "Execute a tool.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "tool"},
+        "name": {"$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Arguments, validated against the tool's `input_schema`.", "type": "object"},
+        "workspace": {
+          "description": "Workspace to run on. Absent means the run's default workspace. Capability `workspaces`.",
+          "$ref": "common.schema.json#/$defs/WorkspaceId"
+        }
+      },
+      "required": ["type", "name", "args"],
+      "additionalProperties": false
+    },
+    "BaseFinishAction": {
+      "description": "Complete the run.",
+      "type": "object",
+      "properties": {"type": {"const": "finish"}, "output": {"description": "Structured output of the run. Absent means null."}},
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "FinishAction": {
+      "description": "Complete the run.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "finish"},
+        "output": {"description": "Structured output of the run. Absent means null."},
+        "workspace": {
+          "description": "Workspace that holds the candidate revision. Absent means the run's default workspace. Capability `workspaces`.",
+          "$ref": "common.schema.json#/$defs/WorkspaceId"
+        }
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "FailAction": {
+      "description": "End the run as failed. `blocked` is the conventional code for a controller that gave up.",
+      "type": "object",
+      "properties": {"type": {"const": "fail"}, "error": {"$ref": "common.schema.json#/$defs/Error"}},
+      "required": ["type", "error"],
+      "additionalProperties": false
+    },
+    "InputAction": {
+      "description": "Ask the host for information and suspend. Capability `input`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "input"},
+        "prompt": {"description": "Question for the host.", "type": "string"},
+        "schema": {"description": "Schema the response value must satisfy.", "$ref": "common.schema.json#/$defs/JsonSchema"},
+        "deadline_ms": {"description": "Milliseconds after which the request expires.", "type": "integer", "minimum": 1}
+      },
+      "required": ["type", "prompt"],
+      "additionalProperties": false
+    },
+    "CheckpointAction": {
+      "description": "Record the state as an explicit recovery point. Capability `checkpoint`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "checkpoint"},
+        "label": {"description": "Name of the recovery point, for people.", "type": "string", "maxLength": 256}
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "ChildSpec": {
+      "description": "A child run to create.",
+      "type": "object",
+      "properties": {
+        "key": {
+          "description": "Caller-chosen key, unique among the children of one `spawn`.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "controller": {
+          "description": "Controller name. Absent means the parent's controller.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "input": {"description": "Task input of the child."},
+        "budget": {
+          "description": "Limits of the child. They cannot exceed what the parent has left.",
+          "$ref": "common.schema.json#/$defs/Budget"
+        },
+        "grants": {
+          "description": "Side-effect classes of the child. They cannot exceed the parent's.",
+          "$ref": "common.schema.json#/$defs/EffectClasses"
+        }
+      },
+      "required": ["key", "input"],
+      "additionalProperties": false
+    },
+    "SpawnAction": {
+      "description": "Create child runs. Capability `children`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "spawn"},
+        "children": {
+          "description": "The child runs to create.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/ChildSpec"},
+          "minItems": 1
+        }
+      },
+      "required": ["type", "children"],
+      "additionalProperties": false
+    },
+    "JoinAction": {
+      "description": "Wait for child runs to end. Capability `children`.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "join"},
+        "runs": {
+          "description": "Children to wait for. Absent means every child that has not been joined.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/RunId"},
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": ["type"],
+      "additionalProperties": false
+    },
+    "Action": {
+      "description": "Action a controller proposes. Types beyond model, tool, finish and fail require the capability named in their description.",
+      "oneOf": [
+        {"$ref": "#/$defs/ModelAction"},
+        {"$ref": "#/$defs/ToolAction"},
+        {"$ref": "#/$defs/FinishAction"},
+        {"$ref": "#/$defs/FailAction"},
+        {"$ref": "#/$defs/InputAction"},
+        {"$ref": "#/$defs/CheckpointAction"},
+        {"$ref": "#/$defs/SpawnAction"},
+        {"$ref": "#/$defs/JoinAction"}
+      ]
+    },
+    "BaseAction": {
+      "description": "Actions permitted when only the base capabilities are negotiated.",
+      "oneOf": [
+        {"$ref": "#/$defs/ModelAction"},
+        {"$ref": "#/$defs/BaseToolAction"},
+        {"$ref": "#/$defs/BaseFinishAction"},
+        {"$ref": "#/$defs/FailAction"}
+      ]
+    },
+    "EmitItem": {
+      "description": "A custom event to publish to the host.",
+      "type": "object",
+      "properties": {"name": {"$ref": "common.schema.json#/$defs/Name"}, "data": {"description": "Free-form payload."}},
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "DecideRequest": {
+      "description": "Request for one decision: decide(input, state, event).",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "op": {"description": "May be omitted. The runtime always sends it.", "const": "decide"},
+        "id": {
+          "description": "By convention `<run>/<revision>`. It is also the effect ID of the action the reply proposes.",
+          "$ref": "common.schema.json#/$defs/MessageId"
+        },
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "controller": {
+          "description": "Which controller to run, when the receiver provides several.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "input": {"description": "Task input, verbatim, identical in every request of the run."},
+        "state": {
+          "description": "Controller state: `{}` in the first request, afterwards the `state` of the last accepted reply.",
+          "type": "object"
+        },
+        "event": {"$ref": "#/$defs/ControllerEvent"},
+        "signals": {
+          "description": "Signals accepted since the previous decision, oldest first. Capability `signal`.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/Signal"},
+          "minItems": 1
+        },
+        "budget": {"description": "Capability `budget`.", "$ref": "common.schema.json#/$defs/BudgetRemaining"}
+      },
+      "required": ["v", "id", "run", "input", "state", "event"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "DecideReply": {
+      "description": "A decision: the next state and one action.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"description": "The `id` of the request.", "$ref": "common.schema.json#/$defs/MessageId"},
+        "state": {"description": "Next controller state.", "type": "object"},
+        "action": {"$ref": "#/$defs/Action"},
+        "emit": {
+          "description": "Custom events to publish. Capability `emit`.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/EmitItem"},
+          "minItems": 1
+        }
+      },
+      "required": ["v", "id", "state", "action"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "DecideRequestBase": {
+      "description": "Request for one decision, restricted to the base capabilities.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "op": {"description": "May be omitted. The runtime always sends it.", "const": "decide"},
+        "id": {
+          "description": "By convention `<run>/<revision>`. It is also the effect ID of the action the reply proposes.",
+          "$ref": "common.schema.json#/$defs/MessageId"
+        },
+        "run": {"$ref": "common.schema.json#/$defs/RunId"},
+        "controller": {
+          "description": "Which controller to run, when the receiver provides several.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "input": {"description": "Task input, verbatim, identical in every request of the run."},
+        "state": {
+          "description": "Controller state: `{}` in the first request, afterwards the `state` of the last accepted reply.",
+          "type": "object"
+        },
+        "event": {"$ref": "#/$defs/BaseControllerEvent"}
+      },
+      "required": ["v", "id", "run", "input", "state", "event"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "DecideReplyBase": {
+      "description": "A decision, restricted to the base capabilities.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"description": "The `id` of the request.", "$ref": "common.schema.json#/$defs/MessageId"},
+        "state": {"description": "Next controller state.", "type": "object"},
+        "action": {"$ref": "#/$defs/BaseAction"}
+      },
+      "required": ["v", "id", "state", "action"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    }
+  }
+}

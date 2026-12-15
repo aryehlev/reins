@@ -146,13 +146,24 @@ pub trait Tool: Send + Sync {
 
     /// Execute. Errors are restricted as section 4.4 says: codes other than `tool_failed`,
     /// `validation_failed`, `stale_revision`, `not_found`, `cancelled`, `isolation_unavailable`,
-    /// `internal` and `x_...` reach the controller wrapped in `tool_failed`.
+    /// `internal` and `x_...` reach the controller wrapped in `tool_failed`, unless the tool
+    /// [restricts its errors](Tool::restricts_errors) itself.
     async fn invoke(
         &self,
         call: ToolCall,
         progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject>;
+
+    /// Whether the errors of [`invoke`](Tool::invoke) are already restricted. A tool that relays
+    /// another party's error replies (one a host or a worker serves) restricts those itself with
+    /// [`ErrorObject::from_tool`](reins_protocol::ErrorObject::from_tool), and can then report
+    /// what only the runtime knows, such as `unknown_outcome` when the process serving a call of
+    /// a tool that is not idempotent exited during it (section 10.3). The default, `false`: the
+    /// engine restricts every error the tool returns.
+    fn restricts_errors(&self) -> bool {
+        false
+    }
 
     /// Determine whether an interrupted call took effect. Asked only for tools that are not
     /// idempotent. The default cannot tell.

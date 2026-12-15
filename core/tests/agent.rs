@@ -5,18 +5,24 @@ mod support;
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use reins_core::agent::{Agent, AgentConfig, AgentPolicy, Task};
+use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::engine::Notification;
+use reins_core::error::errors;
 use reins_core::ids::SeqIds;
+use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
 use reins_core::reference::Repair;
 use reins_core::store::{MemoryStore, Store};
 use reins_core::time::ManualClock;
 use reins_core::tool::{ScriptedTool, ToolOutput};
-use reins_core::workspace::{MemoryWorkspaces, WorkspaceProvider};
+use reins_core::workspace::{MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
 use reins_protocol::common::{EffectClass, IsolationLevel, RunStatus};
 use reins_protocol::host::{ApprovalResponse, PendingRequest, ResolveResponse};
+use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 use support::*;
+use tokio::sync::Notify;
 
 const FAILURE: &str = "test_empty_input: expected '' but got '!'";
 
@@ -180,4 +186,153 @@ async fn an_invalid_task_input_is_rejected() {
     };
     let error = agent.start(task).await.unwrap_err();
     assert_eq!(code(&error), "validation_failed");
+}
+
+/// A model that never answers (it ends only when its call is cancelled): the run stays
+/// `running`, and its engine holds the lease.
+#[derive(Default)]
+struct Hanging {
+    called: Notify,
+}
+
+#[async_trait]
+impl ModelProvider for Hanging {
+    async fn call(
+        &self,
+        _call: ModelCall,
+        _deltas: DeltaSink,
+        cancel: CancelToken,
+    ) -> Result<ModelOutput, ErrorObject> {
+        self.called.notify_one();
+        cancel.cancelled().await;
+        Err(errors::cancelled("the model call"))
+    }
+}
+
+/// `Agent::shutdown` stops the engine and gives up the leases of its runs while `Run` handles
+/// are still held: a run that was `running` (in a model call) is resumed by another agent at
+/// once, without the clock moving. Afterwards the old handles and the agent fail instead of
+/// taking a run back, and a second shutdown does nothing.
+#[tokio::test]
+async fn shutdown_releases_the_leases_while_run_handles_are_held() {
+    let store = MemoryStore::new();
+    let workspaces = Arc::new(MemoryWorkspaces::new());
+    let clock = Arc::new(ManualClock::at_example_time());
+    let hanging = Arc::new(Hanging::default());
+    let first = Agent::new(AgentConfig {
+        models: [(
+            "coder".to_owned(),
+            hanging.clone() as Arc<dyn ModelProvider>,
+        )]
+        .into(),
+        clock: Some(clock.clone()),
+        ..config(store.clone(), workspaces.clone())
+    })
+    .unwrap();
+    let task = || Task {
+        goal: TASK.to_owned(),
+        input: json!({"max_attempts": 1}),
+        workspace: Some(shout_workspace(&all_grants())),
+    };
+    let run = first.start(task()).await.unwrap();
+    hanging.called.notified().await;
+    let second = Agent::new(AgentConfig {
+        clock: Some(clock.clone()),
+        ..config(store.clone(), workspaces.clone())
+    })
+    .unwrap();
+    // The first agent holds the lease of the running run.
+    let owned = second.engine().resume(run.id()).await.unwrap_err();
+    assert_eq!(code(&owned), "conflict");
+    assert_eq!(owned.data_member("reason"), Some(&json!("run_owned")));
+
+    first.shutdown().await;
+    // The stopped agent does not take the run back (it would hold the lease again), and it
+    // starts nothing.
+    let refused = first.engine().resume(run.id()).await.unwrap_err();
+    assert_eq!(code(&refused), "internal");
+    assert!(
+        refused.object().message.contains("shut down"),
+        "{refused:?}"
+    );
+    let refused = first.start(task()).await.unwrap_err();
+    assert!(
+        refused.object().message.contains("shut down"),
+        "{refused:?}"
+    );
+    first.shutdown().await;
+
+    // Another agent resumes the run at once: the scripted model proposes the first patch and
+    // the policy defers it.
+    second.engine().resume(run.id()).await.unwrap();
+    let taken = second.run(run.id().clone());
+    let waiting = taken.result().await.unwrap();
+    assert_eq!(waiting.status, RunStatus::AwaitingApproval, "{waiting:?}");
+    // Reading through the old handle still works: it reads the store.
+    assert_eq!(run.pending().await.unwrap().len(), 1);
+}
+
+/// Workspaces whose `open` waits until the test lets it go: a `start` held after its first
+/// checks and before its run is created.
+struct Held {
+    inner: Arc<MemoryWorkspaces>,
+    entered: Notify,
+    release: Notify,
+}
+
+#[async_trait]
+impl WorkspaceProvider for Held {
+    async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.inner.open(request).await
+    }
+}
+
+/// A `start` in progress when its agent shuts down creates the run but does not keep it: the
+/// host is told, the run is left in the store without a lease, and another agent resumes it at
+/// once.
+#[tokio::test]
+async fn a_start_in_progress_at_shutdown_leaves_its_run_to_be_resumed() {
+    let store = MemoryStore::new();
+    let workspaces = Arc::new(MemoryWorkspaces::new());
+    let clock = Arc::new(ManualClock::at_example_time());
+    let held = Arc::new(Held {
+        inner: workspaces.clone(),
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let first = Agent::new(AgentConfig {
+        workspaces: Some(held.clone() as Arc<dyn WorkspaceProvider>),
+        clock: Some(clock.clone()),
+        ..config(store.clone(), workspaces.clone())
+    })
+    .unwrap();
+    let task = Task {
+        goal: TASK.to_owned(),
+        input: json!({"max_attempts": 1}),
+        workspace: Some(shout_workspace(&all_grants())),
+    };
+    let (started, ()) = tokio::join!(first.start(task), async {
+        held.entered.notified().await;
+        first.shutdown().await;
+        held.release.notify_one();
+    });
+    let refused = started.unwrap_err();
+    assert_eq!(code(&refused), "internal");
+    assert!(
+        refused.object().message.contains("shut down"),
+        "{refused:?}"
+    );
+    let runs = store.active_runs().await.unwrap();
+    assert_eq!(runs.len(), 1, "the run was created");
+
+    let second = Agent::new(AgentConfig {
+        clock: Some(clock.clone()),
+        ..config(store.clone(), workspaces.clone())
+    })
+    .unwrap();
+    second.engine().resume(&runs[0]).await.unwrap();
+    let waiting = second.run(runs[0].clone()).result().await.unwrap();
+    assert_eq!(waiting.status, RunStatus::AwaitingApproval, "{waiting:?}");
 }

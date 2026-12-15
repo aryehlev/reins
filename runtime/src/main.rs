@@ -1,0 +1,138 @@
+//! The `reins-runtime` binary: serves one host on standard input and output.
+//!
+//! Exit status: 0 after a clean shutdown (end of input, SIGTERM, SIGINT, or `--help` and
+//! `--version`), 1 when the runtime could not be set up, 2 for bad arguments. Standard output
+//! carries protocol messages only (or the text `--help` and `--version` ask for); everything
+//! else goes to standard error, and only with `--log`, except the one line that explains a
+//! failure to start.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use reins_runtime::settings::USAGE;
+use reins_runtime::{serve_until, Invocation, RuntimeOptions, Settings};
+
+fn main() -> ExitCode {
+    // Started by a runtime to start one of its workers (`reins_runtime::launch_worker`): this
+    // process becomes the worker, or exits.
+    #[cfg(target_os = "linux")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new(reins_runtime::LAUNCH_WORKER)) {
+            let problem = reins_runtime::launch_worker(args.collect());
+            eprintln!("reins-runtime: {problem}");
+            return ExitCode::from(127);
+        }
+    }
+    // Workers run as the runtime's user. Without this, any of them could read the runtime's
+    // environment, credentials included, from /proc/<pid>/environ; a process that is not
+    // dumpable has its /proc entries readable only with CAP_SYS_PTRACE. Workers are dumpable
+    // again after exec, so this concerns the runtime alone.
+    #[cfg(target_os = "linux")]
+    let dumpable =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    let settings = match Settings::from_args(std::env::args().skip(1)) {
+        Ok(Invocation::Serve(settings)) => *settings,
+        Ok(Invocation::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Invocation::Version) => {
+            println!("reins-runtime {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(message) => {
+            eprintln!("reins-runtime: {message}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let (Err(error), true) = (dumpable, settings.log) {
+        eprintln!(
+            "reins-runtime: cannot make the process undumpable ({error}); workers may read its environment"
+        );
+    }
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("reins-runtime: cannot start the async runtime: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let result = runtime.block_on(async {
+        // The handlers are installed before anything else happens, so a signal that arrives
+        // while the runtime is being set up is not lost.
+        let shutdown = termination();
+        serve_until(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            options(settings),
+            shutdown,
+        )
+        .await
+    });
+    // Reading standard input blocks a thread that only returns with the next line; do not wait
+    // for it.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("reins-runtime: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The options of the binary. On Linux it starts its workers through itself
+/// (`/proc/self/exe`, which names this program even after its file is replaced), so that each
+/// is killed by the kernel when the runtime dies; without `/proc`, workers are started directly.
+fn options(settings: Settings) -> RuntimeOptions {
+    let options = RuntimeOptions::new(settings);
+    #[cfg(target_os = "linux")]
+    {
+        let launcher = std::path::Path::new("/proc/self/exe");
+        if launcher.exists() {
+            return options.with_worker_launcher(launcher);
+        }
+        if options.settings.log {
+            eprintln!(
+                "reins-runtime: /proc is not mounted; workers are not killed when the runtime dies"
+            );
+        }
+    }
+    options
+}
+
+/// Install the handlers of SIGTERM and SIGINT (on other platforms: Ctrl-C) and return what
+/// completes when one of them arrives.
+fn termination() -> Pin<Box<dyn Future<Output = ()> + Send>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) {
+            (Ok(mut term), Ok(mut interrupt)) => Box::pin(async move {
+                tokio::select! {
+                    _ = term.recv() => {}
+                    _ = interrupt.recv() => {}
+                }
+            }),
+            _ => Box::pin(std::future::pending()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        Box::pin(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+}
