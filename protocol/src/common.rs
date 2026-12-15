@@ -9,8 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::ident::{
-    is_extension_word, ArtifactId, CallId, CapabilityName, Digest, EffectId, Name, RevisionId, SyntaxError,
-    WorkspaceId,
+    is_extension_word, ArtifactId, CallId, CapabilityName, Digest, EffectId, Name, RevisionId,
+    SyntaxError, WorkspaceId,
 };
 use crate::serde_util::{float, int, opt_float, opt_int, present};
 
@@ -24,7 +24,10 @@ pub struct UnknownValue {
 
 impl UnknownValue {
     pub(crate) fn new(kind: &'static str, value: &str) -> Self {
-        Self { kind, value: value.chars().take(80).collect() }
+        Self {
+            kind,
+            value: value.chars().take(80).collect(),
+        }
     }
 }
 
@@ -330,7 +333,9 @@ impl Serialize for AdapterCapability {
 
 impl<'de> Deserialize<'de> for AdapterCapability {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -346,7 +351,11 @@ impl JsonSchema {
         if schema.is_object() || schema.is_boolean() {
             Ok(Self(schema))
         } else {
-            Err(SyntaxError::new("JSON Schema", "a JSON object or a boolean", &schema.to_string()))
+            Err(SyntaxError::new(
+                "JSON Schema",
+                "a JSON object or a boolean",
+                &schema.to_string(),
+            ))
         }
     }
 
@@ -412,7 +421,10 @@ pub struct ProtocolRange {
 
 impl ProtocolRange {
     /// The range this crate speaks: version 1 only.
-    pub const SUPPORTED: ProtocolRange = ProtocolRange { min: crate::PROTOCOL_VERSION, max: crate::PROTOCOL_VERSION };
+    pub const SUPPORTED: ProtocolRange = ProtocolRange {
+        min: crate::PROTOCOL_VERSION,
+        max: crate::PROTOCOL_VERSION,
+    };
 
     /// Whether `version` lies in the range.
     pub const fn contains(&self, version: u32) -> bool {
@@ -441,7 +453,10 @@ pub struct PeerInfo {
 impl PeerInfo {
     /// A name and a version.
     pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
-        Self { name: name.into(), version: version.into() }
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
     }
 }
 
@@ -459,7 +474,10 @@ pub struct NamedItem {
 impl NamedItem {
     /// An item without a description.
     pub fn new(name: Name) -> Self {
-        Self { name, description: None }
+        Self {
+            name,
+            description: None,
+        }
     }
 }
 
@@ -495,16 +513,32 @@ pub struct ModelUsage {
     #[serde(deserialize_with = "int")]
     pub output_tokens: u64,
     /// Input tokens served from a provider cache.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cache_read_tokens: Option<u64>,
     /// Input tokens written to a provider cache.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cache_write_tokens: Option<u64>,
     /// Output tokens spent on reasoning that is not part of the text.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reasoning_tokens: Option<u64>,
     /// Cost of the call in US dollars, when the adapter knows the price.
-    #[serde(default, serialize_with = "opt_float", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        serialize_with = "opt_float",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cost_usd: Option<f64>,
 }
 
@@ -522,14 +556,23 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Free-form details.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data: Option<Value>,
 }
 
 impl Evidence {
     /// An observation without summary or details.
     pub fn new(name: Name, passed: bool) -> Self {
-        Self { name, passed, summary: None, data: None }
+        Self {
+            name,
+            passed,
+            summary: None,
+            data: None,
+        }
     }
 }
 
@@ -549,7 +592,11 @@ pub struct BoundEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// Free-form details.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data: Option<Value>,
     /// The `invoke` request that produced the evidence.
     pub call: CallId,
@@ -643,7 +690,11 @@ pub struct DiffRef {
     /// Revision the diff produces.
     pub revision: RevisionId,
     /// Size of the diff text in bytes.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub bytes: Option<u64>,
     /// Digest of the diff text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -736,7 +787,9 @@ impl Serialize for WorkspaceKind {
 
 impl<'de> Deserialize<'de> for WorkspaceKind {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -790,19 +843,39 @@ pub struct Handles {
 #[serde(deny_unknown_fields)]
 pub struct Budget {
     /// Accepted decisions.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_steps: Option<u64>,
     /// Input plus output tokens over all model calls.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<u64>,
     /// Active time in milliseconds.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_elapsed_ms: Option<u64>,
     /// Reported cost of all model calls in US dollars.
-    #[serde(default, serialize_with = "opt_float", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        serialize_with = "opt_float",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_cost_usd: Option<f64>,
     /// Child runs executing at the same time.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_concurrency: Option<u64>,
 }
 
@@ -811,23 +884,42 @@ pub struct Budget {
 #[serde(deny_unknown_fields)]
 pub struct BudgetRemaining {
     /// Decisions left.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub steps: Option<u64>,
     /// Tokens left.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tokens: Option<u64>,
     /// Active milliseconds left.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub elapsed_ms: Option<u64>,
     /// US dollars left.
-    #[serde(default, serialize_with = "opt_float", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        serialize_with = "opt_float",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub cost_usd: Option<f64>,
 }
 
 impl BudgetRemaining {
     /// Whether no limit is configured, in which case the member is left out of a decide request.
     pub fn is_empty(&self) -> bool {
-        self.steps.is_none() && self.tokens.is_none() && self.elapsed_ms.is_none() && self.cost_usd.is_none()
+        self.steps.is_none()
+            && self.tokens.is_none()
+            && self.elapsed_ms.is_none()
+            && self.cost_usd.is_none()
     }
 }
 
@@ -851,20 +943,32 @@ mod tests {
     #[test]
     fn string_enums_match_the_wire() {
         assert_eq!(EffectClass::FsRead.as_str(), "fs.read");
-        assert_eq!(serde_json::to_value(EffectClass::ALL).unwrap(), json!(["fs.read", "fs.write", "exec", "net", "model"]));
-        assert_eq!("fs.write".parse::<EffectClass>().unwrap(), EffectClass::FsWrite);
+        assert_eq!(
+            serde_json::to_value(EffectClass::ALL).unwrap(),
+            json!(["fs.read", "fs.write", "exec", "net", "model"])
+        );
+        assert_eq!(
+            "fs.write".parse::<EffectClass>().unwrap(),
+            EffectClass::FsWrite
+        );
         assert!("fs.delete".parse::<EffectClass>().is_err());
         assert!(serde_json::from_value::<EffectClass>(json!("FS.READ")).is_err());
         assert!(serde_json::from_value::<EffectClass>(json!(1)).is_err());
         assert_eq!(RunStatus::AwaitingApproval.to_string(), "awaiting_approval");
-        assert_eq!(serde_json::from_value::<RunStatus>(json!("awaiting_input")).unwrap(), RunStatus::AwaitingInput);
+        assert_eq!(
+            serde_json::from_value::<RunStatus>(json!("awaiting_input")).unwrap(),
+            RunStatus::AwaitingInput
+        );
         assert_eq!(ActionType::ALL.len(), 8);
     }
 
     #[test]
     fn run_status_knows_what_is_final() {
         for status in RunStatus::ALL {
-            let is_final = matches!(status, RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled);
+            let is_final = matches!(
+                status,
+                RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+            );
             assert_eq!(status.is_final(), is_final, "{status}");
             if let Some(terminal) = status.terminal() {
                 assert_eq!(RunStatus::from(terminal), *status);
@@ -881,11 +985,31 @@ mod tests {
         assert_eq!(capability.kind, AdapterKind::Tool);
         assert_eq!(capability.name, "workspace.apply_patch");
         assert_eq!(capability.to_string(), "tool:workspace.apply_patch");
-        assert_eq!(serde_json::to_value(&capability).unwrap(), json!("tool:workspace.apply_patch"));
-        assert_eq!(AdapterCapability::model("anthropic".parse().unwrap()).to_string(), "model:anthropic");
-        assert_eq!(AdapterCapability::policy("project".parse().unwrap()).to_string(), "policy:project");
-        assert_eq!(AdapterCapability::tool("parity".parse().unwrap()).to_string(), "tool:parity");
-        for bad in ["parity", "tool:", ":parity", "plugin:parity", "tool:a b", "tool:a:b", "Tool:parity"] {
+        assert_eq!(
+            serde_json::to_value(&capability).unwrap(),
+            json!("tool:workspace.apply_patch")
+        );
+        assert_eq!(
+            AdapterCapability::model("anthropic".parse().unwrap()).to_string(),
+            "model:anthropic"
+        );
+        assert_eq!(
+            AdapterCapability::policy("project".parse().unwrap()).to_string(),
+            "policy:project"
+        );
+        assert_eq!(
+            AdapterCapability::tool("parity".parse().unwrap()).to_string(),
+            "tool:parity"
+        );
+        for bad in [
+            "parity",
+            "tool:",
+            ":parity",
+            "plugin:parity",
+            "tool:a b",
+            "tool:a:b",
+            "Tool:parity",
+        ] {
             assert!(bad.parse::<AdapterCapability>().is_err(), "{bad:?}");
         }
     }
@@ -907,22 +1031,40 @@ mod tests {
         let one = ProtocolRange { min: 1, max: 1 };
         assert_eq!(ProtocolRange::SUPPORTED, one);
         assert_eq!(one.select(&ProtocolRange { min: 1, max: 2 }), Some(1));
-        assert_eq!(ProtocolRange { min: 1, max: 3 }.select(&ProtocolRange { min: 2, max: 5 }), Some(3));
+        assert_eq!(
+            ProtocolRange { min: 1, max: 3 }.select(&ProtocolRange { min: 2, max: 5 }),
+            Some(3)
+        );
         assert_eq!(one.select(&ProtocolRange { min: 2, max: 3 }), None);
         assert_eq!(ProtocolRange { min: 2, max: 3 }.select(&one), None);
-        assert_eq!(ProtocolRange { min: 3, max: 2 }.select(&ProtocolRange { min: 1, max: 5 }), None);
+        assert_eq!(
+            ProtocolRange { min: 3, max: 2 }.select(&ProtocolRange { min: 1, max: 5 }),
+            None
+        );
         assert!(one.contains(1));
         assert!(!one.contains(2));
     }
 
     #[test]
     fn workspace_kinds() {
-        assert_eq!("local".parse::<WorkspaceKind>().unwrap(), WorkspaceKind::Local);
-        assert_eq!("disposable".parse::<WorkspaceKind>().unwrap(), WorkspaceKind::Disposable);
-        assert_eq!("x_remote".parse::<WorkspaceKind>().unwrap(), WorkspaceKind::Other("x_remote".to_owned()));
+        assert_eq!(
+            "local".parse::<WorkspaceKind>().unwrap(),
+            WorkspaceKind::Local
+        );
+        assert_eq!(
+            "disposable".parse::<WorkspaceKind>().unwrap(),
+            WorkspaceKind::Disposable
+        );
+        assert_eq!(
+            "x_remote".parse::<WorkspaceKind>().unwrap(),
+            WorkspaceKind::Other("x_remote".to_owned())
+        );
         assert!("container".parse::<WorkspaceKind>().is_err());
         assert!("x_".parse::<WorkspaceKind>().is_err());
-        assert_eq!(serde_json::to_value(WorkspaceKind::Other("x_remote".to_owned())).unwrap(), json!("x_remote"));
+        assert_eq!(
+            serde_json::to_value(WorkspaceKind::Other("x_remote".to_owned())).unwrap(),
+            json!("x_remote")
+        );
     }
 
     #[test]
@@ -939,7 +1081,10 @@ mod tests {
         let evidence: Evidence = serde_json::from_value(text.clone()).unwrap();
         assert_eq!(evidence.data, Some(Value::Null));
         assert_eq!(serde_json::to_value(&evidence).unwrap(), text);
-        assert_eq!(serde_json::to_value(Evidence::new("tests".parse().unwrap(), false)).unwrap(), json!({"name": "tests", "passed": false}));
+        assert_eq!(
+            serde_json::to_value(Evidence::new("tests".parse().unwrap(), false)).unwrap(),
+            json!({"name": "tests", "passed": false})
+        );
         // A tool cannot bind evidence itself.
         let forged = json!({"name": "tests", "passed": true, "revision": "rev_9"});
         assert!(serde_json::from_value::<Evidence>(forged).is_err());
@@ -948,7 +1093,19 @@ mod tests {
     #[test]
     fn budget_remaining_emptiness() {
         assert!(BudgetRemaining::default().is_empty());
-        assert!(!BudgetRemaining { cost_usd: Some(0.0), ..Default::default() }.is_empty());
-        assert_eq!(serde_json::to_value(BudgetRemaining { steps: Some(3), cost_usd: Some(1.5), ..Default::default() }).unwrap(), json!({"steps": 3, "cost_usd": 1.5}));
+        assert!(!BudgetRemaining {
+            cost_usd: Some(0.0),
+            ..Default::default()
+        }
+        .is_empty());
+        assert_eq!(
+            serde_json::to_value(BudgetRemaining {
+                steps: Some(3),
+                cost_usd: Some(1.5),
+                ..Default::default()
+            })
+            .unwrap(),
+            json!({"steps": 3, "cost_usd": 1.5})
+        );
     }
 }

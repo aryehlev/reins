@@ -3,7 +3,7 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol"]
+members = ["protocol", "core"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,7 @@ categories = ["development-tools"]
 [workspace.dependencies]
 # Member crates.
 reins-protocol = { path = "protocol", version = "0.1.0" }
+reins-core = { path = "core", version = "0.1.0" }
 
 # Third-party crates, pinned once for the whole workspace.
 serde = { version = "1.0.200", features = ["derive"] }
@@ -27,6 +28,13 @@ thiserror = "2.0"
 # The protocol schemas are embedded and registered up front, so validation never touches the
 # network or the filesystem.
 jsonschema = { version = "0.66", default-features = false }
+# The engine is asynchronous: adapters stream, deadlines and cancellation race against calls.
+# Only the parts of tokio the engine uses: no I/O, no process or file system features.
+tokio = { version = "1.40", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+# Object-safe async extension traits (Controller, Tool, ModelProvider, Store, ...).
+async-trait = "0.1.80"
+# Digests of arguments (`args_hash`), file contents, artifacts and workspace revisions.
+sha2 = "0.10.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -52,12 +60,16 @@ categories.workspace = true
 path = "src/lib.rs"
 
 [features]
-default = ["protocol"]
+default = ["protocol", "core"]
 # The wire protocol: message types, embedded JSON Schemas, validation and the JSON Lines codec.
 protocol = ["dep:reins-protocol"]
+# The engine: host API, session reducer, event log, budgets, policy, in-memory store and
+# scripted adapters.
+core = ["dep:reins-core"]
 
 [dependencies]
 reins-protocol = { workspace = true, optional = true }
+reins-core = { workspace = true, optional = true }
 
 [lints]
 workspace = true

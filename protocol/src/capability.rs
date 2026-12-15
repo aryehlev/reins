@@ -51,12 +51,19 @@ string_enum! {
 
 impl Capability {
     /// The base capabilities. They are always negotiated, whether a peer lists them or not.
-    pub const BASE: &'static [Capability] =
-        &[Capability::Model, Capability::Tool, Capability::Finish, Capability::Fail];
+    pub const BASE: &'static [Capability] = &[
+        Capability::Model,
+        Capability::Tool,
+        Capability::Finish,
+        Capability::Fail,
+    ];
 
     /// Whether the capability belongs to the base set.
     pub const fn is_base(self) -> bool {
-        matches!(self, Capability::Model | Capability::Tool | Capability::Finish | Capability::Fail)
+        matches!(
+            self,
+            Capability::Model | Capability::Tool | Capability::Finish | Capability::Fail
+        )
     }
 
     /// The capability an action type requires.
@@ -88,7 +95,8 @@ impl Capability {
 
     /// The capability as the name a peer lists in `hello`.
     pub fn name(self) -> CapabilityName {
-        CapabilityName::new(self.as_str()).expect("the names of version 1 capabilities are valid capability names")
+        CapabilityName::new(self.as_str())
+            .expect("the names of version 1 capabilities are valid capability names")
     }
 
     const fn bit(self) -> u16 {
@@ -102,8 +110,10 @@ impl From<Capability> for CapabilityName {
     }
 }
 
-const BASE_BITS: u16 =
-    Capability::Model.bit() | Capability::Tool.bit() | Capability::Finish.bit() | Capability::Fail.bit();
+const BASE_BITS: u16 = Capability::Model.bit()
+    | Capability::Tool.bit()
+    | Capability::Finish.bit()
+    | Capability::Fail.bit();
 
 /// A negotiated capability set: the base capabilities plus any of the optional ones.
 ///
@@ -167,7 +177,10 @@ impl CapabilitySet {
 
     /// The capabilities of the set, in the order of the specification.
     pub fn iter(self) -> impl Iterator<Item = Capability> {
-        Capability::ALL.iter().copied().filter(move |capability| self.contains(*capability))
+        Capability::ALL
+            .iter()
+            .copied()
+            .filter(move |capability| self.contains(*capability))
     }
 
     /// The set as a peer lists it in `hello`.
@@ -179,7 +192,10 @@ impl CapabilitySet {
         if self.contains(capability) {
             Ok(())
         } else {
-            Err(ErrorObject::unsupported_capability(capability.as_str(), what))
+            Err(ErrorObject::unsupported_capability(
+                capability.as_str(),
+                what,
+            ))
         }
     }
 
@@ -191,10 +207,15 @@ impl CapabilitySet {
     pub fn check_action(self, action: &Action) -> Result<(), ErrorObject> {
         let action_type = action.action_type();
         if !self.contains(Capability::for_action(action_type)) {
-            return Err(ErrorObject::unsupported_action(&Value::from(action_type.as_str())));
+            return Err(ErrorObject::unsupported_action(&Value::from(
+                action_type.as_str(),
+            )));
         }
         if action.workspace().is_some() {
-            self.require(Capability::Workspaces, "the member `workspace` of an action")?;
+            self.require(
+                Capability::Workspaces,
+                "the member `workspace` of an action",
+            )?;
         }
         Ok(())
     }
@@ -204,7 +225,9 @@ impl CapabilitySet {
     pub fn check_decide_reply(self, reply: &DecideReply) -> Result<(), ErrorObject> {
         let action_type = reply.action.action_type();
         if !self.contains(Capability::for_action(action_type)) {
-            return Err(ErrorObject::unsupported_action(&Value::from(action_type.as_str())));
+            return Err(ErrorObject::unsupported_action(&Value::from(
+                action_type.as_str(),
+            )));
         }
         if reply.emit.is_some() {
             self.require(Capability::Emit, "the member `emit` of a decide reply")?;
@@ -233,7 +256,10 @@ impl CapabilitySet {
             self.require(Capability::Emit, "the member `emit` of a decide reply")?;
         }
         if action.is_some_and(|action| action.contains_key("workspace")) {
-            self.require(Capability::Workspaces, "the member `workspace` of an action")?;
+            self.require(
+                Capability::Workspaces,
+                "the member `workspace` of an action",
+            )?;
         }
         Ok(())
     }
@@ -242,7 +268,9 @@ impl CapabilitySet {
     /// capability outside the set is `unsupported_capability` with `data.capability`.
     pub fn check_event_type(self, event_type: &str) -> Result<(), ErrorObject> {
         match Capability::for_event(event_type) {
-            Some(capability) => self.require(capability, &format!("the controller event `{event_type}`")),
+            Some(capability) => {
+                self.require(capability, &format!("the controller event `{event_type}`"))
+            }
             None => Ok(()),
         }
     }
@@ -253,10 +281,16 @@ impl CapabilitySet {
     pub fn check_decide_request(self, request: &DecideRequest) -> Result<(), ErrorObject> {
         self.check_event(&request.event)?;
         if request.signals.is_some() {
-            self.require(Capability::Signal, "the member `signals` of a decide request")?;
+            self.require(
+                Capability::Signal,
+                "the member `signals` of a decide request",
+            )?;
         }
         if request.budget.is_some() {
-            self.require(Capability::Budget, "the member `budget` of a decide request")?;
+            self.require(
+                Capability::Budget,
+                "the member `budget` of a decide request",
+            )?;
         }
         Ok(())
     }
@@ -265,15 +299,24 @@ impl CapabilitySet {
     /// not been validated yet. Anything that is not a capability problem passes and is left to
     /// the schema.
     pub fn check_decide_request_value(self, request: &Value) -> Result<(), ErrorObject> {
-        let event_type = request.get("event").and_then(|event| event.get("type")).and_then(Value::as_str);
+        let event_type = request
+            .get("event")
+            .and_then(|event| event.get("type"))
+            .and_then(Value::as_str);
         if let Some(event_type) = event_type {
             self.check_event_type(event_type)?;
         }
         if request.get("signals").is_some() {
-            self.require(Capability::Signal, "the member `signals` of a decide request")?;
+            self.require(
+                Capability::Signal,
+                "the member `signals` of a decide request",
+            )?;
         }
         if request.get("budget").is_some() {
-            self.require(Capability::Budget, "the member `budget` of a decide request")?;
+            self.require(
+                Capability::Budget,
+                "the member `budget` of a decide request",
+            )?;
         }
         Ok(())
     }
@@ -307,7 +350,10 @@ impl Extend<Capability> for CapabilitySet {
 
 impl fmt::Debug for CapabilitySet {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_set().entries(self.iter().map(Capability::as_str)).finish()
+        formatter
+            .debug_set()
+            .entries(self.iter().map(Capability::as_str))
+            .finish()
     }
 }
 
@@ -318,9 +364,9 @@ impl fmt::Debug for CapabilitySet {
 /// Its `data.supported` is this crate's range and its `data.received` is the lowest version the
 /// sender offered, which is the `v` its request was framed with (section 3.2).
 pub fn select_version(offered: ProtocolRange) -> Result<u32, ErrorObject> {
-    ProtocolRange::SUPPORTED
-        .select(&offered)
-        .ok_or_else(|| ErrorObject::unsupported_version(u64::from(offered.min), ProtocolRange::SUPPORTED))
+    ProtocolRange::SUPPORTED.select(&offered).ok_or_else(|| {
+        ErrorObject::unsupported_version(u64::from(offered.min), ProtocolRange::SUPPORTED)
+    })
 }
 
 #[cfg(test)]
@@ -341,16 +387,30 @@ mod tests {
         }
         assert_eq!(negotiated.iter().count(), 4);
         assert_eq!(CapabilitySet::default(), CapabilitySet::base());
-        assert_eq!(format!("{negotiated:?}"), r#"{"model", "tool", "finish", "fail"}"#);
+        assert_eq!(
+            format!("{negotiated:?}"),
+            r#"{"model", "tool", "finish", "fail"}"#
+        );
     }
 
     #[test]
     fn negotiation_is_the_intersection_and_ignores_unknown_names() {
-        let request = ["model", "tool", "input", "emit", "children", "tool_streams", "x_acme_tracing"];
+        let request = [
+            "model",
+            "tool",
+            "input",
+            "emit",
+            "children",
+            "tool_streams",
+            "x_acme_tracing",
+        ];
         let reply = ["input", "children", "budget", "tool_streams"];
         let negotiated = CapabilitySet::negotiate(&request, &reply);
         let names: Vec<&str> = negotiated.iter().map(Capability::as_str).collect();
-        assert_eq!(names, ["model", "tool", "finish", "fail", "input", "children"]);
+        assert_eq!(
+            names,
+            ["model", "tool", "finish", "fail", "input", "children"]
+        );
         assert!(!negotiated.contains(Capability::Emit));
         assert!(!negotiated.contains(Capability::Budget));
         assert_eq!(negotiated.to_names().len(), 6);
@@ -370,9 +430,12 @@ mod tests {
     #[test]
     fn raw_and_typed_checks_agree() {
         let base = CapabilitySet::base();
-        let reply = json!({"v": 1, "id": "r/0", "state": {}, "action": {"type": "input", "prompt": "?"}});
+        let reply =
+            json!({"v": 1, "id": "r/0", "state": {}, "action": {"type": "input", "prompt": "?"}});
         let raw = base.check_decide_reply_value(&reply).unwrap_err();
-        let typed = base.check_decide_reply(&serde_json::from_value(reply).unwrap()).unwrap_err();
+        let typed = base
+            .check_decide_reply(&serde_json::from_value(reply).unwrap())
+            .unwrap_err();
         assert_eq!(raw, typed);
         assert_eq!(raw.code, ErrorCode::UnsupportedAction);
         assert_eq!(raw.data_member("type"), Some(&json!("input")));
@@ -383,7 +446,10 @@ mod tests {
         assert_eq!(select_version(ProtocolRange { min: 1, max: 3 }).unwrap(), 1);
         let error = select_version(ProtocolRange { min: 2, max: 3 }).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsupportedVersion);
-        assert_eq!(error.data_member("supported"), Some(&json!({"min": 1, "max": 1})));
+        assert_eq!(
+            error.data_member("supported"),
+            Some(&json!({"min": 1, "max": 1}))
+        );
         assert_eq!(error.data_member("received"), Some(&json!(2)));
     }
 }

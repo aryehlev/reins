@@ -23,7 +23,9 @@ use std::cell::RefCell;
 use std::fmt;
 use std::io;
 
-use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{
+    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
+};
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 
@@ -151,7 +153,9 @@ impl<'de> Visitor<'de> for NoDuplicates<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
         let mut items = Vec::new();
-        while let Some(item) = sequence.next_element_seed(NoDuplicates { duplicate: self.duplicate })? {
+        while let Some(item) = sequence.next_element_seed(NoDuplicates {
+            duplicate: self.duplicate,
+        })? {
             items.push(item);
         }
         Ok(Value::Array(items))
@@ -165,7 +169,9 @@ impl<'de> Visitor<'de> for NoDuplicates<'_> {
                 *self.duplicate.borrow_mut() = Some(name);
                 return Err(error);
             }
-            let value = map.next_value_seed(NoDuplicates { duplicate: self.duplicate })?;
+            let value = map.next_value_seed(NoDuplicates {
+                duplicate: self.duplicate,
+            })?;
             object.insert(name, value);
         }
         Ok(Value::Object(object))
@@ -202,15 +208,21 @@ pub fn parse_text(text: &str) -> Result<Map<String, Value>, LineError> {
     }
     let duplicate = RefCell::new(None);
     let mut deserializer = serde_json::Deserializer::from_str(text);
-    let parsed = NoDuplicates { duplicate: &duplicate }
-        .deserialize(&mut deserializer)
-        .and_then(|value| deserializer.end().map(|()| value));
+    let parsed = NoDuplicates {
+        duplicate: &duplicate,
+    }
+    .deserialize(&mut deserializer)
+    .and_then(|value| deserializer.end().map(|()| value));
     match parsed {
         Ok(Value::Object(object)) => Ok(object),
-        Ok(other) => Err(LineError::NotAnObject { found: json_type(&other) }),
+        Ok(other) => Err(LineError::NotAnObject {
+            found: json_type(&other),
+        }),
         Err(error) => Err(match duplicate.into_inner() {
             Some(name) => LineError::DuplicateMember { name },
-            None => LineError::NotJson { message: error.to_string() },
+            None => LineError::NotJson {
+                message: error.to_string(),
+            },
         }),
     }
 }
@@ -236,11 +248,16 @@ pub fn parse_line(line: &[u8]) -> Result<Option<Map<String, Value>>, LineError> 
     if content.starts_with(b"\xef\xbb\xbf") {
         return Err(LineError::ByteOrderMark);
     }
-    let text = std::str::from_utf8(content).map_err(|error| LineError::InvalidUtf8 { offset: error.valid_up_to() })?;
+    let text = std::str::from_utf8(content).map_err(|error| LineError::InvalidUtf8 {
+        offset: error.valid_up_to(),
+    })?;
     if content.iter().copied().all(is_json_whitespace) {
         return Ok(None);
     }
-    if let Some(offset) = content.iter().position(|byte| matches!(byte, b'\n' | b'\r')) {
+    if let Some(offset) = content
+        .iter()
+        .position(|byte| matches!(byte, b'\n' | b'\r'))
+    {
         return Err(LineError::LineBreak { offset });
     }
     parse_text(text).map(Some)
@@ -280,7 +297,10 @@ pub enum Receiver {
 impl Receiver {
     /// Whether the receiver is the runtime.
     pub const fn is_runtime(self) -> bool {
-        matches!(self, Receiver::RuntimeFromHost | Receiver::RuntimeFromWorker)
+        matches!(
+            self,
+            Receiver::RuntimeFromHost | Receiver::RuntimeFromWorker
+        )
     }
 
     /// The `op`s of the requests this receiver knows.
@@ -336,7 +356,10 @@ pub struct Rejection {
 impl Rejection {
     /// A rejection of a line that is not well-formed.
     pub fn connection_fault(error: &LineError) -> Self {
-        Self { error: error.to_error(), disposition: Disposition::ConnectionFault }
+        Self {
+            error: error.to_error(),
+            disposition: Disposition::ConnectionFault,
+        }
     }
 
     /// The error reply to send, when the rejected message was a request.
@@ -433,7 +456,10 @@ impl Frame {
     ///
     /// Use it for the failures this module cannot detect, such as a capability check of step 6.
     pub fn reject(&self, error: ErrorObject) -> Rejection {
-        Rejection { error, disposition: disposition(self.class, self.id.as_ref()) }
+        Rejection {
+            error,
+            disposition: disposition(self.class, self.id.as_ref()),
+        }
     }
 
     /// Step 7: validate the message against a schema definition. A violation is
@@ -459,7 +485,9 @@ impl Frame {
 fn disposition(class: MessageClass, id: Option<&MessageId>) -> Disposition {
     match (class, id) {
         (MessageClass::Request, Some(id)) => Disposition::Reply(id.clone()),
-        (MessageClass::Reply | MessageClass::StreamItem, Some(id)) => Disposition::FailRequest(id.clone()),
+        (MessageClass::Reply | MessageClass::StreamItem, Some(id)) => {
+            Disposition::FailRequest(id.clone())
+        }
         (MessageClass::Notification, _) => Disposition::Discard,
         // A request, reply or stream item always has an `id` by the time it is classified.
         (_, None) => Disposition::ConnectionFault,
@@ -487,11 +515,14 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
     let op_member = message.get("op");
     let op_text = op_member.and_then(Value::as_str);
     let notification_op = match receiver {
-        Receiver::Worker | Receiver::Host => op_text.and_then(|op| known_op(op, &["event", "end", "cancel"])),
+        Receiver::Worker | Receiver::Host => {
+            op_text.and_then(|op| known_op(op, &["event", "end", "cancel"]))
+        }
         Receiver::RuntimeFromHost | Receiver::RuntimeFromWorker => None,
     };
     // An object without `op` that has `event` is a decide request, for a worker and for a host.
-    let bare_decide = op_member.is_none() && !receiver.is_runtime() && message.contains_key("event");
+    let bare_decide =
+        op_member.is_none() && !receiver.is_runtime() && message.contains_key("event");
     let class = if notification_op.is_some() {
         MessageClass::Notification
     } else if op_member.is_some() || bare_decide {
@@ -511,14 +542,20 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
                 Ok(id) => Some(id),
                 Err(error) => {
                     return Err(Rejection {
-                        error: ErrorObject::invalid_message(format!("the member `id` is unusable: {error}"), Some("/id")),
+                        error: ErrorObject::invalid_message(
+                            format!("the member `id` is unusable: {error}"),
+                            Some("/id"),
+                        ),
                         disposition: Disposition::ConnectionFault,
                     });
                 }
             },
             Some(_) => {
                 return Err(Rejection {
-                    error: ErrorObject::invalid_message("the member `id` is not a string", Some("/id")),
+                    error: ErrorObject::invalid_message(
+                        "the member `id` is not a string",
+                        Some("/id"),
+                    ),
                     disposition: Disposition::ConnectionFault,
                 });
             }
@@ -533,8 +570,15 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
     // A worker sends no requests, so nothing it receives is a reply: section 2.2 has it answer
     // such an object with `invalid_message`, as it would answer a request.
     let stray_reply = class == MessageClass::Reply && receiver == Receiver::Worker;
-    let answered_as = if stray_reply { MessageClass::Request } else { class };
-    let reject = |error: ErrorObject| Rejection { error, disposition: disposition(answered_as, id.as_ref()) };
+    let answered_as = if stray_reply {
+        MessageClass::Request
+    } else {
+        class
+    };
+    let reject = |error: ErrorObject| Rejection {
+        error,
+        disposition: disposition(answered_as, id.as_ref()),
+    };
 
     // Step 3: `v` is a version the receiver speaks.
     schema::check_version_member(message.get("v")).map_err(&reject)?;
@@ -548,7 +592,10 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
                 None => return Err(reject(ErrorObject::unsupported_op(op))),
             },
             None => {
-                return Err(reject(ErrorObject::invalid_message("the member `op` is not a string", Some("/op"))));
+                return Err(reject(ErrorObject::invalid_message(
+                    "the member `op` is not a string",
+                    Some("/op"),
+                )));
             }
         },
         MessageClass::Notification => match notification_op {
@@ -564,7 +611,13 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
         }
         MessageClass::Reply | MessageClass::StreamItem => None,
     };
-    Ok(Frame { class, receiver, op, id, message: Value::Object(message) })
+    Ok(Frame {
+        class,
+        receiver,
+        op,
+        id,
+        message: Value::Object(message),
+    })
 }
 
 /// Steps 1 to 4 of section 2.7 on one line: [`parse_line`], then [`classify`].
@@ -618,7 +671,9 @@ impl LineBuffer {
     /// before it. `None` when no complete line is buffered.
     pub fn next_line(&mut self) -> Option<Result<Vec<u8>, LineError>> {
         loop {
-            let found = self.buffer[self.scanned..].iter().position(|byte| *byte == b'\n');
+            let found = self.buffer[self.scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n');
             let Some(offset) = found else {
                 self.scanned = self.buffer.len();
                 let pending = self.buffer.len() - self.start;
@@ -706,8 +761,12 @@ pub fn encode<T: Serialize + ?Sized>(message: &T) -> Result<String, EncodeError>
 }
 
 /// Write a message as one line to `writer` and flush, as a sender must after every line.
-pub fn write_line<W: io::Write, T: Serialize + ?Sized>(writer: &mut W, message: &T) -> io::Result<()> {
-    let line = encode(message).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+pub fn write_line<W: io::Write, T: Serialize + ?Sized>(
+    writer: &mut W,
+    message: &T,
+) -> io::Result<()> {
+    let line =
+        encode(message).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     writer.write_all(line.as_bytes())?;
     writer.flush()
 }
@@ -730,29 +789,38 @@ mod tests {
     fn duplicate_members_are_found_at_any_depth() {
         assert_eq!(
             parse_text(r#"{"v":1,"id":"a","v":1}"#),
-            Err(LineError::DuplicateMember { name: "v".to_owned() })
+            Err(LineError::DuplicateMember {
+                name: "v".to_owned()
+            })
         );
         assert_eq!(
             parse_text(r#"{"v":1,"id":"a","value":[{"k":1,"k":2}]}"#),
-            Err(LineError::DuplicateMember { name: "k".to_owned() })
+            Err(LineError::DuplicateMember {
+                name: "k".to_owned()
+            })
         );
         // The same name in different objects is fine, and escapes are compared after decoding.
         assert!(parse_text(r#"{"a":{"k":1},"b":{"k":2}}"#).is_ok());
         assert_eq!(
             parse_text(r#"{"k":1,"k":2}"#),
-            Err(LineError::DuplicateMember { name: "k".to_owned() })
+            Err(LineError::DuplicateMember {
+                name: "k".to_owned()
+            })
         );
     }
 
     #[test]
     fn numbers_keep_their_kind() {
-        let parsed = parse_text(r#"{"a":1,"b":-1,"c":1.0,"d":1e2,"e":18446744073709551615}"#).unwrap();
+        let parsed =
+            parse_text(r#"{"a":1,"b":-1,"c":1.0,"d":1e2,"e":18446744073709551615}"#).unwrap();
         assert!(parsed["a"].is_u64());
         assert!(parsed["b"].is_i64());
         assert!(parsed["c"].is_f64());
         assert!(parsed["d"].is_f64());
         assert_eq!(parsed["e"], json!(u64::MAX));
-        let plain: Value = serde_json::from_str(r#"{"a":1,"b":-1,"c":1.0,"d":1e2,"e":18446744073709551615}"#).unwrap();
+        let plain: Value =
+            serde_json::from_str(r#"{"a":1,"b":-1,"c":1.0,"d":1e2,"e":18446744073709551615}"#)
+                .unwrap();
         assert_eq!(Value::Object(parsed), plain);
     }
 
@@ -760,7 +828,10 @@ mod tests {
     fn the_buffer_splits_on_line_feeds_only() {
         let mut buffer = LineBuffer::new();
         buffer.push("{\"a\":\"x\u{2028}y\u{85}z\"}\r\n{\"b\"".as_bytes());
-        assert_eq!(buffer.next_line().unwrap().unwrap(), "{\"a\":\"x\u{2028}y\u{85}z\"}".as_bytes());
+        assert_eq!(
+            buffer.next_line().unwrap().unwrap(),
+            "{\"a\":\"x\u{2028}y\u{85}z\"}".as_bytes()
+        );
         assert_eq!(buffer.next_line(), None);
         assert_eq!(buffer.pending(), 4);
         buffer.push(b":1}\n\n");
@@ -773,18 +844,33 @@ mod tests {
 
     #[test]
     fn the_disposition_follows_the_class() {
-        let request = classify(object(json!({"v": 2, "id": "h1", "op": "resume", "params": {}})), Receiver::RuntimeFromHost);
+        let request = classify(
+            object(json!({"v": 2, "id": "h1", "op": "resume", "params": {}})),
+            Receiver::RuntimeFromHost,
+        );
         let rejection = request.unwrap_err();
         assert_eq!(rejection.error.code, ErrorCode::UnsupportedVersion);
-        assert_eq!(rejection.disposition, Disposition::Reply("h1".parse().unwrap()));
+        assert_eq!(
+            rejection.disposition,
+            Disposition::Reply("h1".parse().unwrap())
+        );
         assert_eq!(rejection.reply().unwrap().id, "h1");
 
-        let reply = classify(object(json!({"v": 2, "id": "r/0", "state": {}, "action": {}})), Receiver::RuntimeFromWorker);
+        let reply = classify(
+            object(json!({"v": 2, "id": "r/0", "state": {}, "action": {}})),
+            Receiver::RuntimeFromWorker,
+        );
         let rejection = reply.unwrap_err();
-        assert_eq!(rejection.disposition, Disposition::FailRequest("r/0".parse().unwrap()));
+        assert_eq!(
+            rejection.disposition,
+            Disposition::FailRequest("r/0".parse().unwrap())
+        );
         assert!(rejection.reply().is_none());
 
-        let notification = classify(object(json!({"v": 2, "op": "end", "sub": "s"})), Receiver::Host);
+        let notification = classify(
+            object(json!({"v": 2, "op": "end", "sub": "s"})),
+            Receiver::Host,
+        );
         assert_eq!(notification.unwrap_err().disposition, Disposition::Discard);
     }
 
@@ -800,6 +886,9 @@ mod tests {
         let mut written = Vec::new();
         write_line(&mut written, &json!({"v": 1})).unwrap();
         assert_eq!(written, b"{\"v\":1}\n");
-        assert_eq!(write_line(&mut written, &json!(1)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            write_line(&mut written, &json!(1)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

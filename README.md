@@ -18,8 +18,9 @@ tools, policies) do the work.
 
 ## Status
 
-This repository is being built in steps. **Today it contains the protocol, its Rust types and an in-memory
-Python prototype.** There is no production engine, runtime binary, live model adapter or language binding yet.
+This repository is being built in steps. **Today it contains the protocol, its Rust types, the engine as a
+Rust library with an in-memory store, and an in-memory Python prototype.** There is no durable store, runtime
+binary, live model adapter or language binding yet.
 The prototype in `examples/harness_demo` runs one small repair workflow against fixed model responses, so the
 contracts are exercised end to end before the engine is built on them.
 
@@ -32,7 +33,7 @@ contracts are exercised end to end before the engine is built on them.
 | Schema and fixture validator | [`protocol/tools/validate.py`](protocol/tools/validate.py) | Available |
 | OpenAPI description of the HTTP binding | `protocol/openapi.yaml` | Planned. The mapping is specified in prose in the wire specification, section 11. |
 | Rust types, embedded schemas, validation and JSON Lines codec (`reins-protocol`) | `protocol/src/` | Available |
-| Engine: session reducer, event log, budgets, policy, in-memory store (`reins-core`) | `core/` | Planned |
+| Engine: session reducer, event log, budgets, policy, in-memory store (`reins-core`) | [`core/`](core) | Available: host API, run semantics, recovery (including from an unavailable store and from panicking extensions), cross-engine cancellation, script controller, `Agent` layer, controller factories and a per-run extension resolver, with an in-memory store and scripted effects only. Child runs (capability `children`) are not implemented yet; host and worker controllers need a resolver, which the runtime process will provide. |
 | Model adapters, workspace and file tools, SQLite store, MCP client | `adapters/` | Planned |
 | Default coding loop and read-only reviewer (`reins-coding`) | `coding/` | Planned |
 | Runtime process: JSON Lines over pipes, worker supervisor, HTTP endpoint (`reins-runtime`) | `runtime/` | Planned |
@@ -95,8 +96,8 @@ protocol/                 the language-neutral protocol
   fixtures/MANIFEST.json  what every fixture is and what is expected of it
   tools/validate.py       checks schemas, fixtures, manifest and the examples quoted in the specification
   openapi.yaml            (planned) HTTP binding
-  src/, tests/            (planned) Rust crate reins-protocol
-core/                     (planned) reins-core: engine, event log, budgets, policy, in-memory store
+  src/, tests/            Rust crate reins-protocol
+core/                     reins-core: engine, event log, budgets, policy, in-memory store
 adapters/models/          (planned) reins-models: live model adapters, router, fallback
 adapters/tools/           (planned) reins-tools: workspaces, file tools, controlled execution, verified diffs
 adapters/sqlite/          (planned) reins-sqlite: durable store

@@ -1,0 +1,1487 @@
+//! The driver of an active run: one step at a time, in the order of sections 10.2 to 10.4.
+//!
+//! A step is planned under the run's lock, performed without it, and recorded under it again. If
+//! the record changed meanwhile (the run was cancelled, or a host operation moved it on), the
+//! outcome belongs to a closed request and is discarded (section 10.7).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use reins_protocol::adapter::{InvokeReply, InvokeRequest, PolicyDecision, PolicyQuery};
+use reins_protocol::capability::CapabilitySet;
+use reins_protocol::common::{
+    AdapterCapability, ArtifactKind, EffectClass, Handles, PolicyDecisionKind, RunStatus,
+};
+use reins_protocol::config::{Policy as ConfigPolicy, StaticPolicy};
+use reins_protocol::controller::Action;
+use reins_protocol::events::{BudgetLimit, ModelDelta, ToolProgress};
+use reins_protocol::host::PendingRequest;
+use reins_protocol::ident::{EffectId, MessageId, Name, WorkspaceId};
+use reins_protocol::schema::Definition;
+use reins_protocol::{ErrorCode, ErrorObject};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::MutexGuard;
+
+use super::{binding_broken, handle, ActiveRun, Cell, Inner};
+use crate::call::{CancelToken, DeltaSink};
+use crate::context::ContextRequest;
+use crate::controller::Decision;
+use crate::error::{errors, WithDataObject};
+use crate::model::ModelCall;
+use crate::record::{Phase, Progress, RunRecord, Started, WorkspaceRecord};
+use crate::reducer::{self, Assembled, Binding, Input};
+use crate::store::ArtifactRecord;
+use crate::time::timestamp;
+use crate::tool::{Forks, Reconciliation, ToolCall, ToolOutput};
+use crate::wire::MessageKind;
+
+/// What the driver does after a step.
+pub(crate) enum Flow {
+    /// Plan the next step.
+    Continue,
+    /// The run waits, has ended or is no longer active here.
+    Stop,
+}
+
+/// How a raced call ended.
+pub(crate) enum Raced<T> {
+    Done(T),
+    Deadline,
+    Cancelled,
+}
+
+/// A deadline: absolute time, its length, and whether the run's elapsed budget bounds it.
+#[derive(Clone, Copy)]
+struct Deadline {
+    at_ms: u64,
+    ms: u64,
+    budget: bool,
+}
+
+/// The effect classes that are also checked against the grants of the workspace (section 10.4).
+const WORKSPACE_EFFECTS: [EffectClass; 3] =
+    [EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec];
+
+fn limit_before_decide(record: &RunRecord, elapsed_ms: u64) -> Option<(BudgetLimit, f64, f64)> {
+    let budget = record.config.budget.as_ref()?;
+    if let Some(max) = budget.max_steps.filter(|max| record.usage.steps >= *max) {
+        return Some((BudgetLimit::MaxSteps, max as f64, record.usage.steps as f64));
+    }
+    if let Some(max) = budget.max_elapsed_ms.filter(|max| elapsed_ms >= *max) {
+        return Some((BudgetLimit::MaxElapsedMs, max as f64, elapsed_ms as f64));
+    }
+    None
+}
+
+/// Paths a tool reports come from untrusted arguments: they must stay inside the workspace.
+fn confined(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// How long (real time) a model or tool call that was told to stop may take to wind down before
+/// its task is aborted. Whatever it returns meanwhile is discarded (section 10.7).
+pub(crate) const STOP_GRACE_MS: u64 = 1_000;
+
+/// Run the future of an extension (controller, context builder, model provider, host policy or
+/// tool) on a task of its own, so that a panic in it becomes `on_panic(message)`: the outcome
+/// section 10.7 gives a failed call of that extension, instead of a failure of the whole run.
+/// Dropping the returned future (a cancel or a deadline) aborts the task, which drops the
+/// extension's future as before.
+pub(crate) async fn isolated<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+    on_panic: impl FnOnce(String) -> T,
+) -> T {
+    supervised(future, None, on_panic).await
+}
+
+/// [`isolated`] for a call that observes `stop`: dropping the returned future (a cancel or a
+/// deadline) first cancels `stop`, so that the call is told to stop (section 10.7), and aborts
+/// its task only if it has not ended [`STOP_GRACE_MS`] later.
+pub(crate) async fn stoppable<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+    stop: CancelToken,
+    on_panic: impl FnOnce(String) -> T,
+) -> T {
+    supervised(future, Some(stop), on_panic).await
+}
+
+async fn supervised<T: Send + 'static>(
+    future: impl Future<Output = T> + Send + 'static,
+    stop: Option<CancelToken>,
+    on_panic: impl FnOnce(String) -> T,
+) -> T {
+    struct Supervised<T: Send + 'static> {
+        task: Option<tokio::task::JoinHandle<T>>,
+        stop: Option<CancelToken>,
+    }
+    impl<T: Send + 'static> Drop for Supervised<T> {
+        fn drop(&mut self) {
+            let Some(mut task) = self.task.take() else {
+                return;
+            };
+            match (&self.stop, tokio::runtime::Handle::try_current()) {
+                (Some(stop), Ok(runtime)) if !task.is_finished() => {
+                    stop.cancel();
+                    runtime.spawn(async move {
+                        if tokio::time::timeout(
+                            std::time::Duration::from_millis(STOP_GRACE_MS),
+                            &mut task,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            task.abort();
+                        }
+                    });
+                }
+                (stop, _) => {
+                    if let Some(stop) = stop {
+                        stop.cancel();
+                    }
+                    task.abort();
+                }
+            }
+        }
+    }
+    let mut supervised = Supervised {
+        task: Some(tokio::spawn(future)),
+        stop,
+    };
+    let outcome = supervised
+        .task
+        .as_mut()
+        .expect("the task is there until the end")
+        .await;
+    supervised.task = None;
+    match outcome {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => on_panic(super::guard::panic_message(error.into_panic())),
+        Err(_) => on_panic("its task was cancelled".to_owned()),
+    }
+}
+
+impl Inner {
+    fn tap_value<T: Serialize>(&self, kind: MessageKind, message: &T) {
+        if self.tap.is_some() {
+            if let Ok(value) = serde_json::to_value(message) {
+                self.tap(kind, &value);
+            }
+        }
+    }
+
+    async fn race<T>(
+        &self,
+        future: impl Future<Output = T>,
+        deadline_ms: u64,
+        cancel: &CancelToken,
+    ) -> Raced<T> {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Raced::Cancelled,
+            value = future => Raced::Done(value),
+            _ = self.clock.sleep_until(deadline_ms) => Raced::Deadline,
+        }
+    }
+
+    /// `isolation_unavailable` when this engine cannot provide the isolation the tool requires.
+    fn isolation_unavailable(
+        &self,
+        spec: &reins_protocol::common::ToolSpec,
+        name: &Name,
+    ) -> Option<ErrorObject> {
+        if crate::tool::isolation_available(spec, &self.isolation) {
+            return None;
+        }
+        let isolation = spec.required_isolation();
+        let error = ErrorObject::new(
+            ErrorCode::IsolationUnavailable,
+            format!(
+                "{name} requires the isolation level {}, which this engine cannot provide",
+                isolation.as_str()
+            ),
+        )
+        .with_data_object(json!({"tool": name, "isolation": isolation.as_str()}));
+        Some(error)
+    }
+
+    fn deadline(&self, cell: &Cell, configured_ms: u64) -> Deadline {
+        let now = self.clock.now_ms();
+        if let Some(max) = cell
+            .record
+            .config
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.max_elapsed_ms)
+        {
+            let remaining = max.saturating_sub(cell.elapsed_ms(now));
+            if remaining < configured_ms {
+                return Deadline {
+                    at_ms: now + remaining,
+                    ms: remaining.max(1),
+                    budget: true,
+                };
+            }
+        }
+        Deadline {
+            at_ms: now + configured_ms,
+            ms: configured_ms,
+            budget: false,
+        }
+    }
+
+    /// Record an input; on a reducer refusal (an engine error) fail the run rather than spin.
+    async fn commit(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        cell: &mut Cell,
+        input: Input,
+    ) -> Flow {
+        match self.apply(active, cell, input).await {
+            Ok(()) => Flow::Continue,
+            Err(error) => {
+                if !cell.alive || cell.record.status.is_final() {
+                    self.stop_driving(active);
+                    return Flow::Stop;
+                }
+                let facts = self.facts(active, &cell.record, None).await;
+                match self
+                    .apply(active, cell, Input::Failed { error, facts })
+                    .await
+                {
+                    Ok(()) => Flow::Continue,
+                    Err(_) => {
+                        self.stop_driving(active);
+                        Flow::Stop
+                    }
+                }
+            }
+        }
+    }
+
+    /// The elapsed budget ran out while a call was in flight.
+    async fn elapsed_exceeded(self: &Arc<Self>, active: &Arc<ActiveRun>, cell: &mut Cell) -> Flow {
+        let max = cell
+            .record
+            .config
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.max_elapsed_ms)
+            .unwrap_or(0);
+        let used = cell.elapsed_ms(self.clock.now_ms()).max(max);
+        let facts = self.facts(active, &cell.record, None).await;
+        self.commit(
+            active,
+            cell,
+            Input::BudgetExceeded {
+                limit: BudgetLimit::MaxElapsedMs,
+                max: max as f64,
+                used: used as f64,
+                facts,
+            },
+        )
+        .await
+    }
+
+    /// Whether the record still is where the step left it.
+    fn current(cell: &Cell, phase: &Phase) -> bool {
+        cell.alive && cell.record.status == RunStatus::Running && &cell.record.phase == phase
+    }
+
+    pub(crate) async fn step(self: &Arc<Self>, active: &Arc<ActiveRun>) -> Flow {
+        let mut cell = active.cell.lock().await;
+        if !cell.alive || cell.record.status != RunStatus::Running {
+            self.stop_driving(active);
+            return Flow::Stop;
+        }
+        match cell.record.phase.clone() {
+            Phase::Decide { .. } => self.decide(active, cell).await,
+            Phase::Act {
+                effect,
+                action,
+                progress,
+            } => match action {
+                Action::Model { .. } => self.model(active, cell, effect, action, progress).await,
+                Action::Tool { .. } => self.tool(active, cell, effect, action, progress).await,
+                other => {
+                    let error = errors::internal(format!(
+                        "a {} action cannot be executed while the run is running",
+                        other.action_type().as_str()
+                    ));
+                    let facts = self.facts(active, &cell.record, None).await;
+                    self.commit(active, &mut cell, Input::Failed { error, facts })
+                        .await
+                }
+            },
+            Phase::Ended => {
+                self.stop_driving(active);
+                Flow::Stop
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ decisions
+
+    /// Check a native decision exactly as a wire reply is checked (section 6.5): action type and
+    /// capability members first, then the schema.
+    fn check_decision(
+        &self,
+        capabilities: CapabilitySet,
+        id: &MessageId,
+        result: Result<Decision, ErrorObject>,
+    ) -> Result<Decision, ErrorObject> {
+        let decision = result?;
+        let reply = decision.to_reply(id.clone());
+        let value = serde_json::to_value(&reply)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+        capabilities.check_decide_reply_value(&value)?;
+        Definition::DECIDE_REPLY
+            .validate(&value)
+            .map_err(|issues| reins_protocol::schema::invalid_message(&issues))?;
+        self.tap(MessageKind::DecideReply, &value);
+        Ok(decision)
+    }
+
+    async fn decide(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        mut cell: MutexGuard<'_, Cell>,
+    ) -> Flow {
+        let elapsed = cell.elapsed_ms(self.clock.now_ms());
+        if let Some((limit, max, used)) = limit_before_decide(&cell.record, elapsed) {
+            let facts = self.facts(active, &cell.record, None).await;
+            return self
+                .commit(
+                    active,
+                    &mut cell,
+                    Input::BudgetExceeded {
+                        limit,
+                        max,
+                        used,
+                        facts,
+                    },
+                )
+                .await;
+        }
+        // The remaining budget is computed from the recorded usage, not the live clock, so that a
+        // request sent again after a recovery has the same content (section 10.3).
+        let Some(call) = cell.record.decide_call(cell.record.usage.elapsed_ms) else {
+            return Flow::Continue;
+        };
+        let phase = cell.record.phase.clone();
+        let deadline = self.deadline(&cell, cell.record.decide_ms());
+        drop(cell);
+
+        let request = call.to_request();
+        if let Err(error) = active.capabilities.check_decide_request(&request) {
+            let mut cell = active.cell.lock().await;
+            if !Self::current(&cell, &phase) {
+                return Flow::Continue;
+            }
+            let facts = self.facts(active, &cell.record, None).await;
+            return self
+                .commit(active, &mut cell, Input::Failed { error, facts })
+                .await;
+        }
+        self.tap_value(MessageKind::DecideRequest, &request);
+        let id = request.id.clone();
+        let controller = active.controller.clone();
+        let deciding = isolated(async move { controller.decide(call).await }, |message| {
+            Err(errors::internal(format!(
+                "the controller panicked: {message}"
+            )))
+        });
+        let outcome = self.race(deciding, deadline.at_ms, &active.cancel).await;
+
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, &phase) {
+            // Late: the run moved on (cancelled or evicted). The reply changes nothing.
+            return Flow::Continue;
+        }
+        match outcome {
+            Raced::Cancelled => Flow::Continue,
+            Raced::Deadline if deadline.budget => self.elapsed_exceeded(active, &mut cell).await,
+            Raced::Deadline => {
+                let cause = errors::deadline_exceeded("decide", deadline.ms);
+                let facts = self.facts(active, &cell.record, None).await;
+                self.commit(active, &mut cell, Input::DecideFailed { cause, facts })
+                    .await
+            }
+            Raced::Done(result) => match self.check_decision(active.capabilities, &id, result) {
+                Ok(decision) => {
+                    let facts = match &decision.action {
+                        Action::Finish { workspace, .. } => {
+                            Some(self.facts(active, &cell.record, workspace.as_ref()).await)
+                        }
+                        Action::Fail { .. } => Some(self.facts(active, &cell.record, None).await),
+                        _ => None,
+                    };
+                    self.commit(active, &mut cell, Input::Decided { decision, facts })
+                        .await
+                }
+                Err(cause) => {
+                    let facts = self.facts(active, &cell.record, None).await;
+                    self.commit(active, &mut cell, Input::DecideFailed { cause, facts })
+                        .await
+                }
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------ model actions
+
+    fn delta_sink(
+        self: &Arc<Self>,
+        run: &reins_protocol::ident::RunId,
+        call: &reins_protocol::ident::CallId,
+        name: &Name,
+        tool: bool,
+    ) -> DeltaSink {
+        let inner = Arc::downgrade(self);
+        let (run, call, name) = (run.clone(), call.clone(), name.clone());
+        DeltaSink::new(move |delta| {
+            let Some(inner) = inner.upgrade() else { return };
+            let hub = inner.hub(&run);
+            let seq = (*hub.watch().borrow()).max(1);
+            let mut event = if tool {
+                serde_json::to_value(ToolProgress::new(
+                    run.clone(),
+                    seq,
+                    call.clone(),
+                    name.clone(),
+                    delta,
+                ))
+            } else {
+                serde_json::to_value(ModelDelta::new(
+                    run.clone(),
+                    seq,
+                    call.clone(),
+                    name.clone(),
+                    delta,
+                ))
+            }
+            .unwrap_or_default();
+            event["ts"] = Value::from(timestamp(inner.clock.now_ms()).as_str());
+            inner.observe(&event);
+            hub.ephemeral(&event);
+        })
+    }
+
+    async fn model_failed(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        phase: &Phase,
+        error: ErrorObject,
+        provider: Option<Name>,
+        model: Option<String>,
+    ) -> Flow {
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, phase) {
+            return Flow::Continue;
+        }
+        self.commit(
+            active,
+            &mut cell,
+            Input::ModelFailed {
+                error,
+                provider,
+                model,
+            },
+        )
+        .await
+    }
+
+    async fn model(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        mut cell: MutexGuard<'_, Cell>,
+        effect: EffectId,
+        action: Action,
+        progress: Progress,
+    ) -> Flow {
+        let Action::Model { name: role, args } = action else {
+            return Flow::Continue;
+        };
+        let phase = cell.record.phase.clone();
+        let Some(binding) = cell
+            .record
+            .config
+            .models
+            .as_ref()
+            .and_then(|models| models.get(&role))
+            .cloned()
+        else {
+            let error = errors::not_found("role", "model role", role.as_str());
+            return self
+                .commit(
+                    active,
+                    &mut cell,
+                    Input::ModelFailed {
+                        error,
+                        provider: None,
+                        model: None,
+                    },
+                )
+                .await;
+        };
+        let attempt = progress.attempt as usize;
+        let targets = reducer::model_targets(&binding);
+        let Some((provider_name, model)) = targets.get(attempt).cloned() else {
+            let error = errors::internal("the model action has no binding left to try");
+            return self
+                .commit(
+                    active,
+                    &mut cell,
+                    Input::ModelFailed {
+                        error,
+                        provider: None,
+                        model: None,
+                    },
+                )
+                .await;
+        };
+        let options = if attempt == 0 {
+            binding.options.clone()
+        } else {
+            binding
+                .fallback
+                .as_ref()
+                .and_then(|fallback| fallback.get(attempt - 1))
+                .and_then(|target| target.options.clone())
+        };
+        let context = cell.record.config.context.clone();
+        let workspace = cell
+            .record
+            .workspace
+            .as_ref()
+            .and_then(|id| active.workspace(id));
+        let workspaces = super::lock(&active.workspaces).clone();
+        let deadline = self.deadline(&cell, cell.record.model_ms());
+        let run = cell.record.run.clone();
+        drop(cell);
+
+        // The context builder, when the configuration has `context` (see crate::context).
+        let mut call_args = args;
+        let mut assembled = None;
+        if let Some(context) = context {
+            let builder_name = context
+                .builder
+                .clone()
+                .unwrap_or_else(|| crate::ids::name("default"));
+            let Some(builder) = active.ext.builders.get(builder_name.as_str()).cloned() else {
+                let error = errors::validation_failed(
+                    "config",
+                    format!("unknown context builder {builder_name}"),
+                );
+                return self.model_failed(active, &phase, error, None, None).await;
+            };
+            let request = ContextRequest {
+                run: run.clone(),
+                effect: effect.clone(),
+                role: role.clone(),
+                args: call_args.clone(),
+                workspace,
+                workspaces,
+                max_tokens: context.max_tokens,
+                max_bytes: context.max_bytes,
+                options: context.options.clone(),
+            };
+            let name = builder_name.clone();
+            let assembling = isolated(
+                async move { builder.assemble(request).await },
+                move |message| {
+                    Err(ErrorObject::new(
+                        ErrorCode::ModelFailed,
+                        format!("the context builder {name} panicked: {message}"),
+                    ))
+                },
+            );
+            match self.race(assembling, deadline.at_ms, &active.cancel).await {
+                Raced::Done(Ok(context)) => {
+                    assembled = Some(Assembled {
+                        builder: builder_name,
+                        bytes: context.bytes(),
+                        items: context.items,
+                        tokens: context.tokens,
+                    });
+                    call_args = context.args;
+                }
+                Raced::Done(Err(error)) => {
+                    return self.model_failed(active, &phase, error, None, None).await
+                }
+                Raced::Deadline => {
+                    let error = errors::deadline_exceeded("assembling the context", deadline.ms);
+                    return self.model_failed(active, &phase, error, None, None).await;
+                }
+                Raced::Cancelled => return Flow::Continue,
+            }
+        }
+        let Some(provider) = active.ext.providers.get(provider_name.as_str()).cloned() else {
+            let error = ErrorObject::new(
+                ErrorCode::ModelFailed,
+                format!("the model provider {provider_name} is not available in this engine"),
+            );
+            return self
+                .model_failed(active, &phase, error, Some(provider_name), model)
+                .await;
+        };
+
+        // The started mark, then the call.
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, &phase) {
+            return Flow::Continue;
+        }
+        let started = Input::ModelStarted {
+            provider: provider_name.clone(),
+            model: model.clone(),
+            context: assembled,
+        };
+        if let Flow::Stop = self.commit(active, &mut cell, started).await {
+            return Flow::Stop;
+        }
+        let Phase::Act {
+            progress:
+                Progress {
+                    started: Some(Started { call: call_id, .. }),
+                    ..
+                },
+            ..
+        } = cell.record.phase.clone()
+        else {
+            return Flow::Continue;
+        };
+        let phase = cell.record.phase.clone();
+        let deadline = self.deadline(&cell, cell.record.model_ms());
+        drop(cell);
+
+        let call = ModelCall {
+            call: call_id.clone(),
+            effect: effect.clone(),
+            run: run.clone(),
+            role: role.clone(),
+            provider: provider_name.clone(),
+            model: model.clone(),
+            args: call_args,
+            options,
+            deadline_ms: deadline.ms,
+            attempt: attempt as u64 + 1,
+        };
+        if self.tap.is_some() {
+            let mut request = InvokeRequest::new(
+                call_id.clone(),
+                AdapterCapability::model(provider_name.clone()),
+                run.clone(),
+                call.args.clone(),
+                deadline.ms,
+            );
+            request.effect = Some(effect.clone());
+            request.options = call.options.clone();
+            self.tap_value(MessageKind::InvokeRequest, &request);
+        }
+        let token = active.cancel.child();
+        let sink = self
+            .delta_sink(&run, &call_id, &role, false)
+            .closed_by(token.clone());
+        let began = self.clock.now_ms();
+        let calling = {
+            let (sink, stop, name) = (sink.clone(), token.clone(), provider_name.clone());
+            stoppable(
+                async move { provider.call(call, sink, stop).await },
+                token.clone(),
+                move |message| {
+                    Err(ErrorObject::new(
+                        ErrorCode::ModelFailed,
+                        format!("the model provider {name} panicked: {message}"),
+                    ))
+                },
+            )
+        };
+        let outcome = self.race(calling, deadline.at_ms, &active.cancel).await;
+        sink.close();
+        if !matches!(outcome, Raced::Done(_)) {
+            token.cancel();
+        }
+
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, &phase) {
+            return Flow::Continue;
+        }
+        let duration = Some(self.clock.now_ms().saturating_sub(began));
+        match outcome {
+            Raced::Cancelled => Flow::Continue,
+            Raced::Deadline if deadline.budget => self.elapsed_exceeded(active, &mut cell).await,
+            Raced::Deadline => {
+                let error = errors::deadline_exceeded("the model call", deadline.ms);
+                self.commit(
+                    active,
+                    &mut cell,
+                    Input::ModelFailed {
+                        error,
+                        provider: Some(provider_name),
+                        model,
+                    },
+                )
+                .await
+            }
+            Raced::Done(Err(error)) => {
+                self.commit(
+                    active,
+                    &mut cell,
+                    Input::ModelFailed {
+                        error: error.from_model(),
+                        provider: Some(provider_name),
+                        model,
+                    },
+                )
+                .await
+            }
+            Raced::Done(Ok(output)) => {
+                self.tap_value(
+                    MessageKind::InvokeReply,
+                    &InvokeReply::new(call_id, output.value.clone()),
+                );
+                let usage = output.effective_usage();
+                let limited = cell.record.config.budget.as_ref().is_some_and(|budget| {
+                    budget.max_tokens.is_some() || budget.max_cost_usd.is_some()
+                });
+                let facts = if limited {
+                    self.facts(active, &cell.record, None).await
+                } else {
+                    Default::default()
+                };
+                self.commit(
+                    active,
+                    &mut cell,
+                    Input::ModelCompleted {
+                        value: output.value,
+                        usage,
+                        duration_ms: duration,
+                        facts,
+                    },
+                )
+                .await
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ tool actions
+
+    async fn tool(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        mut cell: MutexGuard<'_, Cell>,
+        effect: EffectId,
+        action: Action,
+        progress: Progress,
+    ) -> Flow {
+        let Action::Tool {
+            name,
+            args,
+            workspace: named,
+        } = action
+        else {
+            return Flow::Continue;
+        };
+        let phase = cell.record.phase.clone();
+        let workspace_id = named.clone().or_else(|| cell.record.workspace.clone());
+        let listed = cell
+            .record
+            .config
+            .tools
+            .iter()
+            .flatten()
+            .any(|tool| tool == &name);
+        let registered = active
+            .ext
+            .tools
+            .get(name.as_str())
+            .filter(|_| listed)
+            .cloned();
+
+        // Recovery: a started mark without a result (section 10.3).
+        if let Some(started) = progress.started.clone() {
+            let Some(registered) = registered.as_ref() else {
+                let input = Input::Reconciled {
+                    outcome: reins_protocol::events::ReconcileOutcome::Unknown,
+                    output: None,
+                    revision_after: None,
+                };
+                return self.commit(active, &mut cell, input).await;
+            };
+            if !registered.spec.idempotent {
+                let base_hashes = progress.base_hashes.clone();
+                drop(cell);
+                return self
+                    .reconcile(active, &phase, effect, name, args, started, base_hashes)
+                    .await;
+            }
+            // An idempotent tool is executed again, with a new call ID.
+        }
+
+        if !progress.authorized {
+            if progress.request.is_some() {
+                // Deferred and not answered: the run waits (its status says so).
+                self.stop_driving(active);
+                return Flow::Stop;
+            }
+            // 1. Lookup, argument validation, isolation.
+            let Some(registered) = registered else {
+                let error = errors::not_found("tool", "tool", name.as_str());
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            };
+            let workspace = match &workspace_id {
+                Some(id) => match active.workspace(id) {
+                    Some(workspace) => Some(workspace),
+                    None => {
+                        let error = errors::not_found("workspace", "workspace", id.as_str());
+                        return self
+                            .commit(active, &mut cell, Input::ToolRejected { error })
+                            .await;
+                    }
+                },
+                None => None,
+            };
+            let args_value = Value::Object(args.clone());
+            if let Err(issues) = registered.input.validate(&args_value) {
+                let issue = &issues[0];
+                let error = errors::validation_failed_at(
+                    "input",
+                    &issue.path,
+                    format!("the arguments of {name} are not valid: {}", issue.message),
+                );
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
+            if let Some(error) = self.isolation_unavailable(&registered.spec, &name) {
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
+            // 2. The permission check: earlier denial, grants, policy.
+            let args_hash = crate::hash::args_hash(&args);
+            if cell
+                .record
+                .denied(name.as_str(), &args_hash, workspace_id.as_ref())
+            {
+                let error = ErrorObject::new(
+                    ErrorCode::Denied,
+                    format!("{name} with these arguments was denied earlier in this run"),
+                )
+                .with_data_object(json!({"source": "previous"}));
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
+            let effects = registered.spec.effects.clone();
+            let run_grants = cell.record.config.grants.clone().unwrap_or_default();
+            let workspace_grants = workspace
+                .as_ref()
+                .map(|workspace| workspace.grants())
+                .unwrap_or_default();
+            let uncovered: Vec<EffectClass> = effects
+                .iter()
+                .copied()
+                .filter(|effect| {
+                    !run_grants.contains(effect)
+                        || (WORKSPACE_EFFECTS.contains(effect)
+                            && !workspace_grants.contains(effect))
+                })
+                .collect();
+            if !uncovered.is_empty() {
+                let names: Vec<&str> = uncovered.iter().map(|effect| effect.as_str()).collect();
+                let error = ErrorObject::new(
+                    ErrorCode::Denied,
+                    format!("the grants do not cover {}", names.join(", ")),
+                )
+                .with_data_object(json!({"source": "grants", "effects": names}));
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
+            let patch = registered.tool.patch(&args);
+            let paths = registered
+                .tool
+                .paths(&args)
+                .or_else(|| patch.as_deref().and_then(crate::diff::paths));
+            if let Some(bad) = paths.iter().flatten().find(|path| !confined(path)) {
+                let error = errors::validation_failed_at(
+                    "input",
+                    "",
+                    format!("the call names a path outside its workspace: {bad:?}"),
+                );
+                return self
+                    .commit(active, &mut cell, Input::ToolRejected { error })
+                    .await;
+            }
+            let policy = cell.record.config.policy.clone();
+            let deadline = self.deadline(&cell, cell.record.decide_ms());
+            drop(cell);
+
+            // The binding of a possible approval, and the policy's decision.
+            let revision = match &workspace {
+                Some(workspace) => workspace.revision().await.ok(),
+                None => None,
+            };
+            let patch_artifact = patch.as_ref().map(|text| {
+                ArtifactRecord::new(
+                    ArtifactKind::Diff,
+                    Some("text/x-diff"),
+                    text.clone().into_bytes(),
+                )
+            });
+            let mut base_hashes = None;
+            if let (Some(workspace), Some(_)) = (&workspace, &patch) {
+                let mut hashes = std::collections::BTreeMap::new();
+                for path in paths.iter().flatten() {
+                    hashes.insert(path.clone(), workspace.hash(path).await.ok().flatten());
+                }
+                base_hashes = Some(hashes);
+            }
+            let (decision, reason, rule, deadline_ms) = match policy {
+                Some(ConfigPolicy::Host(host)) => {
+                    // The host policy may read the patch through `artifact` while it decides
+                    // (section 7.8): store it first. Content-addressed, so storing it again with
+                    // the decision changes nothing.
+                    if let Some(artifact) = &patch_artifact {
+                        if let Err(error) =
+                            self.store.put_artifact(&active.id, artifact.clone()).await
+                        {
+                            let mut cell = active.cell.lock().await;
+                            if !Self::current(&cell, &phase) {
+                                return Flow::Continue;
+                            }
+                            self.evict(active, &mut cell);
+                            if matches!(error, crate::store::StoreError::Unavailable(_)) {
+                                self.recover_later(&active.id);
+                            }
+                            self.stop_driving(active);
+                            return Flow::Stop;
+                        }
+                    }
+                    let query = PolicyQuery {
+                        effect: effect.clone(),
+                        tool: name.clone(),
+                        args: args.clone(),
+                        args_hash: args_hash.clone(),
+                        effects: effects.clone(),
+                        workspace: workspace_id.clone(),
+                        workspace_revision: revision.clone(),
+                        paths: paths.clone(),
+                        patch_ref: patch_artifact
+                            .as_ref()
+                            .map(|artifact| artifact.descriptor.reference.clone()),
+                    };
+                    let policy = active.ext.policies.get(host.name.as_str()).cloned();
+                    match policy {
+                        None => (
+                            PolicyDecisionKind::Deny,
+                            Some(format!("the host policy {} is not available", host.name)),
+                            None,
+                            None,
+                        ),
+                        Some(policy) => match self
+                            .race(
+                                isolated(async move { policy.decide(query).await }, |message| {
+                                    PolicyDecision {
+                                        decision: PolicyDecisionKind::Deny,
+                                        reason: Some(format!(
+                                            "the host policy panicked: {message}"
+                                        )),
+                                        deadline_ms: None,
+                                    }
+                                }),
+                                deadline.at_ms,
+                                &active.cancel,
+                            )
+                            .await
+                        {
+                            Raced::Done(answer) => {
+                                (answer.decision, answer.reason, None, answer.deadline_ms)
+                            }
+                            Raced::Deadline => (
+                                PolicyDecisionKind::Deny,
+                                Some("the host policy did not answer in time".to_owned()),
+                                None,
+                                None,
+                            ),
+                            Raced::Cancelled => return Flow::Continue,
+                        },
+                    }
+                }
+                other => {
+                    let rules = match other {
+                        Some(ConfigPolicy::Static(rules)) => rules,
+                        _ => StaticPolicy {
+                            default: PolicyDecisionKind::Deny,
+                            rules: None,
+                        },
+                    };
+                    let verdict =
+                        crate::policy::evaluate(&rules, name.as_str(), &effects, paths.as_deref());
+                    (
+                        verdict.decision.decision,
+                        verdict.decision.reason,
+                        verdict.rule,
+                        verdict.decision.deadline_ms,
+                    )
+                }
+            };
+            let binding = Binding {
+                workspace: workspace_id.clone(),
+                workspace_revision: revision,
+                paths,
+                base_hashes,
+                patch: patch_artifact,
+            };
+            let mut cell = active.cell.lock().await;
+            if !Self::current(&cell, &phase) {
+                return Flow::Continue;
+            }
+            let input = Input::PolicyDecided {
+                decision,
+                reason,
+                rule,
+                deadline_ms,
+                args_hash,
+                effects,
+                binding,
+            };
+            return self.commit(active, &mut cell, input).await;
+        }
+
+        // Authorized. An action the host allowed runs only while its binding holds.
+        let Some(registered) = registered else {
+            let error = errors::not_found("tool", "tool", name.as_str());
+            return self
+                .commit(active, &mut cell, Input::ToolRejected { error })
+                .await;
+        };
+        // The engine that executes must provide the isolation (section 10.12), whichever engine
+        // authorized the action: an approval may be resolved on another machine than the one
+        // that asked for it, and a recovered run may move to one.
+        if let Some(error) = self.isolation_unavailable(&registered.spec, &name) {
+            return self
+                .commit(active, &mut cell, Input::ToolRejected { error })
+                .await;
+        }
+        if let Some(request) = &progress.request {
+            if let Some(PendingRequest::Approval(view)) = cell
+                .record
+                .request(request.as_str())
+                .map(|found| found.view.clone())
+            {
+                if binding_broken(active, &view).await.is_some() {
+                    return self
+                        .commit(
+                            active,
+                            &mut cell,
+                            Input::BindingBroken {
+                                request: request.clone(),
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+        let workspace = workspace_id.as_ref().and_then(|id| active.workspace(id));
+        let run_grants = cell.record.config.grants.clone().unwrap_or_default();
+        let handle = match &workspace {
+            Some(workspace) => {
+                match handle(workspace.as_ref(), &run_grants, &registered.spec.effects).await {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        return self
+                            .commit(active, &mut cell, Input::ToolRejected { error })
+                            .await
+                    }
+                }
+            }
+            None => None,
+        };
+        let started = Input::ToolStarted {
+            workspace: workspace_id.clone(),
+            revision: handle.as_ref().map(|handle| handle.revision.clone()),
+        };
+        if let Flow::Stop = self.commit(active, &mut cell, started).await {
+            return Flow::Stop;
+        }
+        let Phase::Act {
+            progress:
+                Progress {
+                    started: Some(Started { call: call_id, .. }),
+                    ..
+                },
+            ..
+        } = cell.record.phase.clone()
+        else {
+            return Flow::Continue;
+        };
+        let phase = cell.record.phase.clone();
+        let deadline = self.deadline(&cell, cell.record.tool_ms());
+        let run = cell.record.run.clone();
+        let next_workspace = Arc::new(AtomicU64::new(cell.record.counters.workspaces));
+        drop(cell);
+
+        let sources: HashMap<WorkspaceId, Arc<dyn crate::workspace::Workspace>> =
+            super::lock(&active.workspaces).clone();
+        let allocate = {
+            let next = next_workspace.clone();
+            Arc::new(move || {
+                crate::ids::scoped(
+                    crate::ids::ScopedKind::Workspace,
+                    next.fetch_add(1, Ordering::SeqCst) + 1,
+                )
+            })
+        };
+        let forks = Forks::new(sources, allocate);
+        let call = ToolCall {
+            call: call_id.clone(),
+            effect: effect.clone(),
+            run: run.clone(),
+            tool: name.clone(),
+            args: args.clone(),
+            deadline_ms: deadline.ms,
+            handle: handle.clone(),
+            workspace: workspace.clone(),
+            base_hashes: progress.base_hashes.clone(),
+            forks: Some(forks.clone()),
+        };
+        if self.tap.is_some() {
+            let mut request = InvokeRequest::new(
+                call_id.clone(),
+                AdapterCapability::tool(name.clone()),
+                run.clone(),
+                args.clone(),
+                deadline.ms,
+            );
+            request.effect = Some(effect.clone());
+            request.handles = handle.clone().map(|handle| Handles {
+                workspace: Some(handle),
+            });
+            self.tap_value(MessageKind::InvokeRequest, &request);
+        }
+        let token = active.cancel.child();
+        let sink = self
+            .delta_sink(&run, &call_id, &name, true)
+            .closed_by(token.clone());
+        let began = self.clock.now_ms();
+        let tool = registered.tool.clone();
+        let invoking = {
+            let (sink, stop, name) = (sink.clone(), token.clone(), name.clone());
+            stoppable(
+                async move { tool.invoke(call, sink, stop).await },
+                token.clone(),
+                move |message| {
+                    Err(ErrorObject::new(
+                        ErrorCode::ToolFailed,
+                        format!("the tool {name} panicked: {message}"),
+                    ))
+                },
+            )
+        };
+        let outcome = self.race(invoking, deadline.at_ms, &active.cancel).await;
+        sink.close();
+        if !matches!(outcome, Raced::Done(_)) {
+            token.cancel();
+        }
+        let revision_after = match &workspace {
+            Some(workspace) => workspace.revision().await.ok(),
+            None => None,
+        };
+
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, &phase) {
+            return Flow::Continue;
+        }
+        let duration_ms = Some(self.clock.now_ms().saturating_sub(began));
+        match outcome {
+            Raced::Cancelled => Flow::Continue,
+            Raced::Deadline if deadline.budget => self.elapsed_exceeded(active, &mut cell).await,
+            Raced::Deadline => {
+                let error = errors::deadline_exceeded(&format!("{name}"), deadline.ms);
+                self.commit(active, &mut cell, Input::ToolFailed { error, duration_ms })
+                    .await
+            }
+            Raced::Done(Err(error)) => {
+                self.commit(
+                    active,
+                    &mut cell,
+                    Input::ToolFailed {
+                        error: error.from_tool(),
+                        duration_ms,
+                    },
+                )
+                .await
+            }
+            Raced::Done(Ok(output)) => {
+                if let Some(problem) = registered
+                    .output
+                    .as_ref()
+                    .and_then(|schema| schema.validate(&output.value).err())
+                {
+                    let issue = &problem[0];
+                    let error = errors::validation_failed_at(
+                        "output",
+                        &issue.path,
+                        format!(
+                            "the value of {name} does not satisfy its output schema: {}",
+                            issue.message
+                        ),
+                    );
+                    return self
+                        .commit(active, &mut cell, Input::ToolFailed { error, duration_ms })
+                        .await;
+                }
+                let mut reply = InvokeReply::new(call_id.clone(), output.value.clone());
+                if !output.evidence.is_empty() {
+                    reply.evidence = Some(output.evidence.clone());
+                }
+                self.tap_value(MessageKind::InvokeReply, &reply);
+                let mut forked = Vec::new();
+                for created in forks.created() {
+                    let id = created.workspace.id().clone();
+                    forked.push(WorkspaceRecord {
+                        id: id.clone(),
+                        spec: None,
+                        parent: Some(created.parent.clone()),
+                        base_revision: created.workspace.base_revision(),
+                    });
+                    super::lock(&active.workspaces).insert(id, created.workspace.clone());
+                }
+                let input = Input::ToolCompleted {
+                    value: output.value,
+                    evidence: output.evidence,
+                    revision_after,
+                    duration_ms,
+                    forked,
+                };
+                self.commit(active, &mut cell, input).await
+            }
+        }
+    }
+
+    /// Determine what happened to an interrupted call of a tool that is not idempotent.
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        phase: &Phase,
+        effect: EffectId,
+        name: Name,
+        args: serde_json::Map<String, Value>,
+        started: Started,
+        base_hashes: Option<reins_protocol::common::BaseHashes>,
+    ) -> Flow {
+        let Some(registered) = active.ext.tools.get(name.as_str()).cloned() else {
+            return Flow::Continue;
+        };
+        let workspace = started
+            .workspace
+            .as_ref()
+            .and_then(|id| active.workspace(id));
+        let (run_grants, deadline, run) = {
+            let cell = active.cell.lock().await;
+            (
+                cell.record.config.grants.clone().unwrap_or_default(),
+                self.deadline(&cell, cell.record.tool_ms()),
+                cell.record.run.clone(),
+            )
+        };
+        let mut handle = match &workspace {
+            Some(workspace) => handle(workspace.as_ref(), &run_grants, &registered.spec.effects)
+                .await
+                .ok(),
+            None => None,
+        };
+        if let (Some(handle), Some(revision)) = (&mut handle, &started.revision) {
+            handle.revision = revision.clone();
+        }
+        let call = ToolCall {
+            call: started.call.clone(),
+            effect,
+            run,
+            tool: name.clone(),
+            args,
+            deadline_ms: deadline.ms,
+            handle,
+            workspace: workspace.clone(),
+            base_hashes,
+            forks: None,
+        };
+        let tool = registered.tool.clone();
+        let reconciling = isolated(async move { tool.reconcile(call).await }, |_| {
+            Reconciliation::Unknown
+        });
+        let outcome = match self.race(reconciling, deadline.at_ms, &active.cancel).await {
+            Raced::Done(outcome) => outcome,
+            Raced::Deadline => Reconciliation::Unknown,
+            Raced::Cancelled => return Flow::Continue,
+        };
+        let revision_after = match &workspace {
+            Some(workspace) => workspace.revision().await.ok(),
+            None => None,
+        };
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, phase) {
+            return Flow::Continue;
+        }
+        use reins_protocol::events::ReconcileOutcome;
+        let input = match outcome {
+            Reconciliation::Applied(ToolOutput { value, evidence }) => Input::Reconciled {
+                outcome: ReconcileOutcome::Applied,
+                output: Some((value, evidence)),
+                revision_after,
+            },
+            Reconciliation::NotApplied => Input::Reconciled {
+                outcome: ReconcileOutcome::NotApplied,
+                output: None,
+                revision_after,
+            },
+            Reconciliation::Unknown => Input::Reconciled {
+                outcome: ReconcileOutcome::Unknown,
+                output: None,
+                revision_after,
+            },
+        };
+        self.commit(active, &mut cell, input).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_must_stay_inside_the_workspace() {
+        for good in ["a.py", "src/lib.rs", "a/b/c"] {
+            assert!(confined(good), "{good}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../b",
+            "a//b",
+            "./a",
+            "a\\b",
+        ] {
+            assert!(!confined(bad), "{bad}");
+        }
+    }
+
+    /// Sets its flag when the future holding it is dropped, which is what an abort does.
+    struct Dropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A model or tool call whose caller gives up (a cancel, a deadline) is told to stop and may
+    /// still wind down: its task is not aborted before it has seen the stop (section 10.7).
+    #[tokio::test]
+    async fn a_call_given_up_is_told_to_stop_before_its_task_is_aborted() {
+        let stop = CancelToken::new();
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let call = {
+            let (observed, told) = (stop.clone(), told.clone());
+            stoppable(
+                async move {
+                    observed.cancelled().await;
+                    told.store(true, Ordering::SeqCst);
+                },
+                stop.clone(),
+                |_| (),
+            )
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), call)
+                .await
+                .is_err(),
+            "the call waits"
+        );
+        for _ in 0..200 {
+            if told.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(stop.is_cancelled());
+        assert!(
+            told.load(Ordering::SeqCst),
+            "the call saw the stop and ended on its own"
+        );
+    }
+
+    /// A call that ignores the stop is aborted once the grace period is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_ignores_the_stop_is_aborted_after_the_grace_period() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let call = {
+            let guard = Dropped(dropped.clone());
+            stoppable(
+                async move {
+                    let _guard = guard;
+                    tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+                },
+                CancelToken::new(),
+                |_| (),
+            )
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), call)
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(STOP_GRACE_MS / 2)).await;
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "still within the grace period"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(STOP_GRACE_MS)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "aborted after the grace period"
+        );
+    }
+
+    /// Other extensions (a controller, a policy) are dropped at once when their caller gives up.
+    #[tokio::test(start_paused = true)]
+    async fn an_isolated_extension_is_aborted_at_once() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let call = {
+            let guard = Dropped(dropped.clone());
+            isolated(
+                async move {
+                    let _guard = guard;
+                    tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+                },
+                |_| (),
+            )
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), call)
+                .await
+                .is_err()
+        );
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+}

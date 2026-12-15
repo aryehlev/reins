@@ -15,13 +15,14 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::common::{
-    string_enum, ActionType, ApprovalDecision, BaseHashes, BoundEvidence, DiffRef, EffectClasses, JsonSchema,
-    ModelUsage, Paths, PolicyDecisionKind, RunStatus, TerminalStatus, Usage,
+    string_enum, ActionType, ApprovalDecision, BaseHashes, BoundEvidence, DiffRef, EffectClasses,
+    JsonSchema, ModelUsage, Paths, PolicyDecisionKind, RunStatus, TerminalStatus, Usage,
 };
 use crate::envelope::Extensions;
 use crate::error::ErrorObject;
 use crate::ident::{
-    ArtifactId, CallId, Digest, EffectId, Name, RequestId, RevisionId, RunId, SignalId, Timestamp, WorkspaceId,
+    ArtifactId, CallId, Digest, EffectId, Name, RequestId, RevisionId, RunId, SignalId, Timestamp,
+    WorkspaceId,
 };
 use crate::serde_util::{float, int, opt_int, present};
 
@@ -131,7 +132,9 @@ impl<'de> Deserialize<'de> for Ephemeral {
         if bool::deserialize(deserializer)? {
             Ok(Ephemeral)
         } else {
-            Err(de::Error::custom("`ephemeral` is true whenever it is present"))
+            Err(de::Error::custom(
+                "`ephemeral` is true whenever it is present",
+            ))
         }
     }
 }
@@ -161,7 +164,11 @@ pub struct ContextItem {
     #[serde(deserialize_with = "int")]
     pub bytes: u64,
     /// Size of the item in tokens, when known.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tokens: Option<u64>,
     /// True when the item was included.
     pub selected: bool,
@@ -942,7 +949,10 @@ impl Event {
     /// Whether the event is the last durable event of its run: `run.completed`, `run.failed` or
     /// `run.cancelled`.
     pub fn is_final(&self) -> bool {
-        matches!(self, Event::RunCompleted(_) | Event::RunFailed(_) | Event::RunCancelled(_))
+        matches!(
+            self,
+            Event::RunCompleted(_) | Event::RunFailed(_) | Event::RunCancelled(_)
+        )
     }
 }
 
@@ -956,7 +966,9 @@ impl<'de> Deserialize<'de> for Event {
 fn unknown_event_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let event_type = String::deserialize(deserializer)?;
     if event_type.is_empty() {
-        Err(de::Error::custom("the member `type` of an event is not empty"))
+        Err(de::Error::custom(
+            "the member `type` of an event is not empty",
+        ))
     } else if Event::TYPES.contains(&event_type.as_str()) {
         Err(de::Error::custom(format_args!(
             "{event_type:?} is an event type version 1 defines, not an unknown one"
@@ -1072,9 +1084,13 @@ impl<'de> Deserialize<'de> for AnyEvent {
             .and_then(Value::as_str)
             .is_some_and(|event_type| Event::TYPES.contains(&event_type));
         if defined {
-            Event::from_value(value).map(AnyEvent::Known).map_err(de::Error::custom)
+            Event::from_value(value)
+                .map(AnyEvent::Known)
+                .map_err(de::Error::custom)
         } else {
-            UnknownEvent::deserialize(value).map(AnyEvent::Unknown).map_err(de::Error::custom)
+            UnknownEvent::deserialize(value)
+                .map(AnyEvent::Unknown)
+                .map_err(de::Error::custom)
         }
     }
 }
@@ -1112,8 +1128,12 @@ mod tests {
         let other = json!({"type": "input.expired", "run": "r", "seq": 2, "id": "q"});
         assert!(serde_json::from_value::<InputExpired>(other.clone()).is_ok());
         assert!(serde_json::from_value::<ApprovalExpired>(other).is_err());
-        assert!(serde_json::from_value::<InputExpired>(json!({"run": "r", "seq": 2, "id": "q"})).is_err());
-        let unknown_member = json!({"type": "input.expired", "run": "r", "seq": 2, "id": "q", "extra": 1});
+        assert!(
+            serde_json::from_value::<InputExpired>(json!({"run": "r", "seq": 2, "id": "q"}))
+                .is_err()
+        );
+        let unknown_member =
+            json!({"type": "input.expired", "run": "r", "seq": 2, "id": "q", "extra": 1});
         assert!(serde_json::from_value::<InputExpired>(unknown_member.clone()).is_err());
         assert!(serde_json::from_value::<Event>(unknown_member.clone()).is_err());
         // A defined type that does not follow its definition is not an unknown event.
@@ -1122,7 +1142,13 @@ mod tests {
 
     #[test]
     fn constructors_fill_the_constants() {
-        let delta = ModelDelta::new("r".parse().unwrap(), 4, "call_1".parse().unwrap(), "coder".parse().unwrap(), json!({"text": "Hi"}));
+        let delta = ModelDelta::new(
+            "r".parse().unwrap(),
+            4,
+            "call_1".parse().unwrap(),
+            "coder".parse().unwrap(),
+            json!({"text": "Hi"}),
+        );
         assert_eq!(
             serde_json::to_value(&delta).unwrap(),
             json!({"type": "model.delta", "run": "r", "seq": 4, "ephemeral": true, "call": "call_1", "name": "coder", "delta": {"text": "Hi"}})
@@ -1131,7 +1157,10 @@ mod tests {
         let not_ephemeral = json!({"type": "model.delta", "run": "r", "seq": 4, "ephemeral": false, "call": "c", "name": "n", "delta": 1});
         assert!(serde_json::from_value::<Event>(not_ephemeral).is_err());
         assert_eq!(TypeTag::<RunFailed>::new().as_str(), "run.failed");
-        assert_eq!(format!("{:?}", TypeTag::<RunFailed>::new()), "\"run.failed\"");
+        assert_eq!(
+            format!("{:?}", TypeTag::<RunFailed>::new()),
+            "\"run.failed\""
+        );
     }
 
     #[test]
@@ -1151,7 +1180,10 @@ mod tests {
             json!({"type": "later.added", "seq": 1}),
             json!({"type": "later.added", "run": "r"}),
         ] {
-            assert!(serde_json::from_value::<AnyEvent>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<AnyEvent>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
         let defined = json!({"type": "run.failed", "run": "r", "seq": 1});
         assert!(serde_json::from_value::<UnknownEvent>(defined).is_err());
@@ -1162,6 +1194,9 @@ mod tests {
         assert_eq!(Event::TYPES.len(), 33);
         assert_eq!(Event::TYPES[0], "run.started");
         assert_eq!(Event::TYPES[32], "custom");
-        assert_eq!(RunStatus::from(ActiveStatus::AwaitingInput), RunStatus::AwaitingInput);
+        assert_eq!(
+            RunStatus::from(ActiveStatus::AwaitingInput),
+            RunStatus::AwaitingInput
+        );
     }
 }

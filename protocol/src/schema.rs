@@ -23,7 +23,9 @@ use jsonschema::{Draft, Registry, ValidationError, Validator};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::adapter::{CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, WorkerHelloRequest};
+use crate::adapter::{
+    CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, WorkerHelloRequest,
+};
 use crate::codec::{self, LineError};
 use crate::common::ProtocolRange;
 use crate::config::RunConfig;
@@ -145,11 +147,14 @@ impl fmt::Display for SchemaFile {
 }
 
 static DOCUMENTS: LazyLock<[Value; 7]> = LazyLock::new(|| {
-    SchemaFile::ALL.map(|file| serde_json::from_str(file.text()).expect("an embedded schema is valid JSON"))
+    SchemaFile::ALL
+        .map(|file| serde_json::from_str(file.text()).expect("an embedded schema is valid JSON"))
 });
 
 static REGISTRY: LazyLock<Registry<'static>> = LazyLock::new(|| {
-    let resources = SchemaFile::ALL.into_iter().map(|file| (file.id(), file.json()));
+    let resources = SchemaFile::ALL
+        .into_iter()
+        .map(|file| (file.id(), file.json()));
     Registry::new()
         .draft(Draft::Draft202012)
         .extend(resources)
@@ -310,7 +315,11 @@ definitions! {
 impl Definition {
     /// The definition `name` of `schema`, if the file has one.
     pub fn find(schema: SchemaFile, name: &str) -> Option<Definition> {
-        let (name, _) = schema.json().get("$defs")?.as_object()?.get_key_value(name)?;
+        let (name, _) = schema
+            .json()
+            .get("$defs")?
+            .as_object()?
+            .get_key_value(name)?;
         Some(Definition { schema, name })
     }
 
@@ -362,7 +371,11 @@ impl Definition {
 
     /// The absolute URI of the definition: the `$id` of its file and a JSON Pointer fragment.
     pub fn uri(&self) -> String {
-        format!("{SCHEMA_BASE}{}#/$defs/{}", self.schema.file_name(), self.name)
+        format!(
+            "{SCHEMA_BASE}{}#/$defs/{}",
+            self.schema.file_name(),
+            self.name
+        )
     }
 
     /// The definition itself, as a JSON value.
@@ -392,7 +405,9 @@ impl Definition {
             .offline()
             .build(&json!({ "$ref": self.uri() }))
             .map(Arc::new)
-            .unwrap_or_else(|error| panic!("the embedded definition {self} does not compile: {error}"));
+            .unwrap_or_else(|error| {
+                panic!("the embedded definition {self} does not compile: {error}")
+            });
         VALIDATORS
             .write()
             .unwrap_or_else(PoisonError::into_inner)
@@ -432,7 +447,8 @@ impl Definition {
         if self.is_message() {
             check_version(message)?;
         }
-        self.validate(message).map_err(|issues| invalid_message(&issues))
+        self.validate(message)
+            .map_err(|issues| invalid_message(&issues))
     }
 
     /// Check a parsed message ([`check`](Self::check)) and build the typed message from it.
@@ -441,7 +457,8 @@ impl Definition {
     /// [`DecideReply`] for [`Definition::DECIDE_REPLY`].
     pub fn decode<T: DeserializeOwned>(&self, message: Value) -> Result<T, ErrorObject> {
         self.check(&message)?;
-        T::deserialize(message).map_err(|error| ErrorObject::invalid_message(error.to_string(), None))
+        T::deserialize(message)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))
     }
 
     /// Read a JSON text that holds one object, check it and build the typed message.
@@ -456,7 +473,10 @@ impl Definition {
     /// Read one line as it arrives on a pipe, with or without its line terminator, check it and
     /// build the typed message. The rules of section 2.1 apply: the line is UTF-8 without a byte
     /// order mark and holds one JSON object without a raw line feed or carriage return.
-    pub fn parse_line<T: DeserializeOwned>(&self, line: impl AsRef<[u8]>) -> Result<T, ErrorObject> {
+    pub fn parse_line<T: DeserializeOwned>(
+        &self,
+        line: impl AsRef<[u8]>,
+    ) -> Result<T, ErrorObject> {
         match codec::parse_line(line.as_ref()) {
             Ok(Some(object)) => self.decode(Value::Object(object)),
             Ok(None) => Err(LineError::Blank.to_error()),
@@ -467,7 +487,12 @@ impl Definition {
 
 impl fmt::Display for Definition {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}#/$defs/{}", self.schema.file_name(), self.name)
+        write!(
+            formatter,
+            "{}#/$defs/{}",
+            self.schema.file_name(),
+            self.name
+        )
     }
 }
 
@@ -531,20 +556,28 @@ pub fn check_version(message: &Value) -> Result<(), ErrorObject> {
 /// [`check_version`] on the member `v` itself.
 pub(crate) fn check_version_member(version: Option<&Value>) -> Result<(), ErrorObject> {
     let Some(version) = version else {
-        return Err(ErrorObject::invalid_message("the member `v` is missing", Some("/v")));
+        return Err(ErrorObject::invalid_message(
+            "the member `v` is missing",
+            Some("/v"),
+        ));
     };
     let received = match version {
         Value::Number(number) => number.as_u64().or_else(|| {
             number
                 .as_f64()
-                .filter(|float| float.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(float))
+                .filter(|float| {
+                    float.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(float)
+                })
                 .map(|float| float as u64)
         }),
         _ => None,
     };
     match received {
         Some(received) if received == u64::from(PROTOCOL_VERSION) => Ok(()),
-        Some(received) => Err(ErrorObject::unsupported_version(received, ProtocolRange::SUPPORTED)),
+        Some(received) => Err(ErrorObject::unsupported_version(
+            received,
+            ProtocolRange::SUPPORTED,
+        )),
         None => Err(ErrorObject::invalid_message(
             "the member `v` is not a protocol version: it must be a non-negative integer",
             Some("/v"),
@@ -588,7 +621,9 @@ fn selected_branch<'a>(
 }
 
 fn collect_issues(error: &ValidationError<'_>, issues: &mut Vec<ValidationIssue>) {
-    if let ValidationErrorKind::OneOfNotValid { context } | ValidationErrorKind::AnyOf { context } = error.kind() {
+    if let ValidationErrorKind::OneOfNotValid { context } | ValidationErrorKind::AnyOf { context } =
+        error.kind()
+    {
         if let Some(branch) = selected_branch(error.instance_path().as_str(), context) {
             for nested in branch {
                 collect_issues(nested, issues);
@@ -686,9 +721,21 @@ pub fn parse_host_request(line: &str) -> Result<HostRequest, ErrorObject> {
     };
     check_version(&message)?;
     let definition = match message.get("op") {
-        Some(Value::String(op)) => Definition::host_request(op).ok_or_else(|| ErrorObject::unsupported_op(op))?,
-        Some(_) => return Err(ErrorObject::invalid_message("the member `op` is not a string", Some("/op"))),
-        None => return Err(ErrorObject::invalid_message("the member `op` is missing", Some("/op"))),
+        Some(Value::String(op)) => {
+            Definition::host_request(op).ok_or_else(|| ErrorObject::unsupported_op(op))?
+        }
+        Some(_) => {
+            return Err(ErrorObject::invalid_message(
+                "the member `op` is not a string",
+                Some("/op"),
+            ))
+        }
+        None => {
+            return Err(ErrorObject::invalid_message(
+                "the member `op` is missing",
+                Some("/op"),
+            ))
+        }
     };
     definition.decode(message)
 }
@@ -705,7 +752,10 @@ pub fn parse_run_config(text: &str) -> Result<RunConfig, ErrorObject> {
 
 /// Read what answers a request from a line: the successful reply described by `definition`, or
 /// an error reply. A message with the member `error` is checked as an error reply.
-pub fn parse_response<T: DeserializeOwned>(definition: Definition, line: &str) -> Result<Response<T>, ErrorObject> {
+pub fn parse_response<T: DeserializeOwned>(
+    definition: Definition,
+    line: &str,
+) -> Result<Response<T>, ErrorObject> {
     let message = match codec::parse_line(line.as_bytes()) {
         Ok(Some(object)) => Value::Object(object),
         Ok(None) => return Err(LineError::Blank.to_error()),
@@ -715,6 +765,57 @@ pub fn parse_response<T: DeserializeOwned>(definition: Definition, line: &str) -
         Definition::ERROR_REPLY.decode(message).map(Response::Error)
     } else {
         definition.decode(message).map(Response::Ok)
+    }
+}
+
+/// A JSON Schema supplied by a party of the protocol rather than by this crate: a tool's
+/// `input_schema` or `output_schema` (section 5.2), or the `schema` of an `input` action
+/// (section 6.4).
+///
+/// It is compiled once, as JSON Schema draft 2020-12 unless the document says otherwise, and
+/// strictly offline: such a schema must be self-contained (section 5.2), so a reference to
+/// anything outside the document fails to compile instead of being fetched. Validation reports
+/// [`ValidationIssue`]s in the same form as [`Definition::validate`].
+#[derive(Clone)]
+pub struct CompiledSchema {
+    validator: Arc<Validator>,
+}
+
+impl CompiledSchema {
+    /// Compile `schema`. Fails with a description when it is not a usable JSON Schema.
+    pub fn compile(schema: &Value) -> Result<CompiledSchema, String> {
+        jsonschema::options()
+            .with_draft(Draft::Draft202012)
+            .offline()
+            .build(schema)
+            .map(|validator| CompiledSchema {
+                validator: Arc::new(validator),
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    /// Check `instance` against the schema.
+    pub fn validate(&self, instance: &Value) -> Result<(), Vec<ValidationIssue>> {
+        let mut issues = Vec::new();
+        for error in self.validator.iter_errors(instance) {
+            collect_issues(&error, &mut issues);
+        }
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(issues)
+        }
+    }
+
+    /// Whether `instance` satisfies the schema.
+    pub fn is_valid(&self, instance: &Value) -> bool {
+        self.validator.is_valid(instance)
+    }
+}
+
+impl fmt::Debug for CompiledSchema {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CompiledSchema")
     }
 }
 
@@ -729,7 +830,10 @@ mod tests {
             assert_eq!(file.json()["$id"], json!(file.id()), "{file}");
             assert_eq!(SchemaFile::from_name(file.name()), Some(file));
             assert_eq!(SchemaFile::from_name(file.file_name()), Some(file));
-            assert_eq!(SchemaFile::from_name(&format!("schema/{}", file.file_name())), Some(file));
+            assert_eq!(
+                SchemaFile::from_name(&format!("schema/{}", file.file_name())),
+                Some(file)
+            );
             assert!(REGISTRY.contains_resource(&file.id()), "{file}");
         }
         assert_eq!(SchemaFile::from_name("other"), None);
@@ -753,15 +857,22 @@ mod tests {
             }
         }
         assert!(count > Definition::NAMED.len());
-        assert_eq!(Definition::find(SchemaFile::Common, "NoSuchDefinition"), None);
-        assert_eq!(Definition::DECIDE_REPLY.to_string(), "controller.schema.json#/$defs/DecideReply");
+        assert_eq!(
+            Definition::find(SchemaFile::Common, "NoSuchDefinition"),
+            None
+        );
+        assert_eq!(
+            Definition::DECIDE_REPLY.to_string(),
+            "controller.schema.json#/$defs/DecideReply"
+        );
         assert!(Definition::DECIDE_REPLY.is_message());
         assert!(!Definition::ERROR.is_message());
     }
 
     #[test]
     fn issues_point_at_the_offending_member() {
-        let missing = json!({"v": 1, "id": "r/0", "state": {}, "action": {"type": "model", "args": {}}});
+        let missing =
+            json!({"v": 1, "id": "r/0", "state": {}, "action": {"type": "model", "args": {}}});
         let issues = validate(Definition::DECIDE_REPLY, &missing).unwrap_err();
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(issues[0].path, "/action/name");
@@ -782,7 +893,11 @@ mod tests {
         let secret = json!({"v": 1, "id": "r/0", "state": "hunter2-not-an-object", "action": {"type": "finish"}});
         let issues = validate(Definition::DECIDE_REPLY, &secret).unwrap_err();
         assert_eq!(issues[0].path, "/state");
-        assert!(!issues[0].message.contains("hunter2"), "{}", issues[0].message);
+        assert!(
+            !issues[0].message.contains("hunter2"),
+            "{}",
+            issues[0].message
+        );
     }
 
     #[test]
@@ -791,7 +906,10 @@ mod tests {
         let error = Definition::DECIDE_REPLY.check(&newer).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsupportedVersion);
         assert_eq!(error.data_member("received"), Some(&json!(2)));
-        assert_eq!(error.data_member("supported"), Some(&json!({"min": 1, "max": 1})));
+        assert_eq!(
+            error.data_member("supported"),
+            Some(&json!({"min": 1, "max": 1}))
+        );
 
         for bad in [json!("1"), json!(1.5), json!(-1), json!(null), json!([1])] {
             let message = json!({"v": bad, "id": "r/0", "state": {}, "action": {"type": "finish"}});
@@ -804,7 +922,28 @@ mod tests {
         assert_eq!(error.data_member("path"), Some(&json!("/v")));
 
         // A data type has no `v`: nothing to check.
-        assert!(Definition::ERROR.check(&json!({"code": "internal", "message": "m"})).is_ok());
+        assert!(Definition::ERROR
+            .check(&json!({"code": "internal", "message": "m"}))
+            .is_ok());
+    }
+
+    #[test]
+    fn compiled_schemas_validate_offline() {
+        let schema = CompiledSchema::compile(&json!({
+            "type": "object",
+            "properties": {"patch": {"type": "string"}},
+            "required": ["patch"],
+            "additionalProperties": false
+        }))
+        .unwrap();
+        assert!(schema.is_valid(&json!({"patch": "x"})));
+        let issues = schema.validate(&json!({"patch": 1})).unwrap_err();
+        assert_eq!(issues[0].path, "/patch");
+        assert!(schema.validate(&json!({})).is_err());
+        assert!(CompiledSchema::compile(&json!({"type": 7})).is_err());
+        assert!(
+            CompiledSchema::compile(&json!({"$ref": "https://example.com/remote.json"})).is_err()
+        );
     }
 
     #[test]

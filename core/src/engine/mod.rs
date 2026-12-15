@@ -1,0 +1,2567 @@
+//! The engine: the host API of contract 1 (specification section 8) over the semantics of
+//! section 10.
+//!
+//! An [`Engine`] is built once with its extensions — native controllers, tools, model providers,
+//! host policies, context builders, observers, a workspace provider, a store, a clock and an
+//! identifier source — and then serves any number of runs. Each host operation of section 8 is one
+//! async method: [`start`](Engine::start), [`events`](Engine::events),
+//! [`subscribe`](Engine::subscribe), [`signal`](Engine::signal), [`resolve`](Engine::resolve),
+//! [`cancel`](Engine::cancel), [`resume`](Engine::resume), [`result`](Engine::result) and
+//! [`artifact`](Engine::artifact). Errors are the structured error objects of the specification.
+//!
+//! # Execution model
+//!
+//! Every run that is active in an engine has one driver task. The driver plans the next step
+//! under the run's lock, performs it (a decide call, a permission check, a model or tool call)
+//! without the lock, and records the outcome through the pure [`crate::reducer`] in one
+//! atomic [`Commit`]. Host operations take the same lock, so a cancellation, a signal or a
+//! response is ordered with respect to every step. An outcome that arrives for a step that is no
+//! longer current (the run was cancelled, or a deadline closed the call) is discarded.
+//!
+//! One timer task per active run expires approval and input requests when their deadline passes
+//! (on the engine's [`Clock`]), renews the ownership lease while the run is running, and checks
+//! the store every [`watch_ms`](EngineBuilder::watch_ms) of real time for a change another engine
+//! made (a `cancel` it accepted, or a takeover): work in flight here is then told to stop.
+//!
+//! A panic never leaves a run `running` with nothing executing it: extensions run on tasks of
+//! their own and a panic there is the extension's failure (section 10.7 outcomes), and a panic
+//! anywhere else in a step fails the run with `internal`.
+//!
+//! # Durability
+//!
+//! A run lives in the [`Store`]; the engine keeps only a cache. A commit the store reports as
+//! [unavailable](StoreError::Unavailable) is tried again a few times; the engine first reads the
+//! run to learn whether the failed attempt took effect. When the store stays unavailable the run
+//! is given up here (nothing further executes) and the engine tries to recover it in the
+//! background, with growing pauses, as soon as the store answers again. Any engine on the same
+//! store can recover a run with [`resume`](Engine::resume), which follows the table of section
+//! 10.3. The ownership lease enforces at most one executing engine per run: it is held while a
+//! run is `running`, renewed by the timer, and released when the run waits or ends.
+
+mod driver;
+mod guard;
+mod hub;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use reins_protocol::capability::{Capability, CapabilitySet};
+use reins_protocol::common::{
+    ArtifactKind, DiffRef, IsolationLevel, RunStatus, WorkspaceHandle, WorkspaceKind,
+};
+use reins_protocol::config::{ControllerKind, Policy as ConfigPolicy};
+use reins_protocol::envelope::Reply;
+use reins_protocol::events::{AnyEvent, Event};
+use reins_protocol::host::{
+    ArtifactEncoding, ArtifactResult, EndNotification, EventNotification, EventsResult,
+    PendingRequest, ResolveResponse, ResolveResult, ResultResult, RunSnapshot, SignalResult,
+    StartParams,
+};
+use reins_protocol::ident::{
+    ArtifactId, Name, RequestId, RevisionId, RunId, SubscriptionId, WorkspaceId,
+};
+use reins_protocol::{CompiledSchema, ErrorCode, ErrorObject};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use self::guard::{contained, CatchUnwind};
+use self::hub::{Hub, Queue};
+use crate::call::CancelToken;
+use crate::context::ContextBuilder;
+use crate::context::WorkspaceFiles;
+use crate::controller::{Controller, ControllerFactory};
+use crate::error::{errors, Error, Result};
+use crate::extensions::{Extensions, RunInfo, StaticOnly};
+use crate::ids::{IdSource, RandomIds};
+use crate::model::ModelProvider;
+use crate::observer::{redact, Observer};
+use crate::policy::Policy;
+use crate::record::{RequestState, RunRecord, WorkspaceRecord};
+use crate::reducer::{self, check_resolve, Facts, Input, NewRun, ResolveCheck};
+use crate::store::{ArtifactRecord, Commit, LeaseChange, MemoryStore, RunHead, Store, StoreError};
+use crate::time::{Clock, SystemClock};
+use crate::tool::Tool;
+use crate::wire::{MessageKind, Tap};
+use crate::workspace::{MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
+
+/// The default lease of a running run: renewed every third of it.
+pub const DEFAULT_LEASE_MS: u64 = 60_000;
+/// The longest `wait_ms` of `events` and `result` (section 8.4 allows capping at 30 000 or more).
+pub const MAX_WAIT_MS: u64 = 60_000;
+/// How often, in real time, the timer of a running run looks at the store for a change another
+/// engine made (for example a `cancel` it accepted). This bounds how long work in flight outlives
+/// a cancel accepted elsewhere.
+pub const DEFAULT_WATCH_MS: u64 = 250;
+/// How soon a waiting reader (`events`, `result`, a subscription) first looks at the store again
+/// for changes made by another engine. This engine's own changes wake it at once.
+const POLL_MS: u64 = 20;
+/// The longest pause between two looks of a waiting reader that saw nothing change.
+const POLL_MAX_MS: u64 = 250;
+/// The pauses before the attempts to commit again after the store was unavailable.
+const UNAVAILABLE_BACKOFF_MS: [u64; 3] = [5, 10, 20];
+/// The first and the longest pause between the background attempts to recover a run that was
+/// given up because the store was unavailable.
+const RECOVER_FIRST_MS: u64 = 50;
+const RECOVER_MAX_MS: u64 = 5_000;
+/// How many run IDs `start` draws when the drawn one exists.
+const RUN_ID_DRAWS: usize = 8;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) struct RegisteredTool {
+    pub(crate) tool: Arc<dyn Tool>,
+    pub(crate) spec: reins_protocol::common::ToolSpec,
+    pub(crate) input: CompiledSchema,
+    pub(crate) output: Option<CompiledSchema>,
+}
+
+impl RegisteredTool {
+    /// A tool with its schemas compiled; `validation_failed` (stage `config`) when one does not
+    /// compile.
+    fn compile(tool: Arc<dyn Tool>) -> Result<Self, ErrorObject> {
+        let spec = tool.spec();
+        let name = spec.name.as_str().to_owned();
+        let input = CompiledSchema::compile(spec.input_schema.as_value()).map_err(|reason| {
+            errors::validation_failed(
+                "config",
+                format!("the input schema of {name} does not compile: {reason}"),
+            )
+        })?;
+        let output = match &spec.output_schema {
+            Some(schema) => Some(
+                CompiledSchema::compile(schema.as_value()).map_err(|reason| {
+                    errors::validation_failed(
+                        "config",
+                        format!("the output schema of {name} does not compile: {reason}"),
+                    )
+                })?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            tool,
+            spec,
+            input,
+            output,
+        })
+    }
+}
+
+/// The extensions of one run while it is active in an engine: resolved when it became active
+/// (see [`crate::extensions`]).
+#[derive(Default)]
+pub(crate) struct RunExtensions {
+    /// The tools of `config.tools` that could be resolved.
+    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    pub(crate) providers: HashMap<String, Arc<dyn ModelProvider>>,
+    pub(crate) policies: HashMap<String, Arc<dyn Policy>>,
+    pub(crate) builders: HashMap<String, Arc<dyn ContextBuilder>>,
+}
+
+/// Builds an [`Engine`].
+pub struct EngineBuilder {
+    store: Option<Arc<dyn Store>>,
+    controllers: HashMap<String, Arc<ControllerFactory>>,
+    tools: Vec<Arc<dyn Tool>>,
+    providers: HashMap<String, Arc<dyn ModelProvider>>,
+    policies: HashMap<String, Arc<dyn Policy>>,
+    builders: HashMap<String, Arc<dyn ContextBuilder>>,
+    observers: Vec<Arc<dyn Observer>>,
+    workspaces: Option<Arc<dyn WorkspaceProvider>>,
+    clock: Option<Arc<dyn Clock>>,
+    ids: Option<Arc<dyn IdSource>>,
+    isolation: Vec<IsolationLevel>,
+    lease_ms: u64,
+    watch_ms: u64,
+    tap: Option<Arc<dyn Tap>>,
+    extensions: Option<Arc<dyn Extensions>>,
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self {
+            store: None,
+            controllers: HashMap::new(),
+            tools: Vec::new(),
+            providers: HashMap::new(),
+            policies: HashMap::new(),
+            builders: HashMap::new(),
+            observers: Vec::new(),
+            workspaces: None,
+            clock: None,
+            ids: None,
+            isolation: vec![IsolationLevel::None],
+            lease_ms: DEFAULT_LEASE_MS,
+            watch_ms: DEFAULT_WATCH_MS,
+            tap: None,
+            extensions: None,
+        }
+    }
+}
+
+impl EngineBuilder {
+    /// The store. Default: a new [`MemoryStore`].
+    #[must_use]
+    pub fn store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// A native controller, selected by `config.controller` `{"kind": "builtin", "name": name}`
+    /// (or by `task.controller`). Every run shares the instance and `config.controller.options`
+    /// is not looked at; use [`controller_factory`](Self::controller_factory) for a controller
+    /// that takes options.
+    #[must_use]
+    pub fn controller(self, name: &str, controller: Arc<dyn Controller>) -> Self {
+        self.controller_factory(
+            name,
+            Arc::new(move |_options: Option<&serde_json::Map<String, Value>>| {
+                Ok(controller.clone())
+            }),
+        )
+    }
+
+    /// A native controller that is constructed for each run from `config.controller.options`
+    /// (section 9), when the run starts and whenever it is recovered. An error of the factory
+    /// refuses `start` with `validation_failed` (stage `config`).
+    #[must_use]
+    pub fn controller_factory(mut self, name: &str, factory: Arc<ControllerFactory>) -> Self {
+        self.controllers.insert(name.to_owned(), factory);
+        self
+    }
+
+    /// The resolver of per-run extensions: controllers of kind `host` and `worker`, the worker
+    /// processes of `config.workers`, and tools, providers, policies and builders that are not
+    /// registered statically (see [`crate::extensions`]). Default: the static registrations only.
+    #[must_use]
+    pub fn extensions(mut self, extensions: Arc<dyn Extensions>) -> Self {
+        self.extensions = Some(extensions);
+        self
+    }
+
+    /// A tool, registered under the name of its specification. A run may use it when
+    /// `config.tools` lists it.
+    #[must_use]
+    pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
+        self.tools.push(tool);
+        self
+    }
+
+    /// A model provider, selected by `config.models.<role>.provider` (and fallbacks).
+    #[must_use]
+    pub fn model_provider(mut self, name: &str, provider: Arc<dyn ModelProvider>) -> Self {
+        self.providers.insert(name.to_owned(), provider);
+        self
+    }
+
+    /// A host policy, selected by `config.policy` `{"kind": "host", "name": name}`.
+    #[must_use]
+    pub fn policy(mut self, name: &str, policy: Arc<dyn Policy>) -> Self {
+        self.policies.insert(name.to_owned(), policy);
+        self
+    }
+
+    /// A context builder, selected by `config.context.builder`; the one named `default` is used
+    /// when `config.context` names none. Unless one is registered under `default`, that is
+    /// [`WorkspaceFiles`].
+    #[must_use]
+    pub fn context_builder(mut self, name: &str, builder: Arc<dyn ContextBuilder>) -> Self {
+        self.builders.insert(name.to_owned(), builder);
+        self
+    }
+
+    /// An observer of redacted events.
+    #[must_use]
+    pub fn observer(mut self, observer: Arc<dyn Observer>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
+    /// The workspace provider that opens `task.workspace`. Default: a new [`MemoryWorkspaces`].
+    #[must_use]
+    pub fn workspaces(mut self, provider: Arc<dyn WorkspaceProvider>) -> Self {
+        self.workspaces = Some(provider);
+        self
+    }
+
+    /// The clock. Default: the system clock.
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// The source of run and subscription IDs. Default: [`RandomIds`], so that a process that
+    /// restarts over a durable store does not draw IDs it drew before.
+    /// [`SeqIds`](crate::ids::SeqIds) gives reproducible IDs for tests.
+    #[must_use]
+    pub fn ids(mut self, ids: Arc<dyn IdSource>) -> Self {
+        self.ids = Some(ids);
+        self
+    }
+
+    /// The isolation levels this engine can provide to tools (section 10.12). Default: `none`
+    /// only, since core runs no commands. A tool that requires another level fails with
+    /// `isolation_unavailable` and does not run.
+    #[must_use]
+    pub fn isolation(mut self, levels: &[IsolationLevel]) -> Self {
+        self.isolation = levels.to_vec();
+        self
+    }
+
+    /// The ownership lease of running runs, in milliseconds of the engine's clock.
+    #[must_use]
+    pub fn lease_ms(mut self, lease_ms: u64) -> Self {
+        self.lease_ms = lease_ms.max(3);
+        self
+    }
+
+    /// How often, in real time, the timer of a running run checks the store for a change another
+    /// engine made (default [`DEFAULT_WATCH_MS`]). A `cancel` accepted by another engine stops
+    /// the calls in flight here within about this time.
+    #[must_use]
+    pub fn watch_ms(mut self, watch_ms: u64) -> Self {
+        self.watch_ms = watch_ms.max(1);
+        self
+    }
+
+    /// A tap that receives the wire form of every message (see [`crate::wire`]).
+    #[must_use]
+    pub fn tap(mut self, tap: Arc<dyn Tap>) -> Self {
+        self.tap = Some(tap);
+        self
+    }
+
+    /// Build the engine. Fails with `validation_failed` (stage `config`) when two tools have one
+    /// name or a tool's schema does not compile.
+    pub fn build(self) -> Result<Engine> {
+        let mut tools = BTreeMap::new();
+        for tool in self.tools {
+            let name = tool.spec().name.as_str().to_owned();
+            if tools.contains_key(&name) {
+                return Err(errors::validation_failed(
+                    "config",
+                    format!("the tool {name} is provided twice"),
+                )
+                .into());
+            }
+            tools.insert(name, Arc::new(RegisteredTool::compile(tool)?));
+        }
+        let mut builders = self.builders;
+        builders
+            .entry("default".to_owned())
+            .or_insert_with(|| Arc::new(WorkspaceFiles));
+        let inner = Inner {
+            store: self.store.unwrap_or_else(|| Arc::new(MemoryStore::new())),
+            controllers: self.controllers,
+            tools,
+            providers: self.providers,
+            policies: self.policies,
+            builders,
+            observers: self.observers,
+            workspaces: self
+                .workspaces
+                .unwrap_or_else(|| Arc::new(MemoryWorkspaces::new())),
+            clock: self.clock.unwrap_or_else(|| Arc::new(SystemClock)),
+            ids: self.ids.unwrap_or_else(|| Arc::new(RandomIds::new())),
+            isolation: self.isolation,
+            lease_ms: self.lease_ms,
+            watch_ms: self.watch_ms,
+            tap: self.tap,
+            extensions: self.extensions.unwrap_or_else(|| Arc::new(StaticOnly)),
+            owner: format!("engine_{:016x}", crate::ids::random_u64(0x6f776e6572)),
+            runs: Mutex::new(HashMap::new()),
+            recovering: tokio::sync::Mutex::new(()),
+            hubs: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+            retrying: Mutex::new(HashSet::new()),
+        };
+        Ok(Engine {
+            inner: Arc::new(inner),
+        })
+    }
+}
+
+pub(crate) struct Inner {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) controllers: HashMap<String, Arc<ControllerFactory>>,
+    pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
+    pub(crate) providers: HashMap<String, Arc<dyn ModelProvider>>,
+    pub(crate) policies: HashMap<String, Arc<dyn Policy>>,
+    pub(crate) builders: HashMap<String, Arc<dyn ContextBuilder>>,
+    pub(crate) observers: Vec<Arc<dyn Observer>>,
+    pub(crate) workspaces: Arc<dyn WorkspaceProvider>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) ids: Arc<dyn IdSource>,
+    pub(crate) isolation: Vec<IsolationLevel>,
+    pub(crate) lease_ms: u64,
+    pub(crate) watch_ms: u64,
+    pub(crate) tap: Option<Arc<dyn Tap>>,
+    pub(crate) extensions: Arc<dyn Extensions>,
+    pub(crate) owner: String,
+    runs: Mutex<HashMap<RunId, Arc<ActiveRun>>>,
+    recovering: tokio::sync::Mutex<()>,
+    hubs: Mutex<HashMap<RunId, Arc<Hub>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Set when the [`Engine`] is dropped. Aborting a task takes effect only when it next
+    /// yields, so a task in the middle of a poll checks this before it takes or extends a lease.
+    closed: AtomicBool,
+    /// Runs this engine gave up after the store was unavailable and tries to recover.
+    retrying: Mutex<HashSet<RunId>>,
+}
+
+/// A run that is active in this engine.
+pub(crate) struct ActiveRun {
+    pub(crate) id: RunId,
+    pub(crate) cell: tokio::sync::Mutex<Cell>,
+    /// Cancelled when the run ends or is evicted: stops work in flight.
+    pub(crate) cancel: CancelToken,
+    pub(crate) controller: Arc<dyn Controller>,
+    pub(crate) capabilities: CapabilitySet,
+    /// The run's tools, providers, policies and builders.
+    pub(crate) ext: RunExtensions,
+    pub(crate) workspaces: Mutex<HashMap<WorkspaceId, Arc<dyn Workspace>>>,
+    driving: AtomicBool,
+    /// Wakes the timer task: a request was created or the status changed.
+    wake: Notify,
+    /// Set once [`Extensions::close`] was called for this activation.
+    released: AtomicBool,
+}
+
+impl ActiveRun {
+    pub(crate) fn workspace(&self, id: &WorkspaceId) -> Option<Arc<dyn Workspace>> {
+        lock(&self.workspaces).get(id).cloned()
+    }
+}
+
+/// The cached state of an active run.
+pub(crate) struct Cell {
+    pub(crate) record: RunRecord,
+    pub(crate) version: u64,
+    /// Since when active time is being counted (the run is `running` in this engine).
+    pub(crate) mark_ms: Option<u64>,
+    /// False once the run was evicted after a store failure.
+    pub(crate) alive: bool,
+}
+
+impl Cell {
+    /// Active time so far, including the time since the last commit.
+    pub(crate) fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        self.record.usage.elapsed_ms
+            + self
+                .mark_ms
+                .map(|mark| now_ms.saturating_sub(mark))
+                .unwrap_or(0)
+    }
+}
+
+/// The engine. See the [module documentation](self).
+///
+/// Dropping the engine stops its tasks immediately, as if the process ended: runs stay in the
+/// store as they were last committed and another engine can resume them.
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Engine")
+            .field("owner", &self.inner.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        for task in lock(&self.inner.tasks).drain(..) {
+            task.abort();
+        }
+        let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
+        for run in runs {
+            run.cancel.cancel();
+            self.inner.release_extensions(&run);
+        }
+    }
+}
+
+/// One item of a [`Subscription`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notification {
+    /// An event (durable or ephemeral).
+    Event(Box<AnyEvent>),
+    /// The run is in a final state and its last durable event was delivered.
+    End,
+}
+
+/// A live subscription to the events of a run (section 8.5): every durable event after the
+/// cursor, in order, then live events including ephemeral ones, then [`Notification::End`].
+pub struct Subscription {
+    inner: Arc<Inner>,
+    id: SubscriptionId,
+    run: RunId,
+    cursor: u64,
+    buffer: std::collections::VecDeque<Value>,
+    queue: Arc<Queue>,
+    hub: Arc<Hub>,
+    ended: bool,
+    /// The pause before the next look at the store while nothing changes.
+    idle_ms: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.inner.prune_hub(&self.run, Some(&self.queue));
+    }
+}
+
+impl std::fmt::Debug for Subscription {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Subscription")
+            .field("id", &self.id)
+            .field("run", &self.run)
+            .field("cursor", &self.cursor)
+            .finish()
+    }
+}
+
+impl Subscription {
+    /// The subscription ID.
+    pub fn id(&self) -> &SubscriptionId {
+        &self.id
+    }
+
+    /// The `seq` of the last durable event delivered.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// The next notification; `None` after [`Notification::End`].
+    pub async fn next(&mut self) -> Option<Notification> {
+        loop {
+            if self.ended {
+                return None;
+            }
+            // Ephemeral events at the current position come before later durable events; those
+            // behind it are stale and dropped.
+            while let Some(seq) = self.queue.front_seq() {
+                if seq < self.cursor {
+                    self.queue.pop();
+                    continue;
+                }
+                if seq == self.cursor {
+                    let event = self.queue.pop()?;
+                    return Some(self.deliver(event));
+                }
+                break;
+            }
+            if self.buffer.is_empty() {
+                match self.inner.store.events(&self.run, self.cursor, 100).await {
+                    Ok(events) => self.buffer.extend(events),
+                    // The store is unavailable for now: look again later.
+                    Err(StoreError::Unavailable(_)) => {
+                        self.pause().await;
+                        continue;
+                    }
+                    Err(_) => {
+                        self.ended = true;
+                        return None;
+                    }
+                }
+            }
+            if let Some(event) = self.buffer.pop_front() {
+                self.cursor = event["seq"].as_u64().unwrap_or(self.cursor);
+                self.idle_ms = POLL_MS;
+                return Some(self.deliver(event));
+            }
+            // Nothing new: the run may have ended.
+            let status = self.inner.status(&self.run).await;
+            if status.is_ok_and(RunStatus::is_final) {
+                let more = self
+                    .inner
+                    .store
+                    .events(&self.run, self.cursor, 1)
+                    .await
+                    .map(|events| events.is_empty())
+                    .unwrap_or(true);
+                if more {
+                    self.ended = true;
+                    if self.inner.tap.is_some() {
+                        let end = EndNotification::new(self.id.clone());
+                        self.inner.tap(
+                            MessageKind::Notification,
+                            &serde_json::to_value(&end).unwrap_or_default(),
+                        );
+                    }
+                    return Some(Notification::End);
+                }
+                continue;
+            }
+            self.pause().await;
+        }
+    }
+
+    /// Wait for this engine to report a change, for an ephemeral event, or for the next look at
+    /// the store (for changes made by another engine); the looks grow rarer while nothing changes.
+    async fn pause(&mut self) {
+        let mut watch = self.hub.watch();
+        let idle = Duration::from_millis(self.idle_ms);
+        tokio::select! {
+            _ = watch.changed() => self.idle_ms = POLL_MS,
+            _ = self.queue.notify.notified() => self.idle_ms = POLL_MS,
+            _ = tokio::time::sleep(idle) => self.idle_ms = (self.idle_ms * 2).min(POLL_MAX_MS),
+        }
+    }
+
+    fn deliver(&self, event: Value) -> Notification {
+        if self.inner.tap.is_some() {
+            if let Ok(typed) = serde_json::from_value::<AnyEvent>(event.clone()) {
+                let notification = EventNotification::new(self.id.clone(), typed);
+                self.inner.tap(
+                    MessageKind::Notification,
+                    &serde_json::to_value(&notification).unwrap_or_default(),
+                );
+            }
+        }
+        Notification::Event(Box::new(any_event(event)))
+    }
+}
+
+impl Engine {
+    /// A builder with the defaults: memory store, memory workspaces, system clock, random IDs.
+    pub fn builder() -> EngineBuilder {
+        EngineBuilder::default()
+    }
+
+    /// The identifier of this engine as a lease owner.
+    pub fn owner(&self) -> &str {
+        &self.inner.owner
+    }
+
+    fn reply<T: Serialize>(&self, op: &'static str, result: &T) {
+        if self.inner.tap.is_some() {
+            let reply = Reply::new(crate::ids::id("h1"), result);
+            self.inner.tap(
+                MessageKind::HostReply(op),
+                &serde_json::to_value(&reply).unwrap_or_default(),
+            );
+        }
+    }
+
+    /// `start` (section 8.3): validate the configuration, create the run durably and return.
+    pub async fn start(&self, params: StartParams) -> Result<RunSnapshot> {
+        let snapshot = self.inner.start(params).await?;
+        self.reply("start", &snapshot);
+        Ok(snapshot)
+    }
+
+    /// `events` (section 8.4): durable events after `after`, at most `limit` (default 100, at
+    /// most 1000), waiting up to `wait_ms` (real time, capped at [`MAX_WAIT_MS`]) for a first one.
+    pub async fn events(
+        &self,
+        run: &RunId,
+        after: u64,
+        limit: Option<u64>,
+        wait_ms: Option<u64>,
+    ) -> Result<EventsResult> {
+        let limit = limit.unwrap_or(100);
+        if !(1..=1000).contains(&limit) {
+            return Err(ErrorObject::invalid_message(
+                "limit is between 1 and 1000",
+                Some("/params/limit"),
+            )
+            .into());
+        }
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WAIT_MS));
+        let mut poll = POLL_MS;
+        loop {
+            let status = self.inner.status(run).await?;
+            let found = self
+                .inner
+                .store
+                .events(run, after, limit as usize)
+                .await
+                .map_err(|error| error.to_error(run))?;
+            let now = tokio::time::Instant::now();
+            if !found.is_empty() || now >= deadline {
+                let next = found
+                    .last()
+                    .and_then(|event| event["seq"].as_u64())
+                    .unwrap_or(after);
+                let last = self
+                    .inner
+                    .store
+                    .head(run)
+                    .await
+                    .map_err(|error| error.to_error(run))?
+                    .map(|head| head.seq)
+                    .unwrap_or(next);
+                let events = found.into_iter().map(any_event).collect();
+                let result = EventsResult {
+                    events,
+                    next,
+                    status,
+                    done: status.is_final() && next >= last,
+                };
+                self.reply("events", &result);
+                return Ok(result);
+            }
+            self.inner.wait_for_change(run, deadline, &mut poll).await;
+        }
+    }
+
+    /// `subscribe` (section 8.5).
+    pub async fn subscribe(&self, run: &RunId, after: u64) -> Result<Subscription> {
+        self.inner.status(run).await?;
+        let hub = self.inner.hub(run);
+        let queue = hub.register();
+        let id = self.inner.ids.subscription();
+        self.reply("subscribe", &serde_json::json!({"sub": id}));
+        Ok(Subscription {
+            inner: self.inner.clone(),
+            id,
+            run: run.clone(),
+            cursor: after,
+            buffer: Default::default(),
+            queue,
+            hub,
+            ended: false,
+            idle_ms: POLL_MS,
+        })
+    }
+
+    /// `signal` (section 8.6). Recovers a stored run that is not active here.
+    pub async fn signal(&self, run: &RunId, input: Value) -> Result<SignalResult> {
+        let mut attempt = 0;
+        let result = loop {
+            match self.inner.signal(run, input.clone()).await {
+                Err(error) if attempt < CHANGED_RETRIES && owned_elsewhere(&error) => attempt += 1,
+                other => break other?,
+            }
+        };
+        self.reply("signal", &result);
+        Ok(result)
+    }
+
+    /// `resolve` (section 8.7). Recovers a stored run that is not active here.
+    pub async fn resolve(
+        &self,
+        run: &RunId,
+        request: &RequestId,
+        response: ResolveResponse,
+    ) -> Result<ResolveResult> {
+        let mut attempt = 0;
+        let result = loop {
+            match self.inner.resolve(run, request, response.clone()).await {
+                Err(error) if attempt < CHANGED_RETRIES && owned_elsewhere(&error) => attempt += 1,
+                other => break other?,
+            }
+        };
+        self.reply("resolve", &result);
+        Ok(result)
+    }
+
+    /// `cancel` (section 8.8). Works on a stored run without recovering it.
+    pub async fn cancel(&self, run: &RunId, reason: Option<String>) -> Result<RunSnapshot> {
+        let snapshot = self.inner.cancel(run, reason).await?;
+        self.reply("cancel", &snapshot);
+        Ok(snapshot)
+    }
+
+    /// `resume` (section 8.9): make a stored run active here and continue it.
+    pub async fn resume(&self, run: &RunId) -> Result<RunSnapshot> {
+        let snapshot = self.inner.resume(run).await?;
+        self.reply("resume", &snapshot);
+        Ok(snapshot)
+    }
+
+    /// `result` (section 8.10), waiting up to `wait_ms` (real time, capped at [`MAX_WAIT_MS`]) for
+    /// the run to leave `running`.
+    pub async fn result(&self, run: &RunId, wait_ms: Option<u64>) -> Result<ResultResult> {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(wait_ms.unwrap_or(0).min(MAX_WAIT_MS));
+        let mut poll = POLL_MS;
+        loop {
+            let status = self.inner.status(run).await?;
+            if status != RunStatus::Running || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            self.inner.wait_for_change(run, deadline, &mut poll).await;
+        }
+        let result = self.inner.result(run).await?;
+        self.reply("result", &result);
+        Ok(result)
+    }
+
+    /// `artifact` (section 8.11): a chunk of a stored artifact.
+    pub async fn artifact(
+        &self,
+        run: &RunId,
+        reference: &ArtifactId,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<ArtifactResult> {
+        let artifact = self
+            .inner
+            .store
+            .artifact(run, reference.as_str())
+            .await
+            .map_err(|error| error.to_error(run))?
+            .ok_or_else(|| Error::from(errors::not_found("ref", "artifact", reference.as_str())))?;
+        let result = chunk(
+            &artifact,
+            offset.unwrap_or(0),
+            limit.unwrap_or(65_536).min(1_048_576),
+        )?;
+        self.reply("artifact", &result);
+        Ok(result)
+    }
+
+    /// The pending requests of a run, as `result` lists them.
+    pub async fn pending(&self, run: &RunId) -> Result<Vec<PendingRequest>> {
+        let record = self.inner.record(run).await?;
+        Ok(record.pending())
+    }
+
+    /// Recover every non-final run of the store that no live engine owns (section 10.3: a
+    /// runtime MAY do this when it starts). Returns the runs it resumed. Reads only the runs the
+    /// store reports as active ([`Store::active_runs`]).
+    pub async fn recover_all(&self) -> Result<Vec<RunId>> {
+        let mut resumed = Vec::new();
+        let runs =
+            self.inner.store.active_runs().await.map_err(|error| {
+                Error::from(errors::internal(format!("the store failed: {error}")))
+            })?;
+        for run in runs {
+            if matches!(self.inner.active_or_recover(&run).await, Ok(Some(_))) {
+                resumed.push(run);
+            }
+        }
+        Ok(resumed)
+    }
+
+    /// Stop every task of the engine and give up the leases of its runs, as a clean process exit
+    /// would. Runs stay in the store and can be resumed by another engine at once.
+    pub async fn shutdown(self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        let runs: Vec<Arc<ActiveRun>> = lock(&self.inner.runs).values().cloned().collect();
+        for task in lock(&self.inner.tasks).drain(..) {
+            task.abort();
+        }
+        for run in runs {
+            run.cancel.cancel();
+            // Under the run's lock: a lease renewal or commit that was in the middle of a poll
+            // when its task was aborted finishes first, and none follows (`closed`).
+            let _cell = run.cell.lock().await;
+            let _ = self.inner.store.release(&run.id, &self.inner.owner).await;
+            self.inner.release_extensions(&run);
+        }
+    }
+}
+
+/// How often `signal` and `resolve` start over when another engine changed the run between
+/// reading it and committing (the compare-and-swap failed, so nothing was recorded), or owned
+/// it a moment ago.
+const CHANGED_RETRIES: usize = 3;
+
+fn owned_elsewhere(error: &Error) -> bool {
+    error.code() == &ErrorCode::Conflict
+        && error.data_member("reason") == Some(&Value::from("run_owned"))
+}
+
+/// A stored event as the protocol type. Every event the engine stores is a valid event; one that
+/// does not decode (a store written by a newer implementation) is passed on as an unknown event
+/// with its `type`, `run` and `seq`.
+fn any_event(event: Value) -> AnyEvent {
+    match serde_json::from_value::<AnyEvent>(event.clone()) {
+        Ok(decoded) => decoded,
+        Err(_) => {
+            let skeleton = serde_json::json!({"type": "x_undecodable", "run": event["run"], "seq": event["seq"]});
+            serde_json::from_value(skeleton)
+                .expect("an unknown event with type, run and seq decodes")
+        }
+    }
+}
+
+/// Encode a chunk of an artifact (section 8.11).
+fn chunk(artifact: &ArtifactRecord, offset: u64, limit: u64) -> Result<ArtifactResult> {
+    let size = artifact.content.len() as u64;
+    if offset > size {
+        return Err(ErrorObject::invalid_message(
+            "offset is beyond the end of the artifact",
+            Some("/params/offset"),
+        )
+        .into());
+    }
+    let start = offset as usize;
+    let mut end = (offset.saturating_add(limit)).min(size) as usize;
+    let text = !matches!(artifact.descriptor.kind, ArtifactKind::Binary);
+    let content = if text {
+        let bytes = &artifact.content;
+        // Do not split a UTF-8 sequence; return at least one whole character when possible.
+        let boundary = |index: usize| index >= bytes.len() || (bytes[index] & 0xC0) != 0x80;
+        while end > start && !boundary(end) {
+            end -= 1;
+        }
+        if end == start && limit > 0 && start < bytes.len() {
+            end = start + 1;
+            while !boundary(end) {
+                end += 1;
+            }
+        }
+        String::from_utf8_lossy(&bytes[start..end]).into_owned()
+    } else {
+        base64(&artifact.content[start..end])
+    };
+    Ok(ArtifactResult {
+        artifact: artifact.descriptor.clone(),
+        offset,
+        next: end as u64,
+        eof: end as u64 == size,
+        encoding: if text {
+            ArtifactEncoding::Utf8
+        } else {
+            ArtifactEncoding::Base64
+        },
+        content,
+    })
+}
+
+/// RFC 4648 base64 with padding.
+pub fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let b = [
+            group[0],
+            *group.get(1).unwrap_or(&0),
+            *group.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            if index <= group.len() {
+                out.push(char::from(ALPHABET[((n >> shift) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+impl Inner {
+    pub(crate) fn spawn(
+        self: &Arc<Self>,
+        future: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let handle = tokio::spawn(future);
+        let mut tasks = lock(&self.tasks);
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    /// The wire form of a message, to the tap. A tap that panics changes nothing.
+    pub(crate) fn tap(&self, kind: MessageKind, message: &Value) {
+        if let Some(tap) = &self.tap {
+            contained(|| tap.message(kind, message));
+        }
+    }
+
+    pub(crate) fn hub(&self, run: &RunId) -> Arc<Hub> {
+        lock(&self.hubs)
+            .entry(run.clone())
+            .or_insert_with(|| Arc::new(Hub::new(0)))
+            .clone()
+    }
+
+    fn existing_hub(&self, run: &RunId) -> Option<Arc<Hub>> {
+        lock(&self.hubs).get(run).cloned()
+    }
+
+    /// Forget the hub of a run that is not active here and that nobody (but `leaving`)
+    /// subscribes to.
+    fn prune_hub(&self, run: &RunId, leaving: Option<&Arc<Queue>>) {
+        if self.active(run).is_some() {
+            return;
+        }
+        let mut hubs = lock(&self.hubs);
+        if hubs.get(run).is_some_and(|hub| hub.idle(leaving)) {
+            hubs.remove(run);
+        }
+    }
+
+    fn active(&self, run: &RunId) -> Option<Arc<ActiveRun>> {
+        lock(&self.runs).get(run).cloned()
+    }
+
+    /// Wait until this engine reports a change of the run, or the next look at the store (for
+    /// changes another engine made; `poll` grows while nothing changes), or the deadline.
+    async fn wait_for_change(&self, run: &RunId, deadline: tokio::time::Instant, poll: &mut u64) {
+        let until = (tokio::time::Instant::now() + Duration::from_millis(*poll)).min(deadline);
+        match self.existing_hub(run) {
+            Some(hub) => {
+                let mut watch = hub.watch();
+                tokio::select! {
+                    _ = watch.changed() => *poll = POLL_MS,
+                    _ = tokio::time::sleep_until(until) => *poll = (*poll * 2).min(POLL_MAX_MS),
+                }
+            }
+            None => {
+                tokio::time::sleep_until(until).await;
+                *poll = (*poll * 2).min(POLL_MAX_MS);
+            }
+        }
+    }
+
+    /// Whether the cache of an active run is still current. Another engine over the same store
+    /// may have changed the run since this engine last committed: it recovered a waiting run
+    /// (whose lease is released) to serve a `resolve`, or it cancelled the stored run. The stale
+    /// copy is then evicted, which also stops whatever this engine still had in flight for the
+    /// run, and the head of the stored run is returned. Reads only the head of the run.
+    async fn cache_current(
+        &self,
+        active: &Arc<ActiveRun>,
+        cell: &mut Cell,
+    ) -> Result<(), Option<RunHead>> {
+        if !cell.alive {
+            return Err(None);
+        }
+        match self.store.head(&active.id).await {
+            Ok(Some(head)) if head.version != cell.version => {
+                self.evict(active, cell);
+                Err(Some(head))
+            }
+            // Current, or the store cannot tell: the cache is what this engine knows.
+            _ => Ok(()),
+        }
+    }
+
+    /// The current record of a run: from the cache when active and current, else from the store.
+    pub(crate) async fn record(&self, run: &RunId) -> Result<RunRecord> {
+        if let Some(active) = self.active(run) {
+            let mut cell = active.cell.lock().await;
+            if self.cache_current(&active, &mut cell).await.is_ok() {
+                return Ok(cell.record.clone());
+            }
+        }
+        let stored = self
+            .store
+            .load(run)
+            .await
+            .map_err(|error| error.to_error(run))?
+            .ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+        serde_json::from_value(stored.record).map_err(|error| {
+            errors::internal(format!(
+                "the stored record of {run} does not decode: {error}"
+            ))
+            .into()
+        })
+    }
+
+    /// The status of a run, from the cache when active and current, else from the head of the
+    /// stored run (the record is not read). `not_found` for an unknown run; a store that cannot
+    /// be read is reported as such (`internal`, retryable), never as a missing run.
+    async fn status(&self, run: &RunId) -> Result<RunStatus> {
+        if let Some(active) = self.active(run) {
+            let mut cell = active.cell.lock().await;
+            match self.cache_current(&active, &mut cell).await {
+                Ok(()) => return Ok(cell.record.status),
+                Err(Some(RunHead {
+                    status: Some(status),
+                    ..
+                })) => return Ok(status),
+                Err(_) => {}
+            }
+        }
+        let head = self
+            .store
+            .head(run)
+            .await
+            .map_err(|error| error.to_error(run))?;
+        let head =
+            head.ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+        head.status.ok_or_else(|| {
+            errors::internal(format!("the stored record of {run} has no status")).into()
+        })
+    }
+
+    /// Report committed events: tap, observers, hub.
+    fn published(&self, run: &RunId, events: &[Value]) {
+        for event in events {
+            self.observe(event);
+        }
+        // A run that is not active here (a cancel of a stored run) only wakes existing readers.
+        let hub = if self.active(run).is_some() {
+            Some(self.hub(run))
+        } else {
+            self.existing_hub(run)
+        };
+        let Some(hub) = hub else { return };
+        if let Some(seq) = events.last().and_then(|event| event["seq"].as_u64()) {
+            hub.durable(seq);
+        } else {
+            hub.poke();
+        }
+    }
+
+    /// An event to the tap and, redacted, to the observers. An observer that panics changes
+    /// nothing: the event is durable whatever it does.
+    pub(crate) fn observe(&self, event: &Value) {
+        self.tap(MessageKind::Event, event);
+        if !self.observers.is_empty() {
+            if let Ok(typed) = serde_json::from_value::<Event>(redact(event)) {
+                for observer in &self.observers {
+                    contained(|| observer.observe(&typed));
+                }
+            }
+        }
+    }
+
+    /// Record one input: reduce, commit atomically, update the cache. A store failure evicts the
+    /// run from this engine (nothing further executes here) and is returned; when the store was
+    /// unavailable the engine tries to recover the run in the background.
+    pub(crate) async fn apply(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        cell: &mut Cell,
+        input: Input,
+    ) -> Result<(), ErrorObject> {
+        if !cell.alive {
+            return Err(errors::internal(
+                "the run is no longer active in this engine",
+            ));
+        }
+        let now = self.clock.now_ms();
+        // Read after the clock: a commit at a time later than the drop of the engine would hold
+        // the lease of a run its host considers abandoned for another lease period.
+        if self.closed.load(Ordering::SeqCst) {
+            self.evict(active, cell);
+            return Err(errors::internal("the engine was dropped"));
+        }
+        let mut base = cell.record.clone();
+        if base.status == RunStatus::Running {
+            if let Some(mark) = cell.mark_ms {
+                base.usage.elapsed_ms += now.saturating_sub(mark);
+            }
+        }
+        let reduced = reducer::reduce(&base, input, now)?;
+        let running = reduced.record.status == RunStatus::Running;
+        let lease = if running {
+            LeaseChange::Hold {
+                until_ms: now + self.lease_ms,
+            }
+        } else {
+            LeaseChange::Release
+        };
+        let commit = Commit {
+            run: active.id.clone(),
+            owner: self.owner.clone(),
+            expected_version: cell.version,
+            now_ms: now,
+            record: serde_json::to_value(&reduced.record)
+                .map_err(|error| errors::internal(error.to_string()))?,
+            events: reduced.events.clone(),
+            effects: reduced.effects,
+            artifacts: reduced.artifacts,
+            lease,
+            force: false,
+        };
+        match self.commit_retrying(commit).await {
+            Ok(version) => {
+                cell.version = version;
+                cell.mark_ms = running.then_some(now);
+                cell.record = reduced.record;
+                self.published(&active.id, &reduced.events);
+                active.wake.notify_one();
+                if cell.record.status.is_final() {
+                    active.cancel.cancel();
+                    self.forget(active);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.evict(active, cell);
+                if matches!(error, StoreError::Unavailable(_)) {
+                    self.recover_later(&active.id);
+                }
+                Err(error.to_error(&active.id))
+            }
+        }
+    }
+
+    /// Commit, and when the store is unavailable, try again a few times after short pauses.
+    /// Whether a failed attempt took effect is unknown, so the run is read before each new
+    /// attempt: unchanged means it did not, the very record of the commit one version later means
+    /// it did, anything else means another engine changed the run.
+    async fn commit_retrying(&self, commit: Commit) -> Result<u64, StoreError> {
+        let mut error = match self.store.commit(commit.clone()).await {
+            Ok(version) => return Ok(version),
+            Err(error) => error,
+        };
+        for pause in UNAVAILABLE_BACKOFF_MS {
+            if !matches!(error, StoreError::Unavailable(_)) || self.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            match self.store.load(&commit.run).await {
+                Ok(Some(stored)) if stored.version == commit.expected_version => {}
+                Ok(Some(stored))
+                    if stored.version == commit.expected_version + 1
+                        && stored.record == commit.record =>
+                {
+                    return Ok(stored.version);
+                }
+                Ok(Some(stored)) => {
+                    return Err(StoreError::VersionMismatch {
+                        expected: commit.expected_version,
+                        actual: stored.version,
+                    })
+                }
+                Ok(None) => return Err(StoreError::NotFound(commit.run.clone())),
+                Err(next) => {
+                    error = next;
+                    continue;
+                }
+            }
+            match self.store.commit(commit.clone()).await {
+                Ok(version) => return Ok(version),
+                Err(next) => error = next,
+            }
+        }
+        Err(error)
+    }
+
+    /// The store stayed unavailable and the run was given up here, but this engine still holds
+    /// its lease: recover it from the store in the background as soon as the store answers, with
+    /// pauses that grow from [`RECOVER_FIRST_MS`] to [`RECOVER_MAX_MS`]. Stops when the run is
+    /// active here again, has ended, belongs to another engine, cannot be recovered for another
+    /// reason, or the engine is dropped.
+    fn recover_later(self: &Arc<Self>, run: &RunId) {
+        if !lock(&self.retrying).insert(run.clone()) {
+            return;
+        }
+        let inner = self.clone();
+        let run = run.clone();
+        self.spawn(async move {
+            let mut pause = RECOVER_FIRST_MS;
+            loop {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                pause = (pause * 2).min(RECOVER_MAX_MS);
+                if inner.closed.load(Ordering::SeqCst) || inner.active(&run).is_some() {
+                    break;
+                }
+                match inner.active_or_recover(&run).await {
+                    Err(error) if error.object().is_retryable() => continue,
+                    _ => break,
+                }
+            }
+            lock(&inner.retrying).remove(&run);
+        });
+    }
+
+    /// Stop executing a run here (after a store failure or a concurrent change).
+    pub(crate) fn evict(&self, active: &Arc<ActiveRun>, cell: &mut Cell) {
+        cell.alive = false;
+        active.cancel.cancel();
+        active.wake.notify_one();
+        self.forget(active);
+        if let Some(hub) = self.existing_hub(&active.id) {
+            hub.poke();
+        }
+    }
+
+    /// The run is no longer active here: drop it from the table, tell the resolver, and forget
+    /// its hub unless somebody subscribes to it.
+    fn forget(&self, active: &Arc<ActiveRun>) {
+        {
+            let mut runs = lock(&self.runs);
+            if runs
+                .get(&active.id)
+                .is_some_and(|current| Arc::ptr_eq(current, active))
+            {
+                runs.remove(&active.id);
+            }
+        }
+        self.release_extensions(active);
+        self.prune_hub(&active.id, None);
+    }
+
+    /// Call [`Extensions::close`] once for this activation of the run, on a task of its own.
+    fn release_extensions(&self, active: &Arc<ActiveRun>) {
+        if active.released.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (extensions, run) = (self.extensions.clone(), active.id.clone());
+            runtime.spawn(async move { extensions.close(&run).await });
+        }
+    }
+
+    /// Start the driver of a run unless it is running.
+    pub(crate) fn ensure_driver(self: &Arc<Self>, active: &Arc<ActiveRun>) {
+        if active
+            .driving
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            let inner = self.clone();
+            let active = active.clone();
+            self.spawn(async move { inner.drive(active).await });
+        }
+    }
+
+    async fn drive(self: Arc<Self>, active: Arc<ActiveRun>) {
+        loop {
+            match CatchUnwind::new(self.step(&active)).await {
+                Ok(driver::Flow::Continue) => {}
+                Ok(driver::Flow::Stop) => return,
+                Err(message) => {
+                    self.step_panicked(&active, message).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// A step panicked outside the extensions, which run on tasks of their own: in a workspace,
+    /// the store, or the engine itself. The driver is gone, so the run must not stay `running`
+    /// with its lease renewed: it fails with `internal`, and when even that cannot be recorded it
+    /// is given up here, so that another engine can recover it once the lease runs out.
+    async fn step_panicked(self: &Arc<Self>, active: &Arc<ActiveRun>, message: String) {
+        let mut cell = active.cell.lock().await;
+        self.stop_driving(active);
+        if !cell.alive || cell.record.status.is_final() {
+            return;
+        }
+        let error = errors::internal(format!(
+            "the engine failed while executing the run: {message}"
+        ));
+        // The facts read the workspace, which may be what panicked.
+        let facts = {
+            let (inner, run, record) = (self.clone(), active.clone(), cell.record.clone());
+            driver::isolated(
+                async move { inner.facts(&run, &record, None).await },
+                |_| Facts::default(),
+            )
+            .await
+        };
+        let outcome =
+            CatchUnwind::new(self.apply(active, &mut cell, Input::Failed { error, facts })).await;
+        if outcome.is_err() {
+            self.evict(active, &mut cell);
+        }
+    }
+
+    /// Release the driver flag; called by the driver with the run's lock held.
+    pub(crate) fn stop_driving(&self, active: &ActiveRun) {
+        active.driving.store(false, Ordering::SeqCst);
+    }
+
+    /// The timer of an active run: expires requests on the engine's clock, renews the lease and
+    /// watches the store for changes made by other engines. If it panics (a store or a clock that
+    /// panics), the run is given up here: without the timer the lease is not renewed.
+    fn spawn_timer(self: &Arc<Self>, active: &Arc<ActiveRun>) {
+        let inner = self.clone();
+        let active = active.clone();
+        self.spawn(async move {
+            if CatchUnwind::new(inner.timer(&active)).await.is_err() {
+                let mut cell = active.cell.lock().await;
+                inner.evict(&active, &mut cell);
+            }
+        });
+    }
+
+    async fn timer(self: &Arc<Self>, active: &Arc<ActiveRun>) {
+        let mut renewed = self.clock.now_ms();
+        loop {
+            let (alive, running, next_expiry) = {
+                let cell = active.cell.lock().await;
+                let next = cell
+                    .record
+                    .requests
+                    .iter()
+                    .filter(|request| request.state == RequestState::Pending)
+                    .filter_map(|request| request.expires_at_ms)
+                    .min();
+                (
+                    cell.alive && !cell.record.status.is_final(),
+                    cell.record.status == RunStatus::Running,
+                    next,
+                )
+            };
+            if !alive {
+                return;
+            }
+            let renew_at = running.then(|| renewed + self.lease_ms / 3);
+            let wake_at = match (next_expiry, renew_at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let clock = async {
+                match wake_at {
+                    Some(at) => self.clock.sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let watch = async {
+                if running {
+                    tokio::time::sleep(Duration::from_millis(self.watch_ms)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                _ = clock => {}
+                _ = active.wake.notified() => continue,
+                _ = watch => {
+                    self.watch(active).await;
+                    continue;
+                }
+            }
+            let now = self.clock.now_ms();
+            if renew_at.is_some_and(|at| now >= at) {
+                renewed = now;
+                // Under the run's lock, so that the version cannot move here meanwhile. A
+                // version this engine did not commit means another engine changed the run
+                // (a cancel of the stored run): stop, and close the calls in flight.
+                let mut cell = active.cell.lock().await;
+                if !cell.alive || self.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                match self
+                    .store
+                    .acquire(&active.id, &self.owner, now, now + self.lease_ms)
+                    .await
+                {
+                    Err(StoreError::Owned) => {
+                        self.evict(active, &mut cell);
+                        return;
+                    }
+                    Ok(version) if version != cell.version => {
+                        self.evict(active, &mut cell);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            self.expire_due(active).await;
+        }
+    }
+
+    /// One look at the store for a running run: when another engine changed it (a `cancel` it
+    /// accepted) or took its lease over, stop executing it here, which closes the calls in flight.
+    async fn watch(self: &Arc<Self>, active: &Arc<ActiveRun>) {
+        let mut cell = active.cell.lock().await;
+        if !cell.alive || self.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(Some(head)) = self.store.head(&active.id).await {
+            let now = self.clock.now_ms();
+            let taken = head
+                .lease
+                .as_ref()
+                .is_some_and(|lease| lease.owner != self.owner && lease.expires_at_ms > now);
+            if head.version != cell.version || taken {
+                self.evict(active, &mut cell);
+            }
+        }
+    }
+
+    /// Expire every pending request whose deadline has passed.
+    pub(crate) async fn expire_due(self: &Arc<Self>, active: &Arc<ActiveRun>) {
+        let mut cell = active.cell.lock().await;
+        let now = self.clock.now_ms();
+        let due: Vec<RequestId> = cell
+            .record
+            .requests
+            .iter()
+            .filter(|request| {
+                request.state == RequestState::Pending
+                    && request.expires_at_ms.is_some_and(|at| at <= now)
+            })
+            .map(|request| request.id().clone())
+            .collect();
+        let mut changed = false;
+        for request in due {
+            if cell.record.status.is_final() || !cell.alive {
+                break;
+            }
+            if self
+                .apply(active, &mut cell, Input::Expired { request })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            changed = true;
+        }
+        drop(cell);
+        if changed {
+            self.ensure_driver(active);
+        }
+    }
+
+    /// Facts about the workspace `workspace` (or the default one) of a run, for ending it or for
+    /// a `finish`. Diffs are stored as artifacts with the commit that uses them.
+    pub(crate) async fn facts(
+        &self,
+        active: &ActiveRun,
+        record: &RunRecord,
+        workspace: Option<&WorkspaceId>,
+    ) -> Facts {
+        let id = workspace.or(record.workspace.as_ref());
+        let Some(id) = id else {
+            return Facts::default();
+        };
+        let (Some(handle), Some(stored)) = (active.workspace(id), record.workspace_record(id))
+        else {
+            return Facts {
+                workspace: Some(id.clone()),
+                unknown_workspace: true,
+                ..Facts::default()
+            };
+        };
+        workspace_facts(handle.as_ref(), stored).await
+    }
+
+    /// Resolve the extensions of a run that becomes active here (see [`crate::extensions`]),
+    /// after [`Extensions::open`] succeeded. At `start` every reference must resolve
+    /// (`validation_failed`, stage `config`, otherwise); at recovery only the controller must,
+    /// and whatever else is missing is missing for the run.
+    async fn resolve_extensions(
+        &self,
+        info: RunInfo<'_>,
+    ) -> Result<(Arc<dyn Controller>, RunExtensions), ErrorObject> {
+        let strict = !info.recovering;
+        let config = info.config;
+        let missing = |what: String| errors::validation_failed("config", what);
+        let controller = match self.extensions.controller(info).await? {
+            Some(controller) => controller,
+            None if config.controller.kind != ControllerKind::Builtin => {
+                return Err(missing(format!(
+                    "no controller of kind {} named {} is available to this engine",
+                    config.controller.kind.as_str(),
+                    info.controller
+                )));
+            }
+            None => {
+                let factory = self
+                    .controllers
+                    .get(info.controller.as_str())
+                    .ok_or_else(|| missing(format!("unknown controller {}", info.controller)))?;
+                let options = config.controller.options.as_ref();
+                let built = CatchUnwind::new(async { factory(options) })
+                    .await
+                    .unwrap_or_else(|message| Err(errors::internal(message)));
+                built.map_err(|error| {
+                    missing(format!(
+                        "the controller {} cannot be constructed from its options: {}",
+                        info.controller, error.message
+                    ))
+                })?
+            }
+        };
+        let mut ext = RunExtensions::default();
+        for name in config.tools.iter().flatten() {
+            let registered = match self.extensions.tool(info, name).await {
+                Some(tool) => {
+                    if tool.spec().name != *name {
+                        return Err(missing(format!(
+                            "the resolver supplied the tool {} for {name}",
+                            tool.spec().name
+                        )));
+                    }
+                    Some(Arc::new(RegisteredTool::compile(tool)?))
+                }
+                None => self.tools.get(name.as_str()).cloned(),
+            };
+            match registered {
+                Some(registered) => {
+                    ext.tools.insert(name.as_str().to_owned(), registered);
+                }
+                None if strict => return Err(missing(format!("unknown tool {name}"))),
+                None => {}
+            }
+        }
+        for (role, binding) in config.models.iter().flatten() {
+            for (provider, _) in reducer::model_targets(binding) {
+                if ext.providers.contains_key(provider.as_str()) {
+                    continue;
+                }
+                let found = match self.extensions.model_provider(info, &provider).await {
+                    Some(found) => Some(found),
+                    None => self.providers.get(provider.as_str()).cloned(),
+                };
+                match found {
+                    Some(found) => {
+                        ext.providers.insert(provider.as_str().to_owned(), found);
+                    }
+                    None if strict => {
+                        return Err(missing(format!(
+                            "unknown model provider {provider} (role {role})"
+                        )))
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some(ConfigPolicy::Host(policy)) = &config.policy {
+            let found = match self.extensions.policy(info, &policy.name).await {
+                Some(found) => Some(found),
+                None => self.policies.get(policy.name.as_str()).cloned(),
+            };
+            match found {
+                Some(found) => {
+                    ext.policies.insert(policy.name.as_str().to_owned(), found);
+                }
+                None if strict => {
+                    return Err(missing(format!("unknown host policy {}", policy.name)))
+                }
+                None => {}
+            }
+        }
+        if let Some(context) = &config.context {
+            let name = context
+                .builder
+                .clone()
+                .unwrap_or_else(|| crate::ids::name("default"));
+            let found = match self.extensions.context_builder(info, &name).await {
+                Some(found) => Some(found),
+                None => self.builders.get(name.as_str()).cloned(),
+            };
+            match found {
+                Some(found) => {
+                    ext.builders.insert(name.as_str().to_owned(), found);
+                }
+                None if strict => return Err(missing(format!("unknown context builder {name}"))),
+                None => {}
+            }
+        }
+        Ok((controller, ext))
+    }
+
+    /// Give the resolver back a run whose activation failed after [`Extensions::open`].
+    fn close_failed(&self, run: &RunId) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (extensions, run) = (self.extensions.clone(), run.clone());
+            runtime.spawn(async move { extensions.close(&run).await });
+        }
+    }
+
+    async fn start(self: &Arc<Self>, params: StartParams) -> Result<RunSnapshot> {
+        let StartParams { task, config, run } = params;
+        let controller_name = task
+            .controller
+            .clone()
+            .unwrap_or_else(|| config.controller.name.clone());
+        // The run ID: the host's, or one the engine draws. A drawn ID that exists is drawn again
+        // (section 8.3: `run_exists` is for an ID the host chose).
+        let chosen = run.is_none();
+        let mut run = run.unwrap_or_else(|| self.ids.run());
+        let mut draws = 1;
+        while self
+            .store
+            .load(&run)
+            .await
+            .map_err(|error| error.to_error(&run))?
+            .is_some()
+        {
+            if !chosen || draws >= RUN_ID_DRAWS {
+                return Err(errors::conflict(
+                    "run_exists",
+                    run.as_str(),
+                    format!("the run {run} exists"),
+                )
+                .into());
+            }
+            run = self.ids.run();
+            draws += 1;
+        }
+
+        // The extensions: everything the configuration refers to must exist before the run is
+        // created.
+        let info = RunInfo {
+            run: &run,
+            task: &task,
+            config: &config,
+            controller: &controller_name,
+            recovering: false,
+        };
+        self.extensions.open(info).await.map_err(Error::from)?;
+        let (controller, ext) = match self.resolve_extensions(info).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.close_failed(&run);
+                return Err(error.into());
+            }
+        };
+        let created = self
+            .create(run.clone(), task, config, controller_name, controller, ext)
+            .await;
+        if created.is_err() {
+            self.close_failed(&run);
+        }
+        created
+    }
+
+    /// The second half of `start`: open the default workspace, negotiate, create the run.
+    async fn create(
+        self: &Arc<Self>,
+        run: RunId,
+        task: reins_protocol::host::Task,
+        config: reins_protocol::config::RunConfig,
+        controller_name: Name,
+        controller: Arc<dyn Controller>,
+        ext: RunExtensions,
+    ) -> Result<RunSnapshot> {
+        // The default workspace.
+        let mut workspaces = HashMap::new();
+        let workspace = match &task.workspace {
+            None => None,
+            Some(spec) => {
+                let id: WorkspaceId = crate::ids::scoped(crate::ids::ScopedKind::Workspace, 1);
+                let request = OpenWorkspace {
+                    run: run.clone(),
+                    id: id.clone(),
+                    spec: spec.clone(),
+                    parent: None,
+                    reopen: false,
+                };
+                let opened =
+                    self.workspaces
+                        .open(request)
+                        .await
+                        .map_err(|error| match error.code {
+                            ErrorCode::IsolationUnavailable => Error::from(error),
+                            _ => Error::from(errors::validation_failed(
+                                "config",
+                                format!("the workspace cannot be opened: {}", error.message),
+                            )),
+                        })?;
+                let base_revision = opened.revision().await.map_err(Error::from)?;
+                workspaces.insert(id.clone(), opened);
+                Some(WorkspaceRecord {
+                    id,
+                    spec: Some(spec.clone()),
+                    parent: None,
+                    base_revision,
+                })
+            }
+        };
+
+        // Negotiation: what the engine implements (children are not implemented) intersected
+        // with what the controller uses; the base set always.
+        let offered = CapabilitySet::all()
+            .iter()
+            .filter(|capability| *capability != Capability::Children)
+            .collect::<CapabilitySet>();
+        let capabilities = offered
+            .intersection(controller.capabilities())
+            .intersection(CapabilitySet::all());
+        let capabilities = CapabilitySet::base()
+            .iter()
+            .fold(capabilities, CapabilitySet::with);
+
+        let now = self.clock.now_ms();
+        let reduced = reducer::start(
+            NewRun {
+                run: run.clone(),
+                task,
+                config,
+                controller: controller_name,
+                capabilities,
+                workspace,
+            },
+            now,
+        );
+        let commit = Commit {
+            run: run.clone(),
+            owner: self.owner.clone(),
+            expected_version: 0,
+            now_ms: now,
+            record: serde_json::to_value(&reduced.record)
+                .map_err(|error| errors::internal(error.to_string()))?,
+            events: reduced.events.clone(),
+            effects: Vec::new(),
+            artifacts: Vec::new(),
+            lease: LeaseChange::Hold {
+                until_ms: now + self.lease_ms,
+            },
+            force: false,
+        };
+        let version = self
+            .store
+            .create(commit)
+            .await
+            .map_err(|error| error.to_error(&run))?;
+        let active = Arc::new(ActiveRun {
+            id: run.clone(),
+            cell: tokio::sync::Mutex::new(Cell {
+                record: reduced.record,
+                version,
+                mark_ms: Some(now),
+                alive: true,
+            }),
+            cancel: CancelToken::new(),
+            controller,
+            capabilities,
+            ext,
+            workspaces: Mutex::new(workspaces),
+            driving: AtomicBool::new(false),
+            wake: Notify::new(),
+            released: AtomicBool::new(false),
+        });
+        lock(&self.runs).insert(run.clone(), active.clone());
+        self.published(&run, &reduced.events);
+        self.spawn_timer(&active);
+        self.ensure_driver(&active);
+        Ok(RunSnapshot {
+            run,
+            status: RunStatus::Running,
+            seq: 1,
+        })
+    }
+
+    /// The active run, recovering it from the store when it is not active here (section 10.3).
+    /// `Ok(None)` for a run in a final state, which is never made active.
+    async fn active_or_recover(self: &Arc<Self>, run: &RunId) -> Result<Option<Arc<ActiveRun>>> {
+        if let Some(active) = self.active(run) {
+            return Ok(Some(active));
+        }
+        let _guard = self.recovering.lock().await;
+        if let Some(active) = self.active(run) {
+            return Ok(Some(active));
+        }
+        let head = self
+            .store
+            .head(run)
+            .await
+            .map_err(|error| error.to_error(run))?
+            .ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+        if head.status.is_some_and(RunStatus::is_final) {
+            return Ok(None);
+        }
+        let now = self.clock.now_ms();
+        self.store
+            .acquire(run, &self.owner, now, now + self.lease_ms)
+            .await
+            .map_err(|error| error.to_error(run))?;
+        // Read under the lease: nobody else commits now (a `cancel` of the stored run aside).
+        let recovered = self.recover(run, now).await;
+        if !matches!(recovered, Ok(Some(_))) {
+            let _ = self.store.release(run, &self.owner).await;
+        }
+        recovered
+    }
+
+    /// Make a stored run active here; this engine holds its lease.
+    async fn recover(self: &Arc<Self>, run: &RunId, now: u64) -> Result<Option<Arc<ActiveRun>>> {
+        let stored = self
+            .store
+            .load(run)
+            .await
+            .map_err(|error| error.to_error(run))?
+            .ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+        let record: RunRecord = serde_json::from_value(stored.record).map_err(|error| {
+            Error::from(errors::internal(format!(
+                "the stored record of {run} does not decode: {error}"
+            )))
+        })?;
+        if record.status.is_final() {
+            // The run ended between the first read and the lease (its owner ended it, or another
+            // engine cancelled it): there is nothing to recover, and `run.resumed` must not
+            // follow the run's final event.
+            return Ok(None);
+        }
+        let info = RunInfo {
+            run,
+            task: &record.task,
+            config: &record.config,
+            controller: &record.controller,
+            recovering: true,
+        };
+        self.extensions.open(info).await.map_err(|error| {
+            Error::from(errors::internal(format!(
+                "the run cannot be recovered here: {}",
+                error.message
+            )))
+        })?;
+        let opened = async {
+            let (controller, ext) = self.resolve_extensions(info).await.map_err(|error| {
+                Error::from(errors::internal(format!(
+                    "the run cannot be recovered here: {}",
+                    error.message
+                )))
+            })?;
+            let mut workspaces = HashMap::new();
+            for workspace in &record.workspaces {
+                let spec = workspace_spec(&record, workspace);
+                let request = OpenWorkspace {
+                    run: run.clone(),
+                    id: workspace.id.clone(),
+                    spec,
+                    parent: workspace.parent.clone(),
+                    reopen: true,
+                };
+                let opened = self.workspaces.open(request).await.map_err(Error::from)?;
+                workspaces.insert(workspace.id.clone(), opened);
+            }
+            Ok::<_, Error>((controller, ext, workspaces))
+        }
+        .await;
+        let (controller, ext, workspaces) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.close_failed(run);
+                return Err(error);
+            }
+        };
+        let capabilities = record.capability_set();
+        let running = record.status == RunStatus::Running;
+        let active = Arc::new(ActiveRun {
+            id: run.clone(),
+            cell: tokio::sync::Mutex::new(Cell {
+                record,
+                version: stored.version,
+                mark_ms: running.then_some(now),
+                alive: true,
+            }),
+            cancel: CancelToken::new(),
+            controller,
+            capabilities,
+            ext,
+            workspaces: Mutex::new(workspaces),
+            driving: AtomicBool::new(false),
+            wake: Notify::new(),
+            released: AtomicBool::new(false),
+        });
+        {
+            let mut cell = active.cell.lock().await;
+            lock(&self.runs).insert(run.clone(), active.clone());
+            self.apply(&active, &mut cell, Input::Resumed)
+                .await
+                .map_err(Error::from)?;
+        }
+        self.expire_due(&active).await;
+        self.spawn_timer(&active);
+        self.ensure_driver(&active);
+        Ok(Some(active))
+    }
+
+    async fn snapshot(&self, run: &RunId) -> Result<RunSnapshot> {
+        let record = self.record(run).await?;
+        Ok(RunSnapshot {
+            run: run.clone(),
+            status: record.status,
+            seq: record.seq,
+        })
+    }
+
+    async fn resume(self: &Arc<Self>, run: &RunId) -> Result<RunSnapshot> {
+        self.active_or_recover(run).await?;
+        self.snapshot(run).await
+    }
+
+    async fn signal(self: &Arc<Self>, run: &RunId, input: Value) -> Result<SignalResult> {
+        let record = self.record(run).await?;
+        if !record.capability_set().contains(Capability::Signal) {
+            return Err(ErrorObject::unsupported_capability(
+                Capability::Signal.name().as_str(),
+                "signal",
+            )
+            .into());
+        }
+        if record.status.is_final() {
+            return Err(errors::run_final(run.as_str(), record.status).into());
+        }
+        let Some(active) = self.active_or_recover(run).await? else {
+            let record = self.record(run).await?;
+            return Err(errors::run_final(run.as_str(), record.status).into());
+        };
+        let mut cell = active.cell.lock().await;
+        if cell.record.status.is_final() {
+            return Err(errors::run_final(run.as_str(), cell.record.status).into());
+        }
+        self.apply(&active, &mut cell, Input::Signal { input })
+            .await?;
+        let signal = cell
+            .record
+            .signals
+            .last()
+            .map(|signal| signal.id.clone())
+            .ok_or_else(|| Error::from(errors::internal("the signal was not queued")))?;
+        Ok(SignalResult {
+            signal,
+            seq: cell.record.seq,
+        })
+    }
+
+    async fn resolve(
+        self: &Arc<Self>,
+        run: &RunId,
+        request: &RequestId,
+        response: ResolveResponse,
+    ) -> Result<ResolveResult> {
+        // The response must have the form the schema defines (for example a non-empty identity).
+        let probe = serde_json::json!({"v": 1, "id": "h1", "op": "resolve", "params": {"run": run, "request": request, "response": response}});
+        if let Err(issues) = reins_protocol::schema::Definition::RESOLVE_REQUEST.validate(&probe) {
+            let issue = &issues[0];
+            let path = issue
+                .path
+                .strip_prefix("/params/response")
+                .unwrap_or(&issue.path)
+                .to_owned();
+            return Err(
+                errors::validation_failed_at("response", &path, issue.message.clone()).into(),
+            );
+        }
+        let record = self.record(run).await?;
+        if record.status.is_final() {
+            return Err(ended(&record, request, &response));
+        }
+        // A request that is not pending never becomes pending again, and an unknown one never
+        // appears: such answers need no change of the run, so they are given without recovering
+        // it. This keeps a repeated `resolve` an `already_resolved` (section 10.3) even through an
+        // engine that cannot recover the run because another live engine executes it.
+        match check_resolve(&record, request.as_str(), &response) {
+            Ok(ResolveCheck::AlreadyResolved) => {
+                return Err(errors::already_resolved(request.as_str()).into())
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    ErrorCode::RequestNotPending | ErrorCode::NotFound
+                ) =>
+            {
+                return Err(error.into())
+            }
+            _ => {}
+        }
+        let Some(active) = self.active_or_recover(run).await? else {
+            let record = self.record(run).await?;
+            return Err(ended(&record, request, &response));
+        };
+        // Expire first when the deadline has passed (deadlines are evaluated on the clock).
+        self.expire_due(&active).await;
+        let mut cell = active.cell.lock().await;
+        match check_resolve(&cell.record, request.as_str(), &response)? {
+            ResolveCheck::AlreadyResolved => {
+                return Err(errors::already_resolved(request.as_str()).into())
+            }
+            ResolveCheck::Pending => {}
+        }
+        // Verify the binding when an allow arrives (section 10.4).
+        if let ResolveResponse::Approval(answer) = &response {
+            if answer.decision == reins_protocol::common::ApprovalDecision::Allow {
+                if let Some(PendingRequest::Approval(view)) = cell
+                    .record
+                    .request(request.as_str())
+                    .map(|found| found.view.clone())
+                {
+                    if let Some((reason, revision)) = binding_broken(&active, &view).await {
+                        self.apply(
+                            &active,
+                            &mut cell,
+                            Input::Invalidated {
+                                request: request.clone(),
+                                reason,
+                                workspace_revision: revision,
+                            },
+                        )
+                        .await?;
+                        drop(cell);
+                        self.ensure_driver(&active);
+                        return Err(
+                            errors::request_not_pending(request.as_str(), "invalidated").into()
+                        );
+                    }
+                }
+            }
+        }
+        self.apply(
+            &active,
+            &mut cell,
+            Input::Resolved {
+                request: request.clone(),
+                response,
+            },
+        )
+        .await?;
+        let result = ResolveResult {
+            run: run.clone(),
+            request: request.clone(),
+            status: cell.record.status,
+            seq: cell.record.seq,
+        };
+        drop(cell);
+        self.ensure_driver(&active);
+        Ok(result)
+    }
+
+    async fn cancel(self: &Arc<Self>, run: &RunId, reason: Option<String>) -> Result<RunSnapshot> {
+        if let Some(active) = self.active(run) {
+            let mut cell = active.cell.lock().await;
+            if cell.alive {
+                if cell.record.status.is_final() {
+                    return Ok(RunSnapshot {
+                        run: run.clone(),
+                        status: cell.record.status,
+                        seq: cell.record.seq,
+                    });
+                }
+                let facts = self.facts(&active, &cell.record, None).await;
+                match self
+                    .apply(
+                        &active,
+                        &mut cell,
+                        Input::Cancel {
+                            reason: reason.clone(),
+                            facts,
+                        },
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        return Ok(RunSnapshot {
+                            run: run.clone(),
+                            status: cell.record.status,
+                            seq: cell.record.seq,
+                        })
+                    }
+                    // The store refused the commit and the copy here was evicted: the run changed
+                    // elsewhere. Cancel the stored run below.
+                    Err(_) if !cell.alive => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        // A stored run that is not active here: cancel it in the store, whoever owns it. An engine
+        // that executes it finds out at its next commit and stops.
+        for _ in 0..8 {
+            let stored = self
+                .store
+                .load(run)
+                .await
+                .map_err(|error| error.to_error(run))?
+                .ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+            let record: RunRecord = serde_json::from_value(stored.record).map_err(|error| {
+                Error::from(errors::internal(format!(
+                    "the stored record of {run} does not decode: {error}"
+                )))
+            })?;
+            if record.status.is_final() {
+                return Ok(RunSnapshot {
+                    run: run.clone(),
+                    status: record.status,
+                    seq: record.seq,
+                });
+            }
+            let facts = self.stored_facts(&record).await;
+            let now = self.clock.now_ms();
+            let reduced = reducer::reduce(
+                &record,
+                Input::Cancel {
+                    reason: reason.clone(),
+                    facts,
+                },
+                now,
+            )?;
+            let commit = Commit {
+                run: run.clone(),
+                owner: self.owner.clone(),
+                expected_version: stored.version,
+                now_ms: now,
+                record: serde_json::to_value(&reduced.record)
+                    .map_err(|error| errors::internal(error.to_string()))?,
+                events: reduced.events.clone(),
+                effects: reduced.effects,
+                artifacts: reduced.artifacts,
+                lease: LeaseChange::Keep,
+                force: true,
+            };
+            match self.store.commit(commit).await {
+                Ok(_) => {
+                    self.published(run, &reduced.events);
+                    return Ok(RunSnapshot {
+                        run: run.clone(),
+                        status: reduced.record.status,
+                        seq: reduced.record.seq,
+                    });
+                }
+                Err(StoreError::VersionMismatch { .. }) => continue,
+                Err(error) => return Err(error.to_error(run).into()),
+            }
+        }
+        // Another engine kept committing: it executes the run.
+        Err(errors::conflict(
+            "run_owned",
+            run.as_str(),
+            "another process kept changing the run while it was being cancelled",
+        )
+        .into())
+    }
+
+    /// Facts of a stored run that is not active here: its workspace is opened again to compute
+    /// the partial result. Best effort: without the workspace the partial result has no diff.
+    async fn stored_facts(&self, record: &RunRecord) -> Facts {
+        let Some(id) = &record.workspace else {
+            return Facts::default();
+        };
+        let Some(stored) = record.workspace_record(id) else {
+            return Facts::default();
+        };
+        let request = OpenWorkspace {
+            run: record.run.clone(),
+            id: id.clone(),
+            spec: workspace_spec(record, stored),
+            parent: stored.parent.clone(),
+            reopen: true,
+        };
+        match self.workspaces.open(request).await {
+            Ok(workspace) => workspace_facts(workspace.as_ref(), stored).await,
+            Err(_) => Facts {
+                workspace: Some(id.clone()),
+                revision: Some(stored.base_revision.clone()),
+                ..Facts::default()
+            },
+        }
+    }
+
+    async fn result(self: &Arc<Self>, run: &RunId) -> Result<ResultResult> {
+        let record = self.record(run).await?;
+        if let Some(result) = &record.result {
+            return Ok(ResultResult {
+                run: run.clone(),
+                status: record.status,
+                output: if record.status == RunStatus::Completed {
+                    result.output.clone()
+                } else {
+                    None
+                },
+                diffs: result.diffs.clone(),
+                evidence: result.evidence.clone(),
+                usage: record.usage,
+                error: if record.status == RunStatus::Failed {
+                    result.error.clone()
+                } else {
+                    None
+                },
+                pending: Vec::new(),
+            });
+        }
+        // The partial result: what the default workspace accumulated and the evidence recorded
+        // for its current revision.
+        let (facts, usage) = match self.active(run) {
+            Some(active) => {
+                let cell = active.cell.lock().await;
+                let facts = self.facts(&active, &cell.record, None).await;
+                let mut usage = cell.record.usage;
+                usage.elapsed_ms = cell.elapsed_ms(self.clock.now_ms());
+                (facts, usage)
+            }
+            None => (self.stored_facts(&record).await, record.usage),
+        };
+        for artifact in &facts.artifacts {
+            self.store
+                .put_artifact(run, artifact.clone())
+                .await
+                .map_err(|error| error.to_error(run))?;
+        }
+        Ok(ResultResult {
+            run: run.clone(),
+            status: record.status,
+            output: None,
+            diffs: facts.diffs,
+            evidence: reducer::evidence_at(&record, facts.revision.as_ref()),
+            usage,
+            error: None,
+            pending: record.pending(),
+        })
+    }
+}
+
+/// The specification a workspace is reopened from: its own, or that of the workspace it was
+/// forked from.
+/// The outcome of `resolve` for a run that ended (section 8.7): a request that was pending is
+/// invalidated; unknown and already-settled requests report their own outcome.
+fn ended(record: &RunRecord, request: &RequestId, response: &ResolveResponse) -> Error {
+    match check_resolve(record, request.as_str(), response) {
+        Ok(ResolveCheck::AlreadyResolved) => errors::already_resolved(request.as_str()).into(),
+        Ok(ResolveCheck::Pending) => {
+            errors::request_not_pending(request.as_str(), "invalidated").into()
+        }
+        Err(error) => error.into(),
+    }
+}
+
+fn workspace_spec(
+    record: &RunRecord,
+    workspace: &WorkspaceRecord,
+) -> reins_protocol::common::WorkspaceSpec {
+    if let Some(spec) = &workspace.spec {
+        return spec.clone();
+    }
+    let mut current = workspace.parent.as_ref();
+    while let Some(parent) = current.and_then(|id| record.workspace_record(id)) {
+        if let Some(spec) = &parent.spec {
+            return spec.clone();
+        }
+        current = parent.parent.as_ref();
+    }
+    record
+        .task
+        .workspace
+        .clone()
+        .unwrap_or(reins_protocol::common::WorkspaceSpec {
+            kind: WorkspaceKind::Other(crate::workspace::MEMORY_KIND.to_owned()),
+            root: None,
+            grants: None,
+            options: None,
+        })
+}
+
+/// The revision of a workspace and the diff from its base, with the diff stored as an artifact.
+async fn workspace_facts(workspace: &dyn Workspace, stored: &WorkspaceRecord) -> Facts {
+    let id = stored.id.clone();
+    let revision = match workspace.revision().await {
+        Ok(revision) => revision,
+        Err(_) => {
+            return Facts {
+                workspace: Some(id),
+                revision: None,
+                ..Facts::default()
+            }
+        }
+    };
+    if revision == stored.base_revision {
+        return Facts {
+            workspace: Some(id),
+            revision: Some(revision),
+            ..Facts::default()
+        };
+    }
+    let Ok(diff) = workspace.diff(&stored.base_revision).await else {
+        return Facts {
+            workspace: Some(id),
+            revision: Some(revision),
+            ..Facts::default()
+        };
+    };
+    let artifact = ArtifactRecord::new(
+        ArtifactKind::Diff,
+        Some("text/x-diff"),
+        diff.text.clone().into_bytes(),
+    );
+    let reference = DiffRef {
+        reference: artifact.descriptor.reference.clone(),
+        workspace: id.clone(),
+        base_revision: stored.base_revision.clone(),
+        revision: revision.clone(),
+        bytes: Some(artifact.descriptor.bytes),
+        digest: artifact.descriptor.digest.clone(),
+        files: Some(diff.files),
+    };
+    Facts {
+        workspace: Some(id),
+        revision: Some(revision),
+        diffs: vec![reference],
+        artifacts: vec![artifact],
+        unknown_workspace: false,
+    }
+}
+
+/// Whether the binding of an approval request still holds (section 10.4): every file in
+/// `base_hashes` has its recorded digest, or, without base hashes, the workspace still has the
+/// bound revision. Returns why not, and the revision the workspace has now.
+pub(crate) async fn binding_broken(
+    active: &ActiveRun,
+    view: &reins_protocol::host::PendingApproval,
+) -> Option<(String, Option<RevisionId>)> {
+    let workspace = view
+        .workspace
+        .as_ref()
+        .and_then(|id| active.workspace(id))?;
+    let revision = workspace.revision().await.ok();
+    if let Some(hashes) = &view.base_hashes {
+        for (path, expected) in hashes {
+            let actual = workspace.hash(path).await.ok().flatten();
+            if &actual != expected {
+                return Some((
+                    format!("the file {path} changed after the approval was requested"),
+                    revision,
+                ));
+            }
+        }
+        return None;
+    }
+    if view.workspace_revision.is_some() && revision != view.workspace_revision {
+        return Some((
+            "the workspace changed after the approval was requested".to_owned(),
+            revision,
+        ));
+    }
+    None
+}
+
+/// The handle of a workspace for one call: its grants are the intersection of the run's grants,
+/// the workspace's grants and the tool's declared effects (section 10.10).
+pub(crate) async fn handle(
+    workspace: &dyn Workspace,
+    run_grants: &[reins_protocol::common::EffectClass],
+    effects: &[reins_protocol::common::EffectClass],
+) -> Result<WorkspaceHandle, ErrorObject> {
+    let own = workspace.grants();
+    let grants = effects
+        .iter()
+        .copied()
+        .filter(|effect| run_grants.contains(effect) && own.contains(effect))
+        .collect();
+    Ok(WorkspaceHandle {
+        id: workspace.id().clone(),
+        kind: workspace.kind(),
+        root: workspace.root(),
+        revision: workspace.revision().await?,
+        grants,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::{Decision, FnController};
+
+    fn finishing_engine() -> Engine {
+        let finish = |_call| {
+            Ok(Decision::new(
+                serde_json::Map::new(),
+                reins_protocol::controller::Action::finish(Value::from(1)),
+            ))
+        };
+        Engine::builder()
+            .controller("c", Arc::new(FnController::new(finish)))
+            .build()
+            .unwrap()
+    }
+
+    fn params() -> StartParams {
+        let config = serde_json::from_value(
+            serde_json::json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}}),
+        )
+        .unwrap();
+        StartParams {
+            task: reins_protocol::host::Task::new(Value::Null),
+            config,
+            run: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hub_of_a_run_nobody_watches_is_forgotten() {
+        let engine = finishing_engine();
+        let run = engine.start(params()).await.unwrap().run;
+        assert_eq!(
+            engine.result(&run, Some(5_000)).await.unwrap().status,
+            RunStatus::Completed
+        );
+        assert!(
+            lock(&engine.inner.hubs).is_empty(),
+            "the run ended and nobody subscribes"
+        );
+        let mut subscription = engine.subscribe(&run, 0).await.unwrap();
+        assert!(lock(&engine.inner.hubs).contains_key(&run));
+        while subscription.next().await.is_some() {}
+        drop(subscription);
+        assert!(
+            lock(&engine.inner.hubs).is_empty(),
+            "the last subscription is gone"
+        );
+        // Waiting readers of runs that are not active here create none.
+        engine.events(&run, 0, None, Some(30)).await.unwrap();
+        assert!(lock(&engine.inner.hubs).is_empty());
+    }
+
+    #[tokio::test]
+    async fn eviction_stops_the_timer_of_a_waiting_run() {
+        let engine = finishing_engine();
+        let run = engine.start(params()).await.unwrap().run;
+        engine.result(&run, Some(5_000)).await.unwrap();
+        // A run that is active and has no deadline parks its timer until woken; eviction wakes
+        // it, so the task ends instead of waiting for the engine to be dropped.
+        let active = Arc::new(ActiveRun {
+            id: run.clone(),
+            cell: tokio::sync::Mutex::new(Cell {
+                record: engine.inner.record(&run).await.unwrap(),
+                version: 0,
+                mark_ms: None,
+                alive: true,
+            }),
+            cancel: CancelToken::new(),
+            controller: Arc::new(FnController::new(|_call| Err(errors::internal("unused")))),
+            capabilities: CapabilitySet::base(),
+            ext: RunExtensions::default(),
+            workspaces: Mutex::new(HashMap::new()),
+            driving: AtomicBool::new(false),
+            wake: Notify::new(),
+            released: AtomicBool::new(false),
+        });
+        active.cell.lock().await.record.status = RunStatus::AwaitingInput;
+        let timer = {
+            let (inner, active) = (engine.inner.clone(), active.clone());
+            tokio::spawn(async move { inner.timer(&active).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!timer.is_finished(), "parked");
+        engine.inner.evict(&active, &mut *active.cell.lock().await);
+        tokio::time::timeout(Duration::from_secs(5), timer)
+            .await
+            .expect("the timer ended")
+            .unwrap();
+    }
+
+    #[test]
+    fn base64_follows_rfc_4648() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn chunks_do_not_split_characters() {
+        let artifact = ArtifactRecord::new(ArtifactKind::Text, None, "aé€".as_bytes().to_vec());
+        let first = chunk(&artifact, 0, 2).unwrap();
+        assert_eq!(
+            (first.content.as_str(), first.next, first.eof),
+            ("a", 1, false)
+        );
+        let second = chunk(&artifact, 1, 1).unwrap();
+        assert_eq!(
+            (second.content.as_str(), second.next),
+            ("é", 3),
+            "at least one whole character"
+        );
+        let rest = chunk(&artifact, 3, 100).unwrap();
+        assert_eq!((rest.content.as_str(), rest.eof), ("€", true));
+        assert_eq!(
+            chunk(&artifact, 7, 1).unwrap_err().code(),
+            &ErrorCode::InvalidMessage
+        );
+        let binary = ArtifactRecord::new(ArtifactKind::Binary, None, vec![0, 1, 2]);
+        let encoded = chunk(&binary, 0, 0).unwrap();
+        assert_eq!(
+            (encoded.content.as_str(), encoded.next, encoded.encoding),
+            ("", 0, ArtifactEncoding::Base64)
+        );
+    }
+}

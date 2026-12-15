@@ -9,7 +9,9 @@ use crate::common::{
     PolicyDecisionKind, ProtocolRange, ToolSpec,
 };
 use crate::envelope::{Extensions, Reply, Version};
-use crate::ident::{ArtifactId, CallId, Digest, EffectId, MessageId, Name, RevisionId, RunId, WorkspaceId};
+use crate::ident::{
+    ArtifactId, CallId, Digest, EffectId, MessageId, Name, RevisionId, RunId, WorkspaceId,
+};
 use crate::serde_util::{int, opt_int, string_constant};
 
 string_constant! {
@@ -66,8 +68,21 @@ pub struct WorkerHelloRequest {
 
 impl WorkerHelloRequest {
     /// A handshake request.
-    pub fn new(id: MessageId, protocol: ProtocolRange, runtime: PeerInfo, capabilities: Capabilities) -> Self {
-        Self { v: Version, op: HelloOp, id, protocol, runtime, capabilities, extensions: Extensions::new() }
+    pub fn new(
+        id: MessageId,
+        protocol: ProtocolRange,
+        runtime: PeerInfo,
+        capabilities: Capabilities,
+    ) -> Self {
+        Self {
+            v: Version,
+            op: HelloOp,
+            id,
+            protocol,
+            runtime,
+            capabilities,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -127,7 +142,13 @@ pub struct InvokeRequest {
 
 impl InvokeRequest {
     /// An invoke request without effect, handles or options.
-    pub fn new(id: CallId, capability: AdapterCapability, run: RunId, args: Map<String, Value>, deadline_ms: u64) -> Self {
+    pub fn new(
+        id: CallId,
+        capability: AdapterCapability,
+        run: RunId,
+        args: Map<String, Value>,
+        deadline_ms: u64,
+    ) -> Self {
         Self {
             v: Version,
             op: InvokeOp,
@@ -165,7 +186,13 @@ pub struct InvokeReply {
 impl InvokeReply {
     /// The reply to the call `id`, without evidence.
     pub fn new(id: CallId, value: Value) -> Self {
-        Self { v: Version, id, value, evidence: None, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            value,
+            evidence: None,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -189,7 +216,12 @@ pub struct InvokeDelta {
 impl InvokeDelta {
     /// A stream item of the call `id`.
     pub fn new(id: CallId, delta: Value) -> Self {
-        Self { v: Version, id, delta, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            delta,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -210,7 +242,12 @@ pub struct CancelNotification {
 impl CancelNotification {
     /// The notification that stops the request `id`.
     pub fn new(id: MessageId) -> Self {
-        Self { v: Version, op: CancelOp, id, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            op: CancelOp,
+            id,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -267,7 +304,11 @@ pub struct PolicyDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// With `defer`: milliseconds after which the approval request expires.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub deadline_ms: Option<u64>,
 }
 
@@ -295,7 +336,11 @@ mod tests {
             json!({"v": 1, "id": "call_7", "value": null})
         );
         assert_eq!(
-            serde_json::to_value(InvokeDelta::new("call_7".parse().unwrap(), json!({"text": "Hi"}))).unwrap(),
+            serde_json::to_value(InvokeDelta::new(
+                "call_7".parse().unwrap(),
+                json!({"text": "Hi"})
+            ))
+            .unwrap(),
             json!({"v": 1, "id": "call_7", "delta": {"text": "Hi"}})
         );
         assert_eq!(
@@ -319,8 +364,17 @@ mod tests {
         let wrong_op = json!({"v": 1, "op": "decide", "id": "c", "capability": "tool:t", "run": "r", "args": {}, "deadline_ms": 1});
         assert!(serde_json::from_value::<InvokeRequest>(wrong_op).is_err());
         assert!(serde_json::from_value::<InvokeReply>(json!({"v": 1, "id": "c"})).is_err());
-        assert!(serde_json::from_value::<InvokeReply>(json!({"v": 1, "id": "c", "value": null})).is_ok());
-        assert!(serde_json::from_value::<InvokeReply>(json!({"v": 1, "id": "c", "value": 1, "delta": 2})).is_err());
-        assert!(serde_json::from_value::<CancelNotification>(json!({"v": 1, "op": "cancel", "id": "c", "params": {}})).is_err());
+        assert!(
+            serde_json::from_value::<InvokeReply>(json!({"v": 1, "id": "c", "value": null}))
+                .is_ok()
+        );
+        assert!(serde_json::from_value::<InvokeReply>(
+            json!({"v": 1, "id": "c", "value": 1, "delta": 2})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<CancelNotification>(
+            json!({"v": 1, "op": "cancel", "id": "c", "params": {}})
+        )
+        .is_err());
     }
 }

@@ -14,10 +14,18 @@ use reins_protocol::schema::{Definition, SchemaFile, SCHEMA_BASE};
 use reins_protocol::{codec, ErrorCode, PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
-use common::{fixtures, manifest, manifest_definitions, protocol_dir, read_text, typed_round_trip, wider_round_trips};
+use common::{
+    fixtures, manifest, manifest_definitions, protocol_dir, read_text, typed_round_trip,
+    wider_round_trips,
+};
 
 fn report(failures: Vec<String>) {
-    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} failures:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -44,12 +52,21 @@ fn every_valid_fixture_validates_deserializes_and_round_trips() {
         count += 1;
         if let Err(issues) = fixture.definition.validate(&fixture.value) {
             let issues: Vec<String> = issues.iter().map(ToString::to_string).collect();
-            failures.push(format!("{}: does not validate: {}", fixture.path, issues.join("; ")));
+            failures.push(format!(
+                "{}: does not validate: {}",
+                fixture.path,
+                issues.join("; ")
+            ));
             continue;
         }
         match typed_round_trip(fixture.definition, &fixture.value) {
-            None => failures.push(format!("{}: no Rust type is mapped to {}", fixture.path, fixture.definition)),
-            Some(Err(error)) => failures.push(format!("{}: does not deserialize: {error}", fixture.path)),
+            None => failures.push(format!(
+                "{}: no Rust type is mapped to {}",
+                fixture.path, fixture.definition
+            )),
+            Some(Err(error)) => {
+                failures.push(format!("{}: does not deserialize: {error}", fixture.path))
+            }
             Some(Ok(written)) if written != fixture.value => failures.push(format!(
                 "{}: changed by a round trip:\n  read    {}\n  written {written}",
                 fixture.path, fixture.value
@@ -58,9 +75,15 @@ fn every_valid_fixture_validates_deserializes_and_round_trips() {
         }
         for (wider, result) in wider_round_trips(fixture.definition, &fixture.value) {
             match result {
-                Err(error) => failures.push(format!("{}: does not deserialize as {wider}: {error}", fixture.path)),
+                Err(error) => failures.push(format!(
+                    "{}: does not deserialize as {wider}: {error}",
+                    fixture.path
+                )),
                 Ok(written) if written != fixture.value => {
-                    failures.push(format!("{}: changed by a round trip through {wider}", fixture.path));
+                    failures.push(format!(
+                        "{}: changed by a round trip through {wider}",
+                        fixture.path
+                    ));
                 }
                 Ok(_) => {}
             }
@@ -68,7 +91,10 @@ fn every_valid_fixture_validates_deserializes_and_round_trips() {
     }
     report(failures);
     println!("{count} valid fixtures validate, deserialize and round-trip");
-    let stated: u64 = manifest_definitions().iter().map(|(_, _, valid, _)| valid).sum();
+    let stated: u64 = manifest_definitions()
+        .iter()
+        .map(|(_, _, valid, _)| valid)
+        .sum();
     assert_eq!(count, stated);
     assert!(count > 0);
 }
@@ -94,7 +120,10 @@ fn every_invalid_fixture_is_rejected_by_the_validator() {
                 }
                 for issue in &issues {
                     if !(issue.path.is_empty() || issue.path.starts_with('/')) {
-                        failures.push(format!("{}: {:?} is not a JSON Pointer", fixture.path, issue.path));
+                        failures.push(format!(
+                            "{}: {:?} is not a JSON Pointer",
+                            fixture.path, issue.path
+                        ));
                     }
                 }
                 assert!(!fixture.definition.is_valid(&fixture.value));
@@ -103,7 +132,10 @@ fn every_invalid_fixture_is_rejected_by_the_validator() {
     }
     report(failures);
     println!("{count} invalid fixtures are rejected by the validator");
-    let stated: u64 = manifest_definitions().iter().map(|(_, _, _, invalid)| invalid).sum();
+    let stated: u64 = manifest_definitions()
+        .iter()
+        .map(|(_, _, _, invalid)| invalid)
+        .sum();
     assert_eq!(count, stated);
     assert!(count > 0);
 }
@@ -128,17 +160,30 @@ fn decode_reports_invalid_fixtures_with_the_right_code() {
         // A message of another version is `unsupported_version`; everything else is
         // `invalid_message` with a JSON Pointer in `data.path`.
         let other_version = fixture.definition.is_message()
-            && fixture.value.get("v").and_then(Value::as_u64).is_some_and(|v| v != 1);
+            && fixture
+                .value
+                .get("v")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v != 1);
         if other_version {
             if error.code != ErrorCode::UnsupportedVersion {
-                failures.push(format!("{}: expected unsupported_version, got {error}", fixture.path));
+                failures.push(format!(
+                    "{}: expected unsupported_version, got {error}",
+                    fixture.path
+                ));
             }
             if error.data_member("received") != fixture.value.get("v") {
-                failures.push(format!("{}: data.received is not the `v` that was received", fixture.path));
+                failures.push(format!(
+                    "{}: data.received is not the `v` that was received",
+                    fixture.path
+                ));
             }
         } else {
             if error.code != ErrorCode::InvalidMessage {
-                failures.push(format!("{}: expected invalid_message, got {error}", fixture.path));
+                failures.push(format!(
+                    "{}: expected invalid_message, got {error}",
+                    fixture.path
+                ));
             }
             match error.data_member("path").and_then(Value::as_str) {
                 Some(path) if path.is_empty() || path.starts_with('/') => {}
@@ -164,15 +209,29 @@ fn every_definition_with_fixtures_has_a_rust_type_and_the_stated_counts() {
         }
     }
     let definitions = manifest_definitions();
-    assert_eq!(definitions.len(), counted.len(), "definitions with fixtures and definitions listed differ");
+    assert_eq!(
+        definitions.len(),
+        counted.len(),
+        "definitions with fixtures and definitions listed differ"
+    );
     for (definition, kind, valid, invalid) in definitions {
-        assert!(kind == "message" || kind == "type", "{definition}: kind {kind}");
+        assert!(
+            kind == "message" || kind == "type",
+            "{definition}: kind {kind}"
+        );
         assert!(
             typed_round_trip(definition, &Value::Null).is_some(),
             "no Rust type is mapped to {definition}"
         );
-        assert_eq!(counted.get(&definition.to_string()), Some(&(valid, invalid)), "{definition}");
-        assert!(valid > 0 && invalid > 0, "{definition} needs fixtures of both kinds");
+        assert_eq!(
+            counted.get(&definition.to_string()),
+            Some(&(valid, invalid)),
+            "{definition}"
+        );
+        assert!(
+            valid > 0 && invalid > 0,
+            "{definition} needs fixtures of both kinds"
+        );
     }
 }
 
@@ -185,7 +244,10 @@ fn json_files_under(directory: &Path, found: &mut BTreeSet<String>) {
     for path in entries {
         if path.is_dir() {
             json_files_under(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "json") {
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
             let relative = path.strip_prefix(protocol_dir()).unwrap();
             let parts: Vec<_> = relative.iter().map(|part| part.to_str().unwrap()).collect();
             found.insert(parts.join("/"));
@@ -205,8 +267,18 @@ fn the_manifest_lists_exactly_the_fixture_files() {
         // fixtures/<valid|invalid>/<schema>/<definition>/<name>.json
         let parts: Vec<&str> = fixture.path.split('/').collect();
         assert_eq!(parts.len(), 5, "{}", fixture.path);
-        assert_eq!(parts[1], if fixture.valid { "valid" } else { "invalid" }, "{}", fixture.path);
-        assert_eq!(parts[2], fixture.definition.schema().name(), "{}", fixture.path);
+        assert_eq!(
+            parts[1],
+            if fixture.valid { "valid" } else { "invalid" },
+            "{}",
+            fixture.path
+        );
+        assert_eq!(
+            parts[2],
+            fixture.definition.schema().name(),
+            "{}",
+            fixture.path
+        );
         assert_eq!(parts[3], fixture.definition.name(), "{}", fixture.path);
         if let Some(reason) = &fixture.reason {
             let note = read_text(&fixture.path.replace(".json", ".reason.txt"));
@@ -221,7 +293,10 @@ fn the_manifest_lists_exactly_the_fixture_files() {
 fn valid_messages_survive_the_line_codec() {
     let mut failures = Vec::new();
     let mut count = 0;
-    for fixture in fixtures().into_iter().filter(|fixture| fixture.valid && fixture.definition.is_message()) {
+    for fixture in fixtures()
+        .into_iter()
+        .filter(|fixture| fixture.valid && fixture.definition.is_message())
+    {
         count += 1;
         let line = codec::encode(&fixture.value).unwrap();
         assert_eq!(line.matches('\n').count(), 1, "{}", fixture.path);
@@ -234,7 +309,9 @@ fn valid_messages_survive_the_line_codec() {
         match fixture.definition.parse::<Value>(&fixture.text) {
             Ok(read) if read == fixture.value => {}
             Ok(_) => failures.push(format!("{}: changed by parse", fixture.path)),
-            Err(error) => failures.push(format!("{}: refused as a document: {error}", fixture.path)),
+            Err(error) => {
+                failures.push(format!("{}: refused as a document: {error}", fixture.path))
+            }
         }
     }
     report(failures);
@@ -242,7 +319,10 @@ fn valid_messages_survive_the_line_codec() {
 }
 
 fn allows_extension_members(definition: Definition) -> bool {
-    definition.json().pointer("/patternProperties/^x_").is_some()
+    definition
+        .json()
+        .pointer("/patternProperties/^x_")
+        .is_some()
 }
 
 fn is_closed(definition: Definition) -> bool {
@@ -266,18 +346,30 @@ fn extension_members_survive_wherever_the_specification_allows_them() {
         extended["x_reins_test"] = extension.clone();
         extended["x_"] = Value::Null;
         if let Err(issues) = fixture.definition.validate(&extended) {
-            failures.push(format!("{}: an extension member is refused: {}", fixture.path, issues[0]));
+            failures.push(format!(
+                "{}: an extension member is refused: {}",
+                fixture.path, issues[0]
+            ));
             continue;
         }
         match typed_round_trip(fixture.definition, &extended) {
             Some(Ok(written)) if written == extended => {}
-            Some(Ok(written)) => failures.push(format!("{}: extension members were lost: {written}", fixture.path)),
-            Some(Err(error)) => failures.push(format!("{}: an extension member breaks the type: {error}", fixture.path)),
+            Some(Ok(written)) => failures.push(format!(
+                "{}: extension members were lost: {written}",
+                fixture.path
+            )),
+            Some(Err(error)) => failures.push(format!(
+                "{}: an extension member breaks the type: {error}",
+                fixture.path
+            )),
             None => failures.push(format!("{}: no Rust type", fixture.path)),
         }
         for (wider, result) in wider_round_trips(fixture.definition, &extended) {
             if result.as_ref().ok() != Some(&extended) {
-                failures.push(format!("{}: extension members do not survive {wider}: {result:?}", fixture.path));
+                failures.push(format!(
+                    "{}: extension members do not survive {wider}: {result:?}",
+                    fixture.path
+                ));
             }
         }
     }
@@ -301,16 +393,22 @@ fn unknown_members_are_refused() {
         match fixture.definition.validate(&extended) {
             Ok(()) => failures.push(format!("{}: an unknown member validates", fixture.path)),
             Err(issues) => {
-                let pointed = issues
-                    .iter()
-                    .any(|issue| issue.path == "/not_in_the_schema" && issue.keyword == "additionalProperties");
+                let pointed = issues.iter().any(|issue| {
+                    issue.path == "/not_in_the_schema" && issue.keyword == "additionalProperties"
+                });
                 if !pointed {
-                    failures.push(format!("{}: no issue points at the unknown member: {issues:?}", fixture.path));
+                    failures.push(format!(
+                        "{}: no issue points at the unknown member: {issues:?}",
+                        fixture.path
+                    ));
                 }
             }
         }
         if let Some(Ok(written)) = typed_round_trip(fixture.definition, &extended) {
-            failures.push(format!("{}: the type accepts an unknown member: {written}", fixture.path));
+            failures.push(format!(
+                "{}: the type accepts an unknown member: {written}",
+                fixture.path
+            ));
         }
     }
     report(failures);
@@ -324,7 +422,12 @@ fn required_members_are_required() {
     let mut failures = Vec::new();
     let mut count = 0;
     for fixture in fixtures().into_iter().filter(|fixture| fixture.valid) {
-        let Some(required) = fixture.definition.json().get("required").and_then(Value::as_array) else {
+        let Some(required) = fixture
+            .definition
+            .json()
+            .get("required")
+            .and_then(Value::as_array)
+        else {
             continue;
         };
         for member in required.iter().filter_map(Value::as_str) {
@@ -335,13 +438,22 @@ fn required_members_are_required() {
                 Ok(()) => failures.push(format!("{}: validates without `{member}`", fixture.path)),
                 Err(issues) => {
                     let expected = format!("/{member}");
-                    if !issues.iter().any(|issue| issue.path == expected && issue.keyword == "required") {
-                        failures.push(format!("{}: no issue points at the missing `{member}`: {issues:?}", fixture.path));
+                    if !issues
+                        .iter()
+                        .any(|issue| issue.path == expected && issue.keyword == "required")
+                    {
+                        failures.push(format!(
+                            "{}: no issue points at the missing `{member}`: {issues:?}",
+                            fixture.path
+                        ));
                     }
                 }
             }
             if let Some(Ok(written)) = typed_round_trip(fixture.definition, &reduced) {
-                failures.push(format!("{}: the type accepts a message without `{member}`: {written}", fixture.path));
+                failures.push(format!(
+                    "{}: the type accepts a message without `{member}`: {written}",
+                    fixture.path
+                ));
             }
         }
     }
@@ -395,15 +507,18 @@ fn the_typed_layer_alone_refuses_what_it_can() {
     }
     report(failures);
     println!("the typed layer alone refuses {refused} of {total} invalid fixtures");
-    assert!(refused * 5 > total * 4, "the typed layer refuses only {refused} of {total} invalid fixtures");
+    assert!(
+        refused * 5 > total * 4,
+        "the typed layer refuses only {refused} of {total} invalid fixtures"
+    );
 }
 
 /// The enumerations of the typed layer are the enumerations of the schemas.
 #[test]
 fn typed_enumerations_match_the_schemas() {
     use reins_protocol::common::{
-        ActionType, AdapterKind, ApprovalDecision, ArtifactKind, ChangeKind, EffectClass, IsolationLevel,
-        PolicyDecisionKind, RunStatus, TerminalStatus,
+        ActionType, AdapterKind, ApprovalDecision, ArtifactKind, ChangeKind, EffectClass,
+        IsolationLevel, PolicyDecisionKind, RunStatus, TerminalStatus,
     };
     use reins_protocol::config::ControllerKind;
     use reins_protocol::events::{ActiveStatus, BudgetLimit, Event, ReconcileOutcome};
@@ -411,39 +526,111 @@ fn typed_enumerations_match_the_schemas() {
     use reins_protocol::model::{Role, StopReason};
 
     fn names<T: ToString>(values: &[T]) -> Value {
-        Value::Array(values.iter().map(|value| Value::String(value.to_string())).collect())
+        Value::Array(
+            values
+                .iter()
+                .map(|value| Value::String(value.to_string()))
+                .collect(),
+        )
     }
     fn schema(file: SchemaFile, pointer: &str) -> &'static Value {
-        file.json().pointer(pointer).unwrap_or_else(|| panic!("{file} has no {pointer}"))
+        file.json()
+            .pointer(pointer)
+            .unwrap_or_else(|| panic!("{file} has no {pointer}"))
     }
 
     let common = SchemaFile::Common;
-    assert_eq!(&names(EffectClass::ALL), schema(common, "/$defs/EffectClass/enum"));
-    assert_eq!(&names(IsolationLevel::ALL), schema(common, "/$defs/IsolationLevel/enum"));
-    assert_eq!(&names(RunStatus::ALL), schema(common, "/$defs/RunStatus/enum"));
-    assert_eq!(&names(TerminalStatus::ALL), schema(common, "/$defs/TerminalStatus/enum"));
-    assert_eq!(&names(ActionType::ALL), schema(common, "/$defs/ActionType/enum"));
-    assert_eq!(&names(ApprovalDecision::ALL), schema(common, "/$defs/ApprovalDecision/enum"));
-    assert_eq!(&names(PolicyDecisionKind::ALL), schema(common, "/$defs/PolicyDecisionKind/enum"));
-    assert_eq!(&names(ArtifactKind::ALL), schema(common, "/$defs/ArtifactRef/properties/kind/enum"));
-    assert_eq!(&names(ChangeKind::ALL), schema(common, "/$defs/FileChange/properties/change/enum"));
-    assert_eq!(&names(ErrorCode::REGISTRY), schema(common, "/$defs/ErrorCode/anyOf/0/enum"));
+    assert_eq!(
+        &names(EffectClass::ALL),
+        schema(common, "/$defs/EffectClass/enum")
+    );
+    assert_eq!(
+        &names(IsolationLevel::ALL),
+        schema(common, "/$defs/IsolationLevel/enum")
+    );
+    assert_eq!(
+        &names(RunStatus::ALL),
+        schema(common, "/$defs/RunStatus/enum")
+    );
+    assert_eq!(
+        &names(TerminalStatus::ALL),
+        schema(common, "/$defs/TerminalStatus/enum")
+    );
+    assert_eq!(
+        &names(ActionType::ALL),
+        schema(common, "/$defs/ActionType/enum")
+    );
+    assert_eq!(
+        &names(ApprovalDecision::ALL),
+        schema(common, "/$defs/ApprovalDecision/enum")
+    );
+    assert_eq!(
+        &names(PolicyDecisionKind::ALL),
+        schema(common, "/$defs/PolicyDecisionKind/enum")
+    );
+    assert_eq!(
+        &names(ArtifactKind::ALL),
+        schema(common, "/$defs/ArtifactRef/properties/kind/enum")
+    );
+    assert_eq!(
+        &names(ChangeKind::ALL),
+        schema(common, "/$defs/FileChange/properties/change/enum")
+    );
+    assert_eq!(
+        &names(ErrorCode::REGISTRY),
+        schema(common, "/$defs/ErrorCode/anyOf/0/enum")
+    );
 
     let kinds: Vec<String> = AdapterKind::ALL.iter().map(ToString::to_string).collect();
-    let pattern = schema(common, "/$defs/AdapterCapability/pattern").as_str().unwrap();
-    assert!(pattern.starts_with(&format!("^({}):", kinds.join("|"))), "{pattern}");
+    let pattern = schema(common, "/$defs/AdapterCapability/pattern")
+        .as_str()
+        .unwrap();
+    assert!(
+        pattern.starts_with(&format!("^({}):", kinds.join("|"))),
+        "{pattern}"
+    );
 
-    assert_eq!(&names(ControllerKind::ALL), schema(SchemaFile::Config, "/$defs/Controller/properties/kind/enum"));
-    assert_eq!(&names(Role::ALL), schema(SchemaFile::Model, "/$defs/Message/properties/role/enum"));
-    assert_eq!(&names(StopReason::ALL), schema(SchemaFile::Model, "/$defs/ChatOutput/properties/stop/enum"));
-    assert_eq!(&names(ArtifactEncoding::ALL), schema(SchemaFile::Host, "/$defs/ArtifactResult/properties/encoding/enum"));
+    assert_eq!(
+        &names(ControllerKind::ALL),
+        schema(SchemaFile::Config, "/$defs/Controller/properties/kind/enum")
+    );
+    assert_eq!(
+        &names(Role::ALL),
+        schema(SchemaFile::Model, "/$defs/Message/properties/role/enum")
+    );
+    assert_eq!(
+        &names(StopReason::ALL),
+        schema(SchemaFile::Model, "/$defs/ChatOutput/properties/stop/enum")
+    );
+    assert_eq!(
+        &names(ArtifactEncoding::ALL),
+        schema(
+            SchemaFile::Host,
+            "/$defs/ArtifactResult/properties/encoding/enum"
+        )
+    );
 
     let events = SchemaFile::Events;
-    assert_eq!(&names(ActiveStatus::ALL), schema(events, "/$defs/RunStatusChanged/properties/status/enum"));
-    assert_eq!(&names(ActiveStatus::ALL), schema(events, "/$defs/RunStatusChanged/properties/previous/enum"));
-    assert_eq!(&names(ReconcileOutcome::ALL), schema(events, "/$defs/EffectReconciled/properties/outcome/enum"));
-    assert_eq!(&names(BudgetLimit::ALL), schema(events, "/$defs/BudgetExceeded/properties/limit/enum"));
-    assert_eq!(&names(Event::TYPES), schema(events, "/$defs/UnknownEvent/properties/type/not/enum"));
+    assert_eq!(
+        &names(ActiveStatus::ALL),
+        schema(events, "/$defs/RunStatusChanged/properties/status/enum")
+    );
+    assert_eq!(
+        &names(ActiveStatus::ALL),
+        schema(events, "/$defs/RunStatusChanged/properties/previous/enum")
+    );
+    assert_eq!(
+        &names(ReconcileOutcome::ALL),
+        schema(events, "/$defs/EffectReconciled/properties/outcome/enum")
+    );
+    assert_eq!(
+        &names(BudgetLimit::ALL),
+        schema(events, "/$defs/BudgetExceeded/properties/limit/enum")
+    );
+    assert_eq!(
+        &names(Event::TYPES),
+        schema(events, "/$defs/UnknownEvent/properties/type/not/enum")
+    );
 
     // Every event type has a definition, in the order of `Event`, and every one is a variant.
     let defined: Vec<Value> = schema(events, "/$defs/Event/oneOf")
@@ -451,7 +638,10 @@ fn typed_enumerations_match_the_schemas() {
         .unwrap()
         .iter()
         .map(|branch| {
-            let name = branch["$ref"].as_str().unwrap().trim_start_matches("#/$defs/");
+            let name = branch["$ref"]
+                .as_str()
+                .unwrap()
+                .trim_start_matches("#/$defs/");
             events.json()["$defs"][name]["properties"]["type"]["const"].clone()
         })
         .collect();
@@ -463,14 +653,21 @@ fn typed_enumerations_match_the_schemas() {
         assert_eq!(request.json()["properties"]["op"]["const"], json!(op));
         assert!(Definition::host_reply(op).is_some());
     }
-    let controller_events: Vec<Value> = schema(SchemaFile::Controller, "/$defs/ControllerEvent/oneOf")
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|branch| {
-            let name = branch["$ref"].as_str().unwrap().trim_start_matches("#/$defs/");
-            SchemaFile::Controller.json()["$defs"][name]["properties"]["type"]["const"].clone()
-        })
-        .collect();
-    assert_eq!(Value::Array(controller_events), names(reins_protocol::ControllerEvent::TYPES));
+    let controller_events: Vec<Value> =
+        schema(SchemaFile::Controller, "/$defs/ControllerEvent/oneOf")
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| {
+                let name = branch["$ref"]
+                    .as_str()
+                    .unwrap()
+                    .trim_start_matches("#/$defs/");
+                SchemaFile::Controller.json()["$defs"][name]["properties"]["type"]["const"].clone()
+            })
+            .collect();
+    assert_eq!(
+        Value::Array(controller_events),
+        names(reins_protocol::ControllerEvent::TYPES)
+    );
 }

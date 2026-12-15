@@ -25,11 +25,13 @@ pub fn read_bytes(path: &str) -> Vec<u8> {
 }
 
 pub fn read_text(path: &str) -> String {
-    String::from_utf8(read_bytes(path)).unwrap_or_else(|error| panic!("{path} is not UTF-8: {error}"))
+    String::from_utf8(read_bytes(path))
+        .unwrap_or_else(|error| panic!("{path} is not UTF-8: {error}"))
 }
 
 pub fn read_json(path: &str) -> Value {
-    serde_json::from_str(&read_text(path)).unwrap_or_else(|error| panic!("{path} is not JSON: {error}"))
+    serde_json::from_str(&read_text(path))
+        .unwrap_or_else(|error| panic!("{path} is not JSON: {error}"))
 }
 
 pub fn manifest() -> Value {
@@ -47,32 +49,41 @@ pub struct Fixture {
 }
 
 fn definition_of(schema: &str, name: &str) -> Definition {
-    let file = SchemaFile::from_name(schema).unwrap_or_else(|| panic!("the manifest names an unknown schema {schema}"));
+    let file = SchemaFile::from_name(schema)
+        .unwrap_or_else(|| panic!("the manifest names an unknown schema {schema}"));
     Definition::find(file, name).unwrap_or_else(|| panic!("{schema} has no definition {name}"))
 }
 
 /// Every single-message fixture of the manifest, in path order.
 pub fn fixtures() -> Vec<Fixture> {
     let manifest = manifest();
-    let entries = manifest["fixtures"].as_object().expect("`fixtures` is an object");
+    let entries = manifest["fixtures"]
+        .as_object()
+        .expect("`fixtures` is an object");
     let sorted: BTreeMap<&String, &Value> = entries.iter().collect();
     sorted
         .into_iter()
         .map(|(path, entry)| {
             let schema = entry["schema"].as_str().expect("`schema` is a string");
-            let name = entry["definition"].as_str().expect("`definition` is a string");
+            let name = entry["definition"]
+                .as_str()
+                .expect("`definition` is a string");
             let valid = match entry["expected"].as_str() {
                 Some("valid") => true,
                 Some("invalid") => false,
                 other => panic!("{path}: `expected` is {other:?}"),
             };
             let text = read_text(path);
-            let value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path} is not JSON: {error}"));
+            let value = serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("{path} is not JSON: {error}"));
             Fixture {
                 path: path.clone(),
                 definition: definition_of(schema, name),
                 valid,
-                reason: entry.get("reason").and_then(Value::as_str).map(str::to_owned),
+                reason: entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 text,
                 value,
             }
@@ -90,10 +101,20 @@ pub fn manifest_definitions() -> Vec<(Definition, String, u64, u64)> {
         .map(|entry| {
             let definition = definition_of(
                 entry["schema"].as_str().expect("`schema` is a string"),
-                entry["definition"].as_str().expect("`definition` is a string"),
+                entry["definition"]
+                    .as_str()
+                    .expect("`definition` is a string"),
             );
-            let kind = entry["kind"].as_str().expect("`kind` is a string").to_owned();
-            (definition, kind, entry["valid"].as_u64().unwrap(), entry["invalid"].as_u64().unwrap())
+            let kind = entry["kind"]
+                .as_str()
+                .expect("`kind` is a string")
+                .to_owned();
+            (
+                definition,
+                kind,
+                entry["valid"].as_u64().unwrap(),
+                entry["invalid"].as_u64().unwrap(),
+            )
         })
         .collect()
 }
@@ -120,8 +141,12 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Common, "WorkspaceSpec") => through::<common::WorkspaceSpec>(value),
         (Common, "WorkspaceHandle") => through::<common::WorkspaceHandle>(value),
 
-        (Controller, "DecideRequest" | "DecideRequestBase") => through::<controller::DecideRequest>(value),
-        (Controller, "DecideReply" | "DecideReplyBase") => through::<controller::DecideReply>(value),
+        (Controller, "DecideRequest" | "DecideRequestBase") => {
+            through::<controller::DecideRequest>(value)
+        }
+        (Controller, "DecideReply" | "DecideReplyBase") => {
+            through::<controller::DecideReply>(value)
+        }
 
         (Adapter, "WorkerHelloRequest") => through::<adapter::WorkerHelloRequest>(value),
         (Adapter, "WorkerHelloReply") => through::<adapter::WorkerHelloReply>(value),
@@ -208,9 +233,14 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
 /// The same value through the wider type that also accepts it, where there is one: an event
 /// through [`events::Event`] and [`events::AnyEvent`], a host request through
 /// [`host::HostRequest`]. `None` when the definition has no wider type.
-pub fn wider_round_trips(definition: Definition, value: &Value) -> Vec<(&'static str, Result<Value, String>)> {
+pub fn wider_round_trips(
+    definition: Definition,
+    value: &Value,
+) -> Vec<(&'static str, Result<Value, String>)> {
     match (definition.schema(), definition.name()) {
-        (SchemaFile::Events, "UnknownEvent") => vec![("AnyEvent", through::<events::AnyEvent>(value))],
+        (SchemaFile::Events, "UnknownEvent") => {
+            vec![("AnyEvent", through::<events::AnyEvent>(value))]
+        }
         (SchemaFile::Events, _) => vec![
             ("Event", through::<events::Event>(value)),
             ("AnyEvent", through::<events::AnyEvent>(value)),

@@ -115,7 +115,9 @@ checked_string! {
 
 fn is_env_name(value: &str) -> bool {
     let mut bytes = value.bytes();
-    bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+    bytes
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
@@ -172,7 +174,8 @@ impl<'de> Deserialize<'de> for EnvValue {
                     }
                     from = Some(map.next_value::<EnvName>()?);
                 }
-                from.map(EnvValue::FromEnvironment).ok_or_else(|| de::Error::missing_field("from"))
+                from.map(EnvValue::FromEnvironment)
+                    .ok_or_else(|| de::Error::missing_field("from"))
             }
         }
 
@@ -223,7 +226,11 @@ pub struct PolicyRule {
     /// What the rule decides.
     pub decision: PolicyDecisionKind,
     /// With `defer`: milliseconds after which the approval request expires.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub deadline_ms: Option<u64>,
 }
 
@@ -299,9 +306,13 @@ impl<'de> Deserialize<'de> for Policy {
         // `default`.
         let value = Value::deserialize(deserializer)?;
         if value.get("kind").is_some() {
-            HostPolicy::deserialize(value).map(Policy::Host).map_err(de::Error::custom)
+            HostPolicy::deserialize(value)
+                .map(Policy::Host)
+                .map_err(de::Error::custom)
         } else {
-            StaticPolicy::deserialize(value).map(Policy::Static).map_err(de::Error::custom)
+            StaticPolicy::deserialize(value)
+                .map(Policy::Static)
+                .map_err(de::Error::custom)
         }
     }
 }
@@ -322,10 +333,18 @@ pub struct Context {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builder: Option<Name>,
     /// Upper bound on the assembled context, in tokens.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<u64>,
     /// Upper bound on the assembled context, in bytes.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_bytes: Option<u64>,
     /// Settings for the builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,13 +356,25 @@ pub struct Context {
 #[serde(deny_unknown_fields)]
 pub struct Deadlines {
     /// Deadline of a `decide` request, over all attempts. Absent means 30000.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub decide_ms: Option<u64>,
     /// Deadline of a model call. Absent means 300000.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub model_ms: Option<u64>,
     /// Deadline of a tool call. Absent means 120000.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_ms: Option<u64>,
 }
 
@@ -446,27 +477,59 @@ mod tests {
 
     #[test]
     fn policies_and_environment_values_are_closed() {
-        let host: Policy = serde_json::from_value(json!({"kind": "host", "name": "review"})).unwrap();
-        assert_eq!(host, Policy::Host(HostPolicy { name: "review".parse().unwrap() }));
-        assert_eq!(serde_json::to_value(&host).unwrap(), json!({"kind": "host", "name": "review"}));
+        let host: Policy =
+            serde_json::from_value(json!({"kind": "host", "name": "review"})).unwrap();
+        assert_eq!(
+            host,
+            Policy::Host(HostPolicy {
+                name: "review".parse().unwrap()
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&host).unwrap(),
+            json!({"kind": "host", "name": "review"})
+        );
         for bad in [
             json!({"kind": "host", "name": "review", "default": "allow"}),
             json!({"kind": "worker", "name": "review"}),
             json!({"rules": []}),
             json!({"default": "maybe"}),
         ] {
-            assert!(serde_json::from_value::<Policy>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<Policy>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
-        for bad in [json!({"from": "1BAD"}), json!({"from": "A", "extra": 1}), json!({}), json!(3), json!({"from": "A-B"})] {
-            assert!(serde_json::from_value::<EnvValue>(bad.clone()).is_err(), "{bad}");
+        for bad in [
+            json!({"from": "1BAD"}),
+            json!({"from": "A", "extra": 1}),
+            json!({}),
+            json!(3),
+            json!({"from": "A-B"}),
+        ] {
+            assert!(
+                serde_json::from_value::<EnvValue>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
-        assert!(serde_json::from_value::<RunConfig>(json!({"version": 2, "controller": {"kind": "builtin", "name": "c"}})).is_err());
-        assert!(serde_json::from_value::<RunConfig>(json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "extra": 1})).is_err());
+        assert!(serde_json::from_value::<RunConfig>(
+            json!({"version": 2, "controller": {"kind": "builtin", "name": "c"}})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<RunConfig>(
+            json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "extra": 1})
+        )
+        .is_err());
     }
 
     #[test]
     fn new_builds_the_smallest_configuration() {
-        let controller = Controller { kind: ControllerKind::Builtin, name: "one-pass".parse().unwrap(), worker: None, options: None };
+        let controller = Controller {
+            kind: ControllerKind::Builtin,
+            name: "one-pass".parse().unwrap(),
+            worker: None,
+            options: None,
+        };
         assert_eq!(
             serde_json::to_value(RunConfig::new(controller)).unwrap(),
             json!({"version": 1, "controller": {"kind": "builtin", "name": "one-pass"}})

@@ -11,16 +11,17 @@ use serde_json::{Map, Value};
 
 use crate::adapter::{CancelOp, HelloOp};
 use crate::common::{
-    string_enum, ApprovalDecision, ArtifactRef, BaseHashes, BoundEvidence, Capabilities, DiffRef, EffectClasses,
-    JsonSchema, NamedItem, Paths, PeerInfo, ProtocolRange, RunStatus, ToolSpec, Usage, WorkspaceSpec,
+    string_enum, ApprovalDecision, ArtifactRef, BaseHashes, BoundEvidence, Capabilities, DiffRef,
+    EffectClasses, JsonSchema, NamedItem, Paths, PeerInfo, ProtocolRange, RunStatus, ToolSpec,
+    Usage, WorkspaceSpec,
 };
 use crate::config::RunConfig;
 use crate::envelope::{Empty, Extensions, Reply, Request, Version};
 use crate::error::ErrorObject;
 use crate::events::AnyEvent;
 use crate::ident::{
-    ArtifactId, Digest, EffectId, MessageId, Name, RequestId, RevisionId, RunId, SignalId, SubscriptionId, Timestamp,
-    WorkspaceId,
+    ArtifactId, Digest, EffectId, MessageId, Name, RequestId, RevisionId, RunId, SignalId,
+    SubscriptionId, Timestamp, WorkspaceId,
 };
 use crate::serde_util::{int, opt_int, present, string_constant};
 
@@ -114,7 +115,11 @@ pub struct Task {
 impl Task {
     /// A task with input and nothing else.
     pub fn new(input: Value) -> Self {
-        Self { input, workspace: None, controller: None }
+        Self {
+            input,
+            workspace: None,
+            controller: None,
+        }
     }
 }
 
@@ -148,12 +153,20 @@ pub struct ApprovalResponse {
 impl ApprovalResponse {
     /// An approval: the action may run, once.
     pub fn allow() -> Self {
-        Self { decision: ApprovalDecision::Allow, reason: None, identity: None }
+        Self {
+            decision: ApprovalDecision::Allow,
+            reason: None,
+            identity: None,
+        }
     }
 
     /// A denial: the action must not run.
     pub fn deny() -> Self {
-        Self { decision: ApprovalDecision::Deny, reason: None, identity: None }
+        Self {
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            identity: None,
+        }
     }
 }
 
@@ -171,7 +184,10 @@ pub struct InputResponse {
 impl InputResponse {
     /// A response that carries `value`.
     pub fn new(value: Value) -> Self {
-        Self { value, identity: None }
+        Self {
+            value,
+            identity: None,
+        }
     }
 }
 
@@ -212,9 +228,13 @@ impl<'de> Deserialize<'de> for ResolveResponse {
         // with `decision` and `value` is neither.
         let value = Value::deserialize(deserializer)?;
         if value.get("decision").is_some() {
-            ApprovalResponse::deserialize(value).map(ResolveResponse::Approval).map_err(de::Error::custom)
+            ApprovalResponse::deserialize(value)
+                .map(ResolveResponse::Approval)
+                .map_err(de::Error::custom)
         } else {
-            InputResponse::deserialize(value).map(ResolveResponse::Input).map_err(de::Error::custom)
+            InputResponse::deserialize(value)
+                .map(ResolveResponse::Input)
+                .map_err(de::Error::custom)
         }
     }
 }
@@ -376,10 +396,18 @@ pub struct EventsParams {
     #[serde(deserialize_with = "int")]
     pub after: u64,
     /// Maximum number of events, at most 1000. Absent means 100.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub limit: Option<u32>,
     /// How long to wait for a first event when none is available. Absent means 0.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub wait_ms: Option<u64>,
 }
 
@@ -499,7 +527,11 @@ pub struct ResultParams {
     /// The run.
     pub run: RunId,
     /// How long to wait for the run to leave `running`. Absent means 0.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub wait_ms: Option<u64>,
 }
 
@@ -512,7 +544,11 @@ pub struct ResultResult {
     /// The state of the run.
     pub status: RunStatus,
     /// Output of the accepted `finish` action.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output: Option<Value>,
     /// Diffs of the candidate revision, or of the partial result.
     pub diffs: Vec<DiffRef>,
@@ -537,11 +573,19 @@ pub struct ArtifactParams {
     #[serde(rename = "ref")]
     pub reference: ArtifactId,
     /// First byte to return. Absent means 0.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub offset: Option<u64>,
     /// Maximum number of bytes, at most 1048576. Absent means 65536. 0 returns the descriptor
     /// only.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub limit: Option<u64>,
 }
 
@@ -750,7 +794,13 @@ pub struct EventNotification {
 impl EventNotification {
     /// The notification that delivers `event` to the subscription `sub`.
     pub fn new(sub: SubscriptionId, event: impl Into<AnyEvent>) -> Self {
-        Self { v: Version, op: EventOp, sub, event: event.into(), extensions: Extensions::new() }
+        Self {
+            v: Version,
+            op: EventOp,
+            sub,
+            event: event.into(),
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -772,7 +822,12 @@ pub struct EndNotification {
 impl EndNotification {
     /// The notification that ends the subscription `sub`.
     pub fn new(sub: SubscriptionId) -> Self {
-        Self { v: Version, op: EndOp, sub, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            op: EndOp,
+            sub,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -791,8 +846,13 @@ mod tests {
         assert_eq!(request.op(), "resolve");
         assert_eq!(request.id(), "h7");
         assert_eq!(request.extensions().len(), 1);
-        let HostRequest::Resolve(resolve) = &request else { panic!("not a resolve request") };
-        assert!(matches!(resolve.params.response, ResolveResponse::Approval(_)));
+        let HostRequest::Resolve(resolve) = &request else {
+            panic!("not a resolve request")
+        };
+        assert!(matches!(
+            resolve.params.response,
+            ResolveResponse::Approval(_)
+        ));
         assert_eq!(serde_json::to_value(&request).unwrap(), text);
 
         // The same text as the specific type, and as another operation.
@@ -807,14 +867,22 @@ mod tests {
             json!({"v": 1, "id": "h1", "op": "resume", "params": {"run": "r"}, "extra": true}),
             json!({"v": 1, "id": "h1", "op": "resume", "params": {"run": "r", "extra": true}}),
         ] {
-            assert!(serde_json::from_value::<HostRequest>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<HostRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
         assert_eq!(HostRequest::OPS.len(), 11);
     }
 
     #[test]
     fn constructors_build_wire_messages() {
-        let resume = ResumeRequest::new("h2".parse().unwrap(), ResumeParams { run: "run_42".parse().unwrap() });
+        let resume = ResumeRequest::new(
+            "h2".parse().unwrap(),
+            ResumeParams {
+                run: "run_42".parse().unwrap(),
+            },
+        );
         assert_eq!(
             serde_json::to_value(HostRequest::from(resume)).unwrap(),
             json!({"v": 1, "id": "h2", "op": "resume", "params": {"run": "run_42"}})
@@ -824,17 +892,33 @@ mod tests {
             json!({"v": 1, "op": "end", "sub": "sub_1"})
         );
         let reply = UnsubscribeReply::new("h3".parse().unwrap(), Empty {});
-        assert_eq!(serde_json::to_value(&reply).unwrap(), json!({"v": 1, "id": "h3", "result": {}}));
-        assert_eq!(serde_json::to_value(ApprovalResponse::deny()).unwrap(), json!({"decision": "deny"}));
-        assert_eq!(serde_json::to_value(InputResponse::new(json!(null))).unwrap(), json!({"value": null}));
-        assert_eq!(serde_json::to_value(Task::new(json!("t"))).unwrap(), json!({"input": "t"}));
+        assert_eq!(
+            serde_json::to_value(&reply).unwrap(),
+            json!({"v": 1, "id": "h3", "result": {}})
+        );
+        assert_eq!(
+            serde_json::to_value(ApprovalResponse::deny()).unwrap(),
+            json!({"decision": "deny"})
+        );
+        assert_eq!(
+            serde_json::to_value(InputResponse::new(json!(null))).unwrap(),
+            json!({"value": null})
+        );
+        assert_eq!(
+            serde_json::to_value(Task::new(json!("t"))).unwrap(),
+            json!({"input": "t"})
+        );
     }
 
     #[test]
     fn responses_and_pending_requests_are_told_apart() {
-        let input: ResolveResponse = serde_json::from_value(json!({"value": {"decision": "allow"}})).unwrap();
+        let input: ResolveResponse =
+            serde_json::from_value(json!({"value": {"decision": "allow"}})).unwrap();
         assert!(matches!(input, ResolveResponse::Input(_)));
-        assert!(serde_json::from_value::<ResolveResponse>(json!({"decision": "allow", "value": 1})).is_err());
+        assert!(serde_json::from_value::<ResolveResponse>(
+            json!({"decision": "allow", "value": 1})
+        )
+        .is_err());
         assert!(serde_json::from_value::<ResolveResponse>(json!({})).is_err());
 
         let text = json!([
@@ -851,7 +935,10 @@ mod tests {
             json!({"kind": "other", "id": "q", "seq": 1}),
             json!({"id": "q", "seq": 1, "prompt": "p"}),
         ] {
-            assert!(serde_json::from_value::<PendingRequest>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<PendingRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
     }
 }

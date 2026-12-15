@@ -19,7 +19,9 @@ checked_string! {
 
 /// A string is neither a code of the version 1 registry nor an application-defined code.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown error code {0:?}: not in the version 1 registry and not an application code (x_...)")]
+#[error(
+    "unknown error code {0:?}: not in the version 1 registry and not an application code (x_...)"
+)]
 pub struct UnknownErrorCode(String);
 
 macro_rules! error_codes {
@@ -245,13 +247,20 @@ pub struct ErrorObject {
 impl ErrorObject {
     /// An error with a code and a message and nothing else.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), retryable: None, data: None }
+        Self {
+            code,
+            message: message.into(),
+            retryable: None,
+            data: None,
+        }
     }
 
     /// Set one member of `data`.
     #[must_use]
     pub fn with_data(mut self, member: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.data.get_or_insert_with(Map::new).insert(member.into(), value.into());
+        self.data
+            .get_or_insert_with(Map::new)
+            .insert(member.into(), value.into());
         self
     }
 
@@ -286,7 +295,10 @@ impl ErrorObject {
     /// The error as a JSON value.
     pub fn to_value(&self) -> Value {
         let mut object = Map::new();
-        object.insert("code".to_owned(), Value::String(self.code.as_str().to_owned()));
+        object.insert(
+            "code".to_owned(),
+            Value::String(self.code.as_str().to_owned()),
+        );
         object.insert("message".to_owned(), Value::String(self.message.clone()));
         if let Some(retryable) = self.retryable {
             object.insert("retryable".to_owned(), Value::Bool(retryable));
@@ -313,12 +325,19 @@ impl ErrorObject {
             format!("protocol version {received} is not supported"),
         )
         .with_data("received", received)
-        .with_data("supported", serde_json::json!({"min": supported.min, "max": supported.max}))
+        .with_data(
+            "supported",
+            serde_json::json!({"min": supported.min, "max": supported.max}),
+        )
     }
 
     /// `unsupported_op`, with the unknown `op`.
     pub fn unsupported_op(op: &str) -> Self {
-        Self::new(ErrorCode::UnsupportedOp, format!("unknown operation {op:?}")).with_data("op", op)
+        Self::new(
+            ErrorCode::UnsupportedOp,
+            format!("unknown operation {op:?}"),
+        )
+        .with_data("op", op)
     }
 
     /// `unsupported_action`, with the action type that is unknown or was not negotiated.
@@ -347,7 +366,10 @@ impl ErrorObject {
     pub fn controller_failed(cause: &ErrorObject) -> Self {
         Self::new(
             ErrorCode::ControllerFailed,
-            format!("the controller did not produce an acceptable decision: {}", cause.message),
+            format!(
+                "the controller did not produce an acceptable decision: {}",
+                cause.message
+            ),
         )
         .with_cause(cause)
     }
@@ -378,7 +400,10 @@ impl ErrorObject {
     fn wrapped(self, code: ErrorCode, emitter: &str) -> Self {
         let mut wrapper = Self::new(
             code,
-            format!("the {emitter} failed with the reserved code {}: {}", self.code, self.message),
+            format!(
+                "the {emitter} failed with the reserved code {}: {}",
+                self.code, self.message
+            ),
         );
         wrapper.retryable = self.retryable;
         wrapper.with_cause(&self)
@@ -406,7 +431,10 @@ mod tests {
             assert_eq!(&code.as_str().parse::<ErrorCode>().unwrap(), code);
             assert!(!code.is_application());
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
-            assert_eq!(&serde_json::from_value::<ErrorCode>(json!(code.as_str())).unwrap(), code);
+            assert_eq!(
+                &serde_json::from_value::<ErrorCode>(json!(code.as_str())).unwrap(),
+                code
+            );
         }
     }
 
@@ -416,9 +444,20 @@ mod tests {
         assert!(code.is_application());
         assert_eq!(code.as_str(), "x_corpus_missing");
         assert_eq!(code, ErrorCode::application("x_corpus_missing").unwrap());
-        for bad in ["corpus_missing", "x_", "X_a", "x_Upper", "Invalid_message", "", "internal "] {
+        for bad in [
+            "corpus_missing",
+            "x_",
+            "X_a",
+            "x_Upper",
+            "Invalid_message",
+            "",
+            "internal ",
+        ] {
             assert!(bad.parse::<ErrorCode>().is_err(), "{bad:?}");
-            assert!(serde_json::from_value::<ErrorCode>(json!(bad)).is_err(), "{bad:?}");
+            assert!(
+                serde_json::from_value::<ErrorCode>(json!(bad)).is_err(),
+                "{bad:?}"
+            );
         }
         assert!(ErrorCode::application("blocked").is_err());
     }
@@ -449,7 +488,11 @@ mod tests {
             ("x_anything", 500),
         ];
         for (code, status) in expected {
-            assert_eq!(code.parse::<ErrorCode>().unwrap().http_status(), status, "{code}");
+            assert_eq!(
+                code.parse::<ErrorCode>().unwrap().http_status(),
+                status,
+                "{code}"
+            );
         }
     }
 
@@ -473,11 +516,21 @@ mod tests {
         assert_eq!(error.to_string(), "invalid_message: bad");
         assert_eq!(serde_json::to_value(&error).unwrap(), error.to_value());
 
-        assert_eq!(ErrorObject::unsupported_op("frobnicate").data_member("op"), Some(&json!("frobnicate")));
-        assert_eq!(ErrorObject::unsupported_action(&json!("teleport")).data_member("type"), Some(&json!("teleport")));
-        assert_eq!(ErrorObject::unsupported_action(&json!(7)).data_member("type"), Some(&json!(7)));
         assert_eq!(
-            ErrorObject::unsupported_capability("emit", "the member `emit`").data_member("capability"),
+            ErrorObject::unsupported_op("frobnicate").data_member("op"),
+            Some(&json!("frobnicate"))
+        );
+        assert_eq!(
+            ErrorObject::unsupported_action(&json!("teleport")).data_member("type"),
+            Some(&json!("teleport"))
+        );
+        assert_eq!(
+            ErrorObject::unsupported_action(&json!(7)).data_member("type"),
+            Some(&json!(7))
+        );
+        assert_eq!(
+            ErrorObject::unsupported_capability("emit", "the member `emit`")
+                .data_member("capability"),
             Some(&json!("emit"))
         );
     }
@@ -506,15 +559,36 @@ mod tests {
         assert_eq!(from_model.code, ErrorCode::ModelFailed);
         assert_eq!(from_model.cause(), Some(denied));
 
-        for code in ["tool_failed", "validation_failed", "stale_revision", "not_found", "cancelled", "isolation_unavailable", "internal", "x_own"] {
+        for code in [
+            "tool_failed",
+            "validation_failed",
+            "stale_revision",
+            "not_found",
+            "cancelled",
+            "isolation_unavailable",
+            "internal",
+            "x_own",
+        ] {
             let error = ErrorObject::new(code.parse().unwrap(), "m");
             assert_eq!(error.clone().from_tool(), error, "{code}");
         }
-        for code in ["model_failed", "validation_failed", "cancelled", "internal", "x_own"] {
+        for code in [
+            "model_failed",
+            "validation_failed",
+            "cancelled",
+            "internal",
+            "x_own",
+        ] {
             let error = ErrorObject::new(code.parse().unwrap(), "m");
             assert_eq!(error.clone().from_model(), error, "{code}");
         }
-        for code in ["tool_failed", "stale_revision", "not_found", "budget_exceeded", "request_expired"] {
+        for code in [
+            "tool_failed",
+            "stale_revision",
+            "not_found",
+            "budget_exceeded",
+            "request_expired",
+        ] {
             let error = ErrorObject::new(code.parse().unwrap(), "m");
             assert_eq!(error.from_model().code, ErrorCode::ModelFailed, "{code}");
         }

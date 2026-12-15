@@ -85,7 +85,11 @@ impl Extensions {
     }
 
     /// Set an extension member. The name must start with `x_`. Returns the previous value.
-    pub fn insert(&mut self, name: impl Into<String>, value: impl Into<Value>) -> Result<Option<Value>, NotAnExtension> {
+    pub fn insert(
+        &mut self,
+        name: impl Into<String>,
+        value: impl Into<Value>,
+    ) -> Result<Option<Value>, NotAnExtension> {
         let name = name.into();
         if name.starts_with("x_") {
             Ok(self.0.insert(name, value.into()))
@@ -160,7 +164,12 @@ pub struct ErrorReply {
 impl ErrorReply {
     /// The error reply to the request `id`.
     pub fn new(id: MessageId, error: ErrorObject) -> Self {
-        Self { v: Version, id, error, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            error,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -188,7 +197,13 @@ pub struct Request<O, P> {
 impl<O: Default, P> Request<O, P> {
     /// The request `id` with the given parameters.
     pub fn new(id: MessageId, params: P) -> Self {
-        Self { v: Version, id, op: O::default(), params, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            op: O::default(),
+            params,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -213,7 +228,12 @@ pub struct Reply<R> {
 impl<R> Reply<R> {
     /// The reply to the request `id`.
     pub fn new(id: MessageId, result: R) -> Self {
-        Self { v: Version, id, result, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            result,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -271,9 +291,13 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Response<T> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(deserializer)?;
         if value.get("error").is_some() {
-            ErrorReply::deserialize(value).map(Response::Error).map_err(de::Error::custom)
+            ErrorReply::deserialize(value)
+                .map(Response::Error)
+                .map_err(de::Error::custom)
         } else {
-            T::deserialize(value).map(Response::Ok).map_err(de::Error::custom)
+            T::deserialize(value)
+                .map(Response::Ok)
+                .map_err(de::Error::custom)
         }
     }
 }
@@ -288,10 +312,26 @@ mod tests {
     #[test]
     fn version_is_one() {
         assert_eq!(serde_json::to_value(Version).unwrap(), json!(1));
-        assert_eq!(serde_json::from_value::<Version>(json!(1)).unwrap(), Version);
-        assert_eq!(serde_json::from_value::<Version>(json!(1.0)).unwrap(), Version);
-        for bad in [json!(2), json!(0), json!("1"), json!(null), json!(1.5), json!(true)] {
-            assert!(serde_json::from_value::<Version>(bad.clone()).is_err(), "{bad}");
+        assert_eq!(
+            serde_json::from_value::<Version>(json!(1)).unwrap(),
+            Version
+        );
+        assert_eq!(
+            serde_json::from_value::<Version>(json!(1.0)).unwrap(),
+            Version
+        );
+        for bad in [
+            json!(2),
+            json!(0),
+            json!("1"),
+            json!(null),
+            json!(1.5),
+            json!(true),
+        ] {
+            assert!(
+                serde_json::from_value::<Version>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
         assert_eq!(Version.number(), 1);
     }
@@ -306,7 +346,10 @@ mod tests {
 
         let unknown = json!({"v": 1, "id": "call_3", "trace": "4bf92f35", "error": {"code": "internal", "message": "m"}});
         let error = serde_json::from_value::<ErrorReply>(unknown).unwrap_err();
-        assert!(error.to_string().contains("unknown member `trace`"), "{error}");
+        assert!(
+            error.to_string().contains("unknown member `trace`"),
+            "{error}"
+        );
 
         let two_forms = json!({"v": 1, "id": "call_3", "result": {}, "error": {"code": "internal", "message": "m"}});
         assert!(serde_json::from_value::<ErrorReply>(two_forms).is_err());
@@ -320,17 +363,24 @@ mod tests {
         assert_eq!(extensions.insert("x_a", 2).unwrap(), Some(json!(1)));
         assert!(extensions.insert("a", 1).is_err());
         assert!(extensions.insert("X_a", 1).is_err());
-        assert_eq!(extensions.iter().collect::<Vec<_>>(), vec![("x_a", &json!(2))]);
+        assert_eq!(
+            extensions.iter().collect::<Vec<_>>(),
+            vec![("x_a", &json!(2))]
+        );
         assert_eq!(extensions.remove("x_a"), Some(json!(2)));
         assert!(extensions.is_empty());
     }
 
     #[test]
     fn a_response_is_a_reply_or_an_error_reply() {
-        let ok: Response<Reply<Empty>> = serde_json::from_value(json!({"v": 1, "id": "h1", "result": {}})).unwrap();
+        let ok: Response<Reply<Empty>> =
+            serde_json::from_value(json!({"v": 1, "id": "h1", "result": {}})).unwrap();
         assert!(ok.error().is_none());
         assert!(ok.clone().into_result().is_ok());
-        assert_eq!(serde_json::to_value(&ok).unwrap(), json!({"v": 1, "id": "h1", "result": {}}));
+        assert_eq!(
+            serde_json::to_value(&ok).unwrap(),
+            json!({"v": 1, "id": "h1", "result": {}})
+        );
 
         let text = json!({"v": 1, "id": "h1", "error": {"code": "conflict", "message": "m"}});
         let failed: Response<Reply<Empty>> = serde_json::from_value(text.clone()).unwrap();
@@ -352,8 +402,14 @@ mod tests {
         assert_eq!(PingOp::VALUE, "ping");
         let request: Request<PingOp, Empty> = Request::new("h1".parse().unwrap(), Empty {});
         let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value, json!({"v": 1, "id": "h1", "op": "ping", "params": {}}));
-        assert_eq!(serde_json::from_value::<Request<PingOp, Empty>>(value).unwrap(), request);
+        assert_eq!(
+            value,
+            json!({"v": 1, "id": "h1", "op": "ping", "params": {}})
+        );
+        assert_eq!(
+            serde_json::from_value::<Request<PingOp, Empty>>(value).unwrap(),
+            request
+        );
         let other = json!({"v": 1, "id": "h1", "op": "pong", "params": {}});
         assert!(serde_json::from_value::<Request<PingOp, Empty>>(other).is_err());
     }
@@ -363,11 +419,23 @@ mod tests {
         let reply = Reply::new("h1".parse().unwrap(), Empty {});
         let value = serde_json::to_value(&reply).unwrap();
         assert_eq!(value, json!({"v": 1, "id": "h1", "result": {}}));
-        assert_eq!(serde_json::from_value::<Reply<Empty>>(value).unwrap(), reply);
-        assert!(serde_json::from_value::<Reply<Empty>>(json!({"v": 1, "id": "h1", "result": {"a": 1}})).is_err());
-        assert!(serde_json::from_value::<Reply<Empty>>(json!({"v": 2, "id": "h1", "result": {}})).is_err());
+        assert_eq!(
+            serde_json::from_value::<Reply<Empty>>(value).unwrap(),
+            reply
+        );
+        assert!(serde_json::from_value::<Reply<Empty>>(
+            json!({"v": 1, "id": "h1", "result": {"a": 1}})
+        )
+        .is_err());
+        assert!(
+            serde_json::from_value::<Reply<Empty>>(json!({"v": 2, "id": "h1", "result": {}}))
+                .is_err()
+        );
 
-        let error = ErrorReply::new("h1".parse().unwrap(), ErrorObject::new(ErrorCode::NotFound, "no such run"));
+        let error = ErrorReply::new(
+            "h1".parse().unwrap(),
+            ErrorObject::new(ErrorCode::NotFound, "no such run"),
+        );
         assert_eq!(
             serde_json::to_value(&error).unwrap(),
             json!({"v": 1, "id": "h1", "error": {"code": "not_found", "message": "no such run"}})

@@ -1,0 +1,806 @@
+//! Hosts that authorize automatically, defer and deny every write; the permission order of
+//! section 10.4 (earlier denial, grants, policy); a host policy that never answers; isolation
+//! the executing engine cannot provide (section 10.12); what an approval is bound to; and an
+//! input request that expires while no engine runs (section 10.5).
+
+mod support;
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reins_core::controller::{DecideCall, Decision, FnController};
+use reins_core::engine::Engine;
+use reins_core::policy::{FnPolicy, Policy};
+use reins_core::tool::{FnTool, ScriptedTool, ToolOutput};
+use reins_core::workspace::Workspace;
+use reins_protocol::adapter::{PolicyDecision, PolicyQuery};
+use reins_protocol::capability::{Capability, CapabilitySet};
+use reins_protocol::common::{EffectClass, IsolationLevel, PolicyDecisionKind, RunStatus};
+use reins_protocol::controller::{Action, ControllerEvent};
+use reins_protocol::host::{ApprovalResponse, InputResponse, ResolveResponse, ResultResult};
+use reins_protocol::ident::RunId;
+use reins_protocol::ErrorObject;
+use serde_json::{json, Value};
+use support::*;
+use tokio::sync::Notify;
+
+fn action(value: Value) -> Action {
+    serde_json::from_value(value).unwrap()
+}
+
+fn outcome(event: &ControllerEvent) -> Option<Value> {
+    let error = |error: &ErrorObject| {
+        let source = error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("source"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        json!({"code": error.code.as_str(), "source": source})
+    };
+    match event {
+        ControllerEvent::Start => None,
+        ControllerEvent::Tool {
+            result: Ok(output), ..
+        } => Some(json!({"value": output.value})),
+        ControllerEvent::Tool {
+            result: Err(failure),
+            ..
+        }
+        | ControllerEvent::Input {
+            result: Err(failure),
+        } => Some(error(failure)),
+        ControllerEvent::Input { result: Ok(value) } => Some(json!({"input": value})),
+        other => Some(json!({"event": other.event_type()})),
+    }
+}
+
+/// Perform `actions` in order, recording the outcome of each; then finish with the outcomes.
+fn sequence(actions: Vec<Value>) -> FnController {
+    FnController::new(move |call: DecideCall| -> Result<Decision, ErrorObject> {
+        let mut state = call.state.clone();
+        let mut outcomes = state.get("outcomes").cloned().unwrap_or_else(|| json!([]));
+        if let Some(outcome) = outcome(&call.event) {
+            outcomes.as_array_mut().unwrap().push(outcome);
+        }
+        let done = outcomes.as_array().unwrap().len();
+        state.insert("outcomes".into(), outcomes.clone());
+        let next = actions
+            .get(done)
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "finish", "output": {"outcomes": outcomes}}));
+        Ok(Decision::new(state, action(next)))
+    })
+}
+
+fn patch(text: &str) -> Value {
+    json!({"type": "tool", "name": "apply_patch", "args": {"patch": text}})
+}
+
+fn read() -> Value {
+    json!({"type": "tool", "name": "read", "args": {}})
+}
+
+fn read_tool() -> ScriptedTool {
+    ScriptedTool::new("read", vec![EffectClass::FsRead], true)
+        .then(ToolOutput::new(json!({"read": true})))
+}
+
+fn host_config(grants: &[&str]) -> reins_protocol::config::RunConfig {
+    config(json!({
+        "version": 1, "controller": {"kind": "builtin", "name": "c"}, "tools": ["apply_patch", "read"],
+        "policy": {"kind": "host", "name": "host"}, "grants": grants
+    }))
+}
+
+/// A host policy made of a function that also records every query.
+fn recording(
+    decide: impl Fn(&PolicyQuery) -> PolicyDecision + Send + Sync + 'static,
+) -> (Arc<dyn Policy>, Arc<Mutex<Vec<PolicyQuery>>>) {
+    let queries: Arc<Mutex<Vec<PolicyQuery>>> = Arc::default();
+    let seen = queries.clone();
+    let policy = FnPolicy(move |query: &PolicyQuery| {
+        seen.lock().unwrap().push(query.clone());
+        decide(query)
+    });
+    (Arc::new(policy), queries)
+}
+
+fn decision(kind: PolicyDecisionKind, reason: &str, deadline_ms: Option<u64>) -> PolicyDecision {
+    PolicyDecision {
+        decision: kind,
+        reason: Some(reason.to_owned()),
+        deadline_ms,
+    }
+}
+
+fn outcomes(result: &ResultResult) -> Vec<Value> {
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    result.output.as_ref().unwrap()["outcomes"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn start(
+    engine: &Engine,
+    run: &str,
+    workspace_grants: &[EffectClass],
+    config: reins_protocol::config::RunConfig,
+) -> RunId {
+    engine
+        .start(start_params(
+            run,
+            json!({}),
+            Some(shout_workspace(workspace_grants)),
+            config,
+        ))
+        .await
+        .unwrap()
+        .run
+}
+
+async fn workspace(harness: &Harness, run: &RunId) -> Arc<dyn Workspace> {
+    harness
+        .workspaces
+        .get(run, &"ws_1".parse().unwrap())
+        .unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Three hosts
+
+#[tokio::test]
+async fn a_host_that_authorizes_automatically_runs_every_call_without_a_request() {
+    let harness = Harness::new();
+    let (policy, queries) = recording(|_| decision(PolicyDecisionKind::Allow, "trusted", None));
+    let patcher = Counting::new(apply_patch_tool());
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![patch(SECOND_PATCH), read()])))
+        .tool(tool(patcher.share()))
+        .tool(tool(read_tool()))
+        .policy("host", policy)
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "auto",
+        &all_grants(),
+        host_config(&["fs.read", "fs.write"]),
+    )
+    .await;
+    let result = ended(&engine, &run).await;
+    assert_eq!(outcomes(&result).len(), 2);
+    assert!(outcomes(&result)[0].get("value").is_some(), "{result:?}");
+    assert_eq!(patcher.executions(), 1);
+    assert!(file(&harness, &run, "shout.py")
+        .await
+        .unwrap()
+        .contains("if not text"));
+
+    let events = all_events(&engine, &run).await;
+    assert_eq!(count(&events, "approval.requested"), 0);
+    let decided: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "policy.decided")
+        .collect();
+    assert_eq!(
+        decided
+            .iter()
+            .map(|event| event["decision"].clone())
+            .collect::<Vec<_>>(),
+        [json!("allow"), json!("allow")]
+    );
+
+    // The host saw everything the approval would be bound to.
+    let queries = queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2);
+    let first = &queries[0];
+    assert_eq!(first.tool.as_str(), "apply_patch");
+    assert_eq!(first.effects, [EffectClass::FsWrite]);
+    assert_eq!(first.paths.as_deref(), Some(&["shout.py".to_owned()][..]));
+    assert_eq!(
+        first
+            .workspace_revision
+            .as_ref()
+            .map(|revision| revision.as_str()),
+        Some("rev_1")
+    );
+    assert!(
+        first.patch_ref.is_some(),
+        "a patch is stored before the host is asked"
+    );
+    assert_eq!(first.args_hash, reins_core::hash::args_hash(&first.args));
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn a_host_that_defers_writes_gets_a_bound_request_with_its_deadline() {
+    let harness = Harness::new();
+    let (policy, _) = recording(|query| {
+        if query.effects.contains(&EffectClass::FsWrite) {
+            decision(PolicyDecisionKind::Defer, "a person decides", Some(5000))
+        } else {
+            decision(PolicyDecisionKind::Allow, "read-only", None)
+        }
+    });
+    let patcher = Counting::new(apply_patch_tool());
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![read(), patch(SECOND_PATCH)])))
+        .tool(tool(patcher.share()))
+        .tool(tool(read_tool()))
+        .policy("host", policy)
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "deferring",
+        &all_grants(),
+        host_config(&["fs.read", "fs.write"]),
+    )
+    .await;
+    let waiting = settle(&engine, &run).await;
+    assert_eq!(waiting.status, RunStatus::AwaitingApproval);
+    let events = all_events(&engine, &run).await;
+    let requested = events
+        .iter()
+        .find(|event| event["type"] == "approval.requested")
+        .unwrap();
+    // Section 10.4: the event states the whole binding.
+    for member in [
+        "effect",
+        "args_hash",
+        "effects",
+        "workspace",
+        "workspace_revision",
+        "paths",
+        "base_hashes",
+        "patch_ref",
+    ] {
+        assert!(
+            requested.get(member).is_some_and(|value| !value.is_null()),
+            "approval.requested lacks {member}: {requested}"
+        );
+    }
+    assert!(requested.get("args").is_some() || requested.get("args_ref").is_some());
+    assert!(requested["expires_at"].as_str().is_some(), "{requested}");
+    assert_eq!(
+        patcher.executions(),
+        0,
+        "nothing executes before the host answers"
+    );
+
+    let request = waiting.pending[0].id().clone();
+    harness.clock.advance(4999);
+    engine
+        .resolve(
+            &run,
+            &request,
+            ResolveResponse::Approval(ApprovalResponse::allow()),
+        )
+        .await
+        .unwrap();
+    let result = ended(&engine, &run).await;
+    assert_eq!(outcomes(&result).len(), 2);
+    assert_eq!(patcher.executions(), 1);
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn a_host_that_denies_every_write_leaves_the_workspace_untouched() {
+    let harness = Harness::new();
+    let (policy, queries) = recording(|query| {
+        if query.effects.contains(&EffectClass::FsWrite) {
+            decision(PolicyDecisionKind::Deny, "no writes", None)
+        } else {
+            decision(PolicyDecisionKind::Allow, "read-only", None)
+        }
+    });
+    let patcher = Counting::new(apply_patch_tool());
+    let actions = vec![
+        patch(SECOND_PATCH),
+        patch(FIRST_PATCH),
+        patch(SECOND_PATCH),
+        read(),
+    ];
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(actions)))
+        .tool(tool(patcher.share()))
+        .tool(tool(read_tool()))
+        .policy("host", policy)
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "read-only",
+        &all_grants(),
+        host_config(&["fs.read", "fs.write"]),
+    )
+    .await;
+    let result = ended(&engine, &run).await;
+    let outcomes = outcomes(&result);
+    assert_eq!(
+        outcomes,
+        [
+            json!({"code": "denied", "source": "policy"}),
+            json!({"code": "denied", "source": "policy"}),
+            json!({"code": "denied", "source": "previous"}),
+            json!({"value": {"read": true}}),
+        ]
+    );
+    assert_eq!(patcher.executions(), 0);
+    assert_eq!(
+        queries.lock().unwrap().len(),
+        3,
+        "a repeated denied call is not asked about again"
+    );
+    assert_eq!(file(&harness, &run, "shout.py").await.unwrap(), SHOUT);
+    assert_eq!(
+        workspace(&harness, &run).await.revision().await.unwrap(),
+        "rev_1"
+    );
+    let events = all_events(&engine, &run).await;
+    assert_eq!(count(&events, "tool.started"), 1, "only the read ran");
+    harness.check.assert_clean();
+}
+
+/// A host policy that never answers.
+struct Silent {
+    asked: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl Policy for Silent {
+    async fn decide(&self, _query: PolicyQuery) -> PolicyDecision {
+        self.asked.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_host_policy_that_does_not_answer_denies_at_the_deadline() {
+    let harness = Harness::new();
+    let asked = Arc::new(Notify::new());
+    let patcher = Counting::new(apply_patch_tool());
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![patch(SECOND_PATCH)])))
+        .tool(tool(patcher.share()))
+        .tool(tool(read_tool()))
+        .policy(
+            "host",
+            Arc::new(Silent {
+                asked: asked.clone(),
+            }),
+        )
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "silent-host",
+        &all_grants(),
+        host_config(&["fs.read", "fs.write"]),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), asked.notified())
+        .await
+        .unwrap();
+    harness.clock.advance(29_999);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        engine.result(&run, None).await.unwrap().status,
+        RunStatus::Running,
+        "still waiting for the host"
+    );
+    harness.clock.advance(1);
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [json!({"code": "denied", "source": "policy"})]
+    );
+    assert_eq!(patcher.executions(), 0, "no answer means deny");
+    let events = all_events(&engine, &run).await;
+    let decided = events
+        .iter()
+        .find(|event| event["type"] == "policy.decided")
+        .unwrap();
+    assert_eq!(decided["decision"], "deny");
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn grants_are_checked_before_the_host_is_asked() {
+    for (name, run_grants, workspace_grants) in [
+        ("run-grants", vec!["fs.read"], all_grants()),
+        (
+            "workspace-grants",
+            vec!["fs.read", "fs.write"],
+            vec![EffectClass::FsRead],
+        ),
+    ] {
+        let harness = Harness::new();
+        let (policy, queries) =
+            recording(|_| decision(PolicyDecisionKind::Allow, "anything goes", None));
+        let patcher = Counting::new(apply_patch_tool());
+        let engine = harness
+            .builder()
+            .controller("c", controller(sequence(vec![patch(SECOND_PATCH), read()])))
+            .tool(tool(patcher.share()))
+            .tool(tool(read_tool()))
+            .policy("host", policy)
+            .build()
+            .unwrap();
+        let run = start(&engine, name, &workspace_grants, host_config(&run_grants)).await;
+        let result = ended(&engine, &run).await;
+        assert_eq!(
+            outcomes(&result),
+            [
+                json!({"code": "denied", "source": "grants"}),
+                json!({"value": {"read": true}})
+            ],
+            "{name}"
+        );
+        assert_eq!(patcher.executions(), 0);
+        let asked: Vec<String> = queries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|query| query.tool.to_string())
+            .collect();
+        assert_eq!(
+            asked,
+            ["read"],
+            "{name}: a policy cannot widen the grants, so it is not asked"
+        );
+        harness.check.assert_clean();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Isolation
+
+fn sandboxed(executions: Arc<AtomicUsize>) -> FnTool {
+    let declaration = spec(json!({
+        "name": "sandboxed", "description": "Needs process isolation.", "input_schema": {"type": "object"},
+        "effects": ["exec"], "idempotent": true, "isolation": "process"
+    }));
+    FnTool::new(declaration, move |_call, _progress, _cancel| {
+        let executions = executions.clone();
+        async move {
+            executions.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::new(json!({"ran": true})))
+        }
+    })
+}
+
+fn isolation_config(policy: &str) -> reins_protocol::config::RunConfig {
+    config(
+        json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "tools": ["sandboxed"], "policy": {"default": policy}, "grants": ["exec"]}),
+    )
+}
+
+#[tokio::test]
+async fn a_tool_that_needs_isolation_this_engine_lacks_never_runs() {
+    let harness = Harness::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let engine = harness
+        .builder()
+        .isolation(&[IsolationLevel::None])
+        .controller(
+            "c",
+            controller(sequence(vec![
+                json!({"type": "tool", "name": "sandboxed", "args": {}}),
+            ])),
+        )
+        .tool(tool(sandboxed(executions.clone())))
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "no-isolation",
+        &all_grants(),
+        isolation_config("allow"),
+    )
+    .await;
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [json!({"code": "isolation_unavailable", "source": null})]
+    );
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+    let events = all_events(&engine, &run).await;
+    assert_eq!(count(&events, "tool.started"), 0);
+    assert_eq!(
+        count(&events, "policy.decided"),
+        0,
+        "a disabled operation is not put to the policy"
+    );
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn an_approval_resolved_on_an_engine_without_the_isolation_does_not_run_the_tool() {
+    let harness = Harness::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let build = |levels: &[IsolationLevel]| {
+        harness
+            .builder()
+            .isolation(levels)
+            .controller(
+                "c",
+                controller(sequence(vec![
+                    json!({"type": "tool", "name": "sandboxed", "args": {}}),
+                ])),
+            )
+            .tool(tool(sandboxed(executions.clone())))
+            .build()
+            .unwrap()
+    };
+    let capable = build(&[IsolationLevel::None, IsolationLevel::Process]);
+    let run = start(
+        &capable,
+        "moved-isolation",
+        &all_grants(),
+        isolation_config("defer"),
+    )
+    .await;
+    let waiting = settle(&capable, &run).await;
+    assert_eq!(waiting.status, RunStatus::AwaitingApproval);
+    let request = waiting.pending[0].id().clone();
+    drop(capable);
+
+    // The approval arrives at an engine on a machine that cannot isolate processes.
+    let plain = build(&[IsolationLevel::None]);
+    plain
+        .resolve(
+            &run,
+            &request,
+            ResolveResponse::Approval(ApprovalResponse::allow()),
+        )
+        .await
+        .unwrap();
+    let result = ended(&plain, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [json!({"code": "isolation_unavailable", "source": null})]
+    );
+    assert_eq!(
+        executions.load(Ordering::SeqCst),
+        0,
+        "an approval does not lift the isolation requirement"
+    );
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// What an approval is bound to
+
+fn deferred_config(tools: &[&str]) -> reins_protocol::config::RunConfig {
+    config(
+        json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "tools": tools, "policy": {"default": "defer"}, "grants": ["fs.read", "fs.write", "exec"]}),
+    )
+}
+
+async fn approve_after(
+    harness: &Harness,
+    engine: &Engine,
+    run: &RunId,
+    edit: impl AsyncFnOnce(Arc<dyn Workspace>),
+) -> Result<(), reins_core::Error> {
+    let waiting = settle(engine, run).await;
+    assert_eq!(waiting.status, RunStatus::AwaitingApproval);
+    let request = waiting.pending[0].id().clone();
+    edit(workspace(harness, run).await).await;
+    engine
+        .resolve(
+            run,
+            &request,
+            ResolveResponse::Approval(ApprovalResponse::allow()),
+        )
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn an_approved_patch_is_bound_to_its_files_not_to_the_rest_of_the_workspace() {
+    let harness = Harness::new();
+    let patcher = Counting::new(apply_patch_tool());
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![patch(SECOND_PATCH)])))
+        .tool(tool(patcher.share()))
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "unrelated-change",
+        &all_grants(),
+        deferred_config(&["apply_patch"]),
+    )
+    .await;
+    approve_after(
+        &harness,
+        &engine,
+        &run,
+        async |workspace: Arc<dyn Workspace>| {
+            workspace
+                .write("NOTES.md", Some(b"unrelated\n".to_vec()))
+                .await
+                .unwrap();
+        },
+    )
+    .await
+    .unwrap();
+    let result = ended(&engine, &run).await;
+    assert!(outcomes(&result)[0].get("value").is_some(), "{result:?}");
+    assert_eq!(patcher.executions(), 1);
+    assert!(file(&harness, &run, "shout.py")
+        .await
+        .unwrap()
+        .contains("if not text"));
+    assert_eq!(
+        file(&harness, &run, "NOTES.md").await.unwrap(),
+        "unrelated\n"
+    );
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn a_file_changed_and_changed_back_keeps_the_approval() {
+    let harness = Harness::new();
+    let patcher = Counting::new(apply_patch_tool());
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![patch(SECOND_PATCH)])))
+        .tool(tool(patcher.share()))
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "changed-back",
+        &all_grants(),
+        deferred_config(&["apply_patch"]),
+    )
+    .await;
+    approve_after(
+        &harness,
+        &engine,
+        &run,
+        async |workspace: Arc<dyn Workspace>| {
+            workspace
+                .write(
+                    "shout.py",
+                    Some(b"def shout(text):\n    return text\n".to_vec()),
+                )
+                .await
+                .unwrap();
+            workspace
+                .write("shout.py", Some(SHOUT.as_bytes().to_vec()))
+                .await
+                .unwrap();
+        },
+    )
+    .await
+    .unwrap();
+    let result = ended(&engine, &run).await;
+    assert!(
+        outcomes(&result)[0].get("value").is_some(),
+        "the digest is what is bound: {result:?}"
+    );
+    assert_eq!(patcher.executions(), 1);
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn an_approval_without_base_hashes_is_bound_to_the_workspace_revision() {
+    let harness = Harness::new();
+    let tests = Counting::new(
+        ScriptedTool::new(
+            "run_tests",
+            vec![EffectClass::FsRead, EffectClass::Exec],
+            true,
+        )
+        .then(ToolOutput::new(json!({"passed": true}))),
+    );
+    let action = json!({"type": "tool", "name": "run_tests", "args": {}});
+    let engine = harness
+        .builder()
+        .controller("c", controller(sequence(vec![action])))
+        .tool(tool(tests.share()))
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "revision-bound",
+        &all_grants(),
+        deferred_config(&["run_tests"]),
+    )
+    .await;
+    let answer = approve_after(
+        &harness,
+        &engine,
+        &run,
+        async |workspace: Arc<dyn Workspace>| {
+            workspace
+                .write("NOTES.md", Some(b"any change\n".to_vec()))
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    // The engine may notice when the response arrives (SHOULD) or right before execution (MUST).
+    if let Err(error) = answer {
+        assert_eq!(code(&error), "request_not_pending", "{error}");
+    }
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [json!({"code": "request_invalidated", "source": null})]
+    );
+    assert_eq!(
+        tests.executions(),
+        0,
+        "the tests would have run against a revision nobody approved"
+    );
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Input requests
+
+#[tokio::test]
+async fn an_input_request_that_expires_while_no_engine_runs_expires_on_recovery() {
+    let harness = Harness::new();
+    let capabilities = CapabilitySet::base().with(Capability::Input);
+    let build = || {
+        let ask = sequence(vec![
+            json!({"type": "input", "prompt": "Which file?", "deadline_ms": 1000}),
+        ])
+        .with_capabilities(capabilities);
+        harness
+            .builder()
+            .controller("c", controller(ask))
+            .build()
+            .unwrap()
+    };
+    let first = build();
+    let run = first
+        .start(start_params(
+            "input-expiry",
+            json!({}),
+            None,
+            config(json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}})),
+        ))
+        .await
+        .unwrap()
+        .run;
+    let waiting = settle(&first, &run).await;
+    assert_eq!(waiting.status, RunStatus::AwaitingInput);
+    let request = waiting.pending[0].id().clone();
+    drop(first);
+    harness.clock.advance(5000);
+
+    let second = build();
+    let late = second
+        .resolve(
+            &run,
+            &request,
+            ResolveResponse::Input(InputResponse::new(json!("shout.py"))),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&late), "request_not_pending", "{late}");
+    let result = ended(&second, &run).await;
+    assert_eq!(
+        outcomes(&result),
+        [json!({"code": "request_expired", "source": null})]
+    );
+    let events = all_events(&second, &run).await;
+    assert_eq!(count(&events, "input.expired"), 1);
+    assert_eq!(count(&events, "input.resolved"), 0);
+    harness.check.assert_clean();
+}

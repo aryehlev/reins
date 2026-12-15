@@ -216,12 +216,18 @@ pub struct Message {
 impl Message {
     /// A user message that holds one string.
     pub fn user(text: impl Into<String>) -> Self {
-        Self { role: Role::User, content: TextOr::Text(text.into()) }
+        Self {
+            role: Role::User,
+            content: TextOr::Text(text.into()),
+        }
     }
 
     /// An assistant message that holds one string.
     pub fn assistant(text: impl Into<String>) -> Self {
-        Self { role: Role::Assistant, content: TextOr::Text(text.into()) }
+        Self {
+            role: Role::Assistant,
+            content: TextOr::Text(text.into()),
+        }
     }
 }
 
@@ -262,10 +268,18 @@ pub struct ChatRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ChatTool>>,
     /// Upper bound on output tokens.
-    #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<u64>,
     /// Sampling temperature.
-    #[serde(default, serialize_with = "opt_float", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        serialize_with = "opt_float",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub temperature: Option<f64>,
     /// Sequences that end the output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,7 +292,10 @@ pub struct ChatRequest {
 impl ChatRequest {
     /// A request that holds the given messages and nothing else.
     pub fn new(messages: Vec<Message>) -> Self {
-        Self { messages, ..Self::default() }
+        Self {
+            messages,
+            ..Self::default()
+        }
     }
 }
 
@@ -351,7 +368,10 @@ pub struct ChatDelta {
 impl ChatDelta {
     /// A delta that carries a piece of text.
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: Some(text.into()), ..Self::default() }
+        Self {
+            text: Some(text.into()),
+            ..Self::default()
+        }
     }
 }
 
@@ -395,12 +415,24 @@ mod tests {
             json!({"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_use", "id": "t", "name": "n", "input": {}}]}),
             json!({"type": "tool_result", "tool_use_id": "t", "content": 3}),
         ] {
-            assert!(serde_json::from_value::<ContentBlock>(bad.clone()).is_err(), "{bad}");
+            assert!(
+                serde_json::from_value::<ContentBlock>(bad.clone()).is_err(),
+                "{bad}"
+            );
         }
-        assert!(serde_json::from_value::<TextBlock>(json!({"type": "text", "text": "a", "extra": 1})).is_err());
+        assert!(serde_json::from_value::<TextBlock>(
+            json!({"type": "text", "text": "a", "extra": 1})
+        )
+        .is_err());
         assert!(serde_json::from_value::<TextBlock>(json!({"type": "note", "text": "a"})).is_err());
-        assert_eq!(serde_json::to_value(TextBlock::new("a")).unwrap(), json!({"type": "text", "text": "a"}));
-        assert_eq!(serde_json::to_value(ContentBlock::text("a")).unwrap(), json!({"type": "text", "text": "a"}));
+        assert_eq!(
+            serde_json::to_value(TextBlock::new("a")).unwrap(),
+            json!({"type": "text", "text": "a"})
+        );
+        assert_eq!(
+            serde_json::to_value(ContentBlock::text("a")).unwrap(),
+            json!({"type": "text", "text": "a"})
+        );
     }
 
     #[test]
@@ -410,7 +442,10 @@ mod tests {
             serde_json::to_value(&request).unwrap(),
             json!({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]})
         );
-        assert_eq!(serde_json::to_value(ChatDelta::text("Hi")).unwrap(), json!({"text": "Hi"}));
+        assert_eq!(
+            serde_json::to_value(ChatDelta::text("Hi")).unwrap(),
+            json!({"text": "Hi"})
+        );
         let content: Content = "plain".into();
         assert_eq!(content, TextOr::Text("plain".to_owned()));
     }

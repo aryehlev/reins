@@ -5,7 +5,10 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::common::{ActionType, BoundEvidence, Budget, BudgetRemaining, DiffRef, EffectClasses, JsonSchema, TerminalStatus};
+use crate::common::{
+    ActionType, BoundEvidence, Budget, BudgetRemaining, DiffRef, EffectClasses, JsonSchema,
+    TerminalStatus,
+};
 use crate::envelope::{Empty, Extensions, Version};
 use crate::error::ErrorObject;
 use crate::ident::{MessageId, Name, RunId, SignalId, WorkspaceId};
@@ -47,7 +50,11 @@ pub struct ChildResult {
     /// How the child ended.
     pub status: TerminalStatus,
     /// Output of the child's `finish` action.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output: Option<Value>,
     /// Diffs from the base revision of the child's workspace to its final revision.
     pub diffs: Vec<DiffRef>,
@@ -136,8 +143,16 @@ pub enum ControllerEvent {
 
 impl ControllerEvent {
     /// Every event type of version 1, in the order of the specification.
-    pub const TYPES: &'static [&'static str] =
-        &["start", "model", "tool", "input", "checkpoint", "spawn", "join", "finish"];
+    pub const TYPES: &'static [&'static str] = &[
+        "start",
+        "model",
+        "tool",
+        "input",
+        "checkpoint",
+        "spawn",
+        "join",
+        "finish",
+    ];
 
     /// The `type` member.
     pub fn event_type(&self) -> &'static str {
@@ -165,7 +180,9 @@ impl ControllerEvent {
     pub fn error(&self) -> Option<&ErrorObject> {
         match self {
             ControllerEvent::Start => None,
-            ControllerEvent::Model { result, .. } | ControllerEvent::Input { result } => result.as_ref().err(),
+            ControllerEvent::Model { result, .. } | ControllerEvent::Input { result } => {
+                result.as_ref().err()
+            }
             ControllerEvent::Tool { result, .. } => result.as_ref().err(),
             ControllerEvent::Checkpoint { result } => result.as_ref().err(),
             ControllerEvent::Spawn { result } => result.as_ref().err(),
@@ -177,7 +194,10 @@ impl ControllerEvent {
 
 impl Serialize for ControllerEvent {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        fn outcome<M: SerializeMap, T: Serialize>(map: &mut M, result: &Result<T, ErrorObject>) -> Result<(), M::Error> {
+        fn outcome<M: SerializeMap, T: Serialize>(
+            map: &mut M,
+            result: &Result<T, ErrorObject>,
+        ) -> Result<(), M::Error> {
             match result {
                 Ok(value) => map.serialize_entry("value", value),
                 Err(error) => map.serialize_entry("error", error),
@@ -233,14 +253,20 @@ struct EventWire {
 impl EventWire {
     fn no_name(&self) -> Result<(), String> {
         match self.name {
-            Some(_) => Err(format!("a `{}` event has no member `name`", self.event_type)),
+            Some(_) => Err(format!(
+                "a `{}` event has no member `name`",
+                self.event_type
+            )),
             None => Ok(()),
         }
     }
 
     fn no_evidence(&self) -> Result<(), String> {
         match self.evidence {
-            Some(_) => Err(format!("a `{}` event has no member `evidence`", self.event_type)),
+            Some(_) => Err(format!(
+                "a `{}` event has no member `evidence`",
+                self.event_type
+            )),
             None => Ok(()),
         }
     }
@@ -256,16 +282,24 @@ impl EventWire {
         match (self.value.take(), self.error.take()) {
             (Some(value), None) => Ok(Ok(value)),
             (None, Some(error)) => Ok(Err(error)),
-            (Some(_), Some(_)) => Err(format!("a `{}` event carries both `value` and `error`", self.event_type)),
-            (None, None) => Err(format!("a `{}` event carries neither `value` nor `error`", self.event_type)),
+            (Some(_), Some(_)) => Err(format!(
+                "a `{}` event carries both `value` and `error`",
+                self.event_type
+            )),
+            (None, None) => Err(format!(
+                "a `{}` event carries neither `value` nor `error`",
+                self.event_type
+            )),
         }
     }
 
-    fn take_typed_outcome<T: serde::de::DeserializeOwned>(&mut self) -> Result<Result<T, ErrorObject>, String> {
+    fn take_typed_outcome<T: serde::de::DeserializeOwned>(
+        &mut self,
+    ) -> Result<Result<T, ErrorObject>, String> {
         match self.take_outcome()? {
-            Ok(value) => T::deserialize(value)
-                .map(Ok)
-                .map_err(|error| format!("invalid `value` of a `{}` event: {error}", self.event_type)),
+            Ok(value) => T::deserialize(value).map(Ok).map_err(|error| {
+                format!("invalid `value` of a `{}` event: {error}", self.event_type)
+            }),
             Err(error) => Ok(Err(error)),
         }
     }
@@ -296,7 +330,10 @@ impl TryFrom<EventWire> for ControllerEvent {
                 let result = match wire.take_outcome()? {
                     Ok(value) => Ok(ToolOutput { value, evidence }),
                     Err(_) if evidence.is_some() => {
-                        return Err("a `tool` event carries `evidence` only together with `value`".to_owned());
+                        return Err(
+                            "a `tool` event carries `evidence` only together with `value`"
+                                .to_owned(),
+                        );
                     }
                     Err(error) => Err(error),
                 };
@@ -305,22 +342,30 @@ impl TryFrom<EventWire> for ControllerEvent {
             "input" => {
                 wire.no_name()?;
                 wire.no_evidence()?;
-                Ok(ControllerEvent::Input { result: wire.take_outcome()? })
+                Ok(ControllerEvent::Input {
+                    result: wire.take_outcome()?,
+                })
             }
             "checkpoint" => {
                 wire.no_name()?;
                 wire.no_evidence()?;
-                Ok(ControllerEvent::Checkpoint { result: wire.take_typed_outcome()? })
+                Ok(ControllerEvent::Checkpoint {
+                    result: wire.take_typed_outcome()?,
+                })
             }
             "spawn" => {
                 wire.no_name()?;
                 wire.no_evidence()?;
-                Ok(ControllerEvent::Spawn { result: wire.take_typed_outcome()? })
+                Ok(ControllerEvent::Spawn {
+                    result: wire.take_typed_outcome()?,
+                })
             }
             "join" => {
                 wire.no_name()?;
                 wire.no_evidence()?;
-                Ok(ControllerEvent::Join { result: wire.take_typed_outcome()? })
+                Ok(ControllerEvent::Join {
+                    result: wire.take_typed_outcome()?,
+                })
             }
             "finish" => {
                 wire.no_name()?;
@@ -328,7 +373,10 @@ impl TryFrom<EventWire> for ControllerEvent {
                 if wire.value.is_some() {
                     return Err("a `finish` event has no member `value`".to_owned());
                 }
-                let error = wire.error.take().ok_or("a `finish` event requires the member `error`")?;
+                let error = wire
+                    .error
+                    .take()
+                    .ok_or("a `finish` event requires the member `error`")?;
                 Ok(ControllerEvent::Finish { error })
             }
             other => Err(format!("unknown controller event type {other:?}")),
@@ -384,7 +432,11 @@ pub enum Action {
     /// Complete the run.
     Finish {
         /// Structured output of the run. Absent means null.
-        #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
         output: Option<Value>,
         /// Workspace that holds the candidate revision. Absent means the run's default
         /// workspace. Capability `workspaces`.
@@ -404,7 +456,11 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<JsonSchema>,
         /// Milliseconds after which the request expires.
-        #[serde(default, deserialize_with = "opt_int", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "opt_int",
+            skip_serializing_if = "Option::is_none"
+        )]
         deadline_ms: Option<u64>,
     },
     /// Record the state as an explicit recovery point. Capability `checkpoint`.
@@ -434,12 +490,19 @@ impl Action {
 
     /// A `tool` action on the run's default workspace.
     pub fn tool(name: Name, args: Map<String, Value>) -> Self {
-        Action::Tool { name, args, workspace: None }
+        Action::Tool {
+            name,
+            args,
+            workspace: None,
+        }
     }
 
     /// A `finish` action for the run's default workspace.
     pub fn finish(output: Value) -> Self {
-        Action::Finish { output: Some(output), workspace: None }
+        Action::Finish {
+            output: Some(output),
+            workspace: None,
+        }
     }
 
     /// A `fail` action.
@@ -490,7 +553,11 @@ pub struct EmitItem {
     /// Name of the custom event, for example `parity.checked`.
     pub name: Name,
     /// Free-form payload.
-    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data: Option<Value>,
 }
 
@@ -530,7 +597,13 @@ pub struct DecideRequest {
 
 impl DecideRequest {
     /// A request as the runtime sends it, with `"op":"decide"` and none of the optional members.
-    pub fn new(id: MessageId, run: RunId, input: Value, state: Map<String, Value>, event: ControllerEvent) -> Self {
+    pub fn new(
+        id: MessageId,
+        run: RunId,
+        input: Value,
+        state: Map<String, Value>,
+        event: ControllerEvent,
+    ) -> Self {
         Self {
             v: Version,
             op: Some(DecideOp),
@@ -569,7 +642,14 @@ pub struct DecideReply {
 impl DecideReply {
     /// The decision for the request `id`.
     pub fn new(id: MessageId, state: Map<String, Value>, action: Action) -> Self {
-        Self { v: Version, id, state, action, emit: None, extensions: Extensions::new() }
+        Self {
+            v: Version,
+            id,
+            state,
+            action,
+            emit: None,
+            extensions: Extensions::new(),
+        }
     }
 }
 
@@ -586,10 +666,22 @@ mod tests {
 
     #[test]
     fn events_carry_exactly_one_outcome() {
-        assert_eq!(event(json!({"type": "start"})).unwrap(), ControllerEvent::Start);
+        assert_eq!(
+            event(json!({"type": "start"})).unwrap(),
+            ControllerEvent::Start
+        );
         let model = event(json!({"type": "model", "name": "coder", "value": null})).unwrap();
-        assert_eq!(model, ControllerEvent::Model { name: "coder".parse().unwrap(), result: Ok(Value::Null) });
-        assert_eq!(serde_json::to_value(&model).unwrap(), json!({"type": "model", "name": "coder", "value": null}));
+        assert_eq!(
+            model,
+            ControllerEvent::Model {
+                name: "coder".parse().unwrap(),
+                result: Ok(Value::Null)
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&model).unwrap(),
+            json!({"type": "model", "name": "coder", "value": null})
+        );
 
         let error = json!({"code": "denied", "message": "no"});
         let tool = event(json!({"type": "tool", "name": "t", "error": error})).unwrap();
@@ -653,17 +745,39 @@ mod tests {
 
     #[test]
     fn actions_are_tagged_by_type_and_closed() {
-        let action: Action = serde_json::from_value(json!({"type": "model", "name": "coder", "args": {"task": "t"}})).unwrap();
+        let action: Action = serde_json::from_value(
+            json!({"type": "model", "name": "coder", "args": {"task": "t"}}),
+        )
+        .unwrap();
         assert_eq!(action.action_type(), ActionType::Model);
         assert_eq!(action.name().unwrap(), "coder");
         assert!(!action.is_terminal());
 
         let finish: Action = serde_json::from_value(json!({"type": "finish"})).unwrap();
-        assert_eq!(finish, Action::Finish { output: None, workspace: None });
-        assert_eq!(serde_json::to_value(&finish).unwrap(), json!({"type": "finish"}));
-        let finish: Action = serde_json::from_value(json!({"type": "finish", "output": null})).unwrap();
-        assert_eq!(finish, Action::Finish { output: Some(Value::Null), workspace: None });
-        assert_eq!(serde_json::to_value(&finish).unwrap(), json!({"type": "finish", "output": null}));
+        assert_eq!(
+            finish,
+            Action::Finish {
+                output: None,
+                workspace: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&finish).unwrap(),
+            json!({"type": "finish"})
+        );
+        let finish: Action =
+            serde_json::from_value(json!({"type": "finish", "output": null})).unwrap();
+        assert_eq!(
+            finish,
+            Action::Finish {
+                output: Some(Value::Null),
+                workspace: None
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&finish).unwrap(),
+            json!({"type": "finish", "output": null})
+        );
         assert!(finish.is_terminal());
 
         for bad in [
@@ -680,7 +794,10 @@ mod tests {
             json!({"name": "coder", "args": {}}),
             json!("finish"),
         ] {
-            assert!(serde_json::from_value::<Action>(bad.clone()).is_err(), "{bad} was accepted");
+            assert!(
+                serde_json::from_value::<Action>(bad.clone()).is_err(),
+                "{bad} was accepted"
+            );
         }
     }
 
@@ -697,7 +814,11 @@ mod tests {
             serde_json::to_value(&request).unwrap(),
             json!({"v": 1, "op": "decide", "id": "run_1/0", "run": "run_1", "input": {"task": "t"}, "state": {}, "event": {"type": "start"}})
         );
-        let reply = DecideReply::new("run_1/0".parse().unwrap(), Map::new(), Action::finish(json!("done")));
+        let reply = DecideReply::new(
+            "run_1/0".parse().unwrap(),
+            Map::new(),
+            Action::finish(json!("done")),
+        );
         assert_eq!(
             serde_json::to_value(&reply).unwrap(),
             json!({"v": 1, "id": "run_1/0", "state": {}, "action": {"type": "finish", "output": "done"}})
@@ -706,6 +827,9 @@ mod tests {
         assert_eq!(tool.workspace(), None);
         let fail = Action::fail(ErrorObject::new(ErrorCode::Blocked, "gave up"));
         assert!(fail.is_terminal());
-        assert_eq!(Action::model("coder".parse().unwrap(), Map::new()).action_type(), ActionType::Model);
+        assert_eq!(
+            Action::model("coder".parse().unwrap(), Map::new()).action_type(),
+            ActionType::Model
+        );
     }
 }

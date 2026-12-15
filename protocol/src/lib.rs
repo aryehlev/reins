@@ -100,9 +100,14 @@ mod serde_util;
 /// The protocol major version this crate speaks: the value of the member `v` of every message.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-pub use crate::adapter::{CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, WorkerHelloReply, WorkerHelloRequest};
+pub use crate::adapter::{
+    CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, WorkerHelloReply,
+    WorkerHelloRequest,
+};
 pub use crate::capability::{select_version, Capability, CapabilitySet};
-pub use crate::codec::{Disposition, Frame, LineBuffer, LineError, MessageClass, Receiver, Rejection, MAX_LINE_BYTES};
+pub use crate::codec::{
+    Disposition, Frame, LineBuffer, LineError, MessageClass, Receiver, Rejection, MAX_LINE_BYTES,
+};
 pub use crate::common::{AdapterCapability, ProtocolRange};
 pub use crate::config::RunConfig;
 pub use crate::controller::{Action, ControllerEvent, DecideReply, DecideRequest};
@@ -112,8 +117,9 @@ pub use crate::events::{AnyEvent, Event};
 pub use crate::host::HostRequest;
 pub use crate::ident::{Id, Name};
 pub use crate::schema::{
-    parse_cancel_notification, parse_decide_reply, parse_decide_request, parse_decide_response, parse_error_reply,
-    parse_event, parse_host_request, parse_invoke_delta, parse_invoke_reply, parse_invoke_request,
-    parse_invoke_response, parse_response, parse_run_config, parse_worker_hello_request, validate, Definition,
-    SchemaFile, ValidationIssue, SCHEMA_BASE,
+    parse_cancel_notification, parse_decide_reply, parse_decide_request, parse_decide_response,
+    parse_error_reply, parse_event, parse_host_request, parse_invoke_delta, parse_invoke_reply,
+    parse_invoke_request, parse_invoke_response, parse_response, parse_run_config,
+    parse_worker_hello_request, validate, CompiledSchema, Definition, SchemaFile, ValidationIssue,
+    SCHEMA_BASE,
 };

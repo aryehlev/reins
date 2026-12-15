@@ -24,7 +24,11 @@ impl SyntaxError {
         if shown.len() < value.len() {
             shown.push('…');
         }
-        Self { kind, expected, value: shown }
+        Self {
+            kind,
+            expected,
+            value: shown,
+        }
     }
 
     /// What kind of string was expected, for example `"identifier"`.
@@ -40,7 +44,8 @@ pub const MAX_ID_LENGTH: usize = 200;
 pub const MAX_NAME_LENGTH: usize = 128;
 
 fn is_id(value: &str) -> bool {
-    (1..=MAX_ID_LENGTH).contains(&value.len()) && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    (1..=MAX_ID_LENGTH).contains(&value.len())
+        && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
 fn is_name(value: &str) -> bool {
@@ -80,7 +85,12 @@ pub(crate) fn is_extension_word(value: &str) -> bool {
 
 fn is_digest(value: &str) -> bool {
     match value.as_bytes().strip_prefix(b"sha256:") {
-        Some(hex) => hex.len() == 64 && hex.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        Some(hex) => {
+            hex.len() == 64
+                && hex
+                    .iter()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }
         None => false,
     }
 }
@@ -108,7 +118,10 @@ fn is_timestamp(value: &str) -> bool {
         let rest = digits(literal(rest, b':')?, 2)?;
         let mut rest = digits(literal(rest, b':')?, 2)?;
         if let Some(fraction) = literal(rest, b'.') {
-            let count = fraction.iter().take_while(|byte| byte.is_ascii_digit()).count();
+            let count = fraction
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
             if !(1..=9).contains(&count) {
                 return None;
             }
@@ -309,7 +322,16 @@ mod tests {
         for good in ["a", "one-pass/0", "run_42", "!~", &"x".repeat(200)] {
             assert!(Id::is_valid(good), "{good}");
         }
-        for bad in ["", " ", "a b", "run\n", "\trun", "é", "run\u{7f}", &"x".repeat(201)] {
+        for bad in [
+            "",
+            " ",
+            "a b",
+            "run\n",
+            "\trun",
+            "é",
+            "run\u{7f}",
+            &"x".repeat(201),
+        ] {
             assert!(!Id::is_valid(bad), "{bad:?}");
             assert!(Id::new(bad).is_err());
         }
@@ -317,17 +339,39 @@ mod tests {
 
     #[test]
     fn names() {
-        for good in ["a", "_x", "0", "workspace.apply_patch", "one-pass", &"n".repeat(128)] {
+        for good in [
+            "a",
+            "_x",
+            "0",
+            "workspace.apply_patch",
+            "one-pass",
+            &"n".repeat(128),
+        ] {
             assert!(Name::is_valid(good), "{good}");
         }
-        for bad in ["", ".x", "-x", "a b", "a/b", "naïve", "tool\n", &"n".repeat(129)] {
+        for bad in [
+            "",
+            ".x",
+            "-x",
+            "a b",
+            "a/b",
+            "naïve",
+            "tool\n",
+            &"n".repeat(129),
+        ] {
             assert!(!Name::is_valid(bad), "{bad:?}");
         }
     }
 
     #[test]
     fn capability_names() {
-        for good in ["model", "x_acme_tracing", "a", "tool_streams", &"a".repeat(64)] {
+        for good in [
+            "model",
+            "x_acme_tracing",
+            "a",
+            "tool_streams",
+            &"a".repeat(64),
+        ] {
             assert!(CapabilityName::is_valid(good), "{good}");
         }
         for bad in ["", "Model", "1a", "_a", "a-b", "a.b", &"a".repeat(65)] {
@@ -337,10 +381,23 @@ mod tests {
 
     #[test]
     fn extension_words() {
-        for good in ["x_a", "x_corpus_missing", "x_9", &format!("x_{}", "a".repeat(62))] {
+        for good in [
+            "x_a",
+            "x_corpus_missing",
+            "x_9",
+            &format!("x_{}", "a".repeat(62)),
+        ] {
             assert!(is_extension_word(good), "{good}");
         }
-        for bad in ["x_", "x", "y_a", "x_A", "x_a-b", "X_a", &format!("x_{}", "a".repeat(63))] {
+        for bad in [
+            "x_",
+            "x",
+            "y_a",
+            "x_A",
+            "x_a-b",
+            "X_a",
+            &format!("x_{}", "a".repeat(63)),
+        ] {
             assert!(!is_extension_word(bad), "{bad:?}");
         }
     }

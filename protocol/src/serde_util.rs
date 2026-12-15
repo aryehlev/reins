@@ -56,7 +56,8 @@ impl<'de> Deserialize<'de> for Integer {
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Integer, E> {
                 // An integral float is the same JSON number as the integer. Beyond 2^53 a float
                 // no longer identifies one integer, so it is refused.
-                let integral = value.fract() == 0.0 && value >= 0.0 && value <= MAX_SAFE_INTEGER as f64;
+                let integral =
+                    value.fract() == 0.0 && value >= 0.0 && value <= MAX_SAFE_INTEGER as f64;
                 if integral {
                     Ok(Integer(value as u64))
                 } else {
@@ -112,7 +113,10 @@ pub(crate) fn float<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, 
 }
 
 /// Serialize an optional `number` member. Used together with `skip_serializing_if`.
-pub(crate) fn opt_float<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn opt_float<S: Serializer>(
+    value: &Option<f64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     match value {
         Some(value) => float(value, serializer),
         None => serializer.serialize_none(),
@@ -175,13 +179,25 @@ mod tests {
     struct Sample {
         #[serde(deserialize_with = "super::int")]
         count: u64,
-        #[serde(default, deserialize_with = "super::opt_int", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "super::opt_int",
+            skip_serializing_if = "Option::is_none"
+        )]
         small: Option<u32>,
         #[serde(serialize_with = "super::float")]
         cost: f64,
-        #[serde(default, serialize_with = "super::opt_float", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            serialize_with = "super::opt_float",
+            skip_serializing_if = "Option::is_none"
+        )]
         limit: Option<f64>,
-        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "super::present",
+            skip_serializing_if = "Option::is_none"
+        )]
         slot: Option<Value>,
     }
 
@@ -192,27 +208,55 @@ mod tests {
 
     #[test]
     fn integral_floats_are_integers() {
-        let sample: Sample = serde_json::from_value(json!({"count": 17.0, "small": 3.0, "cost": 5})).unwrap();
+        let sample: Sample =
+            serde_json::from_value(json!({"count": 17.0, "small": 3.0, "cost": 5})).unwrap();
         assert_eq!(sample.count, 17);
         assert_eq!(sample.small, Some(3));
-        assert_eq!(serde_json::to_value(&sample).unwrap(), json!({"count": 17, "small": 3, "cost": 5}));
+        assert_eq!(
+            serde_json::to_value(&sample).unwrap(),
+            json!({"count": 17, "small": 3, "cost": 5})
+        );
     }
 
     #[test]
     fn fractions_negatives_and_overflow_are_not_integers() {
-        for bad in [json!(1.5), json!(-1), json!(-1.0), json!("1"), json!(null), json!(1e300)] {
-            let result: Result<Sample, _> = serde_json::from_value(json!({"count": bad, "cost": 0}));
+        for bad in [
+            json!(1.5),
+            json!(-1),
+            json!(-1.0),
+            json!("1"),
+            json!(null),
+            json!(1e300),
+        ] {
+            let result: Result<Sample, _> =
+                serde_json::from_value(json!({"count": bad, "cost": 0}));
             assert!(result.is_err(), "{bad} was accepted as an integer");
         }
-        let result: Result<Sample, _> = serde_json::from_value(json!({"count": 1, "small": 4294967296u64, "cost": 0}));
+        let result: Result<Sample, _> =
+            serde_json::from_value(json!({"count": 1, "small": 4294967296u64, "cost": 0}));
         assert!(result.is_err());
     }
 
     #[test]
     fn numbers_keep_their_fraction_only_when_they_have_one() {
-        let sample = Sample { count: 1, small: None, cost: 0.0088, limit: Some(5.0), slot: None };
-        assert_eq!(serde_json::to_string(&sample).unwrap(), r#"{"count":1,"cost":0.0088,"limit":5}"#);
-        let sample = Sample { count: 1, small: None, cost: -2.0, limit: Some(1e300), slot: None };
+        let sample = Sample {
+            count: 1,
+            small: None,
+            cost: 0.0088,
+            limit: Some(5.0),
+            slot: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&sample).unwrap(),
+            r#"{"count":1,"cost":0.0088,"limit":5}"#
+        );
+        let sample = Sample {
+            count: 1,
+            small: None,
+            cost: -2.0,
+            limit: Some(1e300),
+            slot: None,
+        };
         let value = serde_json::to_value(&sample).unwrap();
         assert_eq!(value["cost"], json!(-2));
         assert!(value["cost"].is_i64());
@@ -224,15 +268,22 @@ mod tests {
     fn null_in_a_slot_is_a_value() {
         let absent: Sample = serde_json::from_value(json!({"count": 1, "cost": 0})).unwrap();
         assert_eq!(absent.slot, None);
-        let null: Sample = serde_json::from_value(json!({"count": 1, "cost": 0, "slot": null})).unwrap();
+        let null: Sample =
+            serde_json::from_value(json!({"count": 1, "cost": 0, "slot": null})).unwrap();
         assert_eq!(null.slot, Some(Value::Null));
-        assert_eq!(serde_json::to_value(&null).unwrap(), json!({"count": 1, "cost": 0, "slot": null}));
+        assert_eq!(
+            serde_json::to_value(&null).unwrap(),
+            json!({"count": 1, "cost": 0, "slot": null})
+        );
     }
 
     #[test]
     fn string_constants_accept_only_their_value() {
         assert_eq!(serde_json::to_value(Fixed).unwrap(), json!("fixed"));
-        assert_eq!(serde_json::from_value::<Fixed>(json!("fixed")).unwrap(), Fixed);
+        assert_eq!(
+            serde_json::from_value::<Fixed>(json!("fixed")).unwrap(),
+            Fixed
+        );
         assert!(serde_json::from_value::<Fixed>(json!("other")).is_err());
         assert!(serde_json::from_value::<Fixed>(json!(1)).is_err());
         assert_eq!(Fixed::VALUE, "fixed");

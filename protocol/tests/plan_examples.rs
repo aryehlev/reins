@@ -12,7 +12,9 @@ use reins_protocol::codec::{self, MessageClass, Receiver};
 use reins_protocol::controller::{Action, ControllerEvent, DecideReply, DecideRequest};
 use reins_protocol::events::{AnyEvent, ApprovalRequested, Event};
 use reins_protocol::schema::Definition;
-use reins_protocol::{parse_decide_reply, parse_decide_request, parse_decide_response, parse_event, Response};
+use reins_protocol::{
+    parse_decide_reply, parse_decide_request, parse_decide_response, parse_event, Response,
+};
 use serde_json::{json, Value};
 
 /// Plan, section 2: the event the SDK emits when a policy defers a workspace edit.
@@ -43,8 +45,12 @@ fn the_approval_event_is_a_valid_typed_event() {
         .expect("the events schema defines ApprovalRequested")
         .validate(&example)
         .expect("the plan's approval event validates as ApprovalRequested");
-    Definition::EVENT.validate(&example).expect("the plan's approval event validates as Event");
-    Definition::ANY_EVENT.validate(&example).expect("the plan's approval event validates as AnyEvent");
+    Definition::EVENT
+        .validate(&example)
+        .expect("the plan's approval event validates as Event");
+    Definition::ANY_EVENT
+        .validate(&example)
+        .expect("the plan's approval event validates as AnyEvent");
 
     let event: ApprovalRequested = serde_json::from_str(APPROVAL_REQUESTED).unwrap();
     assert_eq!(event.run, "run_42");
@@ -82,10 +88,16 @@ fn the_approval_event_is_a_valid_typed_event() {
 #[test]
 fn the_decide_request_is_a_valid_typed_request() {
     let example = value(DECIDE_REQUEST);
-    Definition::DECIDE_REQUEST.validate(&example).expect("the plan's request validates");
+    Definition::DECIDE_REQUEST
+        .validate(&example)
+        .expect("the plan's request validates");
     // It uses nothing beyond the base capabilities.
-    Definition::DECIDE_REQUEST_BASE.validate(&example).expect("the plan's request fits the base profile");
-    CapabilitySet::base().check_decide_request_value(&example).unwrap();
+    Definition::DECIDE_REQUEST_BASE
+        .validate(&example)
+        .expect("the plan's request fits the base profile");
+    CapabilitySet::base()
+        .check_decide_request_value(&example)
+        .unwrap();
 
     let request = parse_decide_request(DECIDE_REQUEST).unwrap();
     assert_eq!(request.id, "one-pass/0");
@@ -93,19 +105,29 @@ fn the_decide_request_is_a_valid_typed_request() {
     // The plan's line omits `op`, which a decide request may do when it has `event`.
     assert_eq!(request.op, None);
     assert_eq!(request.controller, None);
-    assert_eq!(request.input, json!({"task": "Return an empty string if the input is empty."}));
+    assert_eq!(
+        request.input,
+        json!({"task": "Return an empty string if the input is empty."})
+    );
     assert!(request.state.is_empty());
     assert_eq!(request.event, ControllerEvent::Start);
     assert_eq!(request.signals, None);
     assert_eq!(request.budget, None);
-    CapabilitySet::base().check_decide_request(&request).unwrap();
+    CapabilitySet::base()
+        .check_decide_request(&request)
+        .unwrap();
     assert_eq!(serde_json::to_value(&request).unwrap(), example);
     // Member for member in the plan's order, so the text itself is reproduced.
     assert_eq!(serde_json::to_string(&request).unwrap(), DECIDE_REQUEST);
-    assert_eq!(serde_json::from_str::<DecideRequest>(DECIDE_REQUEST).unwrap(), request);
+    assert_eq!(
+        serde_json::from_str::<DecideRequest>(DECIDE_REQUEST).unwrap(),
+        request
+    );
 
     // A worker classifies the line as a request with the operation `decide`.
-    let frame = codec::decode(DECIDE_REQUEST.as_bytes(), Receiver::Worker).unwrap().unwrap();
+    let frame = codec::decode(DECIDE_REQUEST.as_bytes(), Receiver::Worker)
+        .unwrap()
+        .unwrap();
     assert_eq!(frame.class(), MessageClass::Request);
     assert_eq!(frame.op(), Some("decide"));
     assert_eq!(frame.id().unwrap(), "one-pass/0");
@@ -117,27 +139,47 @@ fn the_decide_request_is_a_valid_typed_request() {
 #[test]
 fn the_decide_reply_is_a_valid_typed_reply() {
     let example = value(DECIDE_REPLY);
-    Definition::DECIDE_REPLY.validate(&example).expect("the plan's reply validates");
-    Definition::DECIDE_REPLY_BASE.validate(&example).expect("the plan's reply fits the base profile");
-    CapabilitySet::base().check_decide_reply_value(&example).unwrap();
+    Definition::DECIDE_REPLY
+        .validate(&example)
+        .expect("the plan's reply validates");
+    Definition::DECIDE_REPLY_BASE
+        .validate(&example)
+        .expect("the plan's reply fits the base profile");
+    CapabilitySet::base()
+        .check_decide_reply_value(&example)
+        .unwrap();
 
     let reply = parse_decide_reply(DECIDE_REPLY).unwrap();
     assert_eq!(reply.id, "one-pass/0");
     assert_eq!(Value::Object(reply.state.clone()), json!({"attempt": 1}));
     let Action::Model { name, args } = &reply.action else {
-        panic!("the plan's reply proposes a model action, not {:?}", reply.action);
+        panic!(
+            "the plan's reply proposes a model action, not {:?}",
+            reply.action
+        );
     };
     assert_eq!(name, "coder");
-    assert_eq!(Value::Object(args.clone()), json!({"task": "Return an empty string if the input is empty."}));
+    assert_eq!(
+        Value::Object(args.clone()),
+        json!({"task": "Return an empty string if the input is empty."})
+    );
     assert_eq!(reply.emit, None);
     CapabilitySet::base().check_decide_reply(&reply).unwrap();
     assert_eq!(serde_json::to_value(&reply).unwrap(), example);
     assert_eq!(serde_json::to_string(&reply).unwrap(), DECIDE_REPLY);
-    assert_eq!(serde_json::from_str::<DecideReply>(DECIDE_REPLY).unwrap(), reply);
-    assert_eq!(parse_decide_response(DECIDE_REPLY).unwrap(), Response::Ok(reply.clone()));
+    assert_eq!(
+        serde_json::from_str::<DecideReply>(DECIDE_REPLY).unwrap(),
+        reply
+    );
+    assert_eq!(
+        parse_decide_response(DECIDE_REPLY).unwrap(),
+        Response::Ok(reply.clone())
+    );
 
     // The runtime classifies the line as a reply; a worker, which receives no replies, refuses it.
-    let frame = codec::decode(DECIDE_REPLY.as_bytes(), Receiver::RuntimeFromWorker).unwrap().unwrap();
+    let frame = codec::decode(DECIDE_REPLY.as_bytes(), Receiver::RuntimeFromWorker)
+        .unwrap()
+        .unwrap();
     assert_eq!(frame.class(), MessageClass::Reply);
     assert_eq!(frame.op(), None);
     assert_eq!(frame.id().unwrap(), "one-pass/0");
@@ -150,7 +192,11 @@ fn the_decide_reply_is_a_valid_typed_reply() {
     let request = parse_decide_request(DECIDE_REQUEST).unwrap();
     let mut state = request.state;
     state.insert("attempt".to_owned(), json!(1));
-    let built = DecideReply::new(request.id, state, Action::model("coder".parse().unwrap(), args.clone()));
+    let built = DecideReply::new(
+        request.id,
+        state,
+        Action::model("coder".parse().unwrap(), args.clone()),
+    );
     assert_eq!(built, reply);
     assert_eq!(codec::encode(&built).unwrap(), format!("{DECIDE_REPLY}\n"));
 }
@@ -161,7 +207,10 @@ fn the_request_and_the_reply_belong_together() {
     let reply = parse_decide_reply(DECIDE_REPLY).unwrap();
     assert_eq!(request.id, reply.id);
     // The reply hands the task on to the model unchanged.
-    assert_eq!(Some(&Value::Object(reply.action_args().clone())), Some(&request.input));
+    assert_eq!(
+        Some(&Value::Object(reply.action_args().clone())),
+        Some(&request.input)
+    );
 }
 
 /// The specification stores the same three examples as fixtures, "byte for byte followed by one
@@ -169,16 +218,28 @@ fn the_request_and_the_reply_belong_together() {
 #[test]
 fn the_pinned_fixtures_hold_the_plan_text() {
     let pinned = [
-        ("fixtures/valid/events/ApprovalRequested/plan-example.json", APPROVAL_REQUESTED),
-        ("fixtures/valid/controller/DecideRequest/plan-one-pass-0.json", DECIDE_REQUEST),
-        ("fixtures/valid/controller/DecideReply/plan-one-pass-0.json", DECIDE_REPLY),
+        (
+            "fixtures/valid/events/ApprovalRequested/plan-example.json",
+            APPROVAL_REQUESTED,
+        ),
+        (
+            "fixtures/valid/controller/DecideRequest/plan-one-pass-0.json",
+            DECIDE_REQUEST,
+        ),
+        (
+            "fixtures/valid/controller/DecideReply/plan-one-pass-0.json",
+            DECIDE_REPLY,
+        ),
     ];
     let manifest = common::manifest();
     for (path, text) in pinned {
         assert_eq!(common::read_text(path), format!("{text}\n"), "{path}");
         let entry = &manifest["fixtures"][path];
         assert_eq!(entry["expected"], json!("valid"), "{path}");
-        assert!(entry["sha256"].is_string(), "{path} is pinned by digest in the manifest");
+        assert!(
+            entry["sha256"].is_string(),
+            "{path} is pinned by digest in the manifest"
+        );
     }
     // The first two lines of the recorded one-pass exchange are the plan's request and reply.
     let exchange = common::read_text("fixtures/exchanges/one-pass.jsonl");
