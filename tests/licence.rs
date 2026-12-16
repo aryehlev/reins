@@ -31,6 +31,10 @@ fn every_package_carries_the_root_licence() {
     for package in PACKAGES {
         let copy = root.join(package).join("LICENSE");
         let bytes = fs::read(&copy).unwrap_or_else(|err| panic!("{}: {err}", copy.display()));
-        assert!(bytes == licence, "{} differs from the root LICENSE", copy.display());
+        assert!(
+            bytes == licence,
+            "{} differs from the root LICENSE",
+            copy.display()
+        );
     }
 }
