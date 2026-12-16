@@ -33,6 +33,8 @@ import {
   value,
 } from "../src/index.ts";
 import { ALL_CAPABILITIES } from "../src/types.ts";
+import { fireAt, timeoutSignal } from "../src/internal/timer.ts";
+import { setTimeout as sleepFor } from "node:timers/promises";
 import { attachFake, connect, deferred, noRuntime, sleep, step, tempDir } from "./helpers.ts";
 
 const skip = noRuntime;
@@ -401,6 +403,58 @@ describe("served handlers that misbehave", () => {
     assert.equal((twice[0]!["error"] as { code: string }).code, "deadline_exceeded");
     assert.ok(logged.some((message) => message.includes("second request")), logged.join("\n"));
     assert.equal(lateCalls, 1);
+  });
+
+  test("deadlines beyond the longest timer are kept", async (t) => {
+    // setTimeout runs a delay over 2^31-1 ms after 1 ms; a deadline that far away (deadline_ms goes
+    // up to 2^53-1) must not abort the handler at once.
+    const waits = tool({ name: "waits", description: "Waits 150 ms, honouring its signal." }, async (call) => {
+      await sleepFor(150, undefined, { signal: call.signal });
+      return { value: { ok: true } };
+    });
+    const { fake } = await attachFake(t, { tools: [waits] });
+    const deadlines: Record<string, number> = { d31: 2 ** 31, d32: 2 ** 32, d33: 3_000_000_000, max: Number.MAX_SAFE_INTEGER, short: 40 };
+    for (const [id, deadlineMs] of Object.entries(deadlines)) {
+      fake.send({ v: 1, op: "invoke", id, run: "run_1", capability: "tool:waits", effect: `run_1/${id}`, args: {}, deadline_ms: deadlineMs });
+    }
+    for (const id of ["d31", "d32", "d33", "max"]) {
+      const reply = await fake.await((message) => message["id"] === id && ("error" in message || "value" in message));
+      assert.deepEqual(reply["value"], { ok: true }, `${id}: ${JSON.stringify(reply)}`);
+    }
+    // A handler that passes its signal on rejects with an AbortError when its deadline passes:
+    // that is still deadline_exceeded, not cancelled.
+    const short = await fake.await((message) => message["id"] === "short" && ("error" in message || "value" in message));
+    assert.equal((short["error"] as { code: string }).code, "deadline_exceeded", JSON.stringify(short));
+  });
+
+  test("chained timers fire at their time, not at the limit of one timer", async () => {
+    const began = Date.now();
+    let fired = 0;
+    await new Promise<void>((resolve) =>
+      fireAt(
+        began + 120,
+        () => {
+          fired = Date.now() - began;
+          resolve();
+        },
+        { limit: 25, keepAlive: true },
+      ),
+    );
+    assert.ok(fired >= 115, `fired after ${fired} ms`);
+    const cancelled = { value: false };
+    const cancel = fireAt(Date.now() + 60, () => (cancelled.value = true), { limit: 20, keepAlive: true });
+    await sleep(30);
+    cancel();
+    await sleep(80);
+    assert.equal(cancelled.value, false);
+    const far = timeoutSignal(2 ** 31);
+    const farthest = timeoutSignal(Number.MAX_SAFE_INTEGER);
+    const near = timeoutSignal(30, 10);
+    await sleep(80);
+    assert.equal(far.aborted, false);
+    assert.equal(farthest.aborted, false);
+    assert.equal(near.aborted, true);
+    assert.equal((near.reason as DOMException).name, "TimeoutError");
   });
 
   test("decide requests that do not validate are refused", async (t) => {

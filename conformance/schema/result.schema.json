@@ -49,6 +49,11 @@
           "name": {
             "$ref": "#/$defs/ScenarioName"
           },
+          "digest": {
+            "description": "The SHA-256 of the scenario file the runner ran, with every CR LF turned into LF, in lowercase hex. matrix.py marks a result whose digest is not that of the scenario file as stale.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "outcome": {
             "enum": [
               "passed",
@@ -65,6 +70,7 @@
         },
         "required": [
           "name",
+          "digest",
           "outcome"
         ],
         "additionalProperties": false

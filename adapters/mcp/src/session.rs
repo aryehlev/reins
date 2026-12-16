@@ -21,6 +21,11 @@ use crate::{LEGACY_VERSIONS, PROTOCOL_VERSION};
 
 /// The most pages of `tools/list` that are read.
 const MAX_PAGES: usize = 1000;
+/// The most tools a server may list; a server that lists more does not start.
+pub(crate) const MAX_TOOLS: usize = 1024;
+/// The most bytes the tools of a listing may take, serialized, over all its pages; a server whose
+/// listing is larger does not start.
+pub(crate) const MAX_LISTING_BYTES: usize = 16 * 1024 * 1024;
 
 /// The era of a server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,6 +237,8 @@ fn modern_refusal(label: &str, error: &RpcError) -> String {
 }
 
 async fn initialize(connection: &Connection, label: &str) -> Result<Session, String> {
+    // A legacy server may ping the client once it received `initialize`.
+    connection.answer_requests();
     let params = json!({
         "protocolVersion": LEGACY_VERSIONS[0],
         "capabilities": {},
@@ -290,8 +297,26 @@ async fn initialize(connection: &Connection, label: &str) -> Result<Session, Str
     })
 }
 
-/// Every tool the server lists, as the server describes them. Empty when the server does not
-/// offer tools.
+/// The length of `value` serialized, without building the text.
+fn serialized_len(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing a `Value` to a writer that never fails cannot fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// Every tool the server lists, as the server describes them (at most [`MAX_TOOLS`] of at most
+/// [`MAX_LISTING_BYTES`] in all). Empty when the server does not offer tools.
 pub(crate) async fn list_tools(
     connection: &Connection,
     session: &Session,
@@ -301,6 +326,7 @@ pub(crate) async fn list_tools(
         return Ok(Vec::new());
     }
     let mut tools = Vec::new();
+    let mut bytes = 0usize;
     let mut cursors: Vec<String> = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -338,7 +364,22 @@ pub(crate) async fn list_tools(
             }
         }
         match result.remove("tools") {
-            Some(Value::Array(page)) => tools.extend(page),
+            Some(Value::Array(page)) => {
+                if tools.len() + page.len() > MAX_TOOLS {
+                    return Err(format!(
+                        "{label} lists more than {MAX_TOOLS} tools, which is more than this client accepts"
+                    ));
+                }
+                for tool in &page {
+                    bytes += serialized_len(tool);
+                    if bytes > MAX_LISTING_BYTES {
+                        return Err(format!(
+                            "{label} lists tools of more than {MAX_LISTING_BYTES} bytes in all, which is more than this client accepts"
+                        ));
+                    }
+                }
+                tools.extend(page);
+            }
             _ => return Err(malformed("tools is not an array")),
         }
         match result.remove("nextCursor") {

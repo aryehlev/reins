@@ -172,12 +172,12 @@ func build(controller string, repair bool, opts []Option) *settings {
 	s := &settings{members: map[string]any{}}
 	for _, opt := range opts {
 		if opt.apply == nil {
-			s.err = fmt.Errorf("coding: a zero Option given to %s", controller)
+			s.err = refused("coding: a zero Option given to %s", controller)
 			continue
 		}
 		if (repair && !opt.repair) || (!repair && !opt.review) {
 			if s.err == nil {
-				s.err = fmt.Errorf("coding: %s is not an option of %s", opt.member, controller)
+				s.err = refused("coding: %s is not an option of %s", opt.member, controller)
 			}
 			continue
 		}
@@ -297,7 +297,7 @@ func usesKnownTools(members map[string]any, checks []check, known map[string]boo
 	}
 	for _, name := range used {
 		if !known[name] {
-			return fmt.Errorf("coding: the loop uses the tool %s, which the agent configuration does not have", name)
+			return refused("coding: the loop uses the tool %s, which the agent configuration does not have", name)
 		}
 	}
 	return nil
@@ -373,4 +373,10 @@ func RepoContext(opts ...RepoOption) *reins.ContextSettings {
 	}
 	settings.Options = map[string]any{"repo_context": members}
 	return settings
+}
+
+// refused is how a loop refuses its options or the agent's configuration: a *reins.Error with
+// validation_failed, as the agent's own composition errors are.
+func refused(format string, args ...any) *reins.Error {
+	return &reins.Error{Code: reins.CodeValidationFailed, Message: fmt.Sprintf(format, args...)}
 }

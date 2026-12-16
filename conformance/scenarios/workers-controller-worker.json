@@ -1,0 +1,19 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-controller-worker",
+  "category": "workers",
+  "title": "A TypeScript controller worker drives a run whose tools are a Python tool worker and the built-in tools",
+  "description": "The run's controller is count_file, a script served by a controller worker written with the TypeScript worker SDK (bindings/typescript/test/workers/mixed-controller-worker.ts); it reads a file with the built-in workspace.read, counts it with text.stats from a tool worker written with the Python worker SDK, writes the counts next to it with workspace.write and emits a custom event. The host only starts the run and reads it. The runner substitutes {repo}, {python} and {node} as in workers-tool-workers.",
+  "spec": ["9", "6.1", "6.4", "7.1", "7.3"],
+  "capabilities": ["tool", "finish", "emit"],
+  "worker_packages": ["typescript", "python"],
+  "transport": "runtime",
+  "files": {"src/notes.txt": "remember the milk\nand the bread\n"},
+  "steps": [
+    {"op": "start", "run": "count", "task": {"input": {"path": "notes.txt"}, "workspace": {"kind": "local", "root": "{tmp}/src", "grants": ["fs.read", "fs.write"]}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "tsc", "name": "count_file"}, "tools": ["workspace.read", "workspace.write", "text.stats"], "grants": ["fs.read", "fs.write"], "policy": {"default": "allow"}, "workers": {"tsc": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/mixed-controller-worker.ts"]}, "pyw": {"command": ["{python}", "{repo}/bindings/python/tests/workers/text_tool_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}}}},
+    {"op": "await", "run": "count", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"path": "notes.txt.stats", "lines": 2, "words": 6, "served_by": "python"}}},
+    {"op": "await", "run": "count", "event": {"type": "custom", "name": "x_mixed.counted", "data": {"$exact": {"path": "notes.txt", "served_by": "python"}}}},
+    {"op": "files", "expect": {"src/notes.txt.stats": "2 6\n", "src/notes.txt": "remember the milk\nand the bread\n"}}
+  ]
+}

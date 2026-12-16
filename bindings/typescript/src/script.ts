@@ -2,7 +2,7 @@
 // journal format of the Rust reference implementation (reins_core::script) and the Go binding:
 // a state written by any of them can be continued by the others.
 
-import { type ErrorObject, ReinsError, errorFor } from "./errors.ts";
+import { type ErrorObject, ReinsError, describeThrown, errorFor } from "./errors.ts";
 import {
   EncodeError,
   type JsonValue,
@@ -28,7 +28,8 @@ export const DEFAULT_JOURNAL_LIMIT = 1 << 20;
 
 /**
  * The protocol capabilities a script controller uses, the same as the Rust and Go script
- * controllers': not signal (a signal's arrival is not part of the journal), verify or budget.
+ * controllers': not signal (a signal's arrival is not part of the journal), verify, budget or
+ * children.
  */
 export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
   "model",
@@ -292,6 +293,42 @@ function entryValue(entry: Tree): Tree {
   return present ? value! : null;
 }
 
+/**
+ * The promise of a ctx action. Like a Rust future and a Python awaitable, it does nothing until it
+ * is first awaited (or then, catch or finally is called on it): only then does the action take
+ * its step of the journal. A script that creates two actions and awaits the second first thus
+ * asks for the second first, as in Rust and Python; an action that is never awaited is never
+ * asked for. (A Go script's calls block, so there a call is its await.)
+ */
+class LazyStep<T> extends Promise<T> {
+  #perform: (() => Promise<T>) | undefined;
+  readonly #settle: (value: T | PromiseLike<T>) => void;
+
+  constructor(perform: () => Promise<T>) {
+    let settle!: (value: T | PromiseLike<T>) => void;
+    super((resolve) => {
+      settle = resolve;
+    });
+    this.#settle = settle;
+    this.#perform = perform;
+  }
+
+  override then<A = T, B = never>(
+    onFulfilled?: ((value: T) => A | PromiseLike<A>) | null,
+    onRejected?: ((reason: unknown) => B | PromiseLike<B>) | null,
+  ): Promise<A | B> {
+    const perform = this.#perform;
+    if (perform !== undefined) {
+      this.#perform = undefined;
+      this.#settle(perform());
+    }
+    return super.then(onFulfilled, onRejected);
+  }
+}
+// Promises derived from a step (by then, catch and finally) are plain promises: they never
+// construct a LazyStep, whose constructor takes a step, not an executor.
+Object.defineProperty(LazyStep, Symbol.species, { get: () => Promise });
+
 /** A promise that never settles: the script is suspended at the call that returned it. */
 function suspended<T>(): Promise<T> {
   return new Promise<T>(() => {});
@@ -332,9 +369,14 @@ export class ScriptContext {
 
   /**
    * The journaled outcome of the next action, or suspension at it. The cursor moves when the
-   * call is made, not when its promise is awaited, as in the Rust and Go controllers.
+   * action's promise is first awaited, not when the call is made, as in the Rust and Python
+   * controllers (see LazyStep).
    */
   #perform<T>(request: Request, outcome: (entry: Tree) => T): Promise<T> {
+    return new LazyStep(() => this.#performNow(request, outcome));
+  }
+
+  #performNow<T>(request: Request, outcome: (entry: Tree) => T): Promise<T> {
     const replay = this.#replay;
     if (replay.stopped) return suspended();
     if (replay.cursor < replay.journal.length) {
@@ -715,7 +757,7 @@ export class ScriptController implements Controller {
     const outcome = settled;
     if (outcome !== undefined && "error" in outcome && !(outcome.error instanceof ReinsError)) {
       const error = outcome.error;
-      const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      const text = error instanceof Error ? `${error.name}: ${error.message}` : error === undefined || error === null ? String(error) : describeThrown(error);
       throw internal(`the script threw ${text}`);
     }
     let action: Action;

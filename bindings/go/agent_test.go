@@ -167,6 +167,10 @@ func TestCompositionErrors(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got %v, want an error with %q", err, tc.want)
 			}
+			// Composition errors are validation_failed in every binding.
+			if !reins.IsCode(err, reins.CodeValidationFailed) {
+				t.Fatalf("%v is not validation_failed", err)
+			}
 		})
 	}
 	// The same host tool given twice is one tool.
@@ -194,12 +198,13 @@ func TestAnAgentRejectsAStoreForAGivenClient(t *testing.T) {
 		Store:  reins.MemoryStore(),
 		Loop:   reins.BuiltinLoop("one-pass", nil),
 	})
-	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil || !strings.Contains(err.Error(), "Config.Store") {
+	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil || !strings.Contains(err.Error(), "Config.Store") ||
+		!reins.IsCode(err, reins.CodeValidationFailed) {
 		t.Fatalf("got %v", err)
 	}
 	agent = reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
 	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil ||
-		!strings.Contains(err.Error(), "controller finisher") {
+		!strings.Contains(err.Error(), "controller finisher") || !reins.IsCode(err, reins.CodeValidationFailed) {
 		t.Fatalf("got %v", err)
 	}
 	if err := agent.Close(); err != nil {

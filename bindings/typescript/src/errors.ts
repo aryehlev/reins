@@ -181,18 +181,43 @@ export class ClosedError extends Error {
  * TimeoutError deadline_exceeded, and anything else the fallback code with its message.
  */
 export function errorFor(error: unknown, fallback: string, what = "the handler"): ReinsError {
-  if (error instanceof ReinsError && error.code !== "") {
-    if (isRegisteredCode(error.code) || isApplicationCode(error.code)) return error;
-    return new ReinsError(
-      fallback,
-      `${error.message} (the code ${JSON.stringify(error.code)} is neither in the registry nor an application code)`,
-      { ...(error.retryable === undefined ? {} : { retryable: error.retryable }), ...(error.data === undefined ? {} : { data: error.data }) },
-    );
+  try {
+    if (error instanceof ReinsError && error.code !== "") {
+      if (isRegisteredCode(error.code) || isApplicationCode(error.code)) return error;
+      return new ReinsError(
+        fallback,
+        `${error.message} (the code ${JSON.stringify(error.code)} is neither in the registry nor an application code)`,
+        { ...(error.retryable === undefined ? {} : { retryable: error.retryable }), ...(error.data === undefined ? {} : { data: error.data }) },
+      );
+    }
+    if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
+      if (error.name === "TimeoutError") return new ReinsError("deadline_exceeded", describeThrown(error) || `${what} passed its deadline`);
+      return new ReinsError("cancelled", describeThrown(error) || `${what} was cancelled`);
+    }
+  } catch {
+    // A value whose prototype chain or members throw when read (a hostile Proxy) is described below.
   }
-  if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {
-    if (error.name === "TimeoutError") return new ReinsError("deadline_exceeded", error.message || `${what} passed its deadline`);
-    return new ReinsError("cancelled", error.message || `${what} was cancelled`);
-  }
-  const message = error instanceof Error ? error.message : error === undefined || error === null ? "" : String(error);
+  const message = describeThrown(error);
   return new ReinsError(fallback, message === "" ? `${what} failed` : message);
 }
+
+/**
+ * A text for any thrown value: the message of an Error, String(value) otherwise ("" for undefined
+ * and null), and a description of the value when even that throws (an object without a prototype,
+ * a toString that throws), so that reporting a failure never fails itself.
+ */
+export function describeThrown(value: unknown): string {
+  try {
+    if (value instanceof Error) return String(value.message);
+    return value === undefined || value === null ? "" : String(value);
+  } catch {
+    let kind = typeof value as string;
+    try {
+      kind = Object.prototype.toString.call(value).slice(8, -1);
+    } catch {
+      // the kind stays the typeof
+    }
+    return `a thrown ${kind} that cannot be converted to a string`;
+  }
+}
+

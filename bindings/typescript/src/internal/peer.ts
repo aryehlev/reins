@@ -4,7 +4,7 @@
 
 import type { Readable } from "node:stream";
 
-import { type ErrorObject, ReinsError, errorFor } from "../errors.ts";
+import { type ErrorObject, ReinsError, describeThrown, errorFor } from "../errors.ts";
 import {
   JsonNumber,
   MAX_LINE,
@@ -34,6 +34,7 @@ import {
 } from "../served.ts";
 import { ALL_CAPABILITIES, PROTOCOL_VERSION } from "../types.ts";
 import { SchemaError, def, validator } from "./schema.ts";
+import { fireAt } from "./timer.ts";
 
 /** The protocol range this binding speaks. */
 export const SUPPORTED = { min: PROTOCOL_VERSION, max: PROTOCOL_VERSION };
@@ -121,9 +122,9 @@ function concat(pieces: Uint8Array[], size: number): Uint8Array {
 /** Resolves true when the promise settles within ms, false otherwise. */
 export function within(promise: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(false), Math.max(0, ms));
+    const cancel = fireAt(Date.now() + Math.max(0, ms), () => resolve(false), { keepAlive: true });
     const settled = () => {
-      clearTimeout(timer);
+      cancel();
       resolve(true);
     };
     promise.then(settled, settled);
@@ -134,7 +135,17 @@ export function versionOK(v: Tree | undefined): boolean {
   return v instanceof JsonNumber && v.text === "1";
 }
 
-export function unsupportedVersion(v: Tree | undefined): ReinsError {
+/**
+ * The error for a message whose v is not 1 (section 2.7, step 3): another integer is
+ * unsupported_version; a missing v, or one that is not an integer, is invalid_message at /v (a
+ * missing member or one of the wrong type, as the runtime reports it).
+ */
+export function versionError(v: Tree | undefined): ReinsError {
+  if (!(v instanceof JsonNumber) || !/^-?[0-9]+$/.test(v.text)) {
+    return new ReinsError("invalid_message", `the member \`v\` is ${v === undefined ? "missing" : "not an integer"}`, {
+      data: { path: "/v" },
+    });
+  }
   return new ReinsError("unsupported_version", `protocol version ${stringify(v ?? null)} is not supported`, {
     data: { received: v ?? null, supported: SUPPORTED },
   });
@@ -249,7 +260,7 @@ export class Responder {
    */
   request(message: TreeObject, id: string, op: string, hasOp: boolean, surrogate: string | undefined): void {
     if (!versionOK(message["v"])) {
-      this.sendError(id, unsupportedVersion(message["v"]));
+      this.sendError(id, versionError(message["v"]));
       return;
     }
     const kind = hasOp ? op : "decide";
@@ -327,7 +338,7 @@ export class Responder {
     const served = controller;
     this.serve(id, undefined, "internal", "the controller", async (signal) => {
       const call = decideCall(message, signal);
-      return decisionReply(id, await served.decide(call));
+      return checked(decisionReply(id, await served.decide(call)), "controller.schema.json", "DecideReply", "internal", "the decision");
     });
   }
 
@@ -359,21 +370,25 @@ export class Responder {
             deadline,
             signal,
           };
-          const result = (await served.invoke(call, progress)) ?? {};
+          const result: unknown = (await served.invoke(call, progress)) ?? {};
+          if (typeof result !== "object" || result === null || Array.isArray(result)) {
+            throw new ReinsError("tool_failed", `the tool returned ${describeResult(result)}, not a ToolResult ({value, evidence})`);
+          }
+          const { value, evidence } = result as { value?: unknown; evidence?: unknown };
           const reply = replyHead(id);
           try {
-            reply["value"] = toTree(result.value);
+            reply["value"] = toTree(value);
           } catch (error) {
-            throw new ReinsError("tool_failed", `the value of the tool cannot be encoded: ${(error as Error).message}`);
+            throw new ReinsError("tool_failed", `the value of the tool cannot be encoded: ${describeThrown(error)}`);
           }
-          if (result.evidence !== undefined && result.evidence.length > 0) {
+          if (evidence !== undefined && !(Array.isArray(evidence) && evidence.length === 0)) {
             try {
-              reply["evidence"] = toTree(result.evidence);
+              reply["evidence"] = toTree(evidence);
             } catch (error) {
-              throw new ReinsError("tool_failed", `the evidence of the tool cannot be encoded: ${(error as Error).message}`);
+              throw new ReinsError("tool_failed", `the evidence of the tool cannot be encoded: ${describeThrown(error)}`);
             }
           }
-          return reply;
+          return checked(reply, "adapter.schema.json", "InvokeReply", "tool_failed", "the result of the tool");
         });
         return;
       }
@@ -441,14 +456,11 @@ export class Responder {
     const abort = new AbortController();
     const request: InboundRequest = { id, abort, finished: false };
     this.inbound.set(id, request);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (deadline !== undefined) {
-      timer = setTimeout(
-        () => abort.abort(new DOMException(`${what} passed the deadline of its request`, "TimeoutError")),
-        Math.max(0, deadline - Date.now()),
-      );
-      timer.unref?.();
-    }
+    // A deadline can be up to 2^53-1 ms away; fireAt chains timers past what setTimeout honours.
+    const disarm =
+      deadline === undefined
+        ? undefined
+        : fireAt(deadline, () => abort.abort(new DOMException(`${what} passed the deadline of its request`, "TimeoutError")));
     const progress = (delta: unknown) => {
       if (request.finished || this.link.closed()) return;
       let line: string;
@@ -470,8 +482,19 @@ export class Responder {
         failed = true;
         failure = error;
       }
-      if (timer !== undefined) clearTimeout(timer);
-      this.respond(request, what, payload, failed, failure, fallback);
+      disarm?.();
+      try {
+        this.respond(request, what, payload, failed, failure, fallback);
+      } catch (error) {
+        // respond guards every step it knows can fail; this keeps anything else from becoming an
+        // unhandled rejection, which would end the process, and still answers the request.
+        this.link.log(`reins: answering the request ${JSON.stringify(id)} of ${what} failed: ${stackOf(error)}`);
+        if (!request.finished) {
+          request.finished = true;
+          if (this.inbound.get(id) === request) this.inbound.delete(id);
+          if (!this.link.closed()) this.sendError(id, new ReinsError(fallback, `${what} failed and its reply cannot be sent`));
+        }
+      }
     })();
     this.handlers.add(running);
     void running.finally(() => this.handlers.delete(running));
@@ -496,9 +519,13 @@ export class Responder {
       }
     }
     if (hasError) {
-      const aborted = request.abort.signal.aborted && error === request.abort.signal.reason;
+      const reason: unknown = request.abort.signal.aborted ? request.abort.signal.reason : undefined;
+      // A handler that passes its signal on (timers/promises, fetch) rejects with an AbortError
+      // when the deadline aborts it; that is still the deadline, not a cancel.
+      if (reason instanceof DOMException && reason.name === "TimeoutError" && isAbortError(error)) error = reason;
+      const aborted = request.abort.signal.aborted && error === reason;
       if (!(error instanceof ReinsError) && !request.finished && !aborted) {
-        this.link.log(`reins: ${what} failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+        this.link.log(`reins: ${what} failed: ${stackOf(error)}`);
       }
       const reported = errorFor(error, fallback, what);
       try {
@@ -523,6 +550,44 @@ export class Responder {
     if (this.link.closed()) return;
     this.link.write(line!);
   }
+}
+
+/**
+ * The reply when it validates against the schema's definition, so that a handler's mistake (evidence
+ * that is not a list of evidence objects, an action member of the wrong type) becomes one error
+ * reply with the path of the problem instead of a line the runtime rejects.
+ */
+function checked(reply: TreeObject, schema: string, definition: string, code: string, what: string): TreeObject {
+  const problem = validator().validate(def(schema, definition), reply);
+  if (problem === undefined) return reply;
+  throw new ReinsError(code, `${what} is not valid: ${problem.message}`, { data: { path: problem.path } });
+}
+
+/** Whether a thrown value is an AbortError; never throws. */
+function isAbortError(value: unknown): boolean {
+  try {
+    return value instanceof Error && value.name === "AbortError";
+  } catch {
+    return false;
+  }
+}
+
+/** Names what a tool returned instead of a ToolResult. */
+function describeResult(value: unknown): string {
+  if (Array.isArray(value)) return "an array";
+  if (typeof value === "string") return "a string";
+  if (typeof value === "function") return "a function";
+  return typeof value === "object" ? "null" : `a ${typeof value}`;
+}
+
+/** The stack of a thrown Error, or describeThrown of anything else, for diagnostics; never throws. */
+function stackOf(value: unknown): string {
+  try {
+    if (value instanceof Error && typeof value.stack === "string" && value.stack !== "") return value.stack;
+  } catch {
+    // described below
+  }
+  return describeThrown(value);
 }
 
 function replyHead(id: string): TreeObject {

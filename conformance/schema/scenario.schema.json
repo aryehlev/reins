@@ -44,6 +44,18 @@
       },
       "uniqueItems": true
     },
+    "worker_packages": {
+      "description": "The worker SDKs whose workers the scenario's runs start from `config.workers` (their sources are named with `{repo}`, their interpreters with `{python}` and `{node}`), for the worker table of the matrix.",
+      "type": "array",
+      "items": {
+        "enum": [
+          "python",
+          "typescript"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
     "transport": {
       "description": "`runtime`: the binding starts the runtime and talks to it. `raw`: the runner writes lines to a runtime process itself. `fake`: the binding is attached to a fake runtime that plays `fake`.",
       "enum": [
@@ -246,7 +258,8 @@
         "malformed",
         "unknown-types",
         "payloads",
-        "version"
+        "version",
+        "workers"
       ]
     },
     "Capability": {

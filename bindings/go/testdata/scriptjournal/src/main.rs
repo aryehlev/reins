@@ -5,7 +5,7 @@
 //! generates a manifest for it under `target/`, builds it with cargo and talks to it over
 //! standard input and output, one JSON object per line:
 //!
-//! * in: `{"script": "repair" | "probe", "request": <DecideRequest>}`
+//! * in: `{"script": "repair" | "probe" | "echo" | "unstable" | "deferred", "request": <DecideRequest>}`
 //! * out: `{"reply": <DecideReply>}` or `{"error": <ErrorObject>}`
 //!
 //! The scripts are the same as in `bindings/go/script_journal_test.go` and
@@ -151,6 +151,21 @@ fn echo() -> ScriptController {
     })
 }
 
+/// Two actions created before either is awaited, then awaited in the other order. An action is
+/// asked for when it is first awaited (polled), so `b` is the first step and `a` the second; an
+/// action that is never awaited is never asked for. Python and TypeScript actions are lazy the
+/// same way; a Go call blocks, so the Go version calls `b`, then `a`.
+fn deferred() -> ScriptController {
+    script::controller(|ctx: ScriptContext| async move {
+        let a = ctx.tool("a", json!({"n": 1}));
+        let b = ctx.tool("b", json!({"n": 2}));
+        let second = b.await?;
+        let first = a.await?;
+        drop(ctx.tool("never", json!({})));
+        ctx.success(json!({"a": first.value, "b": second.value}))
+    })
+}
+
 /// How many times the unstable script ran in this process: what it asks for depends on it,
 /// which no journal records.
 static UNSTABLE_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -200,6 +215,7 @@ fn main() {
             Some("probe") => probe(),
             Some("echo") => echo(),
             Some("unstable") => unstable(),
+            Some("deferred") => deferred(),
             other => panic!("unknown script {other:?}"),
         };
         let request: DecideRequest =

@@ -1,4 +1,4 @@
-// The exit test of weeks 6-8 (plan, section 9): a coding loop, a reviewer and a migration harness
+// The exit test of weeks 6-8 (plan, section 6): a coding loop, a reviewer and a migration harness
 // through the same public API (Agent) on the same runtime, then the coding loop again with its
 // provider replaced and with a tool replaced, the loop's configuration otherwise unchanged and the
 // same outcomes asserted.

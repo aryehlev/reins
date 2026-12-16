@@ -11,6 +11,7 @@ import { ClosedError, type ErrorObject, ReinsError } from "./errors.ts";
 import type { ReinsEvent } from "./events.ts";
 import { JsonNumber, type Tree, type TreeObject, blank, digest, isTreeObject, parseMessage, stringify, toPlain, toTree } from "./json.ts";
 import { def, validator } from "./internal/schema.ts";
+import { timeoutSignal } from "./internal/timer.ts";
 import {
   Responder,
   SUPPORTED,
@@ -22,12 +23,12 @@ import {
   servedMaps,
   splitLines,
   surrogateError,
-  unsupportedVersion,
+  versionError,
   versionOK,
   within,
 } from "./internal/peer.ts";
 import { type Controller, type ModelFunction, type ModelProvider, type Policy, type PolicyFunction, type Tool, type ControllerFunction, normalizedSpec } from "./served.ts";
-import { Subscription, type SubscriptionOwner } from "./subscription.ts";
+import { MAX_QUEUED_BYTES, MAX_QUEUED_EVENTS, Subscription, type SubscriptionOwner } from "./subscription.ts";
 import {
   ALL_CAPABILITIES,
   BASE_CAPABILITIES,
@@ -129,6 +130,18 @@ export interface ClientOptions extends RuntimeFlags {
   trace?: (direction: "send" | "recv", line: string) => void;
   /** Bounds the start of the runtime and the handshake. */
   signal?: AbortSignal;
+  /**
+   * How many undelivered durable events a subscription holds (default MAX_QUEUED_EVENTS). Beyond
+   * this, or maxQueuedBytes, it unsubscribes, and subscribes again once its consumer has read what
+   * it holds, so that a slow consumer holds bounded memory and loses no durable event.
+   */
+  maxQueuedEvents?: number;
+  /**
+   * How many bytes of undelivered durable events a subscription holds, as their lines arrived
+   * (default MAX_QUEUED_BYTES; always at least one event). Undelivered ephemeral events have a
+   * budget of the same size, beyond which they are dropped and counted.
+   */
+  maxQueuedBytes?: number;
 }
 
 /** What a run does (section 8.3). */
@@ -361,6 +374,7 @@ export class Client implements SubscriptionOwner {
   private readonly readerDone: Promise<void>;
   private closing: Promise<void> | undefined;
   private outputEnded = false;
+  private readonly limits: { events: number; bytes: number };
 
   private constructor(input: Readable, output: Writable, options: ClientOptions, proc: RuntimeProcess | undefined) {
     this.options = options;
@@ -371,6 +385,15 @@ export class Client implements SubscriptionOwner {
       this.resolveFinished = resolve;
     });
     this.served = servedMaps(options);
+    const bound = (value: number | undefined, otherwise: number, name: string) => {
+      if (value === undefined) return otherwise;
+      if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`reins: ${name} must be a positive integer`);
+      return value;
+    };
+    this.limits = {
+      events: bound(options.maxQueuedEvents, MAX_QUEUED_EVENTS, "maxQueuedEvents"),
+      bytes: bound(options.maxQueuedBytes, MAX_QUEUED_BYTES, "maxQueuedBytes"),
+    };
     this.responder = new Responder(
       this.served,
       { write: (line) => this.write(line), closed: () => this.failure !== undefined, log: (message) => this.log(message) },
@@ -561,6 +584,16 @@ export class Client implements SubscriptionOwner {
     if (this.subs.get(sub) === subscription) this.subs.delete(sub);
   }
 
+  /** @internal Subscribes a subscription whose queue overflowed again, after its last durable event. */
+  async resubscribe(subscription: Subscription, after: number, options: CallOptions = {}): Promise<void> {
+    await this.call("subscribe", { run: subscription.run, after }, options, subscription);
+  }
+
+  /** @internal */
+  get queueLimits(): { events: number; bytes: number } {
+    return this.limits;
+  }
+
   /**
    * Supplies a correction or new constraint to a run (section 8.6); the controller receives input
    * verbatim with its next decide request. The controller must have negotiated signal.
@@ -665,7 +698,7 @@ export class Client implements SubscriptionOwner {
    */
   async wait(run: string, options: CallOptions & { timeoutMs?: number } = {}): Promise<RunResult> {
     const deadline = options.timeoutMs === undefined ? Infinity : Date.now() + options.timeoutMs;
-    const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(Math.max(0, options.timeoutMs));
+    const timeout = options.timeoutMs === undefined ? undefined : timeoutSignal(Math.max(0, options.timeoutMs));
     const signal = combine(options.signal, timeout);
     for (;;) {
       const left = deadline - Date.now() - 50;
@@ -884,7 +917,7 @@ export class Client implements SubscriptionOwner {
     const hasEvent = Object.hasOwn(message, "event");
     const id = typeof message["id"] === "string" && surrogate !== "/id" ? message["id"] : undefined;
     if (hasOp && (op === "event" || op === "end")) {
-      this.notification(message, op, surrogate);
+      this.notification(message, op, surrogate, line.length);
       return undefined;
     }
     if (hasOp && op === "cancel") {
@@ -930,7 +963,7 @@ export class Client implements SubscriptionOwner {
 
   /** Validates a reply in the order of section 2.7 and extracts its payload. */
   private checkReply(message: TreeObject, op: string, surrogate: string | undefined): { result: Tree } | { error: Error } {
-    if (!versionOK(message["v"])) return { error: unsupportedVersion(message["v"]) };
+    if (!versionOK(message["v"])) return { error: versionError(message["v"]) };
     if (Object.hasOwn(message, "error")) {
       const problem = validator().validate(def("common.schema.json", "ErrorReply"), message);
       if (problem !== undefined) return { error: invalid(problem, `the error reply to ${op} does not validate: `) };
@@ -948,13 +981,13 @@ export class Client implements SubscriptionOwner {
     this.unsubscribe(result["sub"], { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
   }
 
-  private notification(message: TreeObject, op: string, surrogate: string | undefined): void {
+  private notification(message: TreeObject, op: string, surrogate: string | undefined, size: number): void {
     const sub = typeof message["sub"] === "string" ? message["sub"] : "";
     const subscription = this.subs.get(sub);
     if (subscription === undefined) return;
     let problem: Error | undefined;
     if (!versionOK(message["v"])) {
-      problem = unsupportedVersion(message["v"]);
+      problem = versionError(message["v"]);
     } else {
       const issue = validator().validate(def("host.schema.json", op === "end" ? "EndNotification" : "EventNotification"), message);
       if (issue !== undefined) problem = invalid(issue, `an ${op} notification of subscription ${sub} does not validate: `);
@@ -972,7 +1005,7 @@ export class Client implements SubscriptionOwner {
       subscription.finish(undefined, true);
       return;
     }
-    subscription.push(toPlain(message["event"]!) as unknown as ReinsEvent);
+    subscription.push(toPlain(message["event"]!) as unknown as ReinsEvent, size);
   }
 }
 

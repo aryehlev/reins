@@ -521,13 +521,15 @@ Found while building the Python (`bindings/python/`) and TypeScript (`bindings/t
 adapter (`adapters/mcp/`), the conformance suite (`conformance/`) with a runner per binding, the mixed-language
 worker tests and the exit tests of weeks 6 to 8 (`bindings/python/tests/test_exit.py`,
 `bindings/typescript/test/exit.test.ts`). The exit tests and the mixed-language runs needed no change to the
-protocol or the runtime. What step 6 changed is listed under S6 to S9 and G5; everything else is a workaround the
+protocol or the runtime. What step 6 changed is listed under S6 to S10 and G5; everything else is a workaround the
 bindings describe in their READMEs.
 
 ### Status of the earlier entries
 
 | Entry | Status | What step 6 showed |
 |---|---|---|
+| 1. Tool specifications | Open, confirmed in Python and TypeScript | The built-in `coding.repair` and `coding.review` get the run's tool specifications from the runtime, but a host's or a worker's controller still does not: a Python or TypeScript script names its tools itself, and `coding.repair` in both bindings checks, when the agent composes the run, that every tool the loop offers or checks with is a tool of the run (`validation_failed` otherwise). |
+| 2. `verify.require` | Open, confirmed in Python and TypeScript | `coding.repair` in both bindings writes its checks and the gate from one list, as Rust's `Repair::configure` and Go's `coding.Repair` do: a gate name whose check tool is a tool of the run becomes a check, and every check's evidence joins the gate. A script cannot read the requirement it must meet. |
 | G1 | Open, confirmed in Python and TypeScript | `reins.Agent(store=...)` and `new Agent({store})` pass the store to the runtime they start (`--store`); both refuse a store together with an existing client, and the TypeScript agent also refuses a `runtime.store` that disagrees. |
 | G2 | Open, confirmed | Both agents check that a given client already serves their controllers, tools, models and policies (`Client.serves` in TypeScript) and name what is missing. The exit tests therefore connect once with everything the five agents need. |
 | G3 | Open, confirmed | `reins.aio.connect` and `Client.connect` narrow the offer to what the served controllers declare (a script declares no `signal`, `verify`, `budget` or `children`), and both agents refuse a connection that negotiated more than a script of their loop handles. On the narrowed connection of the exit tests the built-in `coding.repair` and `coding.review` run with their gates: the narrowing concerns only the host's controllers. |
@@ -535,9 +537,10 @@ bindings describe in their READMEs.
 | G5 | Resolved in step 6 | See G5. |
 | G6 | Open | Both bindings treat `{}` and `not_found` alike when they close a subscription, as Go does. |
 | G7 | Open for Go only | Python and TypeScript detect a script that awaits something other than its context and fail the decision with `internal` ("the script awaited something other than its context"). |
-| G8 | Open, confirmed | Python and TypeScript reimplement the journal from `core/src/script.rs`, as Go does, and test it across languages: Rust, Go and Python continue each other's journals (`tests/test_script_journal.py`), and Rust, Go and TypeScript (`test/journal.test.ts`). Python and TypeScript meet through the same Rust and Go states; there is no direct Python-TypeScript journal test. The format is still not in the protocol. |
+| G8 | Open, confirmed | Python and TypeScript reimplement the journal from `core/src/script.rs`, as Go does, and test it across languages: Rust, Go and Python continue each other's journals (`tests/test_script_journal.py`), and Rust, Go and TypeScript (`test/journal.test.ts`); each of those two tests also runs the other binding's helper (`tests/journal_helper.py`, `test/journal-helper.ts`), so Python and TypeScript continue each other's journals directly, including an action created before and awaited after another (actions are lazy in Rust, Python and TypeScript). The format is still not in the protocol. |
 | P1 | Open, confirmed | Python and TypeScript workers cannot read or create artifacts either; the worker SDKs serve controllers, tools and models only (`WorkerProvides` has no policies). The exit tests pass the migration baseline inline, as `examples/port` does. See also S4. |
 | P2 | Open, clarified | The specification now says what the runtime does (section 10.12, see S7): it checks the declared level against the machine but does not contain a host's or a worker's tool. The proposed fix stands. |
+| P3 | Open, confirmed in Python and TypeScript | Neither binding has a verified-diff applier. The exit tests read the run's diff as an artifact and check its text; a Python or TypeScript host that wants to apply it to a checkout must reimplement the format of `adapters/tools/README.md`, as `examples/port/harness/apply.go` does in Go. |
 | P7 | Open, confirmed | `ctx.workspace.trial(patch)` (Python, with `async with`; TypeScript, `await ctx.workspace.trial(patch)`, since Node 22 does not run `await using`) forks and patches; leaving the block, or the TypeScript `Symbol.asyncDispose`, discards nothing. A runtime-wide `workspace.discard` touches the workspace store, the engine's workspace table and every binding's trial, so it is left for a later step. |
 | P8 | Open, confirmed | A Python or TypeScript host can choose `coding.repo_context()` / `coding.repoContext()` and a gate, but serves no context builder, verifier or observer. |
 
@@ -629,6 +632,28 @@ bindings describe in their READMEs.
 * **Resolution:** Go, Python and TypeScript failed the run with the gate's error; `core/src/script.rs` had no
   branch for it. Rust now does the same (`a_finish_the_gate_rejected_fails_with_the_gates_error`).
 
+### S10. Reporting why a value fails a party's schema could take exponential time (resolved in step 6)
+
+* **Needed:** refusing, in bounded time, a tool call whose arguments fail the tool's `input_schema` (and a value
+  that fails an `output_schema` or an `input` action's `schema`), whatever schema the serving host or worker
+  declared.
+* **Who:** the engine, for every host-, worker- and MCP-served tool; arguments come from a model.
+* **Problem:** deciding validity is cheap (the validator memoizes the subschemas it reaches twice), but
+  `CompiledSchema::validate` collected the errors of every `anyOf`/`oneOf` branch, so a schema of a few kilobytes
+  whose branches lead to the same subschema at every level (`a_i = anyOf[$ref a_{i+1}, $ref a_{i+1}]`) made one
+  wrong argument cost 2^levels: 0.2 s at 14 levels, 3 s at 18, hours at 30. The MCP adapter refused such schemas
+  in step 6; host- and worker-served tools went through the engine unchecked.
+* **Resolution:** the MCP adapter's cost walk moved to `reins-protocol` as `reins_protocol::schema::check_cost`
+  (additive: a public function and `MAX_SCHEMA_VISITS`). `CompiledSchema::compile` runs it; `validate` decides
+  validity first, and for a schema that does not pass the walk it reports a failing value as one issue about the
+  whole value (empty `path`, a message that says why where is not reported) instead of collecting branch errors.
+  Such schemas are still accepted and checked exactly (`CompiledSchema::reports_details` says which kind a schema
+  is); the MCP adapter still refuses them. The tests: `reins-protocol`
+  (`a_schema_whose_report_would_be_exponential_is_still_checked_exactly_and_answered_at_once`, 40 levels) and the
+  engine (`core/tests/adversarial.rs`, `arguments_that_fail_a_schema_too_costly_to_explain_are_refused_at_once`:
+  `validation_failed` at once, and valid arguments still reach the tool). Without the change the engine test does
+  not finish within a minute.
+
 ### Binding defects fixed in step 6
 
 Not missing primitives, but found by the conformance suite and the TypeScript work, and fixed in
@@ -637,3 +662,33 @@ with `data.received` and `data.supported`, and the scenario `version-hello-out-o
 fail); `PendingRequest` dropped an empty `effects`, `paths` or `base_hashes` (now `omitzero`, keeping the wire
 form); a failed `Attach` waited the whole shutdown timeout before returning; and `coding.Repair` panicked on a nil
 map when its only option was a check (`coding.Checks`, or a gate whose check tool is in the run). Each has a test.
+
+The review of step 6 found more, fixed with a test each:
+
+* **Go:** `errorFor` called a handler error's `Error` method outside panic protection, so an error type whose
+  `Error` panics crashed the host process; it is now described by its type (`TestAnErrorWhoseErrorMethodPanicsIsAnswered`).
+  A subscription queued durable events without bound; it now holds at most 4096 events or 32 MiB, as Python and
+  TypeScript do, and a consumer that falls behind is resubscribed after the last event it holds, losing nothing
+  (`TestASlowConsumerOfDurableEventsIsBounded`). A `deadline_ms` beyond what a `time.Duration` holds wrapped into
+  the past; it is clamped (`TestDeadlinesBeyondADurationAreKept`).
+* **TypeScript:** a `deadline_ms` (or a `wait` timeout) beyond 2^31 − 1 ms made Node's timer fire at once, so a
+  call with a deadline of a month failed immediately; timers now wait in steps (`src/internal/timer.ts`,
+  `served.test.ts`). The actions of a script took their step when created rather than when awaited, unlike Rust
+  and Python, so a script that created two actions and awaited them in the other order recorded a journal that
+  Rust and Python did not replay; actions are now lazy (the `deferred` journal scenario, run against Rust, Go and
+  Python).
+* **Python:** `decide_now` swallowed only `RuntimeError` from closing a suspended script's coroutine, so another
+  exception of its cleanup escaped as the script's outcome; any exception is now discarded, and only
+  `KeyboardInterrupt` and `SystemExit` propagate (`test_script.py`).
+* **Go and TypeScript** refused a composition (an agent's or a loop's configuration) with plain errors (Go `error`
+  values, TypeScript `Error` and `TypeError`) where Python raised `reins.Error` with `validation_failed`; all three
+  now give their protocol error with `validation_failed` (`agent_test.go`, `capabilities_test.go`,
+  `agent.test.ts`).
+* **All three:** a reply from the runtime without `v` was reported as `unsupported_version`; it is now
+  `invalid_message` with `data.path` `/v`, as the Rust codec and the error registry say (a missing member), while a
+  reply framed with another integer version stays `unsupported_version` (the conformance scenario
+  `malformed-runtime-replies`, which the fake runtime plays to every binding).
+* **`reins-mcp`:** a modern-era session (2026-07-28) answered requests from the server, which that revision forbids
+  ("the client MUST NOT write JSON-RPC responses"); it now ignores them and reports the first eight. `stop` waited
+  for a start in progress, and defining the tools of a listing could run past `init_ms`; both are bounded now, and
+  listings of more than 1024 tools or 16 MiB are refused (`tests/adversarial.rs`).

@@ -16,8 +16,8 @@ use tokio::time::Instant;
 
 use crate::config::{ConfigError, McpOptions, ServerConfig};
 use crate::connection::{Connection, Ended, Reply};
-use crate::content::{cut, ERROR_TEXT_BYTES};
-use crate::jsonrpc::{self, RpcError};
+use crate::content::cut;
+use crate::jsonrpc::RpcError;
 use crate::process::Launch;
 pub use crate::session::Era;
 use crate::session::{self, Session};
@@ -27,6 +27,23 @@ use crate::tool::McpTool;
 const MAX_SCHEMA_BYTES: usize = 256 * 1024;
 /// The deepest nesting of a schema that is accepted.
 const MAX_SCHEMA_DEPTH: usize = 64;
+/// The longest description of a tool that is offered whole; a longer one is cut here.
+pub(crate) const MAX_DESCRIPTION_BYTES: usize = 8 * 1024;
+
+/// Why a call failed.
+pub(crate) enum CallError {
+    /// A Reins error.
+    Error(ErrorObject),
+    /// The server answered with a JSON-RPC error, converted with the call's context
+    /// ([`crate::content::refused`]).
+    Rpc(RpcError),
+}
+
+impl From<ErrorObject> for CallError {
+    fn from(error: ErrorObject) -> Self {
+        CallError::Error(error)
+    }
+}
 
 /// What the handshake established about a server.
 #[derive(Clone, Debug, PartialEq)]
@@ -143,9 +160,16 @@ pub struct McpServer {
     config: ServerConfig,
     options: McpOptions,
     launch: Launch,
-    state: tokio::sync::Mutex<State>,
+    /// The running server and whether the server was stopped. Never held across an await, so
+    /// that [`McpServer::stop`] never waits for a start in progress.
+    state: Mutex<State>,
+    /// Held by the one start in progress (for up to [`McpOptions::init_ms`]): concurrent calls
+    /// wait for it instead of starting processes of their own.
+    starting: tokio::sync::Mutex<()>,
     listing: Mutex<Listing>,
     starts: AtomicU64,
+    /// Cancelled by [`McpServer::stop`], so that a start in progress gives up at its next step.
+    halted: CancelToken,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -180,12 +204,14 @@ impl McpServer {
             config,
             options,
             launch,
-            state: tokio::sync::Mutex::new(State {
+            state: Mutex::new(State {
                 live: None,
                 stopped: false,
             }),
+            starting: tokio::sync::Mutex::new(()),
             listing: Mutex::new(Listing::default()),
             starts: AtomicU64::new(0),
+            halted: CancelToken::new(),
         }))
     }
 
@@ -250,8 +276,7 @@ impl McpServer {
     /// The process ID of the running server (or of its launcher, which executes it in its
     /// place), when one is running.
     pub async fn pid(&self) -> Option<u32> {
-        let state = self.state.lock().await;
-        state
+        self.lock_state()
             .live
             .as_ref()
             .filter(|live| live.connection.ended().is_none())
@@ -259,11 +284,15 @@ impl McpServer {
     }
 
     /// Stop the server for good: close its input, then SIGTERM and SIGKILL its process group
-    /// when it does not exit within [`McpOptions::stop_ms`] each. Calls in flight fail with
-    /// `internal`; later calls too.
+    /// when it does not exit within [`McpOptions::stop_ms`] each. A start in progress is given
+    /// up at once and its process killed. Calls in flight fail with `internal`; later calls too.
+    ///
+    /// It does not wait for a start in progress: the start sees that the server was stopped at
+    /// its next step (between two tools of the listing at the latest) and kills its process.
     pub async fn stop(&self) {
+        self.halted.cancel();
         let live = {
-            let mut state = self.state.lock().await;
+            let mut state = self.lock_state();
             state.stopped = true;
             state.live.take()
         };
@@ -271,6 +300,27 @@ impl McpServer {
             live.connection
                 .stop(Duration::from_millis(self.options.stop_ms))
                 .await;
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The running server, if one is; `Err` once the server was stopped.
+    fn running(&self) -> Result<Option<Arc<Live>>, Unavailable> {
+        let mut state = self.lock_state();
+        if state.stopped {
+            return Err(Unavailable::Stopped);
+        }
+        match &state.live {
+            Some(live) if live.connection.ended().is_none() => Ok(Some(live.clone())),
+            _ => {
+                state.live = None;
+                Ok(None)
+            }
         }
     }
 
@@ -290,24 +340,40 @@ impl McpServer {
         until: Option<Instant>,
         cancel: Option<&CancelToken>,
     ) -> Result<Arc<Live>, Unavailable> {
-        let mut state = match bounded(self.state.lock(), until, cancel).await {
-            Bounded::Done(state) => state,
+        // A start that `stop` interrupts is dropped: its connection, if any, kills the process.
+        tokio::select! {
+            biased;
+            () = self.halted.cancelled() => Err(Unavailable::Stopped),
+            live = self.live_until_stopped(until, cancel) => live,
+        }
+    }
+
+    async fn live_until_stopped(
+        &self,
+        until: Option<Instant>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Arc<Live>, Unavailable> {
+        if let Some(live) = self.running()? {
+            return Ok(live);
+        }
+        let _starting = match bounded(self.starting.lock(), until, cancel).await {
+            Bounded::Done(starting) => starting,
             Bounded::Deadline => return Err(Unavailable::Deadline),
             Bounded::Cancelled => return Err(Unavailable::Cancelled),
         };
-        if state.stopped {
-            return Err(Unavailable::Stopped);
+        // Another call may have started it while this one waited.
+        if let Some(live) = self.running()? {
+            return Ok(live);
         }
-        if let Some(live) = &state.live {
-            if live.connection.ended().is_none() {
-                return Ok(live.clone());
-            }
-        }
-        state.live = None;
         let init = Duration::from_millis(self.options.init_ms);
         match bounded(tokio::time::timeout(init, self.open()), until, cancel).await {
             Bounded::Done(Ok(Ok(live))) => {
                 let live = Arc::new(live);
+                let mut state = self.lock_state();
+                if state.stopped {
+                    // Stopped while it started: dropping the connection kills the process.
+                    return Err(Unavailable::Stopped);
+                }
                 state.live = Some(live.clone());
                 Ok(live)
             }
@@ -367,7 +433,7 @@ impl McpServer {
                 return Err(message);
             }
         };
-        let (tools, skipped) = self.define(listed);
+        let (tools, skipped) = self.define(listed).await;
         for skip in &skipped {
             self.say(&format!(
                 "does not offer the tool {}: {}",
@@ -397,8 +463,11 @@ impl McpServer {
         })
     }
 
-    /// The tools of a listing that can be offered, and the others with the reason.
-    fn define(&self, listed: Vec<Value>) -> (Vec<Arc<ToolDef>>, Vec<SkippedTool>) {
+    /// The tools of a listing that can be offered, and the others with the reason. It yields
+    /// after every tool, so that [`McpOptions::init_ms`] and [`McpServer::stop`] bound it: a
+    /// listing of [`session::MAX_TOOLS`] tools with schemas at the limits takes a while to
+    /// compile.
+    async fn define(&self, listed: Vec<Value>) -> (Vec<Arc<ToolDef>>, Vec<SkippedTool>) {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for tool in &listed {
             if let Some(name) = tool.get("name").and_then(Value::as_str) {
@@ -430,6 +499,7 @@ impl McpServer {
                 Ok(definition) => tools.push(Arc::new(definition)),
                 Err(reason) => skipped.push(SkippedTool { name, reason }),
             }
+            tokio::task::yield_now().await;
         }
         (tools, skipped)
     }
@@ -473,10 +543,17 @@ impl McpServer {
                 .filter(|text| !text.trim().is_empty())
                 .map(str::to_owned)
         };
-        let description = text(tool.get("description"))
+        let mut description = text(tool.get("description"))
             .or_else(|| text(tool.get("title")))
             .or_else(|| text(annotations.as_ref().and_then(|value| value.get("title"))))
             .unwrap_or_else(|| format!("The tool {name} of the MCP server {}.", self.name));
+        if description.len() > MAX_DESCRIPTION_BYTES {
+            self.say(&format!(
+                "the description of the tool {name} is {} bytes long; it is cut at {MAX_DESCRIPTION_BYTES}",
+                description.len()
+            ));
+            description = format!("{} ...", cut(&description, MAX_DESCRIPTION_BYTES));
+        }
         let input_schema = JsonSchema::new(input).map_err(|error| error.to_string())?;
         Ok(ToolDef {
             mcp_name: name.to_owned(),
@@ -505,7 +582,7 @@ impl McpServer {
         idempotent: bool,
         progress: &DeltaSink,
         cancel: &CancelToken,
-    ) -> Result<Value, ErrorObject> {
+    ) -> Result<Value, CallError> {
         let what = format!("the MCP tool {tool} of the server {}", self.name);
         let until = (deadline_ms > 0).then(|| Instant::now() + Duration::from_millis(deadline_ms));
         let mut resent = false;
@@ -513,14 +590,16 @@ impl McpServer {
         loop {
             let live = match self.live(until, Some(cancel)).await {
                 Ok(live) => live,
-                Err(Unavailable::Cancelled) => return Err(errors::cancelled(&what)),
+                Err(Unavailable::Cancelled) => return Err(errors::cancelled(&what).into()),
                 Err(Unavailable::Deadline) => {
-                    return Err(errors::deadline_exceeded(&what, deadline_ms))
+                    return Err(errors::deadline_exceeded(&what, deadline_ms).into())
                 }
                 Err(Unavailable::Stopped) => {
-                    return Err(errors::internal(format!("{} was stopped", self.label)))
+                    return Err(errors::internal(format!("{} was stopped", self.label)).into())
                 }
-                Err(Unavailable::Start(message)) => return Err(self.unavailable(tool, message)),
+                Err(Unavailable::Start(message)) => {
+                    return Err(self.unavailable(tool, message).into())
+                }
             };
             let mut params = Map::new();
             params.insert("name".to_owned(), Value::String(tool.to_owned()));
@@ -536,7 +615,7 @@ impl McpServer {
                     unsent += 1;
                     continue;
                 }
-                Err(how) => return Err(self.unavailable(tool, how.describe(&self.label))),
+                Err(how) => return Err(self.unavailable(tool, how.describe(&self.label)).into()),
             };
             let id = call.id;
             let reply = match bounded(call.reply, until, Some(cancel)).await {
@@ -544,17 +623,17 @@ impl McpServer {
                 Bounded::Done(Err(_)) => Reply::Gone(Ended::Exited),
                 Bounded::Cancelled => {
                     live.connection.cancel(id, "the call was cancelled");
-                    return Err(errors::cancelled(&what));
+                    return Err(errors::cancelled(&what).into());
                 }
                 Bounded::Deadline => {
                     live.connection
                         .cancel(id, "the deadline of the call passed");
-                    return Err(errors::deadline_exceeded(&what, deadline_ms));
+                    return Err(errors::deadline_exceeded(&what, deadline_ms).into());
                 }
             };
             match reply {
                 Reply::Result(result) => return Ok(result),
-                Reply::Error(error) => return Err(self.refused(tool, &error)),
+                Reply::Error(error) => return Err(CallError::Rpc(error)),
                 Reply::Malformed(reason) => {
                     return Err(ErrorObject::new(
                         ErrorCode::ToolFailed,
@@ -565,13 +644,15 @@ impl McpServer {
                     )
                     .with_data("server", self.name.as_str())
                     .with_data("tool", tool)
-                    .with_cause(&ErrorObject::invalid_message(reason, None)))
+                    .with_cause(&ErrorObject::invalid_message(reason, None))
+                    .into())
                 }
                 Reply::Gone(Ended::Stopped) => {
                     return Err(errors::internal(format!(
                         "{} was stopped while a call of {tool} was in flight",
                         self.label
-                    )))
+                    ))
+                    .into())
                 }
                 Reply::Gone(how) => {
                     let message = how.describe(&self.label);
@@ -590,7 +671,8 @@ impl McpServer {
                         .with_data("server", self.name.as_str())
                         .with_data("tool", tool)
                         .with_data("reason", "server_exited")
-                        .with_retryable(true));
+                        .with_retryable(true)
+                        .into());
                     }
                     return Err(ErrorObject::new(
                         ErrorCode::UnknownOutcome,
@@ -599,7 +681,8 @@ impl McpServer {
                         ),
                     )
                     .with_data("server", self.name.as_str())
-                    .with_data("tool", tool));
+                    .with_data("tool", tool)
+                    .into());
                 }
             }
         }
@@ -614,32 +697,6 @@ impl McpServer {
         .with_data("tool", tool)
         .with_data("reason", "server_unavailable")
         .with_retryable(true)
-    }
-
-    /// A JSON-RPC error answering `tools/call`: `validation_failed` for invalid parameters
-    /// (MCP's answer to an unknown tool and to arguments the server refuses), `tool_failed`
-    /// otherwise.
-    fn refused(&self, tool: &str, error: &RpcError) -> ErrorObject {
-        let message = cut(&error.message, ERROR_TEXT_BYTES);
-        let failure = if error.code == jsonrpc::INVALID_PARAMS {
-            errors::validation_failed_at(
-                "input",
-                "",
-                format!("{} refused the call of {tool}: {message}", self.label),
-            )
-        } else {
-            ErrorObject::new(
-                ErrorCode::ToolFailed,
-                format!(
-                    "{} answered the call of {tool} with error {}: {message}",
-                    self.label, error.code
-                ),
-            )
-        };
-        failure
-            .with_data("server", self.name.as_str())
-            .with_data("tool", tool)
-            .with_data("rpc_error", error.to_value())
     }
 
     pub(crate) fn options(&self) -> &McpOptions {
@@ -660,7 +717,9 @@ fn compile(schema: &Value) -> Result<CompiledSchema, String> {
             "it is nested more than {MAX_SCHEMA_DEPTH} levels deep"
         ));
     }
-    CompiledSchema::compile(schema)
+    let compiled = CompiledSchema::compile(schema)?;
+    reins_protocol::schema::check_cost(schema)?;
+    Ok(compiled)
 }
 
 fn depth(value: &Value) -> usize {

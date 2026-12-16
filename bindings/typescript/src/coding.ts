@@ -17,6 +17,7 @@
 // review-options.schema.json; the runtime validates them when a run starts.
 
 import type { Loop } from "./agent.ts";
+import { ReinsError } from "./errors.ts";
 import { type ContextSettings, type RunConfig, type Verify, builtin } from "./config.ts";
 
 /** The default coding loop. */
@@ -123,19 +124,19 @@ function build(controller: string, repair: boolean, options: object | undefined)
   const settings: Settings = { members: {}, role: "", checks: [], error: undefined };
   if (options === undefined || options === null) return settings;
   if (typeof options !== "object") {
-    settings.error = new TypeError(`coding: the options of ${controller} are not an object`);
+    settings.error = refused(`coding: the options of ${controller} are not an object`);
     return settings;
   }
   for (const [name, value] of Object.entries(options)) {
     if (value === undefined) continue;
     const known = Object.hasOwn(MEMBERS, name) ? MEMBERS[name] : undefined;
     if (known === undefined) {
-      settings.error ??= new TypeError(`coding: ${name} is not an option of ${controller}`);
+      settings.error ??= refused(`coding: ${name} is not an option of ${controller}`);
       continue;
     }
     const [member, forRepair, forReview] = known;
     if ((repair && !forRepair) || (!repair && !forReview)) {
-      settings.error ??= new TypeError(`coding: ${member} is not an option of ${controller}`);
+      settings.error ??= refused(`coding: ${member} is not an option of ${controller}`);
       continue;
     }
     switch (name) {
@@ -182,8 +183,13 @@ function usesKnownTools(members: Record<string, unknown>, checks: Check[], known
   const used: string[] = Array.isArray(members["tools"]) ? [...(members["tools"] as string[])] : [];
   for (const check of checks) used.push(resolvedTool(check, known));
   for (const name of used) {
-    if (!known.has(name)) throw new Error(`coding: the loop uses the tool ${name}, which the agent configuration does not have`);
+    if (!known.has(name)) throw refused(`coding: the loop uses the tool ${name}, which the agent configuration does not have`);
   }
+}
+
+/** How a loop refuses its options or the agent's configuration: validation_failed, as the agent does. */
+function refused(message: string): ReinsError {
+  return new ReinsError("validation_failed", message);
 }
 
 function copyMembers(members: Record<string, unknown>): Record<string, unknown> {

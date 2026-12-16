@@ -197,6 +197,23 @@ class ConnectionClosed(Error):
         super().__init__(Code.INTERNAL, message)
 
 
+def describe(exc: BaseException) -> str:
+    """``str(exc)``, or a description of the exception when it has no string form (a ``__str__`` that
+    raises), so that reporting a failure never fails itself."""
+    try:
+        return str(exc)
+    except Exception:  # noqa: BLE001 - any failure of a foreign __str__
+        return f"a {type(exc).__name__} that cannot be converted to a string"
+
+
+def describe_repr(exc: BaseException) -> str:
+    """``repr(exc)``, or a description when the exception's ``__repr__`` raises."""
+    try:
+        return repr(exc)
+    except Exception:  # noqa: BLE001 - any failure of a foreign __repr__
+        return f"<a {type(exc).__name__} without a repr>"
+
+
 def code_of(error: BaseException | None) -> str:
     """The code of an :class:`Error`, or ``""``."""
     return error.code if isinstance(error, Error) else ""

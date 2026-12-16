@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::mutant::{Mutated, Mutation};
 use crate::pattern::{self, Vars};
 use crate::peer::{lock, negotiate, CallError, Host, Peer};
 
@@ -23,12 +24,22 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Run a scenario: `Ok` when it passed, the first problem otherwise.
 pub fn run(scenario: &Value, runtime: &Path) -> Result<(), String> {
+    run_mutated(scenario, runtime, None)
+}
+
+/// Run a scenario against `runtime` whose output passes through `mutation` (a deliberately
+/// broken runtime, see [`crate::mutant`]).
+pub fn run_mutated(
+    scenario: &Value,
+    runtime: &Path,
+    mutation: Option<Mutation>,
+) -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|error| format!("a scratch directory: {error}"))?;
     let root = tmp
         .path()
         .canonicalize()
         .map_err(|error| format!("the scratch directory: {error}"))?;
-    let scenario = substitute(scenario, &root.to_string_lossy());
+    let scenario = substitute(scenario, &placeholders(scenario, &root)?);
     for (path, content) in scenario["files"].as_object().cloned().unwrap_or_default() {
         let target = root.join(&path);
         if let Some(parent) = target.parent() {
@@ -51,6 +62,7 @@ pub fn run(scenario: &Value, runtime: &Path) -> Result<(), String> {
     let mut runner = Runner {
         tmp: root,
         runtime: runtime.to_owned(),
+        mutation,
         args,
         host,
         vars: Vars::new(),
@@ -68,16 +80,59 @@ pub fn run(scenario: &Value, runtime: &Path) -> Result<(), String> {
     }
 }
 
-/// Replace `{tmp}` in every string.
-fn substitute(value: &Value, tmp: &str) -> Value {
-    match value {
-        Value::String(text) => Value::String(text.replace("{tmp}", tmp)),
-        Value::Array(items) => {
-            Value::Array(items.iter().map(|item| substitute(item, tmp)).collect())
+/// The values of the placeholders a scenario uses: `{tmp}` (the scenario directory), `{repo}`
+/// (the repository's root) and the interpreters `{python}` and `{node}`, looked up on `PATH` only
+/// when the scenario names them.
+fn placeholders(scenario: &Value, tmp: &Path) -> Result<Vec<(&'static str, String)>, String> {
+    let text = scenario.to_string();
+    let mut values = vec![("{tmp}", tmp.to_string_lossy().into_owned())];
+    let repo = crate::conformance_dir()
+        .parent()
+        .expect("conformance/ is inside the repository")
+        .canonicalize()
+        .map_err(|error| format!("the repository's root: {error}"))?;
+    values.push(("{repo}", repo.to_string_lossy().into_owned()));
+    for (placeholder, program, what) in [
+        ("{python}", "python3", "a Python 3.10 or later"),
+        ("{node}", "node", "a Node.js 22.18 or later"),
+    ] {
+        if text.contains(placeholder) {
+            let found = on_path(program).ok_or_else(|| {
+                format!("the scenario needs {what} for {placeholder}, and there is no {program} on PATH")
+            })?;
+            values.push((placeholder, found.to_string_lossy().into_owned()));
         }
+    }
+    Ok(values)
+}
+
+/// `program` on `PATH`, as an absolute path.
+fn on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Replace the placeholders in every string.
+fn substitute(value: &Value, placeholders: &[(&str, String)]) -> Value {
+    match value {
+        Value::String(text) => {
+            let mut text = text.clone();
+            for (placeholder, replacement) in placeholders {
+                text = text.replace(placeholder, replacement);
+            }
+            Value::String(text)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| substitute(item, placeholders))
+                .collect(),
+        ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(key, item)| (key.clone(), substitute(item, tmp)))
+                .map(|(key, item)| (key.clone(), substitute(item, placeholders)))
                 .collect(),
         ),
         other => other.clone(),
@@ -126,6 +181,8 @@ enum RawItem {
 struct Runner {
     tmp: PathBuf,
     runtime: PathBuf,
+    /// Applied to the runtime's output (not to a fake runtime's).
+    mutation: Option<Mutation>,
     args: Vec<String>,
     host: Arc<Host>,
     vars: Vars,
@@ -559,6 +616,14 @@ impl Runner {
         }
     }
 
+    /// The runtime's output as the host reads it: through the mutation, if there is one.
+    fn output(&self, stdout: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
+        match self.mutation {
+            Some(mutation) => Box::new(Mutated::new(stdout, mutation)),
+            None => stdout,
+        }
+    }
+
     fn start_runtime(&self) -> Result<Conn, CallError> {
         let mut child = Command::new(&self.runtime)
             .args(&self.args)
@@ -571,9 +636,9 @@ impl Runner {
                 CallError::Broken(format!("starting {}: {error}", self.runtime.display()))
             })?;
         let stdin = child.stdin.take().expect("a piped stdin");
-        let stdout = child.stdout.take().expect("a piped stdout");
+        let stdout = self.output(Box::new(child.stdout.take().expect("a piped stdout")));
         let stderr = collect_stderr(child.stderr.take().expect("a piped stderr"));
-        let peer = Peer::new(Box::new(stdout), Box::new(stdin), self.host.clone(), true);
+        let peer = Peer::new(stdout, Box::new(stdin), self.host.clone(), true);
         let mut conn = Conn {
             peer,
             child: Some(child),
@@ -703,7 +768,7 @@ impl Runner {
             .spawn()
             .map_err(|error| format!("starting {}: {error}", self.runtime.display()))?;
         let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("a piped stdout");
+        let stdout = self.output(Box::new(child.stdout.take().expect("a piped stdout")));
         let stderr = collect_stderr(child.stderr.take().expect("a piped stderr"));
         let (sender, lines) = mpsc::channel();
         std::thread::spawn(move || {

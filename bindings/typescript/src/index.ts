@@ -24,7 +24,7 @@ export {
   script,
 } from "./script.ts";
 export { JsonNumber, type JsonObject, type JsonValue, type Tree, type TreeObject, jsonEqual, parseTree, stringify, toPlain, toTree } from "./json.ts";
-export { MAX_QUEUED_EPHEMERAL, Subscription } from "./subscription.ts";
+export { MAX_QUEUED_BYTES, MAX_QUEUED_EPHEMERAL, MAX_QUEUED_EVENTS, Subscription } from "./subscription.ts";
 export {
   Agent,
   type AgentConfig,

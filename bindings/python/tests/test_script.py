@@ -212,6 +212,57 @@ def test_a_suspension_cannot_be_caught_and_finally_blocks_add_nothing() -> None:
     assert log == ["finally"]
 
 
+def test_finally_blocks_that_raise_while_the_script_is_suspended_are_ignored() -> None:
+    # Suspending closes the coroutine: a finally block that reads the result of the suspended action, or
+    # raises a reins.Error of its own, must not fail the decision. Rust drops a suspended future and
+    # TypeScript never settles its promise, so the same script works there.
+    async def reads_unbound(ctx: reins.ScriptContext) -> reins.Outcome:
+        try:
+            out = await ctx.tool("a", {})
+        finally:
+            ctx.emit("done", {"value": out.value})  # noqa: F821 - unbound while suspended
+        return ctx.success(out.value)
+
+    async def raises_error(ctx: reins.ScriptContext) -> reins.Outcome:
+        try:
+            out = await ctx.tool("a", {})
+        finally:
+            raise reins.Error("x_cleanup", "cleanup failed")
+        return ctx.success(out.value)  # pragma: no cover - the finally block always raises
+
+    async def awaits_in_finally(ctx: reins.ScriptContext) -> reins.Outcome:
+        try:
+            out = await ctx.tool("a", {})
+        finally:
+            await ctx.tool("b", {})
+        return ctx.success(out.value)
+
+    class Cleanup:
+        async def __aenter__(self) -> "Cleanup":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            raise ValueError("the context manager's cleanup failed")
+
+    async def exits_badly(ctx: reins.ScriptContext) -> reins.Outcome:
+        async with Cleanup():
+            out = await ctx.tool("a", {})
+        return ctx.success(out.value)
+
+    for script in (reads_unbound, raises_error, awaits_in_finally, exits_badly):
+        decision = decide(reins.Script(script), {}, {"type": "start"})
+        assert decision.action.to_json() == {"type": "tool", "name": "a", "args": {}}, script.__name__
+        assert decision.emit == [], script.__name__
+    # Once the action's outcome is journaled, the finally block runs for real: its emit is recorded.
+    first = decide(reins.Script(reads_unbound), {}, {"type": "start"})
+    second = decide(reins.Script(reads_unbound), first.state, {"type": "tool", "name": "a", "value": 7})
+    assert second.action.to_json() == {"type": "finish", "output": 7}
+    assert [(item.name, item.data) for item in second.emit] == [("done", {"value": 7})]
+    # A reins.Error raised by a finally block once the script really ends is still its outcome: blocked.
+    ended = decide(reins.Script(raises_error), first.state, {"type": "tool", "name": "a", "value": 7})
+    assert ended.action.to_json()["error"]["code"] == "blocked"
+
+
 def test_an_escaping_action_error_blocks_the_run() -> None:
     async def script(ctx: reins.ScriptContext) -> reins.Outcome:
         await ctx.tool("read", {})

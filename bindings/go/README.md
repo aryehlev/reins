@@ -73,10 +73,14 @@ discarded. Abandoning a wait never cancels a run; only `Cancel` does. A `Wait` o
 deadline (less 50 ms), so the result arrives before the deadline. A subscribe that is abandoned is unsubscribed as
 soon as its reply arrives.
 
-**Subscriptions** deliver events in order on a channel fed from a queue that never blocks the connection. Durable
-events are always queued; an ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events
-are undelivered is dropped and counted in `Dropped()`. The channel closes when the run ends (`Ended()` is true), when `Close` is called, or when the
-connection ends (`Err()` says why).
+**Subscriptions** deliver events in order on a channel fed from a queue that never blocks the connection. An
+ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events are undelivered is dropped
+and counted in `Dropped()`. Durable events are never lost, and the queue is bounded: beyond `MaxQueuedEvents`
+(4096) undelivered durable events or `MaxQueuedBytes` (32 MiB) of them, the subscription unsubscribes, and once
+the consumer has read what it holds it subscribes again after the last event it holds, so the runtime sends the
+rest again (the same bounds as the Python and TypeScript bindings). The channel closes when the run ends
+(`Ended()` is true), when `Close` is called, when a notification does not validate, or when the connection ends
+(`Err()` says why).
 
 **Events** are `reins.Event` values with the type, run, seq, timestamp, the ephemeral flag and the raw JSON.
 `Decode()` returns a typed struct for each of the 33 event types (`*reins.RunCompleted`, `*reins.ToolFailed`, ...)
@@ -103,7 +107,13 @@ when the handshake itself fails, `Attach` closes them at once instead of waiting
 protocol version outside the offered range fails `Connect` and `Attach` with `unsupported_version` (`data.received`,
 `data.supported`).
 A served handler that panics, calls `runtime.Goexit`, returns an error code outside the registry (not `x_`) or a
-value or error data that cannot be encoded gets exactly one error reply; the connection carries on.
+value or error data that cannot be encoded, or returns an error whose `Error` method panics (it is described by its
+type instead), gets exactly one error reply; the connection carries on. A reply from the runtime without `v` fails
+its call with `invalid_message` (`data.path` `/v`, a missing member), one framed with another integer version with
+`unsupported_version` (`data.received`, `data.supported`), as the Rust codec and the other bindings report them.
+
+The composition layer (`reins.New`, `Agent`, the `coding` options) refuses a configuration with a `*reins.Error`
+whose code is `validation_failed`, as the Python and TypeScript bindings do.
 
 ## Serving controllers, tools, models and policies
 
@@ -133,7 +143,8 @@ Actions are built with `CallModel`, `CallTool`, `CallToolIn`, `Finish`, `FinishI
 canonical `ChatRequest` (`call.Chat()`) and returns a `ChatOutput`; its delta function streams `model.delta`
 events. Every request runs in its own goroutine, so implementations must be safe for concurrent use. The context
 of a request is cancelled by the runtime's `cancel` notification (deadline passed, run cancelled, reply no longer
-wanted) and when the connection ends; tool, model and policy contexts carry the request's `deadline_ms`.
+wanted) and when the connection ends; tool, model and policy contexts carry the request's `deadline_ms` (one beyond
+what a `time.Duration` holds, about 292 years, is clamped to it rather than wrapping into the past).
 
 What a handler returns is mapped as follows: a `*reins.Error` is sent as it is; `context.Canceled` becomes
 `cancelled`, `context.DeadlineExceeded` `deadline_exceeded`; any other error `tool_failed` (tools),
@@ -165,7 +176,7 @@ client, err := reins.Connect(ctx, reins.Options{
 
 Capabilities are negotiated per connection, not per controller (G3 in `docs/missing-primitives.md`). A script
 declares the capabilities it handles (`CapabilityDeclarer`; `ScriptCapabilities`, the same set as the Rust script
-controller: not `signal`, `verify` or `budget`), and `Connect` with `Options.Capabilities` nil offers only what
+controller: not `signal`, `verify`, `budget` or `children`), and `Connect` with `Options.Capabilities` nil offers only what
 every served controller that declares its capabilities handles. So a signal to a script's run fails with
 `unsupported_capability` instead of reaching a script that would drop it. A host that sets
 `Options.Capabilities` gets exactly that set; on a wider connection a Go script ignores signals and budgets, and
@@ -212,7 +223,7 @@ check's evidence joins the gate. `Agent.Start` starts the runtime on first use (
 configuration needs: host controllers of the loop (`HostLoop`), host tools, `ServedModel` models and `ServedPolicy`
 policies. `Agent.StartWith(ctx, task, reins.StartOptions{Run: id})` starts a run with an ID the host chose, so a
 host that lost a `start` reply can send it again (`conflict`, `run_exists`, starts nothing twice). The runtime the
-agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`), and
+agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`, `verify`, `budget` or `children`), and
 an agent refuses a connection that negotiated more. A `*Run` handle carries every host operation for its run.
 
 Two parts of the plan's sketch are not settings of a run, and the binding does not pretend they are:
@@ -241,16 +252,16 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `run_test.go` | A Go script served through the runtime with host tools (progress), a host model (deltas), a host policy that defers, approval and input resolution, checkpoints, emits, subscriptions with ephemeral events; closing and abandoning subscriptions; `signal` and `cancel` (the tool's context is cancelled), abandoned and deadline-bounded waits; `unsupported_capability` for signals; scripts with and without `verify`; finding the runtime; concurrent runs on one connection. |
 | `recovery_test.go` | `resume` in a second process after `Close`, and after `Kill` once the lease expires (SQLite store, state directory); artifacts of values beyond the inline limit. |
 | `errors_test.go` | How handler errors, panics and extension codes reach the run; `invalid_message` with `data.path`; `validation_failed`; a runtime that refuses its arguments or its store, its exit described once. |
-| `fake_test.go` | A fake runtime through `Attach`: a `hello` reply that chooses a version outside the offered range (refused at once), `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`. |
-| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors, an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
+| `fake_test.go` | A fake runtime through `Attach`: a `hello` reply that chooses a version outside the offered range (refused at once), `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`; a handler error whose `Error` method panics; a `deadline_ms` of 2^53-1. |
+| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
 | `script_journal_test.go` | Rust and Go script controllers on the same journals, and the recorded exchanges of `protocol/fixtures`. |
 | `contexts_test.go`, `wirefake_test.go` | Every call with a cancelled, expired or in-flight-cancelled context sends nothing or abandons cleanly (late replies discarded, abandoned subscriptions unsubscribed), goroutines back to their baseline; `Close` during in-flight calls and racing calls, with a handler that ignores its context. |
 | `process_test.go` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls: every pending call, served handler and subscription ends promptly with the exit status; a runtime that dies after `hello`; 32 runs from many goroutines on one runtime, closed while calls wait. |
-| `subscriptions_test.go` | Subscriptions ended by the runtime, by concurrent `Close` calls (one `unsubscribe`), by an invalid notification and by the connection; ephemeral floods; unknown events and members kept byte for byte; every registry code and application codes mapped to `*Error`. |
+| `subscriptions_test.go` | Subscriptions ended by the runtime, by concurrent `Close` calls (one `unsubscribe`), by an invalid notification and by the connection; ephemeral floods; a consumer that falls behind by more than the durable bounds (resubscribed, nothing lost); unknown events and members kept byte for byte; every registry code and application codes mapped to `*Error`. |
 | `handlers_test.go` | Served tools, models, policies and controllers that panic, call `runtime.Goexit`, block, ignore their deadline, are cancelled, or return bad codes, values, evidence or data; duplicate request IDs. |
 | `script_edge_test.go` | Rust and Go scripts on Unicode names, keys and values, numbers at the edges of 64 bits and doubles, deep nesting, long strings, custom events, rejected arguments, hand-written journals and the journal bound to the byte; scripts that reorder effects, change arguments, ask for fewer or more actions (the same determinism error in both); Go-only misuse (panics, foreign goroutines, blocking, values that are not JSON). |
 | `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
-| `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
+| `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget` or `children`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
 | `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
 | `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
 | `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only; with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |

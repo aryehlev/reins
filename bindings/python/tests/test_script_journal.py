@@ -1,7 +1,8 @@
-"""The script journal is shared by Python, Go and Rust: in every scenario the three script controllers
+"""The script journal is shared by Python, Go, Rust and TypeScript: in every scenario the script controllers
 decide each request identically (state, action and custom events, or the same error), each continuing
 from the others' states. These are the scenarios of bindings/go/script_journal_test.go and
-bindings/go/script_edge_test.go, with Python as a third language."""
+bindings/go/script_edge_test.go, with Python as a third language and TypeScript (its helper, run with node
+22.18 or later) as a fourth."""
 
 from __future__ import annotations
 
@@ -107,6 +108,29 @@ def test_repair_journals_are_shared(languages: Languages) -> None:
         lambda step, action: '{"type":"model","name":"coder","error":{"code":"model_failed","message":"overloaded","retryable":true}}',
     )
     assert decisions[-1].action()["error"]["message"] == "model action failed"
+
+
+def test_actions_are_asked_for_when_they_are_awaited(languages: Languages) -> None:
+    # Two actions created first and awaited in the other order: b is the first step in Rust, Python and
+    # TypeScript (their actions are lazy), and Go's version calls b first; an action never awaited is never
+    # asked for.
+    decisions = journal_scenario(
+        languages,
+        "deferred",
+        "{}",
+        lambda step, action: json.dumps({"type": "tool", "name": action["name"], "value": action["name"]}),
+    )
+    assert [decision.action() for decision in decisions] == [
+        {"type": "tool", "name": "b", "args": {"n": 2}},
+        {"type": "tool", "name": "a", "args": {"n": 1}},
+        {"type": "finish", "output": {"a": "a", "b": "b"}},
+    ]
+
+
+def test_the_typescript_script_runner_takes_part(languages: Languages) -> None:
+    if journal.typescript_command() is None:
+        pytest.skip(journal._typescript_problem)
+    assert [name for name, _ in languages.deciders()] == ["Rust", "Go", "Python", "TypeScript"]
 
 
 @pytest.mark.parametrize("answer", ["done", "blocked", "workspace", "fail", "tool error"])
@@ -487,3 +511,97 @@ def test_the_python_repair_script_matches_the_recorded_exchanges() -> None:
             assert _json.equal(decided.action(), recorded["action"]), (name, index, decided.action(), recorded["action"])
             assert "emit" not in decided.reply and "emit" not in recorded, (name, index)
             state = decided.raw_state()
+
+
+def reversed_members(value: Any) -> Any:
+    """value with the members of every object in reverse order (a store or another language may write
+    them in any order)."""
+    if isinstance(value, dict):
+        return {key: reversed_members(value[key]) for key in reversed(list(value))}
+    if isinstance(value, list):
+        return [reversed_members(item) for item in value]
+    return value
+
+
+def test_member_order_of_a_journal_does_not_matter(languages: Languages) -> None:
+    """Each language continues a journal whose objects (the state, its entries, their values and the
+    arguments of the next action) list their members in another order: the same decisions, since entries
+    are read by member name and arguments are hashed in their canonical form."""
+    calls = echo_input(
+        '{"kind":"model","name":"coder","args":{"b":1,"a":"é","n":{"z":[1,{"y":2,"x":1}]}}}',
+        '{"kind":"tool","name":"fs.read-1","args":{"path":"\U0001F600.txt","mode":"r"}}',
+        '{"kind":"tool","name":"fs.read-1","args":{"mode":"r","path":"\U0001F600.txt"}}',
+        {"kind": "checkpoint", "label": "שלום"},
+    )
+    reordered_input = _json.dumps_text(reversed_members(_json.loads(calls)))
+    state = "{}"
+    event = '{"type":"start"}'
+    for step in range(5):
+        plain = languages.decide_all("echo", request_line(f"run/{step}", calls, state, event))
+        reordered = languages.decide_all(
+            "echo", request_line(f"run/{step}", reordered_input, _json.dumps_text(reversed_members(_json.loads(state))), event)
+        )
+        for (name, a), (_, b) in zip(plain, reordered):
+            assert a.error is None and b.error is None, (name, a, b)
+            # The input lists its calls' arguments in another order too: the actions are equal as JSON.
+            assert _json.equal(a.action(), b.action()) and _json.equal(a.reply["state"], b.reply["state"]), (name, a, b)  # type: ignore[index]
+        action = plain[0][1].action()
+        if action["type"] == "finish":
+            assert len(action["output"]["results"]) == 4
+            return
+        state = plain[step % 3][1].raw_state()
+        event = echo_responder(step, action)
+    raise AssertionError("the echo script did not finish")
+
+
+def test_strings_are_compared_without_normalization(languages: Languages) -> None:
+    """The journal recorded a tool call whose argument is "é" precomposed; the script now asks with "é"
+    decomposed: the hashes differ (section 2.6: no normalization), and every language reports the same
+    determinism error."""
+    nfc, nfd = "é", "é"
+    recorded = digest({"text": nfc})
+    asked = digest({"text": nfd})
+    assert recorded != asked
+    line = request_line(
+        "run/1",
+        echo_input({"kind": "tool", "name": "t", "args": {"text": nfd}}),
+        '{"journal":[{"type":"tool","name":"t","args":"' + recorded + '","value":1}]}',
+        '{"type":"start"}',
+    )
+    decided = languages.decide_all("echo", line)
+    for _, outcome in decided:
+        assert outcome.error is not None and outcome.error["message"] == (
+            f"the script is not deterministic: step 1 asked for tool t with arguments {asked}, "
+            f"but the journal records tool t with arguments {recorded}"
+        ), outcome
+
+
+def test_reordered_effects_in_a_journal(languages: Languages) -> None:
+    """A journal whose entries are in another order than the script's actions (two tools with non-ASCII
+    arguments swapped, or a model call moved before a tool call): a determinism error at the first entry
+    that differs, identical in every language; the same journal in order continues."""
+    first = {"path": "a/\U0001F600", "text": EDGE_TEXT}
+    second = {"path": "b/ü", "big": 9007199254740991}
+    calls = echo_input({"kind": "tool", "name": "t", "args": first}, {"kind": "model", "name": "coder", "args": second},
+                       {"kind": "tool", "name": "t", "args": second})
+    entries = {
+        "tool-first": '{"type":"tool","name":"t","args":"' + digest(first) + '","value":1}',
+        "model": '{"type":"model","name":"coder","args":"' + digest(second) + '","value":{"text":"x"}}',
+        "tool-second": '{"type":"tool","name":"t","args":"' + digest(second) + '","value":2}',
+    }
+    in_order = languages.decide_all("echo", request_line(
+        "run/3", calls, '{"journal":[' + ",".join(entries.values()) + "]}", '{"type":"start"}'))
+    assert all(outcome.error is None and outcome.action()["type"] == "finish" for _, outcome in in_order), in_order
+    for order, want in {
+        ("model", "tool-first", "tool-second"):
+            f"step 1 asked for tool t with arguments {digest(first)}, but the journal records model coder with arguments {digest(second)}",
+        ("tool-first", "tool-second", "model"):
+            f"step 2 asked for model coder with arguments {digest(second)}, but the journal records tool t with arguments {digest(second)}",
+        ("tool-second", "model", "tool-first"):
+            f"step 1 asked for tool t with arguments {digest(first)}, but the journal records tool t with arguments {digest(second)}",
+    }.items():
+        state = '{"journal":[' + ",".join(entries[name] for name in order) + "]}"
+        decided = languages.decide_all("echo", request_line("run/3", calls, state, '{"type":"start"}'))
+        for name, outcome in decided:
+            assert outcome.error is not None and outcome.error["code"] == "internal", (order, name, outcome)
+            assert outcome.error["message"] == "the script is not deterministic: " + want, (order, name, outcome)

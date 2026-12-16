@@ -47,6 +47,8 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 # State directories and scratch files of the tests.
 tempfile = "3.10"
+# The digests of the conformance scenarios in the results file (conformance/README.md).
+sha2 = { workspace = true }
 
 [lints]
 workspace = true

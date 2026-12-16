@@ -3,17 +3,25 @@
 
     python3 conformance/tools/matrix.py            # rewrite conformance/MATRIX.md
     python3 conformance/tools/matrix.py --check    # exit 1 when MATRIX.md is not up to date
+                                                   # or a result is stale
 
 Inputs: every conformance/scenarios/*.json and every conformance/results/*.json (the format of
 conformance/schema/result.schema.json; a runner writes one when REINS_CONFORMANCE_RESULTS names
 the results directory, see conformance/README.md). Standard library only; the output depends on
 nothing but the inputs, so regenerating without new results changes nothing.
+
+Every result carries the digest of the scenario file the runner ran (the SHA-256 of its text with
+every CR LF turned into LF). A result whose digest is not that of the scenario file as it is now is
+stale: the scenario changed after the run. The matrix shows it as **STALE**, never as its outcome,
+and --check fails until the runner has run again.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -30,47 +38,101 @@ TRANSPORTS = {
     "raw": "the runner writes and reads lines itself (transport `raw`)",
     "http": "the HTTP transport of protocol section 11",
 }
+# How a package reaches the runtime: the columns of the packages table. `raw` is the runner's own
+# line writer, not the package's, so scenarios of transport `raw` count apart (RUNTIME_ONLY).
+PACKAGE_TRANSPORTS = ["pipes", "attach", "http"]
+RUNTIME_ONLY = "raw"
+# Worker SDKs that scenarios of category `workers` run as worker processes of the runtime.
+WORKER_PACKAGES = {
+    "python": "`reins.worker` of bindings/python",
+    "typescript": "`reins/worker` of bindings/typescript",
+}
 CAPABILITIES = ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit",
                 "children", "verify", "workspaces", "budget"]
 HOST_OPS = ["hello", "start", "events", "subscribe", "unsubscribe", "signal", "resolve", "cancel",
             "resume", "result", "artifact"]
 SERVED = ["controllers", "tools", "models", "policies"]
 CATEGORIES = ["results", "signals", "resolution", "cancellation", "recovery", "permissions",
-              "host-extensions", "malformed", "unknown-types", "payloads", "version"]
+              "host-extensions", "workers", "malformed", "unknown-types", "payloads", "version"]
 OUTCOMES = ["passed", "failed", "unsupported", "expected_failure", "unexpected_pass"]
+# What a cell shows: an outcome, "stale" (a result for another version of the scenario file) or
+# None (no result).
 CELL = {
     "passed": "pass",
     "failed": "**FAIL**",
     "unsupported": "unsupported",
     "expected_failure": "xfail",
     "unexpected_pass": "**XPASS**",
+    "stale": "**STALE**",
     None: "not run",
 }
+DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+def digest(data: bytes) -> str:
+    """The digest of a scenario file: the SHA-256 of its bytes with every CR LF turned into LF."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
 
 
 class InputError(Exception):
     pass
 
 
-def load_json(path: Path):
+def load_json(path: Path, data: bytes | None = None):
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads((path.read_bytes() if data is None else data).decode("utf-8"))
     except (OSError, ValueError) as error:
         raise InputError(f"{path}: {error}") from error
 
 
-def load_scenarios() -> dict[str, dict]:
+SCENARIO_TRANSPORTS = ["runtime", "raw", "fake"]
+
+
+def check_scenario(path: Path, scenario) -> None:
+    """What the matrix reads of a scenario must be there: a malformed file is an input error
+    (exit status 2), never a traceback that `--check` would report as "not up to date"."""
+    if not isinstance(scenario, dict) or scenario.get("name") != path.stem:
+        raise InputError(f"{path}: the scenario's name must be the file's stem")
+    if scenario.get("category") not in CATEGORIES:
+        raise InputError(f"{path}: unknown category {scenario.get('category')!r}")
+    if not isinstance(scenario.get("title"), str) or not scenario["title"].strip():
+        raise InputError(f"{path}: the scenario has no title")
+    if scenario.get("transport") not in SCENARIO_TRANSPORTS:
+        raise InputError(f"{path}: unknown transport {scenario.get('transport')!r}")
+    steps = scenario.get("steps")
+    if not isinstance(steps, list) or any(not isinstance(step, dict) or not isinstance(step.get("op"), str)
+                                          for step in steps):
+        raise InputError(f"{path}: steps must be an array of objects with an op")
+    capabilities = scenario.get("capabilities", [])
+    if not isinstance(capabilities, list) or any(not isinstance(item, str) for item in capabilities):
+        raise InputError(f"{path}: capabilities must be an array of strings")
+    if not isinstance(scenario.get("host", {}), dict):
+        raise InputError(f"{path}: host must be an object")
+    for member in ("expected_failure", "optional"):
+        if member in scenario and (not isinstance(scenario[member], dict)
+                                   or not isinstance(scenario[member].get("reason"), str)):
+            raise InputError(f"{path}: {member} must be an object with a reason")
+    packages = scenario.get("worker_packages", [])
+    if not isinstance(packages, list) or any(item not in WORKER_PACKAGES for item in packages):
+        raise InputError(f"{path}: worker_packages must list some of {', '.join(WORKER_PACKAGES)}")
+
+
+def load_scenarios() -> tuple[dict[str, dict], dict[str, str]]:
+    """The scenarios and the digests of their files, by name."""
     scenarios = {}
+    digests = {}
     for path in sorted(SCENARIOS.glob("*.json")):
-        scenario = load_json(path)
-        if not isinstance(scenario, dict) or scenario.get("name") != path.stem:
-            raise InputError(f"{path}: the scenario's name must be the file's stem")
-        if scenario.get("category") not in CATEGORIES:
-            raise InputError(f"{path}: unknown category {scenario.get('category')!r}")
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise InputError(f"{path}: {error}") from error
+        scenario = load_json(path, data)
+        check_scenario(path, scenario)
         scenarios[path.stem] = scenario
+        digests[path.stem] = digest(data)
     if not scenarios:
         raise InputError(f"no scenarios in {SCENARIOS}")
-    return scenarios
+    return scenarios, digests
 
 
 def load_results() -> list[dict]:
@@ -99,6 +161,10 @@ def load_results() -> list[dict]:
                         problems.append(f"a scenario entry without a name: {item!r}")
                     elif item.get("outcome") not in OUTCOMES:
                         problems.append(f"{item['name']}: unknown outcome {item.get('outcome')!r}")
+                    elif not isinstance(item.get("digest"), str) or not DIGEST.fullmatch(item["digest"]):
+                        problems.append(f"{item['name']}: digest is not a SHA-256 in lowercase hex")
+                    elif not isinstance(item.get("detail", ""), str):
+                        problems.append(f"{item['name']}: detail is not a string")
                     elif item["name"] in seen:
                         problems.append(f"{item['name']} is listed twice")
                     else:
@@ -157,18 +223,34 @@ def tally(cells: list[str | None]) -> str:
     text = f"{passed}/{total}"
     notes = []
     for outcome, label in (("failed", "FAIL"), ("unexpected_pass", "XPASS"), ("expected_failure", "xfail"),
-                           ("unsupported", "unsupported"), (None, "not run")):
+                           ("unsupported", "unsupported"), ("stale", "STALE"), (None, "not run")):
         count = other.count(outcome)
         if count:
             notes.append(f"{count} {label}")
     return text + (" (" + ", ".join(notes) + ")" if notes else "")
 
 
-def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
+def stale_results(digests: dict[str, str], results: list[dict]) -> list[tuple[str, str]]:
+    """(runner, scenario) of every result for another version of a scenario file that exists."""
+    return [(report["runner"], item["name"]) for report in results for item in report["scenarios"]
+            if item["name"] in digests and item["digest"] != digests[item["name"]]]
+
+
+def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[dict]) -> str:
     outcomes = {
         report["runner"]: {item["name"]: item for item in report["scenarios"]} for report in results
     }
     runners = [report["runner"] for report in results]
+
+    def state(runner: str, name: str) -> str | None:
+        """What the runner's result says of the scenario: its outcome, "stale", or None."""
+        item = outcomes[runner].get(name)
+        if item is None:
+            return None
+        return item["outcome"] if item["digest"] == digests[name] else "stale"
+
+    package_scenarios = [name for name, scenario in scenarios.items() if scenario["transport"] != RUNTIME_ONLY]
+    runtime_only = [name for name, scenario in scenarios.items() if scenario["transport"] == RUNTIME_ONLY]
     out: list[str] = []
     out += [
         "# Conformance matrix",
@@ -181,7 +263,9 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
         "",
         "Cells: `pass`; `**FAIL**`; `xfail`, a known defect the scenario declares (`expected_failure`); `**XPASS**`, a",
         "scenario declared to fail that passed; `unsupported`, a scenario the binding cannot express that the scenario",
-        "declares optional; `not run`, no result for it.",
+        "declares optional; `**STALE**`, a result for another version of the scenario file (it changed after the",
+        "run); `not run`, no result for it. A cell marked † is a scenario of transport `raw`: the runner writes and",
+        "reads the lines itself, so it checks the runtime, not the runner's package, and counts apart.",
         "",
         "## Packages and transports",
         "",
@@ -189,29 +273,35 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
     if not results:
         out += ["No results yet.", ""]
     else:
-        header = ["Runner", "Package", "Version", "Language"] + [f"`{name}`" for name in TRANSPORTS] + \
-                 ["passed", "failed", "xfail", "unsupported", "not run"]
+        header = ["Runner", "Package", "Version", "Language"] + [f"`{name}`" for name in PACKAGE_TRANSPORTS] + \
+                 ["passed", "failed", "xfail", "unsupported", "stale", "not run", f"runtime only (`{RUNTIME_ONLY}`)"]
         rows = []
         for report in results:
-            items = outcomes[report["runner"]]
-            counts = {outcome: 0 for outcome in OUTCOMES}
-            for name in scenarios:
-                item = items.get(name)
-                if item:
-                    counts[item["outcome"]] += 1
-            missing = sum(1 for name in scenarios if name not in items)
+            runner = report["runner"]
+            counts = {outcome: 0 for outcome in [*OUTCOMES, "stale", None]}
+            for name in package_scenarios:
+                counts[state(runner, name)] += 1
             rows.append([
-                f"`{report['runner']}`", escape(report["package"]), escape(report["version"]),
+                f"`{runner}`", escape(report["package"]), escape(report["version"]),
                 escape(report["language"]),
-                *["yes" if name in report["transports"] else "—" for name in TRANSPORTS],
+                *["yes" if name in report["transports"] else "—" for name in PACKAGE_TRANSPORTS],
                 str(counts["passed"]), str(counts["failed"] + counts["unexpected_pass"]),
-                str(counts["expected_failure"]), str(counts["unsupported"]), str(missing),
+                str(counts["expected_failure"]), str(counts["unsupported"]), str(counts["stale"]), str(counts[None]),
+                tally([state(runner, name) for name in runtime_only]),
             ])
         out += table(header, rows)
         out += [""]
-    out += ["Transports:", ""]
-    out += [f"* `{name}`: {meaning}." for name, meaning in TRANSPORTS.items()]
-    out += [""]
+    out += [
+        f"The counts are of the {len(package_scenarios)} scenarios the runner plays through its package (transports "
+        f"`runtime` and `fake`); the last column, of the {len(runtime_only)} scenarios of transport `{RUNTIME_ONLY}`, "
+        "which the runner writes to the runtime itself.",
+        "",
+        "Transports of the packages:",
+        "",
+    ]
+    out += [f"* `{name}`: {TRANSPORTS[name]}." for name in PACKAGE_TRANSPORTS]
+    out += ["", f"`{RUNTIME_ONLY}` in a runner's results says that it plays the scenarios of transport `{RUNTIME_ONLY}`: "
+            "it writes and reads their lines itself, without its package.", ""]
 
     out += ["## Scenarios", ""]
     for category in CATEGORIES:
@@ -223,21 +313,21 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
         for name in names:
             scenario = scenarios[name]
             row = [f"[`{name}`](scenarios/{name}.json)", escape(scenario["title"]), f"`{scenario['transport']}`"]
+            mark = "†" if scenario["transport"] == RUNTIME_ONLY else ""
             for runner in runners:
-                item = outcomes[runner].get(name)
-                row.append(CELL[item["outcome"] if item else None])
+                row.append(CELL[state(runner, name)] + mark)
             rows.append(row)
         out += table(["Scenario", "What it checks", "Transport"] + [f"`{runner}`" for runner in runners], rows)
         out += [""]
 
-    def coverage(title: str, intro: str, column: str, keys: list[str], has) -> list[str]:
+    def coverage(title: str, intro: str, column: str, keys: list[str], has, label=lambda key: f"`{key}`") -> list[str]:
         lines = [f"## {title}", "", intro, ""]
         rows = []
         for key in keys:
-            names = [name for name, scenario in scenarios.items() if has(scenario, key)]
-            row = [f"`{key}`", str(len(names))]
+            names = [name for name in package_scenarios if has(scenarios[name], key)]
+            row = [label(key), str(len(names))]
             for runner in runners:
-                row.append(tally([outcomes[runner].get(name, {}).get("outcome") for name in names]))
+                row.append(tally([state(runner, name) for name in names]))
             rows.append(row)
         lines += table([column, "Scenarios"] + [f"`{runner}`" for runner in runners], rows)
         lines += [""]
@@ -256,6 +346,13 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
         "Served extensions",
         "What the host serves on its own connection (section 8.12), through the binding's API for it.",
         "Served by the host", SERVED, lambda scenario, key: key in served(scenario))
+    out += coverage(
+        "Worker packages",
+        "Worker SDKs that scenarios run as worker processes of the runtime (`config.workers`), next to a host in the "
+        "runner's language: passed of the scenarios whose `worker_packages` name the SDK. The Go binding has no "
+        "worker SDK.",
+        "Worker SDK", list(WORKER_PACKAGES), lambda scenario, key: key in scenario.get("worker_packages", []),
+        lambda key: f"`{key}`: {WORKER_PACKAGES[key]}")
 
     known = [(name, scenario["expected_failure"]) for name, scenario in scenarios.items()
              if "expected_failure" in scenario]
@@ -290,6 +387,13 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
         out += ["None."]
     out += [""]
 
+    stale = stale_results(digests, results)
+    if stale:
+        out += ["## Stale results", "",
+                "Results for another version of the scenario file; run the runner again.", ""]
+        out += [f"* `{runner}`: `{name}`" for runner, name in sorted(stale)]
+        out += [""]
+
     unknown = sorted({(runner, name) for runner in runners for name in outcomes[runner] if name not in scenarios})
     if unknown:
         out += ["## Results for scenarios that no longer exist", ""]
@@ -300,17 +404,27 @@ def generate(scenarios: dict[str, dict], results: list[dict]) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--check", action="store_true", help="exit 1 when MATRIX.md is not up to date")
+    parser.add_argument("--check", action="store_true",
+                        help="exit 1 when MATRIX.md is not up to date or a result is stale")
     arguments = parser.parse_args()
     try:
-        text = generate(load_scenarios(), load_results())
+        scenarios, digests = load_scenarios()
+        results = load_results()
+        text = generate(scenarios, digests, results)
     except InputError as error:
         print(f"matrix.py: {error}", file=sys.stderr)
         return 2
+    stale = stale_results(digests, results)
+    if stale:
+        listed = ", ".join(f"{runner}: {name}" for runner, name in sorted(stale))
+        print(f"matrix.py: {len(stale)} stale result" + ("" if len(stale) == 1 else "s")
+              + f" (the scenario changed after the run; run the runner again): {listed}", file=sys.stderr)
     if arguments.check:
         current = MATRIX.read_text(encoding="utf-8") if MATRIX.exists() else ""
         if current != text:
             print(f"matrix.py: {MATRIX} is not up to date; run python3 conformance/tools/matrix.py", file=sys.stderr)
+            return 1
+        if stale:
             return 1
         print(f"{MATRIX} is up to date")
         return 0

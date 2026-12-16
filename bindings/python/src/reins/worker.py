@@ -74,8 +74,8 @@ async def serve_async(
     grace: float = 5.0,
 ) -> bool:
     """Serve on the file descriptors until read_fd ends. Returns whether every handler stopped within grace
-    seconds of the end: coroutine handlers are cancelled, plain functions see ``call.cancelled`` set and may
-    return, but a thread cannot be stopped."""
+    seconds of the end: coroutine handlers are cancelled (one may ignore its cancellation), plain functions
+    see ``call.cancelled`` set and may return, but a thread cannot be stopped."""
     handlers = _peer.Handlers.build(controllers, tools, models, None)
     if capabilities is None:
         capabilities = served_capabilities(controllers)
@@ -95,10 +95,12 @@ async def serve_async(
     await connection.closed.wait()
     loop = asyncio.get_running_loop()
     began = loop.time()
-    await connection.wait_handlers(grace)
+    returned = await connection.wait_handlers(grace)
     stopped = await _peer.threads_stopped(grace - (loop.time() - began))
     await connection.aclose_io(1.0)
-    return stopped
+    if not returned:
+        log("reins: a handler did not return within the grace after the end of the input; its reply is not sent")
+    return returned and stopped
 
 
 def serve(
@@ -121,9 +123,10 @@ def serve(
     protocol gets a private copy of standard output, and file descriptor 1 (``print``, subprocesses) goes to
     standard error.
 
-    It returns once standard input has ended and the handlers have stopped. A plain-function handler that is
-    still running ``grace`` seconds after the end cannot be stopped: the process then exits at once with
-    status 0 (``os._exit``), since nothing it computes can be delivered any more.
+    It returns once standard input has ended and the handlers have stopped. A handler that is still running
+    ``grace`` seconds after the end (a thread, which cannot be stopped, or a coroutine that ignores its
+    cancellation) makes the process exit at once with status 0 (``os._exit``), since nothing it computes can
+    be delivered any more.
     """
     write_fd = 1
     if protect_stdout:

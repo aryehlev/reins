@@ -1,0 +1,22 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "malformed-runtime-oversized-line",
+  "category": "malformed",
+  "title": "A line from the runtime longer than 16 MiB is a fault of the connection",
+  "description": "A fake runtime answers events with a reply that would be valid (an extension member pads it) but whose line is longer than 16 MiB (section 2.1). A receiver must not accept it: the call in flight fails with invalid_message and the binding closes the connection.",
+  "spec": ["2.1", "2.7"],
+  "capabilities": [],
+  "transport": "fake",
+  "fake": [
+    {"recv": {"v": 1, "op": "hello"}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1"}, "capabilities": ["model", "tool", "finish", "fail"]}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 0}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"events": [], "next": 0, "status": "running", "done": false}, "x_pad": {"$repeat": ["x", 16777216]}}}
+  ],
+  "steps": [
+    {"op": "events", "run": "r", "after": 0, "error": {"code": "invalid_message"}},
+    {"op": "events", "run": "r", "after": 0, "error": {"code": "invalid_message"}, "note": "The binding closed the connection at the fault: later calls fail with the same error."},
+    {"op": "transcript"}
+  ]
+}

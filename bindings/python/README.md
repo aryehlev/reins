@@ -77,7 +77,9 @@ asyncio.run(main())
 ```
 
 The synchronous wrapper takes the same arguments and runs the asyncio client on an event loop in a background
-thread; every method blocks, and takes `timeout=` (seconds):
+thread; every method blocks, and takes `timeout=` (seconds). It refuses (`RuntimeError`) to be created or called
+where an event loop is running, its own included (a coroutine handler it serves): a blocking call there would stop
+that loop, or never return; use `reins.aio` there. A call after `close()` raises `RuntimeError` too:
 
 ```python
 with reins.Client(store=reins.sqlite_store("/var/lib/app/runs.db")) as client:
@@ -110,10 +112,15 @@ within 50 ms of the deadline it asks once without a wait, then sleeps until the 
 **One reader, one writer.** A connection has one task that reads lines and one that writes them; calls, served
 handlers and subscriptions only queue lines. Every call may be made from any task of the connection's loop.
 
-**Subscriptions** deliver events in order from a queue that never blocks the connection. Durable events are always
-queued; an ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events are undelivered
-is dropped and counted in `dropped`. The iteration ends when the run ends (`ended` is true) or `close()` is called;
-when the connection ends it raises the error that ended it.
+**Subscriptions** deliver events in order from a queue that never blocks the connection, and a slow reader holds
+bounded memory. An ephemeral event (`model.delta`, `tool.progress`) that arrives while 1024 or more events are
+undelivered is dropped and counted in `dropped`. Durable events are queued up to `aio.MAX_QUEUED_EVENTS` (4096)
+undelivered durable events or `aio.MAX_QUEUED_BYTES` (32 MiB of lines; always at least one event); the event that
+would exceed either is not queued, the subscription is unsubscribed, and once the reader has taken every queued
+event the client subscribes again after the last durable event it delivered, so the runtime sends the rest from
+its log: no durable event is lost or repeated, and `id` changes. Ephemeral events of that interval are lost and
+not counted. The iteration ends when the run ends (`ended` is true) or `close()` is called; when the connection
+ends it raises the error that ended it, and a subscribe that fails raises its error.
 
 **Events** are classes of `reins.events` (`RunCompleted`, `ToolFailed`, ... one for each of the 33 types) with the
 type, run, seq, timestamp and `is_ephemeral`; an event type this version does not know is an `UnknownEvent`. Every
@@ -136,7 +143,11 @@ except reins.Error as failure:
 ```
 
 When the connection ends, every pending and later call raises `reins.ConnectionClosed` (a `reins.Error`) with the
-cause: `invalid_message` for a malformed line, or how the process exited and its last diagnostics. `close()` is
+cause: `invalid_message` for a malformed line, or how the process exited and its last diagnostics. A reply from the
+runtime without `v` fails its call with `invalid_message` (`data.path` `/v`, a missing member), one framed with
+another integer version with `unsupported_version` (`data.received`, `data.supported`). The composition layer
+(`reins.Agent`, `reins.coding`) refuses a configuration that does not fit together with a `reins.Error` whose code
+is `validation_failed`, as the Go and TypeScript bindings do. `close()` is
 bounded by `shutdown_timeout`: it cancels served handlers, waits for them and for the runtime, and returns even
 when a plain-function handler ignores `call.cancelled` (its thread is left running). `async with` and `with`
 close the client; an error from closing does not hide an exception that is already propagating.
@@ -174,15 +185,20 @@ tool's `progress(item)` streams `tool.progress` events.
 Coroutine functions run as tasks on the connection's loop; plain functions run in threads. Every request runs
 concurrently with the others. The runtime's `cancel` notification (deadline passed, run cancelled, reply no
 longer wanted) cancels the handler's task, after which nothing more is sent for that request; a plain function
-sees `call.cancelled` (a `threading.Event`) set. A request's `deadline_ms` ends the handler with
-`deadline_exceeded` (`call.deadline` is on the `time.monotonic()` clock, `call.remaining()` the seconds left).
+sees `call.cancelled` (a `threading.Event`) set. A request's `deadline_ms` is answered with `deadline_exceeded`
+when it passes, and the handler is cancelled (`call.deadline` is on the `time.monotonic()` clock,
+`call.remaining()` the seconds left); a handler that swallows its cancellation or keeps running is not waited
+for, and what it returns later is discarded.
 
 What a handler raises is mapped as follows: a `reins.Error` whose code is registered or an application code
 (`x_...`) is sent as it is; another code becomes the handler's fallback code with the note; `CancelledError`
 becomes `cancelled`; any other exception `tool_failed` (tools), `model_failed` (models) or `internal` (controllers,
-policies), and is logged with its traceback. A value, evidence or error data that cannot be encoded (NaN, an
-object that is not JSON) gets exactly one error reply; the connection carries on. The runtime then restricts what
-each extension may report (section 4.4).
+policies), and is logged with its traceback; an exception whose `__str__` raises is described by its type
+instead. A value, evidence or error data that cannot be encoded (NaN, an object that is not JSON) gets exactly
+one error reply, and so does a decision or tool result that would not validate against the schema (an action
+member of the wrong type, a custom event without a name, evidence whose `passed` is not a boolean), with the
+problem's `data.path`; the connection carries on. The runtime then restricts what each extension may report
+(section 4.4).
 
 The binding also answers what a correct runtime never sends: requests of another version get
 `unsupported_version`, unknown ops `unsupported_op`, requests that do not match the schema `invalid_message` with
@@ -192,7 +208,7 @@ or a reply for an ID that is not in flight is ignored and logged.
 
 **Capabilities** are negotiated per connection. `connect` without `capabilities=` offers every capability of
 version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): a controller that declares
-`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`: no `signal`, `verify` or `budget`) removes what
+`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`: no `signal`, `verify`, `budget` or `children`) removes what
 it does not handle. So a signal to a script's run fails with `unsupported_capability` instead of reaching a script
 that would drop it. `capabilities=` sets the offer exactly.
 
@@ -241,14 +257,18 @@ A script runs again from the start at each decision; the outcomes of its earlier
 the controller state. The journal format is exactly that of `core/src/script.rs` and the Go binding:
 `{"journal": [...], "pending": {...}}`, each entry the controller event plus `"args": "sha256:<hex>"` of the RFC
 8785 form of the arguments, with the same determinism checks, the same error messages and the same 1 MiB default
-bound (measured as `serde_json` writes the state; `Script(fn, journal_limit=...)`). A state written by Rust, Go or
-Python is continued by any of them (`tests/test_script_journal.py`).
+bound (measured as `serde_json` writes the state; `Script(fn, journal_limit=...)`). A state written by Rust, Go,
+TypeScript or Python is continued by any of them (`tests/test_script_journal.py` runs the Rust, Go and TypeScript
+helpers).
 
 A script must be deterministic and must await only its context: no clock, random numbers, files or network.
 Python detects a script that awaits anything else (a sleep, a task, a future) and fails the decision with
 `internal` ("the script awaited something other than its context"). A script is suspended at its first action
 without a journal entry by closing its coroutine, so `finally` blocks run, but actions they ask for are not
-recorded. A `reins.Error` that escapes the script ends the run with `blocked`; any other exception fails the
+recorded, and whatever they raise while the script is suspended (a name the suspended action never bound,
+a `reins.Error` of the cleanup, a `RuntimeError` for an action they await, any other exception) is discarded, as
+Rust drops a suspended future and TypeScript leaves its promise pending; only `KeyboardInterrupt` and
+`SystemExit` propagate. A `reins.Error` that escapes the script ends the run with `blocked`; any other exception fails the
 decision with `internal`.
 
 Where the plan's sketch has no meaning on the wire, the binding says what it does instead:
@@ -299,7 +319,7 @@ Loops are `coding.repair()`, `coding.review()`, `reins.builtin_loop(name)`, `rei
 `connect`) and serves what the configuration needs: host controllers of the loop, host tools, `served_model`
 models and `served_policy` policies. `agent.start_with(task, run_id)` starts a run with an ID the host chose, so a
 host that lost a `start` reply can send it again (`conflict`, `run_exists`, starts nothing twice). The runtime the
-agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`), and
+agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`, `verify`, `budget` or `children`), and
 an agent refuses a connection that negotiated more. A `Run` handle carries every host operation for its run;
 `agent.run(run_id)` makes one for an existing run.
 
@@ -345,9 +365,9 @@ so `print` and the output of subprocesses cannot corrupt the protocol (`protect_
 
 When standard input ends, the worker cancels what is in flight (coroutine handlers are cancelled, plain functions
 see `call.cancelled` set), waits up to `grace` seconds (default 5) for its handlers and returns. A thread that is
-still running then cannot be stopped from Python, so `serve` ends the process with `os._exit(0)` after flushing
-standard error. `serve_async(...)` is the same on a running loop with any file descriptors, and returns whether
-every handler stopped.
+still running then cannot be stopped from Python, and a coroutine that swallows its cancellation would keep the
+loop alive, so `serve` ends the process with `os._exit(0)` after flushing standard error. `serve_async(...)` is
+the same on a running loop with any file descriptors, and returns whether every handler stopped.
 
 ## Tests
 
@@ -358,7 +378,9 @@ interactive input. The tests need a runtime: `REINS_RUNTIME` when it is set (it 
 saying why, only when there is none of these; a build that fails fails them. The cross-language journal tests also
 build a Rust program against `reins-core` (`bindings/go/testdata/scriptjournal/src/main.rs`, with a manifest
 generated in `target/reins-py-journal-check`, `cargo build --offline`) and the Go helper in `tests/gojournal`
-(`go build` with `GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly`), and skip only without cargo or go.
+(`go build` with `GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=readonly`), and skip only without cargo or go; they
+run the TypeScript helper (`bindings/typescript/test/journal-helper.ts`) with a Node.js of 22.18 or later, and
+leave TypeScript out, saying why, without one.
 
 Every line the binding sends in the tests is validated against the protocol's schemas. The packaged schemas
 (`src/reins/schema`) are copies of `protocol/schema`; a test fails when they drift, and
@@ -371,11 +393,12 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
 | `test_fake.py` | A fake runtime over a socket pair (`aio.attach`): lines of 16 MiB and one byte more, `unsupported_version`, `unsupported_op`, `invalid_message` with `data.path`, decide without `op`, ignored cancels and replies, connection faults, unknown event types and members, ephemeral floods, no deltas after `cancel`, handlers that raise, return bad codes, values, evidence or data, block, or ignore their deadline, duplicate request IDs, artifact reads that are not the artifact, `wait` near its deadline (one `result` request), every registry code. |
 | `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
-| `test_script_journal.py` | Rust, Go and Python script controllers on the same journals, each continuing the others' state (repair, probe, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts), and the recorded exchanges of `protocol/fixtures`. |
+| `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
 | `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing. |
 | `test_worker.py` | A Python worker (`tests/workers/sample_worker.py`) started by the runtime: its script controller, tool and model complete a run. The same worker driven line by line: `hello`, malformed lines on standard error, `invalid_message`, `unsupported_op`, `unsupported_version`, concurrency, `cancel`, `deadline_exceeded`, streamed deltas, `unsupported_capability`, `not_found`, a `print` kept off the protocol; exit at end of input once a thread handler honours `call.cancelled`, and after the grace with a thread that does not stop. |
 | `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
 | `test_exit.py` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to Python with a served editor and the parity worker `tests/workers/parity_worker.py`; then `coding.repair` again with a provider served by the test (part E), and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
+| `test_adversarial.py` | Cancellation (task cancel, `wait_for`) of every call without leaked tasks; exceptions without a string form and decisions or results that would not validate, answered once; `close` with calls, handlers and subscriptions in flight; the runtime killed under a subscription, a streamed model and the synchronous client; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count and by bytes, against a fake and against the runtime); subscriptions closed by either side; unknown members and codes kept; every registry code (checked against the schema) raised by a handler; handlers that swallow cancellation or return what cannot be sent; the synchronous client in a running loop; a worker (`tests/workers/adversarial_worker.py`) given malformed lines, invalid UTF-8, lone surrogates, Unicode, 16 MiB replies, cancels and a handler that never returns. |
 | `test_conformance.py` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance_runner.py`, `conformance_patterns.py`); with `REINS_CONFORMANCE_RESULTS` set it writes `python.json` for `conformance/MATRIX.md`. |
 
 ## Gaps
@@ -384,9 +407,12 @@ What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
 carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
-`core/src/script.rs`), P1 (workers cannot read or create artifacts), P7 (a trial workspace cannot be discarded)
-and P8 (no served context builders, verifiers or observers) apply to Python as they do to Go; S1 (no structured
-model call), S2 (an output cannot hold the diff) and S3 (a worker's environment is cleared) are the conventions
-above. G7 does not apply: Python detects a script that awaits something other than its context. G5 (the
+`core/src/script.rs`), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff:
+the exit test reads the diff's text and applies nothing), P7 (a trial workspace cannot be discarded) and P8 (no
+served context builders, verifiers or observers) apply to Python as they do to Go, and so do entries 1 and 2 of
+step 4 (a decide request carries neither the run's tool specifications nor its `verify.require`: `coding.repair`
+writes its checks and the gate from one list and checks that the tools it uses are tools of the run, and a script
+names its tools itself); S1 (no structured model call), S2 (an output cannot hold the diff) and S3 (a worker's
+environment is cleared) are the conventions above. G7 does not apply: Python detects a script that awaits something other than its context. G5 (the
 specification's example `args_hash`) was resolved in step 6: `test_json.py` checks the digest of every hashed
 fixture.

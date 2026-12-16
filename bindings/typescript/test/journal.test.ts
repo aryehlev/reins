@@ -9,22 +9,22 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { JsonNumber, type TreeObject, argsHash, isTreeObject, jsonEqual, parseTree, stringify, writeWire } from "../src/json.ts";
+import { JsonNumber, type Tree, type TreeObject, argsHash, isTreeObject, jsonEqual, parseTree, stringify, writeWire } from "../src/json.ts";
 import { decideCall } from "../src/served.ts";
 import {
   type Decided,
-  type Helper,
+  type Helpers,
   type Responder,
   SCRIPTS,
+  decideEverywhere,
   errorMessage,
   journalScenario,
   journalSkip,
+  pythonHelperPath,
   requestText,
   resetUnstable,
-  sameDecision,
   show,
   startHelpers,
-  tsDecide,
 } from "./journal.ts";
 import { repoRoot } from "./paths.ts";
 
@@ -42,13 +42,8 @@ function actionOf(decided: Decided): TreeObject {
 }
 
 /** Every language decides one request; all must agree. */
-async function decideAll(helpers: { rust: Helper; go: Helper }, name: string, request: string, label: string): Promise<Decided> {
-  const fromRust = await helpers.rust.decide(name, request);
-  const fromGo = await helpers.go.decide(name, request);
-  const fromTs = await tsDecide(name, request);
-  assert.ok(sameDecision(fromRust, fromTs), `${label}: TypeScript disagrees\nRust: ${show(fromRust)}\nTS:   ${show(fromTs)}`);
-  assert.ok(sameDecision(fromRust, fromGo), `${label}: Go disagrees\nRust: ${show(fromRust)}\nGo:   ${show(fromGo)}`);
-  return fromRust;
+async function decideAll(helpers: Helpers, name: string, request: string, label: string): Promise<Decided> {
+  return (await decideEverywhere(helpers, name, request, label))[0]!;
 }
 
 const shoutFailure = "test_empty_input: expected '' but got '!'";
@@ -123,6 +118,28 @@ describe("script journals are shared with Rust and Go", { skip }, () => {
       () => `{"type":"model","name":"coder","error":{"code":"model_failed","message":"overloaded","retryable":true}}`,
     );
     assert.match(writeWire(actionOf(decisions.at(-1)!)), /model action failed/);
+  });
+
+  test("actions are asked for when they are awaited", async () => {
+    // Two actions created first and awaited in the other order: b is the first step in Rust,
+    // TypeScript and Python (their actions are lazy), and Go's version calls b first; an action
+    // that is never awaited is never asked for.
+    const decisions = await journalScenario(
+      helpers,
+      "deferred",
+      "{}",
+      (_step, action) => `{"type":"tool","name":${JSON.stringify(action["name"])},"value":${JSON.stringify(action["name"])}}`,
+    );
+    assert.equal(decisions.length, 3);
+    const expected = [`{"type":"tool","name":"b","args":{"n":2}}`, `{"type":"tool","name":"a","args":{"n":1}}`, `{"type":"finish","output":{"a":"a","b":"b"}}`];
+    for (const [index, want] of expected.entries()) {
+      const action = actionOf(decisions[index]!);
+      assert.ok(jsonEqual(action, parseTree(want).value), `step ${index}: ${writeWire(action)}, want ${want}`);
+    }
+  });
+
+  test("the Python script runner takes part", { skip: pythonHelperPath().skip ?? false }, () => {
+    assert.ok(helpers.python !== undefined);
   });
 
   test("probe", async () => {
@@ -509,6 +526,127 @@ describe("unstable scripts fail the same way in every language", { skip }, () =>
       }
     } finally {
       await helpers.close();
+    }
+  });
+});
+
+/** value with the members of every object in reverse order (a store or another language may write them in any order). */
+function reversedMembers(value: Tree): Tree {
+  if (Array.isArray(value)) return value.map(reversedMembers);
+  if (!isTreeObject(value)) return value;
+  const reversed: TreeObject = Object.create(null);
+  for (const key of Object.keys(value).reverse()) reversed[key] = reversedMembers(value[key]!);
+  return reversed;
+}
+
+describe("journals in another shape than the script's", { skip }, () => {
+  let helpers: ReturnType<typeof startHelpers>;
+  before(() => {
+    helpers = startHelpers();
+  });
+  after(() => helpers.close());
+
+  test("the member order of a journal does not matter", async () => {
+    // Entries are read by member name and arguments are hashed in their canonical form, so a state,
+    // its entries, their values and the next action's arguments in another member order give the
+    // same decisions in every language.
+    const calls = echoInput(
+      raw(`{"kind":"model","name":"coder","args":{"b":1,"a":"\u{e9}","n":{"z":[1,{"y":2,"x":1}]}}}`),
+      raw(`{"kind":"tool","name":"fs.read-1","args":{"path":"\u{1F600}.txt","mode":"r"}}`),
+      raw(`{"kind":"tool","name":"fs.read-1","args":{"mode":"r","path":"\u{1F600}.txt"}}`),
+      { kind: "checkpoint", label: "\u{5e9}\u{5dc}\u{5d5}\u{5dd}" },
+    );
+    const reorderedInput = writeWire(reversedMembers(raw(calls)));
+    assert.notEqual(reorderedInput, calls);
+    let state = "{}";
+    let event = `{"type":"start"}`;
+    for (let step = 0; step < 5; step++) {
+      const plain = await decideAll(helpers, "echo", requestText(`run/${step}`, calls, state, event), `step ${step}`);
+      const reordered = await decideAll(
+        helpers,
+        "echo",
+        requestText(`run/${step}`, reorderedInput, writeWire(reversedMembers(raw(state))), event),
+        `step ${step}, reordered`,
+      );
+      assert.ok(reply(plain) && reply(reordered), `step ${step}: ${show(plain)} / ${show(reordered)}`);
+      assert.ok(jsonEqual(reply(plain)!["action"], reply(reordered)!["action"]), `step ${step}: ${show(plain)} / ${show(reordered)}`);
+      assert.ok(jsonEqual(reply(plain)!["state"], reply(reordered)!["state"]), `step ${step}: ${show(plain)} / ${show(reordered)}`);
+      const action = actionOf(plain);
+      if (action["type"] === "finish") {
+        assert.equal(((action["output"] as TreeObject)["results"] as Tree[]).length, 4);
+        return;
+      }
+      state = writeWire(reply(plain)!["state"]!);
+      event = echoResponder()(step, action);
+    }
+    assert.fail("the echo script did not finish");
+  });
+
+  test("strings are compared without normalization", async () => {
+    // The journal recorded a tool call whose argument is "é" precomposed; the script now asks with
+    // "é" decomposed: the hashes differ (section 2.6) and every language reports the same error.
+    const recorded = argsHash({ text: "\u{e9}" });
+    const asked = argsHash({ text: "e\u{301}" });
+    assert.notEqual(recorded, asked);
+    const decided = await decideAll(
+      helpers,
+      "echo",
+      requestText(
+        "run/1",
+        echoInput({ kind: "tool", name: "t", args: { text: "e\u{301}" } }),
+        `{"journal":[{"type":"tool","name":"t","args":"${recorded}","value":1}]}`,
+        `{"type":"start"}`,
+      ),
+      "NFD after NFC",
+    );
+    assert.equal(
+      errorMessage(decided),
+      `the script is not deterministic: step 1 asked for tool t with arguments ${asked}, but the journal records tool t with arguments ${recorded}`,
+    );
+  });
+
+  test("reordered effects in a journal", async () => {
+    // Entries in another order than the script's actions (two tools with non-ASCII arguments
+    // swapped, a model call moved before a tool call): a determinism error at the first entry that
+    // differs, identical in every language; the same journal in order continues.
+    const first = { path: "a/\u{1F600}", text: edgeText };
+    const second = { path: "b/\u{fc}", big: 9007199254740991 };
+    const calls = echoInput(
+      { kind: "tool", name: "t", args: first },
+      { kind: "model", name: "coder", args: second },
+      { kind: "tool", name: "t", args: second },
+    );
+    const entries: Record<string, string> = {
+      "tool-first": `{"type":"tool","name":"t","args":"${argsHash(first)}","value":1}`,
+      model: `{"type":"model","name":"coder","args":"${argsHash(second)}","value":{"text":"x"}}`,
+      "tool-second": `{"type":"tool","name":"t","args":"${argsHash(second)}","value":2}`,
+    };
+    const decide = (order: string[]) =>
+      decideAll(
+        helpers,
+        "echo",
+        requestText("run/3", calls, `{"journal":[${order.map((name) => entries[name]).join(",")}]}`, `{"type":"start"}`),
+        order.join(", "),
+      );
+    assert.equal(actionOf(await decide(["tool-first", "model", "tool-second"]))["type"], "finish");
+    const cases: [string[], string][] = [
+      [
+        ["model", "tool-first", "tool-second"],
+        `step 1 asked for tool t with arguments ${argsHash(first)}, but the journal records model coder with arguments ${argsHash(second)}`,
+      ],
+      [
+        ["tool-first", "tool-second", "model"],
+        `step 2 asked for model coder with arguments ${argsHash(second)}, but the journal records tool t with arguments ${argsHash(second)}`,
+      ],
+      [
+        ["tool-second", "model", "tool-first"],
+        `step 1 asked for tool t with arguments ${argsHash(first)}, but the journal records tool t with arguments ${argsHash(second)}`,
+      ],
+    ];
+    for (const [order, want] of cases) {
+      const decided = await decide(order);
+      assert.equal((decided["error"] as TreeObject | undefined)?.["code"], "internal", show(decided));
+      assert.equal(errorMessage(decided), `the script is not deterministic: ${want}`);
     }
   });
 });

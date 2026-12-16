@@ -211,3 +211,66 @@ pub fn gone(pid: u32) -> bool {
             .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
     }
 }
+
+/// The misbehaving fixture server script.
+pub fn hostile_fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hostile_server.py")
+}
+
+/// A server named `name` running the misbehaving fixture with `args` (its state directory is
+/// the server's record directory); `config` is merged into its configuration and `tweak`
+/// adjusts the options.
+pub fn hostile_named(
+    name: &str,
+    args: &[&str],
+    config: Value,
+    tweak: impl FnOnce(&mut McpOptions),
+) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = vec![
+        json!("python3"),
+        json!(hostile_fixture().to_str().unwrap()),
+        json!("--state"),
+        json!(dir.path().to_str().unwrap()),
+    ];
+    command.extend(args.iter().map(|arg| json!(arg)));
+    let mut value = json!({"command": command});
+    if let Value::Object(extra) = config {
+        for (key, member) in extra {
+            value[key] = member;
+        }
+    }
+    let config: ServerConfig = serde_json::from_value(value).unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let mut options = options(&lines);
+    tweak(&mut options);
+    let server = McpServer::new(name, config, options).unwrap();
+    Fx { server, dir, lines }
+}
+
+/// A server `fx` running the misbehaving fixture with `args`.
+pub fn hostile(args: &[&str]) -> Fx {
+    hostile_named("fx", args, json!({}), |_| {})
+}
+
+/// Invoke `tool` with `args` and a deadline of `deadline_ms`.
+pub async fn invoke_within(
+    tool: &McpTool,
+    args: Value,
+    deadline_ms: u64,
+) -> Result<Value, ErrorObject> {
+    tool.invoke(
+        call(tool, args, deadline_ms),
+        DeltaSink::discard(),
+        CancelToken::new(),
+    )
+    .await
+    .map(|output| output.value)
+}
+
+/// Write `tools` as the listing file of the misbehaving fixture; its path.
+pub fn listing(dir: &Path, tools: &Value) -> String {
+    let path = dir.join("tools.json");
+    std::fs::write(&path, tools.to_string()).unwrap();
+    path.to_str().unwrap().to_owned()
+}

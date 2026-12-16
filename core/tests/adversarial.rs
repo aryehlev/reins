@@ -681,6 +681,69 @@ async fn a_tool_outside_the_runs_tool_list_is_never_executed() {
     harness.check.assert_clean();
 }
 
+/// A tool whose input schema makes reporting why a value fails it exponential (each of 40
+/// levels an `anyOf` of two references to the next): arguments that fail it are refused at once,
+/// and arguments that satisfy it reach the tool.
+#[tokio::test]
+async fn arguments_that_fail_a_schema_too_costly_to_explain_are_refused_at_once() {
+    let mut defs = Map::new();
+    for level in 0..40 {
+        let next = format!("#/$defs/a{}", level + 1);
+        defs.insert(
+            format!("a{level}"),
+            json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+        );
+    }
+    defs.insert("a40".to_owned(), json!({"type": "string"}));
+    let schema =
+        json!({"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/a0"}}});
+    for (args, expected) in [
+        (json!({"x": 1}), json!({"code": "validation_failed"})),
+        (json!({"x": "fine"}), json!({"value": {"ran": true}})),
+    ] {
+        let harness = Harness::new();
+        let tool_spec = spec(
+            json!({"name": "deep", "description": "Takes x.", "input_schema": schema, "effects": [], "idempotent": true}),
+        );
+        let deep = Counting::new(
+            ScriptedTool::with_spec(tool_spec).then(ToolOutput::new(json!({"ran": true}))),
+        );
+        let executed = deep.count.clone();
+        let decide = one_action(json!({"type": "tool", "name": "deep", "args": args}));
+        let engine = harness
+            .builder()
+            .controller("c", controller(FnController::new(decide)))
+            .tool(tool(deep))
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let run = start(&engine, "deep-schema", tool_config(&["deep"])).await;
+        let result = ended(&engine, &run).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let output = result.output.clone().unwrap();
+        for (member, value) in expected.as_object().unwrap() {
+            assert_eq!(&output[member], value, "{result:?}");
+        }
+        if expected.get("code").is_some() {
+            assert!(
+                output["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("where is not reported"),
+                "{output}"
+            );
+            assert_eq!(executed.load(Ordering::SeqCst), 0);
+        } else {
+            assert_eq!(executed.load(Ordering::SeqCst), 1);
+        }
+        harness.check.assert_clean();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Script determinism
 

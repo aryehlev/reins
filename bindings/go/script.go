@@ -70,7 +70,8 @@ func (s *ScriptController) WithJournalLimit(bytes int) *ScriptController {
 }
 
 // ScriptCapabilities are the protocol capabilities a script controller uses, the same as the
-// Rust script controller's: not signal (a signal is not part of the journal), verify or budget.
+// Rust script controller's: not signal (a signal is not part of the journal), verify, budget or
+// children.
 var ScriptCapabilities = []string{CapModel, CapTool, CapFinish, CapFail, CapEmit, CapInput, CapCheckpoint, CapWorkspaces}
 
 // Capabilities are ScriptCapabilities (CapabilityDeclarer): Connect without

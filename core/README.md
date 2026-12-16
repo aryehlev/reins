@@ -110,9 +110,12 @@ Model calls receive only the complete output on the controller side; deltas beco
 events for the host. A model role may name `fallback` bindings: on `model_failed` or `deadline_exceeded` the
 engine tries the next one, as a new call under the same effect ID.
 
-Tools are validated against their `input_schema` before execution and their `output_schema` after. The
-engine, not the tool, binds evidence to the call, the effect, the workspace and the revision the call's handle
-carried.
+Tools are validated against their `input_schema` before execution and their `output_schema` after. Validity
+is always decided exactly; for a schema whose error report could take exponential time (branches that lead to the
+same subschemas at every level, `reins_protocol::schema::check_cost`), a value that fails it is refused with one
+issue about the whole value instead of the path of the failure, so a model cannot stall the engine with a wrong
+argument. The engine, not the tool, binds evidence to the call, the effect, the workspace and the revision the
+call's handle carried.
 
 ## The host API
 
@@ -232,7 +235,7 @@ time.
 | `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases. |
 | `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result. |
 | `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call. |
-| `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, scripts that break the replay rule. |
+| `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, arguments that fail a tool schema whose error report would be exponential (refused at once), scripts that break the replay rule. |
 | `tests/streams.rs` | A cursor carried across an engine restart, a slow subscriber, a subscription on an engine that does not execute the run, an elapsed budget that runs out mid-stream. |
 | `tests/permissions.rs` | Automatic, deferring and denying hosts; the permission order; a host policy that never answers; isolation; approval bindings; an input request that expires while no engine runs. |
 | `tests/gate.rs` | The verification gate against evidence that should not count. |

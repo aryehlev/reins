@@ -1,0 +1,22 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "malformed-runtime-not-json",
+  "category": "malformed",
+  "title": "A line from the runtime that is not JSON is a fault of the connection",
+  "description": "A fake runtime answers events with a line that is not JSON (step 1 of the validation order). The binding cannot tell which request the line belonged to: it acts on no part of it, the call in flight fails with invalid_message, and the binding closes the connection, so later calls fail the same way.",
+  "spec": ["2.1", "2.7"],
+  "capabilities": [],
+  "transport": "fake",
+  "fake": [
+    {"recv": {"v": 1, "op": "hello"}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1"}, "capabilities": ["model", "tool", "finish", "fail"]}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 0}}},
+    {"send_line": "this line is not JSON"}
+  ],
+  "steps": [
+    {"op": "events", "run": "r", "after": 0, "error": {"code": "invalid_message"}},
+    {"op": "events", "run": "r", "after": 0, "error": {"code": "invalid_message"}, "note": "The binding closed the connection at the fault: later calls fail with the same error."},
+    {"op": "transcript"}
+  ]
+}

@@ -3,6 +3,11 @@
 The wrapper runs the asyncio client on an event loop in a background thread. Every method blocks until the
 call returns; ``timeout`` (seconds) abandons the wait, as cancelling an asyncio task does: the run is not
 affected. Served handlers run on that loop (coroutine functions) or in threads (plain functions).
+
+A blocking call cannot be made where an event loop runs: it would stop that loop until the call returns,
+and on the wrapper's own loop (from a coroutine handler it serves) it would never return. Every method
+raises :class:`RuntimeError` there instead; use :mod:`reins.aio`. Plain-function handlers run in threads
+of their own and may use the wrapper.
 """
 
 from __future__ import annotations
@@ -33,6 +38,23 @@ __all__ = ["Client", "Subscription"]
 T = TypeVar("T")
 
 
+def _refuse_running_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Raise RuntimeError when the calling thread runs an event loop, which a blocking call would stop."""
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if loop is not None and running is loop:
+        raise RuntimeError(
+            "reins.Client was called from its own event loop (a coroutine handler it serves): the call would "
+            "never return; await the reins.aio client (Client.aio) instead"
+        )
+    raise RuntimeError(
+        "reins.Client cannot be used where an event loop is running: a blocking call would stop that loop; "
+        "use reins.aio instead"
+    )
+
+
 class _Loop:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
@@ -44,6 +66,13 @@ class _Loop:
         self.loop.run_forever()
 
     def run(self, coroutine: Coroutine[Any, Any, T], timeout: float | None = None) -> T:
+        try:
+            _refuse_running_loop(self.loop)
+            if self.loop.is_closed():
+                raise RuntimeError("the reins.Client is closed")
+        except RuntimeError:
+            coroutine.close()
+            raise
         future = asyncio.run_coroutine_threadsafe(coroutine, self.loop)
         try:
             return future.result(timeout)
@@ -57,6 +86,7 @@ class _Loop:
     def stop(self) -> None:
         if self.loop.is_closed():
             return
+        _refuse_running_loop(self.loop)
 
         async def drain() -> None:
             tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
@@ -78,6 +108,7 @@ class Client:
     """A blocking connection to a runtime it starts. Takes the arguments of :func:`reins.aio.connect`."""
 
     def __init__(self, runtime: Any = None, **options: Any):
+        _refuse_running_loop()
         self._loop = _Loop()
         try:
             self._client: aio.Client = self._loop.run(aio.connect(runtime, **options))
@@ -163,12 +194,18 @@ class Client:
 
     def close(self) -> None:
         """Close the runtime's input, wait for it to exit and stop the background loop."""
+        if self._loop.loop.is_closed():
+            return
+        _refuse_running_loop(self._loop.loop)
         try:
             self._loop.run(self._client.close())
         finally:
             self._loop.stop()
 
     def kill(self) -> None:
+        if self._loop.loop.is_closed():
+            return
+        _refuse_running_loop(self._loop.loop)
         try:
             self._loop.run(self._client.kill())
         finally:

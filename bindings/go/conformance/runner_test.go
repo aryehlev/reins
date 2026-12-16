@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,14 +36,24 @@ const defaultTimeout = 10 * time.Second
 const callTimeout = 30 * time.Second
 
 type scenarioFile struct {
-	name string
-	doc  map[string]any
+	name   string
+	doc    map[string]any
+	digest string
 }
 
 type verdict struct {
 	name    string
+	digest  string
 	outcome string
 	detail  string
+}
+
+// scenarioDigest is the digest of a scenario file in the results file: the SHA-256 of its text
+// with every CR LF turned into LF, in lowercase hex (conformance/README.md). matrix.py marks a
+// result whose digest is not the scenario's as stale.
+func scenarioDigest(data []byte) string {
+	sum := sha256.Sum256(bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 func conformanceDir(t testing.TB) string {
@@ -123,7 +135,7 @@ func loadScenarios(t testing.TB) []scenarioFile {
 			selected = selected || strings.Contains(stem, wanted)
 		}
 		if selected {
-			scenarios = append(scenarios, scenarioFile{name: stem, doc: doc})
+			scenarios = append(scenarios, scenarioFile{name: stem, doc: doc, digest: scenarioDigest(data)})
 		}
 	}
 	return scenarios
@@ -152,7 +164,7 @@ func TestConformance(t *testing.T) {
 			started := time.Now()
 			err := runScenario(scenario.doc, runtimePath)
 			expectedFailure := knownFailure(scenario.doc, "go")
-			result := verdict{name: scenario.name, outcome: "passed"}
+			result := verdict{name: scenario.name, digest: scenario.digest, outcome: "passed"}
 			switch {
 			case err != nil && expectedFailure:
 				result.outcome, result.detail = "expected_failure", err.Error()
@@ -194,7 +206,7 @@ func writeResults(t testing.TB, dir string, verdicts []verdict) {
 	sort.Slice(verdicts, func(i, j int) bool { return verdicts[i].name < verdicts[j].name })
 	items := []map[string]any{}
 	for _, v := range verdicts {
-		item := map[string]any{"name": v.name, "outcome": v.outcome}
+		item := map[string]any{"name": v.name, "digest": v.digest, "outcome": v.outcome}
 		if v.detail != "" {
 			item["detail"] = v.detail
 		}
@@ -223,21 +235,53 @@ func writeResults(t testing.TB, dir string, verdicts []verdict) {
 	t.Logf("wrote %s", path)
 }
 
-// substitute replaces {tmp} in every string.
-func substitute(value any, tmp string) any {
+// placeholders are the values of the placeholders a scenario uses: {tmp} (the scenario
+// directory), {repo} (the repository's root) and the interpreters {python} and {node}, looked
+// up on PATH only when the scenario names them.
+func placeholders(doc map[string]any, tmp string) (*strings.Replacer, error) {
+	text := string(mustJSON(doc))
+	repo, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err == nil {
+		repo, err = filepath.EvalSymlinks(repo)
+	}
+	if err != nil {
+		return nil, err
+	}
+	pairs := []string{"{tmp}", tmp, "{repo}", repo}
+	for _, interpreter := range []struct{ placeholder, program, what string }{
+		{"{python}", "python3", "a Python 3.10 or later"},
+		{"{node}", "node", "a Node.js 22.18 or later"},
+	} {
+		if !strings.Contains(text, interpreter.placeholder) {
+			continue
+		}
+		found, err := exec.LookPath(interpreter.program)
+		if err != nil {
+			return nil, fmt.Errorf("the scenario needs %s for %s: %v", interpreter.what, interpreter.placeholder, err)
+		}
+		if found, err = filepath.Abs(found); err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, interpreter.placeholder, found)
+	}
+	return strings.NewReplacer(pairs...), nil
+}
+
+// substitute replaces the placeholders in every string.
+func substitute(value any, replacer *strings.Replacer) any {
 	switch value := value.(type) {
 	case string:
-		return strings.ReplaceAll(value, "{tmp}", tmp)
+		return replacer.Replace(value)
 	case []any:
 		items := make([]any, len(value))
 		for index, item := range value {
-			items[index] = substitute(item, tmp)
+			items[index] = substitute(item, replacer)
 		}
 		return items
 	case map[string]any:
 		object := make(map[string]any, len(value))
 		for key, item := range value {
-			object[key] = substitute(item, tmp)
+			object[key] = substitute(item, replacer)
 		}
 		return object
 	}
@@ -267,7 +311,11 @@ func runScenario(doc map[string]any, runtimePath string) (err error) {
 	if tmp, err = filepath.EvalSymlinks(tmp); err != nil {
 		return err
 	}
-	doc = substitute(doc, tmp).(map[string]any)
+	replacer, err := placeholders(doc, tmp)
+	if err != nil {
+		return err
+	}
+	doc = substitute(doc, replacer).(map[string]any)
 	files, _ := doc["files"].(map[string]any)
 	for path, content := range files {
 		target := filepath.Join(tmp, filepath.FromSlash(path))
@@ -676,6 +724,11 @@ func (r *runner) subscribe(run string, step map[string]any) (outcome, error) {
 		case event, ok := <-sub.Events():
 			if !ok {
 				if !sub.Ended() {
+					// Ended by the binding with an error (an invalid notification, a fault of
+					// the connection): the step's outcome is that error.
+					if failure, ok := protocolErrorOf(sub.Err()); ok {
+						return outcome{failure: failure}, nil
+					}
 					return outcome{}, fmt.Errorf("the subscription closed without an end: %v", sub.Err())
 				}
 				ended = true

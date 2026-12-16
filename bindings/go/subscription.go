@@ -7,9 +7,20 @@ import (
 )
 
 // MaxQueuedEphemeral is how many undelivered events a subscription holds before it drops
-// ephemeral events (model.delta, tool.progress) that arrive. Durable events are never dropped:
-// a subscription buffers them until the consumer reads them.
+// ephemeral events (model.delta, tool.progress) that arrive; it also drops them when they would
+// exceed MaxQueuedBytes of undelivered ephemeral events.
 const MaxQueuedEphemeral = 1024
+
+// A subscription holds at most MaxQueuedEvents undelivered durable events, and at most
+// MaxQueuedBytes of them (as they arrived on the wire; at least one event). Beyond either it
+// unsubscribes and drops what arrives; once the consumer has read what it holds, it subscribes
+// again after the last event it holds (ID then changes) and the runtime sends the dropped events
+// again (section 8.5). A slow consumer thus loses no durable event, and a subscription never
+// holds more than these bounds. The Python and TypeScript bindings use the same bounds.
+const (
+	MaxQueuedEvents = 4096
+	MaxQueuedBytes  = 32 << 20
+)
 
 // Subscription streams the events of one run (section 8.5): every durable event after the
 // cursor, in order, then live events, including ephemeral ones, until the run is in a final
@@ -28,7 +39,7 @@ type Subscription struct {
 
 	mu       sync.Mutex
 	id       string
-	queue    []Event
+	queue    []queued
 	finished bool
 	ended    bool
 	err      error
@@ -36,8 +47,27 @@ type Subscription struct {
 	cursor   int64
 	started  bool
 
+	// durable and bytes count the undelivered durable events and their size; ephemeralBytes the
+	// size of the undelivered ephemeral ones.
+	durable        int
+	bytes          int
+	ephemeralBytes int
+	// resume is the seq of the last durable event queued: where a new subscription continues.
+	resume int64
+	// overflowed is set when the runtime's subscription was dropped because the queue was full;
+	// the pump subscribes again once the consumer has read what is queued.
+	overflowed bool
+	// closing is set when Close begins.
+	closing bool
+
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// queued is an undelivered event and its size on the wire.
+type queued struct {
+	event Event
+	size  int
 }
 
 func newSubscription(client *Client, run string, after int64) *Subscription {
@@ -46,6 +76,7 @@ func newSubscription(client *Client, run string, after int64) *Subscription {
 		run:    run,
 		after:  after,
 		cursor: after,
+		resume: after,
 		events: make(chan Event),
 		stop:   make(chan struct{}),
 		wake:   make(chan struct{}, 1),
@@ -53,7 +84,8 @@ func newSubscription(client *Client, run string, after int64) *Subscription {
 	}
 }
 
-// ID is the subscription ID the runtime assigned.
+// ID is the subscription ID the runtime assigned. It changes when a consumer that fell behind
+// makes the subscription subscribe again (see MaxQueuedEvents).
 func (s *Subscription) ID() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -93,7 +125,8 @@ func (s *Subscription) Cursor() int64 {
 	return s.cursor
 }
 
-// Dropped is the number of ephemeral events dropped because the consumer fell behind.
+// Dropped is the number of ephemeral events dropped because the consumer fell behind. Durable
+// events are never lost: see MaxQueuedEvents.
 func (s *Subscription) Dropped() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,7 +144,8 @@ func (s *Subscription) Close() error {
 
 func (s *Subscription) close() error {
 	s.mu.Lock()
-	over := s.finished
+	s.closing = true
+	over := s.finished || s.overflowed
 	id := s.id
 	s.mu.Unlock()
 	var err error
@@ -140,28 +174,66 @@ func (s *Subscription) close() error {
 	return err
 }
 
-// start begins delivery once the subscribe reply arrived.
+// start begins delivery once the subscribe reply arrived; when the pump subscribes again after
+// an overflow, it records the new ID. Called as the reply is read, before any notification of
+// the new subscription.
 func (s *Subscription) start(id string) {
 	s.mu.Lock()
 	s.id = id
+	s.overflowed = false
+	first := !s.started
 	s.started = true
 	s.mu.Unlock()
-	go s.pump()
+	if first {
+		go s.pump()
+	}
 }
 
-// push queues an event from the reader. It never blocks.
-func (s *Subscription) push(event Event) {
+// push queues an event from the reader; size is the length of its notification line. It never
+// blocks.
+func (s *Subscription) push(event Event, size int) {
 	s.mu.Lock()
 	if s.finished {
 		s.mu.Unlock()
 		return
 	}
-	if event.Ephemeral && len(s.queue) >= MaxQueuedEphemeral {
-		s.dropped++
+	if s.overflowed {
+		if event.Ephemeral {
+			s.dropped++
+		}
 		s.mu.Unlock()
 		return
 	}
-	s.queue = append(s.queue, event)
+	switch {
+	case event.Ephemeral:
+		if len(s.queue) >= MaxQueuedEphemeral || (s.ephemeralBytes > 0 && s.ephemeralBytes+size > MaxQueuedBytes) {
+			s.dropped++
+			s.mu.Unlock()
+			return
+		}
+		s.ephemeralBytes += size
+	case s.durable > 0 && (s.durable >= MaxQueuedEvents || s.bytes+size > MaxQueuedBytes):
+		// Stop the runtime's subscription: what it sends from now on is dropped, and sent again
+		// after the pump subscribes again.
+		s.overflowed = true
+		id := s.id
+		s.mu.Unlock()
+		s.client.dropSubscription(id, s)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.client.Unsubscribe(ctx, id)
+		}()
+		s.signal()
+		return
+	default:
+		s.durable++
+		s.bytes += size
+		if event.Seq > s.resume {
+			s.resume = event.Seq
+		}
+	}
+	s.queue = append(s.queue, queued{event: event, size: size})
 	s.mu.Unlock()
 	s.signal()
 }
@@ -194,9 +266,14 @@ func (s *Subscription) pump() {
 		s.mu.Lock()
 		if len(s.queue) == 0 {
 			finished := s.finished
+			overflowed := s.overflowed
 			s.mu.Unlock()
 			if finished {
 				return
+			}
+			if overflowed {
+				s.resubscribe()
+				continue
 			}
 			select {
 			case <-s.wake:
@@ -205,21 +282,60 @@ func (s *Subscription) pump() {
 				return
 			}
 		}
-		event := s.queue[0]
-		s.queue[0] = Event{}
+		item := s.queue[0]
+		s.queue[0] = queued{}
 		s.queue = s.queue[1:]
+		if item.event.Ephemeral {
+			s.ephemeralBytes -= item.size
+		} else {
+			s.durable--
+			s.bytes -= item.size
+		}
 		s.mu.Unlock()
 		select {
-		case s.events <- event:
-			if !event.Ephemeral {
+		case s.events <- item.event:
+			if !item.event.Ephemeral {
 				s.mu.Lock()
-				if event.Seq > s.cursor {
-					s.cursor = event.Seq
+				if item.event.Seq > s.cursor {
+					s.cursor = item.event.Seq
 				}
 				s.mu.Unlock()
 			}
 		case <-s.stop:
 			return
 		}
+	}
+}
+
+// resubscribe subscribes again after the last durable event queued, once the consumer has read
+// every queued event. The reply calls start with the new ID; a failure ends the subscription
+// with it, and Close abandons the subscribe (the client then unsubscribes what it returns).
+func (s *Subscription) resubscribe() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-s.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	s.mu.Lock()
+	after := s.resume
+	s.mu.Unlock()
+	err := s.client.do(ctx, "subscribe", map[string]any{"run": s.run, "after": after}, nil, s)
+	s.mu.Lock()
+	closing := s.closing
+	id := s.id
+	s.mu.Unlock()
+	switch {
+	case closing && err == nil:
+		// Closed while subscribing again: the new subscription is not wanted.
+		s.client.dropSubscription(id, s)
+		unsubscribeCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
+		defer done()
+		_ = s.client.Unsubscribe(unsubscribeCtx, id)
+	case err != nil && !closing:
+		s.finish(err, false)
 	}
 }

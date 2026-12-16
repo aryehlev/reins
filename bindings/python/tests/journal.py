@@ -1,11 +1,13 @@
 """Support of the cross-language script journal tests.
 
-* The Python scripts ``repair``, ``probe``, ``echo`` and ``unstable``, line for line the scripts of the Rust
+* The Python scripts ``repair``, ``probe``, ``echo``, ``unstable`` and ``deferred``, line for line the scripts of the Rust
   helper ``bindings/go/testdata/scriptjournal/src/main.rs`` and of the Go tests.
 * The Rust helper, built from that source in ``target/reins-py-journal-check`` with a generated manifest
   (``cargo build --offline``), and the Go helper ``tests/gojournal`` (the Go binding's scripts), built in
   ``target/reins-py-journal-go``. Both read ``{"script", "request"}`` lines and write ``{"reply"}`` or
   ``{"error"}`` lines.
+* The TypeScript helper ``bindings/typescript/test/journal-helper.ts`` (the TypeScript binding's scripts),
+  run with node 22.18 or later when it is available.
 * :func:`journal_scenario`: every language decides every request; all must agree exactly; the state that
   the next request carries is taken from each language in turn, verbatim, so each continues the others'
   journals.
@@ -164,11 +166,23 @@ async def unstable_script(ctx: reins.ScriptContext) -> reins.Outcome:
     return ctx.success(None)
 
 
+async def deferred_script(ctx: reins.ScriptContext) -> reins.Outcome:
+    """The deferred script of the Rust helper: two actions created first and awaited in the other order. An
+    action is asked for when it is awaited, so ``b`` comes first; one never awaited is never asked for."""
+    a = ctx.tool("a", {"n": 1})
+    b = ctx.tool("b", {"n": 2})
+    second = await b
+    first = await a
+    ctx.tool("never", {})
+    return ctx.success({"a": first.value, "b": second.value})
+
+
 SCRIPTS: dict[str, Callable[..., Any]] = {
     "repair": repair_script,
     "probe": probe_script,
     "echo": echo_script,
     "unstable": unstable_script,
+    "deferred": deferred_script,
 }
 
 
@@ -386,15 +400,49 @@ def go_binary() -> str:
     return _built["go"]  # type: ignore[return-value]
 
 
+_typescript: list[str] | None = None
+_typescript_problem = ""
+
+
+def typescript_command() -> list[str] | None:
+    """The command of the TypeScript script runner (``bindings/typescript/test/journal-helper.ts``, the
+    TypeScript binding's scripts), run with node 22.18 or later; None, with :data:`_typescript_problem`
+    saying why, when there is none."""
+    global _typescript, _typescript_problem
+    if _typescript is None and not _typescript_problem:
+        node = shutil.which("node")
+        helper = ROOT / "bindings" / "typescript" / "test" / "journal-helper.ts"
+        if node is None:
+            _typescript_problem = "node is not available: the TypeScript script runner is left out of the journal tests"
+        elif not helper.is_file():
+            _typescript_problem = f"the TypeScript binding's journal helper {helper} is not there"
+        else:
+            check = subprocess.run(
+                [node, "-e", "const [a, b] = process.versions.node.split('.').map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)"],
+                capture_output=True,
+            )
+            if check.returncode == 0:
+                _typescript = [node, str(helper)]
+            else:
+                _typescript_problem = "node is older than 22.18, which runs TypeScript without a build step"
+    return _typescript
+
+
 class Languages:
-    """The Rust helper, the Go helper and the Python scripts, deciding together."""
+    """The Rust helper, the Go helper, the Python scripts and (with node 22.18 or later) the TypeScript helper,
+    deciding together."""
 
     def __init__(self) -> None:
         self.rust = Helper("Rust", [rust_binary()])
         self.go = Helper("Go", [go_binary()])
+        command = typescript_command()
+        self.typescript = None if command is None else Helper("TypeScript", command)
 
     def deciders(self) -> list[tuple[str, Callable[[str, str], Decided]]]:
-        return [("Rust", self.rust.decide), ("Go", self.go.decide), ("Python", python_decide)]
+        deciders = [("Rust", self.rust.decide), ("Go", self.go.decide), ("Python", python_decide)]
+        if self.typescript is not None:
+            deciders.append(("TypeScript", self.typescript.decide))
+        return deciders
 
     def decide_all(self, script: str, request: str) -> list[tuple[str, Decided]]:
         """Every language's decision; fails unless all agree. Rust's comes first."""
@@ -409,6 +457,8 @@ class Languages:
     def close(self) -> None:
         self.rust.close()
         self.go.close()
+        if self.typescript is not None:
+            self.typescript.close()
 
 
 Responder = Callable[[int, dict[str, Any]], str]
@@ -416,7 +466,8 @@ Responder = Callable[[int, dict[str, Any]], str]
 
 def journal_scenario(languages: Languages, script: str, input: str, respond: Responder) -> list[Decided]:
     """Drive a script through decide requests. At every step all languages decide the same request and
-    must agree exactly; the next request carries the state of Rust, Go and Python in turn, verbatim."""
+    must agree exactly; the next request carries the state of Rust, Go, Python and TypeScript in turn,
+    verbatim."""
     state = "{}"
     event = '{"type":"start"}'
     decisions: list[Decided] = []

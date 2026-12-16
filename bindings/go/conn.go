@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"regexp"
 	"runtime/debug"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -818,7 +820,18 @@ func versionOK(v any) bool {
 	return ok && number.String() == "1"
 }
 
-func unsupportedVersion(v any) *Error {
+// versionError is the error for a message whose v is not 1 (section 2.7, step 3): another
+// integer is unsupported_version; a missing v, or one that is not an integer, is
+// invalid_message at /v (a missing member or one of the wrong type, as the runtime reports it).
+func versionError(v any) *Error {
+	number, isNumber := v.(json.Number)
+	if !isNumber || !integerText(number.String()) {
+		message := "the member `v` is missing"
+		if v != nil {
+			message = "the member `v` is not an integer"
+		}
+		return &Error{Code: CodeInvalidMessage, Message: message, Data: map[string]any{"path": "/v"}}
+	}
 	return &Error{
 		Code:    CodeUnsupportedVersion,
 		Message: fmt.Sprintf("protocol version %v is not supported", v),
@@ -827,6 +840,20 @@ func unsupportedVersion(v any) *Error {
 			"supported": map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
 		},
 	}
+}
+
+// integerText reports whether a JSON number is written as an integer.
+func integerText(text string) bool {
+	text = strings.TrimPrefix(text, "-")
+	if text == "" {
+		return false
+	}
+	for _, digit := range text {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func invalid(err error) *Error {
@@ -894,7 +921,7 @@ func (c *Client) reply(message map[string]any, line []byte, id string) {
 // checkReply validates a reply in the order of section 2.7 and extracts its payload.
 func (c *Client) checkReply(message map[string]any, line []byte, op string) replyOutcome {
 	if !versionOK(message["v"]) {
-		return replyOutcome{err: unsupportedVersion(message["v"])}
+		return replyOutcome{err: versionError(message["v"])}
 	}
 	if _, isError := message["error"]; isError {
 		if err := c.validator.Validate(schema.Def("common.schema.json", "ErrorReply"), message); err != nil {
@@ -955,7 +982,7 @@ func (c *Client) notification(message map[string]any, line []byte, op string) {
 	}
 	var problem error
 	if !versionOK(message["v"]) {
-		problem = unsupportedVersion(message["v"])
+		problem = versionError(message["v"])
 	} else if err := c.validator.Validate(schema.Def("host.schema.json", definition), message); err != nil {
 		problem = invalid(fmt.Errorf("an %s notification of subscription %s does not validate: %w", op, sub, err))
 	}
@@ -982,7 +1009,7 @@ func (c *Client) notification(message map[string]any, line []byte, op string) {
 		c.logf("reins: an event of subscription %s cannot be decoded: %v", sub, err)
 		return
 	}
-	subscription.push(notification.Event)
+	subscription.push(notification.Event, len(line))
 }
 
 func (c *Client) dropSubscription(id string, subscription *Subscription) {
@@ -1014,7 +1041,7 @@ func (c *Client) cancelInbound(id string) {
 // request handles a decide or invoke request from the runtime.
 func (c *Client) request(message map[string]any, line []byte, id, op string, hasOp bool) {
 	if !versionOK(message["v"]) {
-		c.sendError(id, unsupportedVersion(message["v"]))
+		c.sendError(id, versionError(message["v"]))
 		return
 	}
 	if !hasOp {
@@ -1120,7 +1147,7 @@ func (c *Client) invoke(line []byte, id string) {
 		c.sendError(id, invalid(err))
 		return
 	}
-	deadline := time.Now().Add(time.Duration(request.DeadlineMS) * time.Millisecond)
+	deadline := deadlineIn(request.DeadlineMS)
 	kind, name := splitCapability(request.Capability)
 	unsupported := func() {
 		c.sendError(id, &Error{
@@ -1214,6 +1241,17 @@ func (c *Client) invoke(line []byte, id string) {
 	}
 }
 
+// deadlineIn is the time ms milliseconds from now. A deadline_ms may be up to 2^53-1; one beyond
+// what a time.Duration holds (about 292 years) is clamped to it rather than overflowing into the
+// past.
+func deadlineIn(ms int64) time.Time {
+	const most = int64(math.MaxInt64 / int64(time.Millisecond))
+	if ms > most {
+		ms = most
+	}
+	return time.Now().Add(time.Duration(ms) * time.Millisecond)
+}
+
 func splitCapability(capability string) (kind, name string) {
 	for index := 0; index < len(capability); index++ {
 		if capability[index] == ':' {
@@ -1294,7 +1332,34 @@ func (c *Client) serve(id string, deadline time.Time, fallback Code, what string
 // is sent without its data. Every request that is not cancelled gets exactly one reply.
 func (c *Client) respond(request *inbound, what string, payload any, err error, fallback Code) {
 	id := request.id
-	var line []byte
+	line := c.replyLine(id, what, payload, err, fallback)
+	request.mu.Lock()
+	defer request.mu.Unlock()
+	if request.finished {
+		return
+	}
+	request.finished = true
+	c.mu.Lock()
+	if c.inbound[id] == request {
+		delete(c.inbound, id)
+	}
+	c.mu.Unlock()
+	c.out.push(line)
+}
+
+// replyLine is the line that answers a served request. It never panics: a panic in an Error,
+// Is, As, Unwrap or MarshalJSON method of what the handler returned (a typed nil pointer whose
+// Error dereferences its receiver, ...) becomes an error reply with the fallback code, so that one
+// handler cannot end the process and the request still gets its reply.
+func (c *Client) replyLine(id, what string, payload any, err error, fallback Code) (line []byte) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			c.logf("reins: answering for %s panicked: %v\n%s", what, recovered, debug.Stack())
+			line, _ = encodeLine(errorReplyMessage{V: ProtocolVersion, ID: id, Error: &Error{
+				Code: fallback, Message: fmt.Sprintf("%s failed, and its result cannot be described: %v", what, recovered),
+			}})
+		}
+	}()
 	if err == nil {
 		line, err = encodeLine(payload)
 		if err != nil {
@@ -1318,18 +1383,7 @@ func (c *Client) respond(request *inbound, what string, payload any, err error, 
 			}
 		}
 	}
-	request.mu.Lock()
-	defer request.mu.Unlock()
-	if request.finished {
-		return
-	}
-	request.finished = true
-	c.mu.Lock()
-	if c.inbound[id] == request {
-		delete(c.inbound, id)
-	}
-	c.mu.Unlock()
-	c.out.push(line)
+	return line
 }
 
 // protect calls the handler and turns a panic into an internal error.
@@ -1348,7 +1402,16 @@ func (c *Client) protect(ctx context.Context, what string, handler func(context.
 // errorFor is the error object a handler's error is sent as. An *Error is sent as it is when
 // its code is in the registry or an application code (x_...); with any other code it would not
 // be a valid message, so it is sent with the fallback code and the code named in the message.
-func errorFor(err error, fallback Code) *Error {
+//
+// It never panics: when a method of the error panics (Error, Is, As or Unwrap), the error is
+// described by its type instead, as the Python and TypeScript bindings do for a thrown value
+// without a string form.
+func errorFor(err error, fallback Code) (result *Error) {
+	defer func() {
+		if recover() != nil {
+			result = &Error{Code: fallback, Message: describe(err)}
+		}
+	}()
 	var failure *Error
 	if errors.As(err, &failure) && failure != nil && failure.Code != "" {
 		if failure.Code.Registered() || applicationCode.MatchString(string(failure.Code)) {
@@ -1361,11 +1424,22 @@ func errorFor(err error, fallback Code) *Error {
 	}
 	switch {
 	case errors.Is(err, context.Canceled):
-		return &Error{Code: CodeCancelled, Message: err.Error()}
+		return &Error{Code: CodeCancelled, Message: describe(err)}
 	case errors.Is(err, context.DeadlineExceeded):
-		return &Error{Code: CodeDeadlineExceeded, Message: err.Error()}
+		return &Error{Code: CodeDeadlineExceeded, Message: describe(err)}
 	}
-	return &Error{Code: fallback, Message: err.Error()}
+	return &Error{Code: fallback, Message: describe(err)}
+}
+
+// describe is err.Error(), or a description by type when Error panics, so that describing a
+// failure never fails itself.
+func describe(err error) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = fmt.Sprintf("an error of type %T whose Error method panicked", err)
+		}
+	}()
+	return err.Error()
 }
 
 // applicationCode is the syntax of an application-defined code (section 4.4).

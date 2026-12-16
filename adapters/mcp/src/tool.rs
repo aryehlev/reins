@@ -10,7 +10,7 @@ use reins_protocol::ErrorObject;
 use serde_json::Value;
 
 use crate::content::{self, Context};
-use crate::server::{McpServer, ToolDef};
+use crate::server::{CallError, McpServer, ToolDef};
 
 /// One tool of an [`McpServer`], named `mcp.<server>.<tool>`.
 ///
@@ -95,7 +95,7 @@ impl Tool for McpTool {
                 &progress,
                 &cancel,
             )
-            .await?;
+            .await;
         let options = self.server.options();
         let say =
             |line: &str| options.say(&format!("[the MCP server {}] {line}", self.server.name()));
@@ -108,9 +108,13 @@ impl Tool for McpTool {
             output_schema: self.definition.output_schema.as_ref(),
             say: &say,
         };
-        content::convert(result, &context)
-            .await
-            .map(ToolOutput::new)
+        match result {
+            Ok(result) => content::convert(result, &context)
+                .await
+                .map(ToolOutput::new),
+            Err(CallError::Error(error)) => Err(error),
+            Err(CallError::Rpc(error)) => Err(content::refused(&error, &context).await),
+        }
     }
 
     fn restricts_errors(&self) -> bool {

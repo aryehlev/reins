@@ -60,7 +60,8 @@
       "op": "events",
       "run": "log",
       "after": 6,
-      "note": "Nothing follows the final event: the cursor stays where it is.",
+      "wait_ms": 60000,
+      "note": "Nothing follows the final event: the cursor stays where it is, and the read is answered at once, whatever its wait_ms (a runner's call times out long before 60 s).",
       "expect": {"$exact": {"events": [], "next": 6, "status": "completed", "done": true}}
     },
     {

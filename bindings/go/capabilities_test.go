@@ -108,7 +108,7 @@ func TestServedControllersNarrowTheOfferedCapabilities(t *testing.T) {
 
 	wide, _ := connect(t, reins.Options{Controllers: map[string]reins.Controller{"s": askThenFinish()}, Capabilities: reins.AllCapabilities})
 	given := reins.New(reins.Config{Client: wide, Loop: reins.HostLoop("s", askThenFinish())})
-	if _, err := given.Start(timeout(t), reins.Task{Goal: "ask"}); err == nil || !strings.Contains(err.Error(), `which the controller "s" does not handle`) {
+	if _, err := given.Start(timeout(t), reins.Task{Goal: "ask"}); err == nil || !strings.Contains(err.Error(), `which the controller "s" does not handle`) || !reins.IsCode(err, reins.CodeValidationFailed) {
 		t.Fatalf("an agent on a client that negotiated signal: %v", err)
 	}
 	owned := reins.New(reins.Config{

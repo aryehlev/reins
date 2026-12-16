@@ -4,11 +4,11 @@
   "name": "version-hello-out-of-range",
   "category": "version",
   "title": "A hello reply that chooses a version outside the offered range fails the connection",
-  "description": "The binding offers version 1 only. A fake runtime answers hello, framed with v 1, choosing protocol 2. A host must not go on with a version it does not speak: connecting fails with an error.",
+  "description": "The binding offers version 1 only. A fake runtime answers hello, framed with v 1, choosing protocol 2. A host must not go on with a version it does not speak: connecting fails with unsupported_version, whose data names the version received and the range the host offered.",
   "spec": ["3.2", "8.2"],
   "capabilities": [],
   "transport": "fake",
-  "connect": {"error": {"code": {"$type": "string"}}},
+  "connect": {"error": {"code": "unsupported_version", "data": {"received": 2, "supported": {"$exact": {"min": 1, "max": 1}}}}},
   "fake": [
     {"recv": {"v": 1, "op": "hello"}},
     {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 2, "runtime": {"name": "fake-runtime", "version": "2"}, "capabilities": ["model", "tool", "finish", "fail"]}}}

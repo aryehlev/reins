@@ -32,7 +32,7 @@ import {
   servedMaps,
   splitLines,
   surrogateError,
-  unsupportedVersion,
+  versionError,
   versionOK,
 } from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
@@ -204,7 +204,7 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
       return;
     }
     if (!versionOK(message["v"])) {
-      responder.sendError(id, unsupportedVersion(message["v"]));
+      responder.sendError(id, versionError(message["v"]));
       return;
     }
     if (!hasOp && !Object.hasOwn(message, "event")) {

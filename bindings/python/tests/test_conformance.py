@@ -9,6 +9,7 @@ writes no results file; ``REINS_CONFORMANCE_RESULTS=dir`` writes ``dir/python.js
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import platform
@@ -44,6 +45,11 @@ def _validator() -> Any:
     return jsonschema.Draft202012Validator(schema)
 
 
+#: The digest of each scenario file, by name: the SHA-256 of its text with every CR LF turned into LF, in
+#: lowercase hex (conformance/README.md). matrix.py marks a result whose digest is not the scenario's as stale.
+DIGESTS: dict[str, str] = {}
+
+
 def load_scenarios() -> list[dict[str, Any]]:
     paths = sorted((CONFORMANCE / "scenarios").glob("*.json"))
     assert paths, f"no scenarios in {CONFORMANCE / 'scenarios'}"
@@ -51,7 +57,8 @@ def load_scenarios() -> list[dict[str, Any]]:
     only = _only()
     scenarios = []
     for path in paths:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        data = path.read_bytes()
+        doc = json.loads(data.decode("utf-8"))
         assert isinstance(doc, dict) and doc.get("name") == path.stem, f"{path}: the scenario's name must be its file's stem"
         assert doc.get("format") == 1, f"{path}: format {doc.get('format')!r} is not 1"
         if validator is not None:
@@ -59,6 +66,7 @@ def load_scenarios() -> list[dict[str, Any]]:
             assert not errors, f"{path} does not validate: {errors[0].message} at {list(errors[0].absolute_path)}"
         if not only or any(name in path.stem for name in only):
             scenarios.append(doc)
+            DIGESTS[path.stem] = hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
     return scenarios
 
 
@@ -89,7 +97,7 @@ async def _play_all(runtime: str) -> dict[str, dict[str, Any]]:
             started = time.monotonic()
             failure = await run_scenario(doc, runtime)
             expected = known_failure(doc, RUNNER)
-            verdict: dict[str, Any] = {"name": doc["name"], "outcome": "passed"}
+            verdict: dict[str, Any] = {"name": doc["name"], "digest": DIGESTS[doc["name"]], "outcome": "passed"}
             if failure is not None and expected:
                 verdict.update(outcome="expected_failure", detail=failure)
             elif failure is not None:

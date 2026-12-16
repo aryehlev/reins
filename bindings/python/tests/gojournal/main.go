@@ -5,7 +5,7 @@
 // identically by the others. It speaks the protocol of the Rust helper
 // (bindings/go/testdata/scriptjournal), one JSON object per line:
 //
-//   - in: {"script": "repair" | "probe" | "echo" | "unstable", "request": <DecideRequest>}
+//   - in: {"script": "repair" | "probe" | "echo" | "unstable" | "deferred", "request": <DecideRequest>}
 //   - out: {"reply": <DecideReply>} or {"error": <ErrorObject>}
 //
 // The scripts are those of the Go tests, line for line; decodeAny uses encoding/json with
@@ -214,6 +214,23 @@ func echoScript() *reins.ScriptController {
 // Rust helper.
 var unstableRuns atomic.Int64
 
+// deferredScript is the deferred script of the Rust helper. Rust, Python and TypeScript create
+// the actions a and b, then await b first; an action is asked for when it is awaited, so b comes
+// first. A Go call blocks (it is its own await), so the Go script calls b, then a.
+func deferredScript() *reins.ScriptController {
+	return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		second, err := ctx.Tool("b", map[string]any{"n": 2})
+		if err != nil {
+			return reins.Outcome{}, err
+		}
+		first, err := ctx.Tool("a", map[string]any{"n": 1})
+		if err != nil {
+			return reins.Outcome{}, err
+		}
+		return ctx.Success(map[string]any{"a": decodeAny(first.Value), "b": decodeAny(second.Value)})
+	})
+}
+
 func unstableScript() *reins.ScriptController {
 	return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 		odd := (unstableRuns.Add(1)-1)%2 == 1
@@ -253,6 +270,7 @@ func unstableScript() *reins.ScriptController {
 
 var scripts = map[string]func() *reins.ScriptController{
 	"repair": repairScript, "probe": probeScript, "echo": echoScript, "unstable": unstableScript,
+	"deferred": deferredScript,
 }
 
 type decideRequest struct {

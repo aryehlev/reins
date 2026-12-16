@@ -14,6 +14,7 @@ import base64
 import json
 import os
 import socket
+import sys
 import tempfile
 import time
 import shutil
@@ -58,14 +59,32 @@ def known_failure(doc: dict[str, Any], runner: str) -> bool:
     return runners is None or runner in runners
 
 
-def substitute(value: Any, tmp: str) -> Any:
-    """Replace {tmp} in every string value."""
+REPO = Path(__file__).resolve().parents[3]
+
+
+def placeholders(doc: dict[str, Any], tmp: str) -> dict[str, str]:
+    """The values of the placeholders a scenario uses: ``{tmp}`` (the scenario directory), ``{repo}`` (the
+    repository's root) and the interpreters ``{python}`` (the one running this runner) and ``{node}`` (found
+    on PATH only when the scenario names it)."""
+    values = {"{tmp}": tmp, "{repo}": str(REPO), "{python}": sys.executable}
+    if "{node}" in json.dumps(doc):
+        node = shutil.which("node")
+        if node is None:
+            raise Problem("the scenario needs a Node.js 22.18 or later for {node}, and there is no node on PATH")
+        values["{node}"] = os.path.abspath(node)
+    return values
+
+
+def substitute(value: Any, values: dict[str, str]) -> Any:
+    """Replace the placeholders in every string value."""
     if isinstance(value, str):
-        return value.replace("{tmp}", tmp)
+        for placeholder, replacement in values.items():
+            value = value.replace(placeholder, replacement)
+        return value
     if isinstance(value, list):
-        return [substitute(item, tmp) for item in value]
+        return [substitute(item, values) for item in value]
     if isinstance(value, dict):
-        return {key: substitute(item, tmp) for key, item in value.items()}
+        return {key: substitute(item, values) for key, item in value.items()}
     return value
 
 
@@ -350,7 +369,8 @@ class FakeRuntime:
             try:
                 self.writer.write(data + b"\n")
                 await self.writer.drain()
-            except (ConnectionError, OSError) as exc:
+            except (ConnectionError, OSError, RuntimeError) as exc:
+                # RuntimeError: the runner already closed the fake's output (the scenario ended).
                 self._fail(f"fake transcript item {index}: the fake runtime could not write: {exc}")
                 await self._drain()
                 return
@@ -767,6 +787,10 @@ class Runner:
             except (asyncio.TimeoutError, TimeoutError):
                 await subscription.close()
                 raise Problem(f"the subscription delivered {len(durable)} durable events and no end within {timeout}s") from None
+            except reins.Error as exc:
+                # Ended by the binding with an error (an invalid notification, a fault of the connection): the
+                # step's outcome is that error.
+                return Outcome(failure=wire(exc))
             (ephemeral if event.is_ephemeral else durable).append(wire(event))
         if not ended:
             try:
@@ -910,7 +934,11 @@ async def run_scenario(doc: dict[str, Any], runtime: str) -> str | None:
     tmp = tempfile.mkdtemp(prefix="reins-conformance-")
     try:
         tmp = os.path.realpath(tmp)
-        doc = substitute(doc, tmp)
+        try:
+            values = placeholders(doc, tmp)
+        except Problem as exc:
+            return str(exc)
+        doc = substitute(doc, values)
         for path, content in doc.get("files", {}).items():
             target = Path(tmp, *path.split("/"))
             target.parent.mkdir(parents=True, exist_ok=True)

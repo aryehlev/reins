@@ -2,7 +2,6 @@ package reins
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -45,7 +44,7 @@ func HostTools(tools ...Tool) ToolSet {
 	set := ToolSet{}
 	for _, tool := range tools {
 		if tool == nil {
-			set.err = errors.New("reins: a host tool is nil")
+			set.err = compositionError("reins: a host tool is nil")
 			continue
 		}
 		set.names = append(set.names, tool.Spec().Name)
@@ -78,7 +77,7 @@ func (s ToolSet) With(other ToolSet) ToolSet {
 		name := tool.Spec().Name
 		if previous, twice := served[name]; twice {
 			if !sameServed(previous, tool) && joined.err == nil {
-				joined.err = fmt.Errorf("reins: two different host tools are named %q", name)
+				joined.err = compositionError("reins: two different host tools are named %q", name)
 			}
 			continue
 		}
@@ -228,7 +227,7 @@ func (a *Agent) RunConfig() (RunConfig, error) {
 	c := a.config
 	loop := c.Loop
 	if loop.Controller.Kind == "" || loop.Controller.Name == "" {
-		return RunConfig{}, errors.New("reins: Config.Loop is empty: use coding.Repair, coding.Review, HostLoop, BuiltinLoop or WorkerLoop")
+		return RunConfig{}, compositionError("reins: Config.Loop is empty: use coding.Repair, coding.Review, HostLoop, BuiltinLoop or WorkerLoop")
 	}
 	if err := c.Tools.Err(); err != nil {
 		return RunConfig{}, err
@@ -246,7 +245,7 @@ func (a *Agent) RunConfig() (RunConfig, error) {
 			config.Models = map[string]ModelBinding{}
 		}
 		if _, twice := config.Models[name]; twice {
-			return RunConfig{}, fmt.Errorf("reins: the model role %q is bound by Config.Model and Config.Models", name)
+			return RunConfig{}, compositionError("reins: the model role %q is bound by Config.Model and Config.Models", name)
 		}
 		config.Models[name] = binding
 	}
@@ -313,7 +312,7 @@ func (a *Agent) served() (served, error) {
 			continue
 		}
 		if previous, twice := need.models[binding.Provider]; twice && !sameServed(previous, binding.served) {
-			return served{}, fmt.Errorf("reins: two different served models are named %q", binding.Provider)
+			return served{}, compositionError("reins: two different served models are named %q", binding.Provider)
 		}
 		need.models[binding.Provider] = binding.served
 	}
@@ -386,7 +385,7 @@ func (a *Agent) check(client *Client) error {
 		return nil
 	}
 	if a.config.Store.spec != "" {
-		return errors.New("reins: Config.Store is a setting of the runtime process and cannot be applied to an existing Config.Client; start that runtime with --store, or leave Client nil")
+		return compositionError("reins: Config.Store is a setting of the runtime process and cannot be applied to an existing Config.Client; start that runtime with --store, or leave Client nil")
 	}
 	need, err := a.served()
 	if err != nil {
@@ -415,7 +414,7 @@ func (a *Agent) check(client *Client) error {
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return fmt.Errorf("reins: Config.Client does not serve what the configuration needs (%v); "+
+		return compositionError("reins: Config.Client does not serve what the configuration needs (%v); "+
 			"serve it in the Options of Connect, or leave Client nil so that the agent connects", missing)
 	}
 	return checkCapabilities(client, need.controllers)
@@ -446,7 +445,7 @@ func checkCapabilities(client *Client, controllers map[string]Controller) error 
 			}
 		}
 		if len(extra) > 0 {
-			return fmt.Errorf("reins: the connection negotiated %v, which the controller %q does not handle; "+
+			return compositionError("reins: the connection negotiated %v, which the controller %q does not handle; "+
 				"leave Options.Capabilities nil (the agent then offers only what its controllers handle) or keep it within what the controller declares", extra, name)
 		}
 	}
@@ -575,4 +574,11 @@ func sameServed(a, b any) bool {
 		return va.Pointer() == vb.Pointer()
 	}
 	return false
+}
+
+// compositionError is how the composition layer refuses a configuration: an *Error with
+// validation_failed, as in the Python and TypeScript bindings, so that a host can test for it
+// with IsCode in every language.
+func compositionError(format string, args ...any) *Error {
+	return &Error{Code: CodeValidationFailed, Message: fmt.Sprintf(format, args...)}
 }

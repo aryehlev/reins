@@ -309,3 +309,118 @@ func TestAHelloReplyOutsideTheOfferedVersionsIsRefused(t *testing.T) {
 		t.Fatalf("the failed handshake took %v; it must not wait the shutdown timeout", elapsed)
 	}
 }
+
+// nastyError is an error whose Error method panics.
+type nastyError struct{}
+
+func (*nastyError) Error() string { panic("no string") }
+
+// derefError is an error whose Error method dereferences its receiver: a typed nil pointer of it
+// panics.
+type derefError struct{ text string }
+
+func (e *derefError) Error() string { return e.text }
+
+// asPanics is an error whose As method panics.
+type asPanics struct{}
+
+func (asPanics) Error() string   { return "as panics" }
+func (asPanics) As(any) bool     { panic("as") }
+func (asPanics) Unwrap() []error { return nil }
+
+// marshalPanics is a value whose MarshalJSON panics.
+type marshalPanics struct{}
+
+func (marshalPanics) MarshalJSON() ([]byte, error) { panic("marshal") }
+
+// A handler error whose Error, As or MarshalJSON method panics is answered with one error reply,
+// described by its type, and the connection carries on: the process does not crash (the
+// Python and TypeScript bindings do the same for a thrown value without a string form).
+func TestAnErrorWhoseErrorMethodPanicsIsAnswered(t *testing.T) {
+	failing := func(name string, err error) reins.Tool {
+		return reins.NewTool(reins.ToolSpec{Name: name}, func(context.Context, reins.ToolCall, func(any)) (reins.ToolResult, error) {
+			return reins.ToolResult{}, err
+		})
+	}
+	var typedNil *derefError
+	tools := []reins.Tool{
+		failing("nasty", &nastyError{}),
+		failing("typed-nil", typedNil),
+		failing("as-panics", asPanics{}),
+		failing("wrapped", fmt.Errorf("wrapped: %w", &nastyError{})),
+		reins.NewTool(reins.ToolSpec{Name: "fine"}, func(context.Context, reins.ToolCall, func(any)) (reins.ToolResult, error) {
+			return reins.ToolResult{Value: "ok"}, nil
+		}),
+	}
+	emits := reins.ControllerFunc(func(context.Context, reins.DecideCall) (reins.Decision, error) {
+		return reins.Decision{Action: reins.Finish(nil), Emit: []reins.EmitItem{{Name: "x", Data: marshalPanics{}}}}, nil
+	})
+	client, fake := attachFake(t, reins.Options{Tools: tools, Controllers: map[string]reins.Controller{"emits": emits}})
+	expect := map[string][2]string{
+		"nasty":     {"tool_failed", "an error of type *reins_test.nastyError whose Error method panicked"},
+		"typed-nil": {"tool_failed", "an error of type *reins_test.derefError whose Error method panicked"},
+		"as-panics": {"tool_failed", "as panics"},
+		// fmt.Errorf formats its text at once, and fmt recovers the panic itself.
+		"wrapped": {"tool_failed", "wrapped: %!v(PANIC=Error method: no string)"},
+	}
+	for name := range expect {
+		fake.send(map[string]any{"v": 1, "id": name, "op": "invoke", "run": "run_1", "capability": "tool:" + name,
+			"effect": "run_1/0", "args": map[string]any{}, "deadline_ms": 10000})
+	}
+	fake.send(map[string]any{"v": 1, "id": "decide", "op": "decide", "run": "run_1", "controller": "emits",
+		"event": map[string]any{"type": "start"}, "state": map[string]any{}, "input": nil})
+	seen := map[string]map[string]any{}
+	for len(seen) < len(expect)+1 {
+		reply := fake.next()
+		id, _ := reply["id"].(string)
+		if _, again := seen[id]; again {
+			t.Fatalf("a second reply to %s: %v", id, reply)
+		}
+		seen[id] = reply
+	}
+	for name, want := range expect {
+		failure, _ := seen[name]["error"].(map[string]any)
+		if failure["code"] != want[0] || !strings.Contains(fmt.Sprint(failure["message"]), want[1]) {
+			t.Errorf("%s: %v, want %s %q", name, seen[name], want[0], want[1])
+		}
+	}
+	if code := errorCode(seen["decide"]); code != "internal" {
+		t.Errorf("a decision whose custom event cannot be encoded: %v", seen["decide"])
+	}
+	// The connection carries on.
+	fake.send(map[string]any{"v": 1, "id": "after", "op": "invoke", "run": "run_1", "capability": "tool:fine",
+		"effect": "run_1/1", "args": map[string]any{}, "deadline_ms": 10000})
+	if reply := fake.next(); reply["id"] != "after" || reply["value"] != "ok" {
+		t.Fatalf("after the panics: %v", reply)
+	}
+	if client.Err() != nil {
+		t.Fatalf("the connection failed: %v", client.Err())
+	}
+}
+
+// A deadline_ms beyond what a time.Duration holds (the protocol allows up to 2^53-1) is not an
+// overflow into the past: the handler runs.
+func TestDeadlinesBeyondADurationAreKept(t *testing.T) {
+	waits := reins.NewTool(reins.ToolSpec{Name: "waits"}, func(ctx context.Context, call reins.ToolCall, _ func(any)) (reins.ToolResult, error) {
+		select {
+		case <-ctx.Done():
+			return reins.ToolResult{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+		if time.Until(call.Deadline) < 24*time.Hour {
+			return reins.ToolResult{}, fmt.Errorf("the deadline is %v", call.Deadline)
+		}
+		return reins.ToolResult{Value: "ok"}, nil
+	})
+	_, fake := attachFake(t, reins.Options{Tools: []reins.Tool{waits}})
+	deadlines := map[string]int64{"d31": 1 << 31, "d44": 1 << 44, "max": 1<<53 - 1}
+	for id, ms := range deadlines {
+		fake.send(map[string]any{"v": 1, "id": id, "op": "invoke", "run": "run_1", "capability": "tool:waits",
+			"effect": "run_1/" + id, "args": map[string]any{}, "deadline_ms": ms})
+	}
+	for range deadlines {
+		if reply := fake.next(); reply["value"] != "ok" {
+			t.Errorf("a far deadline: %v", reply)
+		}
+	}
+}

@@ -1,0 +1,40 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "malformed-runtime-replies",
+  "category": "malformed",
+  "title": "Replies and notifications from the runtime that fail validation fail only their own request",
+  "description": "A fake runtime answers five requests badly, on one connection: a reply without v (a missing member: invalid_message at /v); a reply framed with v 2 (step 3 of the validation order: unsupported_version, naming the version received); a reply with an id that no request has, before the real reply (discarded: the real reply still answers the request); a reply with both result and error (step 7: invalid_message); and, for a subscription, an event notification whose event is not an object (the subscription ends with invalid_message, and the binding unsubscribes). None of them is a fault of the connection: the next request is answered as usual.",
+  "spec": ["2.2", "2.7", "3.1", "8.5", "10.7"],
+  "capabilities": [],
+  "transport": "fake",
+  "fake": [
+    {"recv": {"v": 1, "op": "hello"}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1"}, "capabilities": ["model", "tool", "finish", "fail"]}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 0}}},
+    {"send": {"id": {"$from": "/id"}, "result": {"events": [], "next": 0, "status": "running", "done": false}}, "note": "no v"},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 4}}},
+    {"send": {"v": 2, "id": {"$from": "/id"}, "result": {"events": [], "next": 4, "status": "running", "done": false}}, "note": "framed with v 2"},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 1}}},
+    {"send": {"v": 1, "id": "nobody-asked", "result": {"events": [], "next": 99, "status": "running", "done": false}}, "note": "an id that no request has"},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"events": [], "next": 1, "status": "running", "done": false}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 2}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"events": [], "next": 2, "status": "running", "done": false}, "error": {"code": "internal", "message": "both result and error"}}},
+    {"recv": {"v": 1, "op": "subscribe", "params": {"run": "r", "after": 0}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"sub": "sub_1"}}},
+    {"send": {"v": 1, "op": "event", "sub": "sub_1", "event": "not an event"}},
+    {"recv": {"v": 1, "op": "unsubscribe", "params": {"sub": "sub_1"}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {}}},
+    {"recv": {"v": 1, "op": "events", "params": {"run": "r", "after": 3}}},
+    {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"events": [], "next": 3, "status": "running", "done": false}}}
+  ],
+  "steps": [
+    {"op": "events", "run": "r", "after": 0, "error": {"code": "invalid_message", "data": {"path": "/v"}}},
+    {"op": "events", "run": "r", "after": 4, "error": {"code": "unsupported_version", "data": {"received": 2, "supported": {"$exact": {"min": 1, "max": 1}}}}},
+    {"op": "events", "run": "r", "after": 1, "expect": {"next": 1}},
+    {"op": "events", "run": "r", "after": 2, "error": {"code": "invalid_message"}},
+    {"op": "subscribe", "run": "r", "after": 0, "error": {"code": "invalid_message"}},
+    {"op": "events", "run": "r", "after": 3, "expect": {"next": 3}},
+    {"op": "transcript"}
+  ]
+}

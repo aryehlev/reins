@@ -89,7 +89,7 @@
 // decide deadline cancels it, so scripts must reach every outside value through the context.
 //
 // The Rust script controller negotiates ScriptCapabilities: not signal (a signal is not part
-// of the journal), verify or budget. Capabilities are negotiated per connection, not per
+// of the journal), verify, budget or children. Capabilities are negotiated per connection, not per
 // controller (see docs/missing-primitives.md, G3). A Go script declares ScriptCapabilities
 // (CapabilityDeclarer), and Connect with Options.Capabilities nil offers only what every served
 // controller that declares its capabilities handles, so a signal to a script's run fails with

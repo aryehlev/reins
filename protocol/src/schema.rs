@@ -36,6 +36,8 @@ use crate::events::AnyEvent;
 use crate::host::HostRequest;
 use crate::PROTOCOL_VERSION;
 
+pub use crate::schema_cost::{check_cost, MAX_SCHEMA_VISITS};
+
 /// The URI every schema `$id` starts with.
 pub const SCHEMA_BASE: &str = "https://github.com/aryehlev/reins/protocol/v1/schema/";
 
@@ -505,7 +507,8 @@ pub struct ValidationIssue {
     pub path: String,
     /// JSON Pointer to the keyword that failed, through `$ref`s, starting at the definition.
     pub schema_path: String,
-    /// The schema keyword that failed, for example `required` or `additionalProperties`.
+    /// The schema keyword that failed, for example `required` or `additionalProperties`. Empty
+    /// for the one issue of a [`CompiledSchema`] that does not report where a value fails it.
     pub keyword: String,
     /// What is wrong, for people. It does not quote the offending value, so that content of a
     /// message does not leak into logs and error replies.
@@ -776,35 +779,74 @@ pub fn parse_response<T: DeserializeOwned>(
 /// strictly offline: such a schema must be self-contained (section 5.2), so a reference to
 /// anything outside the document fails to compile instead of being fetched. Validation reports
 /// [`ValidationIssue`]s in the same form as [`Definition::validate`].
+///
+/// Whether a value satisfies the schema is always decided exactly, and cheaply. Saying where
+/// it does not can cost time exponential in the size of the schema (see [`check_cost`]), with
+/// values another party chooses: a schema that does not pass [`check_cost`] is still compiled
+/// and used, but [`validate`](CompiledSchema::validate) reports a value that fails it as one
+/// issue about the whole value, without the branch-by-branch detail.
 #[derive(Clone)]
 pub struct CompiledSchema {
     validator: Arc<Validator>,
+    /// `None` when reporting where a value fails stays within [`check_cost`]'s bound; otherwise
+    /// why it does not.
+    costly: Option<Arc<str>>,
 }
 
 impl CompiledSchema {
     /// Compile `schema`. Fails with a description when it is not a usable JSON Schema.
     pub fn compile(schema: &Value) -> Result<CompiledSchema, String> {
-        jsonschema::options()
+        let validator = jsonschema::options()
             .with_draft(Draft::Draft202012)
             .offline()
             .build(schema)
-            .map(|validator| CompiledSchema {
-                validator: Arc::new(validator),
-            })
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(CompiledSchema {
+            validator: Arc::new(validator),
+            costly: check_cost(schema).err().map(Arc::from),
+        })
     }
 
     /// Check `instance` against the schema.
+    ///
+    /// When the schema does not pass [`check_cost`], a value that fails it gets one issue with
+    /// the empty `path`, `schema_path` and `keyword`, whose message says why where is not
+    /// reported.
     pub fn validate(&self, instance: &Value) -> Result<(), Vec<ValidationIssue>> {
+        if self.validator.is_valid(instance) {
+            return Ok(());
+        }
+        if let Some(reason) = &self.costly {
+            return Err(vec![ValidationIssue {
+                path: String::new(),
+                schema_path: String::new(),
+                keyword: String::new(),
+                message: format!(
+                    "the value does not satisfy the schema; where is not reported, because {reason}"
+                ),
+            }]);
+        }
         let mut issues = Vec::new();
         for error in self.validator.iter_errors(instance) {
             collect_issues(&error, &mut issues);
         }
         if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(issues)
+            // The validator reports at least one error for a value it finds invalid; this keeps
+            // the outcome invalid if it ever did not.
+            issues.push(ValidationIssue {
+                path: String::new(),
+                schema_path: String::new(),
+                keyword: String::new(),
+                message: "the value does not satisfy the schema".to_owned(),
+            });
         }
+        Err(issues)
+    }
+
+    /// Whether [`validate`](CompiledSchema::validate) reports where a value fails the schema
+    /// (the schema passes [`check_cost`]), rather than one issue about the whole value.
+    pub fn reports_details(&self) -> bool {
+        self.costly.is_none()
     }
 
     /// Whether `instance` satisfies the schema.
@@ -943,6 +985,69 @@ mod tests {
         assert!(CompiledSchema::compile(&json!({"type": 7})).is_err());
         assert!(
             CompiledSchema::compile(&json!({"$ref": "https://example.com/remote.json"})).is_err()
+        );
+    }
+
+    /// `levels` definitions, each an `anyOf` of two references to the next: reporting where a
+    /// value fails it collects 2^levels branch errors.
+    fn doubling(levels: usize) -> Value {
+        let mut defs = serde_json::Map::new();
+        for level in 0..levels {
+            let next = format!("#/$defs/a{}", level + 1);
+            defs.insert(
+                format!("a{level}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert(
+            format!("a{levels}"),
+            json!({"type": "string", "minLength": 5}),
+        );
+        json!({"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/a0"}}})
+    }
+
+    #[test]
+    fn a_schema_whose_report_would_be_exponential_is_still_checked_exactly_and_answered_at_once() {
+        // 2^40 branch errors: collecting them would never end.
+        let costly = CompiledSchema::compile(&doubling(40)).unwrap();
+        assert!(!costly.reports_details());
+        let started = std::time::Instant::now();
+        assert_eq!(costly.validate(&json!({"x": "hello"})), Ok(()));
+        for wrong in [json!({"x": 1}), json!({"x": "hi"}), json!({"x": null})] {
+            let issues = costly.validate(&wrong).unwrap_err();
+            assert_eq!(issues.len(), 1, "{issues:?}");
+            assert_eq!(issues[0].path, "");
+            assert_eq!(issues[0].keyword, "");
+            assert!(
+                issues[0].message.starts_with(
+                    "the value does not satisfy the schema; where is not reported, because checking a value against it can apply its subschemas more than 4096 times"
+                ),
+                "{}",
+                issues[0].message
+            );
+            assert!(!costly.is_valid(&wrong));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        // Below the bound, the report says where.
+        let ordinary = CompiledSchema::compile(&doubling(8)).unwrap();
+        assert!(ordinary.reports_details());
+        let issues = ordinary.validate(&json!({"x": 1})).unwrap_err();
+        assert!(issues.iter().all(|issue| issue.path == "/x"), "{issues:?}");
+        // A schema the check cannot follow is used the same way as a costly one.
+        let own_id = CompiledSchema::compile(
+            &json!({"type": "object", "properties": {"x": {"$id": "urn:x", "type": "string"}}}),
+        )
+        .unwrap();
+        assert!(!own_id.reports_details());
+        assert!(own_id.validate(&json!({"x": "y"})).is_ok());
+        let issues = own_id.validate(&json!({"x": 1})).unwrap_err();
+        assert!(
+            issues[0].message.contains("an $id of its own"),
+            "{issues:?}"
         );
     }
 

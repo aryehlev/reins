@@ -49,6 +49,8 @@ __all__ = [
     "VERSION",
     "PROTOCOL_VERSION",
     "MAX_QUEUED_EPHEMERAL",
+    "MAX_QUEUED_EVENTS",
+    "MAX_QUEUED_BYTES",
     "find_runtime",
     "runtime_args",
     "connect",
@@ -64,8 +66,16 @@ RUNTIME_ENV = "REINS_RUNTIME"
 #: The version of this package, sent in hello.
 VERSION = "0.1.0"
 PROTOCOL_VERSION = _peer.PROTOCOL_VERSION
-#: A subscription drops ephemeral events while this many events wait to be read.
+#: A subscription drops ephemeral events while this many events wait to be read, or when they would exceed
+#: :data:`MAX_QUEUED_BYTES` of ephemeral events that wait to be read.
 MAX_QUEUED_EPHEMERAL = 1024
+#: A subscription holds at most this many durable events that wait to be read, and at most
+#: :data:`MAX_QUEUED_BYTES` of them (as they arrived on the wire, at least one event). Beyond either it
+#: unsubscribes and drops what arrives; once the reader has read what it holds it subscribes again after the
+#: last event it holds, and the runtime sends the dropped events again. A slow reader thus loses no durable
+#: event, and its subscription never holds more than these bounds.
+MAX_QUEUED_EVENTS = 4096
+MAX_QUEUED_BYTES = 32 << 20
 
 _LONG_POLL = 60.0
 _MARGIN = 0.05
@@ -627,7 +637,12 @@ class Client:
 
 class Subscription:
     """The events of a subscription, as an async iterator. ``cursor`` is the seq of the last durable event
-    read; ``dropped`` counts ephemeral events dropped because the reader was slow."""
+    read; ``dropped`` counts ephemeral events dropped because the reader was slow.
+
+    Memory is bounded (:data:`MAX_QUEUED_EPHEMERAL`, :data:`MAX_QUEUED_EVENTS`, :data:`MAX_QUEUED_BYTES`): a
+    reader that falls behind loses ephemeral events only; for durable ones the subscription unsubscribes and
+    later subscribes again after the last event it holds (``id`` then changes), so the runtime sends them
+    again (section 8.5)."""
 
     def __init__(self, client: Client, run: str, after: int):
         self._client = client
@@ -638,22 +653,55 @@ class Subscription:
         self.dropped = 0
         self.ended = False
         self.error: Error | None = None
-        self._queue: collections.deque[Event] = collections.deque()
+        self._queue: collections.deque[tuple[Event, int]] = collections.deque()
+        self._durable = 0
+        self._bytes = 0
+        self._ephemeral_bytes = 0
+        #: The seq of the last durable event queued: where a new subscription continues.
+        self._resume = after
+        #: The runtime's subscription was dropped because the queue was full; the reader subscribes again.
+        self._overflowed = False
         self._wake = asyncio.Event()
+        self._resubscribe_lock = asyncio.Lock()
         self._finished = False
         self._closed = False
 
     def _start(self, sub_id: str) -> None:
+        # Called as the reply to subscribe is read, before any notification of the new subscription.
         self.id = sub_id
+        self._overflowed = False
 
-    def _push(self, event: Event) -> None:
-        if self._finished:
+    def _push(self, event: Event, size: int = 0) -> None:
+        if self._finished or self._closed:
             return
-        if event.is_ephemeral and len(self._queue) >= MAX_QUEUED_EPHEMERAL:
-            self.dropped += 1
+        if self._overflowed:
+            if event.is_ephemeral:
+                self.dropped += 1
             return
-        self._queue.append(event)
+        if event.is_ephemeral:
+            if len(self._queue) >= MAX_QUEUED_EPHEMERAL or (
+                self._ephemeral_bytes and self._ephemeral_bytes + size > MAX_QUEUED_BYTES
+            ):
+                self.dropped += 1
+                return
+            self._ephemeral_bytes += size
+        elif self._durable and (self._durable >= MAX_QUEUED_EVENTS or self._bytes + size > MAX_QUEUED_BYTES):
+            self._overflow()
+            return
+        else:
+            self._durable += 1
+            self._bytes += size
+            if isinstance(event.seq, int) and event.seq > self._resume:
+                self._resume = event.seq
+        self._queue.append((event, size))
         self._wake.set()
+
+    def _overflow(self) -> None:
+        """Stop the runtime's subscription: what it sends from now on is dropped and sent again later."""
+        self._overflowed = True
+        if self.id is not None:
+            self._client._conn.drop_subscription(self.id, self)
+            self._client._conn.unsubscribe_quietly(self.id)
 
     def _finish(self, error: Error | None, ended: bool) -> None:
         if self._finished:
@@ -669,16 +717,41 @@ class Subscription:
     async def __anext__(self) -> Event:
         while True:
             if self._queue:
-                event = self._queue.popleft()
-                if not event.is_ephemeral:
+                event, size = self._queue.popleft()
+                if event.is_ephemeral:
+                    self._ephemeral_bytes -= size
+                else:
+                    self._durable -= 1
+                    self._bytes -= size
                     self.cursor = event.seq
                 return event
-            if self._finished or self._closed:
-                if self.error is not None and not self._closed:
+            if self._closed:
+                raise StopAsyncIteration
+            if self._finished:
+                if self.error is not None:
                     raise self.error
                 raise StopAsyncIteration
+            if self._overflowed:
+                # Readers in other tasks wait for the first one's subscribe: one subscription is enough.
+                async with self._resubscribe_lock:
+                    if self._overflowed and not self._finished and not self._closed:
+                        await self._resubscribe()
+                continue
             self._wake.clear()
             await self._wake.wait()
+
+    async def _resubscribe(self) -> None:
+        """Subscribe again after the last durable event read, once the reader has read every queued one."""
+        try:
+            await self._client._call("subscribe", {"run": self.run, "after": self._resume}, self)
+        except Error as exc:
+            if not self._closed:
+                self._finish(exc, False)
+            return
+        if self._closed and self.id is not None:
+            # Closed while subscribing again: the new subscription is not wanted.
+            self._client._conn.drop_subscription(self.id, self)
+            self._client._conn.unsubscribe_quietly(self.id)
 
     async def close(self) -> None:
         """Unsubscribe and stop the iteration. Events already queued are dropped."""
@@ -686,8 +759,9 @@ class Subscription:
             return
         self._closed = True
         self._queue.clear()
+        self._durable = self._bytes = self._ephemeral_bytes = 0
         self._wake.set()
-        if not self._finished and self.id is not None:
+        if not self._finished and not self._overflowed and self.id is not None:
             self._client._conn.drop_subscription(self.id, self)
             self._finished = True
             try:
@@ -697,6 +771,7 @@ class Subscription:
                     raise
             except (asyncio.TimeoutError, TimeoutError):
                 pass
+        self._finished = True
 
     async def __aenter__(self) -> "Subscription":
         return self

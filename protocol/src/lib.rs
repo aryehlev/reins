@@ -95,6 +95,7 @@ pub mod host;
 pub mod ident;
 pub mod model;
 pub mod schema;
+mod schema_cost;
 mod serde_util;
 
 /// The protocol major version this crate speaks: the value of the member `v` of every message.

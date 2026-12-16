@@ -5,13 +5,13 @@ This directory holds the language-neutral compatibility suite of the Reins proto
 and what it must observe. Each binding has a runner that interprets the same files through that
 binding's public API, and each runner writes a results file. [`MATRIX.md`](MATRIX.md) is generated
 from those results files and shows, for each package, its transports and which capabilities, host
-operations and served extensions it has shown to work.
+operations, served extensions and worker SDKs it has shown to work.
 
 | Path | What it holds |
 |---|---|
 | `scenarios/*.json` | The scenarios. The file's stem is the scenario's `name`. |
 | `schema/scenario.schema.json` | JSON Schema (draft 2020-12) of a scenario file. The Rust runner validates every file against it before it runs anything; a runner without a JSON Schema validator at hand (the Go runner, which uses the standard library and the public `reins` package only) checks `format` and `name` and relies on that. |
-| `schema/result.schema.json` | JSON Schema of a runner's results file. |
+| `schema/result.schema.json` | JSON Schema of a runner's results file. Each result carries the digest of the scenario file it is for. |
 | `results/<runner>.json` | The latest results of each runner, as committed. |
 | `tools/matrix.py` | Regenerates `MATRIX.md` from `scenarios/` and `results/`. Uses the Python standard library only. |
 | `MATRIX.md` | Generated. Do not edit it by hand. |
@@ -32,7 +32,8 @@ To add a runner for another binding, see [Writing a runner](#writing-a-runner).
 From the repository root:
 
 ```sh
-# Rust runner. It builds reins-runtime and runs every scenario (about 4 s).
+# Rust runner. It builds reins-runtime and runs every scenario, then the mutation check (about 15 s
+# once built, of which the scenarios take about 5 s).
 REINS_CONFORMANCE_RESULTS=$PWD/conformance/results cargo test -p reins-runtime --test conformance
 
 # Go runner. It runs `cargo build -p reins-runtime` itself unless REINS_RUNTIME names a binary.
@@ -47,7 +48,8 @@ REINS_CONFORMANCE_RESULTS=$PWD/conformance/results cargo test -p reins-runtime -
 (cd bindings/typescript && REINS_CONFORMANCE_RESULTS=$PWD/../../conformance/results \
   node --test test/conformance.test.ts)
 
-# Regenerate MATRIX.md, or check that it is up to date (exit status 1 when it is not).
+# Regenerate MATRIX.md, or check that it is up to date (exit status 1 when it is not, or when a
+# result is stale: its scenario file changed after the run).
 python3 conformance/tools/matrix.py
 python3 conformance/tools/matrix.py --check
 ```
@@ -58,7 +60,7 @@ Every runner understands the same environment variables:
 |---|---|
 | `REINS_CONFORMANCE_RESULTS=dir` | Write `dir/<runner>.json` after the run. |
 | `REINS_CONFORMANCE_ONLY=a,b` | Run only the scenarios whose names contain one of these substrings. A filtered run writes no results file, so a partial run never replaces a full one. |
-| `REINS_RUNTIME=path` | The `reins-runtime` binary to use. The Rust runner always uses the binary cargo built for the test. |
+| `REINS_RUNTIME=path` | The `reins-runtime` binary to use. Without it, the Rust runner uses the binary cargo built for the test, and the other runners build one (or use `target/debug/reins-runtime`). |
 
 A runner prints one line for each scenario (its verdict and duration, and the reason when it did
 not pass). The test fails when a scenario is `failed` or `unexpected_pass`.
@@ -112,7 +114,7 @@ call, and the tool is never invoked.
 |---|---|---|
 | `format` | yes | `1`, the version of this format. |
 | `name` | yes | The file's stem: `^[a-z0-9][a-z0-9-]{0,79}$`. |
-| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `malformed`, `unknown-types`, `payloads`, `version`. MATRIX.md groups scenarios by category. |
+| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `workers`, `malformed`, `unknown-types`, `payloads`, `version`. MATRIX.md groups scenarios by category. |
 | `title` | yes | One line for people and for the matrix. |
 | `description` | no | Longer prose. |
 | `spec` | yes | Sections of `protocol/README.md` that the scenario exercises, for example `"8.7"`. |
@@ -126,23 +128,34 @@ call, and the tool is never invoked.
 | `steps` | yes | The steps, run in order. |
 | `optional` | no | `{"reason": "..."}`: a binding that cannot express the scenario may report it as `unsupported` instead of `failed`. |
 | `expected_failure` | no | `{"reason": "...", "runners": ["go"]}`: a known defect makes the scenario fail for these runners, or for every runner when `runners` is absent. See [Verdicts](#verdicts). |
+| `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime): some of `python` (`reins.worker`) and `typescript` (`reins/worker`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
 
-### The scenario directory and `{tmp}`
+### The scenario directory and placeholders
 
 A runner gives each scenario a fresh, empty scratch directory. It uses the canonical path of that
 directory, with symbolic links resolved (on macOS `/tmp` is a link, and the runtime reports
-canonical paths). Before anything else, the runner replaces every `{tmp}` in every string value of
-the scenario with that path. Member names are not changed. Then it writes `files`, and it starts
-every runtime process with the scenario directory as its working directory. When the scenario
-ends, the runner stops every process it started and removes the directory.
+canonical paths). Before anything else, the runner replaces these placeholders in every string
+value of the scenario (member names are not changed):
+
+| Placeholder | Replaced by |
+|---|---|
+| `{tmp}` | The scenario directory. |
+| `{repo}` | The root of the repository, canonical: worker scenarios name the workers' source files with it. |
+| `{python}` | The absolute path of a Python 3.10 or later interpreter: the one running the runner (Python runner), or `python3` on `PATH`. |
+| `{node}` | The absolute path of a Node.js 22.18 or later (it runs `.ts` files): the one running the runner (TypeScript runner), or `node` on `PATH`. |
+
+A runner looks for an interpreter only when the scenario names its placeholder; when there is none,
+the scenario fails and says which interpreter it needs. Then the runner writes `files`, and it
+starts every runtime process with the scenario directory as its working directory. When the
+scenario ends, the runner stops every process it started and removes the directory.
 
 ### Transports
 
 | `transport` | The runner | MATRIX.md transport |
 |---|---|---|
 | `runtime` | Connects the binding to a real `reins-runtime` process, started with `runtime.args`. The binding starts the process and speaks JSON Lines over its standard input and output. The steps are host operations made through the binding. | `pipes` |
-| `fake` | Attaches the binding to a fake runtime over in-process streams (two pipes) and has the fake play `fake`. This tests what the binding itself does with replies and notifications that a correct runtime would not produce on demand: unknown event types, a hello reply that chooses an unsupported version, malformed lines. | `attach` |
-| `raw` | Starts `reins-runtime` with `runtime.args` and writes and reads lines on its standard input and output itself, without the binding. The steps are [raw steps](#raw-steps). This tests the runtime's handling of malformed input, which a binding never sends. | `raw` |
+| `fake` | Attaches the binding to a fake runtime over in-process streams (two pipes) and has the fake play `fake`. This tests what the binding itself does with replies and notifications that a correct runtime would not produce on demand: unknown event types, a hello reply that chooses an unsupported version, malformed lines (see [Malformed lines from the runtime](#malformed-lines-from-the-runtime)). | `attach` |
+| `raw` | Starts `reins-runtime` with `runtime.args` and writes and reads lines on its standard input and output itself, without the binding. The steps are [raw steps](#raw-steps). This tests the runtime's handling of malformed input, which a binding never sends. It tests the runtime, not the runner's package: MATRIX.md marks these results † and counts them apart from the package's. | none (runtime only) |
 
 A runner must support all three. A binding that has no way to attach to caller-provided streams
 cannot express `fake` scenarios. That is a failure, not a skip, unless the scenario is `optional`.
@@ -226,7 +239,7 @@ them.
 | `hello` | | Nothing: it reports the connection's handshake. | The runtime's hello reply, plus `negotiated`: the negotiated capability list (protocol section 3.3). The order is not significant, so check it with `$contains` or `$len`. |
 | `start` | `run`, `task`, `config` | `start` with this run ID, task and configuration. | The `start` result. |
 | `events` | `run`, `after`, `limit?`, `wait_ms?`, `types?` | One `events` call. | `{events, next, done}`. |
-| `subscribe` | `run`, `after`, `count?`, `types?`, `timeout_ms?` | `subscribe`, then collects events until the subscription ends (`end` notification) or until `count` durable events have arrived. In the second case it closes the subscription (`unsubscribe`). Fails when neither happens within the timeout. | `{events, ephemeral, ended}`: durable events, ephemeral events, and whether the runtime ended the subscription. |
+| `subscribe` | `run`, `after`, `count?`, `types?`, `timeout_ms?` | `subscribe`, then collects events until the subscription ends (`end` notification) or until `count` durable events have arrived. In the second case it closes the subscription (`unsubscribe`). Fails when neither happens within the timeout. When the binding ends the subscription with a protocol error (a notification that does not validate), the step fails with that error. | `{events, ephemeral, ended}`: durable events, ephemeral events, and whether the runtime ended the subscription. |
 | `signal` | `run`, `input` | `signal`. | The `signal` result. |
 | `resolve` | `run`, `request`, `response` | `resolve`. `response` is the wire form: `{"decision": "allow"\|"deny", "reason"?, "identity"?}` for an approval, or `{"value": ..., "identity"?}` for an input request. The runner maps it onto the binding's own types. | The `resolve` result. |
 | `cancel` | `run`, `reason?` | `cancel`. | The `cancel` result. |
@@ -276,6 +289,19 @@ output. The binding's pending calls then fail at once, and the failure is added 
 step's report. After the transcript, the fake keeps reading and discards input until the binding
 closes the connection. `transcript` waits for the end of the transcript, and a scenario that
 depends on the fake having seen something ends with it.
+
+#### Malformed lines from the runtime
+
+The `malformed-runtime-*` scenarios have the fake write what a correct runtime never writes, and
+check what every binding does with it (protocol section 2.7, read from the host's side):
+
+| Scenario | The fake writes | Every binding |
+|---|---|---|
+| `malformed-runtime-not-json` | a line that is not JSON | treats it as a fault of the connection: the call in flight fails with `invalid_message`, the binding closes the connection, and later calls fail with `invalid_message` too. |
+| `malformed-runtime-not-object` | a JSON array | the same. |
+| `malformed-runtime-no-id` | a reply whose `id` is not a string | the same: a reply that cannot be matched to a request is a fault. |
+| `malformed-runtime-oversized-line` | a reply of more than 16 MiB | the same: the line is over the limit of section 2.1. |
+| `malformed-runtime-replies` | replies and a notification that fail validation, on one connection | fails only the request concerned, and keeps the connection: a reply without `v` fails with `invalid_message` and `data.path` `/v` (a missing member); a reply framed with `v` 2 fails with `unsupported_version` and `data` `{"received": 2, "supported": {"min": 1, "max": 1}}`; a reply with an `id` that no request has is discarded, and the real reply still answers; a reply with both `result` and `error` fails with `invalid_message`; an `event` notification whose `event` is not an object ends the subscription with `invalid_message`, and the binding sends `unsubscribe`. |
 
 ### The host
 
@@ -365,6 +391,26 @@ After a `kill`, the run may still be leased to the dead process. `resume` with `
 the time until the lease lapses (the scenarios start the runtime with a short `--lease-ms`). A
 binding that can only stop the runtime gracefully cannot express `kill`, which is a failure.
 
+### Worker scenarios
+
+Scenarios of category `workers` check that workers written with the worker SDKs serve a host
+written in another language. The run's `config.workers` names worker processes that the runtime
+starts and stops itself (protocol section 8.12):
+
+* `workers-tool-workers`: the host's own controller calls `text.upper`, served by a TypeScript tool
+  worker (`{node} {repo}/bindings/typescript/test/workers/text-tool-worker.ts`), then `text.stats`,
+  served by a Python tool worker (`{python} {repo}/bindings/python/tests/workers/text_tool_worker.py`,
+  with `env` `PYTHONPATH` `{repo}/bindings/python/src`).
+* `workers-controller-worker`: a TypeScript controller worker drives a run whose tools are the
+  Python tool worker and the built-in `workspace.read` and `workspace.write`, in a local workspace
+  under `{tmp}`.
+
+Every runner plays them through its own binding, so each worker SDK is checked with a Rust, Go,
+Python and TypeScript host. `worker_packages` names the SDKs a scenario runs, and MATRIX.md has a
+"Worker packages" table of them. The Go binding has no worker SDK, so no scenario has a Go worker.
+These scenarios need Python 3.10 or later and Node.js 22.18 or later wherever they run (see
+[placeholders](#the-scenario-directory-and-placeholders)).
+
 ### Verdicts
 
 Each scenario gets one outcome:
@@ -378,8 +424,8 @@ Each scenario gets one outcome:
 | `unexpected_pass` | The same, but it passed. The marker is stale. This fails the run, so the marker is removed when the defect is fixed. |
 
 "Cannot express" means that the binding's public API has no way to do what a step or the host
-needs. It does not mean that the runner has not been written yet. The Rust and Go runners express
-every step, so neither reports `unsupported`.
+needs. It does not mean that the runner has not been written yet. All four runners express every
+step, so none reports `unsupported`.
 
 ## Results files
 
@@ -393,25 +439,89 @@ A runner writes `results/<runner>.json` (format: `schema/result.schema.json`):
   "version": "0.1.0",
   "language": "Go 1.24.7",
   "transports": ["pipes", "attach", "raw"],
-  "scenarios": [{"name": "cancel-model-call", "outcome": "passed"}]
+  "scenarios": [
+    {
+      "name": "cancel-model-call",
+      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "outcome": "passed"
+    }
+  ]
 }
 ```
 
 `runner` is the runner's short name: lower case, equal to the file's stem, and the name that
 `expected_failure.runners` uses. `transports` lists the transports the package offers: `pipes`,
-`attach`, `raw`, and later `http` (protocol section 11). `scenarios` holds one entry for each
-scenario run, sorted by name, with a `detail` string for anything that did not pass. A results
-file must come from an unfiltered run.
+`attach`, later `http` (protocol section 11), and `raw` when the runner plays the `raw` scenarios
+(with its own line writer, not the package). `scenarios` holds one entry for each scenario run,
+sorted by name, with a `detail` string for anything that did not pass. `digest` is the SHA-256 of
+the scenario file the runner read, with every CR LF turned into LF (so a checkout with Windows line
+endings gives the same digest), in lowercase hex. A results file must come from an unfiltered run.
 
 ## The matrix
 
 `tools/matrix.py` reads every scenario and results file and writes `MATRIX.md` with these
 sections: packages and their transports; a table for each category (scenarios by runner); the
-capability, host-operation and served-extension coverage of each package (for each item, how many of
-the scenarios that exercise it passed, and the other outcomes); known defects (`expected_failure`); optional scenarios;
-and the details of everything that did not pass. The output depends only on its inputs. A
-scenario without a result for a runner shows as "not run". The script exits 2 on a malformed
-scenario or results file, and with `--check` it exits 1 when `MATRIX.md` is stale.
+capability, host-operation, served-extension and worker-SDK coverage of each package (for each item,
+how many of the scenarios that exercise it passed, and the other outcomes); known defects
+(`expected_failure`); optional scenarios; and the details of everything that did not pass. The
+output depends only on its inputs.
+
+* A scenario without a result for a runner shows as "not run".
+* A result whose `digest` is not that of the scenario file as it is now is **stale**: the scenario
+  changed after the run. It shows as `**STALE**`, never as its outcome, is counted as stale, and is
+  listed under "Stale results".
+* A scenario of transport `raw` tests the runtime, not the runner's package: its cells are marked †,
+  and the packages table counts these scenarios in a column of their own ("runtime only") rather
+  than in the package's passed and failed counts. The coverage tables count only `runtime` and
+  `fake` scenarios.
+
+The script exits 2 on a malformed scenario or results file (one that lacks what the matrix reads: a
+name equal to the stem, a known category and transport, a title, steps with an `op`, known worker
+packages, a digest in each result), and with `--check` it exits 1 when `MATRIX.md` is not what the
+inputs give or when a result is stale; it never exits 1 for malformed input. The Rust runner's
+`files` tests check that: they validate every scenario and results file against its schema (and that
+broken variants are rejected), check that every committed result is for the scenario file as it is
+now, and run the generator on a copy of the inputs under several hash seeds and locales, with the
+results files rewritten in another order and layout, and compare the output with the committed
+`MATRIX.md`. They also change a scenario file of the copy and require `--check` to fail with its
+results stale (and the same file with CR LF line endings to leave them current), and fail a `raw`
+scenario for one runner and require the package's counts to stay unchanged.
+
+## The mutation check
+
+A suite that passes is worth something only if it fails a runtime that is wrong. Two checks show
+that it does.
+
+* **In every test run** (`cargo test -p reins-runtime --test conformance`), `mutants_are_caught`
+  runs chosen scenarios against the real runtime with its output passed through a relay that
+  breaks one thing, and requires each scenario to fail; the same scenarios must pass through the
+  relay when it changes nothing (`runtime/tests/conformance/mutant.rs`):
+
+  | The runtime | Fails |
+  |---|---|
+  | drops the `end` notification of a subscription | `results-subscribe-end` |
+  | mangles text that is not ASCII | `payloads-unicode` |
+  | forgets the `signals` of a decide request | `signals-step-boundary` |
+  | reports an unsupported version as `internal` | `version-mismatch` |
+  | reports a denial as `tool_failed` | `permissions-grants`, `permissions-host-denies-writes` |
+  | loses the first event of a page of the log | `results-events-cursor` |
+
+* **By hand, against a broken build**: change the source, build `reins-runtime`, and run a runner
+  with `REINS_RUNTIME` naming that binary. With these source mutants every runner below failed
+  the scenarios listed (and passed all the scenarios of the time, 34, against the unchanged build;
+  this check was not repeated when the later scenarios were added):
+
+  | Source change | Rust runner | Go runner |
+  |---|---|---|
+  | `Engine::events` waits for a final run (`\|\| status.is_final()` removed) | `results-events-cursor` (no reply within 30 s) | passes: the binding bounds the wait itself |
+  | the grants are not checked before the policy (`core/src/engine/driver.rs`) | `permissions-grants` | `permissions-grants` |
+  | decide requests carry no `signals` (`core/src/controller.rs`) | `signals-step-boundary`, `payloads-unicode` | the same |
+  | a static `defer` allows (`core/src/policy.rs`) | `cancel-awaiting-approval`, `recovery-kill-awaiting-approval`, `resolve-allow`, `resolve-deny`, `resolve-deny-reason`, `resolve-duplicate-stale`, `resolve-expired` | the same |
+  | a subscription never sends `end` (`runtime/src/host.rs`) | `results-subscribe-end`, `host-controller-tool-roundtrip` | the same |
+
+  The first row is why `results-events-cursor` reads a final run with `"wait_ms": 60000`: every
+  runner's calls time out after 30 s, so a runtime that waits fails the Rust runner; a binding
+  that bounds the wait by its own call timeout gets an answer and passes.
 
 ## Writing a runner
 
@@ -424,7 +534,8 @@ A runner for another binding is a test in that binding's own test suite that:
    run.
 2. Honours `REINS_CONFORMANCE_ONLY`, `REINS_CONFORMANCE_RESULTS` and `REINS_RUNTIME`.
 3. For each scenario (in parallel if it wants to, since scenarios are independent): creates the
-   scenario directory, substitutes `{tmp}`, writes `files`, connects according to `transport`,
+   scenario directory, substitutes the [placeholders](#the-scenario-directory-and-placeholders),
+   writes `files`, connects according to `transport`,
    serves `host`, runs the steps with the semantics above, then stops what it started (by process
    handle, never by name) and removes the directory.
 4. Uses only the binding's public API for `runtime` and `fake` scenarios. Raw scenarios need only
@@ -432,10 +543,11 @@ A runner for another binding is a test in that binding's own test suite that:
 5. Maps the binding's own types back to wire JSON for outcomes, and the step's wire JSON onto the
    binding's types for inputs. A member the binding cannot represent is a failure with a clear
    message ("the binding cannot express ...").
-6. Writes `results/<runner>.json` and fails the test on any `failed` or `unexpected_pass`.
+6. Writes `results/<runner>.json`, with the digest of each scenario file it read, and fails the
+   test on any `failed` or `unexpected_pass`.
 7. Adds its name to `RUNNER_ORDER` in `tools/matrix.py` if it should not sort after the others.
 
-The four existing runners are reference implementations. They are 1,300 to 2,400 lines each, and most
+The four existing runners are reference implementations. They are 1,300 to 3,300 lines each, and most
 of that is the host and the fake runtime. When a runner and a scenario disagree, check the scenario
 against `protocol/README.md` first. A scenario encodes the specification, not any implementation.
 
@@ -456,8 +568,9 @@ The Rust runner is an integration test of the `reins-runtime` crate (`runtime/te
 rather than a crate of its own under `conformance/runner-rust` for these reasons:
 
 * `cargo test -p reins-runtime --test conformance` builds the binary under test and hands the
-  runner its path (`CARGO_BIN_EXE_reins-runtime`). The runner can never test a stale binary, and it
-  needs no build step of its own.
+  runner its path (`CARGO_BIN_EXE_reins-runtime`). Unless `REINS_RUNTIME` names another binary (to
+  run the suite against a deliberately broken build, for example), the runner tests the binary built
+  from the current source, and it needs no build step of its own.
 * It runs wherever the runtime's tests run, and it is covered by the crate's `clippy` and `fmt`
   checks without a new workspace member.
 * Its host side reuses `reins_protocol::codec` and the embedded schemas through the runtime's

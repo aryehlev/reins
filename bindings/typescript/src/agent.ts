@@ -4,6 +4,7 @@
 // reins.New(reins.Config{...}).
 
 import { type CallOptions, Client, type ClientOptions, type EventsPage, type Task } from "./client.ts";
+import { ReinsError } from "./errors.ts";
 import {
   type ContextSettings,
   type ControllerSpec,
@@ -81,7 +82,7 @@ export class ToolSet {
       const name = tool.spec.name;
       const previous = byName.get(name);
       if (previous !== undefined) {
-        if (previous !== tool && error === undefined) error = new Error(`reins: two different host tools are named ${JSON.stringify(name)}`);
+        if (previous !== tool && error === undefined) error = composition(`reins: two different host tools are named ${JSON.stringify(name)}`);
         continue;
       }
       byName.set(name, tool);
@@ -128,7 +129,7 @@ export function hostTools(...tools: Tool[]): ToolSet {
   let error: Error | undefined;
   for (const tool of tools) {
     if (tool === undefined || tool === null) {
-      error ??= new Error("reins: a host tool is missing");
+      error ??= composition("reins: a host tool is missing");
       continue;
     }
     names.push(tool.spec.name);
@@ -262,7 +263,7 @@ export class Agent {
     const c = this.#config;
     const loop = c.loop;
     if (loop === undefined || loop === null || !loop.controller?.kind || !loop.controller?.name) {
-      throw new Error("reins: AgentConfig.loop is empty: use coding.repair, coding.review, hostLoop, builtinLoop or workerLoop");
+      throw composition("reins: AgentConfig.loop is empty: use coding.repair, coding.review, hostLoop, builtinLoop or workerLoop");
     }
     const tools = c.tools ?? new ToolSet();
     if (tools.error !== undefined) throw tools.error;
@@ -272,7 +273,7 @@ export class Agent {
     if (c.model !== undefined && c.model.provider !== "") models[role] = c.model;
     for (const [name, binding] of Object.entries(c.models ?? {})) {
       if (Object.hasOwn(models, name)) {
-        throw new Error(`reins: the model role ${JSON.stringify(name)} is bound by AgentConfig.model and AgentConfig.models`);
+        throw composition(`reins: the model role ${JSON.stringify(name)} is bound by AgentConfig.model and AgentConfig.models`);
       }
       models[name] = binding;
     }
@@ -307,7 +308,7 @@ export class Agent {
       if (implementation === undefined) continue;
       const previous = need.models.get(binding.provider);
       if (previous !== undefined && previous !== implementation) {
-        throw new Error(`reins: two different served models are named ${JSON.stringify(binding.provider)}`);
+        throw composition(`reins: two different served models are named ${JSON.stringify(binding.provider)}`);
       }
       need.models.set(binding.provider, implementation);
     }
@@ -346,7 +347,7 @@ export class Agent {
     const store = this.#config.store;
     if (store !== undefined && store.spec !== "") {
       if (base.store !== undefined && base.store !== store.spec) {
-        throw new Error(
+        throw composition(
           `reins: AgentConfig.store (${store.spec}) and AgentConfig.runtime.store (${base.store}) disagree; set one of them`,
         );
       }
@@ -375,7 +376,7 @@ export class Agent {
   #check(client: Client): void {
     if (this.#owned) return;
     if (this.#config.store !== undefined && this.#config.store.spec !== "") {
-      throw new Error(
+      throw composition(
         "reins: AgentConfig.store is a setting of the runtime process and cannot be applied to an existing AgentConfig.client; start that runtime with --store, or leave client unset",
       );
     }
@@ -387,7 +388,7 @@ export class Agent {
     for (const name of need.policies.keys()) if (!client.serves("policy", name)) missing.push(`policy ${name}`);
     if (missing.length > 0) {
       missing.sort();
-      throw new Error(
+      throw composition(
         `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
       );
     }
@@ -497,12 +498,20 @@ function checkCapabilities(client: Client, controllers: Map<string, Controller>)
     const handled = new Set(declared);
     const extra = client.capabilities.filter((capability) => !handled.has(capability));
     if (extra.length > 0) {
-      throw new Error(
+      throw composition(
         `reins: the connection negotiated ${JSON.stringify(extra)}, which the controller ${JSON.stringify(name)} does not handle; ` +
           "leave ClientOptions.capabilities unset (the agent then offers only what its controllers handle) or keep it within what the controller declares",
       );
     }
   }
+}
+
+/**
+ * How the composition layer refuses a configuration: a ReinsError with validation_failed, as in
+ * the Python and Go bindings, so that a host can test for it with isCode in every language.
+ */
+function composition(message: string): ReinsError {
+  return new ReinsError("validation_failed", message);
 }
 
 function servedOf<T>(binding: object): T | undefined {

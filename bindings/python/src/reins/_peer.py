@@ -8,6 +8,7 @@ through the writer.
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import os
 import threading
@@ -18,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 
 from . import _json, _schema
-from .errors import Code, ConnectionClosed, Error, application_code, registered
+from .errors import Code, ConnectionClosed, Error, application_code, describe, describe_repr, registered
 from .served import (
     MISSING,
     DecideCall,
@@ -191,7 +192,13 @@ def version_ok(value: Any) -> bool:
     return value == 1 and not isinstance(value, bool)
 
 
-def unsupported_version(value: Any) -> Error:
+def version_error(value: Any) -> Error:
+    """The error for a message whose v is not 1 (section 2.7, step 3): another integer is unsupported_version; a
+    missing v, or one that is not an integer, is invalid_message at /v (a missing member or one of the wrong type,
+    as the runtime reports it)."""
+    if value is MISSING or isinstance(value, bool) or not isinstance(value, int):
+        what = "missing" if value is MISSING else "not an integer"
+        return Error(Code.INVALID_MESSAGE, f"the member `v` is {what}", data={"path": "/v"})
     return Error(
         Code.UNSUPPORTED_VERSION,
         f"protocol version {_json.dumps_text(value) if value is not MISSING else 'absent'} is not supported",
@@ -216,7 +223,7 @@ def error_for(exc: BaseException, fallback: str) -> Error:
         )
     if isinstance(exc, asyncio.CancelledError):
         return Error(Code.CANCELLED, "the call was cancelled")
-    text = str(exc) or type(exc).__name__
+    text = describe(exc) or type(exc).__name__
     return Error(fallback, text)
 
 
@@ -379,9 +386,13 @@ class Handlers:
 @dataclass
 class _Inbound:
     id: str
-    task: asyncio.Task[None] | None = None
+    #: The handler's task.
+    task: asyncio.Task[Any] | None = None
+    #: Whether the request is answered or cancelled: nothing more is sent for it.
     finished: bool = False
     cancelled: threading.Event = field(default_factory=threading.Event)
+    #: The timer that answers ``deadline_exceeded`` at the request's deadline.
+    timer: asyncio.TimerHandle | None = None
 
 
 @dataclass
@@ -428,7 +439,11 @@ class Connection:
         self._faulted = False
         self.error: Error | None = None
         self.closed = asyncio.Event()
-        self._stopping: list[asyncio.Task[Any]] = []
+        #: The tasks of served handlers that have not returned, those whose request was cancelled or answered
+        #: at its deadline included (a coroutine may ignore its cancellation).
+        self._handler_tasks: set[asyncio.Task[Any]] = set()
+        #: Background requests of the connection itself (unsubscribes), kept so that they are not collected.
+        self._background: set[asyncio.Task[Any]] = set()
         self.reader_done = asyncio.Event()
         self.writer_done = asyncio.Event()
         self.describe: Callable[[Error], Awaitable[Error]] | None = None
@@ -524,7 +539,7 @@ class Connection:
         try:
             self._handle(line)
         except Exception as exc:  # pragma: no cover - a bug here must not stop the reader silently
-            self.log(f"reins: handling a line failed: {exc!r}\n{traceback.format_exc()}")
+            self.log(f"reins: handling a line failed: {describe_repr(exc)}\n{traceback.format_exc()}")
 
     def _fault(self, error: Error) -> None:
         if self.role == "worker":
@@ -546,7 +561,7 @@ class Connection:
         msg_id = message.get("id")
         id_ok = isinstance(msg_id, str)
         if has_op and op in ("event", "end") and self.role == "host":
-            self._notification(message, op)
+            self._notification(message, op, len(line))
             return
         if has_op and op == "cancel":
             if not id_ok:
@@ -582,7 +597,7 @@ class Connection:
 
     def _request(self, message: dict[str, Any], msg_id: str, op: Any) -> None:
         if not version_ok(message.get("v", MISSING)):
-            self.send_error(msg_id, unsupported_version(message.get("v", MISSING)))
+            self.send_error(msg_id, version_error(message.get("v", MISSING)))
             return
         if op is MISSING:
             if "event" not in message:
@@ -664,9 +679,18 @@ class Connection:
             }
             if decision.emit:
                 reply["emit"] = [item.to_json() if isinstance(item, EmitItem) else item for item in decision.emit]
-            return reply
+            return self._checked(reply, ("controller.schema.json", "DecideReply"), Code.INTERNAL, "the decision")
 
         self._serve(msg_id, None, Code.INTERNAL, "the controller", run)
+
+    def _checked(self, reply: dict[str, Any], definition: tuple[str, str], code: str, what: str) -> dict[str, Any]:
+        """The reply when it validates, so that a handler's mistake (an action with a member of the wrong type,
+        evidence that is not evidence) is one error reply with its path instead of a line the runtime rejects."""
+        issues = self._validator.issues(_schema.definition(*definition), reply)
+        if not issues:
+            return reply
+        issue = issues[0]
+        raise Error(code, f"{what} is not valid: {issue.path or 'the reply'}: {issue.reason}", data={"path": issue.path})
 
     def _invoke(self, message: dict[str, Any], msg_id: str) -> None:
         capability: str = message["capability"]
@@ -706,7 +730,7 @@ class Connection:
                     reply["evidence"] = [
                         (item if isinstance(item, Evidence) else Evidence.from_json(item)).to_json() for item in result.evidence
                     ]
-                return reply
+                return self._checked(reply, ("adapter.schema.json", "InvokeReply"), Code.TOOL_FAILED, "the result of the tool")
 
             self._serve(msg_id, deadline, Code.TOOL_FAILED, f"the tool {name}", run_tool)
         elif kind == "model":
@@ -755,9 +779,11 @@ class Connection:
 
     def _progress(self, entry: _Inbound) -> Callable[[Any], None]:
         def progress(delta: Any) -> None:
+            if entry.finished:
+                return
             try:
                 line = encode_line({"v": PROTOCOL_VERSION, "id": entry.id, "delta": delta})
-            except (Error, TypeError, ValueError) as exc:
+            except (Error, TypeError, ValueError, RecursionError) as exc:
                 self.log(f"reins: a delta of {entry.id} cannot be sent: {exc}")
                 return
             self.send_threadsafe(line, entry)
@@ -772,6 +798,9 @@ class Connection:
         what: str,
         run: Callable[[_Inbound], Awaitable[dict[str, Any]]],
     ) -> None:
+        """Run a handler in a task of its own. The request is answered once: with the handler's reply, or
+        with ``deadline_exceeded`` at the deadline whether or not the handler stops (a coroutine may ignore
+        its cancellation, a thread cannot be stopped), or not at all when it is cancelled."""
         if self.error is not None:
             return
         if msg_id in self._inbound:
@@ -779,37 +808,56 @@ class Connection:
             return
         entry = _Inbound(msg_id)
         self._inbound[msg_id] = entry
-        entry.task = self._loop.create_task(self._run(entry, deadline, fallback, what, run))
+        task = self._loop.create_task(run(entry))
+        entry.task = task
+        self._handler_tasks.add(task)
+        task.add_done_callback(functools.partial(self._handler_done, entry, what, fallback))
+        if deadline is not None:
+            entry.timer = self._loop.call_later(max(0.0, deadline - time.monotonic()), self._expire, entry, what)
 
-    async def _run(
-        self,
-        entry: _Inbound,
-        deadline: float | None,
-        fallback: str,
-        what: str,
-        run: Callable[[_Inbound], Awaitable[dict[str, Any]]],
-    ) -> None:
+    def _expire(self, entry: _Inbound, what: str) -> None:
+        entry.timer = None
+        if entry.finished:
+            return
+        entry.cancelled.set()
+        if entry.task is not None:
+            entry.task.cancel()
+        self._respond(entry, what, None, Error(Code.DEADLINE_EXCEEDED, f"the deadline of {what} passed"), Code.INTERNAL)
+
+    def _handler_done(self, entry: _Inbound, what: str, fallback: str, task: asyncio.Task[Any]) -> None:
+        try:
+            self._handler_outcome(entry, what, fallback, task)
+        except Exception as exc:  # noqa: BLE001 - the request is answered whatever went wrong
+            # _respond guards every step it knows can fail; this keeps anything else from leaving the
+            # request without a reply.
+            self.log(f"reins: answering the request {entry.id!r} of {what} failed: {describe_repr(exc)}\n{traceback.format_exc()}")
+            if not entry.finished:
+                self._respond(entry, what, None, Error(fallback, f"{what} failed and its reply cannot be sent"), fallback)
+
+    def _handler_outcome(self, entry: _Inbound, what: str, fallback: str, task: asyncio.Task[Any]) -> None:
+        self._handler_tasks.discard(task)
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
+        exc: BaseException | None = None if task.cancelled() else task.exception()
+        if entry.finished:
+            # Cancelled, answered at its deadline, or the connection ended: the outcome is dropped.
+            if exc is not None and not isinstance(exc, Error):
+                self.log(f"reins: {what} raised {describe_repr(exc)} after its request was over")
+            return
         reply: dict[str, Any] | None = None
         failure: Error | None = None
-        try:
-            if deadline is None:
-                reply = await run(entry)
-            else:
-                reply = await asyncio.wait_for(run(entry), timeout=max(0.0, deadline - time.monotonic()))
-        except asyncio.CancelledError:
-            if entry.finished or self.error is not None:
+        if task.cancelled():
+            if self.error is not None:
                 return
             failure = Error(Code.CANCELLED, f"{what} was cancelled")
-        except (asyncio.TimeoutError, TimeoutError) as exc:
-            entry.cancelled.set()
-            if deadline is not None and time.monotonic() >= deadline:
-                failure = Error(Code.DEADLINE_EXCEEDED, f"the deadline of {what} passed")
-            else:
-                failure = error_for(exc, fallback)
-        except Error as exc:
+        elif exc is None:
+            reply = task.result()
+        elif isinstance(exc, Error):
             failure = error_for(exc, fallback)
-        except Exception as exc:
-            self.log(f"reins: {what} raised {exc!r}\n{traceback.format_exc()}")
+        else:
+            trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            self.log(f"reins: {what} raised {describe_repr(exc)}\n{trace}")
             failure = error_for(exc, fallback)
         self._respond(entry, what, reply, failure, fallback)
 
@@ -820,17 +868,17 @@ class Connection:
                 line = encode_line(reply)
             except Error as exc:
                 failure = Error(fallback, f"the reply of {what} cannot be sent: {exc.message}")
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
                 failure = Error(fallback, f"the reply of {what} cannot be sent: {exc}")
         if line is None:
             assert failure is not None
             try:
                 line = encode_line({"v": PROTOCOL_VERSION, "id": entry.id, "error": failure.to_json()})
-            except (Error, TypeError, ValueError) as exc:
+            except (Error, TypeError, ValueError, RecursionError) as exc:
                 plain = Error(failure.code, f"{failure.message} (its data cannot be encoded: {exc})", retryable=failure.retryable)
                 try:
                     line = encode_line({"v": PROTOCOL_VERSION, "id": entry.id, "error": plain.to_json()})
-                except (Error, TypeError, ValueError):
+                except (Error, TypeError, ValueError, RecursionError):
                     line = encode_line(
                         {"v": PROTOCOL_VERSION, "id": entry.id, "error": {"code": fallback, "message": f"{what} failed and its error cannot be encoded"}}
                     )
@@ -847,6 +895,9 @@ class Connection:
             return
         entry.finished = True
         entry.cancelled.set()
+        if entry.timer is not None:
+            entry.timer.cancel()
+            entry.timer = None
         if entry.task is not None:
             entry.task.cancel()
 
@@ -895,7 +946,7 @@ class Connection:
 
     def _check_reply(self, message: dict[str, Any], op: str) -> tuple[Any, Error | None]:
         if not version_ok(message.get("v", MISSING)):
-            return None, unsupported_version(message.get("v", MISSING))
+            return None, version_error(message.get("v", MISSING))
         if "error" in message:
             issues = self._validator.issues(_schema.definition("common.schema.json", "ErrorReply"), message)
             if issues:
@@ -919,7 +970,7 @@ class Connection:
         self._calls[msg_id] = _Call("unsubscribe", future, abandoned=True)
         self.send_line(encode_line({"v": PROTOCOL_VERSION, "id": msg_id, "op": "unsubscribe", "params": {"sub": sub_id}}))
 
-    def _notification(self, message: dict[str, Any], op: str) -> None:
+    def _notification(self, message: dict[str, Any], op: str, size: int) -> None:
         sub_id = message.get("sub")
         subscription = self._subs.get(sub_id) if isinstance(sub_id, str) else None
         if subscription is None:
@@ -927,7 +978,7 @@ class Connection:
         definition = "EventNotification" if op == "event" else "EndNotification"
         problem: Error | None = None
         if not version_ok(message.get("v", MISSING)):
-            problem = unsupported_version(message.get("v", MISSING))
+            problem = version_error(message.get("v", MISSING))
         else:
             issues = self._validator.issues(_schema.definition("host.schema.json", definition), message)
             if issues:
@@ -940,7 +991,7 @@ class Connection:
             self.log(f"reins: {problem}")
             self.drop_subscription(sub_id, subscription)
             subscription._finish(problem, False)
-            self._loop.create_task(self._unsubscribe_quietly(sub_id))
+            self.unsubscribe_quietly(sub_id)
             return
         if op == "end":
             self.drop_subscription(sub_id, subscription)
@@ -948,13 +999,22 @@ class Connection:
             return
         from .events import Event
 
-        subscription._push(Event.from_json(message["event"]))
+        subscription._push(Event.from_json(message["event"]), size)
 
-    async def _unsubscribe_quietly(self, sub_id: str) -> None:
-        try:
-            await asyncio.wait_for(self.request("unsubscribe", {"sub": sub_id}), 5)
-        except (Error, asyncio.TimeoutError, TimeoutError):
-            pass
+    def unsubscribe_quietly(self, sub_id: str) -> None:
+        """Unsubscribe in the background; the outcome does not matter (the subscription may be over)."""
+        if self.error is not None:
+            return
+
+        async def unsubscribe() -> None:
+            try:
+                await asyncio.wait_for(self.request("unsubscribe", {"sub": sub_id}), 5)
+            except (Error, asyncio.TimeoutError, TimeoutError):
+                pass
+
+        task = self._loop.create_task(unsubscribe())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def drop_subscription(self, sub_id: str, subscription: Any) -> None:
         if self._subs.get(sub_id) is subscription:
@@ -987,20 +1047,23 @@ class Connection:
         for entry in inbound.values():
             entry.finished = True
             entry.cancelled.set()
+            if entry.timer is not None:
+                entry.timer.cancel()
+                entry.timer = None
             if entry.task is not None:
                 entry.task.cancel()
-                self._stopping.append(entry.task)
         if not self._sealed:
             self._sealed = True
             self._outbox.put_nowait(None)
 
-    async def wait_handlers(self, limit: float) -> None:
-        """Wait at most limit seconds for the tasks of served requests, those cancelled by :meth:`fail`
-        included."""
-        tasks = [entry.task for entry in self._inbound.values() if entry.task is not None]
-        tasks += [task for task in self._stopping if not task.done()]
-        if tasks:
-            await asyncio.wait(tasks, timeout=max(limit, 0.1))
+    async def wait_handlers(self, limit: float) -> bool:
+        """Wait at most limit seconds for the tasks of served handlers, those cancelled by :meth:`fail` or
+        answered at their deadline included; return whether every one has returned."""
+        tasks = [task for task in self._handler_tasks if not task.done()]
+        if not tasks:
+            return True
+        _, pending = await asyncio.wait(tasks, timeout=max(limit, 0.1))
+        return not pending
 
     async def aclose_io(self, limit: float) -> None:
         """Wait for the writer to flush and the reader to end; stop them after limit seconds."""

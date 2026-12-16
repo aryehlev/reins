@@ -268,6 +268,25 @@ type Waiter = std::sync::mpsc::Sender<Result<Value, CallError>>;
 struct Subscriptions {
     queues: HashMap<String, VecDeque<Value>>,
     ended: HashSet<String>,
+    /// Subscriptions ended by a notification that failed validation, with the error.
+    failed: HashMap<String, Value>,
+}
+
+/// Why the connection is closed: the error of a connection fault (protocol section 2.7), which
+/// every call in flight and every later call fails with, or the reason it simply ended.
+#[derive(Clone)]
+enum Closed {
+    Fault(Value),
+    Ended(String),
+}
+
+impl Closed {
+    fn error(&self) -> CallError {
+        match self {
+            Closed::Fault(error) => CallError::Protocol(error.clone()),
+            Closed::Ended(reason) => CallError::Broken(reason.clone()),
+        }
+    }
 }
 
 struct Shared {
@@ -279,7 +298,7 @@ struct Shared {
     subs: Mutex<Subscriptions>,
     subs_changed: Condvar,
     inbound: Mutex<HashMap<String, Arc<Flag>>>,
-    closed: Mutex<Option<String>>,
+    closed: Mutex<Option<Closed>>,
 }
 
 impl Shared {
@@ -298,15 +317,13 @@ impl Shared {
         }
     }
 
-    fn close(&self, reason: String) {
-        {
+    fn close(&self, reason: Closed) {
+        let reason = {
             let mut closed = lock(&self.closed);
-            if closed.is_none() {
-                *closed = Some(reason.clone());
-            }
-        }
+            closed.get_or_insert(reason).clone()
+        };
         for (_, (_, waiter)) in lock(&self.pending).drain() {
-            let _ = waiter.send(Err(CallError::Broken(reason.clone())));
+            let _ = waiter.send(Err(reason.error()));
         }
         self.subs_changed.notify_all();
     }
@@ -354,7 +371,7 @@ impl Peer {
         let (sender, receiver) = std::sync::mpsc::channel();
         {
             if let Some(reason) = lock(&self.shared.closed).clone() {
-                return Err(CallError::Broken(reason));
+                return Err(reason.error());
             }
             lock(&self.shared.pending).insert(id.clone(), (op.to_owned(), sender));
         }
@@ -409,8 +426,15 @@ impl Peer {
                 ended = true;
                 break;
             }
+            if let Some(error) = subs.failed.remove(&sub) {
+                // The subscription ended with an invalid notification: tell the runtime.
+                subs.queues.remove(&sub);
+                drop(subs);
+                self.call("unsubscribe", json!({"sub": sub}))?;
+                return Err(CallError::Protocol(error));
+            }
             if let Some(reason) = lock(&self.shared.closed).clone() {
-                return Err(CallError::Broken(reason));
+                return Err(reason.error());
             }
             let now = Instant::now();
             if now >= deadline {
@@ -473,12 +497,14 @@ fn read_loop(shared: &Arc<Shared>, reader: Box<dyn Read + Send>) {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
             Ok(0) => {
-                shared.close("the runtime ended its output".into());
+                shared.close(Closed::Ended("the runtime ended its output".into()));
                 return;
             }
             Ok(_) => {}
             Err(error) => {
-                shared.close(format!("reading from the runtime failed: {error}"));
+                shared.close(Closed::Ended(format!(
+                    "reading from the runtime failed: {error}"
+                )));
                 return;
             }
         }
@@ -488,15 +514,24 @@ fn read_loop(shared: &Arc<Shared>, reader: Box<dyn Read + Send>) {
         if line.last() == Some(&b'\r') {
             line.pop();
         }
-        if let Err(reason) = handle_line(shared, &line) {
-            shared.close(reason);
+        if let Err(error) = handle_line(shared, &line) {
+            // A connection fault: the host closes the connection (section 2.7 allows it), and
+            // what is in flight, or asked later, fails with the fault's error. The rest of the
+            // peer's output is read and discarded, so that it is never blocked on its output.
+            shared.close(Closed::Fault(error));
+            lock(&shared.writer).take();
+            let mut rest = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut rest), Ok(count) if count > 0) {
+                rest.clear();
+            }
+            shared.close(Closed::Ended("the runtime ended its output".into()));
             return;
         }
     }
 }
 
-/// Handle one line; an error is a fault of the connection.
-fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), String> {
+/// Handle one line; an error is a fault of the connection, as an error object.
+fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), Value> {
     let frame = match codec::decode(line, Receiver::Host) {
         Ok(Some(frame)) => frame,
         Ok(None) => return Ok(()),
@@ -509,7 +544,7 @@ fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), String> {
                 ));
             }
             if rejection.is_connection_fault() {
-                return Err(format!("connection fault: {}", rejection.error.message));
+                return Err(serde_json::to_value(&rejection.error).expect("an error serializes"));
             }
             if let Some(reply) = rejection.reply() {
                 shared.write(&serde_json::to_value(&reply).expect("an error reply serializes"));
@@ -563,10 +598,21 @@ fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), String> {
         MessageClass::Notification => {
             if let Some(definition) = frame.definition() {
                 if let Err(rejection) = frame.validate(definition) {
-                    shared.host.problem(format!(
-                        "an invalid notification: {message}: {}",
-                        rejection.error
-                    ));
+                    if shared.strict {
+                        shared.host.problem(format!(
+                            "an invalid notification: {message}: {}",
+                            rejection.error
+                        ));
+                    }
+                    // An invalid event or end ends its subscription with the error.
+                    if let Some(sub) = message.get("sub").and_then(Value::as_str) {
+                        if matches!(frame.op(), Some("event" | "end")) {
+                            let error = serde_json::to_value(&rejection.error)
+                                .expect("an error serializes");
+                            lock(&shared.subs).failed.insert(sub.to_owned(), error);
+                            shared.subs_changed.notify_all();
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -596,9 +642,12 @@ fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), String> {
         MessageClass::Reply => {
             let id = message["id"].as_str().unwrap_or_default().to_owned();
             let Some((op, waiter)) = lock(&shared.pending).remove(&id) else {
-                shared
-                    .host
-                    .problem(format!("a reply to no request in flight: {message}"));
+                // Discarded: a real runtime never sends it, a fake one may.
+                if shared.strict {
+                    shared
+                        .host
+                        .problem(format!("a reply to no request in flight: {message}"));
+                }
                 return Ok(());
             };
             let definition = if frame.is_error_reply() {
@@ -610,9 +659,11 @@ fn handle_line(shared: &Arc<Shared>, line: &[u8]) -> Result<(), String> {
                 if let Err(rejection) = frame.validate(definition) {
                     let error =
                         serde_json::to_value(&rejection.error).expect("an error serializes");
-                    shared.host.problem(format!(
-                        "the reply to {op} does not validate: {message}: {error}"
-                    ));
+                    if shared.strict {
+                        shared.host.problem(format!(
+                            "the reply to {op} does not validate: {message}: {error}"
+                        ));
+                    }
                     let _ = waiter.send(Err(CallError::Protocol(error)));
                     return Ok(());
                 }

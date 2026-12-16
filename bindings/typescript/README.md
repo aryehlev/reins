@@ -87,9 +87,17 @@ Messages keep the protocol's member names (`args_hash`, `deadline_ms`, ...); `Ru
 objects are typed with them. Every event type of version 1 has an interface (`ApprovalRequested`, `ToolProgress`,
 ...) and `isEvent(event, "tool.completed")` narrows to it. An event of a type this binding does not know is kept
 as it arrived, with every member, and so are unknown members of known events (`isKnownEvent` tells them apart).
-`isEphemeral` marks `model.delta` and `tool.progress`, which only subscriptions deliver; a subscription that holds
-`MAX_QUEUED_EPHEMERAL` undelivered events drops the ephemeral events that arrive (`subscription.dropped` counts
-them), never a durable one.
+`isEphemeral` marks `model.delta` and `tool.progress`, which only subscriptions deliver.
+
+**A slow subscriber holds bounded memory.** A subscription that holds `MAX_QUEUED_EPHEMERAL` (1024) undelivered
+events, or `maxQueuedBytes` of undelivered ephemeral events, drops the ephemeral events that arrive
+(`subscription.dropped` counts them). Durable events are never lost: a subscription holds at most
+`options.maxQueuedEvents` (default `MAX_QUEUED_EVENTS`, 4096) undelivered durable events and `options.maxQueuedBytes`
+(default `MAX_QUEUED_BYTES`, 32 MiB of lines, always at least one event). The event that would exceed either is not
+queued: the subscription unsubscribes, and once the consumer has read every queued event it subscribes again after
+the last durable event it holds, so the runtime sends the rest from its log, each once and in order
+(`subscription.id` then changes). Ephemeral events of that interval are lost. A wait aborted while it subscribes
+again leaves the next `next()` to ask again; when the connection ends, the reader gets its error.
 
 Numbers: an integer within ±(2^53 − 1) is a `number`; a larger integer (the protocol forbids them, but the
 JSON layer keeps them) is a `bigint`; other numbers are doubles. Values passed to the binding may hold a
@@ -103,7 +111,10 @@ A failed operation rejects with a `ReinsError` (`code`, `message`, `retryable`, 
 `Code` holds the 28 registry codes (`Code.NotFound` is `"not_found"`), `CODES` lists them, `isCode(error, code)`
 tests one, and `isApplicationCode` accepts `x_...` codes. A connection that ended rejects with a `ClosedError`; an
 aborted wait with the signal's reason (an `AbortError` or `TimeoutError`). Arguments the binding refuses before
-sending are a `TypeError`.
+sending are a `TypeError`. The composition layer (`Agent`, `reins/coding`) refuses a configuration that does not fit
+together with a `ReinsError` whose code is `validation_failed`, as the Go and Python bindings do. A reply from the
+runtime without `v` fails its call with `invalid_message` (`data.path` `/v`, a missing member), one framed with
+another integer version with `unsupported_version` (`data.received`, `data.supported`).
 
 ## Serving controllers, tools, models and policies
 
@@ -130,15 +141,23 @@ const client = await Client.connect({
 
 Every request runs at once, concurrently with the others, with `call.signal`: it aborts when the runtime sends
 `cancel` (the reply is then never sent), when the request's deadline passes (the reply is `deadline_exceeded`;
-`call.deadline` is a `Date.now()` time), or when the connection ends. `progress` and `delta` stream until the
-reply. Every request that is not cancelled gets exactly one reply.
+`call.deadline` is a `Date.now()` time; a handler that ignores its signal replies when it returns, and the runtime
+discards that late reply), or when the connection ends. A deadline further away than a timer can wait (2^31 − 1
+ms, about 25 days; `deadline_ms` may be up to 2^53 − 1) is waited for in steps, never cut short; `wait` with such a
+`timeoutMs` does the same. `progress` and `delta` stream until the reply. Every
+request that is not cancelled gets exactly one reply, and it validates: a tool result that is not a `ToolResult`
+object, evidence that is not a list of evidence objects, or a decision whose action or custom events do not match
+the schema gets one error reply (`tool_failed`, `internal`) with `data.path` instead.
 
 A handler's failure is mapped as follows: a `ReinsError` whose code is registered or an application code
 (`x_...`) is sent as it is; another code becomes the handler's fallback code with a note; an `AbortError` becomes
-`cancelled` and a `TimeoutError` `deadline_exceeded`; anything else becomes `tool_failed` (tools), `model_failed`
+`cancelled` (`deadline_exceeded` when the request's deadline aborted the signal) and a `TimeoutError`
+`deadline_exceeded`; anything else becomes `tool_failed` (tools), `model_failed`
 (models) or `internal` (controllers, policies) with its message, and is logged with its stack (`options.log`). A
 value, evidence or error data that cannot be encoded (NaN, a function, a cycle) gets exactly one error reply; the
-connection carries on. The runtime then restricts what each extension may report (section 4.4).
+connection carries on. A thrown value without a string form (an object without a prototype, a `toString` that
+throws, a hostile `Proxy`) is described instead (`describeThrown`), so a reply is still sent and no rejection is
+left unhandled. The runtime then restricts what each extension may report (section 4.4).
 
 The binding answers what a correct runtime never sends: requests of another version get `unsupported_version`,
 unknown ops `unsupported_op`, requests that do not match the schema `invalid_message` with `data.path`, invokes
@@ -201,11 +220,13 @@ the controller state. The journal format is exactly that of `core/src/script.rs`
 `{"journal": [...], "pending": {...}}`, each entry the controller event as it arrived plus `"args":
 "sha256:<hex>"` of the RFC 8785 form of the arguments, with the same determinism checks, the same error messages
 and the same 1 MiB default bound, measured as `serde_json` writes the state (`script(fn, {journalLimit})`). A state
-written by Rust, Go or TypeScript is continued by any of them (`test/journal.test.ts`).
+written by Rust, Go, Python or TypeScript is continued by any of them (`test/journal.test.ts` runs the Rust, Go and
+Python helpers).
 
-A script must be deterministic and await only its context: no clock, random numbers, files or network. Each
-context call takes its step when it is called, as in Rust and Go, so calls the script does not await still count,
-in order. The decision is taken once the script has settled or waits only on its first new action; a script that
+A script must be deterministic and await only its context: no clock, random numbers, files or network. A context
+call takes its step when it is first awaited (or `then` is called on it), as a Rust future or a Python coroutine
+does and as a Go call does when it is made: an action the script creates but never awaits takes no step, and
+actions take their steps in the order they are awaited. The decision is taken once the script has settled or waits only on its first new action; a script that
 awaits anything else fails the decision with `internal` ("the script awaited something other than its context;
 scripts may only await ctx calls").
 A `ReinsError` that escapes the script ends the run with `blocked` (`data.cause` holds it); any other thrown
@@ -307,16 +328,19 @@ resolves instead of exiting. Workers serve no policies (only hosts do).
 repository root and use `target/debug/reins-runtime`; without cargo they use that binary if it exists. They skip,
 saying why, only when there is no cargo and no binary; a build that fails, or a `REINS_RUNTIME` that does not
 exist, fails them. The journal tests also build a Rust helper (`target/debug/reins-ts-journal-check`, offline,
-from `core`) and a Go helper (`test/gojournal`, against `bindings/go`); they skip when cargo or Go is missing.
+from `core`) and a Go helper (`test/gojournal`, against `bindings/go`); they skip when cargo or Go is missing. They
+run the Python helper (`bindings/python/tests/journal_helper.py`) with a `python3` of 3.10 or later, and leave
+Python out, saying why, without one.
 
 | File | What it covers |
 |---|---|
 | `json.test.ts`, `schema.test.ts`, `errors.test.ts` | Strict parsing, numbers, RFC 8785 and serde forms; the embedded schemas against the protocol's and its fixtures; the 28 codes. |
 | `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime. |
-| `served.test.ts` | A script with host tools, models and a policy against the runtime; capability narrowing; cancellation of a tool call in flight; handlers that throw, block, ignore deadlines, return what cannot be encoded; duplicate IDs. |
-| `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go and TypeScript deciding the same requests and continuing each other's journals, the recorded exchanges, edge cases and the journal bound to the byte. |
-| `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors, agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store. |
+| `served.test.ts` | A script with host tools, models and a policy against the runtime; capability narrowing; cancellation of a tool call in flight; handlers that throw, block, ignore deadlines, return what cannot be encoded; duplicate IDs; deadlines beyond the longest timer (2^31 ms up to 2^53 − 1 ms) kept, and chained timers that fire at their time. |
+| `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go, Python and TypeScript deciding the same requests and continuing each other's journals (an action created but awaited later, or never, takes its step when awaited, as in Rust and Python), the recorded exchanges, edge cases, the journal bound to the byte, journals in another member order, strings that differ only in normalization, and reordered effects (the same determinism error in every language). |
+| `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store. |
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
+| `adversarial.test.ts` | Every operation abandoned through an aborted signal and through `AbortSignal.timeout`, with no listener or pending call left; `close` with calls, handlers and subscriptions in flight; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count, by bytes, ephemeral bytes, an aborted wait or `close` while it subscribes again, the end of the connection), and against the runtime's log; thrown values without a string form; results and decisions that would not validate; every registry code from a handler; the runtime killed under a subscription, a streamed model and a wait; a worker process (`test/workers/adversarial-worker.ts`) given malformed lines, invalid UTF-8, lone surrogates, exact Unicode, 16 MiB values and deltas, thrown values without a string form, and a handler that ignores its deadline, a cancel and the end of its input. |
 | `process.test.ts` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls; resume by another process after a close and after a kill; many runs on one runtime, closed while calls wait. |
 | `package.test.ts` | `dist/` built with `tsc`, imported through `node_modules` by name and subpath, type-checked by a consumer, and a worker written against it. |
 | `mixed.test.ts` | Workers of two languages in one run: a TypeScript controller worker (`test/workers/mixed-controller-worker.ts`) whose run uses a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`, with `PYTHONPATH` in its `env`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a `python3` of 3.10 or later. `test/workers/text-tool-worker.ts` is the TypeScript tool worker of the Python mixed-language test. |
@@ -329,8 +353,11 @@ What the protocol and the runtime lack for the bindings is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
 carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
-`core/src/script.rs`), P1 (workers cannot read or create artifacts), P7 (no workspace discard) and P8 (no served
-context builders, verifiers or observers) apply as they do to Go; S1 (no structured model call: `ctx.ask`) and S2
-(an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
+`core/src/script.rs`), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff: the
+exit test reads the diff's text and applies nothing), P7 (no workspace discard) and P8 (no served context builders,
+verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
+neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
+one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no
+structured model call: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
 other than its context fails the decision. G5 (the specification's example `args_hash`) was resolved in step 6:
 `json.test.ts` checks the digest of every hashed fixture.

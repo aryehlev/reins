@@ -5,9 +5,9 @@
 // serves is served with the binding's own handler types, and every handler records what it saw.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 
 import {
@@ -22,6 +22,7 @@ import {
   type ModelCall,
   type PolicyDecision,
   type PolicyQuery,
+  ClosedError,
   ReinsError,
   type Response,
   type RunConfig,
@@ -49,6 +50,7 @@ import {
   pointer,
   short,
 } from "./conformance-patterns.ts";
+import { repoRoot } from "./paths.ts";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 /** Bounds every host operation. */
@@ -70,13 +72,50 @@ export function knownFailure(doc: JsonMap, runner: string): boolean {
   return !Array.isArray(runners) || runners.includes(runner);
 }
 
-/** Replaces {tmp} in every string value. */
-function substitute(value: Json, tmp: string): Json {
-  if (typeof value === "string") return value.replaceAll("{tmp}", tmp);
-  if (Array.isArray(value)) return value.map((item) => substitute(item, tmp));
+/** The repository's root. */
+const REPO = realpathSync(repoRoot);
+
+/** The first executable file called `program` in a directory of PATH. */
+function onPath(program: string): string | undefined {
+  for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    const candidate = resolve(dir, program);
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) return candidate;
+    } catch {
+      // not here
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The values of the placeholders a scenario uses: {tmp} (the scenario directory), {repo} (the
+ * repository's root) and the interpreters {node} (the one running this runner) and {python} (python3
+ * on PATH, looked up only when the scenario names it).
+ */
+function placeholders(doc: JsonMap, tmp: string): [string, string][] {
+  const values: [string, string][] = [
+    ["{tmp}", tmp],
+    ["{repo}", REPO],
+    ["{node}", process.execPath],
+  ];
+  if (JSON.stringify(doc).includes("{python}")) {
+    const python = onPath("python3");
+    if (python === undefined) throw new Problem("the scenario needs a Python 3.10 or later for {python}, and there is no python3 on PATH");
+    values.push(["{python}", python]);
+  }
+  return values;
+}
+
+/** Replaces the placeholders in every string value. */
+function substitute(value: Json, values: [string, string][]): Json {
+  if (typeof value === "string") return values.reduce((text, [placeholder, replacement]) => text.replaceAll(placeholder, replacement), value);
+  if (Array.isArray(value)) return value.map((item) => substitute(item, values));
   if (isObject(value)) {
     const out: JsonMap = {};
-    for (const [key, item] of Object.entries(value)) out[key] = substitute(item, tmp);
+    for (const [key, item] of Object.entries(value)) out[key] = substitute(item, values);
     return out;
   }
   return value;
@@ -664,12 +703,23 @@ interface Outcome {
   none?: boolean;
 }
 
+/**
+ * The protocol error object an operation failed with: a ReinsError, or the ReinsError that made
+ * a connection fault (a ClosedError says why in its cause). Undefined for anything else.
+ */
+function protocolError(error: unknown): ReinsError | undefined {
+  if (error instanceof ReinsError) return error;
+  if (error instanceof ClosedError && error.cause instanceof ReinsError) return error.cause;
+  return undefined;
+}
+
 /** Awaits a binding call: its wire result, or the protocol error it failed with. */
 async function outcomeOf(call: Promise<unknown>): Promise<Outcome> {
   try {
     return { value: wire(await within(call, CALL_TIMEOUT_MS, "the call")) };
   } catch (error) {
-    if (error instanceof ReinsError) return { failure: wire(error) };
+    const failure = protocolError(error);
+    if (failure !== undefined) return { failure: wire(failure) };
     throw error;
   }
 }
@@ -862,7 +912,8 @@ class Runner {
         try {
           read = await within(client.readArtifact(run, String(step["ref"])), CALL_TIMEOUT_MS, "read_artifact");
         } catch (error) {
-          if (error instanceof ReinsError) return { failure: wire(error) };
+          const failure = protocolError(error);
+          if (failure !== undefined) return { failure: wire(failure) };
           throw error;
         }
         const members: JsonMap = { artifact: wire(read.artifact), size: read.content.length, text: null };
@@ -895,7 +946,8 @@ class Runner {
     try {
       subscription = await within(client.subscribe(run, asInt(step["after"] ?? 0, "after")), CALL_TIMEOUT_MS, "subscribe");
     } catch (error) {
-      if (error instanceof ReinsError) return { failure: wire(error) };
+      const failure = protocolError(error);
+      if (failure !== undefined) return { failure: wire(failure) };
       throw error;
     }
     const durable: Json[] = [];
@@ -911,6 +963,10 @@ class Runner {
           await subscription.close().catch(() => undefined);
           throw new Problem(`the subscription delivered ${durable.length} durable events and no end within ${timeout} ms`);
         }
+        // Ended by the binding with an error (an invalid notification, a fault of the
+        // connection): the step's outcome is that error.
+        const failure = protocolError(error);
+        if (failure !== undefined) return { failure: wire(failure) };
         throw new Problem(`the subscription failed: ${(error as Error).message}`);
       }
       if (event === undefined) {
@@ -924,7 +980,8 @@ class Runner {
       try {
         await subscription.close();
       } catch (error) {
-        if (error instanceof ReinsError) return { failure: wire(error) };
+        const failure = protocolError(error);
+        if (failure !== undefined) return { failure: wire(failure) };
         throw error;
       }
     }
@@ -1069,7 +1126,13 @@ class Runner {
 export async function runScenario(source: JsonMap, runtime: string): Promise<string | undefined> {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "reins-conformance-")));
   try {
-    const doc = substitute(source, tmp) as JsonMap;
+    let values: [string, string][];
+    try {
+      values = placeholders(source, tmp);
+    } catch (error) {
+      return (error as Error).message;
+    }
+    const doc = substitute(source, values) as JsonMap;
     for (const [path, content] of Object.entries(isObject(doc["files"]) ? doc["files"] : {})) {
       const target = join(tmp, ...path.split("/"));
       mkdirSync(dirname(target), { recursive: true });

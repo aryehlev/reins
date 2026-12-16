@@ -23,15 +23,6 @@ pub(crate) struct RpcError {
 }
 
 impl RpcError {
-    /// The error as a JSON value, for `data.rpc_error` of a Reins error.
-    pub fn to_value(&self) -> Value {
-        let mut error = json!({"code": self.code, "message": self.message});
-        if let Some(data) = &self.data {
-            error["data"] = data.clone();
-        }
-        error
-    }
-
     /// Whether the code is one of the errors MCP 2026-07-28 defines, which identify a modern
     /// server when it answers the version probe.
     pub fn is_modern(&self) -> bool {

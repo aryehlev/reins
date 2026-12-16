@@ -27,7 +27,8 @@ outstanding the state also holds ``pending``: ``{"type", "name"?, "args"}``. On 
 controller appends the outcome of the pending action to the journal and runs the script from the beginning:
 an awaited ``ctx`` call that has a journal entry returns the recorded outcome at once; the first one
 without an entry becomes the decision's action, and the script is suspended there (its coroutine is closed,
-so its ``finally`` blocks run). When the script returns, its outcome becomes ``finish`` or ``fail``.
+so its ``finally`` blocks run; actions they ask for are not recorded, and what they raise is discarded). When
+the script returns, its outcome becomes ``finish`` or ``fail``.
 
 **The determinism rule.** Given the same task input and the same outcomes, a script must ask for the same
 actions in the same order with the same arguments: no clock, random numbers, environment, files or network,
@@ -42,7 +43,7 @@ future) fails the decision ("the script awaited something other than its context
 
 **Capabilities.** A script uses emit, input, checkpoint and workspaces besides the base capabilities. It
 ignores signals and the budget of a decide request; a connection that serves a script therefore offers
-neither (nor verify): see :data:`SCRIPT_CAPABILITIES`. When verify is negotiated anyway, a finish that the
+neither (nor verify or children): see :data:`SCRIPT_CAPABILITIES`. When verify is negotiated anyway, a finish that the
 verification gate rejects arrives as a ``finish`` event and the script ends the run with ``fail`` and the
 gate's error.
 """
@@ -56,7 +57,7 @@ from typing import Any, Awaitable, Callable, Generator, Mapping
 
 from . import _json, _schema
 from ._record import encode
-from .errors import Code, Error
+from .errors import Code, Error, describe
 from .served import MISSING, Action, ControllerEvent, DecideCall, Decision, EmitItem, fail_with
 from .types import BoundEvidence, Capability
 
@@ -77,7 +78,7 @@ __all__ = [
 DEFAULT_JOURNAL_LIMIT = 1 << 20
 
 #: The protocol capabilities a script controller uses, the same as the Rust script controller's: not
-#: signal (a signal is not part of the journal), verify or budget.
+#: signal (a signal is not part of the journal), verify, budget or children.
 SCRIPT_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,
@@ -709,14 +710,20 @@ class Script:
         except Exception as exc:  # noqa: BLE001 - the script's own failure
             raised = exc
         finally:
+            # Suspending closes the coroutine, which runs its finally blocks and __aexit__ methods.
+            # What they raise there (a name the suspended action never bound, a reins.Error of the
+            # cleanup, a RuntimeError for an action they await) is not the script's outcome: it is
+            # discarded, as Rust drops a suspended future and TypeScript never settles its promise.
             try:
                 coroutine.close()
-            except RuntimeError:
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:  # noqa: BLE001 - cleanup code of a suspended script
                 pass
         if replay.broken is not None:
             raise replay.broken
         if raised is not None:
-            raise _internal(f"the script raised {type(raised).__name__}: {raised}")
+            raise _internal(f"the script raised {type(raised).__name__}: {describe(raised)}")
         next_state: dict[str, Any] | None = None
         if returned:
             if replay.cursor < len(replay.journal):

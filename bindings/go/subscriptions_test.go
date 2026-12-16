@@ -380,3 +380,92 @@ func TestEveryRegistryCodeMapsToAnError(t *testing.T) {
 		t.Fatalf("a context error has a code: %v", err)
 	}
 }
+
+// A consumer that falls behind on durable events: the subscription holds at most
+// MaxQueuedEvents of them, unsubscribes past that, and once the consumer has read what it holds
+// subscribes again after the last event it holds, so that the runtime sends the rest again. No
+// durable event is lost or repeated, and memory stays bounded (the Python and TypeScript
+// bindings do the same).
+func TestASlowConsumerOfDurableEventsIsBounded(t *testing.T) {
+	client, fake := attachWire(t, reins.Options{})
+	slow := subscribe(t, client, fake, "run_1", "sub_1")
+	const total = 3*reins.MaxQueuedEvents + 100
+	from := len(fake.all())
+	// The runtime keeps sending while nobody reads.
+	for seq := 1; seq <= total; seq++ {
+		fake.send(durableNote("sub_1", "run_1", seq))
+	}
+	request, at := fake.await(from, 10*time.Second, op("unsubscribe"))
+	if request["params"].(map[string]any)["sub"] != "sub_1" {
+		t.Fatalf("unsubscribe %v", request)
+	}
+	fake.send(map[string]any{"v": 1, "id": request["id"], "result": map[string]any{}})
+	// Each time the subscription subscribes again, the fake continues after the cursor it names.
+	var mu sync.Mutex
+	var afters []int64
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		next := at + 1
+		for round := 2; ; round++ {
+			var request map[string]any
+			for request == nil {
+				select {
+				case <-done:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+				lines := fake.all()
+				for ; next < len(lines); next++ {
+					if lines[next]["op"] == "subscribe" || lines[next]["op"] == "unsubscribe" {
+						request = lines[next]
+						next++
+						break
+					}
+				}
+			}
+			params := request["params"].(map[string]any)
+			if request["op"] == "unsubscribe" {
+				fake.send(map[string]any{"v": 1, "id": request["id"], "result": map[string]any{}})
+				continue
+			}
+			after := int64(params["after"].(float64))
+			mu.Lock()
+			afters = append(afters, after)
+			mu.Unlock()
+			sub := fmt.Sprintf("sub_%d", round)
+			fake.send(map[string]any{"v": 1, "id": request["id"], "result": map[string]any{"sub": sub}})
+			for seq := after + 1; seq <= total; seq++ {
+				fake.send(durableNote(sub, "run_1", int(seq)))
+			}
+			fake.send(map[string]any{"v": 1, "op": "end", "sub": sub})
+		}
+	}()
+	var seqs []int64
+	for event := range slow.Events() {
+		seqs = append(seqs, event.Seq)
+	}
+	if slow.Err() != nil || !slow.Ended() {
+		t.Fatalf("the subscription ended with %v (ended %v)", slow.Err(), slow.Ended())
+	}
+	if len(seqs) != total {
+		t.Fatalf("%d durable events delivered, want %d", len(seqs), total)
+	}
+	for i, seq := range seqs {
+		if seq != int64(i+1) {
+			t.Fatalf("event %d has seq %d", i, seq)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The queue holds MaxQueuedEvents; the event the pump waits to hand over is one more.
+	if len(afters) == 0 || afters[0] < reins.MaxQueuedEvents || afters[0] > reins.MaxQueuedEvents+1 {
+		t.Fatalf("subscribed again after %v, want first after about %d", afters, reins.MaxQueuedEvents)
+	}
+	if slow.ID() == "sub_1" {
+		t.Fatalf("the ID did not change")
+	}
+	if client.Err() != nil {
+		t.Fatal(client.Err())
+	}
+}

@@ -142,6 +142,8 @@ describe("composition", () => {
     ];
     for (const [name, config, want] of cases) {
       assert.throws(() => new Agent(config).runConfig(), want, name);
+      // Composition errors are validation_failed in every binding.
+      assert.throws(() => new Agent(config).runConfig(), (error) => isCode(error, "validation_failed"), name);
     }
     // The same host tool given twice is one tool.
     const set = tools.combine(tools.host(lint), tools.host(lint));
@@ -294,14 +296,22 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
       runtime: { runtime: needRuntime(), capabilities: ALL_CAPABILITIES },
       loop: hostLoop("scripted", finisher),
     });
-    await assert.rejects(agent.connect(), /the connection negotiated \[.*"signal".*\], which the controller "scripted" does not handle/);
+    await assert.rejects(agent.connect(), (error) =>
+      isCode(error, "validation_failed") && /the connection negotiated \[.*"signal".*\], which the controller "scripted" does not handle/.test(String(error)),
+    );
     await agent.close();
   });
 
   test("a given client must serve what the configuration needs, and the agent does not close it", async (t) => {
     const { client } = await connect(t, { controllers: { finisher } });
     await assert.rejects(new Agent({ client, store: memoryStore(), loop: builtinLoop("one-pass") }).start({ goal: "x" }), /AgentConfig\.store/);
+    await assert.rejects(new Agent({ client, store: memoryStore(), loop: builtinLoop("one-pass") }).start({ goal: "x" }), (error) =>
+      isCode(error, "validation_failed"),
+    );
     await assert.rejects(new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), /\(controller missing\)/);
+    await assert.rejects(new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), (error) =>
+      isCode(error, "validation_failed"),
+    );
     await assert.rejects(
       new Agent({ client, model: servedModel("m", () => null), tools: tools.host(lint), loop: hostLoop("finisher", finisher) }).start({ goal: "x" }),
       /\(model m, tool lint\)/,

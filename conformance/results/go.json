@@ -5,139 +5,208 @@
   "runner": "go",
   "scenarios": [
     {
+      "digest": "1ce9054144341c90d5cbf7f2112e34a28395a23a16b3308bee4e68dbe94a5f1c",
       "name": "cancel-awaiting-approval",
       "outcome": "passed"
     },
     {
+      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
       "name": "cancel-model-call",
       "outcome": "passed"
     },
     {
+      "digest": "cf4191c9d333776abdf0b61215a73cc81794a3650810387d84dcc01113009dce",
       "name": "cancel-tool-call",
       "outcome": "passed"
     },
     {
+      "digest": "f22c8f75b8dae834cf594e63ef35f4673ac4af99d6fb545d83cf8094e560e568",
       "name": "host-controller-capabilities",
       "outcome": "passed"
     },
     {
+      "digest": "9d5a29441a8cc3603b7b436367d2c993deba922e19ffdc3da5ab8971eb28eb9d",
       "name": "host-controller-tool-roundtrip",
       "outcome": "passed"
     },
     {
+      "digest": "c33dbb00cd54efff9502ac59b100b7b1e118e69b7b0d33ae12bd66c7ebb22e8a",
       "name": "host-handler-errors",
       "outcome": "passed"
     },
     {
+      "digest": "6524151d60b4414bfffe840c6960bbac8219e139d836b6547d4b2e728b46a2c6",
       "name": "malformed-connection-faults",
       "outcome": "passed"
     },
     {
+      "digest": "97931c70b2d96b61789afc80241ac8bf3306c628d75c1e3431f75ab61f5281f6",
       "name": "malformed-requests",
       "outcome": "passed"
     },
     {
+      "digest": "904450fb9a685eda79e8a5b9113e193bd849eb246e58034e60e943e8a75932b9",
+      "name": "malformed-runtime-no-id",
+      "outcome": "passed"
+    },
+    {
+      "digest": "add7c77cda716a8ff7f2cec1728a3eb4b9e96b29fbab5db56955f521963cad24",
+      "name": "malformed-runtime-not-json",
+      "outcome": "passed"
+    },
+    {
+      "digest": "6cf848c411cd177ec2f4d893a2d9b7d7275aaaca5656ab4881e488c67af3d06a",
+      "name": "malformed-runtime-not-object",
+      "outcome": "passed"
+    },
+    {
+      "digest": "4d686457512c3035f43bec0e19ae595a215d49c3ace0ed9e8c9a10d5341f2d17",
+      "name": "malformed-runtime-oversized-line",
+      "outcome": "passed"
+    },
+    {
+      "digest": "9543e3bf7f1f3e09e7c9f9131d4557617e34d007bd1f226128c21b71d0c2e0e1",
+      "name": "malformed-runtime-replies",
+      "outcome": "passed"
+    },
+    {
+      "digest": "1220f72303c7f03194a7fb6ab568a6169730b8fc6ad7646c73a1f509301cd46d",
       "name": "payloads-large-output",
       "outcome": "passed"
     },
     {
+      "digest": "60d54f54cd203498afa94a1e65fbf4201841cc8f4188824ae0df2fc67e052d75",
       "name": "payloads-unicode",
       "outcome": "passed"
     },
     {
+      "digest": "e59dd8763a9c2294534c08b13dbf82a9eb11fea0e41541358015eede4192cfef",
       "name": "permissions-grants",
       "outcome": "passed"
     },
     {
+      "digest": "53ee6042279906f61cba7065de5e07e6dbee14dd40c56e7abb17b4909b1733d6",
       "name": "permissions-host-allows",
       "outcome": "passed"
     },
     {
+      "digest": "c3dbb3307f706fe3a65e73ccc580b7eb4b534d0bd6c76dd59528210caab78985",
       "name": "permissions-host-defers",
       "outcome": "passed"
     },
     {
+      "digest": "e1bb8257c653c9e195657315d6b1afa644b3e8aa9ee1b174069b0bdf168250e5",
       "name": "permissions-host-denies-writes",
       "outcome": "passed"
     },
     {
+      "digest": "5d6728e3e85105ed1704fbc881fafbad33ea2a63026ee5f75c20d3aa616b4885",
       "name": "permissions-isolation-unavailable",
       "outcome": "passed"
     },
     {
+      "digest": "d1e1b2624baabb27569db6052404b7f52aa0ece0c5244a386f7c2f4e20468580",
       "name": "recovery-close-awaiting-input",
       "outcome": "passed"
     },
     {
+      "digest": "7d2c4d975406152ca91c30582be05c7a6968da229d8e0bdca525b02cd2b403ec",
       "name": "recovery-kill-awaiting-approval",
       "outcome": "passed"
     },
     {
+      "digest": "566c8d555dfd603bf166a8d4d92c8a9afd823434e52a0fa588761f8ba758f333",
       "name": "recovery-kill-during-tool",
       "outcome": "passed"
     },
     {
+      "digest": "850877821f1e6e8c3a46ede4b7c8d586d16a9ac96afb0a11b41d31b490ab730f",
       "name": "resolve-allow",
       "outcome": "passed"
     },
     {
+      "digest": "499807ddb63e99804fa58c6dd1108fd84b40c210f75e8354f4a610a9b44e652f",
       "name": "resolve-deny",
       "outcome": "passed"
     },
     {
+      "digest": "e668729b3a2ef3bf9a075826eeba539c502acc82f36e715cc4f26c3b18e01fc4",
       "name": "resolve-deny-reason",
       "outcome": "passed"
     },
     {
+      "digest": "ac1db47e6581c46b11b6192405379fa52532a7a6433df280af83dd3c21eef525",
       "name": "resolve-duplicate-stale",
       "outcome": "passed"
     },
     {
+      "digest": "37dd403e5c388c0d58b1ade9fb99e08f85e5143032b802df629050fbdf3128f3",
       "name": "resolve-expired",
       "outcome": "passed"
     },
     {
+      "digest": "794634563ac3fa88d8dbf983c88fbdfd8e4492aa36f5b4602cefa649c01bae91",
       "name": "resolve-input-value",
       "outcome": "passed"
     },
     {
+      "digest": "281628aeae9385232691032bf18e643571d0cc45d575976f9f82d3448bd0a458",
       "name": "results-events-cursor",
       "outcome": "passed"
     },
     {
+      "digest": "759de34f8e7f9cf98c925bc34168772d7cfd22f515a9d20035d8d31df4355943",
       "name": "results-start-result",
       "outcome": "passed"
     },
     {
+      "digest": "4c4dbc47ceb7368d023eb11f4b9e26d1e59cb4f96f170e6a6e4d2c53f7678544",
       "name": "results-subscribe-end",
       "outcome": "passed"
     },
     {
+      "digest": "8b6382404d3cd04d53c151d95193bed9d036ce5cd85f4de6e5946ec256889273",
       "name": "signals-not-negotiated",
       "outcome": "passed"
     },
     {
+      "digest": "fe3bdb4e3ddfa8aa7496a49a66f1593f44e0d1bec74d86adda72d5ca2579ce07",
       "name": "signals-step-boundary",
       "outcome": "passed"
     },
     {
+      "digest": "a7ce6739a85d65c78b5bcef381ee459125f25d3f6314ea1a5ede3989e8f9dc95",
       "name": "unknown-event-types",
       "outcome": "passed"
     },
     {
+      "digest": "2fe096e366cf19087a330b614d6c19a35cae9c40fa69ddbd1aaacc2554e9a3cf",
       "name": "version-binding-requests",
       "outcome": "passed"
     },
     {
+      "digest": "f62e7f59f0b46167d8c26d354bf71fc0c165a328cfd692212272b4e36c7b1dbd",
       "name": "version-hello-out-of-range",
       "outcome": "passed"
     },
     {
+      "digest": "bfed46064a4a7094de4d4ab7a0bc6c00ffde28a39c11187efe3292867748166f",
       "name": "version-hello-reply",
       "outcome": "passed"
     },
     {
+      "digest": "193a0b2cc1e6fe4551b618c45558d9b7516cf79d2f524beb729e8463ee05b134",
       "name": "version-mismatch",
+      "outcome": "passed"
+    },
+    {
+      "digest": "4b48601cbd698ad892e9b16854c8b8c7dac0822b48c945442ffbdd9e33228cb6",
+      "name": "workers-controller-worker",
+      "outcome": "passed"
+    },
+    {
+      "digest": "360e47b7074e6409932a62068b5fab5700eda5cf0112d76241bb78d27ba62bed",
+      "name": "workers-tool-workers",
       "outcome": "passed"
     }
   ],

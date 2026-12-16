@@ -1,0 +1,20 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-tool-workers",
+  "category": "workers",
+  "title": "Tool workers of two other languages, started from config.workers, serve a host controller's run",
+  "description": "The run's configuration names two tool workers that the runtime starts: text.upper, written with the TypeScript worker SDK (bindings/typescript/test/workers/text-tool-worker.ts), and text.stats, written with the Python worker SDK (bindings/python/tests/workers/text_tool_worker.py). The host's controller calls one, then the other with the first one's output, and finishes with the second one's. Every runner runs it, so each host binding is checked against workers of other languages. The runner substitutes {repo} (the repository's root), {python} (a Python 3.10 or later) and {node} (a Node.js 22.18 or later, which runs TypeScript sources).",
+  "spec": ["9", "7.1", "7.2", "7.3", "8.12"],
+  "capabilities": ["tool", "finish"],
+  "worker_packages": ["python", "typescript"],
+  "transport": "runtime",
+  "host": {"controllers": {"mix": {"decisions": [{"action": {"type": "tool", "name": "text.upper", "args": {"text": "hello mixed world"}}}, {"expect": {"event": {"type": "tool", "name": "text.upper", "value": {"text": "HELLO MIXED WORLD", "served_by": "typescript"}}}, "action": {"type": "tool", "name": "text.stats", "args": {"text": {"$from": "/event/value/text"}}}}, {"expect": {"event": {"type": "tool", "name": "text.stats", "value": {"lines": 1, "words": 3, "served_by": "python"}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}},
+  "steps": [
+    {"op": "start", "run": "mix", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "mix"}, "tools": ["text.upper", "text.stats"], "policy": {"default": "allow"}, "workers": {"tsw": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/text-tool-worker.ts"]}, "pyw": {"command": ["{python}", "{repo}/bindings/python/tests/workers/text_tool_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}}}},
+    {"op": "await", "run": "mix", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"lines": 1, "words": 3, "served_by": "python"}}}},
+    {"op": "await", "run": "mix", "event": {"type": "evidence.recorded", "evidence": {"name": "upper", "passed": true}}},
+    {"op": "await", "run": "mix", "event": {"type": "evidence.recorded", "evidence": {"name": "stats", "passed": true, "summary": "1 lines, 3 words"}}},
+    {"op": "calls", "kind": "controller", "name": "mix", "expect": {"invoked": 3}}
+  ]
+}

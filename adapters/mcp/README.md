@@ -55,15 +55,20 @@ lifecycle, the stdio transport, cancellation, progress and tools were read as we
   of `LEGACY_VERSIONS` (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) in the answer, then
   `notifications/initialized`. Another version fails the start.
 * **Listing.** `tools/list` is read page by page (`nextCursor`, at most 1000 pages; a cursor that repeats fails
-  the start), and only when the server declares the `tools` capability. The listing is taken at every start of a
-  process; `notifications/tools/list_changed` is ignored.
+  the start), and only when the server declares the `tools` capability. A listing of more than 1024 tools, or of
+  tools that take more than 16 MiB serialized over all its pages, fails the start. Defining the tools (checking
+  and compiling their schemas) yields after every tool, so `init_ms` and `McpServer::stop` bound it too. The
+  listing is taken at every start of a process; `notifications/tools/list_changed` is ignored.
 * **Calls.** `tools/call` with `name`, `arguments` and `_meta.progressToken` (the request ID). Cancellation and
   deadlines send `notifications/cancelled` with `requestId` and a `reason`; `notifications/progress` for the call
   goes to the tool's progress sink as `{"progress", "total"?, "message"?}` (the engine's `tool.progress`).
   `resultType` `complete` (or absent) is a result; `input_required` (the multi-round-trip pattern) is not
   supported, since the client declares no capabilities, and fails the call.
-* **What the server sends unasked.** `ping` is answered with `{}`. Other requests (sampling, elicitation, roots)
-  are answered with -32601 (method not found) and reported as a diagnostic. `notifications/message` becomes a
+* **What the server sends unasked.** In a legacy session, `ping` is answered with `{}`; other requests (sampling,
+  elicitation, roots) are answered with -32601 (method not found) and reported as a diagnostic. In a modern
+  session, and before the era is known, requests are not answered at all: on stdio a 2026-07-28 server MUST NOT
+  write requests and the client MUST NOT write responses. They are dropped as they arrive; the first eight are
+  reported as diagnostics, the rest silently. `notifications/message` becomes a
   diagnostic line (`log <level> <logger>: <data>`). A response with an unknown ID (for example a late answer to a
   cancelled call) is dropped and reported. JSON-RPC batches are accepted only from a server that negotiated
   2025-03-26, the one revision that had them.
@@ -116,7 +121,20 @@ the JSON Pointer of the member, such as `/command/0` or `/env/KEY`).
   `outputSchema` is checked by the adapter against `structuredContent`; the `ToolSpec` has no output schema, since
   the value is the converted result, not the structured content alone. A tool that fails these checks, has a name that cannot be part of `mcp.<server>.<tool>`, or
   is listed twice is not offered; `McpServer::skipped` says why.
-* **Description.** The server's `description`, else its `title`, else `annotations.title`, else a generated one.
+* **Schemas that make checking expensive are refused.** Deciding whether a value is valid is cheap, but reporting
+  why it is not (which the engine does for every invalid call) collects the errors of every `anyOf`/`oneOf`
+  branch, so a schema whose branches lead to the same subschemas again at every level makes that report
+  exponential: a 1.5 KB schema of 22 such levels kept a thread busy for 70 s with one wrong argument. Before a
+  schema is used, both input and output schemas are walked as the validator walks them (local `$ref`,
+  `$dynamicRef` and `$recursiveRef` resolved), and the number of subschema applications along one path into a
+  value is bounded by 4096. Ordinary recursive schemas (a tree of nodes, any JSON value) stay far below it. A
+  schema over the bound, one that refers to itself without descending into the value, one with an `$id` of its
+  own below the root, or one with a reference that is not `#`, `#/<pointer>` or `#<anchor>`, is not offered. The
+  walk is `reins_protocol::schema::check_cost`; the engine's `CompiledSchema` runs the same check for the schemas of
+  host- and worker-served tools, and accepts those schemas but reports a value that fails one without the detail of
+  where.
+* **Description.** The server's `description`, else its `title`, else `annotations.title`, else a generated one;
+  cut at 8 KiB (with ` ...`) and reported as a diagnostic.
 
 ## Values
 
@@ -133,10 +151,10 @@ when the result has one.
 
 `annotations` of a block become `"annotations": {"audience"?, "priority"?, "last_modified"?}`.
 
-**Large content.** The inline budget (`max_inline_bytes`) is spent on `structuredContent` first, then on the blocks
-in order. What does not fit is stored as an artifact of the run when `artifacts` is set, and the value holds its
-reference (an `ArtifactRef`: `{"ref", "kind", "bytes", "media_type", "digest"}`, as for the large outputs of other
-tools):
+**Large content.** The inline budget (`max_inline_bytes`) counts serialized bytes, members and annotations
+included, and is spent on `structuredContent` first, then on the blocks in order. What does not fit is stored as
+an artifact of the run when `artifacts` is set, and the value holds its reference (an `ArtifactRef`: `{"ref",
+"kind", "bytes", "media_type", "digest"}`, as for the large outputs of other tools):
 
 * text: the first 1024 bytes (or what is left of the budget) as `text`, with `"truncated": true`, `"bytes"` and
   `"artifact"` (kind `text`);
@@ -144,7 +162,11 @@ tools):
 * another block: `{"type", "artifact"}` (kind `json`);
 * `structuredContent`: `"structured_artifact"` in place of `"structured"` (kind `json`).
 
-A store that refuses the artifact leaves the content inline and says so as a diagnostic.
+At most 16 blocks get an artifact of their own. The blocks after those (a server can return a hundred thousand
+empty ones) are stored, converted, as one JSON artifact, and the value says so with `"more_content": {"blocks":
+<how many>, "artifact": <ArtifactRef>}`; the value stays within about the budget plus 16 references, whatever the
+server returns. A store that refuses an artifact leaves the content inline, says so as a diagnostic, and spends the
+rest of the budget. Without a store everything stays inline.
 
 ## Errors
 
@@ -165,6 +187,9 @@ controller as they are. Every one has `data.server` and `data.tool`.
 | The server cannot be started | `tool_failed`, `data.reason` `server_unavailable`, retryable |
 | The server was stopped (`McpServer::stop`) | `internal` |
 
+For both JSON-RPC errors, the message of the server's error is cut at 2 KiB, and its `data` stays inline only
+within the inline budget; beyond it, it is stored as a JSON artifact named by `data.rpc_error.data_artifact`.
+
 ## Processes
 
 * **No shell**, and the arguments are passed verbatim.
@@ -176,7 +201,17 @@ controller as they are. Every one has `data.server` and `data.tool`.
   own, what is left of its group is killed the same way. Dropping the last reference to an `McpServer` kills it.
 * **Restarts.** A server that exited, or was killed for a fault, is started again (probe, handshake, listing) at
   the next call. There is no limit on restarts; each start is bounded by `init_ms` and by the call's deadline.
+  `McpServer::stop` gives up a start in progress at once and kills its process; it never waits for the start (the
+  start notices at its next step, between two tools of the listing at the latest).
 * **Concurrency.** Calls run concurrently on one process, matched by request ID.
+* **A server that misbehaves is stopped**, and the calls in flight end (`unknown_outcome`, or a resend for an
+  idempotent tool): when it exits, even while a process it started still holds its standard output open; when it
+  stops reading its input (it closed it, or the pipe broke); when it writes a line that is not JSON-RPC, longer
+  than 16 MiB or nested deeper than 128 levels; when it sends requests, in a legacy session, while more than
+  1 MiB of answers to its earlier requests wait to be written (a server that never reads would otherwise grow the client's memory
+  without bound). Answers with an id no request is waiting for (a repeated answer, an id of another type) are
+  dropped and reported. Method names, log fields and progress messages the server sends are cut (256 bytes,
+  1 KiB) before they are passed on.
 
 ## Public API
 
@@ -205,6 +240,7 @@ its standard output, crashes, requests to the client, late responses, children o
 | `src/*.rs` | Configuration rules, JSON-RPC classification, program lookup and environment, text cutting and base64. |
 | `tests/client.rs` | The modern exchange (the `_meta` of every request, no `initialize`), the legacy fallback (probe error, silent probe, a server exiting on the probe, every legacy version, a modern server without this revision), pagination and its faults, content conversion, artifacts (and a store that refuses them), tool errors, cancellation, deadlines, progress, requests and notifications from the server, batches (2025-03-26 only), garbage on standard output, crashes (idempotent and not), servers that cannot start or start too slowly, concurrent calls, a stopped server, the argument vector and environment, process-group termination with SIGTERM and SIGKILL, dropping a server. |
 | `tests/engine.rs` | The tools inside a real `Engine`: an unclassified tool needs every grant and an explicit policy rule, configured effects are what policy decides on, errors and artifacts reach the controller and the host (`Engine::artifact`), invalid arguments are refused by the engine before the server sees them. |
+| `tests/adversarial.rs` | Against `tests/fixtures/hostile_server.py`, a server that misbehaves on purpose (its listing can change between processes, `--tools FILE`): crashes at the probe, `initialize`, `tools/list` and in later starts; repeated answers and answers with a string, null or fractional id; requests and notifications nobody asked for, in a legacy session (answered) and a modern one (not answered: a method of a megabyte, sampling, elicitation, roots, ping, a `tools/call` from the server); a flood of requests from a legacy server that never reads the answers, and from a modern one (dropped, eight reported); listings of 1024 and 1025 tools, on one page or many, and of more than 16 MiB in pages of one tool; a listing whose definition outlasts `init_ms`; `stop` while a start holds on and is not driven; lines too long, too deep or not UTF-8, half a line then an exit; a hundred thousand content blocks, links and annotations against the inline budget; JSON-RPC errors and progress messages of megabytes, ten thousand progress notifications; cancellation and deadlines ignored by the server, a start cancelled or stopped half-way; a server that exits while its child holds its pipes, one that closes its input; a listing that changes; hostile schemas (exponential, self-referencing, external, too deep, too large) next to legitimately recursive ones; 64 MiB of standard error with and without line feeds; twenty calls in flight when the server crashes; tool names with dots, cases and lengths at the limits across two servers. |
 
 ## Limits and decisions
 
