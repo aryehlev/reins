@@ -12,7 +12,10 @@ resolved entry keeps its number and says what changed, and where.
 Entries are grouped by the step that found them. Step 4 is `reins-coding` (`coding/`). Step 5 is
 the runtime process (`runtime/`), the Go binding (`bindings/go/`) and the migration example
 (`examples/port/`), which also rechecked every earlier entry (see "Step 5: `examples/port`" below).
-None of the open entries blocks an exit test of the plan through week 5.
+Step 6 is the Python and TypeScript bindings, workers in several languages, the MCP adapter
+(`adapters/mcp/`) and the conformance suite (`conformance/`); it rechecked the binding entries in two
+more languages (see "Step 6" below). None of the open entries blocks an exit test of the plan through
+week 8.
 
 ## Step 4: `reins-coding`
 
@@ -298,7 +301,7 @@ behaviour.
   runtime sends when the deadline passes.
 * **Proposed fix:** an optional `deadline_ms` in the decide request, measured as in section 7.3.
 
-### G5. The specification's example `args_hash` is not the digest of its arguments
+### G5. The specification's example `args_hash` is not the digest of its arguments (resolved in step 6)
 
 * **Needed:** examples a binding can test its RFC 8785 digest against.
 * **Who:** every binding that computes or checks `args_hash`.
@@ -315,6 +318,15 @@ behaviour.
 * **Proposed fix:** replace the value in the four examples and, as fixtures that never change are concerned
   (`protocol/VERSIONING.md`), in new fixtures that supersede the six; or say that example digests are
   illustrative.
+* **Resolution (step 6, protocol revision 1.2):** the four examples now carry the real digest and quote new
+  fixtures, `<name>-hashed.json`, that differ from the seven illustrative ones (the six above and
+  `valid/adapter/PolicyQuery/command.json`, whose `args_hash` was not its digest either) in the digest alone; the
+  seven stay, since a valid fixture never changes, and section 14 of the protocol lists them as illustrative.
+  `protocol/tools/validate.py` now checks every `args_hash` next to an object `args` in the valid fixtures and the
+  specification's examples (11 digests), and each language tests its digest against the hashed fixtures:
+  `core/tests/digests.rs`, `bindings/go/internal/jsonx/jsonx_test.go`, `bindings/python/tests/test_json.py` and
+  `bindings/typescript/test/json.test.ts`. The invalid fixtures that copy the old digest are invalid for another
+  reason and were left as they are.
 
 ### G6. `unsubscribe` of a subscription that is over is not specified
 
@@ -502,3 +514,126 @@ Each entry was checked against the code as it stands after step 5, and against w
 * **Proposed fix:** negotiated capabilities that let a host or a worker serve a context builder and an observer
   (a verifier is already reachable as a tool plus `verify.require`); a store served over the wire is better left
   to the HTTP transport of step 7, since every operation of the engine depends on it.
+
+## Step 6: Python and TypeScript bindings, workers, MCP and the conformance suite
+
+Found while building the Python (`bindings/python/`) and TypeScript (`bindings/typescript/`) bindings, the MCP
+adapter (`adapters/mcp/`), the conformance suite (`conformance/`) with a runner per binding, the mixed-language
+worker tests and the exit tests of weeks 6 to 8 (`bindings/python/tests/test_exit.py`,
+`bindings/typescript/test/exit.test.ts`). The exit tests and the mixed-language runs needed no change to the
+protocol or the runtime. What step 6 changed is listed under S6 to S9 and G5; everything else is a workaround the
+bindings describe in their READMEs.
+
+### Status of the earlier entries
+
+| Entry | Status | What step 6 showed |
+|---|---|---|
+| G1 | Open, confirmed in Python and TypeScript | `reins.Agent(store=...)` and `new Agent({store})` pass the store to the runtime they start (`--store`); both refuse a store together with an existing client, and the TypeScript agent also refuses a `runtime.store` that disagrees. |
+| G2 | Open, confirmed | Both agents check that a given client already serves their controllers, tools, models and policies (`Client.serves` in TypeScript) and name what is missing. The exit tests therefore connect once with everything the five agents need. |
+| G3 | Open, confirmed | `reins.aio.connect` and `Client.connect` narrow the offer to what the served controllers declare (a script declares no `signal`, `verify`, `budget` or `children`), and both agents refuse a connection that negotiated more than a script of their loop handles. On the narrowed connection of the exit tests the built-in `coding.repair` and `coding.review` run with their gates: the narrowing concerns only the host's controllers. |
+| G4 | Open, confirmed | Python and TypeScript give `decide` no deadline and end it on the runtime's `cancel`, as Go does. |
+| G5 | Resolved in step 6 | See G5. |
+| G6 | Open | Both bindings treat `{}` and `not_found` alike when they close a subscription, as Go does. |
+| G7 | Open for Go only | Python and TypeScript detect a script that awaits something other than its context and fail the decision with `internal` ("the script awaited something other than its context"). |
+| G8 | Open, confirmed | Python and TypeScript reimplement the journal from `core/src/script.rs`, as Go does, and test it across languages: Rust, Go and Python continue each other's journals (`tests/test_script_journal.py`), and Rust, Go and TypeScript (`test/journal.test.ts`). Python and TypeScript meet through the same Rust and Go states; there is no direct Python-TypeScript journal test. The format is still not in the protocol. |
+| P1 | Open, confirmed | Python and TypeScript workers cannot read or create artifacts either; the worker SDKs serve controllers, tools and models only (`WorkerProvides` has no policies). The exit tests pass the migration baseline inline, as `examples/port` does. See also S4. |
+| P2 | Open, clarified | The specification now says what the runtime does (section 10.12, see S7): it checks the declared level against the machine but does not contain a host's or a worker's tool. The proposed fix stands. |
+| P7 | Open, confirmed | `ctx.workspace.trial(patch)` (Python, with `async with`; TypeScript, `await ctx.workspace.trial(patch)`, since Node 22 does not run `await using`) forks and patches; leaving the block, or the TypeScript `Symbol.asyncDispose`, discards nothing. A runtime-wide `workspace.discard` touches the workspace store, the engine's workspace table and every binding's trial, so it is left for a later step. |
+| P8 | Open, confirmed | A Python or TypeScript host can choose `coding.repo_context()` / `coding.repoContext()` and a gate, but serves no context builder, verifier or observer. |
+
+### S1. No structured model call
+
+* **Needed:** the plan's `ctx.model("editor").propose_patch(package=..., baseline=..., feedback=...)`: a model call
+  that returns named fields, not a chat turn.
+* **Who:** script controllers in every language.
+* **Workaround:** section 7.7 defines only the canonical chat request. Python (`ctx.model(role).<method>(**fields)`)
+  and TypeScript (`ctx.ask(role, method, fields)`) send the same request: one user message holding the RFC 8785
+  JSON of the fields, and one offered tool named after the method. The answer is the arguments of the model's call
+  of that tool; a model that does not call it fails the action with `validation_failed`. Any provider that
+  supports tools can answer it, the scripted editors of the exit tests included.
+* **Proposed fix:** none required. If more bindings adopt the convention, describe it in section 7.7 as the
+  recommended form of a structured request, so that recordings are portable between languages.
+
+### S2. A controller cannot put a diff into its output
+
+* **Needed:** the plan's `ctx.success(diff=trial.diff, evidence=report)`: an output that holds the change.
+* **Who:** script controllers that finish in a trial workspace.
+* **Workaround:** the diff is produced by the engine when the run finishes (sections 5.4 and 8.10); a controller
+  names the workspace to finish in, not the diff. `trial.diff` is `{"workspace": <id>}` in the output, finishing
+  selects that workspace, and the host reads the change from `RunResult.diffs` (an artifact). The exit tests read
+  it that way.
+* **Proposed fix:** none: the result's `diffs` are the verified change, and an output copy would be a second,
+  unverified one.
+
+### S3. A worker's environment is cleared
+
+* **Needed:** a Python worker that imports `reins` from a checkout (`PYTHONPATH`), or a worker that needs a
+  toolchain variable.
+* **Who:** worker processes in any language.
+* **Workaround:** by design (R5): the runtime gives a worker `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`
+  plus its configured `env`. The tests set a literal `env={"PYTHONPATH": ...}`; a credential needs `env_from`
+  and the runtime's `--allow-env-from`. An installed package needs nothing.
+* **Proposed fix:** none.
+
+### S4. In-process tools have no artifact API in `reins-core`
+
+* **Needed:** `reins-mcp` stores large MCP results as artifacts (section 5.4), as the built-in tools store logs
+  and diffs.
+* **Who:** in-process tools written against `reins_core::tool::Tool`.
+* **Workaround:** the `Tool` trait's call carries no artifact sink. `reins-mcp` takes the store at construction
+  (`McpOptions::artifacts`) and calls `put_artifact` for the run of the call; the runtime passes its own store.
+  This works because the run already exists in the store when its tools are called. Workers have nothing (P1).
+* **Proposed fix:** an artifact sink on the tool call (put, scoped to the run and the call), which the engine
+  backs with its store; the same operation would back P1's worker capability.
+
+### S5. `ToolSpec.output_schema` cannot describe an MCP tool's structured output
+
+* **Needed:** MCP's `outputSchema`, which describes a tool's `structuredContent`.
+* **Who:** `reins-mcp`.
+* **Workaround:** an MCP tool's value is its content blocks with `structuredContent` as one member, so the MCP
+  schema describes a member of the value, not the value. The adapter validates `structuredContent` against the
+  server's schema itself and leaves `ToolSpec.output_schema` empty.
+* **Proposed fix:** none in the protocol until a consumer needs the schema; a `ToolSpec` could otherwise carry it
+  under an `x_mcp` member.
+
+### S6. `events` with `wait_ms` waited on a run that had already ended (resolved in step 6)
+
+* **Needed:** a poller that reads the last events of a finished run without waiting.
+* **Who:** hosts that poll with `events` (the conformance runners do).
+* **Resolution:** `Engine::events` (`core/src/engine/mod.rs`) now answers at once when the run is in a final
+  state, since no event can follow its last one, and section 8.4 says the runtime SHOULD (an additive
+  clarification of revision 1.2: waiting was allowed and still is). `core/tests/resilience.rs`
+  (`reads_of_a_final_run_do_not_wait`) asserts that a 30 s wait returns at once with `done`.
+
+### S7. Host- and worker-served tools declare an isolation level the runtime does not provide (clarified in step 6)
+
+* **Needed:** knowing whether the runtime enforces the `isolation` a host-served tool declares.
+* **Who:** hosts and workers that serve tools, and the conformance suite's permission scenarios.
+* **Resolution:** section 10.12 now says it: the runtime checks the declared level against the machine (a level
+  it cannot provide disables the tool with `isolation_unavailable`), but such a tool runs in the serving peer,
+  which is responsible for the level it declares. Containing it is P2's proposed fix.
+
+### S8. Whether `cancel` follows a connection fault was unspecified (clarified in step 6)
+
+* **Needed:** a conformance scenario for a malformed line from a host that has a `decide` in flight.
+* **Who:** conformance runners and hosts.
+* **Resolution:** section 2.7 now says the runtime MAY send `cancel` for its in-flight requests before it closes
+  a faulted connection and a peer MUST NOT rely on it; the runtime's behaviour (a race) is within that, and the
+  scenarios do not check it.
+
+### S9. The Rust and Go scripts differed on a rejected `finish` (resolved in step 6)
+
+* **Needed:** one behaviour for a script that receives a `finish` event with an error and has nothing pending (the
+  gate rejected its finish), which a script sees only on a connection that negotiated `verify`.
+* **Who:** script controllers in every language (the journal is shared, G8).
+* **Resolution:** Go, Python and TypeScript failed the run with the gate's error; `core/src/script.rs` had no
+  branch for it. Rust now does the same (`a_finish_the_gate_rejected_fails_with_the_gates_error`).
+
+### Binding defects fixed in step 6
+
+Not missing primitives, but found by the conformance suite and the TypeScript work, and fixed in
+`bindings/go`: the handshake accepted a protocol version outside the offered range (now `unsupported_version`
+with `data.received` and `data.supported`, and the scenario `version-hello-out-of-range` no longer expects Go to
+fail); `PendingRequest` dropped an empty `effects`, `paths` or `base_hashes` (now `omitzero`, keeping the wire
+form); a failed `Attach` waited the whole shutdown timeout before returning; and `coding.Repair` panicked on a nil
+map when its only option was a check (`coding.Checks`, or a gate whose check tool is in the run). Each has a test.

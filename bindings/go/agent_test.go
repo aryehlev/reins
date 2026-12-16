@@ -100,6 +100,34 @@ func TestTheComposedConfigurationOfThePlansSketch(t *testing.T) {
 	}
 }
 
+// TestRepairWithOnlyChecks composes coding.Repair whose only options are checks, given to the
+// loop or by the gate: the controller's options hold just the checks.
+func TestRepairWithOnlyChecks(t *testing.T) {
+	for name, config := range map[string]reins.Config{
+		"loop": {Tools: tools.Combine(tools.Editing(), tools.Builtin(tools.Check)), Loop: coding.Repair(coding.Checks("check"))},
+		"gate": {Tools: tools.Combine(tools.Editing(), tools.Builtin(tools.Check)), Loop: coding.Repair(), Verify: coding.Require("unit")},
+	} {
+		composed, err := reins.New(config).RunConfig()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		value := configJSON(t, composed)
+		options := value["controller"].(map[string]any)["options"]
+		want := map[string]any{"checks": []any{"check"}}
+		wantVerify := []any{"check"}
+		if name == "gate" {
+			want = map[string]any{"checks": []any{"unit"}}
+			wantVerify = []any{"unit"}
+		}
+		if !reflect.DeepEqual(options, want) {
+			t.Fatalf("%s: options %v", name, options)
+		}
+		if verify := value["verify"].(map[string]any)["require"]; !reflect.DeepEqual(verify, wantVerify) {
+			t.Fatalf("%s: verify %v", name, verify)
+		}
+	}
+}
+
 func TestCompositionErrors(t *testing.T) {
 	cases := []struct {
 		name   string

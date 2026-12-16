@@ -1086,3 +1086,38 @@ async fn waiting_readers_read_only_the_head_and_back_off() {
     // Every 20 ms for a second would be about 50 looks; backing off to 250 ms makes it about 10.
     assert!(heads <= 20, "{heads} looks at the head in one second");
 }
+
+/// A read of a run in a final state is answered at once, whatever its `wait_ms`: no event can
+/// follow the last one (section 8.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reads_of_a_final_run_do_not_wait() {
+    let harness = Harness::new();
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(tool_then_finish)))
+        .tool(tool(
+            ScriptedTool::new("t", vec![], true).then(ToolOutput::new(json!(1))),
+        ))
+        .build()
+        .unwrap();
+    let config = config(
+        json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "tools": ["t"], "policy": {"default": "allow"}}),
+    );
+    let run = engine
+        .start(start_params("final-read", json!({}), None, config))
+        .await
+        .unwrap()
+        .run;
+    let finished = settle(&engine, &run).await;
+    assert_eq!(finished.status, RunStatus::Completed);
+    let last = all_events(&engine, &run).await.len() as u64;
+
+    let started = std::time::Instant::now();
+    let page = engine.events(&run, last, None, Some(30_000)).await.unwrap();
+    assert!(page.events.is_empty() && page.done && page.next == last);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the read waited {:?}",
+        started.elapsed()
+    );
+}

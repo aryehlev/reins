@@ -292,6 +292,19 @@ func (c *Client) handshake(ctx context.Context) error {
 	if err := c.do(ctx, "hello", params, &result, nil); err != nil {
 		return err
 	}
+	if result.Protocol != ProtocolVersion {
+		// The runtime chose a version outside the range this host offered (section 3.2):
+		// nothing it sends can be read as version 1, so the connection is not used.
+		return &Error{
+			Code: CodeUnsupportedVersion,
+			Message: fmt.Sprintf("the runtime chose protocol version %d, outside the offered range %d..%d",
+				result.Protocol, ProtocolVersion, ProtocolVersion),
+			Data: map[string]any{
+				"received":  result.Protocol,
+				"supported": map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
+			},
+		}
+	}
 	c.mu.Lock()
 	c.hello = result
 	c.negotiated = negotiate(offered, result.Capabilities)
@@ -437,7 +450,9 @@ var errKilled = errors.New("reins: the runtime was killed")
 // terminate fails the connection with cause and shuts the runtime down. It is bounded: a
 // runtime that does not exit is killed, a peer of Attach that does not close its output has
 // its reader and writer closed, and handlers of served requests that ignore their cancelled
-// context are left to finish on their own (their replies are never sent).
+// context are left to finish on their own (their replies are never sent). With kill, a peer of
+// Attach (a handshake that failed) is not waited for: its reader and writer are closed at once,
+// as a runtime process would be killed.
 func (c *Client) terminate(cause error, kill bool) error {
 	c.fail(cause)
 	timeout := c.opts.ShutdownTimeout
@@ -446,6 +461,9 @@ func (c *Client) terminate(cause error, kill bool) error {
 			timeout = time.Second
 		}
 		deadline := time.Now().Add(timeout)
+		if kill {
+			deadline = time.Now()
+		}
 		if !waitUntil(c.readerDone, deadline) {
 			if closer, ok := c.reader.(io.Closer); ok {
 				_ = closer.Close()

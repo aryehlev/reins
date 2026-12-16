@@ -30,7 +30,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "InvokeRequest",
       "kind": "message",
-      "valid": 6,
+      "valid": 7,
       "invalid": 11
     },
     {
@@ -65,7 +65,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "PolicyQuery",
       "kind": "type",
-      "valid": 2,
+      "valid": 4,
       "invalid": 3
     },
     {
@@ -296,7 +296,7 @@
       "schema": "schema/events.schema.json",
       "definition": "ApprovalRequested",
       "kind": "message",
-      "valid": 3,
+      "valid": 4,
       "invalid": 7
     },
     {
@@ -457,7 +457,7 @@
       "schema": "schema/host.schema.json",
       "definition": "EventsReply",
       "kind": "message",
-      "valid": 3,
+      "valid": 4,
       "invalid": 5
     },
     {
@@ -555,7 +555,7 @@
       "schema": "schema/host.schema.json",
       "definition": "ResultReply",
       "kind": "message",
-      "valid": 5,
+      "valid": 6,
       "invalid": 7
     },
     {
@@ -576,7 +576,7 @@
       "schema": "schema/host.schema.json",
       "definition": "EventNotification",
       "kind": "message",
-      "valid": 3,
+      "valid": 4,
       "invalid": 5
     },
     {
@@ -679,6 +679,11 @@
       "definition": "InvokeRequest",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/InvokeRequest/policy-query-hashed.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/InvokeRequest/policy-query.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "InvokeRequest",
@@ -724,7 +729,17 @@
       "definition": "PolicyDecision",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/PolicyQuery/command-hashed.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/PolicyQuery/command.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "PolicyQuery",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/PolicyQuery/patch-hashed.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "PolicyQuery",
       "expected": "valid"
@@ -1162,6 +1177,11 @@
       "expected": "valid"
     },
     "fixtures/valid/events/ApprovalRequested/command-with-large-args.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "ApprovalRequested",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/ApprovalRequested/fully-bound-hashed.json": {
       "schema": "schema/events.schema.json",
       "definition": "ApprovalRequested",
       "expected": "valid"
@@ -1612,6 +1632,11 @@
       "definition": "EndNotification",
       "expected": "valid"
     },
+    "fixtures/valid/host/EventNotification/durable-event-hashed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventNotification",
+      "expected": "valid"
+    },
     "fixtures/valid/host/EventNotification/durable-event.json": {
       "schema": "schema/host.schema.json",
       "definition": "EventNotification",
@@ -1628,6 +1653,11 @@
       "expected": "valid"
     },
     "fixtures/valid/host/EventsReply/empty-and-done.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "EventsReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/EventsReply/page-hashed.json": {
       "schema": "schema/host.schema.json",
       "definition": "EventsReply",
       "expected": "valid"
@@ -1705,6 +1735,11 @@
     "fixtures/valid/host/ResolveRequest/input-value.json": {
       "schema": "schema/host.schema.json",
       "definition": "ResolveRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResultReply/awaiting-approval-hashed.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResultReply",
       "expected": "valid"
     },
     "fixtures/valid/host/ResultReply/awaiting-approval.json": {

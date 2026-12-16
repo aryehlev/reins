@@ -129,9 +129,8 @@
       "outcome": "passed"
     },
     {
-      "detail": "connecting succeeded, but the scenario expects it to fail",
       "name": "version-hello-out-of-range",
-      "outcome": "expected_failure"
+      "outcome": "passed"
     },
     {
       "name": "version-hello-reply",

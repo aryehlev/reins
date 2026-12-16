@@ -258,3 +258,54 @@ func TestDeltasStopWhenTheRequestIsCancelled(t *testing.T) {
 		t.Fatalf("a line after cancel: %v", next)
 	}
 }
+
+// A hello reply that chooses a protocol version outside the offered range fails Attach with
+// unsupported_version, and the failed handshake returns at once instead of waiting the shutdown
+// timeout for a peer that does not end its output.
+func TestAHelloReplyOutsideTheOfferedVersionsIsRefused(t *testing.T) {
+	hostReader, hostWriter := io.Pipe()
+	runtimeReader, runtimeWriter := io.Pipe()
+	t.Cleanup(func() {
+		runtimeWriter.Close()
+		hostReader.Close()
+	})
+	go func() {
+		scanner := bufio.NewScanner(hostReader)
+		if !scanner.Scan() {
+			return
+		}
+		var hello map[string]any
+		if err := json.Unmarshal(scanner.Bytes(), &hello); err != nil {
+			t.Errorf("hello: %v", err)
+			return
+		}
+		reply, _ := json.Marshal(map[string]any{"v": 1, "id": hello["id"], "result": map[string]any{
+			"protocol":     2,
+			"runtime":      map[string]any{"name": "fake", "version": "0"},
+			"capabilities": []string{"model", "tool", "finish", "fail"},
+		}})
+		_, _ = runtimeWriter.Write(append(reply, '\n'))
+		// Keep reading and never end the output, as a peer that does not notice the refusal.
+		for scanner.Scan() {
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	started := time.Now()
+	client, err := reins.Attach(ctx, runtimeReader, hostWriter, reins.Options{ShutdownTimeout: 20 * time.Second, Logf: t.Logf})
+	elapsed := time.Since(started)
+	if err == nil {
+		client.Close()
+		t.Fatal("Attach accepted protocol version 2")
+	}
+	var refused *reins.Error
+	if !errors.As(err, &refused) || refused.Code != reins.CodeUnsupportedVersion {
+		t.Fatalf("Attach: %v, want unsupported_version", err)
+	}
+	if got := fmt.Sprint(refused.Data["received"], refused.Data["supported"]); got != "2 map[max:1 min:1]" {
+		t.Fatalf("error data %v", refused.Data)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("the failed handshake took %v; it must not wait the shutdown timeout", elapsed)
+	}
+}

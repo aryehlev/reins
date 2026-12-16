@@ -88,3 +88,28 @@ func TestHelloAndStartWithAHostedController(t *testing.T) {
 		t.Fatalf("events of an unknown run: %v", err)
 	}
 }
+
+// TestPendingRequestKeepsTheWireForm decodes pending requests and encodes them again: an empty
+// list or object the runtime sent stays empty, and an absent member stays absent.
+func TestPendingRequestKeepsTheWireForm(t *testing.T) {
+	for _, wire := range []string{
+		`{"kind":"approval","id":"req_1","seq":3,"tool":"workspace.read","effects":[],"paths":[],"base_hashes":{}}`,
+		`{"kind":"approval","id":"req_2","seq":4,"tool":"workspace.write","effects":["fs.write"],"paths":["a.txt"],"base_hashes":{"a.txt":null}}`,
+		`{"kind":"input","id":"req_3","seq":5,"prompt":"Which one?"}`,
+	} {
+		var pending reins.PendingRequest
+		if err := json.Unmarshal([]byte(wire), &pending); err != nil {
+			t.Fatal(err)
+		}
+		again, err := json.Marshal(pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want, got any
+		_ = json.Unmarshal([]byte(wire), &want)
+		_ = json.Unmarshal(again, &got)
+		if wantText, gotText := string(mustMarshal(t, want)), string(mustMarshal(t, got)); wantText != gotText {
+			t.Fatalf("round trip of %s gave %s", wantText, gotText)
+		}
+	}
+}

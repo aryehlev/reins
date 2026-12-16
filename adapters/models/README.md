@@ -284,6 +284,24 @@ the body or the `request-id` header. A stream `error` event is retryable unless 
 for example `https://api.openai.com/v1` or `http://127.0.0.1:8000/v1`. The model is required too
 (binding, else `.model(..)`).
 
+**Servers it targets.** One wire format: the OpenAI **Chat Completions** API, streamed (`POST
+/chat/completions` with `stream: true`, server-sent `chat.completion.chunk` events), with tools in its
+`function` form. That covers:
+
+* OpenAI's own API (`https://api.openai.com/v1`);
+* local inference servers that expose that endpoint under a `/v1` base URL, such as vLLM's
+  OpenAI-compatible server, llama.cpp's `llama-server`, Ollama (`http://127.0.0.1:11434/v1`), LM Studio
+  and SGLang (no credential: leave `api_key_env` out);
+* hosted gateways and providers that offer the same endpoint with a bearer key.
+
+It does not target OpenAI's Responses API or the legacy Completions API, Azure OpenAI deployment URLs
+that need an `api-version` query parameter or an `api-key` header, or any server's native API (for
+example Ollama's `/api/chat`). A server is usable when it accepts the body below (including
+`stream_options`, which the adapter always sends) and streams chunks as described under
+**Response**; tool calling also needs the served model and the server to support `tools`. The tests
+run against a local mock that follows the OpenAI format (see Tests); no named server is exercised in
+CI, and the opt-in live smoke test takes any `base_url`.
+
 **Credential.** Optional: when `api_key_env` names a variable, `authorization: Bearer <value>`;
 without `api_key_env` no credential is sent (local servers).
 
@@ -372,6 +390,17 @@ A replay answers a call with the recordings of its key in recorded order, then t
 call without a recording fails with `model_failed`, `data.reason` `replay_miss` and `data.key`.
 Recordings never contain credentials (adapters redact them), but they do contain prompts and
 outputs: treat them like transcripts.
+
+## Providers served by a host
+
+A provider need not live in this crate. A host serves one on its connection (protocol section 8.12:
+`invoke` of `model:<name>`) with its binding: `servedModel` (TypeScript), `reins.served_model`
+(Python) or `reins.ServedModel` and `Options.Models` (Go); a worker can serve one too. A run binds a
+role to it by name like any built-in provider, so a loop does not change when its provider does:
+the exit tests of the Python and TypeScript bindings (`bindings/python/tests/test_exit.py`,
+`bindings/typescript/test/exit.test.ts`) run `coding.repair` with this crate's replay provider and
+then, with nothing else changed, with a provider served by the test, and assert the same outcome.
+This is the way to add a provider this crate does not have without a network test.
 
 ## Tests
 

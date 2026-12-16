@@ -8,10 +8,6 @@
   "spec": ["3.2", "8.2"],
   "capabilities": [],
   "transport": "fake",
-  "expected_failure": {
-    "reason": "The Go binding's handshake (bindings/go/conn.go) accepts the protocol version a hello reply chooses without checking it against the range it offered, and connects.",
-    "runners": ["go"]
-  },
   "connect": {"error": {"code": {"$type": "string"}}},
   "fake": [
     {"recv": {"v": 1, "op": "hello"}},

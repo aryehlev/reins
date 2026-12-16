@@ -3,7 +3,11 @@ package jsonx
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -162,5 +166,65 @@ func TestSerdeNumbersMatchTheRustImplementation(t *testing.T) {
 	// escaped by Rust too; an emoji modifier is not.
 	if got := RustDebug("a\u09be\uff9e\u200bx\U0001F3FB\u00ad"); got != `"a\u{9be}\u{ff9e}\u{200b}x`+"\U0001F3FB"+`\u{ad}"` {
 		t.Errorf("RustDebug: %s", got)
+	}
+}
+
+// TestArgsHashOfTheHashedFixtures checks ArgsHash against the fixtures <name>-hashed.json of the
+// protocol, which carry the real digest of their args (protocol/README.md, section 14).
+func TestArgsHashOfTheHashedFixtures(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "..", "protocol", "fixtures", "valid")
+	var fixtures []string
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() && strings.HasSuffix(path, "-hashed.json") {
+			fixtures = append(fixtures, path)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fixtures) < 7 {
+		t.Fatalf("hashed fixtures %v", fixtures)
+	}
+	for _, path := range fixtures {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var document any
+		if err := json.Unmarshal(data, &document); err != nil {
+			t.Fatal(err)
+		}
+		checked := 0
+		var visit func(value any)
+		visit = func(value any) {
+			switch value := value.(type) {
+			case map[string]any:
+				args, isObject := value["args"].(map[string]any)
+				hash, isText := value["args_hash"].(string)
+				if isObject && isText {
+					text, err := json.Marshal(args)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := ArgsHash(text)
+					if err != nil || got != hash {
+						t.Fatalf("%s: args_hash %s, want %s (%v)", path, got, hash, err)
+					}
+					checked++
+				}
+				for _, member := range value {
+					visit(member)
+				}
+			case []any:
+				for _, item := range value {
+					visit(item)
+				}
+			}
+		}
+		visit(document)
+		if checked == 0 {
+			t.Fatalf("%s: no args_hash", path)
+		}
 	}
 }

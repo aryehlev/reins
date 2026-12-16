@@ -19,13 +19,16 @@ tools, policies) do the work.
 ## Status
 
 This repository is being built in steps. **Today it contains the protocol, its Rust types, the engine as a
-Rust library with an in-memory store, a durable SQLite store, live model adapters, repository tools, the default coding loop and a
-read-only reviewer, the runtime process `reins-runtime`, the Go binding, the Go-to-Rust migration harness
-example, and an in-memory Python prototype.** A Rust program embeds the engine; a Go program uses the Go binding
-(`bindings/go`), which starts `reins-runtime` and speaks the protocol to it; a program in any other language
-starts `reins-runtime` and speaks the protocol to it over standard input and output itself. The Python and
-TypeScript bindings are planned. On the SQLite store runs outlive
-the process that started them, and another process can resume them. The
+Rust library with an in-memory store, a durable SQLite store, live model adapters, repository tools, an MCP
+client, the default coding loop and a read-only reviewer, the runtime process `reins-runtime`, the Go, Python and
+TypeScript bindings with their worker SDKs, a conformance suite that all four of Rust, Go, Python and TypeScript
+pass, the Go-to-Rust migration harness example, and an in-memory Python prototype.** A Rust program embeds the
+engine; a Go, Python or TypeScript program uses its binding (`bindings/go`, `bindings/python`,
+`bindings/typescript`), which starts `reins-runtime` and speaks the protocol to it; a program in any other
+language starts `reins-runtime` and speaks the protocol to it over standard input and output itself. Controllers
+and tools can also run as worker processes that the runtime starts, in any language, and one run can mix
+workers of several languages. On the SQLite store runs outlive the process that started them, and another
+process can resume them. The
 `reins` crate at the root re-exports the Rust crates as `reins::protocol`, `reins::core`, `reins::models`,
 `reins::tools` and `reins::coding`, each behind a default feature of the same name (`coding` without
 `tools` keeps the loop and the reviewer but leaves out `CodingAgent` and `ReviewAgent`, which use the
@@ -50,14 +53,15 @@ contracts are exercised end to end before the engine is built on them.
 | MCP client: the tools of MCP servers as reins tools (`reins-mcp`) | [`adapters/mcp/`](adapters/mcp) | Available: MCP revision 2026-07-28 over stdio, with the `initialize` fallback for servers of 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05; tools named `mcp.<server>.<tool>` whose effects come from configuration (every class unless configured); deadlines and cancellation (`notifications/cancelled`), progress, restarts, misbehaving servers; content blocks as values, large content as artifacts; servers started without a shell under the environment baseline, in a process group of their own. The runtime registers servers with its `mcp` setting. Tested against a standard-library Python server, with the engine and through the runtime. Stdio only; no sampling, elicitation or roots. |
 | Default coding loop and read-only reviewer (`reins-coding`) | [`coding/`](coding) | Available: the repair loop (checks after each attempt, repair attempts with the failing output, append-only history with a recap at the size cap, the verification gate) and the reviewer (structured findings whose locations are checked against the workspace) as ordinary controllers built on the public API only; a repository-context builder; `CodingAgent`/`ReviewAgent` over `reins-tools` (feature `tools`). Tested offline with scripted models and against local mock servers of both model APIs; the live smoke test is opt-in. Gaps in the public API it had to work around are listed in [`docs/missing-primitives.md`](docs/missing-primitives.md). |
 | Runtime process: JSON Lines over standard input and output, host-served extensions, worker supervisor (`reins-runtime`) | [`runtime/`](runtime) | Available: every host operation with schema validation and concurrent requests; controllers, tools, models and policies served by the host on the same connection; worker processes with the environment, restart and resend rules of the specification; the built-in store (memory or SQLite), workspaces, tools, model adapters and controllers; allowlists of model endpoints, the credential variables each may receive, and the variables workers may copy; clean shutdown and recovery by another process. Tested in-process, with the example workers in four languages as peers, with the recorded exchanges, and as a subprocess. The HTTP endpoint (section 11) is planned. |
-| Go binding | [`bindings/go/`](bindings/go) | Available: starts or attaches to `reins-runtime`; every host operation, typed events and errors; controllers, tools, models and policies served by the Go host; the script controller (checked against the Rust one on the same journals); the composition layer (`reins.New`, `Agent`). Standard library only, Go 1.24 or later. Tested against the real runtime (also with `-race`), a fake runtime, killed runtimes and recovery in a second process. |
-| Python and TypeScript bindings | `bindings/python/`, `bindings/typescript/` | Planned |
+| Go binding | [`bindings/go/`](bindings/go) | Available: starts or attaches to `reins-runtime`; every host operation, typed events and errors; controllers, tools, models and policies served by the Go host; the script controller (checked against the Rust one on the same journals); the composition layer (`reins.New`, `Agent`). Standard library only, Go 1.24 or later. Tested against the real runtime (also with `-race`), a fake runtime, killed runtimes and recovery in a second process, with a Python tool worker in a run its host controls, and with the conformance suite. |
+| Python binding | [`bindings/python/`](bindings/python) | Available: `reins.aio` (asyncio) and a synchronous `reins.Client`; every host operation, typed events and errors; controllers, tools, models and policies served by the host; the script controller (checked against Rust and Go on the same journals); the composition layer (`reins.Agent`, `reins.tools`, `reins.coding`); the worker SDK (`reins.worker.serve`). Standard library only, Python 3.10 or later (the tests run on 3.13; 3.11 and 3.12 were smoke-tested). Tested against the real runtime, a fake runtime, killed runtimes and recovery in a second process, with workers of other languages, and with the exit test of weeks 6-8 (`tests/test_exit.py`). |
+| TypeScript binding | [`bindings/typescript/`](bindings/typescript) | Available: the same surface for Node 22.18 or later (`Client`, served controllers, tools, models and policies, `script`, `Agent`, `reins/tools`, `reins/coding`, `reins/worker`), with no runtime dependencies; numbers kept exactly beyond 2^53. Tested against the real runtime, a fake runtime, killed runtimes, a packed `dist/`, workers of other languages, and with the exit test of weeks 6-8 (`test/exit.test.ts`). Bun and Deno are not tested. |
 | In-memory Python prototype with Python, TypeScript, Perl and jq controller workers | [`examples/harness_demo/`](examples/harness_demo) | Available (prototype) |
 | Go-to-Rust migration harness: a Go host and controller, a Python parity worker, a scripted editor model | [`examples/port/`](examples/port) | Available (example): offline and deterministic, no credentials; tested with a two-process exit test on SQLite. |
 | Other examples (reviewer, raw protocol) | `examples/` | Planned |
-| Conformance suite for bindings and workers | `conformance/` | Planned |
+| Conformance suite for bindings | [`conformance/`](conformance) | Available: 34 language-neutral scenarios (results, signals and resolution, cancellation, recovery in a new runtime process, permissions, host-served extensions, malformed messages, unknown types, payloads, versions) with a schema, a runner per binding in its own test suite (Rust, Go, Python, TypeScript, all passing every scenario) and the generated transport and capability matrix [`MATRIX.md`](conformance/MATRIX.md). Worker processes are covered by each binding's worker tests, not yet by scenarios. |
 | Missing public primitives found by building on the public API | [`docs/missing-primitives.md`](docs/missing-primitives.md) | Available (grows with each step) |
-| Guides, capability matrix, benchmarks | `docs/` | Planned |
+| Guides, benchmarks | `docs/` | Planned. The transport and capability matrix of the bindings is [`conformance/MATRIX.md`](conformance/MATRIX.md). |
 
 The protocol was written first so that every later part, in any language, is built against one fixed
 description, and so that a language without an official binding can implement a controller or a tool from the
@@ -122,14 +126,13 @@ adapters/mcp/             reins-mcp: MCP client over stdio, MCP tools as Reins t
 coding/                   reins-coding: default coding loop and read-only reviewer, built on the public API only
 runtime/                  reins-runtime: the runtime process (JSON Lines on stdio, worker supervisor)
 bindings/go/              Go package: the runtime connection, served extensions, scripts, agents
-bindings/python/          (planned) Python package
-bindings/typescript/      (planned) TypeScript package
+bindings/python/          Python package: the runtime connection, served extensions, scripts, agents, workers
+bindings/typescript/      TypeScript package (Node): the same, with no runtime dependencies
 examples/harness_demo/    in-memory Python prototype with controller workers in four languages
 examples/port/            Go-to-Rust migration harness on the Go binding
 examples/                 (planned) further demo harnesses and raw-protocol workers
-conformance/              (planned) compatibility suite every binding and worker must pass
-docs/                     missing-primitives.md: gaps in the public API; (planned) guides, transport and
-                          capability matrix
+conformance/              compatibility suite every binding must pass: scenarios, schema, matrix generator
+docs/                     missing-primitives.md: gaps in the public API; (planned) guides
 ```
 
 ## Checking the protocol
@@ -144,7 +147,8 @@ python3 protocol/tools/validate.py
 It verifies that every schema is valid draft 2020-12 and every reference resolves, that every valid fixture
 validates and every invalid fixture is rejected for exactly one reason, that the manifest and the files on
 disk agree, and that the specification has not drifted: every example quoted in it is an exact copy of a
-fixture and every member table matches its schema definition. It prints the number of fixtures per definition
+fixture and every member table matches its schema definition. It also recomputes every `args_hash` that sits next
+to its `args` in a valid fixture or an example, so bindings can test their digest against the fixtures. It prints the number of fixtures per definition
 and exits with a non-zero status if anything is off.
 
 ## Implementing against the protocol

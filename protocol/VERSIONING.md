@@ -9,7 +9,7 @@ key words MUST, MUST NOT, SHOULD and MAY are used as in [README.md](README.md), 
 | Number | Where it appears | Current value | Changes when |
 |---|---|---|---|
 | Protocol major version | the member `v` of every message; the range `protocol: {min, max}` in `hello`; the `/v1/` segment of every schema `$id`; the `/v1` prefix of HTTP paths | `1` | the protocol changes in a breaking way (section 3) |
-| Protocol revision | this document's change log and package documentation; never on the wire | `1.1` | the documents of a major version gain something (section 4) |
+| Protocol revision | this document's change log and package documentation; never on the wire | `1.2` | the documents of a major version gain something (section 4) |
 | Configuration version | the member `version` of the run configuration | `1` | the configuration format changes in a breaking way |
 
 `v` is an integer. There is no minor version on the wire: two peers find out what they have in common by
@@ -206,6 +206,7 @@ one of the two peers or to configure it to speak a version in the other's range.
 |---|---|
 | 1.0 | First publication. Base capabilities `model`, `tool`, `finish`, `fail`; optional capabilities `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |
 | 1.1 | Canonical chat shapes (README.md section 7.7): `Message` gains the optional member `raw`, provider content sent back unchanged on later turns, with fixtures `valid/model/ChatRequest/assistant-raw.json`, `invalid/model/ChatRequest/raw-array.json` and `invalid/model/ChatRequest/raw-string.json`. Clarifications, with no change of behaviour: the input counts of `ModelUsage` do not overlap (section 5.1); a context builder keeps a `ChatRequest` canonical (section 7.7); the reference controllers of section 6.7 send task-shaped model arguments, not chat requests; `WorkspaceSpec.options` holds settings for every workspace kind, not only implementation-defined ones; a line whose string holds an unpaired surrogate escape is a JSON text, not a malformed line, and fails its message at step 7 of section 2.7 (section 2.6); an `artifact` chunk of a text kind whose bytes are not valid UTF-8 is returned as `base64`, because `content` is always the stored bytes and revision 1.0 could not keep both rules for such an artifact (section 8.11), with fixture `valid/host/ArtifactReply/log-not-utf8.json`. |
+| 1.2 | Fixtures and clarifications only, no message or schema changed. The examples of sections 7.8, 8.5, 8.10 and 8.14 carry the real `args_hash` of their `args` (revision 1.0 gave an illustrative value), with seven new valid fixtures `<name>-hashed.json`, each differing from a 1.0 fixture in that digest alone (the 1.0 fixtures stay unchanged and are listed in README.md section 14), and `tools/validate.py` checks every other `args_hash` next to an object `args`. A runtime SHOULD answer `events` for a run in a final state at once, whatever its `wait_ms` (section 8.4). Whether the runtime sends `cancel` for the requests in flight on a connection it closes after a fault is not specified, and a peer must not rely on it (section 2.7). A tool served by a host or a worker runs in that peer: the runtime checks that the isolation level it declares is available but does not contain its execution (section 10.12). |
 
 **Why 1.1 is not breaking.** The canonical chat shapes of section 7.7 describe the content of the `args` of a
 `model` action and the `value` of its event, which the wire protocol treats as free-form slots (section 3): no
@@ -218,3 +219,8 @@ The `artifact` clarification changes no message either: `encoding` is a required
 `artifact` reply and `base64` one of its two values, so a host that decodes `content` as `encoding` says, which
 1.0 already requires, reads such a chunk correctly. A 1.0 runtime that replaced the bytes it could not send as
 `utf8` sent content that was not the artifact.
+
+**Why 1.2 is not breaking.** No schema and no existing fixture changed, and a valid fixture of 1.0 stays valid:
+its digest has the form of a digest, which is all a schema checks. A runtime that answers a read of a final run
+at once returns what it would have returned after waiting, since no event could arrive meanwhile. The other two
+entries say what implementations already do.

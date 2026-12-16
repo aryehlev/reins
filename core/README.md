@@ -121,7 +121,8 @@ carried.
 and events are the types of `reins-protocol`; errors are its structured error objects (`reins_core::Error`
 wraps an `ErrorObject`).
 
-* `events(run, after, limit, wait_ms)` reads durable events; `subscribe(run, after)` replays them and then
+* `events(run, after, limit, wait_ms)` reads durable events, waiting up to `wait_ms` for a first one unless the
+  run is in a final state (then it answers at once); `subscribe(run, after)` replays them and then
   follows the run live, including ephemeral `model.delta` and `tool.progress` events, which are coalesced for
   slow subscribers and dropped once stale.
 * `result(run, wait_ms)` waits (in real time) until the run leaves `running`, then returns the final or partial

@@ -472,6 +472,20 @@ impl ScriptController {
                 );
                 journal.push(Value::Object(entry));
             }
+            (ControllerEvent::Finish { error }, None) => {
+                // A finish the verification gate rejected (capability `verify`, which a script
+                // does not negotiate itself, but a host may offer on a wider connection): the run
+                // fails with the gate's error, as it does when `verify` is not negotiated. The Go,
+                // Python and TypeScript scripts do the same.
+                let mut state = Map::new();
+                state.insert("journal".into(), Value::Array(journal));
+                return Ok(Decision::new(
+                    state,
+                    Action::Fail {
+                        error: error.clone(),
+                    },
+                ));
+            }
             (event, None) => {
                 return Err(ErrorObject::new(
                     ErrorCode::Internal,
@@ -683,6 +697,24 @@ mod tests {
         );
         assert_eq!(fourth.state["journal"].as_array().unwrap().len(), 3);
         assert!(fourth.state.get("pending").is_none());
+    }
+
+    #[test]
+    fn a_finish_the_gate_rejected_fails_with_the_gates_error() {
+        let script = counter();
+        let journal = json!({"journal": [{"type": "model", "name": "coder", "value": {"add": 1}, "args": {"i": 0}}]});
+        let mut gate = ErrorObject::new(ErrorCode::VerificationFailed, "missing evidence");
+        gate.data = Some(Map::from_iter([("missing".to_owned(), json!(["check"]))]));
+        let rejected = ControllerEvent::Finish {
+            error: gate.clone(),
+        };
+        let state = journal.as_object().unwrap().clone();
+        let next = script.decide_now(&call(state.clone(), rejected)).unwrap();
+        assert_eq!(
+            action_type(&next),
+            json!({"type": "fail", "error": gate.to_value()})
+        );
+        assert_eq!(next.state, state);
     }
 
     #[test]

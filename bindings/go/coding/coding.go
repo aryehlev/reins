@@ -227,6 +227,10 @@ func Repair(opts ...Option) reins.Loop {
 				for i, c := range local.checks {
 					values[i] = c.value()
 				}
+				if options == nil {
+					// copyMembers returns nil when no option other than the checks was given.
+					options = map[string]any{}
+				}
 				options["checks"] = values
 				if config.Verify == nil {
 					config.Verify = &reins.Verify{}

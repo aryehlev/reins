@@ -216,3 +216,8 @@ its standard output, crashes, requests to the client, late responses, children o
 * **`ping` is not sent** by the client: a server that hangs is caught by the deadlines of calls.
 * **Annotations never widen anything**, and an unclassified tool declares every effect class, so registering a
   server is safe by default and useful only once its tools are classified.
+* **The store is passed in.** A `reins_core` tool has no operation to store an artifact through the engine, so
+  the server takes the store at construction (`artifacts`) and writes the artifacts of the call's run itself;
+  the runtime passes its own store. The output schema of an MCP tool describes a member of the value, not the
+  value, so it is checked here and not declared in the `ToolSpec`. Both are entries S4 and S5 of
+  [`docs/missing-primitives.md`](../../docs/missing-primitives.md).

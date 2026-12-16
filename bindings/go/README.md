@@ -98,7 +98,10 @@ When the connection ends, every pending and later call fails with an error that 
 cause (for example `invalid_message` for a malformed line, or how the process exited and its last diagnostics).
 `Close` is bounded by `Options.ShutdownTimeout`: it cancels the contexts of served handlers, waits for them and for
 the runtime within that time, and returns even when a handler ignores its context (the handler is left running).
-With `Attach`, a reader or writer that is an `io.Closer` is closed when the peer does not end its output in time.
+With `Attach`, a reader or writer that is an `io.Closer` is closed when the peer does not end its output in time;
+when the handshake itself fails, `Attach` closes them at once instead of waiting. A `hello` reply that chooses a
+protocol version outside the offered range fails `Connect` and `Attach` with `unsupported_version` (`data.received`,
+`data.supported`).
 A served handler that panics, calls `runtime.Goexit`, returns an error code outside the registry (not `x_`) or a
 value or error data that cannot be encoded gets exactly one error reply; the connection carries on.
 
@@ -234,12 +237,12 @@ they drift, and `go generate ./internal/schema` copies them again.
 
 | File | What it covers |
 |---|---|
-| `client_test.go` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`. |
+| `client_test.go` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`; `PendingRequest` keeps the wire form of `effects`, `paths` and `base_hashes` (absent, empty or set). |
 | `run_test.go` | A Go script served through the runtime with host tools (progress), a host model (deltas), a host policy that defers, approval and input resolution, checkpoints, emits, subscriptions with ephemeral events; closing and abandoning subscriptions; `signal` and `cancel` (the tool's context is cancelled), abandoned and deadline-bounded waits; `unsupported_capability` for signals; scripts with and without `verify`; finding the runtime; concurrent runs on one connection. |
 | `recovery_test.go` | `resume` in a second process after `Close`, and after `Kill` once the lease expires (SQLite store, state directory); artifacts of values beyond the inline limit. |
 | `errors_test.go` | How handler errors, panics and extension codes reach the run; `invalid_message` with `data.path`; `validation_failed`; a runtime that refuses its arguments or its store, its exit described once. |
-| `fake_test.go` | A fake runtime through `Attach`: `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`. |
-| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors, an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
+| `fake_test.go` | A fake runtime through `Attach`: a `hello` reply that chooses a version outside the offered range (refused at once), `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`. |
+| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors, an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
 | `script_journal_test.go` | Rust and Go script controllers on the same journals, and the recorded exchanges of `protocol/fixtures`. |
 | `contexts_test.go`, `wirefake_test.go` | Every call with a cancelled, expired or in-flight-cancelled context sends nothing or abandons cleanly (late replies discarded, abandoned subscriptions unsubscribed), goroutines back to their baseline; `Close` during in-flight calls and racing calls, with a handler that ignores its context. |
 | `process_test.go` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls: every pending call, served handler and subscription ends promptly with the exit status; a runtime that dies after `hello`; 32 runs from many goroutines on one runtime, closed while calls wait. |
@@ -249,8 +252,12 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
 | `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
 | `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
+| `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
+| `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only; with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
+| `internal/jsonx` | RFC 8785, `serde_json` number text and Rust `Debug` escaping; `args_hash` of every hashed fixture of `protocol/fixtures`. |
 
 ## Gaps
 
 What the protocol and the runtime lack for this binding is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 5: the Go binding".
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md), sections "Step 5: the Go binding" and "Step 6"
+(which records G5 as resolved and the binding defects fixed in step 6).

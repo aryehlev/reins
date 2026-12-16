@@ -22,9 +22,10 @@ The runners live with the code they test:
 |---|---|---|
 | `rust` | [`runtime/tests/conformance/`](../runtime/tests/conformance) (`cargo test -p reins-runtime --test conformance`) | The `reins-runtime` binary that cargo builds for the test, through a host written on `reins_protocol::codec` and the embedded protocol schemas. |
 | `go` | [`bindings/go/conformance/`](../bindings/go/conformance) (`go test ./conformance`) | The Go binding, `github.com/aryehlev/reins/bindings/go`. It uses only that package's public API and the standard library. |
+| `python` | [`bindings/python/tests/test_conformance.py`](../bindings/python/tests/test_conformance.py), with `conformance_runner.py` and `conformance_patterns.py` (`python3 -m pytest tests/test_conformance.py`) | The Python binding, `reins` (`reins.aio`). It uses only the package's public API; it validates the scenario files with `jsonschema` when that is installed (it is not a dependency of the binding), and otherwise checks `format` and `name`. |
+| `typescript` | [`bindings/typescript/test/conformance.test.ts`](../bindings/typescript/test/conformance.test.ts), with `conformance-runner.ts` and `conformance-patterns.ts` (`node --test test/conformance.test.ts`) | The TypeScript binding, `reins`. It uses only the package's public API and Node's standard library, and checks `format` and `name` (the binding's validator covers the protocol's schemas only). |
 
-The Python and TypeScript runners will be added next to their bindings. See
-[Writing a runner](#writing-a-runner).
+To add a runner for another binding, see [Writing a runner](#writing-a-runner).
 
 ## Running
 
@@ -37,6 +38,14 @@ REINS_CONFORMANCE_RESULTS=$PWD/conformance/results cargo test -p reins-runtime -
 # Go runner. It runs `cargo build -p reins-runtime` itself unless REINS_RUNTIME names a binary.
 (cd bindings/go && REINS_RUNTIME=$PWD/../../target/debug/reins-runtime \
   REINS_CONFORMANCE_RESULTS=$PWD/../../conformance/results go test ./conformance -count=1)
+
+# Python runner. Like the binding's other tests, it builds reins-runtime unless REINS_RUNTIME is set.
+(cd bindings/python && REINS_CONFORMANCE_RESULTS=$PWD/../../conformance/results \
+  python3 -m pytest -q tests/test_conformance.py)
+
+# TypeScript runner (after `npm ci` in bindings/typescript); it finds the runtime the same way.
+(cd bindings/typescript && REINS_CONFORMANCE_RESULTS=$PWD/../../conformance/results \
+  node --test test/conformance.test.ts)
 
 # Regenerate MATRIX.md, or check that it is up to date (exit status 1 when it is not).
 python3 conformance/tools/matrix.py
@@ -406,8 +415,7 @@ scenario or results file, and with `--check` it exits 1 when `MATRIX.md` is stal
 
 ## Writing a runner
 
-A runner for another binding (Python under `bindings/python`, TypeScript under
-`bindings/typescript`) is a test in that binding's own test suite that:
+A runner for another binding is a test in that binding's own test suite that:
 
 1. Finds `conformance/` relative to itself and loads every `scenarios/*.json`, sorted by name. It
    checks that `format` is 1 and that `name` equals the file stem, and validates each file against
@@ -427,7 +435,7 @@ A runner for another binding (Python under `bindings/python`, TypeScript under
 6. Writes `results/<runner>.json` and fails the test on any `failed` or `unexpected_pass`.
 7. Adds its name to `RUNNER_ORDER` in `tools/matrix.py` if it should not sort after the others.
 
-The two existing runners are reference implementations. They are about 2,000 lines each, and most
+The four existing runners are reference implementations. They are 1,300 to 2,400 lines each, and most
 of that is the host and the fake runtime. When a runner and a scenario disagree, check the scenario
 against `protocol/README.md` first. A scenario encodes the specification, not any implementation.
 

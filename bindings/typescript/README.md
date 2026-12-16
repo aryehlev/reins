@@ -319,9 +319,18 @@ from `core`) and a Go helper (`test/gojournal`, against `bindings/go`); they ski
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
 | `process.test.ts` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls; resume by another process after a close and after a kill; many runs on one runtime, closed while calls wait. |
 | `package.test.ts` | `dist/` built with `tsc`, imported through `node_modules` by name and subpath, type-checked by a consumer, and a worker written against it. |
+| `mixed.test.ts` | Workers of two languages in one run: a TypeScript controller worker (`test/workers/mixed-controller-worker.ts`) whose run uses a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`, with `PYTHONPATH` in its `env`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a `python3` of 3.10 or later. `test/workers/text-tool-worker.ts` is the TypeScript tool worker of the Python mixed-language test. |
+| `exit.test.ts` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to a JavaScript module with a served editor and small host `capture` and `parity` tools; then `coding.repair` again with a provider served by the test, and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
+| `conformance.test.ts` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance-runner.ts`, `conformance-patterns.ts`); with `REINS_CONFORMANCE_RESULTS` set it writes `typescript.json` for `conformance/MATRIX.md`. |
 
 ## Gaps
 
 What the protocol and the runtime lack for the bindings is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md); P7 (no workspace discard) and P8 (no served
-context builders, verifiers or observers) are the ones this binding meets.
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
+carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
+`core/src/script.rs`), P1 (workers cannot read or create artifacts), P7 (no workspace discard) and P8 (no served
+context builders, verifiers or observers) apply as they do to Go; S1 (no structured model call: `ctx.ask`) and S2
+(an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
+other than its context fails the decision. G5 (the specification's example `args_hash`) was resolved in step 6:
+`json.test.ts` checks the digest of every hashed fixture.

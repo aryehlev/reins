@@ -27,6 +27,9 @@ What it checks, in order:
  9. Every fixture quoted in protocol/README.md is an exact copy of the fixture file, and
     every member table marked there lists exactly the members of its schema definition,
     in order, with the right "required" flags.
+10. Wherever a valid fixture or an example in protocol/README.md has an object `args` next to
+    an `args_hash`, the digest is the sha256 of the RFC 8785 canonical form of `args`
+    (except the seven fixtures of revision 1.0 listed in ILLUSTRATIVE_DIGESTS).
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
 MANIFEST.json from the files on disk (keeping existing `sha256` pins) before checking.
@@ -64,7 +67,21 @@ REFERENCE_CONTROLLERS = ("one-pass", "repair")
 MIN_FIXTURES = 2
 FIXTURE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SPEC_FIXTURE = re.compile(r"<!-- fixture: (?P<path>[^ ]+) -->\n```(?:json|jsonl)\n(?P<body>.*?)\n```", re.S)
+SPEC_EXAMPLE = re.compile(r"```json\n(?P<body>.*?)\n```", re.S)
 SPEC_MEMBERS = re.compile(r"<!-- members: schema/(?P<file>[a-z]+\.schema\.json)#/\$defs/(?P<definition>\w+) -->\n(?P<table>(?:\|[^\n]*\n)+)")
+
+
+# Valid fixtures of revision 1.0 whose args_hash is illustrative, not the digest of their args. A valid
+# fixture never changes (VERSIONING.md, section 4); each has a sibling <name>-hashed.json with the real digest.
+ILLUSTRATIVE_DIGESTS = frozenset({
+    "fixtures/valid/events/ApprovalRequested/fully-bound.json",
+    "fixtures/valid/adapter/PolicyQuery/patch.json",
+    "fixtures/valid/adapter/PolicyQuery/command.json",
+    "fixtures/valid/adapter/InvokeRequest/policy-query.json",
+    "fixtures/valid/host/EventsReply/page.json",
+    "fixtures/valid/host/ResultReply/awaiting-approval.json",
+    "fixtures/valid/host/EventNotification/durable-event.json",
+})
 
 
 class Problems:
@@ -528,6 +545,82 @@ def check_spec_examples(problems: Problems) -> int:
     return quoted
 
 
+def _es_number(value: float) -> str:
+    """ECMAScript Number::toString of a finite double, as RFC 8785 serializes numbers."""
+    if value == 0:
+        return "0"
+    if value < 0:
+        return "-" + _es_number(-value)
+    mantissa, _, exponent = repr(value).partition("e")
+    whole, _, fraction = mantissa.partition(".")
+    digits = (whole + fraction).lstrip("0")
+    # The decimal point after len(whole) digits of whole+fraction, shifted by the exponent.
+    point = len(whole) + int(exponent or 0) - (len(whole + fraction) - len((whole + fraction).lstrip("0")))
+    digits = digits.rstrip("0") or "0"
+    k, n = len(digits), point
+    if k <= n <= 21:
+        return digits + "0" * (n - k)
+    if 0 < n <= 21:
+        return digits[:n] + "." + digits[n:]
+    if -6 < n <= 0:
+        return "0." + "0" * -n + digits
+    sign = "+" if n - 1 >= 0 else "-"
+    head = digits[0] + ("." + digits[1:] if k > 1 else "")
+    return f"{head}e{sign}{abs(n - 1)}"
+
+
+def canonical_json(value) -> str:
+    """The RFC 8785 (JCS) form of a JSON value."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return _es_number(float(value)) if abs(value) >= 2**53 else str(value)
+    if isinstance(value, float):
+        return _es_number(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_json(item) for item in value) + "]"
+    keys = sorted(value, key=lambda key: key.encode("utf-16-be"))
+    return "{" + ",".join(json.dumps(key, ensure_ascii=False) + ":" + canonical_json(value[key]) for key in keys) + "}"
+
+
+def args_digest(args) -> str:
+    return "sha256:" + hashlib.sha256(canonical_json(args).encode("utf-8")).hexdigest()
+
+
+def check_digests(manifest: dict, problems: Problems) -> int:
+    """Every object with an object `args` and an `args_hash`, in a valid fixture or an example of the
+    specification, carries the digest of its arguments. Returns how many digests were checked."""
+    documents: list[tuple[str, object]] = []
+    for key, entry in sorted(manifest.get("fixtures", {}).items()):
+        if entry.get("expected") != "valid" or key in ILLUSTRATIVE_DIGESTS:
+            continue
+        try:
+            documents.append((key, json.loads((PROTOCOL / key).read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue  # reported by check_fixtures
+    if SPEC.exists():
+        for match in SPEC_EXAMPLE.finditer(SPEC.read_text(encoding="utf-8")):
+            try:
+                documents.append((f"README.md (example at offset {match.start()})", json.loads(match.group("body"))))
+            except ValueError:
+                continue  # not a single JSON document (a sketch, or JSON Lines)
+    checked = 0
+    for where, document in documents:
+        for pointer, node in walk(document):
+            if isinstance(node, dict) and isinstance(node.get("args"), dict) and isinstance(node.get("args_hash"), str):
+                checked += 1
+                want = args_digest(node["args"])
+                if node["args_hash"] != want:
+                    problems.add(where, f"args_hash at {pointer or '/'} is not the digest of its args ({want})")
+    return checked
+
+
 def check_spec_tables(schemas: dict[str, dict], problems: Problems) -> int:
     """Member tables in the specification must agree with the schemas on names, order and required flags."""
     if not SPEC.exists():
@@ -621,6 +714,7 @@ def main(argv=None) -> int:
     exchanges = check_exchanges(manifest, registry, problems)
     quoted = check_spec_examples(problems)
     tables = check_spec_tables(schemas, problems)
+    digests = check_digests(manifest, problems)
 
     if not args.quiet:
         width = max((len(f"{f.split('.', 1)[0]}/{d}") for f, d, *_ in rows), default=10)
@@ -634,7 +728,7 @@ def main(argv=None) -> int:
         f"{len(schemas)} schemas, {sum(len(s['$defs']) for s in schemas.values())} definitions, "
         f"{sum(1 for row in rows if row[2] == 'message')} message definitions, "
         f"{total_valid} valid and {total_invalid} invalid fixtures, {malformed} malformed lines, "
-        f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md"
+        f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests"
     )
     if problems:
         return report(problems, summary)

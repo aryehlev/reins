@@ -933,6 +933,8 @@ func (f *fakeRuntime) play(transcript []any, reader io.Reader) {
 	}
 	close(f.done)
 	_, _ = io.Copy(io.Discard, lines)
+	// The host's output ended: end the fake's output too, as a runtime does at the end of its input.
+	_ = f.writer.Close()
 }
 
 func (f *fakeRuntime) wait(timeout time.Duration) error {

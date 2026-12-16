@@ -139,18 +139,20 @@ type PendingRequest struct {
 	Seq int64 `json:"seq"`
 	// Tool, Workspace, WorkspaceRevision, PatchRef, Args, ArgsRef, ArgsHash, Effects, Paths,
 	// BaseHashes and Reason describe an approval request: what exactly would run.
-	Tool              string             `json:"tool,omitempty"`
-	Effect            string             `json:"effect,omitempty"`
-	Workspace         string             `json:"workspace,omitempty"`
-	WorkspaceRevision string             `json:"workspace_revision,omitempty"`
-	PatchRef          string             `json:"patch_ref,omitempty"`
-	Args              json.RawMessage    `json:"args,omitempty"`
-	ArgsRef           string             `json:"args_ref,omitempty"`
-	ArgsHash          string             `json:"args_hash,omitempty"`
-	Effects           []string           `json:"effects,omitempty"`
-	Paths             []string           `json:"paths,omitempty"`
-	BaseHashes        map[string]*string `json:"base_hashes,omitempty"`
-	Reason            string             `json:"reason,omitempty"`
+	Tool              string          `json:"tool,omitempty"`
+	Effect            string          `json:"effect,omitempty"`
+	Workspace         string          `json:"workspace,omitempty"`
+	WorkspaceRevision string          `json:"workspace_revision,omitempty"`
+	PatchRef          string          `json:"patch_ref,omitempty"`
+	Args              json.RawMessage `json:"args,omitempty"`
+	ArgsRef           string          `json:"args_ref,omitempty"`
+	ArgsHash          string          `json:"args_hash,omitempty"`
+	// Effects, Paths and BaseHashes keep the wire form: nil when the member is absent, empty
+	// when the runtime sent an empty list or object.
+	Effects    []string           `json:"effects,omitzero"`
+	Paths      []string           `json:"paths,omitzero"`
+	BaseHashes map[string]*string `json:"base_hashes,omitzero"`
+	Reason     string             `json:"reason,omitempty"`
 	// Prompt and Schema describe an input request.
 	Prompt string          `json:"prompt,omitempty"`
 	Schema json.RawMessage `json:"schema,omitempty"`

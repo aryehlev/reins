@@ -667,6 +667,7 @@ impl Engine {
 
     /// `events` (section 8.4): durable events after `after`, at most `limit` (default 100, at
     /// most 1000), waiting up to `wait_ms` (real time, capped at [`MAX_WAIT_MS`]) for a first one.
+    /// A run in a final state is answered at once: no event can follow its last one.
     pub async fn events(
         &self,
         run: &RunId,
@@ -694,7 +695,7 @@ impl Engine {
                 .await
                 .map_err(|error| error.to_error(run))?;
             let now = tokio::time::Instant::now();
-            if !found.is_empty() || now >= deadline {
+            if !found.is_empty() || now >= deadline || status.is_final() {
                 let next = found
                     .last()
                     .and_then(|event| event["seq"].as_u64())

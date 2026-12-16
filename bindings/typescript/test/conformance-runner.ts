@@ -91,6 +91,16 @@ function wire(value: unknown): Json {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+/** The value of promise, or undefined when it does not settle within ms; the timer never outlives the race. */
+async function before<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<undefined>((resolve) => (timer = setTimeout(resolve, ms, undefined)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** Rejects with a Problem when promise does not settle within ms. */
 async function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -523,8 +533,10 @@ class FakeRuntime {
     return this.drain();
   }
 
+  /** Reads the host's lines until its output ends, then ends the fake's output as a runtime does at the end of its input. */
   private async drain(): Promise<void> {
     while ((await this.lines.next()) !== null);
+    this.closeOutput();
   }
 
   async wait(ms: number): Promise<void> {
@@ -546,7 +558,7 @@ class FakeRuntime {
 
   async join(): Promise<void> {
     this.fromHost.end();
-    await Promise.race([this.settled, sleep(5000)]);
+    await before(this.settled, 5000);
   }
 }
 
@@ -628,7 +640,7 @@ class RawConnection {
   }
 
   async exitCode(ms: number): Promise<number> {
-    const code = await Promise.race([this.exited, sleep(ms).then(() => undefined)]);
+    const code = await before(this.exited, ms);
     if (code === undefined) {
       this.child.kill("SIGKILL");
       await this.exited;

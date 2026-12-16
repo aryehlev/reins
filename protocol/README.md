@@ -283,8 +283,10 @@ fails the run (section 6.5); for an `invoke` reply it fails the effect.
 A failure at step 1 or 2 is a fault of the connection, because the receiver cannot tell which request the line
 belonged to. The receiver MUST discard the line, MUST NOT act on any part of it, and SHOULD describe the problem
 on its diagnostic channel. In addition the runtime MUST fail every request it has in flight on that connection
-with `invalid_message` and close the connection; a host or worker MAY close the connection. A closed connection
-does not lose runs: their state is in the store (section 10.3).
+with `invalid_message` and close the connection; a host or worker MAY close the connection. Whether the runtime
+sends a `cancel` notification (section 7.5) for such a request before it closes the connection is not specified:
+it MAY, and a peer MUST NOT rely on receiving one. A closed connection does not lose runs: their state is in the
+store (section 10.3).
 
 ## 3. Versions and capabilities
 
@@ -1553,7 +1555,7 @@ The reply's `value` is a `PolicyDecision`:
 If the reply is an error, is invalid or does not arrive within its deadline, the decision is `deny`. A policy
 decides; it cannot widen the grants of the run.
 
-<!-- fixture: fixtures/valid/adapter/InvokeRequest/policy-query.json -->
+<!-- fixture: fixtures/valid/adapter/InvokeRequest/policy-query-hashed.json -->
 ```json
 {
   "v": 1,
@@ -1567,7 +1569,7 @@ decides; it cannot widen the grants of the run.
     "args": {
       "patch_ref": "diff_21"
     },
-    "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+    "args_hash": "sha256:41012274788a149f203b21768d52ece6d5a65936c5ffc668ba8d4ce60267094f",
     "effects": [
       "fs.write"
     ],
@@ -1825,7 +1827,8 @@ status in the reply is `running`.
 `events` returns durable events only, in `seq` order, starting after the cursor. `next` is the `seq` of the
 last returned event, or `after` when none was returned; the host passes it as `after` in the next read. With
 `wait_ms`, a read that would return no event waits up to that long for one. The runtime MAY cap `wait_ms`; a
-cap MUST NOT be lower than 30 000. `done` is true when the run is in a final state and no durable event exists
+cap MUST NOT be lower than 30 000. The runtime SHOULD answer a read of a run in a final state at once, without
+waiting, since no event can follow the last one. `done` is true when the run is in a final state and no durable event exists
 beyond `next`; a host that sees `done` can stop reading.
 
 A read is repeatable: the same `after` returns the same events, extended by whatever was appended since.
@@ -1863,7 +1866,7 @@ durable event has been delivered, the runtime sends one final notification and t
 sent, and no `end` is sent. An unknown `sub` fails with `not_found`. Subscriptions end when the connection
 closes. Subscribing to a run in a final state is allowed: the remaining events are delivered, then `end`.
 
-<!-- fixture: fixtures/valid/host/EventNotification/durable-event.json -->
+<!-- fixture: fixtures/valid/host/EventNotification/durable-event-hashed.json -->
 ```json
 {
   "v": 1,
@@ -1883,7 +1886,7 @@ closes. Subscribing to a run in a final state is allowed: the remaining events a
     "args": {
       "patch_ref": "diff_21"
     },
-    "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+    "args_hash": "sha256:41012274788a149f203b21768d52ece6d5a65936c5ffc668ba8d4ce60267094f",
     "effects": [
       "fs.write"
     ],
@@ -2033,7 +2036,7 @@ process owns the run.
 With `wait_ms` the runtime replies as soon as the status is anything but `running`, or when the wait is over,
 whichever comes first. This lets a host loop "wait, resolve what is pending, wait again" without polling.
 
-<!-- fixture: fixtures/valid/host/ResultReply/awaiting-approval.json -->
+<!-- fixture: fixtures/valid/host/ResultReply/awaiting-approval-hashed.json -->
 ```json
 {
   "v": 1,
@@ -2074,7 +2077,7 @@ whichever comes first. This lets a host loop "wait, resolve what is pending, wai
         "args": {
           "patch_ref": "diff_21"
         },
-        "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+        "args_hash": "sha256:41012274788a149f203b21768d52ece6d5a65936c5ffc668ba8d4ce60267094f",
         "effects": [
           "fs.write"
         ],
@@ -2278,7 +2281,7 @@ This is the approval request of the plan of the project, exactly as given there.
 
 And one that uses every binding member:
 
-<!-- fixture: fixtures/valid/events/ApprovalRequested/fully-bound.json -->
+<!-- fixture: fixtures/valid/events/ApprovalRequested/fully-bound-hashed.json -->
 ```json
 {
   "type": "approval.requested",
@@ -2294,7 +2297,7 @@ And one that uses every binding member:
   "args": {
     "patch_ref": "diff_21"
   },
-  "args_hash": "sha256:090772cf4068973daad3f715eb788d39fe2c02be42efd86de81f0e59198d6237",
+  "args_hash": "sha256:41012274788a149f203b21768d52ece6d5a65936c5ffc668ba8d4ce60267094f",
   "effects": [
     "fs.write"
   ],
@@ -2900,6 +2903,11 @@ scrubbed environment, a working directory confined to the workspace, a timeout a
 runtime cannot provide the required level on the machine it runs on, the operation is disabled: the action
 fails with `isolation_unavailable` and nothing runs.
 
+A tool served by a host (section 8.12) or a worker (section 13) runs in that peer's process, not in an executor
+of the runtime. The runtime applies the same check to the level such a tool declares, so a level the machine
+cannot provide disables the tool, but it does not contain the tool's execution: the declared level is the
+serving peer's own claim about how it runs its tool, and that peer is responsible for providing it.
+
 ### 10.13 Context provenance
 
 When a context builder assembles the input of a model call, the runtime records for every candidate item its
@@ -3097,6 +3105,15 @@ Every invalid fixture differs from a valid message in exactly one deliberate way
 literal examples of the project plan, byte for byte followed by one line feed, and are pinned by digest in the
 manifest: `valid/events/ApprovalRequested/plan-example.json`, `valid/controller/DecideRequest/plan-one-pass-0.json`
 and `valid/controller/DecideReply/plan-one-pass-0.json`.
+
+Where a valid fixture or an example of this document carries both `args` (an object) and `args_hash`, the
+digest is that of the RFC 8785 canonical form of `args` (section 10.4), and `tools/validate.py` checks it, so a
+binding can test its digest against the fixtures. Seven valid fixtures of revision 1.0 carry an illustrative
+digest instead, and stay as they are because a valid fixture never changes (VERSIONING.md, section 4):
+`valid/events/ApprovalRequested/fully-bound.json`, `valid/adapter/PolicyQuery/patch.json`,
+`valid/adapter/PolicyQuery/command.json`, `valid/adapter/InvokeRequest/policy-query.json`, `valid/host/EventsReply/page.json`,
+`valid/host/ResultReply/awaiting-approval.json` and `valid/host/EventNotification/durable-event.json`. Each has
+a sibling named `<name>-hashed.json` that differs from it in the digest alone.
 
 `MANIFEST.json` lets any language drive the fixtures without knowing the directory layout:
 

@@ -374,12 +374,19 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_script_journal.py` | Rust, Go and Python script controllers on the same journals, each continuing the others' state (repair, probe, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts), and the recorded exchanges of `protocol/fixtures`. |
 | `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing. |
 | `test_worker.py` | A Python worker (`tests/workers/sample_worker.py`) started by the runtime: its script controller, tool and model complete a run. The same worker driven line by line: `hello`, malformed lines on standard error, `invalid_message`, `unsupported_op`, `unsupported_version`, concurrency, `cancel`, `deadline_exceeded`, streamed deltas, `unsupported_capability`, `not_found`, a `print` kept off the protocol; exit at end of input once a thread handler honours `call.cancelled`, and after the grace with a thread that does not stop. |
+| `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
+| `test_exit.py` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to Python with a served editor and the parity worker `tests/workers/parity_worker.py`; then `coding.repair` again with a provider served by the test (part E), and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
+| `test_conformance.py` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance_runner.py`, `conformance_patterns.py`); with `REINS_CONFORMANCE_RESULTS` set it writes `python.json` for `conformance/MATRIX.md`. |
 
 ## Gaps
 
 What the protocol and the runtime lack for this binding is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md): G1 (the store is a process setting), G2 (what a
-host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request carries no deadline),
-G5 (the specification's example `args_hash`), G8 (the journal format is specified only by `core/src/script.rs`)
-and P7 (a trial workspace cannot be discarded) apply to Python as they do to Go. G7 does not: Python detects a
-script that awaits something other than its context.
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
+carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
+`core/src/script.rs`), P1 (workers cannot read or create artifacts), P7 (a trial workspace cannot be discarded)
+and P8 (no served context builders, verifiers or observers) apply to Python as they do to Go; S1 (no structured
+model call), S2 (an output cannot hold the diff) and S3 (a worker's environment is cleared) are the conventions
+above. G7 does not apply: Python detects a script that awaits something other than its context. G5 (the
+specification's example `args_hash`) was resolved in step 6: `test_json.py` checks the digest of every hashed
+fixture.

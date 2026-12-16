@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -160,3 +161,28 @@ def test_lines_up_to_16_mib_with_their_line_feed():
         _peer.encode_line({"s": fits["s"] + "a"})
     assert getattr(failure.value, "code", None) == "invalid_message"
     assert "larger content travels as an artifact" in str(failure.value)
+
+
+def _bound_arguments(value, found):
+    """Every object with an object ``args`` and a string ``args_hash`` in value."""
+    if isinstance(value, dict):
+        if isinstance(value.get("args"), dict) and isinstance(value.get("args_hash"), str):
+            found.append(value)
+        for member in value.values():
+            _bound_arguments(member, found)
+    elif isinstance(value, list):
+        for item in value:
+            _bound_arguments(item, found)
+    return found
+
+
+def test_args_hash_of_the_hashed_fixtures():
+    # protocol/README.md section 14: the fixtures <name>-hashed.json carry the real digest of their args.
+    root = Path(__file__).resolve().parents[3] / "protocol" / "fixtures" / "valid"
+    fixtures = sorted(root.rglob("*-hashed.json"))
+    assert len(fixtures) >= 7
+    for path in fixtures:
+        bound = _bound_arguments(_json.loads(path.read_bytes()), [])
+        assert bound, path
+        for item in bound:
+            assert _json.args_hash(item["args"]) == item["args_hash"], path

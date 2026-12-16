@@ -1,0 +1,150 @@
+{
+  "format": 1,
+  "language": "Node.js 22.23.5",
+  "package": "reins (bindings/typescript)",
+  "runner": "typescript",
+  "scenarios": [
+    {
+      "name": "cancel-awaiting-approval",
+      "outcome": "passed"
+    },
+    {
+      "name": "cancel-model-call",
+      "outcome": "passed"
+    },
+    {
+      "name": "cancel-tool-call",
+      "outcome": "passed"
+    },
+    {
+      "name": "host-controller-capabilities",
+      "outcome": "passed"
+    },
+    {
+      "name": "host-controller-tool-roundtrip",
+      "outcome": "passed"
+    },
+    {
+      "name": "host-handler-errors",
+      "outcome": "passed"
+    },
+    {
+      "name": "malformed-connection-faults",
+      "outcome": "passed"
+    },
+    {
+      "name": "malformed-requests",
+      "outcome": "passed"
+    },
+    {
+      "name": "payloads-large-output",
+      "outcome": "passed"
+    },
+    {
+      "name": "payloads-unicode",
+      "outcome": "passed"
+    },
+    {
+      "name": "permissions-grants",
+      "outcome": "passed"
+    },
+    {
+      "name": "permissions-host-allows",
+      "outcome": "passed"
+    },
+    {
+      "name": "permissions-host-defers",
+      "outcome": "passed"
+    },
+    {
+      "name": "permissions-host-denies-writes",
+      "outcome": "passed"
+    },
+    {
+      "name": "permissions-isolation-unavailable",
+      "outcome": "passed"
+    },
+    {
+      "name": "recovery-close-awaiting-input",
+      "outcome": "passed"
+    },
+    {
+      "name": "recovery-kill-awaiting-approval",
+      "outcome": "passed"
+    },
+    {
+      "name": "recovery-kill-during-tool",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-allow",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-deny",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-deny-reason",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-duplicate-stale",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-expired",
+      "outcome": "passed"
+    },
+    {
+      "name": "resolve-input-value",
+      "outcome": "passed"
+    },
+    {
+      "name": "results-events-cursor",
+      "outcome": "passed"
+    },
+    {
+      "name": "results-start-result",
+      "outcome": "passed"
+    },
+    {
+      "name": "results-subscribe-end",
+      "outcome": "passed"
+    },
+    {
+      "name": "signals-not-negotiated",
+      "outcome": "passed"
+    },
+    {
+      "name": "signals-step-boundary",
+      "outcome": "passed"
+    },
+    {
+      "name": "unknown-event-types",
+      "outcome": "passed"
+    },
+    {
+      "name": "version-binding-requests",
+      "outcome": "passed"
+    },
+    {
+      "name": "version-hello-out-of-range",
+      "outcome": "passed"
+    },
+    {
+      "name": "version-hello-reply",
+      "outcome": "passed"
+    },
+    {
+      "name": "version-mismatch",
+      "outcome": "passed"
+    }
+  ],
+  "transports": [
+    "pipes",
+    "attach",
+    "raw"
+  ],
+  "version": "0.1.0"
+}

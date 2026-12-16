@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 
 import {
@@ -21,6 +23,7 @@ import {
   toTree,
   utf8Length,
 } from "../src/json.ts";
+import { haveProtocol, protocolDir } from "./paths.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -197,5 +200,31 @@ describe("serde text", () => {
     // escaped by Rust too; an emoji modifier is not.
     assert.equal(rustDebug("a\u09be\uff9e\u200bx\u{1F3FB}\u00ad"), `"a\\u{9be}\\u{ff9e}\\u{200b}x\u{1F3FB}\\u{ad}"`);
     assert.equal(rustDebug("tab\there ok"), `"tab\\there ok"`);
+  });
+});
+
+describe("args_hash against the protocol's fixtures", () => {
+  // protocol/README.md section 14: the fixtures <name>-hashed.json carry the real digest of their args.
+  test("every *-hashed.json fixture", { skip: haveProtocol ? false : "protocol/ is not available" }, () => {
+    const fixtures = readdirSync(join(protocolDir, "fixtures", "valid"), { recursive: true, encoding: "utf8" })
+      .filter((name) => name.endsWith("-hashed.json"))
+      .sort();
+    assert.ok(fixtures.length >= 7, fixtures.join(", "));
+    for (const name of fixtures) {
+      const bound: { args: unknown; args_hash: string }[] = [];
+      const visit = (value: unknown): void => {
+        if (Array.isArray(value)) value.forEach(visit);
+        else if (value !== null && typeof value === "object") {
+          const members = value as Record<string, unknown>;
+          if (members["args"] !== null && typeof members["args"] === "object" && !Array.isArray(members["args"]) && typeof members["args_hash"] === "string") {
+            bound.push({ args: members["args"], args_hash: members["args_hash"] });
+          }
+          Object.values(members).forEach(visit);
+        }
+      };
+      visit(parseTree(readFileSync(join(protocolDir, "fixtures", "valid", name))));
+      assert.ok(bound.length > 0, name);
+      for (const item of bound) assert.equal(argsHash(item.args), item.args_hash, name);
+    }
   });
 });
