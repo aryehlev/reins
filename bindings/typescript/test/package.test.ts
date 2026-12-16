@@ -70,14 +70,14 @@ describe("the built package", () => {
     }
   });
 
-  test("npm pack holds dist, the README and package.json, and nothing else", () => {
+  test("npm pack holds dist, the README, the licence and package.json, and nothing else", () => {
     const output = execFileSync(npm, ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: packageDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const files = (JSON.parse(output) as { files: { path: string }[] }[])[0]!.files.map((file) => file.path);
-    for (const needed of ["README.md", "package.json", "dist/index.js", "dist/index.d.ts", "dist/worker.js", "dist/worker.d.ts", "dist/tools.js", "dist/coding.js"]) {
+    for (const needed of ["README.md", "LICENSE", "package.json", "dist/index.js", "dist/index.d.ts", "dist/worker.js", "dist/worker.d.ts", "dist/tools.js", "dist/coding.js"]) {
       assert.ok(files.includes(needed), `${needed} is not packed: ${files.join(" ")}`);
     }
     assert.deepEqual(
-      files.filter((file) => !file.startsWith("dist/") && file !== "README.md" && file !== "package.json"),
+      files.filter((file) => !file.startsWith("dist/") && file !== "README.md" && file !== "LICENSE" && file !== "package.json"),
       [],
     );
   });
