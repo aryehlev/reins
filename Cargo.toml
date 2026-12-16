@@ -56,9 +56,16 @@ all = { level = "warn", priority = -1 }
 name = "reins"
 description = "Headless SDK for building coding harnesses: build your own coding agent, in any language."
 readme = "README.md"
+# The facade is the crate at the repository root: without this list its package would also hold
+# the bindings, the conformance suite, the examples and the documentation. The member crates are
+# packaged on their own.
+include = ["/src/**", "/README.md", "/CHANGELOG.md", "/Cargo.toml"]
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The default features `models` and `tools` need Rust 1.88 (reins-models, reins-tools), the
+# feature `sqlite` 1.89 (reins-sqlite); checked with `cargo +1.88.0 check --locked` and
+# `cargo +1.89.0 check --locked --all-features` (docs/releasing.md).
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

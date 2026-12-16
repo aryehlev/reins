@@ -1,0 +1,34 @@
+{
+  "operation": "reply",
+  "description": "A decide reply for the leased decide request.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_V7kq2mX9bLr4TfK1sZ0aWc/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "run_42/0",
+      "state": {
+        "suite": "unit"
+      },
+      "action": {
+        "type": "tool",
+        "name": "ci.run",
+        "args": {
+          "suite": "unit"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {}
+  }
+}

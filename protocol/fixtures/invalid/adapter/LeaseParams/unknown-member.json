@@ -1,0 +1,4 @@
+{
+  "wait_ms": 1000,
+  "capability": "tool:ci.run"
+}

@@ -1,0 +1,22 @@
+{
+  "operation": "renew",
+  "description": "A renewal without a body.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/renew",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-length": "0"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "expires_in_ms": 30000
+    }
+  }
+}

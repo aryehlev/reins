@@ -27,13 +27,38 @@ What it checks, in order:
  9. Every fixture quoted in protocol/README.md is an exact copy of the fixture file, and
     every member table marked there lists exactly the members of its schema definition,
     in order, with the right "required" flags.
-10. Wherever a valid fixture or an example in protocol/README.md has an object `args` next to
-    an `args_hash`, the digest is the sha256 of the RFC 8785 canonical form of `args`
-    (except the seven fixtures of revision 1.0 listed in ILLUSTRATIVE_DIGESTS).
+10. Wherever a valid fixture, an HTTP fixture or an example in protocol/README.md has an object
+    `args` next to an `args_hash`, the digest is the sha256 of the RFC 8785 canonical form of
+    `args` (except the seven fixtures of revision 1.0 listed in ILLUSTRATIVE_DIGESTS).
+11. openapi.yaml is one strict JSON text (the JSON syntax of YAML 1.2), declares OpenAPI 3.1.1,
+    the 2020-12 dialect, a bearer security scheme and the current revision of VERSIONING.md, and
+    is well formed: unique operationIds, declared tags, path parameters that match the template,
+    a description for every response, only application/json and text/event-stream bodies. Every
+    `$ref` resolves: `#/components/...` within the document, `schema/<file>#/$defs/<Definition>`
+    (or a member of one) against the schema files. Definitions it refers to count as referenced.
+12. Every operation of README.md sections 11.4 and 11.6 appears exactly once (`x-reins-ops`), with
+    the method, path, query parameters, request body and success response of the tables there;
+    for a host operation, path, query and body members together are exactly the members of its
+    `<Operation>Params` definition, with the same schemas.
+13. The status table of section 11.1 gives every registry code exactly one status (the 500 row
+    spelled out in registry order); `x-reins-status` equals it; every error response of every
+    operation is an ErrorBody whose `x-reins-codes` is that status's row; every code in an
+    operation's `x-reins-errors` has a declared response, and every declared error status a code.
+14. Every HTTP fixture under fixtures/http/<operation>/ is listed in MANIFEST.json with its
+    operation, status and sha256, and matches its operation: routing (method, path, the `Accept`
+    of subscribe, `unrouted` for none), authentication (fake tokens, token_missing exactly when no
+    well-formed bearer token is sent, WWW-Authenticate by reason), the order of section 11.3 (a
+    request refused at steps 6 and 7 fails with invalid_message whose data.path and data.reason
+    name what is refused; any other failure or success comes with a valid request), the status of
+    the error code and its presence in `x-reins-errors`, response headers (Cache-Control,
+    Content-Type, Retry-After only where declared), success bodies against the operation's
+    schemas, and event streams (ids, types, order, the final event). Every operation has a fixture
+    of a success and one of a failure, and every status of the table appears in some fixture.
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
-MANIFEST.json from the files on disk (keeping existing `sha256` pins) before checking.
-`--pin PATH` adds a pin for one fixture.
+MANIFEST.json from the files on disk (keeping existing `sha256` pins of schema fixtures; the
+`sha256` of HTTP fixtures is always that of the file) before checking. `--pin PATH` adds a pin
+for one fixture.
 """
 
 from __future__ import annotations
@@ -42,7 +67,9 @@ import argparse
 import hashlib
 import json
 import re
+import string
 import sys
+import urllib.parse
 from pathlib import Path
 
 try:
@@ -50,6 +77,7 @@ try:
     from jsonschema.exceptions import SchemaError
     from referencing import Registry, Resource
     from referencing.exceptions import NoSuchResource, Unresolvable, Unretrievable
+    from referencing.jsonschema import DRAFT202012
 except ImportError as exc:  # pragma: no cover - environment problem, reported plainly
     sys.stderr.write(f"validate.py needs the 'jsonschema' package (>= 4.18): {exc}\n")
     sys.exit(2)
@@ -59,6 +87,9 @@ SCHEMA_DIR = PROTOCOL / "schema"
 FIXTURE_DIR = PROTOCOL / "fixtures"
 MANIFEST = FIXTURE_DIR / "MANIFEST.json"
 SPEC = PROTOCOL / "README.md"
+VERSIONING = PROTOCOL / "VERSIONING.md"
+OPENAPI = PROTOCOL / "openapi.yaml"
+HTTP_DIR = FIXTURE_DIR / "http"
 
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
 ID_BASE = "https://github.com/aryehlev/reins/protocol/v1/schema/"
@@ -69,6 +100,26 @@ FIXTURE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SPEC_FIXTURE = re.compile(r"<!-- fixture: (?P<path>[^ ]+) -->\n```(?:json|jsonl)\n(?P<body>.*?)\n```", re.S)
 SPEC_EXAMPLE = re.compile(r"```json\n(?P<body>.*?)\n```", re.S)
 SPEC_MEMBERS = re.compile(r"<!-- members: schema/(?P<file>[a-z]+\.schema\.json)#/\$defs/(?P<definition>\w+) -->\n(?P<table>(?:\|[^\n]*\n)+)")
+
+# The HTTP binding (README.md, section 11; openapi.yaml; fixtures/http).
+OPENAPI_VERSION = "3.1.1"
+OPENAPI_ID = ID_BASE[: -len("schema/")] + "openapi.yaml"  # so that `schema/<file>` resolves to the schemas' $id
+HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
+JSON_MEDIA_TYPE = "application/json"
+SSE_MEDIA_TYPE = "text/event-stream"
+JSON_MEDIA = re.compile(r"application/json(\s*;\s*charset=utf-8)?", re.I)
+TOKEN_HEADER = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z0-9._~+/-]+=*)")  # RFC 6750 b64token, section 11.2
+MIN_TOKEN_CHARS, MAX_TOKEN_CHARS = 32, 1024
+FAKE_TOKEN = "not-a-real-secret"
+QUERY_INTEGER = re.compile(r"0|[1-9][0-9]*")
+MAX_SAFE_INTEGER = 2**53 - 1
+MAX_BODY_BYTES = 16 * 1024 * 1024
+UNRESERVED = frozenset(string.ascii_letters + string.digits + "-._~")
+UNROUTED = "unrouted"
+UNROUTED_CODES = ("unauthorized", "unsupported_version", "unsupported_op")
+BODY_REASONS = ("content_type", "not_json", "too_large")  # data.reason of invalid_message, section 11.3
+COMMON_HTTP_CODES = ("invalid_message", "unauthorized", "internal")
+FINAL_EVENTS = ("run.completed", "run.failed", "run.cancelled")
 
 
 # Valid fixtures of revision 1.0 whose args_hash is illustrative, not the digest of their args. A valid
@@ -331,6 +382,7 @@ def write_manifest(schemas: dict[str, dict], pins: list[str]) -> None:
         "fixtures": fixtures,
         "malformed": disk_malformed(),
         "exchanges": disk_exchanges(previous.get("exchanges", {})),
+        "http": disk_http(),
     }
     MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -594,8 +646,8 @@ def args_digest(args) -> str:
 
 
 def check_digests(manifest: dict, problems: Problems) -> int:
-    """Every object with an object `args` and an `args_hash`, in a valid fixture or an example of the
-    specification, carries the digest of its arguments. Returns how many digests were checked."""
+    """Every object with an object `args` and an `args_hash`, in a valid fixture, an HTTP fixture or an example
+    of the specification, carries the digest of its arguments. Returns how many digests were checked."""
     documents: list[tuple[str, object]] = []
     for key, entry in sorted(manifest.get("fixtures", {}).items()):
         if entry.get("expected") != "valid" or key in ILLUSTRATIVE_DIGESTS:
@@ -604,6 +656,11 @@ def check_digests(manifest: dict, problems: Problems) -> int:
             documents.append((key, json.loads((PROTOCOL / key).read_text(encoding="utf-8"))))
         except (OSError, ValueError):
             continue  # reported by check_fixtures
+    for key in sorted(manifest.get("http", {})):
+        try:
+            documents.append((key, json.loads((PROTOCOL / key).read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            continue  # reported by check_http
     if SPEC.exists():
         for match in SPEC_EXAMPLE.finditer(SPEC.read_text(encoding="utf-8")):
             try:
@@ -663,6 +720,1001 @@ def check_spec_tables(schemas: dict[str, dict], problems: Problems) -> int:
     return tables
 
 
+# --------------------------------------------------------------------------- the HTTP binding
+
+
+def escape_token(token) -> str:
+    return str(token).replace("~", "~0").replace("/", "~1")
+
+
+def json_pointer(parts) -> str:
+    return "".join("/" + escape_token(part) for part in parts)
+
+
+def resolve_pointer(document, pointer: str):
+    """The value at a JSON Pointer (RFC 6901). Raises KeyError when there is none."""
+    if pointer == "":
+        return document
+    if not pointer.startswith("/"):
+        raise KeyError(pointer)
+    node = document
+    for token in pointer[1:].split("/"):
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict) and token in node:
+            node = node[token]
+        elif isinstance(node, list) and re.fullmatch(r"0|[1-9][0-9]*", token) and int(token) < len(node):
+            node = node[int(token)]
+        else:
+            raise KeyError(pointer)
+    return node
+
+
+def related(a: str, b: str) -> bool:
+    """True when one JSON Pointer is the other or lies inside it."""
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/") or a == "" or b == ""
+
+
+def markdown_cells(line: str) -> list[str]:
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+
+
+def markdown_tables(text: str):
+    """Yield (header cells, rows of cells) for every pipe table in a piece of Markdown."""
+    lines = text.split("\n")
+    index = 0
+    while index < len(lines):
+        if lines[index].startswith("|") and index + 1 < len(lines) and re.fullmatch(r"\|[-| :]+\|", lines[index + 1]):
+            header, rows = markdown_cells(lines[index]), []
+            index += 2
+            while index < len(lines) and lines[index].startswith("|"):
+                rows.append(markdown_cells(lines[index]))
+                index += 1
+            yield header, rows
+        else:
+            index += 1
+
+
+def spec_section(text: str, number: str) -> str:
+    """The text of the section `### <number> ...` of the specification, up to the next heading."""
+    match = re.search(rf"^### {re.escape(number)} .*$", text, re.M)
+    if not match:
+        return ""
+    end = re.search(r"^#{2,3} ", text[match.end():], re.M)
+    return text[match.start(): match.end() + end.start()] if end else text[match.start():]
+
+
+def current_revision() -> str:
+    """The protocol revision that VERSIONING.md names as current."""
+    if not VERSIONING.exists():
+        return ""
+    match = re.search(r"^\| Protocol revision \|[^|]*\| `([0-9]+\.[0-9]+)` \|", VERSIONING.read_text(encoding="utf-8"), re.M)
+    return match.group(1) if match else ""
+
+
+def decode_segment(segment: str):
+    """Percent-decode one path segment exactly once; None when it is not percent-encoded UTF-8."""
+    out = bytearray()
+    index = 0
+    while index < len(segment):
+        if segment[index] == "%":
+            digits = segment[index + 1:index + 3]
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}", digits):
+                return None
+            out.append(int(digits, 16))
+            index += 3
+        else:
+            out += segment[index].encode("utf-8")
+            index += 1
+    try:
+        return out.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def encode_segment(value: str) -> str:
+    """The percent-encoding a client sends (section 11.3): every byte outside the unreserved set, as %XX."""
+    return "".join(char if char in UNRESERVED else "".join(f"%{byte:02X}" for byte in char.encode("utf-8")) for char in value)
+
+
+def error_pointers(error) -> list[str]:
+    """JSON Pointers to the members a schema error is about (the missing or unexpected member itself)."""
+    base = json_pointer(error.absolute_path)
+    instance = error.instance
+    if error.validator == "required" and isinstance(instance, dict):
+        return [f"{base}/{escape_token(name)}" for name in error.validator_value if name not in instance] or [base]
+    if error.validator == "additionalProperties" and isinstance(instance, dict) and isinstance(error.schema, dict):
+        known = set(error.schema.get("properties", {}))
+        patterns = list(error.schema.get("patternProperties", {}))
+        extra = [name for name in instance if name not in known and not any(re.search(p, name) for p in patterns)]
+        return [f"{base}/{escape_token(name)}" for name in extra] or [base]
+    return [base]
+
+
+def spec_status_table(text: str, registry_codes: list[str], problems: Problems) -> dict[int, list[str]]:
+    """The status table of section 11.1, with the 500 row spelled out. Every registry code has one status."""
+    section = spec_section(text, "11.1")
+    rows = next((rows for header, rows in markdown_tables(section) if header == ["HTTP status", "Codes"]), None)
+    if rows is None:
+        problems.add("README.md", "section 11.1 has no table | HTTP status | Codes |")
+        return {}
+    table: dict[int, list[str]] = {}
+    for cells in rows:
+        if len(cells) != 2 or not cells[0].isdigit():
+            problems.add("README.md", f"status table of section 11.1: malformed row {cells}")
+            continue
+        codes = re.findall(r"`([a-z_]+)`", cells[1])
+        if cells[1] == "every other code":
+            spelled = re.search(r'"Every other code" is, in the order of section 4\.2: (.*?)\. Every code', section, re.S)
+            if not spelled:
+                problems.add("README.md", "section 11.1 does not spell out the codes of \"every other code\"")
+            codes = re.findall(r"`([a-z_]+)`", spelled.group(1)) if spelled else []
+            rest = [code for code in registry_codes if all(code not in listed for listed in table.values())]
+            if codes != rest:
+                problems.add("README.md", f"section 11.1: \"every other code\" must be, in registry order, {rest}")
+        table[int(cells[0])] = codes
+    seen: dict[str, int] = {}
+    for status, codes in table.items():
+        for code in codes:
+            if code not in registry_codes:
+                problems.add("README.md", f"status table of section 11.1 names {code}, which is not in the registry")
+            elif code in seen:
+                problems.add("README.md", f"status table of section 11.1 gives {code} two statuses ({seen[code]} and {status})")
+            seen[code] = status
+    for code in registry_codes:
+        if code not in seen:
+            problems.add("README.md", f"status table of section 11.1 gives the registry code {code} no status")
+    return table
+
+
+def spec_unauthorized(text: str, problems: Problems) -> dict[str, str]:
+    """`data.reason` of `unauthorized` -> the WWW-Authenticate header that goes with it (section 11.2)."""
+    section = spec_section(text, "11.2")
+    rows = next((rows for header, rows in markdown_tables(section) if header and header[0] == "`data.reason`"), None)
+    if rows is None:
+        problems.add("README.md", "section 11.2 has no table of `unauthorized` reasons")
+        return {}
+    headers = {}
+    for cells in rows:
+        reason, error = cells[0].strip("`"), cells[-1].strip("`")
+        headers[reason] = 'Bearer realm="reins"' + ("" if error == "none" else f', error="{error}"')
+    return headers
+
+
+def spec_operations(text: str, problems: Problems) -> dict[str, dict]:
+    """The operations of section 11.4 and the steps of section 11.6, with their tables of requests and bodies."""
+    found: dict[str, dict] = {}
+    for number, role, first in (("11.4", "host", "Operation"), ("11.6", "worker", "Step")):
+        tables = list(markdown_tables(spec_section(text, number)))
+        routes = next((rows for header, rows in tables if header[:2] == [first, "Request"]), None)
+        bodies = next((rows for header, rows in tables if header[:2] == [first, "Request body"]), None)
+        if routes is None or bodies is None:
+            problems.add("README.md", f"section {number} needs a table | {first} | Request | and a table | {first} | Request body | ... |")
+            continue
+        previous = None
+        for cells in routes:
+            name = cells[0].strip("`")
+            route = re.fullmatch(r"`(GET|POST|PUT|PATCH|DELETE) ([^`?]+)(?:\?([^`]*))?`", cells[1])
+            if route:
+                query = [part.split("=", 1)[0] for part in (route.group(3) or "").split("&") if part]
+                spec = {"method": route.group(1), "path": route.group(2), "query": query}
+            elif previous and cells[1].startswith(f"the same `{previous['method']}`"):
+                spec = {"method": previous["method"], "path": previous["path"], "query": None}
+            else:
+                problems.add("README.md", f"section {number}: cannot read the request of {name}: {cells[1]}")
+                continue
+            if name in found:
+                problems.add("README.md", f"section {number}: {name} is listed twice")
+            spec.update(role=role, stream_request="text/event-stream" in cells[1])
+            found[name] = previous = spec
+        described = set()
+        for cells in bodies:
+            name = cells[0].strip("`")
+            if name not in found or len(cells) < 3:
+                problems.add("README.md", f"section {number}: the table of bodies names {name}, which has no request")
+                continue
+            described.add(name)
+            request, response = cells[1], cells[2]
+            quoted = re.findall(r"`([^`]+)`", request)
+            spec = found[name]
+            spec["body"] = [item for item in quoted if re.fullmatch(r"[A-Z][A-Za-z]*", item)]
+            spec["body_optional"] = "none" in request
+            listed_query = [item for item in quoted if re.fullmatch(r"[a-z_]+", item)]
+            if spec["query"] is None:
+                spec["query"] = listed_query
+            elif listed_query and listed_query != spec["query"]:
+                problems.add("README.md", f"section {number}: the query parameters of {name} differ between its two tables")
+            spec["result"] = [item for item in re.findall(r"`([^`]+)`", response) if re.fullmatch(r"[A-Z][A-Za-z]*", item)]
+            spec["stream"] = "event stream" in response
+            spec["no_content"] = "204" in response
+        for name, spec in found.items():
+            if spec["role"] == role and name not in described:
+                problems.add("README.md", f"section {number}: the table of bodies has no row for {name}")
+    return found
+
+
+class HttpBinding:
+    """openapi.yaml, read once, with what the checks of the HTTP fixtures need from it and from section 11."""
+
+    def __init__(self, document: dict, registry: Registry):
+        self.document = document
+        resource = Resource.from_contents(document, default_specification=DRAFT202012)
+        self.registry = registry.with_resource(OPENAPI_ID, resource)
+        self.operations: dict[tuple[str, str], str] = {}  # (METHOD, path template) -> JSON Pointer of the operation
+        self.carried: dict[str, tuple[str, str]] = {}  # operation of section 11 -> (METHOD, path template)
+        self.validators: dict[str, Draft202012Validator] = {}
+
+    def node(self, pointer: str):
+        try:
+            return resolve_pointer(self.document, pointer)
+        except KeyError:
+            return None
+
+    def follow(self, pointer: str) -> str:
+        """The pointer of what `pointer` names once Reference Objects (`$ref` to `#/...`) are followed."""
+        for _ in range(8):
+            node = self.node(pointer)
+            if isinstance(node, dict) and isinstance(node.get("$ref"), str) and node["$ref"].startswith("#/"):
+                pointer = node["$ref"][1:]
+            else:
+                break
+        return pointer
+
+    def validator(self, pointer: str) -> Draft202012Validator:
+        """A validator for the schema object at `pointer` in openapi.yaml, whose relative `$ref`s reach schema/."""
+        if pointer not in self.validators:
+            fragment = urllib.parse.quote(pointer, safe="/~$")
+            self.validators[pointer] = Draft202012Validator({"$ref": f"{OPENAPI_ID}#{fragment}"}, registry=self.registry)
+        return self.validators[pointer]
+
+    def parameters(self, operation: str) -> list[tuple[str, dict]]:
+        """(pointer, parameter object) for every parameter of an operation."""
+        found = []
+        for index, _ in enumerate(self.node(f"{operation}/parameters") or []):
+            pointer = self.follow(f"{operation}/parameters/{index}")
+            parameter = self.node(pointer)
+            if isinstance(parameter, dict):
+                found.append((pointer, parameter))
+        return found
+
+    def media(self, pointer: str, media_type: str) -> str:
+        return f"{self.follow(pointer)}/content/{escape_token(media_type)}"
+
+    def route(self, method: str, path: str):
+        """(operation pointer, raw path parameters) of the operation that a method and path name, or (None, {})."""
+        segments = path.split("/")
+        for (template_method, template), pointer in self.operations.items():
+            parts = template.split("/")
+            if template_method != method or len(parts) != len(segments):
+                continue
+            values = {}
+            for part, segment in zip(parts, segments):
+                if part.startswith("{") and part.endswith("}") and segment:
+                    values[part[1:-1]] = segment
+                elif part != segment:
+                    break
+            else:
+                return pointer, values
+        return None, {}
+
+
+def schema_refs(schema) -> list[str]:
+    """Names of the definitions a body schema of openapi.yaml refers to: one `$ref`, or a `oneOf` of them."""
+    if not isinstance(schema, dict):
+        return []
+    members = schema.get("oneOf", [schema])
+    return [member["$ref"].rsplit("/", 1)[-1] for member in members if isinstance(member, dict) and isinstance(member.get("$ref"), str)]
+
+
+def terminal_schema(schemas: dict[str, dict], file_name: str, schema, depth: int = 0):
+    """Follow `$ref`s from a schema of `file_name` to the schema that says something itself."""
+    if not isinstance(schema, dict) or not isinstance(schema.get("$ref"), str) or depth > 8:
+        return schema
+    file_part, _, fragment = schema["$ref"].partition("#")
+    if file_part.startswith("schema/"):
+        file_part = file_part[len("schema/"):]
+    file_name = file_part or file_name
+    try:
+        target = resolve_pointer(schemas.get(file_name, {}), fragment)
+    except KeyError:
+        return None
+    return terminal_schema(schemas, file_name, target, depth + 1)
+
+
+def same_schema(a, b) -> bool:
+    """Whether two schemas say the same, descriptions aside."""
+    def bare(node):
+        if isinstance(node, dict):
+            return {key: bare(value) for key, value in node.items() if key not in ("description", "$comment")}
+        if isinstance(node, list):
+            return [bare(value) for value in node]
+        return node
+    return bare(a) == bare(b)
+
+
+def find_definition(schemas: dict[str, dict], name: str):
+    """(file name, definition) of the definition called `name` in any schema file."""
+    for file_name in sorted(schemas):
+        if name in schemas[file_name]["$defs"]:
+            return file_name, schemas[file_name]["$defs"][name]
+    return None, None
+
+
+def load_openapi(schemas: dict[str, dict], registry: Registry, problems: Problems):
+    """Parse openapi.yaml and check its structure and its references. Returns (binding, referenced definitions)."""
+    where = rel(OPENAPI)
+    if not OPENAPI.exists():
+        problems.add(where, "is missing")
+        return None, set()
+    try:
+        document = strict_loads(OPENAPI.read_bytes())
+    except StrictJsonError as exc:
+        problems.add(where, f"must be written in the JSON syntax of YAML, as one strict JSON text: {exc}")
+        return None, set()
+    if not isinstance(document, dict):
+        problems.add(where, "is not an object")
+        return None, set()
+    binding = HttpBinding(document, registry)
+
+    if document.get("openapi") != OPENAPI_VERSION:
+        problems.add(where, f"openapi must be {OPENAPI_VERSION!r}")
+    info = document.get("info")
+    if not isinstance(info, dict) or not isinstance(info.get("title"), str) or not isinstance(info.get("version"), str):
+        problems.add(where, "info needs a title and a version")
+    elif info["version"] != current_revision():
+        problems.add(where, f"info.version {info['version']!r} is not the current revision of VERSIONING.md ({current_revision()!r})")
+    if document.get("jsonSchemaDialect") != DIALECT:
+        problems.add(where, f"jsonSchemaDialect must be {DIALECT}")
+    components = document.get("components") if isinstance(document.get("components"), dict) else {}
+    schemes = components.get("securitySchemes", {})
+    if not any(isinstance(s, dict) and (s.get("type"), str(s.get("scheme")).lower()) == ("http", "bearer") for s in schemes.values()):
+        problems.add(where, "needs a security scheme of type http with scheme bearer")
+    security = document.get("security")
+    if not security or any(name not in schemes for requirement in security for name in requirement):
+        problems.add(where, "security must require the declared bearer scheme")
+    tags = {tag.get("name") for tag in document.get("tags", []) if isinstance(tag, dict)}
+
+    referenced: set[tuple[str, str]] = set()
+    for pointer, node in walk(document):
+        target = node.get("$ref")
+        if not isinstance(target, str):
+            continue
+        in_schema = re.search(r"/(schema|x-reins-event-data)(/|$)", pointer)
+        if not in_schema and set(node) - {"$ref", "summary", "description"}:
+            problems.add(where, f"{pointer}: a Reference Object has only $ref, summary and description")
+        file_part, _, fragment = target.partition("#")
+        if file_part == "":
+            if not fragment.startswith("/components/") or binding.node(fragment) is None:
+                problems.add(where, f"{pointer}/$ref does not resolve to a component: {target}")
+            continue
+        file_name = file_part[len("schema/"):] if file_part.startswith("schema/") else None
+        if file_name not in schemas:
+            problems.add(where, f"{pointer}/$ref must name a schema file of schema/: {target}")
+            continue
+        try:
+            resolve_pointer(schemas[file_name], fragment)
+        except KeyError:
+            problems.add(where, f"{pointer}/$ref does not resolve: {target}")
+            continue
+        match = re.fullmatch(r"/\$defs/([^/]+)(/properties/[^/]+)?", fragment)
+        if not match:
+            problems.add(where, f"{pointer}/$ref must point at a definition or a member of one: {target}")
+            continue
+        referenced.add((file_name, match.group(1)))
+    # A reference that names a schema resolves for a validator too (the registry decides, not this script).
+    for pointer, node in walk(document):
+        if isinstance(node.get("$ref"), str) and not node["$ref"].startswith("#") and re.search(r"/(schema|x-reins-event-data)(/|$)", pointer):
+            try:
+                binding.registry.resolver(base_uri=OPENAPI_ID).lookup(node["$ref"])
+            except (Unresolvable, NoSuchResource, Unretrievable) as exc:
+                problems.add(where, f"{pointer}/$ref does not resolve for a validator: {node['$ref']} ({exc.__class__.__name__})")
+
+    operation_ids: set[str] = set()
+    paths = document.get("paths")
+    if not isinstance(paths, dict) or not paths:
+        problems.add(where, "has no paths")
+        return binding, referenced
+    for path, item in paths.items():
+        if not re.fullmatch(r"/v1(/([a-z]+|\{[a-z]+\}))+", path):
+            problems.add(where, f"path {path} must start with /v1 and consist of literal or {{parameter}} segments")
+        template_names = re.findall(r"\{([^}]+)\}", path)
+        for method, operation in item.items():
+            label = f"{method.upper()} {path}"
+            if method not in HTTP_METHODS or not isinstance(operation, dict):
+                problems.add(where, f"{path}: {method} is not an operation")
+                continue
+            pointer = f"/paths/{escape_token(path)}/{method}"
+            binding.operations[(method.upper(), path)] = pointer
+            name = operation.get("x-reins-operation")
+            if operation.get("operationId") != name or not isinstance(name, str):
+                problems.add(where, f"{label}: operationId must equal x-reins-operation")
+            if operation.get("operationId") in operation_ids:
+                problems.add(where, f"{label}: operationId {operation.get('operationId')} is used twice")
+            operation_ids.add(operation.get("operationId"))
+            carried = operation.get("x-reins-ops", [name])
+            if name not in carried:
+                problems.add(where, f"{label}: x-reins-ops must include x-reins-operation")
+            for op in carried:
+                if op in binding.carried:
+                    problems.add(where, f"operation {op} appears twice ({' '.join(binding.carried[op])} and {label})")
+                binding.carried[op] = (method.upper(), path)
+            if not isinstance(operation.get("summary"), str) or not operation.get("tags") or not set(operation["tags"]) <= tags:
+                problems.add(where, f"{label}: needs a summary and tags declared at the top level")
+            seen = set()
+            for parameter_pointer, parameter in binding.parameters(pointer):
+                key = (parameter.get("name"), parameter.get("in"))
+                if key in seen:
+                    problems.add(where, f"{label}: parameter {key[0]} ({key[1]}) is declared twice")
+                seen.add(key)
+                if key[1] not in ("path", "query", "header") or not isinstance(parameter.get("schema"), dict):
+                    problems.add(where, f"{label}: parameter {key[0]} needs `in` path, query or header and a schema")
+                if key[1] == "path" and parameter.get("required") is not True:
+                    problems.add(where, f"{label}: path parameter {key[0]} must be required")
+            declared_path = sorted(name for name, location in seen if location == "path")
+            if declared_path != sorted(template_names):
+                problems.add(where, f"{label}: path parameters {declared_path} differ from the template {sorted(template_names)}")
+            body = operation.get("requestBody")
+            if body is not None:
+                content = binding.node(binding.follow(f"{pointer}/requestBody") + "/content")
+                if not isinstance(content, dict) or set(content) != {JSON_MEDIA_TYPE} or "schema" not in content[JSON_MEDIA_TYPE]:
+                    problems.add(where, f"{label}: a request body is application/json with a schema")
+                if method == "get":
+                    problems.add(where, f"{label}: a GET has no body")
+            responses = operation.get("responses")
+            if not isinstance(responses, dict) or not responses:
+                problems.add(where, f"{label}: has no responses")
+                continue
+            for status in responses:
+                response = binding.node(binding.follow(f"{pointer}/responses/{status}"))
+                if not re.fullmatch(r"[1-5][0-9][0-9]", status) or not isinstance(response, dict):
+                    problems.add(where, f"{label}: response {status} is not a status with a Response Object")
+                    continue
+                if not isinstance(response.get("description"), str):
+                    problems.add(where, f"{label}: response {status} needs a description")
+                media = set(response.get("content", {}))
+                if status.startswith("2") and status not in ("200", "204"):
+                    problems.add(where, f"{label}: a successful operation answers 200 or 204 (section 11.1)")
+                if (status == "204") == bool(media) or not media <= {JSON_MEDIA_TYPE, SSE_MEDIA_TYPE}:
+                    problems.add(where, f"{label}: response {status} has content {sorted(media)}; 204 has none, every other status application/json")
+    return binding, referenced
+
+
+def check_operation_coverage(binding: HttpBinding, spec_ops: dict[str, dict], schemas: dict[str, dict], problems: Problems) -> None:
+    """Every operation of section 11 appears exactly once, with the method, path, parameters and bodies of section 11."""
+    where = rel(OPENAPI)
+    for name in sorted(set(spec_ops) - set(binding.carried)):
+        problems.add(where, f"operation {name} of section 11 is missing")
+    for name in sorted(set(binding.carried) - set(spec_ops)):
+        problems.add(where, f"{name} is not an operation of section 11")
+    query_by_operation: dict[str, set[str]] = {}
+    for name, spec in spec_ops.items():
+        if name not in binding.carried:
+            continue
+        method, path = binding.carried[name]
+        label = f"operation {name}"
+        if (spec["method"], spec["path"]) != (method, path):
+            problems.add(where, f"{label} is {method} {path}, but section 11 says {spec['method']} {spec['path']}")
+            continue
+        pointer = binding.operations[(method, path)]
+        operation = binding.node(pointer)
+        if operation.get("tags") != [spec["role"]]:
+            problems.add(where, f"{label}: tags must be [{spec['role']!r}]")
+        parameters = {(p.get("name"), p.get("in")): (ptr, p) for ptr, p in binding.parameters(pointer)}
+        query = {n for n, location in parameters if location == "query"}
+        query_by_operation.setdefault(pointer, set()).update(spec["query"])
+        if not set(spec["query"]) <= query:
+            problems.add(where, f"{label}: section 11 allows the query parameters {spec['query']}, openapi.yaml declares {sorted(query)}")
+        if spec["stream_request"] != ("subscribe" == name):
+            problems.add("README.md", f"section 11.4: only subscribe asks for text/event-stream ({name})")
+
+        # Bodies, as the tables of bodies of sections 11.4 and 11.6 list them.
+        body_pointer = binding.follow(f"{pointer}/requestBody")
+        body = operation.get("requestBody") and binding.node(body_pointer)
+        if spec["body"]:
+            refs = schema_refs(binding.node(f"{body_pointer}/content/{escape_token(JSON_MEDIA_TYPE)}/schema")) if body else []
+            if refs != spec["body"]:
+                problems.add(where, f"{label}: the request body is {refs}, section 11 says {spec['body']}")
+            elif bool(body.get("required")) == spec["body_optional"]:
+                problems.add(where, f"{label}: requestBody.required must be {not spec['body_optional']}")
+        elif body:
+            problems.add(where, f"{label}: section 11 gives it no request body")
+        responses = operation.get("responses", {})
+        ok = binding.node(binding.follow(f"{pointer}/responses/200")) or {}
+        content = ok.get("content", {})
+        if spec["result"] and schema_refs(content.get(JSON_MEDIA_TYPE, {}).get("schema")) != spec["result"]:
+            problems.add(where, f"{label}: the 200 response must be {spec['result']}")
+        if spec["stream"] and SSE_MEDIA_TYPE not in content:
+            problems.add(where, f"{label}: the 200 response must offer {SSE_MEDIA_TYPE}")
+        if spec["no_content"] != ("204" in responses):
+            problems.add(where, f"{label}: a 204 response is {'required' if spec['no_content'] else 'not allowed'} by section 11")
+
+        # A host operation's params are its path, query and body members together (section 11.3, step 7).
+        if spec["role"] != "host":
+            continue
+        params = schemas["host.schema.json"]["$defs"].get(name[0].upper() + name[1:] + "Params")
+        if not isinstance(params, dict) or not isinstance(params.get("properties"), dict):
+            problems.add("schema/host.schema.json", f"{label} has no params definition")
+            continue
+        members = params["properties"]
+        in_path = re.findall(r"\{([^}]+)\}", path)
+        rest = [member for member in members if member not in in_path]
+        if not set(in_path) <= set(members):
+            problems.add(where, f"{label}: path parameters {in_path} are not members of its params")
+        for member in in_path:
+            ptr, parameter = parameters.get((member, "path"), (None, {}))
+            if member in members and not same_schema(terminal_schema(schemas, "", parameter.get("schema")), terminal_schema(schemas, "host.schema.json", members[member])):
+                problems.add(where, f"{label}: the schema of path parameter {member} differs from its params member")
+        if method == "GET":
+            if set(spec["query"]) != set(rest):
+                problems.add(where, f"{label}: query parameters {spec['query']} differ from the params members {rest}")
+            for member in spec["query"]:
+                ptr, parameter = parameters.get((member, "query"), (None, {}))
+                if member in members and not same_schema(terminal_schema(schemas, "", parameter.get("schema")), terminal_schema(schemas, "host.schema.json", members[member])):
+                    problems.add(where, f"{label}: the schema of query parameter {member} differs from its params member")
+        elif len(spec["body"]) == 1:
+            file_name, definition = find_definition(schemas, spec["body"][0])
+            if not isinstance(definition, dict) or not isinstance(definition.get("properties"), dict):
+                problems.add(where, f"{label}: the body {spec['body'][0]} is not an object definition")
+                continue
+            if list(definition["properties"]) != rest:
+                problems.add(where, f"{label}: the members of {spec['body'][0]} {list(definition['properties'])} differ from its params without the path {rest}")
+            elif sorted(definition.get("required", [])) != sorted(set(params.get("required", [])) - set(in_path)):
+                problems.add(where, f"{label}: {spec['body'][0]} requires other members than its params")
+            else:
+                for member in rest:
+                    if not same_schema(terminal_schema(schemas, file_name, definition["properties"][member]), terminal_schema(schemas, "host.schema.json", members[member])):
+                        problems.add(where, f"{label}: member {member} of {spec['body'][0]} differs from its params member")
+    for pointer, names in query_by_operation.items():
+        declared = {p.get("name") for _, p in binding.parameters(pointer) if p.get("in") == "query"}
+        if declared != names:
+            problems.add(where, f"{pointer}: declares the query parameters {sorted(declared)}, section 11 allows {sorted(names)}")
+
+
+def check_statuses(binding: HttpBinding, table: dict[int, list[str]], registry_codes: list[str], problems: Problems) -> dict[str, int]:
+    """x-reins-status is the table of section 11.1; every response and every operation's codes agree with it."""
+    where = rel(OPENAPI)
+    status_of = {code: status for status, codes in table.items() for code in codes}
+    declared = binding.document.get("x-reins-status")
+    if declared != {str(status): codes for status, codes in table.items()}:
+        problems.add(where, "x-reins-status differs from the status table of section 11.1")
+    for (method, path), pointer in binding.operations.items():
+        label = f"{method} {path}"
+        operation = binding.node(pointer)
+        errors = operation.get("x-reins-errors")
+        if not isinstance(errors, list) or len(set(errors)) != len(errors or []):
+            problems.add(where, f"{label}: x-reins-errors must be a list of distinct codes")
+            continue
+        for code in COMMON_HTTP_CODES:
+            if code not in errors:
+                problems.add(where, f"{label}: every operation can fail with {code} (section 11.3)")
+        statuses = {int(status) for status in operation.get("responses", {}) if not status.startswith("2")}
+        for code in errors:
+            if code not in registry_codes:
+                problems.add(where, f"{label}: x-reins-errors names {code}, which is not in the registry")
+            elif status_of.get(code) not in statuses:
+                problems.add(where, f"{label}: can fail with {code} but declares no {status_of.get(code)} response")
+        for status in sorted(statuses):
+            if not any(status_of.get(code) == status for code in errors):
+                problems.add(where, f"{label}: declares a {status} response but no code of it in x-reins-errors")
+            response = binding.node(binding.follow(f"{pointer}/responses/{status}")) or {}
+            if response.get("x-reins-codes") != table.get(status):
+                problems.add(where, f"{label}: the x-reins-codes of its {status} response differ from the status table")
+            schema = response.get("content", {}).get(JSON_MEDIA_TYPE, {}).get("schema")
+            if schema_refs(schema) != ["ErrorBody"]:
+                problems.add(where, f"{label}: the body of its {status} response must be ErrorBody")
+    return status_of
+
+
+def disk_http() -> dict[str, dict]:
+    """Manifest entries of the HTTP fixtures on disk: {operation, status, sha256}."""
+    entries: dict[str, dict] = {}
+    if not HTTP_DIR.exists():
+        return entries
+    for path in sorted(HTTP_DIR.rglob("*.json")):
+        raw = path.read_bytes()
+        entry = {"operation": None, "status": None, "sha256": hashlib.sha256(raw).hexdigest()}
+        try:
+            document = strict_loads(raw)
+            entry["operation"] = document.get("operation")
+            entry["status"] = document.get("response", {}).get("status")
+        except (StrictJsonError, AttributeError):
+            pass
+        entries[rel(path)] = entry
+    return entries
+
+
+class HttpContext:
+    """What the check of one HTTP fixture needs."""
+
+    def __init__(self, binding, spec_ops, status_of, unauthorized, registry, schemas):
+        self.binding = binding
+        self.spec_ops = spec_ops
+        self.status_of = status_of
+        self.unauthorized = unauthorized
+        self.registry = registry
+        self.schemas = schemas
+        self.error_body = validator_for(registry, "schema/common.schema.json", "ErrorBody")
+        self.params: dict[str, Draft202012Validator] = {}
+
+    def params_validator(self, name: str):
+        definition = name[0].upper() + name[1:] + "Params"
+        if definition not in self.schemas["host.schema.json"]["$defs"]:
+            return None
+        if definition not in self.params:
+            self.params[definition] = validator_for(self.registry, "schema/host.schema.json", definition)
+        return self.params[definition]
+
+
+def check_http_shape(key: str, document, problems: Problems) -> bool:
+    """The members of an HTTP fixture (README.md, section 14). Returns whether the rest can be checked."""
+    if not isinstance(document, dict) or set(document) != {"operation", "description", "request", "response"}:
+        problems.add(key, "must have exactly the members operation, description, request and response")
+        return False
+    good = True
+    if not isinstance(document["description"], str) or not document["description"].strip() or "\n" in document["description"]:
+        problems.add(key, "description must be one non-empty line")
+    request, response = document["request"], document["response"]
+    if not isinstance(request, dict) or not {"method", "target", "headers"} <= set(request) or set(request) - {"method", "target", "headers", "body", "raw", "omitted"}:
+        problems.add(key, "request must have method, target and headers, and may have one of body, raw and omitted")
+        return False
+    if len(set(request) & {"body", "raw", "omitted"}) > 1:
+        problems.add(key, "request may have at most one of body, raw and omitted")
+        good = False
+    if not isinstance(request["method"], str) or not re.fullmatch(r"[A-Z]+", request["method"]):
+        problems.add(key, "request method must be an upper-case token")
+        good = False
+    if not isinstance(request["target"], str) or not re.fullmatch(r"/[!-~]*", request["target"]) or "#" in request["target"]:
+        problems.add(key, "request target must be an origin-form path and query")
+        good = False
+    for member in ("raw", "omitted"):
+        if member in request and not isinstance(request[member], str):
+            problems.add(key, f"request {member} must be a string")
+            good = False
+    if not isinstance(response, dict) or not {"status", "headers"} <= set(response) or set(response) - {"status", "headers", "body", "stream"}:
+        problems.add(key, "response must have status and headers, and may have body or stream")
+        return False
+    if not isinstance(response["status"], int) or isinstance(response["status"], bool):
+        problems.add(key, "response status must be an integer")
+        good = False
+    for part, headers in (("request", request["headers"]), ("response", response["headers"])):
+        if not isinstance(headers, dict) or not all(isinstance(v, str) and re.fullmatch(r"[a-z0-9-]+", k) for k, v in headers.items()):
+            problems.add(key, f"{part} headers must map lower-case names to strings")
+            good = False
+    return good
+
+
+def request_refusals(context: HttpContext, key: str, name: str, operation: str, raw_params: dict, query_text: str,
+                     request: dict, problems: Problems) -> list[tuple[str, object, str]]:
+    """Why a server refuses a routed, authenticated request at steps 6 and 7 of section 11.3:
+    (JSON Pointer into the params, `data.reason`, explanation). Empty when the request is valid."""
+    binding = context.binding
+    refusals: list[tuple[str, object, str]] = []
+    headers = request["headers"]
+    params: dict = {}
+    parameters = {(p.get("name"), p.get("in")): ptr for ptr, p in binding.parameters(operation)}
+    for member, segment in raw_params.items():
+        value = decode_segment(segment)
+        if value is None:
+            refusals.append((f"/{member}", None, f"path parameter {member} is not percent-encoded UTF-8"))
+            continue
+        pointer = parameters.get((member, "path"))
+        for error in binding.validator(f"{pointer}/schema").iter_errors(value) if pointer else []:
+            refusals.append((f"/{member}", None, f"path parameter {member}: {describe(error)}"))
+        params[member] = value
+    allowed = set(context.spec_ops[name]["query"])
+    seen = set()
+    for part in query_text.split("&") if query_text else []:
+        member, _, value = part.partition("=")
+        pointer = f"/{escape_token(member)}"
+        if member not in allowed:
+            refusals.append((pointer, None, f"query parameter {member!r} is not allowed for {name}"))
+        elif member in seen:
+            refusals.append((pointer, None, f"query parameter {member} is repeated"))
+        elif not QUERY_INTEGER.fullmatch(value) or int(value) > MAX_SAFE_INTEGER:
+            refusals.append((pointer, None, f"query parameter {member} is not a decimal integer"))
+        else:
+            params[member] = int(value)
+        seen.add(member)
+    if name == "subscribe" and "last-event-id" in headers:
+        value = headers["last-event-id"]
+        if not QUERY_INTEGER.fullmatch(value) or int(value) > MAX_SAFE_INTEGER:
+            refusals.append(("/after", None, "Last-Event-ID is not a decimal integer"))
+        else:
+            params["after"] = int(value)
+
+    method = request["method"]
+    has_body = bool(set(request) & {"body", "raw", "omitted"})
+    content_type = headers.get("content-type")
+    body = None
+    if method == "GET":
+        if has_body:
+            refusals.append(("", None, "a GET has no body"))
+    elif "omitted" in request:
+        length = headers.get("content-length", "")
+        if not length.isdigit() or int(length) <= MAX_BODY_BYTES:
+            problems.add(key, f"`omitted` stands for a body larger than {MAX_BODY_BYTES} bytes, whose size content-length states")
+        refusals.append(("", "too_large", "the body is larger than the limit"))
+    elif has_body and (content_type is None or not JSON_MEDIA.fullmatch(content_type)):
+        refusals.append(("", "content_type", f"the media type {content_type!r} is not application/json"))
+    elif "raw" in request:
+        try:
+            parsed = strict_loads(request["raw"].encode("utf-8"))
+        except StrictJsonError:
+            parsed = None
+        if isinstance(parsed, dict):
+            problems.add(key, "`raw` is for a body that is not a JSON object; this one belongs in `body`")
+        refusals.append(("", "not_json", "the body is not a JSON object"))
+    else:
+        body = request.get("body", {})
+        if not isinstance(body, dict):
+            refusals.append(("", "not_json", "the body is not a JSON object"))
+            body = None
+    if body is not None:
+        schema = binding.media(f"{operation}/requestBody", JSON_MEDIA_TYPE) + "/schema"
+        if binding.node(schema) is None:
+            if body:
+                refusals.append(("", None, f"{name} has no request body"))
+        else:
+            for error in binding.validator(schema).iter_errors(body):
+                refusals.extend((pointer, None, describe(error)) for pointer in error_pointers(error))
+        if context.spec_ops[name]["role"] == "host":
+            params.update(body)
+    if context.spec_ops[name]["role"] == "host" and (body is not None or method == "GET"):
+        validator = context.params_validator(name)
+        for error in validator.iter_errors(params) if validator else []:
+            for pointer in error_pointers(error):
+                if not any(pointer == known for known, _, _ in refusals):
+                    refusals.append((pointer, None, f"params: {describe(error)}"))
+    return refusals
+
+
+def check_stream(context: HttpContext, key: str, items, run: str, cursor, event_schema: str, problems: Problems) -> None:
+    """The SSE messages of a subscribe fixture (section 11.5)."""
+    if not isinstance(items, list):
+        problems.add(key, "stream must be a list of SSE messages")
+        return
+    validator = context.binding.validator(event_schema)
+    last = cursor
+    final = False
+    for index, item in enumerate(items):
+        where = f"{key} stream[{index}]"
+        if not isinstance(item, dict) or not item or set(item) - {"id", "event", "data", "retry", "comment"}:
+            problems.add(where, "an SSE message has some of id, event, data, retry and comment")
+            continue
+        if "comment" in item or "retry" in item:
+            if len(item) != 1:
+                problems.add(where, "a comment or a retry line stands alone")
+            elif "comment" in item and (not isinstance(item["comment"], str) or "\n" in item["comment"]):
+                problems.add(where, "a comment is one line of text")
+            elif "retry" in item and (not isinstance(item["retry"], int) or isinstance(item["retry"], bool) or item["retry"] < 0):
+                problems.add(where, "retry is a number of milliseconds")
+            continue
+        data = item.get("data")
+        if final:
+            problems.add(where, "the stream ends after run.completed, run.failed or run.cancelled")
+        for error in validator.iter_errors(data):
+            problems.add(where, f"data is not an event: {describe(error)}")
+        if not isinstance(data, dict):
+            continue
+        if item.get("event") != data.get("type"):
+            problems.add(where, "event must be the type of the event in data")
+        if data.get("run") != run:
+            problems.add(where, "an event of another run")
+        if data.get("ephemeral") is True:
+            if "id" in item:
+                problems.add(where, "an ephemeral event has no id")
+            continue
+        if item.get("id") != str(data.get("seq")):
+            problems.add(where, "id must be the seq of the durable event")
+        elif isinstance(last, int) and isinstance(data.get("seq"), int):
+            if data["seq"] <= last:
+                problems.add(where, "durable events follow the cursor in seq order")
+            last = data["seq"]
+        final = data.get("type") in FINAL_EVENTS
+
+
+def check_http_fixture(context: HttpContext, key: str, document, problems: Problems) -> tuple[str, int, bool]:
+    """Check one HTTP fixture. Returns (operation or unrouted, status, whether the response is a success)."""
+    binding = context.binding
+    directory = Path(key).parts[2]
+    request, response = document["request"], document["response"]
+    name = document["operation"]
+    status = response["status"]
+    headers, response_headers = request["headers"], response["headers"]
+    success = 200 <= status < 300
+    if (directory == UNROUTED) != (name is None) or (name is not None and name != directory):
+        problems.add(key, f"operation must be {'null' if directory == UNROUTED else repr(directory)}, as the directory says")
+        return directory, status, success
+
+    # Body of the response: a success of the operation, or an ErrorBody whose code has this status.
+    code, data = None, {}
+    if response_headers.get("cache-control") != "no-store":
+        problems.add(key, "every response carries cache-control: no-store")
+    if "body" in response and "stream" in response:
+        problems.add(key, "a response has a body or a stream, not both")
+    if not success:
+        body = response.get("body")
+        if "body" not in response or response_headers.get("content-type") != JSON_MEDIA_TYPE:
+            problems.add(key, "an error response has an application/json body")
+        for error in context.error_body.iter_errors(body):
+            problems.add(key, f"response body is not an ErrorBody: {describe(error)}")
+        if isinstance(body, dict) and isinstance(body.get("error"), dict):
+            code = body["error"].get("code")
+            data = body["error"].get("data") if isinstance(body["error"].get("data"), dict) else {}
+            if context.status_of.get(code) != status:
+                problems.add(key, f"{code} is HTTP {context.status_of.get(code)} (section 11.1), not {status}")
+    elif status not in (200, 204):
+        problems.add(key, "a successful operation answers 200 or 204")
+    retry_after = response_headers.get("retry-after")
+    if retry_after is not None and not re.fullmatch(r"[1-9][0-9]*", retry_after):
+        problems.add(key, "retry-after is a number of seconds, at least 1")
+    expected_challenge = context.unauthorized.get(data.get("reason")) if code == "unauthorized" else None
+    if code == "unauthorized" and expected_challenge is None:
+        problems.add(key, f"unauthorized needs a data.reason of section 11.2: {sorted(context.unauthorized)}")
+    if response_headers.get("www-authenticate") != expected_challenge:
+        problems.add(key, f"www-authenticate must be {expected_challenge!r}" if expected_challenge else "www-authenticate goes with 401 only")
+
+    # Steps 2 to 4 of section 11.3: authentication, version, route.
+    authorization = headers.get("authorization")
+    token = TOKEN_HEADER.fullmatch(authorization) if isinstance(authorization, str) else None
+    if authorization is not None and FAKE_TOKEN not in authorization:
+        problems.add(key, f"tokens in fixtures are obviously fake: they contain {FAKE_TOKEN!r}")
+    if token and not MIN_TOKEN_CHARS <= len(token.group(1)) <= MAX_TOKEN_CHARS:
+        problems.add(key, f"a token has {MIN_TOKEN_CHARS} to {MAX_TOKEN_CHARS} characters")
+    missing = token is None
+    if missing != (code == "unauthorized" and data.get("reason") == "token_missing"):
+        problems.add(key, "a request without a well-formed bearer token, and only such a request, fails with token_missing")
+    path, _, query_text = request["target"].partition("?")
+    operation, raw_params = binding.route(request["method"], path)
+    if name is None:
+        if operation is not None:
+            problems.add(key, f"{request['method']} {path} is an operation; this fixture belongs in its directory")
+        version = re.match(r"/v([0-9]+)(/|$)", path)
+        if code == "unauthorized":
+            pass
+        elif version and version.group(1) != str(PROTOCOL_VERSION):
+            if code != "unsupported_version" or data.get("received") != int(version.group(1)):
+                problems.add(key, f"the version prefix /v{version.group(1)} fails with unsupported_version and data.received {version.group(1)}")
+        elif code != "unsupported_op" or data.get("op") != f"{request['method']} {path}":
+            problems.add(key, f"a request that matches no operation fails with unsupported_op and data.op {request['method'] + ' ' + path!r}")
+        if code not in UNROUTED_CODES:
+            problems.add(key, f"a request that matches no operation fails with one of {UNROUTED_CODES}")
+        if success:
+            problems.add(key, "a request that matches no operation cannot succeed")
+        return directory, status, success
+
+    if operation is None:
+        problems.add(key, f"{request['method']} {path} matches no operation of openapi.yaml")
+        return directory, status, success
+    carried = binding.node(operation).get("x-reins-ops", [binding.node(operation).get("x-reins-operation")])
+    wants_stream = SSE_MEDIA_TYPE in headers.get("accept", "")
+    selected = "subscribe" if "subscribe" in carried and wants_stream else next((op for op in carried if op != "subscribe"), None)
+    if selected != name:
+        problems.add(key, f"{request['method']} {request['target']} with these headers is {selected}, not {name}")
+        return directory, status, success
+    if "last-event-id" in headers and name != "subscribe":
+        problems.add(key, "only subscribe sends Last-Event-ID")
+    responses = binding.node(operation).get("responses", {})
+    if str(status) not in responses:
+        problems.add(key, f"{name} declares no {status} response")
+    elif retry_after is not None:
+        declared = binding.node(binding.follow(f"{operation}/responses/{status}")).get("headers", {})
+        if "retry-after" not in {header.lower() for header in declared}:
+            problems.add(key, f"{name} declares no Retry-After header for {status}")
+    if code is not None and code not in binding.node(operation).get("x-reins-errors", []):
+        problems.add(key, f"{name} does not list {code} in x-reins-errors")
+
+    # Steps 6 and 7: the request is refused exactly when the response says so.
+    refusals = request_refusals(context, key, name, operation, raw_params, query_text, request, problems)
+    if code == "invalid_message":
+        if not refusals:
+            # The request passed steps 6 and 7: the operation itself refused it (section 8, for example an
+            # artifact offset beyond the end), which never concerns the body's media type, syntax or size.
+            if data.get("reason") in BODY_REASONS:
+                problems.add(key, f"data.reason {data['reason']} is a refusal of the body, but the body is acceptable")
+        else:
+            reason, pointer = data.get("reason"), data.get("path")
+            if reason is not None and not any(r == reason for _, r, _ in refusals):
+                problems.add(key, f"data.reason {reason} does not describe the request: " + "; ".join(m for _, _, m in refusals))
+            if pointer is not None and not any(related(pointer, p) for p, _, _ in refusals):
+                problems.add(key, f"data.path {pointer!r} names no refused member: " + "; ".join(f"{p} {m}" for p, _, m in refusals))
+            if reason == "too_large" and data.get("limit") != MAX_BODY_BYTES:
+                problems.add(key, f"data.limit of too_large is {MAX_BODY_BYTES}")
+    elif refusals and code not in ("unsupported_version", "unsupported_op") and status != 401:
+        problems.add(key, "the request would be refused with invalid_message: " + "; ".join(f"{p or '/'}: {m}" for p, _, m in refusals))
+    if success:
+        for member, segment in raw_params.items():
+            value = decode_segment(segment)
+            if value is not None and encode_segment(value) != segment:
+                problems.add(key, f"path parameter {member} must be percent-encoded as {encode_segment(value)}")
+
+    if status == 204:
+        if set(response) & {"body", "stream"} or "content-type" in response_headers:
+            problems.add(key, "a 204 response has no body")
+    elif success and "stream" in response:
+        if name != "subscribe" or response_headers.get("content-type") != SSE_MEDIA_TYPE:
+            problems.add(key, f"only subscribe answers with an event stream, as {SSE_MEDIA_TYPE}")
+        run = decode_segment(raw_params.get("run", ""))
+        cursor = headers.get("last-event-id") or dict(part.partition("=")[::2] for part in query_text.split("&") if part).get("after")
+        cursor = int(cursor) if isinstance(cursor, str) and cursor.isdigit() else None
+        schema = binding.media(f"{operation}/responses/200", SSE_MEDIA_TYPE) + "/x-reins-event-data"
+        check_stream(context, key, response["stream"], run, cursor, schema, problems)
+    elif success:
+        if "body" not in response or response_headers.get("content-type") != JSON_MEDIA_TYPE:
+            problems.add(key, "a 200 response has an application/json body")
+        else:
+            schema = binding.media(f"{operation}/responses/{status}", JSON_MEDIA_TYPE) + "/schema"
+            if binding.node(schema) is None:
+                problems.add(key, f"{name} declares no application/json body for {status}")
+            else:
+                for error in binding.validator(schema).iter_errors(response["body"]):
+                    problems.add(key, f"response body: {describe(error)}")
+    return directory, status, success
+
+
+def check_http(manifest: dict, context, problems: Problems) -> int:
+    """The HTTP fixtures under fixtures/http: layout, manifest entries and digests, and each exchange."""
+    listed = manifest.get("http", {})
+    on_disk = disk_http()
+    for key in sorted(set(on_disk) - set(listed)):
+        problems.add(key, "HTTP fixture on disk is not in MANIFEST.json (run with --write-manifest)")
+    for key in sorted(set(listed) - set(on_disk)):
+        problems.add(key, "MANIFEST.json lists an HTTP fixture that is not on disk")
+    if HTTP_DIR.exists():
+        for path in sorted(HTTP_DIR.rglob("*")):
+            if path.is_file() and path.suffix != ".json":
+                problems.add(rel(path), "stray file in fixtures/http")
+    if context is None:
+        return len(on_disk)
+    operations = set(context.spec_ops)
+    outcomes: dict[str, set[bool]] = {}
+    statuses: set[int] = set()
+    for key in sorted(set(listed) & set(on_disk)):
+        entry, actual = listed[key], on_disk[key]
+        if entry.get("sha256") != actual["sha256"]:
+            problems.add(key, "content differs from the sha256 in MANIFEST.json")
+        elif entry != actual:
+            problems.add(key, "entry in MANIFEST.json is out of date (run with --write-manifest)")
+        parts = Path(key).parts  # fixtures / http / operation / name.json
+        if len(parts) != 4 or parts[2] not in operations | {UNROUTED} or not FIXTURE_NAME.fullmatch(Path(key).stem):
+            problems.add(key, f"path must be fixtures/http/<operation or {UNROUTED}>/<kebab-case-name>.json")
+            continue
+        try:
+            document = strict_loads((PROTOCOL / key).read_bytes())
+        except StrictJsonError as exc:
+            problems.add(key, f"not one strict JSON document ({exc})")
+            continue
+        if not check_http_shape(key, document, problems):
+            continue
+        directory, status, success = check_http_fixture(context, key, document, problems)
+        outcomes.setdefault(directory, set()).add(success)
+        statuses.add(status)
+    for name in sorted(operations):
+        for success, kind in ((True, "a success"), (False, "a failure")):
+            if success not in outcomes.get(name, set()):
+                problems.add(f"fixtures/http/{name}", f"needs at least one fixture of {kind}")
+    for status in sorted(set(context.status_of.values()) - statuses):
+        problems.add("fixtures/http", f"no fixture answers with status {status}")
+    return len(on_disk)
+
+
+def check_http_binding(manifest: dict, schemas: dict[str, dict], registry: Registry, binding, problems: Problems) -> tuple[int, int]:
+    """openapi.yaml against section 11 and the schemas, then the HTTP fixtures. Returns (operations, HTTP fixtures)."""
+    text = SPEC.read_text(encoding="utf-8") if SPEC.exists() else ""
+    registry_codes = schemas.get("common.schema.json", {}).get("$defs", {}).get("ErrorCode", {}).get("anyOf", [{}])[0].get("enum", [])
+    if not registry_codes:
+        problems.add("schema/common.schema.json", "ErrorCode has no enum of registry codes")
+    table = spec_status_table(text, registry_codes, problems)
+    unauthorized = spec_unauthorized(text, problems)
+    spec_ops = spec_operations(text, problems)
+    context = None
+    if binding is not None:
+        check_operation_coverage(binding, spec_ops, schemas, problems)
+        status_of = check_statuses(binding, table, registry_codes, problems)
+        context = HttpContext(binding, spec_ops, status_of, unauthorized, registry, schemas)
+    count = check_http(manifest, context, problems)
+    return (len(binding.carried) if binding else 0), count
+
+
 # --------------------------------------------------------------------------- main
 
 
@@ -693,6 +1745,9 @@ def main(argv=None) -> int:
     if problems:
         return report(problems, "the schemas have references that do not resolve; fixtures were not checked")
 
+    binding, openapi_referenced = load_openapi(schemas, registry, problems)
+    referenced |= openapi_referenced
+
     if args.write_manifest:
         write_manifest(schemas, args.pin)
     try:
@@ -715,6 +1770,7 @@ def main(argv=None) -> int:
     quoted = check_spec_examples(problems)
     tables = check_spec_tables(schemas, problems)
     digests = check_digests(manifest, problems)
+    operations, http_fixtures = check_http_binding(manifest, schemas, registry, binding, problems)
 
     if not args.quiet:
         width = max((len(f"{f.split('.', 1)[0]}/{d}") for f, d, *_ in rows), default=10)
@@ -728,7 +1784,8 @@ def main(argv=None) -> int:
         f"{len(schemas)} schemas, {sum(len(s['$defs']) for s in schemas.values())} definitions, "
         f"{sum(1 for row in rows if row[2] == 'message')} message definitions, "
         f"{total_valid} valid and {total_invalid} invalid fixtures, {malformed} malformed lines, "
-        f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests"
+        f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests, "
+        f"{operations} operations in openapi.yaml, {http_fixtures} HTTP fixtures"
     )
     if problems:
         return report(problems, summary)

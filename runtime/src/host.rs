@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use reins_core::engine::Notification;
 use reins_core::error::errors;
 use reins_core::Engine;
-use reins_protocol::capability::{select_version, CapabilitySet};
+use reins_protocol::capability::{select_version, CapabilitySet, HostCapability};
 use reins_protocol::codec::{
     self, Disposition, Frame, LineError, MessageClass, Receiver, Rejection,
 };
@@ -54,6 +54,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::log::Log;
+use crate::ops::{HostOp, Ops, Origin};
 use crate::peer::Outbox;
 use crate::resolver::{HostLink, HostServed};
 use crate::worker::{runtime_info, supported};
@@ -100,9 +101,13 @@ struct Gate {
 /// One host connection.
 pub(crate) struct Connection {
     engine: Arc<Engine>,
+    ops: Arc<Ops>,
     outbox: Outbox,
     host: Arc<HostLink>,
     recover: bool,
+    /// Whether the runtime offers the host capability `remote_workers` (it serves the HTTP
+    /// endpoint remote workers connect to).
+    remote_workers: bool,
     log: Log,
     subscriptions: Mutex<HashMap<String, Arc<Gate>>>,
     closed: Mutex<Closed>,
@@ -131,17 +136,20 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Connection {
     pub(crate) fn new(
-        engine: Arc<Engine>,
+        ops: Arc<Ops>,
         outbox: Outbox,
         host: Arc<HostLink>,
         recover: bool,
+        remote_workers: bool,
         log: Log,
     ) -> Arc<Self> {
         Arc::new(Self {
-            engine,
+            engine: ops.engine().clone(),
+            ops,
             outbox,
             host,
             recover,
+            remote_workers,
             log,
             subscriptions: Mutex::new(HashMap::new()),
             closed: Mutex::new(Closed::default()),
@@ -369,8 +377,14 @@ impl Connection {
         }
         let protocol = select_version(params.protocol)?;
         let ours = supported();
+        let mut offered = ours.to_names();
+        if self.remote_workers {
+            offered.push(HostCapability::RemoteWorkers.name());
+        }
         let mut served = HostServed {
             capabilities: CapabilitySet::negotiate(&params.capabilities, &ours.to_names()),
+            remote_workers: HostCapability::RemoteWorkers
+                .negotiated(&params.capabilities, &offered),
             ..HostServed::default()
         };
         if let Some(provides) = &params.provides {
@@ -431,71 +445,39 @@ impl Connection {
         let result = HostHelloResult {
             protocol,
             runtime: runtime_info(),
-            capabilities: ours.to_names(),
+            capabilities: offered,
         };
         serde_json::to_value(result)
             .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
     }
 
+    /// Run a host operation: the same code as over HTTP ([`Ops`]), with this connection's
+    /// negotiated host capabilities.
     async fn operation(&self, request: HostRequest) -> Result<Value, ErrorObject> {
-        fn value<T: serde::Serialize>(result: reins_core::Result<T>) -> Result<Value, ErrorObject> {
-            let result = result.map_err(reins_core::Error::into_object)?;
-            serde_json::to_value(result)
-                .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
-        }
-        let engine = &self.engine;
-        match request {
-            HostRequest::Start(request) => value(engine.start(*request.params).await),
-            HostRequest::Events(request) => {
-                let params = request.params;
-                value(
-                    engine
-                        .events(
-                            &params.run,
-                            params.after,
-                            params.limit.map(u64::from),
-                            params.wait_ms,
-                        )
-                        .await,
-                )
+        let op = match request {
+            HostRequest::Start(request) => HostOp::Start(request.params),
+            HostRequest::Events(request) => HostOp::Events(request.params),
+            HostRequest::Unsubscribe(request) => {
+                return self.unsubscribe(request.params.sub.as_str())
             }
-            HostRequest::Unsubscribe(request) => self.unsubscribe(request.params.sub.as_str()),
-            HostRequest::Signal(request) => value(
-                engine
-                    .signal(&request.params.run, request.params.input)
-                    .await,
-            ),
-            HostRequest::Resolve(request) => {
-                let params = request.params;
-                value(
-                    engine
-                        .resolve(&params.run, &params.request, params.response)
-                        .await,
-                )
-            }
-            HostRequest::Cancel(request) => value(
-                engine
-                    .cancel(&request.params.run, request.params.reason)
-                    .await,
-            ),
-            HostRequest::Resume(request) => value(engine.resume(&request.params.run).await),
-            HostRequest::Result(request) => value(
-                engine
-                    .result(&request.params.run, request.params.wait_ms)
-                    .await,
-            ),
-            HostRequest::Artifact(request) => {
-                let params = request.params;
-                value(
-                    engine
-                        .artifact(&params.run, &params.reference, params.offset, params.limit)
-                        .await,
-                )
-            }
+            HostRequest::Signal(request) => HostOp::Signal(request.params),
+            HostRequest::Resolve(request) => HostOp::Resolve(request.params),
+            HostRequest::Cancel(request) => HostOp::Cancel(request.params),
+            HostRequest::Resume(request) => HostOp::Resume(request.params),
+            HostRequest::Result(request) => HostOp::Result(request.params),
+            HostRequest::Artifact(request) => HostOp::Artifact(request.params),
             HostRequest::Hello(_) | HostRequest::Subscribe(_) => {
                 unreachable!("hello and subscribe are handled before")
             }
-        }
+        };
+        let origin = Origin::Pipe {
+            remote_workers: self
+                .host
+                .served
+                .get()
+                .is_some_and(|served| served.remote_workers),
+        };
+        self.ops.perform(op, origin).await
     }
 
     async fn subscribe(&self, id: MessageId, params: SubscribeParams) {

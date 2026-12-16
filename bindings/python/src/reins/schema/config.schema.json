@@ -10,7 +10,7 @@
       "type": "object",
       "properties": {
         "kind": {
-          "description": "`builtin`: compiled into the runtime. `host`: served by the host on its connection. `worker`: served by a worker process.",
+          "description": "`builtin`: compiled into the runtime. `host`: served by the host on its connection. `worker`: served by a worker, a process or a remote worker.",
           "enum": ["builtin", "host", "worker"]
         },
         "name": {"$ref": "common.schema.json#/$defs/Name"},
@@ -78,11 +78,15 @@
       ]
     },
     "Worker": {
-      "description": "A worker process the runtime starts and supervises.",
+      "description": "A worker: a process the runtime starts and supervises (`kind` `process`), or a remote worker that connects to the runtime over HTTP and leases requests (`kind` `remote`, section 11.6).",
       "type": "object",
       "properties": {
+        "kind": {
+          "description": "Absent means `process`. `remote` requires the host capability `remote_workers`; a remote entry has no other member, and its key is the remote worker name.",
+          "enum": ["process", "remote"]
+        },
         "command": {
-          "description": "Program and arguments. No shell is involved.",
+          "description": "Program and arguments. No shell is involved. Required for a process worker.",
           "type": "array",
           "items": {"type": "string", "minLength": 1},
           "minItems": 1
@@ -102,11 +106,15 @@
           "$ref": "adapter.schema.json#/$defs/WorkerProvides"
         }
       },
-      "required": ["command"],
       "additionalProperties": false,
-      "if": {"properties": {"handshake": {"const": false}}, "required": ["handshake"]},
-      "then": {"required": ["provides"]},
-      "else": {"not": {"required": ["provides"]}}
+      "if": {"properties": {"kind": {"const": "remote"}}, "required": ["kind"]},
+      "then": {"maxProperties": 1},
+      "else": {
+        "required": ["command"],
+        "if": {"properties": {"handshake": {"const": false}}, "required": ["handshake"]},
+        "then": {"required": ["provides"]},
+        "else": {"not": {"required": ["provides"]}}
+      }
     },
     "PolicyRule": {
       "description": "One rule. A rule matches a call when every selector that is present matches.",
@@ -214,7 +222,7 @@
           "uniqueItems": true
         },
         "workers": {
-          "description": "Worker processes, by worker name.",
+          "description": "Workers, by worker name: processes the runtime starts, and remote workers (section 11.6).",
           "type": "object",
           "propertyNames": {"$ref": "common.schema.json#/$defs/Name"},
           "additionalProperties": {"$ref": "#/$defs/Worker"}

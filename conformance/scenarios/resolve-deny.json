@@ -50,7 +50,7 @@
       "run": "act",
       "after": 5,
       "types": ["approval.resolved", "run.status", "tool.failed", "step.decided", "run.completed"],
-      "expect": {"events": [{"decision": "deny", "identity": {"$absent": true}, "reason": {"$absent": true}}, {}, {"tool": "note", "error": {"code": "denied", "data": {"source": "host"}}}, {}, {}]}
+      "expect": {"events": [{"decision": "deny", "reason": {"$absent": true}}, {}, {"tool": "note", "error": {"code": "denied", "data": {"source": "host"}}}, {}, {}]}
     },
     {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 0}}
   ]

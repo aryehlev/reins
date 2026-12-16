@@ -1,0 +1,69 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "http-auth",
+  "category": "http",
+  "title": "Bearer tokens: an unknown token, a principal without host rights, an identity a principal may not name",
+  "description": "Over HTTP every request carries a principal's bearer token (protocol section 11.2). A token no principal has fails with unauthorized, data.reason token_invalid; a principal that may only serve workers calling a host operation fails with not_permitted; a host principal without act_for_others that names another identity in resolve fails with identity_not_allowed, and resolving without an identity records the principal's name. The binding reports each as the protocol error, and the run is unaffected.",
+  "spec": ["11.2", "11.3", "8.7"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Principals and bearer tokens exist only over HTTP: a pipe's host is whoever started the runtime."},
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "hello"}}},
+          {"expect": {"event": {"type": "tool", "name": "note", "value": {"noted": true}}}, "action": {"type": "finish", "output": {"noted": true}}}
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": true}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "principal": "unknown",
+      "run": "stranger",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}},
+      "error": {"code": "unauthorized", "data": {"reason": "token_invalid"}}
+    },
+    {
+      "op": "start",
+      "run": "auth",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}}
+    },
+    {"op": "await", "run": "auth", "status": "awaiting_approval", "save": {"request": "/pending/0/id"}},
+    {"op": "events", "principal": "unknown", "run": "auth", "after": 0, "error": {"code": "unauthorized", "data": {"reason": "token_invalid"}}},
+    {"op": "result", "principal": "restricted", "run": "auth", "error": {"code": "unauthorized", "data": {"reason": "not_permitted"}}},
+    {"op": "cancel", "principal": "restricted", "run": "auth", "error": {"code": "unauthorized", "data": {"reason": "not_permitted"}}},
+    {
+      "op": "resolve",
+      "principal": "limited",
+      "run": "auth",
+      "request": {"$var": "request"},
+      "response": {"decision": "allow", "identity": "reviewer:42"},
+      "error": {"code": "unauthorized", "data": {"reason": "identity_not_allowed"}}
+    },
+    {"op": "result", "principal": "limited", "run": "auth", "expect": {"status": "awaiting_approval"}},
+    {"op": "resolve", "principal": "limited", "run": "auth", "request": {"$var": "request"}, "response": {"decision": "allow"}},
+    {"op": "await", "run": "auth", "status": "completed", "expect": {"output": {"$exact": {"noted": true}}}},
+    {
+      "op": "await",
+      "run": "auth",
+      "event": {"type": "approval.resolved"},
+      "expect": {"id": {"$var": "request"}, "decision": "allow", "identity": "conformance-limited"}
+    },
+    {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 1}}
+  ]
+}

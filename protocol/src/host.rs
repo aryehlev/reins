@@ -463,6 +463,32 @@ pub struct SignalParams {
     pub input: Value,
 }
 
+impl SignalParams {
+    /// The run, which goes into the path of the HTTP request, and the body.
+    pub fn into_http(self) -> (RunId, SignalBody) {
+        (self.run, SignalBody { input: self.input })
+    }
+}
+
+/// HTTP request body of `signal` (specification section 11.4): its params without `run`, which
+/// is in the path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalBody {
+    /// Host-defined content, delivered to the controller verbatim.
+    pub input: Value,
+}
+
+impl SignalBody {
+    /// The params of the operation on `run`.
+    pub fn into_params(self, run: RunId) -> SignalParams {
+        SignalParams {
+            run,
+            input: self.input,
+        }
+    }
+}
+
 /// `result` of `signal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -484,6 +510,39 @@ pub struct ResolveParams {
     pub request: RequestId,
     /// An approval response for an approval request, an input response for an input request.
     pub response: ResolveResponse,
+}
+
+impl ResolveParams {
+    /// The run and the request, which go into the path of the HTTP request, and the body.
+    pub fn into_http(self) -> (RunId, RequestId, ResolveBody) {
+        (
+            self.run,
+            self.request,
+            ResolveBody {
+                response: self.response,
+            },
+        )
+    }
+}
+
+/// HTTP request body of `resolve` (specification section 11.4): its params without `run` and
+/// `request`, which are in the path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveBody {
+    /// An approval response for an approval request, an input response for an input request.
+    pub response: ResolveResponse,
+}
+
+impl ResolveBody {
+    /// The params of the operation on `request` of `run`.
+    pub fn into_params(self, run: RunId, request: RequestId) -> ResolveParams {
+        ResolveParams {
+            run,
+            request,
+            response: self.response,
+        }
+    }
 }
 
 /// `result` of `resolve`.
@@ -510,6 +569,38 @@ pub struct CancelParams {
     /// Why, for people. Reported in `run.cancelled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl CancelParams {
+    /// The run, which goes into the path of the HTTP request, and the body.
+    pub fn into_http(self) -> (RunId, CancelBody) {
+        (
+            self.run,
+            CancelBody {
+                reason: self.reason,
+            },
+        )
+    }
+}
+
+/// HTTP request body of `cancel` (specification section 11.4): its params without `run`, which
+/// is in the path. An empty request body means `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelBody {
+    /// Why, for people. Reported in `run.cancelled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl CancelBody {
+    /// The params of the operation on `run`.
+    pub fn into_params(self, run: RunId) -> CancelParams {
+        CancelParams {
+            run,
+            reason: self.reason,
+        }
+    }
 }
 
 /// `params` of `resume`.
@@ -836,6 +927,49 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn http_bodies_are_params_without_the_path() {
+        let params: ResolveParams = serde_json::from_value(json!({
+            "run": "run_42", "request": "req_8", "response": {"value": {"branch": "main"}}
+        }))
+        .unwrap();
+        let (run, request, body) = params.clone().into_http();
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({"response": {"value": {"branch": "main"}}})
+        );
+        assert_eq!(body.into_params(run, request), params);
+
+        let signal = SignalParams {
+            run: "run_42".parse().unwrap(),
+            input: json!("Also update the changelog."),
+        };
+        let (run, body) = signal.clone().into_http();
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({"input": "Also update the changelog."})
+        );
+        assert_eq!(body.into_params(run), signal);
+
+        let cancel: CancelBody = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(cancel, CancelBody::default());
+        let params = cancel.into_params("run_42".parse().unwrap());
+        assert_eq!(params.reason, None);
+        assert_eq!(params.into_http().1, CancelBody::default());
+
+        for (bad, what) in [
+            (json!({"run": "run_42", "input": 1}), "signal with run"),
+            (json!({}), "signal without input"),
+        ] {
+            assert!(serde_json::from_value::<SignalBody>(bad).is_err(), "{what}");
+        }
+        assert!(serde_json::from_value::<ResolveBody>(
+            json!({"request": "req_8", "response": {"decision": "allow"}})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<CancelBody>(json!({"run": "run_42"})).is_err());
+    }
 
     #[test]
     fn requests_are_dispatched_by_op() {

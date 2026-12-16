@@ -1,0 +1,37 @@
+{
+  "operation": "reply",
+  "description": "A reply after the lease expired is late and changes nothing.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "value": {
+        "failures": 0,
+        "passed": 240
+      }
+    }
+  },
+  "response": {
+    "status": 410,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "lease_expired",
+        "message": "the lease expired",
+        "data": {
+          "reason": "expired",
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

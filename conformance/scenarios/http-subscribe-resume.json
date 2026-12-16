@@ -1,0 +1,53 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "http-subscribe-resume",
+  "category": "http",
+  "title": "An event stream survives a runtime killed and restarted on the same store, delivering each event once",
+  "description": "A run waits for approval while the host follows it with an event stream (protocol section 11.5). The runtime is killed and started again on the same SQLite file and address: the binding reconnects with Last-Event-ID, the host resumes the run, the host-served controller and tool are announced again when lease answers hello_required, the host resolves the request, and the stream delivers every durable event exactly once and in order, then ends after run.completed.",
+  "spec": ["11.5", "11.6", "10.3", "8.5"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Over pipes a subscription belongs to its connection, which a restart of the runtime ends; recovery-close-awaiting-input and recovery-kill-awaiting-approval cover continuing from a cursor after a restart."},
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"]},
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "hello"}}},
+          {"expect": {"event": {"type": "tool", "name": "note", "value": {"noted": true}}}, "action": {"type": "finish", "output": {"noted": true}}}
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": true}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "resumed",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}}
+    },
+    {"op": "await", "run": "resumed", "status": "awaiting_approval", "save": {"request": "/pending/0/id"}},
+    {"op": "subscribe", "run": "resumed", "after": 0, "background": "follow"},
+    {"op": "restart", "mode": "kill"},
+    {"op": "resume", "run": "resumed", "retry_ms": 5000, "expect": {"status": "awaiting_approval"}},
+    {"op": "resolve", "run": "resumed", "request": {"$var": "request"}, "response": {"decision": "allow"}},
+    {
+      "op": "collect",
+      "subscription": "follow",
+      "timeout_ms": 30000,
+      "types": ["run.started", "step.decided", "policy.decided", "approval.requested", "run.status", "run.resumed", "approval.resolved", "run.status", "tool.started", "tool.completed", "step.decided", "run.completed"],
+      "expect": {"ended": true}
+    },
+    {"op": "await", "run": "resumed", "status": "completed", "expect": {"output": {"$exact": {"noted": true}}}}
+  ]
+}

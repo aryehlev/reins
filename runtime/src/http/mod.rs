@@ -1,0 +1,320 @@
+//! The HTTP binding of the host API and of remote workers (protocol section 11).
+//!
+//! One endpoint per runtime process, served by hyper's HTTP/1.1 server on a loopback address.
+//! Every request is examined in the order of section 11.3 by [`handle`]: limits of the HTTP
+//! layer, the bearer token, the version, the route, the permission, the body, the parameters,
+//! and only then the operation, which is the same code as on a pipe ([`Ops`](crate::ops::Ops)) or
+//! a step of the remote-worker registry ([`Remote`](crate::lease::Remote)).
+//!
+//! Bounds (section 11.7): connections, requests in flight, waiting requests and event streams
+//! per principal, the time to send a request's head (which is also how long an idle
+//! connection stays open) and its body, the size of a body, a request target and a header
+//! section, and the queue of each event stream. See the crate README for the numbers.
+//!
+//! Shutting down stops accepting connections, answers every waiting request at once, closes
+//! every event stream, lets the requests in flight finish for a moment, and closes what is
+//! left. Nothing of a run is recorded by it: runs stay in the store as they were, and a client
+//! repeats what it did not see answered (section 10.3).
+
+mod auth;
+mod handle;
+mod sse;
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::task::JoinSet;
+
+use crate::lease::Remote;
+use crate::log::Log;
+use crate::ops::Ops;
+use crate::settings::HttpSettings;
+
+pub(crate) use auth::Principals;
+
+/// How long the requests in flight have to finish when the endpoint shuts down.
+const DRAIN: Duration = Duration::from_secs(5);
+
+/// The most bytes hyper buffers for one request head. A head beyond it is refused by hyper
+/// with 431.
+const MAX_HEAD_BUFFER: usize = 64 * 1024;
+
+/// The body of a response: nothing, one chunk, or the messages of an event stream.
+pub(crate) enum Body {
+    Empty,
+    Full(Option<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+        match self.get_mut() {
+            Body::Empty => Poll::Ready(None),
+            Body::Full(chunk) => {
+                Poll::Ready(chunk.take().map(|chunk| Ok(http_body::Frame::data(chunk))))
+            }
+            Body::Stream(receiver) => receiver
+                .poll_recv(context)
+                .map(|chunk| chunk.map(|chunk| Ok(http_body::Frame::data(chunk)))),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Body::Empty => true,
+            Body::Full(chunk) => chunk.is_none(),
+            Body::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self {
+            Body::Empty => http_body::SizeHint::with_exact(0),
+            Body::Full(Some(chunk)) => http_body::SizeHint::with_exact(chunk.len() as u64),
+            Body::Full(None) => http_body::SizeHint::with_exact(0),
+            Body::Stream(_) => http_body::SizeHint::default(),
+        }
+    }
+}
+
+/// Counts of what principals hold, for the per-principal limits.
+#[derive(Default)]
+struct Counts {
+    waits: HashMap<String, usize>,
+    streams: HashMap<String, usize>,
+}
+
+/// What every request of the endpoint shares.
+pub(crate) struct Shared {
+    ops: Arc<Ops>,
+    remote: Arc<Remote>,
+    principals: Principals,
+    settings: HttpSettings,
+    log: Log,
+    inflight: Arc<Semaphore>,
+    counts: Mutex<Counts>,
+    shutdown: watch::Receiver<bool>,
+}
+
+/// What a principal holds of a per-principal limit, given back when dropped.
+pub(crate) struct Held {
+    shared: Arc<Shared>,
+    principal: String,
+    stream: bool,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut counts = self.shared.counts();
+        let map = if self.stream {
+            &mut counts.streams
+        } else {
+            &mut counts.waits
+        };
+        if let Some(count) = map.get_mut(&self.principal) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.principal);
+            }
+        }
+    }
+}
+
+impl Shared {
+    fn counts(&self) -> MutexGuard<'_, Counts> {
+        self.counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Take a place among the waiting requests (`stream` false) or event streams of
+    /// `principal`, if it has one left.
+    fn hold(self: &Arc<Self>, principal: &str, stream: bool) -> Option<Held> {
+        let limit = if stream {
+            self.settings.limits.streams_per_principal
+        } else {
+            self.settings.limits.waits_per_principal
+        };
+        let mut counts = self.counts();
+        let map = if stream {
+            &mut counts.streams
+        } else {
+            &mut counts.waits
+        };
+        let count = map.entry(principal.to_owned()).or_default();
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        drop(counts);
+        Some(Held {
+            shared: self.clone(),
+            principal: principal.to_owned(),
+            stream,
+        })
+    }
+
+    /// Whether the endpoint is shutting down.
+    fn stopping(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    /// Completes when the endpoint shuts down.
+    async fn stopped(&self) {
+        let mut shutdown = self.shutdown.clone();
+        let _ = shutdown.wait_for(|stopping| *stopping).await;
+    }
+}
+
+/// A running endpoint.
+pub(crate) struct Endpoint {
+    address: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Endpoint {
+    /// Serve the endpoint on `listener`.
+    pub(crate) fn start(
+        listener: std::net::TcpListener,
+        settings: HttpSettings,
+        principals: Principals,
+        ops: Arc<Ops>,
+        remote: Arc<Remote>,
+        log: Log,
+    ) -> Result<Self, String> {
+        let address = listener
+            .local_addr()
+            .map_err(|error| format!("the HTTP listener has no address: {error}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("the HTTP listener cannot be used: {error}"))?;
+        let listener = TcpListener::from_std(listener)
+            .map_err(|error| format!("the HTTP listener cannot be used: {error}"))?;
+        let (stop, shutdown) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            inflight: Arc::new(Semaphore::new(settings.limits.requests_in_flight)),
+            ops,
+            remote,
+            principals,
+            settings,
+            log,
+            counts: Mutex::new(Counts::default()),
+            shutdown,
+        });
+        let task = tokio::spawn(accept(listener, shared));
+        Ok(Self {
+            address,
+            stop,
+            task,
+        })
+    }
+
+    /// The address the endpoint listens on.
+    pub(crate) fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Stop: no new connections, every wait answered, every stream closed, the requests in
+    /// flight given [`DRAIN`] to finish.
+    pub(crate) async fn stop(self) {
+        let _ = self.stop.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// Bind the listener of `settings`: a loopback address only (checked by the settings).
+pub(crate) fn bind(settings: &HttpSettings) -> Result<std::net::TcpListener, String> {
+    if !settings.listen.ip().is_loopback() {
+        return Err(format!(
+            "http.listen: {} is not a loopback address",
+            settings.listen
+        ));
+    }
+    std::net::TcpListener::bind(settings.listen)
+        .map_err(|error| format!("cannot listen on {}: {error}", settings.listen))
+}
+
+async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    let connections = Arc::new(Semaphore::new(shared.settings.limits.connections));
+    let mut tasks = JoinSet::new();
+    let mut shutdown = shared.shutdown.clone();
+    loop {
+        let accepted = tokio::select! {
+            accepted = listener.accept() => accepted,
+            _ = shutdown.wait_for(|stopping| *stopping) => break,
+        };
+        while tasks.try_join_next().is_some() {}
+        let (stream, _) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                shared
+                    .log
+                    .say(format_args!("accepting an HTTP connection failed: {error}"));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            // Over the limit of connections: closed at once, a transport failure for the client.
+            drop(stream);
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let shared = shared.clone();
+        tasks.spawn(async move {
+            serve(stream, shared).await;
+            drop(permit);
+        });
+    }
+    drop(listener);
+    // Every connection is told to finish its current request and close; what is still open
+    // after the drain time is closed.
+    let drained = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(DRAIN, drained).await.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+}
+
+async fn serve(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
+    let limits = &shared.settings.limits;
+    let service_shared = shared.clone();
+    let service = service_fn(move |request| {
+        let shared = service_shared.clone();
+        async move { handle::handle(shared, request).await }
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_millis(limits.header_read_ms))
+        .max_buf_size(MAX_HEAD_BUFFER)
+        .max_headers(256)
+        .keep_alive(true);
+    let connection = builder.serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        () = shared.stopped() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}

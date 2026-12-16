@@ -285,6 +285,9 @@ pub type ArtifactId = Id;
 pub type WorkspaceId = Id;
 /// Identifier of one content state of a workspace.
 pub type RevisionId = Id;
+/// Identifier of a lease that gives one remote worker the right to answer one request
+/// (specification section 11.6). Chosen by the runtime, unique across restarts, not guessable.
+pub type LeaseId = Id;
 
 checked_string! {
     /// Name of a controller, tool, model role, model provider, policy, worker, evidence item or

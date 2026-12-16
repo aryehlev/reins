@@ -1,0 +1,40 @@
+{
+  "operation": "lease",
+  "description": "A decide request for the controller the worker provides.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "wait_ms": 30000
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "lease": "lease_V7kq2mX9bLr4TfK1sZ0aWc",
+      "expires_in_ms": 30000,
+      "request": {
+        "v": 1,
+        "op": "decide",
+        "id": "run_42/0",
+        "run": "run_42",
+        "controller": "triage",
+        "input": {
+          "task": "Find out why the nightly build fails."
+        },
+        "state": {},
+        "event": {
+          "type": "start"
+        }
+      }
+    }
+  }
+}

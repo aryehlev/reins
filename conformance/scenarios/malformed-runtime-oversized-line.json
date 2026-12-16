@@ -8,6 +8,7 @@
   "spec": ["2.1", "2.7"],
   "capabilities": [],
   "transport": "fake",
+  "not_applicable": {"http": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way."},
   "fake": [
     {"recv": {"v": 1, "op": "hello"}},
     {"send": {"v": 1, "id": {"$from": "/id"}, "result": {"protocol": 1, "runtime": {"name": "fake-runtime", "version": "1"}, "capabilities": ["model", "tool", "finish", "fail"]}}},

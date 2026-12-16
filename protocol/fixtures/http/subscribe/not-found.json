@@ -1,0 +1,28 @@
+{
+  "operation": "subscribe",
+  "description": "Failures before the stream starts are JSON error responses.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_404/events?after=0",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "accept": "text/event-stream"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "run run_404 does not exist",
+        "data": {
+          "run": "run_404"
+        }
+      }
+    }
+  }
+}

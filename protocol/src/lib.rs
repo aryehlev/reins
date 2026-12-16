@@ -28,6 +28,8 @@
 //! * Capability negotiation ([`capability`]) and the checks that keep a message inside the
 //!   negotiated set.
 //! * The error registry ([`ErrorCode`]) and the error object ([`ErrorObject`]).
+//! * The HTTP binding ([`http`]): operations, paths, statuses and limits of section 11, with the
+//!   bodies in [`host`] and [`adapter`] (for example [`Lease`] and [`ErrorBody`]).
 //!
 //! # Reading and writing messages
 //!
@@ -92,6 +94,7 @@ pub mod envelope;
 pub mod error;
 pub mod events;
 pub mod host;
+pub mod http;
 pub mod ident;
 pub mod model;
 pub mod schema;
@@ -102,17 +105,19 @@ mod serde_util;
 pub const PROTOCOL_VERSION: u32 = 1;
 
 pub use crate::adapter::{
-    CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, WorkerHelloReply,
-    WorkerHelloRequest,
+    CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, Lease, LeaseRenewal,
+    LeasedRequest, WorkerAnnouncement, WorkerHelloReply, WorkerHelloRequest,
 };
-pub use crate::capability::{select_version, Capability, CapabilitySet};
+pub use crate::capability::{select_version, Capability, CapabilitySet, HostCapability};
 pub use crate::codec::{
     Disposition, Frame, LineBuffer, LineError, MessageClass, Receiver, Rejection, MAX_LINE_BYTES,
 };
 pub use crate::common::{AdapterCapability, ProtocolRange};
 pub use crate::config::RunConfig;
 pub use crate::controller::{Action, ControllerEvent, DecideReply, DecideRequest};
-pub use crate::envelope::{Empty, ErrorReply, Extensions, Reply, Request, Response, Version};
+pub use crate::envelope::{
+    Empty, ErrorBody, ErrorReply, Extensions, Reply, Request, Response, Version,
+};
 pub use crate::error::{ErrorCode, ErrorObject};
 pub use crate::events::{AnyEvent, Event};
 pub use crate::host::HostRequest;

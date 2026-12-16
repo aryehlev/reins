@@ -1,0 +1,29 @@
+{
+  "operation": "cancel",
+  "description": "No such run.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_404/cancel",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "run run_404 does not exist",
+        "data": {
+          "run": "run_404"
+        }
+      }
+    }
+  }
+}

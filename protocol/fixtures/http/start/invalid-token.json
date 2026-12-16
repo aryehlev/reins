@@ -1,0 +1,43 @@
+{
+  "operation": "start",
+  "description": "A token that matches no principal. The error does not repeat it.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-revoked-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "task": {
+        "input": {
+          "task": "Return an empty string if the input is empty."
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "builtin",
+          "name": "one-pass"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "www-authenticate": "Bearer realm=\"reins\", error=\"invalid_token\""
+    },
+    "body": {
+      "error": {
+        "code": "unauthorized",
+        "message": "the bearer token is not valid",
+        "data": {
+          "reason": "token_invalid"
+        }
+      }
+    }
+  }
+}

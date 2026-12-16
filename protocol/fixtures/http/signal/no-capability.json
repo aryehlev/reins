@@ -1,0 +1,31 @@
+{
+  "operation": "signal",
+  "description": "The run's controller did not negotiate signal.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/signal",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "input": "Also update the changelog."
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_capability",
+        "message": "the controller of run run_42 does not accept signals",
+        "data": {
+          "capability": "signal"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "operation": "renew",
+  "description": "A renewal is how a worker learns that its request was cancelled.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/renew",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "cancelled",
+        "message": "run run_42 was cancelled",
+        "data": {
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

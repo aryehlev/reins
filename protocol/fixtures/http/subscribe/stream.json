@@ -1,0 +1,146 @@
+{
+  "operation": "subscribe",
+  "description": "Durable events carry id = seq; the ephemeral event has none; a comment line is a heartbeat; the stream ends after run.completed.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events?after=18",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "accept": "text/event-stream"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store"
+    },
+    "stream": [
+      {
+        "id": "19",
+        "event": "approval.resolved",
+        "data": {
+          "type": "approval.resolved",
+          "run": "run_42",
+          "seq": 19,
+          "id": "req_8",
+          "decision": "allow",
+          "identity": "user:dana",
+          "tool": "workspace.apply_patch",
+          "effect": "run_42/5"
+        }
+      },
+      {
+        "id": "20",
+        "event": "run.status",
+        "data": {
+          "type": "run.status",
+          "run": "run_42",
+          "seq": 20,
+          "status": "running",
+          "previous": "awaiting_approval"
+        }
+      },
+      {
+        "id": "21",
+        "event": "tool.started",
+        "data": {
+          "type": "tool.started",
+          "run": "run_42",
+          "seq": 21,
+          "call": "call_5",
+          "effect": "run_42/5",
+          "tool": "workspace.apply_patch",
+          "args": {
+            "patch_ref": "diff_21"
+          },
+          "workspace": "ws_1",
+          "workspace_revision": "rev_5"
+        }
+      },
+      {
+        "comment": "keep-alive"
+      },
+      {
+        "event": "tool.progress",
+        "data": {
+          "type": "tool.progress",
+          "run": "run_42",
+          "seq": 21,
+          "ephemeral": true,
+          "call": "call_5",
+          "tool": "workspace.apply_patch",
+          "delta": {
+            "hunks_applied": 1,
+            "of": 2
+          }
+        }
+      },
+      {
+        "id": "22",
+        "event": "tool.completed",
+        "data": {
+          "type": "tool.completed",
+          "run": "run_42",
+          "seq": 22,
+          "call": "call_5",
+          "effect": "run_42/5",
+          "tool": "workspace.apply_patch",
+          "value": {
+            "applied": true,
+            "diff_ref": "diff_21"
+          },
+          "workspace_revision": "rev_6",
+          "duration_ms": 18
+        }
+      },
+      {
+        "id": "23",
+        "event": "run.completed",
+        "data": {
+          "type": "run.completed",
+          "run": "run_42",
+          "seq": 23,
+          "output": {
+            "attempts": 2
+          },
+          "diffs": [
+            {
+              "ref": "diff_21",
+              "workspace": "ws_1",
+              "base_revision": "rev_5",
+              "revision": "rev_6",
+              "bytes": 148,
+              "digest": "sha256:fa3ea0c49e006900111bd25c23cc19b2d4057e923ec93a1793f636a58ad44d1d",
+              "files": [
+                {
+                  "path": "shout.py",
+                  "change": "modified"
+                }
+              ]
+            }
+          ],
+          "evidence": [
+            {
+              "name": "check_patch",
+              "passed": true,
+              "summary": "2 of 2 tests passed",
+              "call": "call_4",
+              "effect": "run_42/6",
+              "tool": "check_patch",
+              "workspace": "ws_1",
+              "revision": "rev_6"
+            }
+          ],
+          "usage": {
+            "steps": 5,
+            "input_tokens": 1840,
+            "output_tokens": 412,
+            "cost_usd": 0.0123,
+            "elapsed_ms": 9421
+          }
+        }
+      }
+    ]
+  }
+}

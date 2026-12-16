@@ -1,0 +1,33 @@
+{
+  "operation": "reply",
+  "description": "A reply whose id is not the leased request's; the lease stays active.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_8",
+      "value": null
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "mismatched_reply",
+        "message": "lease answers call_9, not call_8",
+        "data": {
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

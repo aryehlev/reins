@@ -1,16 +1,18 @@
 //! Contract 3, runtime and adapter: the worker handshake, `invoke`, its reply and stream items,
 //! and `cancel` (`schema/adapter.schema.json`, specification section 7).
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, Deserializer};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::common::{
     AdapterCapability, Capabilities, EffectClasses, Evidence, Handles, NamedItem, Paths, PeerInfo,
     PolicyDecisionKind, ProtocolRange, ToolSpec,
 };
+use crate::controller::DecideRequest;
 use crate::envelope::{Extensions, Reply, Version};
 use crate::ident::{
-    ArtifactId, CallId, Digest, EffectId, MessageId, Name, RevisionId, RunId, WorkspaceId,
+    ArtifactId, CallId, Digest, EffectId, LeaseId, MessageId, Name, RevisionId, RunId, WorkspaceId,
 };
 use crate::serde_util::{int, opt_int, string_constant};
 
@@ -312,6 +314,127 @@ pub struct PolicyDecision {
     pub deadline_ms: Option<u64>,
 }
 
+/// Body of the remote-worker step `announce` (specification section 11.6): what a worker's
+/// `hello` result contains, with `protocol` as the range of versions the worker speaks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerAnnouncement {
+    /// Versions the worker speaks.
+    pub protocol: ProtocolRange,
+    /// The worker, for diagnostics.
+    pub worker: PeerInfo,
+    /// Protocol capabilities the worker supports.
+    pub capabilities: Capabilities,
+    /// What the worker serves.
+    pub provides: WorkerProvides,
+}
+
+/// Body of the remote-worker step `lease` (specification section 11.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseParams {
+    /// How long to wait for a request when none is available. Absent means 0. The runtime may
+    /// cap it, at no less than 30 000.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub wait_ms: Option<u64>,
+}
+
+/// The request of a [`Lease`]: a complete `decide` or `invoke` message, as it would be written to
+/// a worker's pipe. It always carries `op`, which tells the two apart.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LeasedRequest {
+    /// A request for one decision of a controller the worker provides.
+    Decide(DecideRequest),
+    /// A call of a tool or model the worker provides.
+    Invoke(InvokeRequest),
+}
+
+impl LeasedRequest {
+    /// The `id` of the request, which the reply copies.
+    pub fn id(&self) -> &MessageId {
+        match self {
+            LeasedRequest::Decide(request) => &request.id,
+            LeasedRequest::Invoke(request) => &request.id,
+        }
+    }
+
+    /// The run the request belongs to.
+    pub fn run(&self) -> &RunId {
+        match self {
+            LeasedRequest::Decide(request) => &request.run,
+            LeasedRequest::Invoke(request) => &request.run,
+        }
+    }
+}
+
+impl From<DecideRequest> for LeasedRequest {
+    fn from(request: DecideRequest) -> Self {
+        LeasedRequest::Decide(request)
+    }
+}
+
+impl From<InvokeRequest> for LeasedRequest {
+    fn from(request: InvokeRequest) -> Self {
+        LeasedRequest::Invoke(request)
+    }
+}
+
+impl Serialize for LeasedRequest {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            LeasedRequest::Decide(request) => request.serialize(serializer),
+            LeasedRequest::Invoke(request) => request.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LeasedRequest {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        match value.get("op").map(|op| op.as_str()) {
+            Some(Some("decide")) => DecideRequest::deserialize(value)
+                .map(LeasedRequest::Decide)
+                .map_err(de::Error::custom),
+            Some(Some("invoke")) => InvokeRequest::deserialize(value)
+                .map(LeasedRequest::Invoke)
+                .map_err(de::Error::custom),
+            Some(Some(other)) => Err(de::Error::custom(format_args!(
+                "a leased request is a `decide` or an `invoke` request, not `{other}`"
+            ))),
+            Some(None) => Err(de::Error::custom(
+                "`op` of a leased request is not a string",
+            )),
+            None => Err(de::Error::missing_field("op")),
+        }
+    }
+}
+
+/// Response of the remote-worker step `lease` when there is work (specification section 11.6).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lease {
+    /// The lease: the right to answer `request` until it expires.
+    pub lease: LeaseId,
+    /// Milliseconds from the response until the lease expires unless it is renewed.
+    #[serde(deserialize_with = "int")]
+    pub expires_in_ms: u64,
+    /// The leased request.
+    pub request: LeasedRequest,
+}
+
+/// Response of the remote-worker step `renew` (specification section 11.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRenewal {
+    /// Milliseconds from the response until the lease expires unless it is renewed again.
+    #[serde(deserialize_with = "int")]
+    pub expires_in_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -357,6 +480,52 @@ mod tests {
             serde_json::to_value(&hello).unwrap(),
             json!({"v": 1, "op": "hello", "id": "hello", "protocol": {"min": 1, "max": 1}, "runtime": {"name": "reins", "version": "0.1.0"}, "capabilities": ["model"]})
         );
+    }
+
+    #[test]
+    fn leases_carry_a_decide_or_an_invoke_request() {
+        let invoke = json!({"v": 1, "op": "invoke", "id": "call_9", "capability": "tool:ci.run", "run": "run_42", "args": {}, "deadline_ms": 1000});
+        let lease: Lease = serde_json::from_value(
+            json!({"lease": "lease_1", "expires_in_ms": 30000, "request": invoke}),
+        )
+        .unwrap();
+        assert!(matches!(lease.request, LeasedRequest::Invoke(_)));
+        assert_eq!(lease.request.id().as_str(), "call_9");
+        assert_eq!(lease.request.run().as_str(), "run_42");
+        assert_eq!(serde_json::to_value(&lease).unwrap()["request"], invoke);
+
+        let decide = json!({"v": 1, "op": "decide", "id": "run_42/0", "run": "run_42", "input": null, "state": {}, "event": {"type": "start"}});
+        let request: LeasedRequest = serde_json::from_value(decide.clone()).unwrap();
+        assert!(matches!(request, LeasedRequest::Decide(_)));
+        assert_eq!(serde_json::to_value(&request).unwrap(), decide);
+
+        let mut without_op = decide.clone();
+        without_op.as_object_mut().unwrap().remove("op");
+        for bad in [
+            without_op,
+            json!({"v": 1, "op": "cancel", "id": "call_9"}),
+            json!({"v": 1, "op": 7, "id": "call_9"}),
+            json!({"v": 1, "op": "invoke", "id": "call_9"}),
+            json!("invoke"),
+        ] {
+            assert!(
+                serde_json::from_value::<LeasedRequest>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_value::<Lease>(
+            json!({"lease": "lease_1", "expires_in_ms": 30000, "request": decide, "worker": "w"})
+        )
+        .is_err());
+
+        let renewal: LeaseRenewal =
+            serde_json::from_value(json!({"expires_in_ms": 30000.0})).unwrap();
+        assert_eq!(renewal.expires_in_ms, 30_000);
+        assert_eq!(
+            serde_json::from_value::<LeaseParams>(json!({})).unwrap(),
+            LeaseParams::default()
+        );
+        assert!(serde_json::from_value::<LeaseParams>(json!({"wait_ms": -1})).is_err());
     }
 
     #[test]

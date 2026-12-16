@@ -55,6 +55,15 @@ def _refuse_running_loop(loop: asyncio.AbstractEventLoop | None = None) -> None:
     )
 
 
+def _capped(wait: float | None, timeout: float | None) -> float | None:
+    """A long poll's wait, shortened so that the answer can arrive before the call's timeout (over HTTP a
+    wait the caller abandoned would otherwise hold one of the principal's waiting requests)."""
+    if wait is None or timeout is None:
+        return wait
+    left = timeout - 0.05
+    return min(wait, left) if left > 0.001 else None
+
+
 class _Loop:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
@@ -105,7 +114,8 @@ class _Loop:
 
 
 class Client:
-    """A blocking connection to a runtime it starts. Takes the arguments of :func:`reins.aio.connect`."""
+    """A blocking connection to a runtime it starts. Takes the arguments of :func:`reins.aio.connect`.
+    :meth:`connect_http` makes one for a runtime's HTTP endpoint instead."""
 
     def __init__(self, runtime: Any = None, **options: Any):
         _refuse_running_loop()
@@ -115,6 +125,21 @@ class Client:
         except BaseException:
             self._loop.stop()
             raise
+
+    @classmethod
+    def connect_http(cls, url: str, token: str, **options: Any) -> "Client":
+        """A blocking client of a runtime's HTTP endpoint. Takes the arguments of
+        :func:`reins.aio.connect_http`; :meth:`close` stops the leases of what it serves and closes its
+        requests (the runtime goes on)."""
+        _refuse_running_loop()
+        self = cls.__new__(cls)
+        self._loop = _Loop()
+        try:
+            self._client = self._loop.run(aio.connect_http(url, token, **options))
+        except BaseException:
+            self._loop.stop()
+            raise
+        return self
 
     @property
     def aio(self) -> aio.Client:
@@ -155,7 +180,7 @@ class Client:
         wait: float | None = None,
         timeout: float | None = None,
     ) -> EventsPage:
-        return self._loop.run(self._client.events(run, after, limit=limit, wait=wait), timeout)
+        return self._loop.run(self._client.events(run, after, limit=limit, wait=_capped(wait, timeout)), timeout)
 
     def subscribe(self, run: str, after: int = 0, *, timeout: float | None = None) -> "Subscription":
         return Subscription(self, self._loop.run(self._client.subscribe(run, after), timeout))
@@ -178,7 +203,7 @@ class Client:
         return self._loop.run(self._client.resume(run), timeout)
 
     def result(self, run: str, *, wait: float | None = None, timeout: float | None = None) -> RunResult:
-        return self._loop.run(self._client.result(run, wait=wait), timeout)
+        return self._loop.run(self._client.result(run, wait=_capped(wait, timeout)), timeout)
 
     def artifact(
         self, run: str, ref: str, *, offset: int | None = None, limit: int | None = None, timeout: float | None = None
@@ -193,7 +218,8 @@ class Client:
         return self._loop.run(self._client.wait(run, timeout))
 
     def close(self) -> None:
-        """Close the runtime's input, wait for it to exit and stop the background loop."""
+        """Close the runtime's input, wait for it to exit and stop the background loop (over HTTP: close the
+        client's requests and stop the background loop)."""
         if self._loop.loop.is_closed():
             return
         _refuse_running_loop(self._loop.loop)

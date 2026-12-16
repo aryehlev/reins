@@ -1,0 +1,37 @@
+{
+  "operation": "reply",
+  "description": "The deadline of the request passed while the worker held the lease.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "value": {
+        "failures": 0,
+        "passed": 240
+      }
+    }
+  },
+  "response": {
+    "status": 504,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "deadline_exceeded",
+        "message": "call call_9 passed its deadline",
+        "data": {
+          "deadline_ms": 600000,
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

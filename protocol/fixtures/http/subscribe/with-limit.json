@@ -1,0 +1,28 @@
+{
+  "operation": "subscribe",
+  "description": "limit is not allowed with a stream.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events?after=18&limit=10",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "accept": "text/event-stream"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "limit is not allowed with text/event-stream",
+        "data": {
+          "path": "/limit"
+        }
+      }
+    }
+  }
+}

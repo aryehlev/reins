@@ -10,8 +10,10 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-# The schemas are compiled into the crate with `include_str!`; the fixtures are test data.
-include = ["src/**", "schema/**", "README.md", "VERSIONING.md", "Cargo.toml"]
+# The schemas are compiled into the crate with `include_str!`; the fixtures are test data. The
+# patterns are anchored at the crate root (a bare `README.md` would also match the README of
+# `fixtures/exchanges/`).
+include = ["/src/**", "/schema/**", "/README.md", "/VERSIONING.md", "/Cargo.toml"]
 
 [dependencies]
 serde = { workspace = true }

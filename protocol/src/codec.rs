@@ -685,6 +685,45 @@ pub fn decode(line: &[u8], receiver: Receiver) -> Result<Option<Frame>, Rejectio
     }
 }
 
+/// Read the body of an HTTP request (section 11.3): one JSON text that holds an object, UTF-8
+/// without a byte order mark and without duplicate member names. Unlike a line it may span
+/// several lines; [`MAX_LINE_BYTES`] still bounds it, and the
+/// caller enforces that before reading it.
+///
+/// A body whose only fault is an unpaired surrogate escape in a string (section 2.6) is read
+/// as [`decode`] reads such a line: with U+FFFD in place of each such escape, together with the
+/// `invalid_message` error that step 7 reports for it, so that a server answers it as it would
+/// on a pipe instead of refusing the body as not JSON.
+pub fn parse_body(body: &[u8]) -> Result<(Map<String, Value>, Option<ErrorObject>), LineError> {
+    if body.starts_with(b"\xef\xbb\xbf") {
+        return Err(LineError::ByteOrderMark);
+    }
+    let text = std::str::from_utf8(body).map_err(|error| LineError::InvalidUtf8 {
+        offset: error.valid_up_to(),
+    })?;
+    match parse_text(text) {
+        Ok(message) => Ok((message, None)),
+        Err(error @ LineError::NotJson { .. }) => match find_unpaired(text) {
+            Some((unpaired, offsets)) => {
+                let mut replaced = String::with_capacity(text.len());
+                let mut copied = 0;
+                for offset in offsets {
+                    replaced.push_str(&text[copied..offset]);
+                    replaced.push_str("\\ufffd");
+                    copied = offset + 6;
+                }
+                replaced.push_str(&text[copied..]);
+                match parse_text(&replaced) {
+                    Ok(message) => Ok((message, Some(unpaired.error()))),
+                    Err(_) => Err(error),
+                }
+            }
+            None => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 /// The first unpaired surrogate escape of a JSON text.
 #[derive(Debug, PartialEq, Eq)]
 struct Unpaired {
@@ -1057,6 +1096,35 @@ mod tests {
             Value::Object(object) => object,
             other => panic!("not an object: {other}"),
         }
+    }
+
+    #[test]
+    fn bodies_span_lines_and_report_unpaired_surrogates_as_a_defect() {
+        let (body, defect) = parse_body(b"{\n  \"input\": {\"a\": 1}\n}\n").unwrap();
+        assert_eq!(Value::Object(body), json!({"input": {"a": 1}}));
+        assert!(defect.is_none());
+        let (body, defect) = parse_body(br#"{"input": "x\ud800y"}"#).unwrap();
+        assert_eq!(body["input"], json!("x\u{fffd}y"));
+        let defect = defect.expect("the escape is reported");
+        assert_eq!(defect.code, crate::ErrorCode::InvalidMessage);
+        assert_eq!(defect.data.as_ref().unwrap()["path"], json!("/input"));
+        assert!(matches!(
+            parse_body(b"\xef\xbb\xbf{}"),
+            Err(LineError::ByteOrderMark)
+        ));
+        assert!(matches!(
+            parse_body(b"[1]"),
+            Err(LineError::NotAnObject { .. })
+        ));
+        assert!(matches!(
+            parse_body(br#"{"a": 1, "a": 2}"#),
+            Err(LineError::DuplicateMember { .. })
+        ));
+        assert!(matches!(parse_body(b"{"), Err(LineError::NotJson { .. })));
+        assert!(matches!(
+            parse_body(b"\xff"),
+            Err(LineError::InvalidUtf8 { .. })
+        ));
     }
 
     #[test]

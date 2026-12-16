@@ -369,12 +369,76 @@ pub fn select_version(offered: ProtocolRange) -> Result<u32, ErrorObject> {
     })
 }
 
+string_enum! {
+    /// A host capability (specification section 3.3): negotiated in the `hello` of a host
+    /// connection only.
+    ///
+    /// A host capability governs what the host may send in its own requests. It is not a
+    /// [`Capability`]: the runtime never offers it to a worker, it does not govern `decide`
+    /// exchanges, and [`CapabilitySet`] ignores it. Over HTTP, where a host sends no `hello`,
+    /// every host capability is in effect (section 11.4).
+    HostCapability, kind = "host capability" {
+        /// Worker entries of kind `remote` in the run configuration of `start` (sections 9 and
+        /// 11.6).
+        RemoteWorkers = "remote_workers",
+    }
+}
+
+impl HostCapability {
+    /// The capability as the name a peer lists in `hello`.
+    pub fn name(self) -> CapabilityName {
+        CapabilityName::new(self.as_str())
+            .expect("the names of host capabilities are valid capability names")
+    }
+
+    /// Whether a host connection negotiated the capability: whether both the `capabilities` of
+    /// the host's `hello` request and those of the runtime's reply list it.
+    pub fn negotiated<A, B>(self, request: &[A], reply: &[B]) -> bool
+    where
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
+        request.iter().any(|name| name.as_ref() == self.as_str())
+            && reply.iter().any(|name| name.as_ref() == self.as_str())
+    }
+}
+
+impl From<HostCapability> for CapabilityName {
+    fn from(capability: HostCapability) -> CapabilityName {
+        capability.name()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::error::ErrorCode;
+
+    #[test]
+    fn host_capabilities_are_negotiated_by_hosts_only() {
+        let both = ["model", "remote_workers"];
+        let without = ["model", "tool"];
+        assert!(HostCapability::RemoteWorkers.negotiated(&both, &both));
+        assert!(!HostCapability::RemoteWorkers.negotiated(&both, &without));
+        assert!(!HostCapability::RemoteWorkers.negotiated(&without, &both));
+        // A host capability is not a capability of the decide contract: a set built from the
+        // same names does not change, and no name is shared.
+        assert_eq!(
+            CapabilitySet::from_names(both),
+            CapabilitySet::from_names(["model"])
+        );
+        for host in HostCapability::ALL {
+            assert_eq!(Capability::from_wire(host.as_str()), None);
+            assert_eq!(host.name().as_str(), host.as_str());
+        }
+        assert_eq!(
+            serde_json::to_value(HostCapability::RemoteWorkers).unwrap(),
+            json!("remote_workers")
+        );
+        assert!(serde_json::from_value::<HostCapability>(json!("workers")).is_err());
+    }
 
     #[test]
     fn the_base_set_is_always_present() {

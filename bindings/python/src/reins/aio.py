@@ -20,11 +20,12 @@ import asyncio
 import collections
 import hashlib
 import os
+import re
 import shutil
 import time
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Sequence
 
-from . import _peer
+from . import _http, _peer
 from .config import RunConfig
 from .errors import Code, ConnectionClosed, Error
 from .events import Event, EventsPage
@@ -54,6 +55,7 @@ __all__ = [
     "find_runtime",
     "runtime_args",
     "connect",
+    "connect_http",
     "attach",
     "Client",
     "Subscription",
@@ -351,23 +353,122 @@ async def attach(
     return client
 
 
+async def connect_http(
+    url: str,
+    token: str,
+    *,
+    worker: str | None = None,
+    host: PeerInfo | None = None,
+    capabilities: Sequence[str] | None = None,
+    controllers: Mapping[str, Any] | None = None,
+    tools: Any = None,
+    models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
+    leases: int = 16,
+    request_timeout: float = 120.0,
+    stream_idle: float = 45.0,
+    reconnect_timeout: float = 60.0,
+    shutdown_timeout: float = 10.0,
+    ssl_context: Any = None,
+    logger: Callable[[str], None] | None = None,
+) -> "Client":
+    """A client of a runtime's HTTP endpoint (protocol section 11), for example ``http://127.0.0.1:8411``
+    (plain HTTP only to a loopback address) or ``https://reins.example`` (``ssl_context`` overrides the
+    default TLS settings). Every request carries ``token`` as a bearer token; it is never logged and never
+    appears in an error.
+
+    The client has every host operation of :func:`connect`'s. Events long-poll, a subscription is an event
+    stream reconnected with ``Last-Event-ID`` (section 11.5) with the same bounded queue, a call keeps the
+    error codes of a pipe, and an answer outside the protocol raises :class:`reins.TransportError` (the
+    outcome is unknown, as for a lost reply). Cancelling the task that awaits a call closes its request.
+
+    There is no hello for hosts over HTTP, so nothing is sent until the first call, unless ``controllers``,
+    ``tools`` or ``models`` are served: they are announced as the remote worker ``worker`` (a name the
+    token's principal may serve) before this returns, and a loop leases the requests addressed to them and
+    answers each with the same handler code as on a pipe (section 11.6). ``leases`` bounds how many are
+    handled at once. :meth:`Client.start` then turns a controller of kind ``host`` that this client serves
+    into the remote worker's, and adds ``worker`` to the configuration's ``workers`` (kind ``remote``). With
+    a ``worker`` it is announced even when nothing is served; ``hello`` holds the runtime's answer.
+    ``policies`` are refused: a remote worker cannot provide them (section 11.6); use a static policy whose
+    defer rules the host answers with :meth:`Client.resolve`.
+
+    ``request_timeout`` bounds a request beyond the wait it asks for; ``stream_idle`` is how long an event
+    stream may be silent before it is reconnected; ``reconnect_timeout`` is how long a stream keeps trying
+    to reconnect; ``shutdown_timeout`` bounds how long :meth:`Client.close` waits for leased handlers.
+    """
+    if policies:
+        raise ValueError(
+            "a client over HTTP cannot serve policies: a remote worker cannot provide them (protocol section "
+            "11.6); use a static policy whose defer rules the host answers with resolve"
+        )
+    handlers = _peer.Handlers.build(controllers, tools, models)
+    serving = bool(handlers.controllers or handlers.tools or handlers.models)
+    if (serving or worker is not None) and (not isinstance(worker, str) or not _WORKER_NAME.fullmatch(worker)):
+        raise ValueError(
+            "serving controllers, tools or models over HTTP needs worker=, a remote worker name the token's "
+            f"principal may serve; {worker!r} is not a name"
+        )
+    if leases < 1:
+        raise ValueError("leases must be at least 1")
+    endpoint = _http.Endpoint(url, token, request_timeout=request_timeout, ssl_context=ssl_context)
+    conn = _http.HttpConnection(endpoint, handlers, log=logger, stream_idle=stream_idle, reconnect_timeout=reconnect_timeout)
+    client = Client(None, handlers, proc=None, shutdown_timeout=shutdown_timeout, logger=logger, trace=None, conn=conn)
+    if worker is None:
+        return client
+    offered = list(capabilities) if capabilities is not None else served_capabilities(controllers)
+    peer = host or PeerInfo("reins-python", VERSION)
+    leaser = _http.Leaser(
+        endpoint,
+        handlers,
+        worker=worker,
+        announcement=_http.announcement(handlers, name=peer.name, version=peer.version, capabilities=offered),
+        log=conn.log,
+        leases=leases,
+    )
+
+    def announced(result: dict[str, Any]) -> None:
+        client.hello = HelloResult.from_json(result)
+        client.capabilities = negotiate(offered, client.hello.capabilities)
+
+    leaser.on_announce = announced
+    conn.worker = worker
+    conn.serving = serving
+    conn.leaser = leaser
+    try:
+        await leaser.announce()
+    except BaseException as exc:
+        await client._terminate(ConnectionClosed("connecting over HTTP failed"), kill=True, quiet=True)
+        raise exc from None
+    if serving:
+        leaser.start()
+    return client
+
+
+#: A protocol Name (common.schema.json#/$defs/Name).
+_WORKER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+
+
 class Client:
-    """A connection to a runtime. Make one with :func:`connect` or :func:`attach`."""
+    """A connection to a runtime. Make one with :func:`connect`, :func:`attach` or :func:`connect_http`."""
 
     def __init__(
         self,
-        transport: _peer.Transport,
+        transport: _peer.Transport | None,
         handlers: _peer.Handlers,
         *,
         proc: _Process | None,
         shutdown_timeout: float,
         logger: Callable[[str], None] | None,
         trace: Callable[[str, bytes], None] | None,
+        conn: Any = None,
     ):
         self._proc = proc
         self._shutdown_timeout = shutdown_timeout
-        self._conn = _peer.Connection(transport, handlers, role="host", peer="the runtime", trace=trace, log=logger)
-        self._conn.describe = self._describe
+        if conn is None:
+            assert transport is not None
+            conn = _peer.Connection(transport, handlers, role="host", peer="the runtime", trace=trace, log=logger)
+            conn.describe = self._describe
+        self._conn = conn
         self._described = False
         self._closing: asyncio.Task[None] | None = None
         self.hello: HelloResult | None = None
@@ -473,6 +574,9 @@ class Client:
     async def _shutdown(self, cause: Error, kill: bool, quiet: bool) -> None:
         self._described = True  # the cause of a deliberate close needs no description
         self._conn.fail(cause)
+        if isinstance(self._conn, _http.HttpConnection):
+            await self._conn.aclose(self._shutdown_timeout)
+            return
         if self._proc is None:
             await self._conn.aclose_io(self._shutdown_timeout)
             await self._conn.wait_handlers(self._shutdown_timeout)

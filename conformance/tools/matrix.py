@@ -53,8 +53,10 @@ HOST_OPS = ["hello", "start", "events", "subscribe", "unsubscribe", "signal", "r
             "resume", "result", "artifact"]
 SERVED = ["controllers", "tools", "models", "policies"]
 CATEGORIES = ["results", "signals", "resolution", "cancellation", "recovery", "permissions",
-              "host-extensions", "workers", "malformed", "unknown-types", "payloads", "version"]
-OUTCOMES = ["passed", "failed", "unsupported", "expected_failure", "unexpected_pass"]
+              "host-extensions", "workers", "malformed", "unknown-types", "payloads", "version", "http"]
+OUTCOMES = ["passed", "failed", "unsupported", "expected_failure", "unexpected_pass", "not_applicable"]
+# The transport of a scenario's run other than HTTP, by the scenario's transport.
+NATIVE = {"runtime": "pipes", "fake": "attach", "raw": "raw"}
 # What a cell shows: an outcome, "stale" (a result for another version of the scenario file) or
 # None (no result).
 CELL = {
@@ -63,6 +65,7 @@ CELL = {
     "unsupported": "unsupported",
     "expected_failure": "xfail",
     "unexpected_pass": "**XPASS**",
+    "not_applicable": "n/a",
     "stale": "**STALE**",
     None: "not run",
 }
@@ -115,6 +118,14 @@ def check_scenario(path: Path, scenario) -> None:
     packages = scenario.get("worker_packages", [])
     if not isinstance(packages, list) or any(item not in WORKER_PACKAGES for item in packages):
         raise InputError(f"{path}: worker_packages must list some of {', '.join(WORKER_PACKAGES)}")
+    declared = scenario.get("not_applicable", {})
+    if not isinstance(declared, dict) or any(key not in ("pipes", "http") or not isinstance(reason, str)
+                                             or not reason.strip() for key, reason in declared.items()):
+        raise InputError(f"{path}: not_applicable must map pipes or http to a reason")
+    if scenario["transport"] != "runtime" and "http" not in declared:
+        raise InputError(f"{path}: a scenario of transport {scenario['transport']} must declare not_applicable.http")
+    if len(declared) > 1:
+        raise InputError(f"{path}: a scenario must apply to at least one transport")
 
 
 def load_scenarios() -> tuple[dict[str, dict], dict[str, str]]:
@@ -159,16 +170,20 @@ def load_results() -> list[dict]:
                 for item in items:
                     if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                         problems.append(f"a scenario entry without a name: {item!r}")
+                    elif item.get("transport") not in TRANSPORTS:
+                        problems.append(f"{item['name']}: transport must be one of {', '.join(TRANSPORTS)}")
                     elif item.get("outcome") not in OUTCOMES:
                         problems.append(f"{item['name']}: unknown outcome {item.get('outcome')!r}")
                     elif not isinstance(item.get("digest"), str) or not DIGEST.fullmatch(item["digest"]):
                         problems.append(f"{item['name']}: digest is not a SHA-256 in lowercase hex")
                     elif not isinstance(item.get("detail", ""), str):
                         problems.append(f"{item['name']}: detail is not a string")
-                    elif item["name"] in seen:
-                        problems.append(f"{item['name']} is listed twice")
+                    elif item["outcome"] == "not_applicable" and not item.get("detail"):
+                        problems.append(f"{item['name']}: a not_applicable entry needs the reason as its detail")
+                    elif (item["name"], item["transport"]) in seen:
+                        problems.append(f"{item['name']} is listed twice for {item['transport']}")
                     else:
-                        seen.add(item["name"])
+                        seen.add((item["name"], item["transport"]))
             if report.get("runner") and path.stem != report["runner"]:
                 problems.append(f"the file of runner {report['runner']!r} must be {report['runner']}.json")
         if problems:
@@ -215,6 +230,7 @@ def served(scenario: dict) -> set[str]:
 
 
 def tally(cells: list[str | None]) -> str:
+    cells = [cell for cell in cells if cell != "not_applicable"]
     total = len(cells)
     if total == 0:
         return "—"
@@ -231,23 +247,38 @@ def tally(cells: list[str | None]) -> str:
 
 
 def stale_results(digests: dict[str, str], results: list[dict]) -> list[tuple[str, str]]:
-    """(runner, scenario) of every result for another version of a scenario file that exists."""
-    return [(report["runner"], item["name"]) for report in results for item in report["scenarios"]
-            if item["name"] in digests and item["digest"] != digests[item["name"]]]
+    """(runner, scenario over transport) of every result for another version of a scenario file
+    that exists."""
+    return sorted({(report["runner"], f"{item['name']} ({item['transport']})") for report in results
+                   for item in report["scenarios"]
+                   if item["name"] in digests and item["digest"] != digests[item["name"]]})
 
 
 def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[dict]) -> str:
     outcomes = {
-        report["runner"]: {item["name"]: item for item in report["scenarios"]} for report in results
+        report["runner"]: {(item["name"], item["transport"]): item for item in report["scenarios"]}
+        for report in results
     }
     runners = [report["runner"] for report in results]
 
-    def state(runner: str, name: str) -> str | None:
-        """What the runner's result says of the scenario: its outcome, "stale", or None."""
-        item = outcomes[runner].get(name)
+    def transports_of(name: str) -> list[str]:
+        """The transports a scenario is played over: its own and HTTP."""
+        return [NATIVE[scenarios[name]["transport"]], "http"]
+
+    def state(runner: str, name: str, transport: str) -> str | None:
+        """What the runner's result says of the scenario over the transport: its outcome, "stale",
+        or None. A transport the scenario declares not applicable is "not_applicable" whatever the
+        runner wrote."""
+        key = "http" if transport == "http" else "pipes"
+        if key in scenarios[name].get("not_applicable", {}):
+            return "not_applicable"
+        item = outcomes[runner].get((name, transport))
         if item is None:
             return None
         return item["outcome"] if item["digest"] == digests[name] else "stale"
+
+    def states(runner: str, name: str) -> list[str | None]:
+        return [state(runner, name, transport) for transport in transports_of(name)]
 
     package_scenarios = [name for name, scenario in scenarios.items() if scenario["transport"] != RUNTIME_ONLY]
     runtime_only = [name for name, scenario in scenarios.items() if scenario["transport"] == RUNTIME_ONLY]
@@ -264,8 +295,11 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         "Cells: `pass`; `**FAIL**`; `xfail`, a known defect the scenario declares (`expected_failure`); `**XPASS**`, a",
         "scenario declared to fail that passed; `unsupported`, a scenario the binding cannot express that the scenario",
         "declares optional; `**STALE**`, a result for another version of the scenario file (it changed after the",
-        "run); `not run`, no result for it. A cell marked † is a scenario of transport `raw`: the runner writes and",
-        "reads the lines itself, so it checks the runtime, not the runner's package, and counts apart.",
+        "run); `not run`, no result for it; `n/a`, a transport the scenario declares it cannot be played over",
+        "(`not_applicable`, with the reason below). Each scenario is played over its own transport and over HTTP, so a",
+        "cell holds two outcomes: `pipes · http` (`attach · http` for transport `fake`). A cell marked † is a scenario",
+        "of transport `raw`: the runner writes and reads the lines itself, so it checks the runtime, not the runner's",
+        "package, and counts apart.",
         "",
         "## Packages and transports",
         "",
@@ -274,27 +308,36 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         out += ["No results yet.", ""]
     else:
         header = ["Runner", "Package", "Version", "Language"] + [f"`{name}`" for name in PACKAGE_TRANSPORTS] + \
-                 ["passed", "failed", "xfail", "unsupported", "stale", "not run", f"runtime only (`{RUNTIME_ONLY}`)"]
+                 ["passed", "failed", "xfail", "unsupported", "stale", "not run", "n/a",
+                  f"runtime only (`{RUNTIME_ONLY}`)"]
         rows = []
         for report in results:
             runner = report["runner"]
             counts = {outcome: 0 for outcome in [*OUTCOMES, "stale", None]}
             for name in package_scenarios:
-                counts[state(runner, name)] += 1
+                for outcome in states(runner, name):
+                    counts[outcome] += 1
+            by_transport = []
+            for transport in PACKAGE_TRANSPORTS:
+                cells = [state(runner, name, transport) for name in package_scenarios
+                         if transport in transports_of(name)]
+                by_transport.append(tally(cells) if transport in report["transports"] else "—")
             rows.append([
                 f"`{runner}`", escape(report["package"]), escape(report["version"]),
-                escape(report["language"]),
-                *["yes" if name in report["transports"] else "—" for name in PACKAGE_TRANSPORTS],
+                escape(report["language"]), *by_transport,
                 str(counts["passed"]), str(counts["failed"] + counts["unexpected_pass"]),
                 str(counts["expected_failure"]), str(counts["unsupported"]), str(counts["stale"]), str(counts[None]),
-                tally([state(runner, name) for name in runtime_only]),
+                str(counts["not_applicable"]),
+                tally([state(runner, name, RUNTIME_ONLY) for name in runtime_only]),
             ])
         out += table(header, rows)
         out += [""]
     out += [
         f"The counts are of the {len(package_scenarios)} scenarios the runner plays through its package (transports "
-        f"`runtime` and `fake`); the last column, of the {len(runtime_only)} scenarios of transport `{RUNTIME_ONLY}`, "
-        "which the runner writes to the runtime itself.",
+        "`runtime` and `fake`), each over its own transport and over HTTP: a transport column is passed of the "
+        "scenarios that apply over it, `n/a` counts the pairs a scenario declares not applicable. The last column is "
+        f"of the {len(runtime_only)} scenarios of transport `{RUNTIME_ONLY}`, which the runner writes to the runtime "
+        "itself (over HTTP they are not applicable).",
         "",
         "Transports of the packages:",
         "",
@@ -315,7 +358,7 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
             row = [f"[`{name}`](scenarios/{name}.json)", escape(scenario["title"]), f"`{scenario['transport']}`"]
             mark = "†" if scenario["transport"] == RUNTIME_ONLY else ""
             for runner in runners:
-                row.append(CELL[state(runner, name)] + mark)
+                row.append(" · ".join(CELL[outcome] for outcome in states(runner, name)) + mark)
             rows.append(row)
         out += table(["Scenario", "What it checks", "Transport"] + [f"`{runner}`" for runner in runners], rows)
         out += [""]
@@ -327,7 +370,7 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
             names = [name for name in package_scenarios if has(scenarios[name], key)]
             row = [label(key), str(len(names))]
             for runner in runners:
-                row.append(tally([state(runner, name) for name in names]))
+                row.append(tally([outcome for name in names for outcome in states(runner, name)]))
             rows.append(row)
         lines += table([column, "Scenarios"] + [f"`{runner}`" for runner in runners], rows)
         lines += [""]
@@ -338,19 +381,25 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         "Protocol capabilities of version 1 (section 3.3), by the scenarios that declare they exercise them: passed "
         "of the scenarios that exercise the capability. The runtime does not offer `children`.",
         "Capability", CAPABILITIES, lambda scenario, key: key in scenario.get("capabilities", []))
+    out += [
+        "Each coverage table counts a scenario once per transport it applies over (its own and HTTP).",
+        "",
+    ]
     out += coverage(
         "Host operations",
         "Host operations (section 8) the binding sends in each scenario's steps, through its public API.",
         "Operation", HOST_OPS, lambda scenario, key: key in host_ops(scenario))
     out += coverage(
         "Served extensions",
-        "What the host serves on its own connection (section 8.12), through the binding's API for it.",
+        "What the host serves on its own connection (section 8.12), through the binding's API for it; over HTTP the "
+        "binding serves controllers, tools and models as a remote worker (section 11.6), and policies are not "
+        "applicable.",
         "Served by the host", SERVED, lambda scenario, key: key in served(scenario))
     out += coverage(
         "Worker packages",
-        "Worker SDKs that scenarios run as worker processes of the runtime (`config.workers`), next to a host in the "
-        "runner's language: passed of the scenarios whose `worker_packages` name the SDK. The Go binding has no "
-        "worker SDK.",
+        "Worker SDKs that scenarios run as worker processes of the runtime (`config.workers`) or as remote workers "
+        "over HTTP (`remote_workers`), next to a host in the runner's language: passed of the scenarios whose "
+        "`worker_packages` name the SDK. The Go binding has no worker SDK.",
         "Worker SDK", list(WORKER_PACKAGES), lambda scenario, key: key in scenario.get("worker_packages", []),
         lambda key: f"`{key}`: {WORKER_PACKAGES[key]}")
 
@@ -368,6 +417,18 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         out += table(["Scenario", "Runners", "Reason"], rows)
         out += [""]
 
+    inapplicable = [(name, key, reason) for name, scenario in scenarios.items()
+                    for key, reason in sorted(scenario.get("not_applicable", {}).items())]
+    out += ["## Not applicable", ""]
+    if not inapplicable:
+        out += ["Every scenario applies over every transport.", ""]
+    else:
+        out += ["Pairs of scenario and transport that the scenario declares it cannot be played over "
+                "(`not_applicable`); every runner reports them as `n/a` with this reason.", ""]
+        out += table(["Scenario", "Transport", "Reason"],
+                     [[f"`{name}`", f"`{key}`", escape(reason)] for name, key, reason in inapplicable])
+        out += [""]
+
     optional = [(name, scenario["optional"]) for name, scenario in scenarios.items() if "optional" in scenario]
     if optional:
         out += ["## Optional scenarios", ""]
@@ -377,12 +438,13 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
 
     failures = []
     for runner in runners:
-        for name, item in sorted(outcomes[runner].items()):
+        for (name, transport), item in sorted(outcomes[runner].items()):
             if item["outcome"] in ("failed", "unexpected_pass", "unsupported") and item.get("detail"):
-                failures.append([f"`{runner}`", f"`{name}`", CELL[item["outcome"]], escape(item["detail"])[:400]])
+                failures.append([f"`{runner}`", f"`{name}`", f"`{transport}`", CELL[item["outcome"]],
+                                 escape(item["detail"])[:400]])
     out += ["## Failures", ""]
     if failures:
-        out += table(["Runner", "Scenario", "Outcome", "Detail"], failures)
+        out += table(["Runner", "Scenario", "Transport", "Outcome", "Detail"], failures)
     else:
         out += ["None."]
     out += [""]
@@ -394,7 +456,7 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         out += [f"* `{runner}`: `{name}`" for runner, name in sorted(stale)]
         out += [""]
 
-    unknown = sorted({(runner, name) for runner in runners for name in outcomes[runner] if name not in scenarios})
+    unknown = sorted({(runner, name) for runner in runners for name, _ in outcomes[runner] if name not in scenarios})
     if unknown:
         out += ["## Results for scenarios that no longer exist", ""]
         out += [f"* `{runner}`: `{name}`" for runner, name in unknown]

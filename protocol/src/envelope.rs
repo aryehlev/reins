@@ -147,6 +147,28 @@ impl<'de> Deserialize<'de> for Extensions {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 
+/// The body of a failed HTTP response (specification section 11.3): `{"error": <error object>}`,
+/// without `v` and `id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorBody {
+    /// What went wrong.
+    pub error: ErrorObject,
+}
+
+impl ErrorBody {
+    /// The body that carries `error`.
+    pub fn new(error: ErrorObject) -> Self {
+        Self { error }
+    }
+}
+
+impl From<ErrorReply> for ErrorBody {
+    fn from(reply: ErrorReply) -> Self {
+        Self { error: reply.error }
+    }
+}
+
 /// A reply that reports the failure of a request, in any of the three contracts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ErrorReply {
@@ -308,6 +330,30 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorCode;
+
+    #[test]
+    fn an_error_body_is_the_error_alone() {
+        let reply = ErrorReply::new(
+            "h1".parse().unwrap(),
+            ErrorObject::new(ErrorCode::NotFound, "run run_404 does not exist"),
+        );
+        let body = ErrorBody::from(reply);
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({"error": {"code": "not_found", "message": "run run_404 does not exist"}})
+        );
+        assert_eq!(body, ErrorBody::new(body.error.clone()));
+        for bad in [
+            json!({"v": 1, "error": {"code": "not_found", "message": "m"}}),
+            json!({"error": {"code": "forbidden", "message": "m"}}),
+            json!({"code": "not_found", "message": "m"}),
+        ] {
+            assert!(
+                serde_json::from_value::<ErrorBody>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn version_is_one() {

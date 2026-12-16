@@ -1,0 +1,25 @@
+{
+  "operation": "events",
+  "description": "The principal has reached its limit of waiting requests: answered at once, with Retry-After.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events?after=18&wait_ms=30000",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "2"
+    },
+    "body": {
+      "events": [],
+      "next": 18,
+      "status": "awaiting_approval",
+      "done": false
+    }
+  }
+}

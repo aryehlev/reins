@@ -38,13 +38,17 @@
       "description": "Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content.",
       "$ref": "#/$defs/Id"
     },
+    "LeaseId": {
+      "description": "Identifier of a lease that gives one remote worker the right to answer one request (section 11.6). Chosen by the runtime, unique across restarts and not guessable.",
+      "$ref": "#/$defs/Id"
+    },
     "Name": {
       "description": "Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -.",
       "type": "string",
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "CapabilityName": {
-      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget. Receivers MUST ignore names they do not know.",
+      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, and the host capability remote_workers. Receivers MUST ignore names they do not know.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },
@@ -179,6 +183,19 @@
       "properties": {"v": {"$ref": "#/$defs/Version"}, "id": {"$ref": "#/$defs/MessageId"}, "error": {"$ref": "#/$defs/Error"}},
       "required": ["v", "id", "error"],
       "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ErrorBody": {
+      "description": "Body of a failed HTTP response (section 11.3): the error object alone, without `v` and `id`.",
+      "type": "object",
+      "properties": {"error": {"$ref": "#/$defs/Error"}},
+      "required": ["error"],
+      "additionalProperties": false
+    },
+    "Empty": {
+      "description": "An object without members: the HTTP request body of an operation whose parameters are all in the path, and the response to an accepted remote-worker `delta` or `reply`.",
+      "type": "object",
+      "properties": {},
       "additionalProperties": false
     },
     "Usage": {

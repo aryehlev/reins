@@ -5,6 +5,12 @@ It plays each scenario of ``conformance/scenarios`` through the public API of th
 ``fake`` (the other end plays the scenario's transcript), and a plain subprocess for transport ``raw``. What
 the scenario's host serves is served with the binding's own handler types (controllers, ``reins.Tool``,
 model providers and policies), and every handler records what it saw for the ``calls`` steps.
+
+Over HTTP (``run_scenario(..., http=True)``) the runtime serves its HTTP endpoint only, with the runner's
+principals (tests/http_runtime.py); the host is a client of ``reins.aio.connect_http`` that serves the
+host's controllers, tools and models as the remote worker ``conformance-host``, steps that name another
+``principal`` go through clients of their own, and the scenario's ``remote_workers`` are processes that
+serve over the endpoint (conformance/README.md, "Transports").
 """
 
 from __future__ import annotations
@@ -14,6 +20,7 @@ import base64
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -24,6 +31,7 @@ from typing import Any, Callable
 import reins
 from reins import aio
 
+from http_runtime import HttpRuntime, Principal, new_token
 from conformance_patterns import (
     NO_SOURCE,
     ScenarioError,
@@ -42,6 +50,12 @@ CALL_TIMEOUT = 30.0
 STREAM_LIMIT = 1 << 26
 
 FINAL = ("completed", "failed", "cancelled")
+
+#: The remote worker name the host announces over HTTP.
+HOST_WORKER = "conformance-host"
+#: The endpoint's principals other than the host, by the scenario's name for them ("unknown" has none: its
+#: token is in no settings).
+PRINCIPALS = {"restricted": "conformance-restricted", "limited": "conformance-limited", "unknown": ""}
 
 
 def timeout_of(step: dict[str, Any]) -> float:
@@ -585,8 +599,116 @@ def response_of(value: Any) -> reins.Response:
     raise Problem(f"the binding cannot express the response {short(value)}")
 
 
+class Collector:
+    """The events of a background subscription (a ``subscribe`` step with ``background``), read as they
+    arrive until a ``collect`` step takes them."""
+
+    def __init__(self, subscription: aio.Subscription):
+        self.subscription = subscription
+        self.durable: list[Any] = []
+        self.ephemeral: list[Any] = []
+        self.ended = False
+        self.error: BaseException | None = None
+        self.changed = asyncio.Event()
+        self.task = asyncio.get_running_loop().create_task(self._run())
+
+    async def _run(self) -> None:
+        try:
+            async for event in self.subscription:
+                (self.ephemeral if event.is_ephemeral else self.durable).append(wire(event))
+                self.changed.set()
+            self.ended = self.subscription.ended
+        except reins.Error as exc:
+            self.error = exc
+        finally:
+            self.changed.set()
+
+    async def close(self) -> None:
+        try:
+            await asyncio.wait_for(self.subscription.close(), 5)
+        except (reins.Error, asyncio.TimeoutError, TimeoutError):
+            pass
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+class RemoteWorker:
+    """A remote worker process of a scenario: it gets the endpoint in ``$REINS_URL``, a file with the token
+    of the principal ``conformance-workers`` in ``$REINS_TOKEN_FILE`` and its name in ``$REINS_WORKER``, and
+    prints ``ready`` once announced."""
+
+    def __init__(self, name: str, process: asyncio.subprocess.Process):
+        self.name = name
+        self.process = process
+        self.stderr = bytearray()
+        self._tasks: list[asyncio.Task[Any]] = []
+
+    @classmethod
+    async def start(cls, name: str, spec: dict[str, Any], server: HttpRuntime) -> "RemoteWorker":
+        token_file = server.dir / f"worker-{name}.token"
+        token_file.write_text(server.tokens["conformance-workers"] + "\n")
+        token_file.chmod(0o600)
+        env = dict(os.environ)
+        env.update({"REINS_URL": server.endpoint, "REINS_TOKEN_FILE": str(token_file), "REINS_WORKER": name})
+        env.update({key: str(value) for key, value in spec.get("env", {}).items()})
+        command = [str(item) for item in spec["command"]]
+        process = await asyncio.create_subprocess_exec(
+            *command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        worker = cls(name, process)
+        loop = asyncio.get_running_loop()
+        worker._tasks.append(loop.create_task(worker._read_stderr()))
+        try:
+            await asyncio.wait_for(worker._ready(), 30)
+        except (asyncio.TimeoutError, TimeoutError):
+            await worker.stop()
+            raise Problem(f"the remote worker {name} did not print ready within 30s: {worker.stderr.decode('utf-8', 'replace')}") from None
+        except Problem:
+            await worker.stop()
+            raise
+        worker._tasks.append(loop.create_task(worker._drain()))
+        return worker
+
+    async def _ready(self) -> None:
+        assert self.process.stdout is not None
+        while True:
+            line = await self.process.stdout.readline()
+            if not line:
+                await asyncio.sleep(0.1)
+                raise Problem(
+                    f"the remote worker {self.name} ended its output without printing ready: "
+                    f"{self.stderr.decode('utf-8', 'replace')}"
+                )
+            if line.strip() == b"ready":
+                return
+
+    async def _drain(self) -> None:
+        assert self.process.stdout is not None
+        while await self.process.stdout.read(1 << 16):
+            pass
+
+    async def _read_stderr(self) -> None:
+        assert self.process.stderr is not None
+        while True:
+            chunk = await self.process.stderr.read(1 << 16)
+            if not chunk:
+                return
+            self.stderr += chunk
+            del self.stderr[: max(0, len(self.stderr) - 8192)]
+
+    async def stop(self) -> None:
+        """Kill the worker by its process ID."""
+        if self.process.returncode is None:
+            self.process.kill()
+        await self.process.wait()
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
 class Runner:
-    def __init__(self, runtime: str, tmp: str, args: list[str], host: Host):
+    def __init__(self, runtime: str, tmp: str, args: list[str], host: Host, *, http: bool = False,
+                 remote: dict[str, Any] | None = None):
         self.runtime = runtime
         self.tmp = tmp
         self.args = args
@@ -596,8 +718,18 @@ class Runner:
         self.raw: RawConnection | None = None
         self.fake: FakeRuntime | None = None
         self.stderr: list[str] = []
+        # Over HTTP: the runtime serving the endpoint, the clients of the other principals, the background
+        # subscriptions and the remote worker processes.
+        self.http = http
+        self.remote = remote or {}
+        self.server: HttpRuntime | None = None
+        self.principals: dict[str, aio.Client] = {}
+        self.background: dict[str, Collector] = {}
+        self.workers: list[RemoteWorker] = []
 
     async def connect(self) -> aio.Client:
+        if self.http:
+            return await self.connect_http()
         return await asyncio.wait_for(
             aio.connect(
                 self.runtime,
@@ -608,6 +740,60 @@ class Runner:
             ),
             CALL_TIMEOUT,
         )
+
+    async def connect_http(self) -> aio.Client:
+        if self.server is None:
+            await self.start_server()
+        assert self.server is not None
+        options = self.host.options()
+        if options.get("policies"):
+            raise Problem("the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http")
+        return await asyncio.wait_for(
+            aio.connect_http(self.server.endpoint, self.server.tokens["conformance-host"], worker=HOST_WORKER, **options),
+            CALL_TIMEOUT,
+        )
+
+    async def start_server(self) -> None:
+        """Start the runtime with the runner's principals, then the scenario's remote workers."""
+        remote = sorted(self.remote)
+        principals = [
+            Principal("conformance-host", host=True, workers=[HOST_WORKER], act_for_others=True, process_workers=True),
+            Principal("conformance-restricted", workers=["conformance-nobody"]),
+            Principal("conformance-limited", host=True),
+        ]
+        if remote:
+            principals.append(Principal("conformance-workers", workers=remote))
+        server = HttpRuntime(
+            runtime=self.runtime,
+            dir=Path(self.tmp, ".http"),
+            principals=principals,
+            # Short leases make a served handler learn of a cancellation within half a second.
+            http={"lease_ms": 1000, "heartbeat_ms": 1000},
+            args=self.args,
+            cwd=self.tmp,
+        )
+        try:
+            await asyncio.to_thread(server.start)
+        except RuntimeError as exc:
+            raise Problem(f"starting the runtime: {exc}") from None
+        self.server = server
+        for name in remote:
+            self.workers.append(await RemoteWorker.start(name, self.remote[name], server))
+
+    async def principal_client(self, principal: str) -> aio.Client:
+        """The client of another principal of the endpoint."""
+        if not self.http or self.server is None:
+            raise Problem(f"the step names the principal {principal!r}, which exists only over HTTP")
+        client = self.principals.get(principal)
+        if client is not None:
+            return client
+        if principal not in PRINCIPALS:
+            raise Problem(f"unknown principal {principal!r}")
+        name = PRINCIPALS[principal]
+        token = self.server.tokens[name] if name else new_token()
+        client = await aio.connect_http(self.server.endpoint, token)
+        self.principals[principal] = client
+        return client
 
     async def start_fake(self, transcript: list[dict[str, Any]]) -> aio.Client:
         host_socket, fake_socket = socket.socketpair()
@@ -712,7 +898,11 @@ class Runner:
                 raise Problem("there is no fake runtime")
             await self.fake.wait(timeout_of(step))
             return Outcome(none=True)
+        if op == "collect":
+            return await self.collect(step)
         client = self.need_client()
+        if "principal" in step:
+            client = await self.principal_client(str(step["principal"]))
         if op == "hello":
             hello = wire(client.hello)
             hello["negotiated"] = list(client.capabilities)
@@ -728,6 +918,8 @@ class Runner:
             wait = as_int(step["wait_ms"], "wait_ms") / 1000.0 if "wait_ms" in step else None
             return await outcome_of(client.events(run, as_int(step.get("after", 0), "after"), limit=limit, wait=wait))
         if op == "subscribe":
+            if "background" in step:
+                return await self.subscribe_background(client, run, str(step["background"]), step)
             return await self.subscribe(client, run, step)
         if op == "signal":
             return await outcome_of(client.signal(run, step.get("input")))
@@ -799,6 +991,50 @@ class Runner:
                 return Outcome(failure=wire(exc))
         return Outcome(value={"events": durable, "ephemeral": ephemeral, "ended": ended})
 
+    async def subscribe_background(self, client: aio.Client, run: str, name: str, step: dict[str, Any]) -> Outcome:
+        if name in self.background:
+            raise Problem(f"a background subscription {name!r} is open already")
+        try:
+            subscription = await asyncio.wait_for(client.subscribe(run, as_int(step.get("after", 0), "after")), CALL_TIMEOUT)
+        except reins.Error as exc:
+            return Outcome(failure=wire(exc))
+        self.background[name] = Collector(subscription)
+        return Outcome(value={})
+
+    async def collect(self, step: dict[str, Any]) -> Outcome:
+        """The events a background subscription delivered: until ``count`` durable events, its end or its
+        failure."""
+        name = str(step.get("subscription"))
+        collector = self.background.get(name)
+        if collector is None:
+            raise Problem(f"no background subscription {name!r}")
+        count = as_int(step["count"], "count") if "count" in step else -1
+        timeout = timeout_of(step)
+        deadline = time.monotonic() + timeout
+        while True:
+            collector.changed.clear()
+            if collector.task.done() or (count >= 0 and len(collector.durable) >= count):
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise Problem(
+                    f"the subscription {name} delivered {len(collector.durable)} durable events and no end within {timeout}s"
+                )
+            try:
+                await asyncio.wait_for(collector.changed.wait(), left)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        ended = False
+        if collector.task.done():
+            ended = collector.ended
+            if not ended and isinstance(collector.error, reins.Error):
+                del self.background[name]
+                return Outcome(failure=wire(collector.error))
+        else:
+            await collector.close()
+        del self.background[name]
+        return Outcome(value={"events": list(collector.durable), "ephemeral": list(collector.ephemeral), "ended": ended})
+
     async def resume(self, client: aio.Client, run: str, step: dict[str, Any]) -> Outcome:
         retry = as_int(step["retry_ms"], "retry_ms") / 1000.0 if "retry_ms" in step else 0.0
         deadline = time.monotonic() + retry
@@ -857,6 +1093,9 @@ class Runner:
             await self.raw.close()
             self.raw = await RawConnection.start(self.runtime, self.args, self.tmp)
             return
+        if self.http:
+            await self.restart_http(mode)
+            return
         if self.client is None:
             raise Problem("there is no runtime to restart")
         client, self.client = self.client, None
@@ -870,6 +1109,24 @@ class Runner:
         try:
             self.client = await self.connect()
         except reins.Error as exc:
+            raise Problem(f"the new runtime: {exc}") from None
+
+    async def restart_http(self, mode: str) -> None:
+        """Stop the runtime (kill: SIGKILL; close: SIGTERM, which must end it with status 0) and start it again
+        on the same address, store and arguments. The clients stay: they reconnect, and the host's remote
+        worker announces itself again."""
+        server = self.server
+        if server is None:
+            raise Problem("there is no runtime to restart")
+        if mode == "kill":
+            await asyncio.to_thread(server.kill)
+        else:
+            code = await asyncio.to_thread(server.stop)
+            if code != 0:
+                raise Problem(f"stopping the runtime: it exited with {code}: {server.stderr()[-2000:]}")
+        try:
+            await asyncio.to_thread(server.restart)
+        except RuntimeError as exc:
             raise Problem(f"the new runtime: {exc}") from None
 
     async def raw_step(self, op: str, step: dict[str, Any]) -> Outcome:
@@ -906,8 +1163,37 @@ class Runner:
             return Outcome(none=True)
         raise Problem(f"unknown raw step {op!r}")
 
+    async def finish_http(self) -> str | None:
+        first: str | None = None
+        for name in list(self.background):
+            await self.background.pop(name).close()
+        for client in self.principals.values():
+            try:
+                await client.close()
+            except reins.Error:
+                pass
+        for worker in self.workers:
+            await worker.stop()
+        if self.client is not None:
+            client, self.client = self.client, None
+            try:
+                await client.close()
+            except reins.Error as exc:
+                first = f"closing the client: {exc}"
+        if self.server is not None:
+            try:
+                code = await asyncio.to_thread(self.server.stop)
+            except RuntimeError as exc:
+                first = first or f"stopping the runtime: {exc}"
+            else:
+                if code != 0:
+                    first = first or f"stopping the runtime: it exited with {code}: {self.server.stderr()[-2000:]}"
+        return first
+
     async def finish(self) -> str | None:
         """Stop what the scenario started; the first problem in doing so."""
+        if self.http:
+            return await self.finish_http()
         first: str | None = None
         if self.fake is not None:
             self.fake.close_output()
@@ -929,8 +1215,8 @@ class Runner:
         return first
 
 
-async def run_scenario(doc: dict[str, Any], runtime: str) -> str | None:
-    """Play one scenario: None when it passed, otherwise why it failed."""
+async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) -> str | None:
+    """Play one scenario, over HTTP when ``http``: None when it passed, otherwise why it failed."""
     tmp = tempfile.mkdtemp(prefix="reins-conformance-")
     try:
         tmp = os.path.realpath(tmp)
@@ -945,7 +1231,7 @@ async def run_scenario(doc: dict[str, Any], runtime: str) -> str | None:
             target.write_text(content, encoding="utf-8")
         args = list(doc.get("runtime", {}).get("args", []))
         host = Host(doc.get("host"))
-        runner = Runner(runtime, tmp, args, host)
+        runner = Runner(runtime, tmp, args, host, http=http, remote=doc.get("remote_workers"))
         failure: str | None = None
         try:
             await runner.play(doc)

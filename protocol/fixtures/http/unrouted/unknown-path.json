@@ -1,0 +1,27 @@
+{
+  "operation": null,
+  "description": "A path that matches no operation.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/logs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_op",
+        "message": "GET /v1/runs/run_42/logs is not an operation",
+        "data": {
+          "op": "GET /v1/runs/run_42/logs"
+        }
+      }
+    }
+  }
+}

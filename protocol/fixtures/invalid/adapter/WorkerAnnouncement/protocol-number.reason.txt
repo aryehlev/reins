@@ -1,0 +1,1 @@
+protocol is a number; an announcement states the range {min, max} it speaks.

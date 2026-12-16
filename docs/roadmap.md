@@ -1,0 +1,232 @@
+# Roadmap
+
+What Reins does not do yet, and in what order the known gaps should close. Section 1 is the design of the
+first item of the plan's "Later" row, parallel workers, which is specified but not implemented. Section 2 covers
+the rest of that row. Section 3 is a prioritized list of the other open items, each with a link to where it is
+described in full. Nothing here is a commitment to a date.
+
+The plan's row:
+
+> Later: Parallel workers, remote execution, richer retrieval, language-specific tooling and optional learning.
+> Exit test: Independent workers produce checked patches. Overlapping edits trigger explicit conflict handling.
+
+and its section 5: "Add child tasks with inherited restrictions, smaller budgets, bounded fan-out and explicit
+joins after single-run recovery works. Return child evidence to the parent for conflict resolution and
+verification."
+
+## 1. Parallel workers: child runs
+
+### 1.1 Where it stands
+
+**The specification reserves child runs completely; the engine implements none of it.**
+
+What the protocol already defines (version 1, unchanged since revision 1.0):
+
+* the optional capability `children` ([section 3.3](../protocol/README.md#33-protocol-capabilities-of-version-1));
+* the actions `spawn` (`children: [ChildSpec]`, each `{key, controller?, input, budget?, grants?}`) and `join`
+  (`runs?`), and the controller events `spawn` (`{children: [{key, run}]}`) and `join`
+  (`{children: [ChildResult]}`, each `{key, run, status, output?, diffs, evidence, error?}`)
+  ([sections 6.2 and 6.4](../protocol/README.md#64-actions)), with schemas and fixtures;
+* the host events `child.started` (`child`, `key`, `effect`) and `child.finished` (`child`, `key`, `status`), and
+  the member `parent` of `run.started` ([section 8.14](../protocol/README.md#814-event-catalogue));
+* `budget.max_concurrency`, the number of children executing at once, beyond which children wait, and the rule
+  that a child's consumption counts against its parent too
+  ([section 10.8](../protocol/README.md#108-budgets-and-deadlines));
+* the semantics ([section 10.11](../protocol/README.md#1011-child-runs)): a child is a run of its own with its own
+  ID, log and result; its grants are the parent's or a subset (a grant the parent lacks fails the `spawn` with
+  `validation_failed` and creates no child); its limits are capped by what the parent has left; it works on a
+  workspace forked from the current revision of the parent's default workspace; it cannot use a tool, model
+  role or policy the parent does not have; the host resolves a child's requests under the child's run ID while
+  the parent stays `running`; cancelling a parent cancels its children;
+* the gate rule for child evidence ([section 10.9](../protocol/README.md#109-evidence-and-the-verification-gate)):
+  joined evidence enters the parent's ledger with its original binding and counts only for the identical
+  revision.
+
+What `reins-core` has ([`core/README.md`](../core/README.md#what-is-not-implemented)): the engine removes
+`children` from what it offers (`core/src/engine/mod.rs`), so `spawn` and `join` fail with
+`unsupported_action`, and the reducer refuses them should one get through (`core/src/reducer.rs`). The run
+record is laid out so that child runs can be added without changing it, but the hooks themselves are missing:
+
+* the run phases are `Decide`, `Act` and `Ended` (`core/src/record.rs`); there is no phase that waits for other
+  runs;
+* the `Store` commits one run record at a time under a compare-and-swap of its version; it has no operation
+  that spans two runs;
+* budgets and usage belong to one record; nothing schedules runs under `max_concurrency`;
+* workspace forks (`WorkspaceRecord.parent`) exist within one run only, and `reins-tools` keeps one object store
+  per run, so a revision of one run cannot be opened by another
+  ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run));
+* cancellation tokens nest from a run to its calls (`CancelToken::child`), not from a run to other runs;
+* the runtime, the bindings' script controllers and the conformance suite have no notion of a child.
+
+**Decision for step 7 (Part G).** Implementing child runs means a new phase with its recovery, cross-run
+budget accounting, a scheduler, cancellation across runs, cross-run workspace forks, a conflict-aware apply,
+runtime and binding support, and conformance scenarios. Any subset would contradict a rule of section 10.11 or
+the durability rules of section 10.3 (for example a `spawn` that a crash can duplicate, or children whose
+consumption the parent never sees). The brief forbids half-implementing it, so it stays specified and
+unimplemented in 0.1.0, and this section is its design.
+
+### 1.2 Design sketch
+
+The sketch keeps the engine's existing model: one record per run, one compare-and-swap commit per step,
+durable intent before effects, recovery from the record alone.
+
+**Negotiation.** The engine offers `children` once all of the following exists. The built-in controllers and
+the script controllers of every binding opt in explicitly; host and worker controllers negotiate it per
+connection as today (with the caveat of [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller)).
+
+**`spawn` is an effect with a stable effect ID** (`<run>/<revision>`, section 10.2). Its decision and intent are
+committed first, like every action. Executing it:
+
+1. Validate every `ChildSpec` before creating anything: unique keys; `grants` a subset of the parent's
+   effective grants; a `controller` the parent may use (see the open questions); the fan-out limits below. Any
+   failure is the `spawn` event's `validation_failed`, with no child created.
+2. Derive each child's run ID deterministically from the effect ID and the key, so that executing the `spawn`
+   again after a crash finds the children it already created (`create` reports that the run exists; the
+   engine checks that the stored child names this parent and key) instead of creating new ones.
+3. Create each child as a run of its own: configuration inherited from the parent and restricted (grants,
+   limits), `task.input` from the spec, `run.started` with `parent`, and a default workspace forked from the
+   parent's default workspace at its current revision.
+4. Commit the parent last: one `child.started` per child and the controller event `spawn` with the run IDs.
+
+Because the intent is durable before any child exists, a crash between steps 3 and 4 is completed by recovery
+(intent without result: execute again, which step 2 makes idempotent). No child can exist that its parent
+will not learn about.
+
+**Bounded fan-out.** `max_concurrency` limits how many children execute at once; the others are created, so
+that the `spawn` event can name them, but are not driven until a slot frees. The protocol bounds neither the
+number of children of one `spawn`, nor the total per run, nor the depth (a child can negotiate `children`
+itself). The design adds limits in the runtime's settings (children per `spawn`, per run, and depth), refused
+with `validation_failed` and `data.limit`; whether they also become additive members of `budget` is an open
+question.
+
+**Smaller budgets, by reservation.** At `spawn`, each child's limit is the smaller of its spec and what the
+parent has left, and the parent **reserves** it: the reserved amount is subtracted from what the parent has
+left until the child is joined, when the child's actual usage replaces the reservation. The parent therefore
+can never be overspent by children running in parallel, and no step of a child has to write the parent's
+record, which keeps commits to one record. Usage still adds up as section 10.8 requires: the parent's usage
+includes each joined child's usage. A spec without a `budget` for a limit the parent has set needs a rule
+(split the rest evenly among the children of the `spawn`, or refuse); see the open questions.
+
+**Explicit joins.** `join` puts the parent into a new durable phase, *join*, that names the children it waits
+for (`runs`, or every child not yet joined). The engine executing the parent watches the children's store
+heads, as it already watches its own head every `watch_ms`; a head carries the status, so this needs no
+cross-run write. When every named child is final, the engine reads their results and commits, in one commit of
+the parent, a `child.finished` for each, the `join` event with one `ChildResult` each (output, diffs, evidence
+with its original binding, error), the joined evidence into the ledger, and the replacement of reservations by
+usage. Everything in that commit is derived from the children's stored records, so a recovery that finds the
+parent in the join phase recomputes it identically. While it waits, the parent is `running` (section 10.11),
+its elapsed time counts, and a child's pending approval is resolved by the host under the child's ID.
+
+**Cancellation and failure.** A cancelled parent records the cancellation, then cancels each child that is not
+final (one commit per child, idempotent); a recovery of a cancelled parent finishes that. A failed or cancelled
+child does not fail its parent: the parent learns it from `status` and `error` in the `ChildResult` and decides.
+
+**Conflict handling for overlapping edits.** Children start from the same base revision and work in separate
+workspaces, so their edits never interfere while they run; they can only conflict when the parent combines
+them, and the parent does that explicitly, through a tool, never the runtime on its own:
+
+* `workspace.apply_patch` (in `reins-tools`) already applies a verified diff only after checking the base hash
+  of every file it touches, refusing with `stale_revision`, `data.paths` and `data.actual` and changing nothing
+  when one differs. The design lets it take a child's `DiffRef` (an artifact of a child of the same run) instead
+  of inline text. Applying a second child's diff that touched a file the first one changed fails exactly on the
+  overlapping files: that is the explicit conflict of the plan's exit test.
+* The controller decides what follows: keep one side, spawn a further child with both diffs as its input to
+  reconcile them, or ask a model to merge, then check the result. Approvals of each apply are bound to the base
+  hashes as for any patch (section 10.4).
+* Verification stays exact: a child's evidence is bound to the child's revisions. If the parent's candidate is
+  byte-identical to a child's final tree (one child's diff applied to an unchanged base), the revision is the
+  same and that evidence counts at the parent's gate, provided revisions are comparable across a parent and
+  its children (section 10.10 promises equality only within a run; see the open questions). After a real
+  merge the candidate is a new revision, and the parent runs its checks again on it. "Independent workers
+  produce checked patches" is then literally true: each child's patch arrives with evidence for its own
+  revision, and the parent's result carries evidence for the merged one.
+
+**Runtime and bindings.** The runtime resolves a child's extensions from the parent's (host-served controllers
+and tools on the same connection, the same built-ins and MCP servers); worker processes are per run today, so a
+child either starts its own (bounded by `max_concurrency`) or shares its parent's, an open question. The script
+controllers of Rust, Go, Python and TypeScript get `spawn` and `join` calls whose outcomes are journal entries,
+which first needs the journal format in the protocol
+([G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies)).
+
+**What would prove it** (all of it before `children` is offered): the crash matrix of `core/tests/crash_matrix.rs`
+extended to every store write of a `spawn` and a `join` (no duplicate or lost child, the same result after
+recovery); two engines and a killed process during a join; reservations that make overspending impossible with
+children running in parallel; `max_concurrency` with more children than slots; a cancel cascade; a child's
+approval resolved while the parent waits; two children whose diffs overlap, with the conflict surfaced and
+resolved by the controller; conformance scenarios for each, run by every binding.
+
+### 1.3 Open questions
+
+1. **Fan-out limits:** settings of the runtime only, or also additive `budget` members (a protocol revision)?
+   Defaults?
+2. **Budgets without a child spec:** split what the parent has left evenly among the children of a `spawn`, or
+   require explicit child budgets when the parent has a limit?
+3. **Which controllers a child may name:** any controller the runtime can resolve for the parent, only the
+   parent's own, or a list in the configuration? Section 10.11 restricts tools, model roles and policies, not
+   controllers.
+4. **`join` errors and deadlines:** what joining a run that is not a child, or a child already joined, returns
+   (`validation_failed` in the `join` event is the natural choice), and whether `join` takes a deadline (an
+   additive member, or `config.deadlines`).
+5. **Revisions across runs:** section 10.10 promises equal revisions mean equal content within a run. Child
+   evidence counting at the parent's gate needs the same promise across a parent and its children, and the
+   workspace provider needs a shared object store or seeding
+   ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run)).
+6. **Workers of children:** a process per child (isolation, cost) or the parent's (shared state between
+   children)?
+7. **The host's view:** should the parent's `result` list its children (an additive member of the result), or is
+   `child.started`/`child.finished` in the parent's log enough?
+8. **Reclaiming children's workspaces** once joined
+   ([P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed)).
+
+### 1.4 Order of work
+
+1. Prerequisites: revisions across runs (entry 8) and workspace discard (P7).
+2. Specification, as a protocol revision with notes in `VERSIONING.md`: answers to the open questions, the
+   `DiffRef` argument of `workspace.apply_patch`, fan-out limits.
+3. `reins-core`: the join phase, `spawn` and `join` execution, reservations, scheduling, cancellation, recovery,
+   with the tests above; then offer `children`.
+4. `reins-tools` and `reins-runtime`: the diff-reference apply, resolution of children's extensions.
+5. Bindings: `spawn`/`join` in the script controllers and their journals; conformance scenarios; the matrix.
+
+## 2. The rest of the "Later" row
+
+* **Remote execution.** Step 7 adds remote workers that lease requests over HTTP (protocol section 11; see
+  [`CHANGELOG.md`](../CHANGELOG.md) once it lands). Workspaces are `local` and `disposable` directories on the
+  runtime's machine; container or remote-sandbox workspaces (the plan's "container or remote sandbox") would be
+  further workspace kinds (`x_…` today, section 10.10) behind the same `WorkspaceProvider` trait, and are not
+  started. Isolation levels are `none`, `process` and an optional Linux `sandbox` (`unshare`).
+* **Richer retrieval.** Context today is the repository map and rules files of `RepoContext`
+  ([`coding/README.md`](../coding/README.md)) or a context builder linked into the runtime. A host or a worker
+  cannot serve a context builder yet
+  ([P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker)),
+  which is the first step for retrieval written outside Rust.
+* **Language-specific tooling.** Check profiles are detected per directory
+  ([`adapters/tools/README.md`](../adapters/tools/README.md)); language servers for symbols and diagnostics
+  (plan section 4) are not started.
+* **Optional learning.** Observers receive redacted events and remote export is opt-in (protocol sections 10.13
+  and 12); there is no learning component, and observers cannot be served by a host or a worker (P8).
+
+## 3. Other open items, by priority
+
+Each item links to its full description. "High" items affect correctness, recovery or what a peer in another
+language can do at all; "Medium" items have a documented workaround; "Low" items are conveniences.
+
+| Priority | Item | Where |
+|---|---|---|
+| High | Release prerequisites: licence texts, and the registry names `reins` taken on crates.io and PyPI. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet) |
+| High | Recovery after a crash waits for the dead owner's lease to expire (60 s by default): a forced `resume` or a heartbeat lease. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead) |
+| High | A worker or host controller cannot learn the run's tool specifications or its `verify.require`; Rust's built-ins can. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications), [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement) |
+| High | Cross-language contracts specified only by Rust code: the script journal and the verified-diff format (only Rust can apply a verified diff). | [G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies), [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff) |
+| High | A worker tool's isolation is its own claim; the runtime does not contain worker processes. | [P2](missing-primitives.md#p2-a-worker-tools-isolation-is-the-workers-own-claim) |
+| High | Call IDs are unique per run, but a host connection serves many runs. | [R2](missing-primitives.md#r2-call-ids-are-unique-per-run-but-a-host-connection-serves-many-runs) |
+| Medium | Deadlines: a decide request does not carry its deadline, and `Policy::decide` has none. | [G4](missing-primitives.md#g4-a-decide-request-does-not-carry-its-deadline), [R4](missing-primitives.md#r4-policydecide-has-no-deadline-and-no-cancellation) |
+| Medium | Artifacts: workers cannot read or create them, in-process tools have no sink on the call. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts), [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core) |
+| Medium | Workspaces: trials cannot be discarded, finished runs are never reclaimed, revisions belong to one run. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed), [8](missing-primitives.md#8-revisions-belong-to-one-run) |
+| Medium | Hosts: what a host serves is fixed by its `hello`; capabilities are negotiated per connection, not per controller; context builders, verifiers and observers cannot be served. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello), [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller), [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker) |
+| Medium | The Go binding has no worker SDK and no script helpers for trial workspaces or structured model calls. | [`bindings/go/README.md`](../bindings/go/README.md#gaps) |
+| Medium | Platforms: tested on Linux only; `reins-tools` does not support Windows; workers die with the runtime (`PR_SET_PDEATHSIG`) on Linux only. | [`runtime/README.md`](../runtime/README.md#workers-sections-7-and-9), [`adapters/tools/README.md`](../adapters/tools/README.md) |
+| Medium | Live model APIs are covered by opt-in smoke tests that were not run for 0.1.0; the canonical chat request has text and tool calls only. | [`adapters/models/README.md`](../adapters/models/README.md) |
+| Low | `start` has no distinct error for "the runtime's settings forbid this configuration"; `unsubscribe` of a finished subscription is unspecified. | [R1](missing-primitives.md#r1-no-error-for-the-runtimes-settings-forbid-this-configuration-at-start), [G6](missing-primitives.md#g6-unsubscribe-of-a-subscription-that-is-over-is-not-specified) |
+| Low | MCP over stdio only, without sampling, elicitation or roots; SQLite on one machine and local file systems, with no retention. | [`adapters/mcp/README.md`](../adapters/mcp/README.md), [`adapters/sqlite/README.md`](../adapters/sqlite/README.md) |
+| Low | Rust API conveniences: per-run controller options in `Agent`, reads and listings at a revision, a read-only tool set, listings with metadata. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options), [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision), [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing) |
+| Low | A Go script that awaits something other than its context cannot be detected. | [G7](missing-primitives.md#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context) |

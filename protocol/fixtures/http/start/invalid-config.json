@@ -1,0 +1,42 @@
+{
+  "operation": "start",
+  "description": "Params are validated as on a pipe; data.path points into the params, without /params.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "task": {
+        "input": {
+          "task": "Return an empty string if the input is empty."
+        }
+      },
+      "config": {
+        "version": 2,
+        "controller": {
+          "kind": "builtin",
+          "name": "one-pass"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "config.version must be 1",
+        "data": {
+          "path": "/config/version"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "lease_expired",
+    "message": "the lease was already answered",
+    "data": {
+      "reason": "answered",
+      "lease": "lease_V7kq2mX9bLr4TfK1sZ0aWc"
+    }
+  }
+}

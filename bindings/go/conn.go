@@ -127,6 +127,9 @@ type Client struct {
 	readerDone chan struct{}
 	closeOnce  sync.Once
 	closeErr   error
+
+	// http is set for a client of an HTTP endpoint (ConnectHTTP).
+	http *httpConn
 }
 
 // pending is a request this host sent that awaits its reply.
@@ -424,9 +427,19 @@ func (c *Client) Err() error {
 // left running (its reply is never sent). Operations in flight fail at once with ErrClosed.
 // Close returns an error when the runtime did not exit cleanly. It is safe to call from
 // several goroutines; every call returns the same error.
+//
+// For a client of an HTTP endpoint (ConnectHTTP), Close cancels the requests in flight, closes
+// the event streams, stops leasing, and cancels the handlers of leased requests (their leases
+// expire unanswered); the runtime keeps running.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
-		c.closeErr = c.terminate(fmt.Errorf("%w: Close was called", ErrClosed), false)
+		cause := fmt.Errorf("%w: Close was called", ErrClosed)
+		if c.http != nil {
+			c.fail(cause)
+			c.closeErr = c.http.shutdown()
+			return
+		}
+		c.closeErr = c.terminate(cause, false)
 	})
 	return c.closeErr
 }
@@ -558,7 +571,9 @@ func (c *Client) fail(cause error) {
 	for _, sub := range subs {
 		sub.finish(cause, false)
 	}
-	c.out.close()
+	if c.out != nil {
+		c.out.close()
+	}
 }
 
 // closedErr is the error of an operation on an ended connection.
@@ -626,6 +641,9 @@ func encodeLine(message any) ([]byte, error) {
 
 // do sends a host request and waits for its reply; out receives the decoded result.
 func (c *Client) do(ctx context.Context, op string, params any, out any, sub *Subscription) error {
+	if c.http != nil {
+		return c.http.do(ctx, op, params, out, sub)
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}

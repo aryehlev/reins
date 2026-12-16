@@ -1,0 +1,43 @@
+{
+  "operation": "start",
+  "description": "An HTTP host serves no controller: a controller of kind host cannot be started over HTTP.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "task": {
+        "input": {
+          "task": "Return an empty string if the input is empty."
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "host",
+          "name": "triage"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "validation_failed",
+        "message": "a host that uses HTTP serves no controller; use a remote worker",
+        "data": {
+          "stage": "config",
+          "path": "/config/controller/kind"
+        }
+      }
+    }
+  }
+}

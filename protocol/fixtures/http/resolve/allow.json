@@ -1,0 +1,31 @@
+{
+  "operation": "resolve",
+  "description": "The recorded identity is the principal's name.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/requests/req_8/resolve",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "response": {
+        "decision": "allow",
+        "reason": "The patch touches tests only."
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "run": "run_42",
+      "request": "req_8",
+      "status": "running",
+      "seq": 20
+    }
+  }
+}

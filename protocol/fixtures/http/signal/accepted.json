@@ -1,0 +1,28 @@
+{
+  "operation": "signal",
+  "description": "The body is the params of signal without run.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/signal",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "input": {
+        "constraint": "Do not change the public API."
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "signal": "sig_1",
+      "seq": 13
+    }
+  }
+}

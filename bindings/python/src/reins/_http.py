@@ -1,0 +1,993 @@
+"""The HTTP transport of protocol section 11, for :func:`reins.aio.connect_http` and
+:func:`reins.worker.serve_http`.
+
+The client is a small HTTP/1.1 client on asyncio streams (standard library only), one connection per
+request. asyncio rather than ``http.client`` in threads because every request must be cancellable while it
+waits (a cancelled task, a closed client, a long poll capped at the caller's deadline, an event stream that
+stays open for the life of a run): cancelling the task closes the socket at once, where a thread blocked in
+``http.client`` cannot be interrupted.
+
+What crosses the wire is the protocol's: the token goes in ``Authorization`` only and never into a message,
+an error or a log line.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import re
+import ssl
+import time
+from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
+
+from . import _json, _peer, _schema
+from .errors import Code, ConnectionClosed, Error, TransportError
+
+MAX_BODY = 16 << 20
+_TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
+_UNRESERVED = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_STATUS = {
+    Code.INVALID_MESSAGE: 400,
+    Code.UNSUPPORTED_VERSION: 400,
+    Code.UNSUPPORTED_OP: 400,
+    Code.UNSUPPORTED_ACTION: 400,
+    Code.UNSUPPORTED_CAPABILITY: 400,
+    Code.UNAUTHORIZED: 401,
+    Code.NOT_FOUND: 404,
+    Code.CONFLICT: 409,
+    Code.STALE_REVISION: 409,
+    Code.REQUEST_NOT_PENDING: 409,
+    Code.ALREADY_RESOLVED: 409,
+    Code.MISMATCHED_REPLY: 409,
+    Code.CANCELLED: 409,
+    Code.LEASE_EXPIRED: 410,
+    Code.VALIDATION_FAILED: 422,
+    Code.ISOLATION_UNAVAILABLE: 422,
+    Code.DEADLINE_EXCEEDED: 504,
+}
+_ERROR_STATUSES = frozenset({400, 401, 404, 409, 410, 422, 500, 504})
+_REPLY_DEFINITIONS = {
+    "start": "StartReply",
+    "events": "EventsReply",
+    "signal": "SignalReply",
+    "resolve": "ResolveReply",
+    "cancel": "CancelReply",
+    "resume": "ResumeReply",
+    "result": "ResultReply",
+    "artifact": "ArtifactReply",
+}
+FINAL_EVENTS = frozenset({"run.completed", "run.failed", "run.cancelled"})
+
+
+def status_of(code: str) -> int:
+    """The HTTP status of an error code (section 11.1)."""
+    return _STATUS.get(code, 500)
+
+
+def segment(value: str) -> str:
+    """Percent-encode one path parameter (section 11.3): every byte outside ``A-Z a-z 0-9 - . _ ~`` with
+    upper-case hex digits; a segment made only of dots is encoded completely, so that nothing between the
+    client and the server takes it for ``.`` or ``..``."""
+    raw = value.encode("utf-8")
+    only_dots = bool(raw) and raw.strip(b".") == b""
+    out = []
+    for byte in raw:
+        if byte in _UNRESERVED and not (only_dots and byte == ord(".")):
+            out.append(chr(byte))
+        else:
+            out.append(f"%{byte:02X}")
+    return "".join(out)
+
+
+def check_token(token: Any) -> str:
+    if not isinstance(token, str) or not 32 <= len(token) <= 1024 or not _TOKEN.fullmatch(token):
+        raise ValueError(
+            "the token must be 32 to 1024 characters of RFC 6750 b64token (A-Z a-z 0-9 - . _ ~ + / and trailing =)"
+        )
+    return token
+
+
+def _loopback(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _query_integer(name: str, value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= (1 << 53) - 1:
+        raise Error(Code.INVALID_MESSAGE, f"{name}: {value!r} is not an integer from 0 to 2^53 - 1", data={"path": "/" + name})
+    return str(value)
+
+
+def _encode_body(value: Any) -> bytes:
+    data = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(data) > MAX_BODY:
+        raise Error(
+            Code.INVALID_MESSAGE,
+            f"the body needs {len(data)} bytes, more than the {MAX_BODY} a request may hold; larger content travels as an artifact",
+            data={"reason": "too_large", "limit": MAX_BODY},
+        )
+    return data
+
+
+class _Answer:
+    def __init__(self, status: int, headers: dict[str, str], body: bytes):
+        self.status = status
+        self.headers = headers
+        self.body = body
+
+    def retry_after(self) -> float | None:
+        value = self.headers.get("retry-after", "").strip()
+        if not value.isdigit():
+            return None
+        return float(max(1, int(value)))
+
+
+def _media_type(value: str) -> tuple[str, dict[str, str]]:
+    parts = [part.strip() for part in value.split(";")]
+    params = {}
+    for part in parts[1:]:
+        if "=" in part:
+            key, _, val = part.partition("=")
+            params[key.strip().lower()] = val.strip().strip('"')
+    return parts[0].lower(), params
+
+
+def _is_json(headers: Mapping[str, str]) -> bool:
+    media, params = _media_type(headers.get("content-type", ""))
+    return media == "application/json" and params.get("charset", "utf-8").lower() == "utf-8"
+
+
+class _Body:
+    """The body of a response as it arrives: by Content-Length, chunked, or until the connection closes."""
+
+    def __init__(self, reader: asyncio.StreamReader, headers: Mapping[str, str]):
+        self._reader = reader
+        self._chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        length = headers.get("content-length")
+        self._left: int | None = int(length) if length is not None and length.strip().isdigit() else None
+        self._chunk_left = 0
+        self._done = False
+
+    async def read(self) -> bytes:
+        """The next part of the body; b"" at its end."""
+        if self._done:
+            return b""
+        if self._chunked:
+            if self._chunk_left == 0:
+                size_line = await self._reader.readline()
+                if not size_line:
+                    raise ConnectionError("the connection closed inside a chunked body")
+                size = int(size_line.split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    while (await self._reader.readline()) not in (b"\r\n", b"\n", b""):
+                        pass
+                    self._done = True
+                    return b""
+                self._chunk_left = size
+            data = await self._reader.read(min(self._chunk_left, 1 << 16))
+            if not data:
+                raise ConnectionError("the connection closed inside a chunk")
+            self._chunk_left -= len(data)
+            if self._chunk_left == 0:
+                await self._reader.readexactly(2)
+            return data
+        if self._left is not None:
+            if self._left == 0:
+                self._done = True
+                return b""
+            data = await self._reader.read(min(self._left, 1 << 16))
+            if not data:
+                raise ConnectionError("the connection closed before the end of the body")
+            self._left -= len(data)
+            return data
+        data = await self._reader.read(1 << 16)
+        if not data:
+            self._done = True
+        return data
+
+
+class Endpoint:
+    """An HTTP endpoint of a runtime and the token of one principal."""
+
+    def __init__(self, url: str, token: str, *, request_timeout: float = 120.0, ssl_context: ssl.SSLContext | None = None):
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"the endpoint {url!r} is not an http or https URL with a host")
+        if parts.username is not None or parts.password is not None or parts.query or parts.fragment:
+            raise ValueError(f"the endpoint {url!r} must be scheme://host[:port][/path], without user information, query or fragment")
+        if parts.scheme == "http" and not _loopback(parts.hostname):
+            raise ValueError(
+                f"the endpoint {url!r} is plain HTTP to a host that is not a loopback address; requests carry a "
+                "bearer token and must use TLS (protocol section 11.1)"
+            )
+        self.host = parts.hostname
+        self.port = parts.port or (443 if parts.scheme == "https" else 80)
+        self.authority = parts.netloc
+        self.prefix = parts.path.rstrip("/")
+        self.tls = ssl_context or (ssl.create_default_context() if parts.scheme == "https" else None)
+        self.url = url
+        self._auth = "Bearer " + check_token(token)
+        self.request_timeout = request_timeout
+        self.validator = _schema.default()
+        self._writers: set[asyncio.StreamWriter] = set()
+        self._closed = False
+        #: A waiting request is not sent before this time (Retry-After of a principal at its limit).
+        self._waits_not_before = 0.0
+
+    def close(self) -> None:
+        """Abort every request in flight."""
+        self._closed = True
+        for writer in list(self._writers):
+            writer.transport.abort()
+
+    async def _open(self, method: str, path: str, query: list[tuple[str, str]], body: bytes | None,
+                    accept: str, extra: Mapping[str, str] | None) -> tuple[int, dict[str, str], _Body, asyncio.StreamWriter]:
+        if self._closed:
+            raise ConnectionClosed("the client is closed")
+        reader, writer = await asyncio.open_connection(
+            self.host, self.port, ssl=self.tls, server_hostname=self.host if self.tls else None, limit=1 << 16
+        )
+        self._writers.add(writer)
+        try:
+            target = self.prefix + path
+            if query:
+                target += "?" + "&".join(f"{name}={value}" for name, value in query)
+            lines = [
+                f"{method} {target} HTTP/1.1",
+                f"Host: {self.authority}",
+                f"Authorization: {self._auth}",
+                f"Accept: {accept}",
+                "Connection: close",
+            ]
+            for name, value in (extra or {}).items():
+                lines.append(f"{name}: {value}")
+            if body is not None:
+                lines.append("Content-Type: application/json")
+                lines.append(f"Content-Length: {len(body)}")
+            writer.write(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + (body or b""))
+            await writer.drain()
+            status_line = await reader.readline()
+            parts = status_line.decode("latin-1").split(" ", 2)
+            if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
+                raise ConnectionError(f"not an HTTP response: {status_line[:80]!r}")
+            status = int(parts[1])
+            headers: dict[str, str] = {}
+            for _ in range(256):
+                line = await reader.readline()
+                if line in (b"\r\n", b"\n"):
+                    break
+                if not line:
+                    raise ConnectionError("the connection closed inside the response's head")
+                name, _, value = line.decode("latin-1").partition(":")
+                key = name.strip().lower()
+                headers[key] = (headers[key] + ", " if key in headers else "") + value.strip()
+            else:
+                raise ConnectionError("the response has too many headers")
+            return status, headers, _Body(reader, headers), writer
+        except BaseException:
+            self._writers.discard(writer)
+            writer.transport.abort()
+            raise
+
+    def _done(self, writer: asyncio.StreamWriter) -> None:
+        self._writers.discard(writer)
+        writer.transport.abort()
+
+    async def _exchange_once(self, method: str, path: str, query: list[tuple[str, str]], body: bytes | None,
+                             wait: float) -> _Answer:
+        what = f"{method} {path}"
+
+        async def exchange() -> _Answer:
+            status, headers, reader, writer = await self._open(method, path, query, body, "application/json", None)
+            try:
+                data = bytearray()
+                while True:
+                    part = await reader.read()
+                    if not part:
+                        break
+                    data += part
+                    if len(data) > MAX_BODY:
+                        raise TransportError(f"{what}: the answer is longer than {MAX_BODY} bytes")
+                return _Answer(status, headers, bytes(data))
+            finally:
+                self._done(writer)
+
+        try:
+            return await asyncio.wait_for(exchange(), wait + self.request_timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            raise TransportError(f"{what}: no answer within {wait + self.request_timeout:.0f}s") from None
+        except (OSError, ConnectionError, ValueError, asyncio.IncompleteReadError) as exc:
+            if self._closed:
+                raise ConnectionClosed("the connection to the runtime is closed: close was called") from None
+            raise TransportError(f"{what}: {exc or type(exc).__name__}") from None
+
+    async def send(self, method: str, path: str, *, query: list[tuple[str, str]] | None = None, body: Any = None,
+                   wait: float = 0.0, waiting: bool = False) -> _Answer:
+        """Send a request and classify its answer: a 2xx answer is returned, an error status with its
+        ErrorBody raises the protocol :class:`Error`, anything else raises :class:`TransportError`. A request
+        refused before it ran (500 internal, too_many_requests) is sent again after its Retry-After, at most
+        five times."""
+        encoded = None if body is None else _encode_body(body)
+        for attempt in range(6):
+            if waiting:
+                delay = self._waits_not_before - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            answer = await self._exchange_once(method, path, query or [], encoded, wait)
+            retry = answer.retry_after()
+            if waiting and retry is not None:
+                self._waits_not_before = max(self._waits_not_before, time.monotonic() + retry)
+            try:
+                self.classify(f"{method} {path}", answer)
+            except Error as exc:
+                if (attempt < 5 and type(exc) is Error and exc.code == Code.INTERNAL and exc.retryable
+                        and (exc.data or {}).get("reason") == "too_many_requests"):
+                    await asyncio.sleep(retry or 1.0)
+                    continue
+                raise
+            return answer
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    def classify(self, what: str, answer: _Answer) -> None:
+        """Check an answer (section 11.3); raise the protocol error or a transport error."""
+        if answer.status == 204:
+            if answer.body:
+                raise TransportError(f"{what}: a 204 answer with a body")
+            return
+        if answer.status == 200:
+            return
+        if answer.status in _ERROR_STATUSES:
+            if not _is_json(answer.headers):
+                raise TransportError(f"{what}: HTTP {answer.status} without a protocol body")
+            error = self.error_body(what, answer.body)
+            if status_of(error.code) != answer.status:
+                raise TransportError(f"{what}: HTTP {answer.status} carries the code {error.code}, whose status is {status_of(error.code)}")
+            raise error
+        raise TransportError(f"{what}: HTTP {answer.status} is not an answer of the protocol")
+
+    def error_body(self, what: str, body: bytes) -> Error:
+        try:
+            message = _json.parse_line(body)
+        except _json.Malformed as exc:
+            raise TransportError(f"{what}: the error body is not JSON: {exc}") from None
+        issues = self.validator.issues(_schema.definition("common.schema.json", "ErrorBody"), message)
+        if issues:
+            raise TransportError(f"{what}: the error body does not validate: {issues[0].path}: {issues[0].reason}")
+        return Error.from_json(message["error"])
+
+    def result(self, what: str, answer: _Answer, definition: tuple[str, str], envelope: bool) -> Any:
+        """The body of a 200 answer, validated against a definition: a host reply definition (the body in a
+        reply envelope, as on a pipe) or a definition of the body itself."""
+        if not _is_json(answer.headers):
+            raise TransportError(f"{what}: a 200 answer of type {answer.headers.get('content-type')!r}")
+        try:
+            result = _json.parse_line(answer.body)
+        except _json.Malformed as exc:
+            raise Error(Code.INVALID_MESSAGE, f"the answer to {what} is not a JSON object: {exc}") from None
+        value = {"v": 1, "id": "http", "result": result} if envelope else result
+        issues = self.validator.issues(_schema.definition(*definition), value)
+        if issues:
+            first = issues[0]
+            raise _peer.invalid(f"the answer to {what} does not validate: {first.path or 'the message'}: {first.reason}", first.path)
+        return result
+
+    async def stream(self, path: str, query: list[tuple[str, str]], last_event_id: int | None):
+        """Open an event stream; returns (headers, body, writer) for a 200 event stream, raises otherwise."""
+        what = f"GET {path} (event stream)"
+        extra = {} if last_event_id is None else {"Last-Event-ID": str(last_event_id)}
+        try:
+            status, headers, body, writer = await asyncio.wait_for(
+                self._open("GET", path, query, None, "text/event-stream", extra), self.request_timeout
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            raise TransportError(f"{what}: no answer within {self.request_timeout:.0f}s") from None
+        except (OSError, ConnectionError, ValueError, asyncio.IncompleteReadError) as exc:
+            if self._closed:
+                raise ConnectionClosed("the connection to the runtime is closed: close was called") from None
+            raise TransportError(f"{what}: {exc or type(exc).__name__}") from None
+        if status == 200 and _media_type(headers.get("content-type", ""))[0] == "text/event-stream":
+            return headers, body, writer
+        try:
+            data = bytearray()
+            while len(data) <= MAX_BODY:
+                part = await asyncio.wait_for(body.read(), self.request_timeout)
+                if not part:
+                    break
+                data += part
+        except (OSError, ConnectionError, ValueError, asyncio.TimeoutError, TimeoutError, asyncio.IncompleteReadError) as exc:
+            raise TransportError(f"{what}: {exc or type(exc).__name__}") from None
+        finally:
+            self._done(writer)
+        answer = _Answer(status, headers, bytes(data))
+        self.classify(what, answer)
+        raise TransportError(f"{what}: HTTP {status} of type {headers.get('content-type')!r} is not an event stream")
+
+
+def host_request(op: str, params: Mapping[str, Any]) -> tuple[str, str, list[tuple[str, str]], Any, float]:
+    """The HTTP request of a host operation (section 11.4): method, path, query, body and the wait."""
+    rest = dict(params)
+    run = rest.pop("run", "")
+    run_path = "/v1/runs/" + segment(run if isinstance(run, str) else str(run))
+    if op == "start":
+        return "POST", "/v1/runs", [], dict(params), 0.0
+    if op in ("events", "result", "artifact"):
+        path = {"events": run_path + "/events", "result": run_path + "/result"}.get(op)
+        if op == "artifact":
+            path = run_path + "/artifacts/" + segment(str(rest.pop("ref", "")))
+        query = []
+        wait = 0.0
+        for name in ("after", "limit", "wait_ms", "offset"):
+            if name in rest:
+                value = rest.pop(name)
+                query.append((name, _query_integer(name, value)))
+                if name == "wait_ms":
+                    wait = value / 1000
+        if rest:
+            raise ValueError(f"the members {sorted(rest)} of {op} have no place in its HTTP request")
+        return "GET", path, query, None, wait
+    if op == "resolve":
+        request = str(rest.pop("request", ""))
+        return "POST", run_path + "/requests/" + segment(request) + "/resolve", [], rest, 0.0
+    if op in ("signal", "cancel", "resume"):
+        return "POST", run_path + "/" + op, [], rest, 0.0
+    raise Error(Code.UNSUPPORTED_OP, f"the operation {op} has no HTTP request", data={"op": op})
+
+
+class HttpConnection:
+    """The host side of an HTTP endpoint, with the interface :class:`reins.aio.Client` and its subscriptions
+    use of a pipe's connection."""
+
+    def __init__(self, endpoint: Endpoint, handlers: _peer.Handlers, *, log: Callable[[str], None] | None,
+                 stream_idle: float = 45.0, reconnect_timeout: float = 60.0):
+        self.endpoint = endpoint
+        self.handlers = handlers
+        self.error: Error | None = None
+        self.closed = asyncio.Event()
+        self.describe = None
+        self._log = log
+        self._loop = asyncio.get_running_loop()
+        self._streams: dict[str, _Follow] = {}
+        self._next_sub = 0
+        self._stream_idle = stream_idle
+        self._reconnect_timeout = reconnect_timeout
+        self.leaser: Leaser | None = None
+        self.worker: str | None = None
+        self.serving = False
+
+    def log(self, text: str) -> None:
+        if self._log is not None:
+            try:
+                self._log(text)
+            except Exception:  # pragma: no cover
+                pass
+
+    async def request(self, op: str, params: Any, subscription: Any = None) -> Any:
+        if self.error is not None:
+            raise self.error
+        if op == "subscribe":
+            return await self._subscribe(params, subscription)
+        if op == "unsubscribe":
+            follow = self._streams.pop(params.get("sub"), None)
+            if follow is None:
+                raise Error(Code.NOT_FOUND, f"no subscription {params.get('sub')!r} is open on this client", data={"sub": params.get("sub")})
+            follow.stop()
+            return {}
+        if op == "hello":
+            raise Error(Code.UNSUPPORTED_OP, "there is no hello for hosts over HTTP (protocol section 11.1)", data={"op": "hello"})
+        method, path, query, body, wait = host_request(op, params)
+        if op == "start" and self.serving:
+            body = self._rewrite_start(body)
+        try:
+            answer = await self.endpoint.send(method, path, query=query, body=body, wait=wait, waiting=wait > 0)
+        except ConnectionClosed:
+            raise self.error or ConnectionClosed("the connection to the runtime is closed")
+        if answer.status != 200:
+            raise TransportError(f"{method} {path}: HTTP {answer.status} is not an answer of {op}")
+        return self.endpoint.result(f"{method} {path}", answer, ("host.schema.json", _REPLY_DEFINITIONS[op]), True)
+
+    def _rewrite_start(self, body: dict[str, Any]) -> dict[str, Any]:
+        """A controller of kind host that this client serves becomes the remote worker's, and workers names
+        the remote worker (section 11.6)."""
+        config = body.get("config")
+        if not isinstance(config, dict):
+            return body
+        config = dict(config)
+        controller = config.get("controller")
+        if isinstance(controller, dict) and controller.get("kind") == "host" and controller.get("name") in self.handlers.controllers:
+            config["controller"] = {**controller, "kind": "worker", "worker": self.worker}
+        workers = dict(config.get("workers") or {})
+        workers.setdefault(self.worker, {"kind": "remote"})
+        config["workers"] = workers
+        return {**body, "config": config}
+
+    async def _subscribe(self, params: Mapping[str, Any], subscription: Any) -> Any:
+        run = params.get("run")
+        after = params.get("after", 0)
+        _query_integer("after", after)
+        follow = _Follow(self, subscription, str(run), after)
+        await follow.open_first()
+        if self.error is not None:
+            follow.stop()
+            raise self.error
+        self._next_sub += 1
+        sub_id = f"sse-{self._next_sub}"
+        follow.id = sub_id
+        self._streams[sub_id] = follow
+        subscription._start(sub_id)
+        follow.begin()
+        return {"sub": sub_id}
+
+    def drop_subscription(self, sub_id: str, subscription: Any) -> None:
+        # Nothing more is delivered to the subscription: its event stream ends here (there is no request to
+        # send; the unsubscribe that follows finds no stream, which the subscription takes as done).
+        follow = self._streams.get(sub_id)
+        if follow is not None and follow.subscription is subscription:
+            del self._streams[sub_id]
+            follow.stop()
+
+    def unsubscribe_quietly(self, sub_id: str) -> None:
+        follow = self._streams.pop(sub_id, None)
+        if follow is not None:
+            follow.stop()
+
+    def forget(self, follow: "_Follow") -> None:
+        if follow.id is not None and self._streams.get(follow.id) is follow:
+            del self._streams[follow.id]
+
+    def fail(self, cause: Error) -> None:
+        if self.error is not None:
+            return
+        if not isinstance(cause, ConnectionClosed):
+            closed = ConnectionClosed(cause.message)
+            closed.code, closed.data = cause.code, cause.data
+            cause = closed
+        self.error = cause
+        self.closed.set()
+        streams, self._streams = self._streams, {}
+        for follow in streams.values():
+            follow.stop()
+            follow.subscription._finish(cause, False)
+        self.endpoint.close()
+
+    async def aclose(self, limit: float) -> None:
+        if self.leaser is not None:
+            await self.leaser.stop(limit)
+
+
+class _Follow:
+    """A subscription over HTTP: an event stream (section 11.5) reconnected with Last-Event-ID until the run's
+    final event, unsubscribe or a failure."""
+
+    def __init__(self, conn: HttpConnection, subscription: Any, run: str, after: int):
+        self.conn = conn
+        self.subscription = subscription
+        self.run = run
+        self.last = after
+        self.id: str | None = None
+        self._task: asyncio.Task[None] | None = None
+        self._first: tuple[Any, Any, Any] | None = None
+        self._stopped = False
+        self._writer: asyncio.StreamWriter | None = None
+
+    async def open_first(self) -> None:
+        self._first = await self.conn.endpoint.stream(f"/v1/runs/{segment(self.run)}/events", [("after", str(self.last))], None)
+
+    def begin(self) -> None:
+        self._task = asyncio.get_running_loop().create_task(self._follow())
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._writer is not None:
+            self._writer.transport.abort()
+        if self._task is not None:
+            self._task.cancel()
+        elif self._first is not None:
+            self._first[2].transport.abort()
+
+    async def _follow(self) -> None:
+        endpoint = self.conn.endpoint
+        delay = 1.0
+        failing_since: float | None = None
+        current = self._first
+        self._first = None
+        try:
+            while True:
+                assert current is not None
+                headers, body, writer = current
+                self._writer = writer
+                outcome = await self._read(headers, body)
+                endpoint._done(writer)
+                self._writer = None
+                if outcome.get("retry"):
+                    delay = outcome["retry"]
+                if outcome.get("done"):
+                    return
+                if outcome.get("error") is not None:
+                    self.subscription._finish(outcome["error"], False)
+                    return
+                if outcome.get("received"):
+                    failing_since = None
+                if outcome.get("clean") and not outcome.get("received") and await self._ended():
+                    self.subscription._finish(None, True)
+                    return
+                while True:
+                    if failing_since is None:
+                        failing_since = time.monotonic()
+                    await asyncio.sleep(delay)
+                    try:
+                        current = await endpoint.stream(f"/v1/runs/{segment(self.run)}/events", [], self.last)
+                        break
+                    except TransportError as exc:
+                        if time.monotonic() - failing_since > self.conn._reconnect_timeout:
+                            self.subscription._finish(
+                                TransportError(f"the event stream of {self.run} could not be reconnected: {exc.message}"), False
+                            )
+                            return
+                        self.conn.log(f"reins: reconnecting the event stream of {self.run} failed: {exc.message}")
+                    except Error as exc:
+                        if not isinstance(exc, ConnectionClosed):
+                            self.subscription._finish(exc, False)
+                        return
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._writer is not None:
+                endpoint._done(self._writer)
+            self.conn.forget(self)
+
+    async def _ended(self) -> bool:
+        try:
+            page = await self.conn.request("events", {"run": self.run, "after": self.last, "limit": 1})
+        except Error:
+            return False
+        return bool(page.get("done")) and not page.get("events")
+
+    async def _read(self, headers: Mapping[str, str], body: _Body) -> dict[str, Any]:
+        outcome: dict[str, Any] = {}
+        retry = headers.get("retry-after", "").strip()
+        if retry.isdigit():
+            outcome["retry"] = float(max(1, int(retry)))
+        buffer = b""
+        event_id: str | None = None
+        event_type = ""
+        data: list[bytes] = []
+        while True:
+            try:
+                part = await asyncio.wait_for(body.read(), self.conn._stream_idle)
+            except (asyncio.TimeoutError, TimeoutError, OSError, ConnectionError, ValueError, asyncio.IncompleteReadError):
+                return outcome
+            if not part:
+                outcome["clean"] = True
+                return outcome
+            buffer += part
+            while b"\n" in buffer:
+                raw, _, buffer = buffer.partition(b"\n")
+                line = raw.rstrip(b"\r")
+                if not line:
+                    if data:
+                        outcome["received"] = True
+                        done, failure = self._dispatch(event_id, event_type, b"\n".join(data))
+                        if done or failure is not None:
+                            outcome["done"] = done
+                            outcome["error"] = failure
+                            return outcome
+                    event_id, event_type, data = None, "", []
+                    continue
+                if line.startswith(b":"):
+                    continue
+                field, _, value = line.partition(b":")
+                if value.startswith(b" "):
+                    value = value[1:]
+                if field == b"id":
+                    event_id = value.decode("utf-8", "replace")
+                elif field == b"event":
+                    event_type = value.decode("utf-8", "replace")
+                elif field == b"data":
+                    data.append(value)
+                elif field == b"retry" and value.isdigit():
+                    outcome["retry"] = int(value) / 1000
+            if len(buffer) > MAX_BODY:
+                outcome["error"] = Error(Code.INVALID_MESSAGE, f"an event of the stream of {self.run} is longer than {MAX_BODY} bytes")
+                return outcome
+
+    def _dispatch(self, event_id: str | None, event_type: str, data: bytes) -> tuple[bool, Error | None]:
+        from .events import Event
+
+        def bad(text: str) -> Error:
+            return Error(Code.INVALID_MESSAGE, f"an event of the stream of {self.run} {text}")
+
+        try:
+            message = _json.parse_line(data)
+        except _json.Malformed as exc:
+            return False, bad(f"is not a JSON object: {exc}")
+        notification = {"v": 1, "op": "event", "sub": "sse", "event": message}
+        issues = self.conn.endpoint.validator.issues(_schema.definition("host.schema.json", "EventNotification"), notification)
+        if issues:
+            first = issues[0]
+            return False, _peer.invalid(f"an event of the stream of {self.run} does not validate: {first.path or 'the message'}: {first.reason}", first.path)
+        event = Event.from_json(message)
+        if message.get("type") != event_type:
+            return False, bad(f"has the type {message.get('type')!r} but the message names {event_type!r}")
+        if message.get("ephemeral") is True:
+            if event_id is not None:
+                return False, bad(f"is ephemeral but carries the id {event_id!r}")
+            self.subscription._push(event, len(data))
+            return False, None
+        seq = message.get("seq")
+        if event_id != str(seq):
+            return False, bad(f"has seq {seq} but the message id {event_id!r}")
+        if seq <= self.last:
+            return False, None  # delivered at least once across reconnections (section 11.5)
+        self.last = seq
+        self.subscription._push(event, len(data))
+        if self.subscription._overflowed:
+            # The reader fell behind: this stream ends, and the subscription opens another after the last
+            # event it holds once the reader caught up.
+            return True, None
+        if message.get("type") in FINAL_EVENTS:
+            self.subscription._finish(None, True)
+            return True, None
+        return False, None
+
+
+# -- remote workers (section 11.6) --
+
+
+class _LeaseTransport(_peer.Transport):
+    """What a served half's :class:`reins._peer.Connection` reads and writes: leased requests and cancel
+    notifications in, deltas and replies out to the lease of their request."""
+
+    def __init__(self, leaser: "Leaser"):
+        self._leaser = leaser
+        self._input: asyncio.Queue[bytes] = asyncio.Queue()
+        self._tail = b""
+
+    def feed(self, line: bytes) -> None:
+        self._input.put_nowait(line)
+
+    def end(self) -> None:
+        self._input.put_nowait(b"")
+
+    async def read(self) -> bytes:
+        return await self._input.get()
+
+    async def write(self, data: bytes) -> None:
+        buffer = self._tail + data
+        lines = buffer.split(b"\n")
+        self._tail = lines.pop()
+        for line in lines:
+            if line.strip():
+                self._leaser.route(line)
+
+    async def close(self) -> None:
+        return None
+
+
+class _Held:
+    def __init__(self, lease: str, request: str, expires_in: float):
+        self.lease = lease
+        self.request = request
+        self.expires = time.monotonic() + expires_in
+        self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self.replied = False
+        self.ended = False
+        self.tasks: list[asyncio.Task[Any]] = []
+
+
+class Leaser:
+    """Serves handlers as the remote worker ``worker``: announces them, leases their requests one long poll at
+    a time while fewer than ``leases`` are held, and hands each request to a served half that runs the same
+    handler code as on a pipe."""
+
+    def __init__(self, endpoint: Endpoint, handlers: _peer.Handlers, *, worker: str, announcement: dict[str, Any],
+                 log: Callable[[str], None], leases: int = 16, reconnect_log: float = 60.0):
+        self.endpoint = endpoint
+        self.worker = worker
+        self.path = "/v1/workers/" + segment(worker)
+        self.announcement = announcement
+        self._log = log
+        self._slots = asyncio.Semaphore(leases)
+        self._held: dict[str, _Held] = {}
+        self._transport = _LeaseTransport(self)
+        self.served = _peer.Connection(self._transport, handlers, role="worker", peer="the runtime", log=log)
+        self._task: asyncio.Task[None] | None = None
+        self._stopping = False
+        self.hello: dict[str, Any] | None = None
+        self.on_announce: Callable[[dict[str, Any]], None] | None = None
+        self._reconnect_log = reconnect_log
+
+    async def announce(self) -> dict[str, Any]:
+        what = f"POST {self.path}/hello"
+        answer = await self.endpoint.send("POST", self.path + "/hello", body=self.announcement)
+        if answer.status != 200:
+            raise TransportError(f"{what}: HTTP {answer.status} is not an answer of announce")
+        result = self.endpoint.result(what, answer, ("host.schema.json", "HostHelloResult"), False)
+        if result.get("protocol") != 1:
+            raise Error(Code.UNSUPPORTED_VERSION, f"the runtime chose protocol version {result.get('protocol')} for the remote worker")
+        self.hello = result
+        if self.on_announce is not None:
+            self.on_announce(result)
+        return result
+
+    def start(self) -> None:
+        self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def _run(self) -> None:
+        backoff = 0.05
+        failing_since: float | None = None
+        while not self._stopping:
+            await self._slots.acquire()
+            try:
+                leased = await self._lease_one()
+            except asyncio.CancelledError:
+                self._slots.release()
+                return
+            except Error as exc:
+                self._slots.release()
+                if self._stopping or isinstance(exc, ConnectionClosed):
+                    return
+                if exc.code == Code.CONFLICT and (exc.data or {}).get("reason") == "hello_required" and type(exc) is Error:
+                    try:
+                        await self.announce()
+                        self._log(f"reins: announced the remote worker {self.worker} again")
+                        continue
+                    except Error as again:
+                        exc = again
+                if failing_since is None:
+                    failing_since = time.monotonic()
+                if time.monotonic() - failing_since > self._reconnect_log:
+                    self._log(f"reins: the lease loop of the remote worker {self.worker} keeps failing: {exc.message}")
+                    failing_since = time.monotonic()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 2.0)
+                continue
+            backoff, failing_since = 0.05, None
+            if not leased:
+                self._slots.release()
+
+    async def _lease_one(self) -> bool:
+        answer = await self.endpoint.send("POST", self.path + "/lease", body={"wait_ms": 30000}, wait=30.0, waiting=True)
+        if answer.status == 204:
+            retry = answer.retry_after()
+            if retry:
+                await asyncio.sleep(retry)
+            return False
+        lease = self.endpoint.result(f"POST {self.path}/lease", answer, ("adapter.schema.json", "Lease"), False)
+        request = lease["request"]
+        held = _Held(lease["lease"], request["id"], lease["expires_in_ms"] / 1000)
+        previous = self._held.get(held.request)
+        self._held[held.request] = held
+        if previous is not None:
+            self._end(previous, answered=False)
+        loop = asyncio.get_running_loop()
+        held.tasks.append(loop.create_task(self._post(held)))
+        held.tasks.append(loop.create_task(self._renew(held, lease["expires_in_ms"] / 1000)))
+        self._transport.feed(_peer.encode_line(request))
+        return True
+
+    def route(self, line: bytes) -> None:
+        try:
+            message = _json.parse_line(line)
+        except _json.Malformed as exc:
+            self._log(f"reins: the served handlers wrote a line that is not a message: {exc}")
+            return
+        held = self._held.get(message.get("id"))
+        if held is None or held.ended or held.replied:
+            return
+        if "delta" not in message:
+            held.replied = True
+        held.queue.put_nowait(line)
+
+    def _end(self, held: _Held, *, answered: bool) -> None:
+        if held.ended:
+            return
+        held.ended = True
+        if self._held.get(held.request) is held:
+            del self._held[held.request]
+        if not answered and not held.replied:
+            self._transport.feed(_peer.encode_line({"v": 1, "op": "cancel", "id": held.request}))
+        current = asyncio.current_task()
+        for task in held.tasks:
+            if task is not current:
+                task.cancel()
+        self._slots.release()
+
+    async def _post(self, held: _Held) -> None:
+        while True:
+            line = await held.queue.get()
+            delta = b'"delta"' in line and "delta" in _json.parse_line(line)
+            step = "/delta" if delta else "/reply"
+            path = f"{self.path}/leases/{segment(held.lease)}{step}"
+            body = _json.parse_line(line)
+            while True:
+                try:
+                    answer = await self.endpoint.send("POST", path, body=body)
+                    self.endpoint.result(f"POST {path}", answer, ("common.schema.json", "Empty"), False)
+                except TransportError as exc:
+                    if delta:
+                        self._log(f"reins: a delta of {held.request} was lost: {exc.message}")
+                        break
+                    if time.monotonic() > held.expires:
+                        self._log(f"reins: the reply to {held.request} could not be delivered before its lease expired: {exc.message}")
+                        self._end(held, answered=True)
+                        return
+                    await asyncio.sleep(0.2)
+                    continue
+                except ConnectionClosed:
+                    return
+                except Error as exc:
+                    if delta and exc.code == Code.INVALID_MESSAGE:
+                        self._log(f"reins: the runtime refused a delta of {held.request}: {exc.message}")
+                        break
+                    answered = exc.code == Code.LEASE_EXPIRED and (exc.data or {}).get("reason") == "answered"
+                    if not answered:
+                        self._log(f"reins: the {step[1:]} of {held.request} was not taken: {exc.message}")
+                    self._end(held, answered=not delta or answered)
+                    return
+                if not delta:
+                    self._end(held, answered=True)
+                    return
+                break
+
+    async def _renew(self, held: _Held, expires_in: float) -> None:
+        wait = expires_in / 2
+        path = f"{self.path}/leases/{segment(held.lease)}/renew"
+        while True:
+            await asyncio.sleep(wait)
+            try:
+                answer = await self.endpoint.send("POST", path, body={})
+                renewal = self.endpoint.result(f"POST {path}", answer, ("adapter.schema.json", "LeaseRenewal"), False)
+                expires_in = renewal["expires_in_ms"] / 1000
+                held.expires = time.monotonic() + expires_in
+                wait = expires_in / 2
+                continue
+            except TransportError:
+                left = held.expires - time.monotonic()
+                if left <= 0:
+                    if not held.replied:
+                        self._end(held, answered=False)
+                    return
+                wait = max(left / 4, 0.05)
+            except ConnectionClosed:
+                return
+            except Error:
+                # cancelled, deadline_exceeded or lease_expired: the request is closed for this worker.
+                if not held.replied:
+                    self._end(held, answered=False)
+                return
+
+    async def stop(self, limit: float) -> bool:
+        """Stop leasing and cancel the handlers of leased requests; their leases expire unanswered. Returns
+        whether every handler returned within limit seconds."""
+        self._stopping = True
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+        for held in list(self._held.values()):
+            for task in held.tasks:
+                task.cancel()
+        self._transport.end()
+        self.served.fail(ConnectionClosed("the remote worker stopped"))
+        returned = await self.served.wait_handlers(limit)
+        await self.served.aclose_io(1.0)
+        return returned
+
+
+def announcement(handlers: _peer.Handlers, *, name: str, version: str, capabilities: list[str]) -> dict[str, Any]:
+    provides = handlers.provides()
+    provides.pop("policies", None)
+    return {
+        "protocol": {"min": 1, "max": 1},
+        "worker": {"name": name, "version": version},
+        "capabilities": list(capabilities),
+        "provides": provides,
+    }

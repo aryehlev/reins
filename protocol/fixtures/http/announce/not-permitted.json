@@ -1,0 +1,75 @@
+{
+  "operation": "announce",
+  "description": "The host principal may not serve the worker name ci-runner.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/hello",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "protocol": {
+        "min": 1,
+        "max": 1
+      },
+      "worker": {
+        "name": "ci-runner",
+        "version": "1.4.0"
+      },
+      "capabilities": [
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "workspaces"
+      ],
+      "provides": {
+        "controllers": [
+          {
+            "name": "triage"
+          }
+        ],
+        "tools": [
+          {
+            "name": "ci.run",
+            "description": "Run the continuous-integration suite on the workspace and report the failures.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "suite": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "suite"
+              ],
+              "additionalProperties": false
+            },
+            "effects": [
+              "exec"
+            ],
+            "idempotent": true
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "www-authenticate": "Bearer realm=\"reins\", error=\"insufficient_scope\""
+    },
+    "body": {
+      "error": {
+        "code": "unauthorized",
+        "message": "this principal may not serve the worker ci-runner",
+        "data": {
+          "reason": "not_permitted"
+        }
+      }
+    }
+  }
+}

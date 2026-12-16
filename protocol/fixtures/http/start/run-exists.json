@@ -1,0 +1,44 @@
+{
+  "operation": "start",
+  "description": "The same start repeated: the run exists, which tells the host its first start succeeded.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "run": "port-parser-2026-12-14",
+      "task": {
+        "input": {
+          "task": "Return an empty string if the input is empty."
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "builtin",
+          "name": "one-pass"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "run port-parser-2026-12-14 exists",
+        "data": {
+          "reason": "run_exists",
+          "run": "port-parser-2026-12-14"
+        }
+      }
+    }
+  }
+}

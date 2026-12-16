@@ -1,0 +1,16 @@
+{
+  "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e",
+  "expires_in_ms": 30000,
+  "request": {
+    "v": 1,
+    "op": "invoke",
+    "id": "call_9",
+    "capability": "tool:ci.run",
+    "run": "run_42",
+    "args": {
+      "suite": "unit"
+    },
+    "deadline_ms": 600000,
+    "effect": "run_42/3"
+  }
+}

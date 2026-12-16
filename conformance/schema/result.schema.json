@@ -49,6 +49,15 @@
           "name": {
             "$ref": "#/$defs/ScenarioName"
           },
+          "transport": {
+            "description": "How the package reached the runtime for this entry: `pipes` (transport `runtime` over a runtime process's standard input and output), `attach` (transport `fake`), `raw` (transport `raw`, the runner's own lines) or `http` (protocol section 11). Each scenario has one entry for its transport other than HTTP and one for `http`.",
+            "enum": [
+              "pipes",
+              "attach",
+              "raw",
+              "http"
+            ]
+          },
           "digest": {
             "description": "The SHA-256 of the scenario file the runner ran, with every CR LF turned into LF, in lowercase hex. matrix.py marks a result whose digest is not that of the scenario file as stale.",
             "type": "string",
@@ -60,21 +69,40 @@
               "failed",
               "unsupported",
               "expected_failure",
-              "unexpected_pass"
+              "unexpected_pass",
+              "not_applicable"
             ]
           },
           "detail": {
-            "description": "Why it failed or is unsupported: the first problem, for people.",
+            "description": "Why it failed, is unsupported or is not applicable (the scenario's `not_applicable` reason): the first problem, for people.",
             "type": "string"
           }
         },
         "required": [
           "name",
+          "transport",
           "digest",
           "outcome"
         ],
-        "additionalProperties": false
-      }
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "outcome": {
+                  "const": "not_applicable"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "detail"
+              ]
+            }
+          }
+        ]
+      },
+      "description": "One entry per scenario and transport; a name appears at most once per transport."
     }
   },
   "required": [

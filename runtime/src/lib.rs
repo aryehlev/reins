@@ -7,6 +7,11 @@
 //! (section 8.12), and starts, talks to and stops the worker processes run configurations name
 //! (contract 3, sections 7 and 9).
 //!
+//! With `http` in its settings it also serves the HTTP binding (section 11) on a loopback
+//! address: the host operations for the principals of the settings, and remote workers that
+//! lease requests (section 11.6). [`serve_http_until`] serves HTTP alone; [`serve_until`] serves
+//! the pipe and, when the settings ask for it, HTTP next to it, over one engine.
+//!
 //! ```no_run
 //! use reins_runtime::{serve, RuntimeOptions, Settings};
 //!
@@ -23,8 +28,11 @@
 mod allow;
 pub mod builtins;
 mod host;
+mod http;
+mod lease;
 mod log;
 mod mcp;
+mod ops;
 mod peer;
 mod remote;
 mod resolver;
@@ -32,7 +40,8 @@ pub mod settings;
 mod worker;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reins_core::store::Store;
@@ -41,7 +50,7 @@ use reins_protocol::{ErrorCode, ErrorObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
-pub use crate::settings::{Invocation, Settings, StoreSetting};
+pub use crate::settings::{HttpSettings, Invocation, Settings, StoreSetting};
 #[cfg(target_os = "linux")]
 pub use crate::worker::launch_worker;
 pub use crate::worker::LAUNCH_WORKER;
@@ -49,8 +58,11 @@ pub use crate::worker::LAUNCH_WORKER;
 use crate::allow::Allowlist;
 use crate::builtins::StateDir;
 use crate::host::Connection;
+use crate::http::{Endpoint, Principals};
+use crate::lease::{Remote, RemoteSettings};
 use crate::log::Log;
 use crate::mcp::McpRegistry;
+use crate::ops::Ops;
 use crate::peer::{Outbox, Peer, Queue};
 use crate::resolver::{HostLink, Resolver};
 
@@ -71,6 +83,20 @@ pub enum RuntimeError {
     Setup(String),
 }
 
+/// A listening socket for the HTTP endpoint, handed to the runtime instead of the address of
+/// `http.listen` (see [`RuntimeOptions::with_http_listener`]). It is used once.
+#[derive(Clone, Debug, Default)]
+pub struct HttpListener(Arc<Mutex<Option<std::net::TcpListener>>>);
+
+impl HttpListener {
+    fn take(&self) -> Option<std::net::TcpListener> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
 /// What [`serve`] needs.
 #[derive(Clone, Default)]
 pub struct RuntimeOptions {
@@ -87,6 +113,9 @@ pub struct RuntimeOptions {
     /// that is killed, until they see their input end. The `reins-runtime` binary sets
     /// `/proc/self/exe`, itself. Ignored on other platforms.
     pub worker_launcher: Option<std::path::PathBuf>,
+    /// A socket to serve the HTTP endpoint on, already bound (to a loopback address), instead
+    /// of binding `http.listen`. The endpoint is served only when the settings have `http`.
+    pub http_listener: Option<HttpListener>,
 }
 
 impl std::fmt::Debug for RuntimeOptions {
@@ -96,6 +125,7 @@ impl std::fmt::Debug for RuntimeOptions {
             .field("settings", &self.settings)
             .field("store", &self.store.as_ref().map(|_| "Store"))
             .field("worker_launcher", &self.worker_launcher)
+            .field("http_listener", &self.http_listener.is_some())
             .finish()
     }
 }
@@ -107,7 +137,15 @@ impl RuntimeOptions {
             settings,
             store: None,
             worker_launcher: None,
+            http_listener: None,
         }
+    }
+
+    /// Serve the HTTP endpoint on `listener` (see [`RuntimeOptions::http_listener`]).
+    #[must_use]
+    pub fn with_http_listener(mut self, listener: std::net::TcpListener) -> Self {
+        self.http_listener = Some(HttpListener(Arc::new(Mutex::new(Some(listener)))));
+        self
     }
 
     /// Start workers through `launcher` (see [`RuntimeOptions::worker_launcher`]).
@@ -141,6 +179,10 @@ where
 /// leases of active runs are released, so another process can recover them at once), stop
 /// every worker, write what is still queued, and remove the temporary state directory.
 ///
+/// When the settings have `http`, the HTTP endpoint is served next to the connection, over the
+/// same engine, for as long as the connection lasts; the host's `hello` then offers the host
+/// capability `remote_workers`.
+///
 /// Runs that were active stay in the store in the state they had; nothing in flight is recorded
 /// as failed by the shutdown itself, a connection fault included.
 pub async fn serve_until<R, W, F>(
@@ -154,56 +196,20 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
     F: Future<Output = ()> + Send,
 {
-    let settings = options.settings;
-    settings.check().map_err(RuntimeError::Setup)?;
-    let log = Log::new(settings.log);
-    let store = match options.store {
-        Some(store) => store,
-        None => builtins::open_store(&settings.store).await?,
-    };
-    let state = StateDir::new(settings.state_dir.as_deref())?;
-    let (builder, builtin) = builtins::engine_builder(&settings, store.clone(), &state).await?;
-    let launcher = options
-        .worker_launcher
-        .filter(|_| cfg!(target_os = "linux"));
-    let mcp = McpRegistry::new(&settings.mcp, store.clone(), launcher.clone(), log)
-        .map_err(RuntimeError::Setup)?;
-
     let (outbox, queue) = Outbox::new();
     let broken = Arc::new(Notify::new());
     let finish = Arc::new(Notify::new());
+    let process = Process::start(options, outbox.clone()).await?;
+    let log = process.log;
     let writing = tokio::spawn(write(writer, queue, broken.clone(), finish.clone()));
-
-    let host = HostLink::new(Peer::new("the host", outbox.clone(), log));
-    let resolver = Arc::new(
-        Resolver::new(
-            host.clone(),
-            store,
-            builtin,
-            Allowlist::new(&settings.models, &settings.workers),
-            settings.workers.clone(),
-            launcher,
-            log,
-        )
-        .with_mcp(mcp),
-    );
-    let engine = builder
-        .extensions(resolver.clone())
-        .build()
-        .map_err(|error| RuntimeError::Setup(error.object().message.clone()))?;
-    let engine = Arc::new(engine);
     let connection = Connection::new(
-        engine.clone(),
+        process.ops.clone(),
         outbox.clone(),
-        host.clone(),
-        settings.recover,
+        process.host.clone(),
+        process.recover,
+        process.remote.enabled(),
         log,
     );
-    log.say(format_args!(
-        "serving (store {}, state {})",
-        settings.store,
-        state.path().display()
-    ));
 
     let mut buffer = LineBuffer::new();
     let mut chunk = vec![0u8; 64 * 1024];
@@ -260,12 +266,13 @@ where
         }
     }
 
-    // Teardown: the connection's tasks, then the engine (it releases the leases and closes the
-    // runs' extensions), then whatever workers are left, then the writer.
+    // Teardown: the HTTP endpoint and the connection's tasks, then the engine (it releases the
+    // leases and closes the runs' extensions), then whatever workers are left, then the writer.
+    process.stop_endpoint().await;
     connection.close().await;
-    engine.shutdown().await;
     drop(connection);
-    resolver.stop_all().await;
+    let host = process.host.clone();
+    process.stop_engine().await;
     // Only now, with the engine stopped, the requests still in flight to the host end: after a
     // connection fault with invalid_message (section 2.7). No run records it.
     match fault {
@@ -282,9 +289,226 @@ where
             DRAIN_TIMEOUT.as_secs()
         ));
     }
-    drop(state);
     log.say(format_args!("stopped"));
     Ok(())
+}
+
+/// Serve the HTTP endpoint of the settings (`http`, which must be set) until `shutdown`
+/// completes, without a host on a pipe. Then shut down as [`serve_until`] does: every waiting
+/// request is answered, every event stream closed, the requests in flight are given a moment,
+/// and runs stay in the store as they are. With `recover`, the non-final runs of the store are
+/// recovered at startup.
+pub async fn serve_http_until<F>(options: RuntimeOptions, shutdown: F) -> Result<(), RuntimeError>
+where
+    F: Future<Output = ()> + Send,
+{
+    if options.settings.http.is_none() {
+        return Err(RuntimeError::Setup(
+            "serving HTTP needs the http settings (--http ADDR or \"http\" in the settings file)"
+                .to_owned(),
+        ));
+    }
+    // There is no host connection: nothing is ever written to this outbox, and the host serves
+    // no extension.
+    let (outbox, queue) = Outbox::new();
+    drop(queue);
+    let process = Process::start(options, outbox).await?;
+    let log = process.log;
+    if process.recover {
+        let engine = process.ops.engine().clone();
+        tokio::spawn(async move {
+            match engine.recover_all().await {
+                Ok(runs) => log.say(format_args!(
+                    "recovered {} run(s) from the store",
+                    runs.len()
+                )),
+                Err(error) => log.say(format_args!(
+                    "recovering the runs of the store failed: {}",
+                    error.object().message
+                )),
+            }
+        });
+    }
+    shutdown.await;
+    log.say(format_args!("shutting down on request"));
+    process.stop_endpoint().await;
+    let host = process.host.clone();
+    process.stop_engine().await;
+    host.channel.peer.end(ErrorObject::new(
+        ErrorCode::Internal,
+        "the runtime is shutting down",
+    ));
+    log.say(format_args!("stopped"));
+    Ok(())
+}
+
+/// What one runtime process runs, whatever serves its hosts.
+struct Process {
+    log: Log,
+    recover: bool,
+    state: StateDir,
+    host: Arc<HostLink>,
+    resolver: Arc<Resolver>,
+    ops: Arc<Ops>,
+    remote: Arc<Remote>,
+    endpoint: Mutex<Option<Endpoint>>,
+    address_file: Option<std::path::PathBuf>,
+}
+
+impl Process {
+    /// Set up the store, the built-ins, the engine and, with `http`, the endpoint. `outbox`
+    /// carries the runtime's requests to a host on a pipe.
+    async fn start(options: RuntimeOptions, outbox: Outbox) -> Result<Self, RuntimeError> {
+        let settings = options.settings;
+        settings.check().map_err(RuntimeError::Setup)?;
+        let log = Log::new(settings.log);
+        // The tokens are read before anything is started, so that a bad one stops nothing.
+        let principals = match &settings.http {
+            Some(http) => Some(
+                Principals::load(http, &|key| std::env::var_os(key))
+                    .map_err(RuntimeError::Setup)?,
+            ),
+            None => None,
+        };
+        let store = match options.store {
+            Some(store) => store,
+            None => builtins::open_store(&settings.store).await?,
+        };
+        let state = StateDir::new(settings.state_dir.as_deref())?;
+        let (builder, builtin) = builtins::engine_builder(&settings, store.clone(), &state).await?;
+        let launcher = options
+            .worker_launcher
+            .filter(|_| cfg!(target_os = "linux"));
+        let mcp = McpRegistry::new(&settings.mcp, store.clone(), launcher.clone(), log)
+            .map_err(RuntimeError::Setup)?;
+        let remote = match &settings.http {
+            Some(http) => Remote::new(
+                true,
+                RemoteSettings {
+                    lease_ms: http.lease_ms,
+                    max_wait_ms: http.max_wait_ms,
+                    leases_per_principal: http.limits.leases_per_principal,
+                    leases_total: http.limits.leases_total,
+                    queued_per_worker: http.limits.queued_per_worker,
+                },
+                store.clone(),
+                log,
+            ),
+            None => Remote::disabled(store.clone(), log),
+        };
+        let host = HostLink::new(Peer::new("the host", outbox, log));
+        let resolver = Arc::new(
+            Resolver::new(
+                host.clone(),
+                store.clone(),
+                builtin,
+                Allowlist::new(&settings.models, &settings.workers),
+                settings.workers.clone(),
+                launcher,
+                log,
+            )
+            .with_mcp(mcp)
+            .with_remote(remote.clone()),
+        );
+        let engine = builder
+            .extensions(resolver.clone())
+            .build()
+            .map_err(|error| RuntimeError::Setup(error.object().message.clone()))?;
+        let ops = Arc::new(Ops::new(Arc::new(engine), store, remote.clone()));
+        let mut process = Self {
+            log,
+            recover: settings.recover,
+            state,
+            host,
+            resolver,
+            ops,
+            remote,
+            endpoint: Mutex::new(None),
+            address_file: None,
+        };
+        if let (Some(http), Some(principals)) = (settings.http, principals) {
+            let listener = match options.http_listener.as_ref().and_then(HttpListener::take) {
+                Some(listener) => listener,
+                None => http::bind(&http).map_err(RuntimeError::Setup)?,
+            };
+            let address_file = http.address_file.clone();
+            let endpoint = Endpoint::start(
+                listener,
+                http,
+                principals,
+                process.ops.clone(),
+                process.remote.clone(),
+                log,
+            );
+            let endpoint = match endpoint {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    process.stop_engine().await;
+                    return Err(RuntimeError::Setup(error));
+                }
+            };
+            let address = endpoint.address();
+            if let Some(file) = &address_file {
+                if let Err(error) = write_address(file, address) {
+                    endpoint.stop().await;
+                    process.stop_engine().await;
+                    return Err(RuntimeError::Setup(error));
+                }
+            }
+            process.address_file = address_file;
+            log.say(format_args!("serving HTTP on {address}"));
+            *process
+                .endpoint
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(endpoint);
+        }
+        log.say(format_args!(
+            "serving (store {}, state {})",
+            settings.store,
+            process.state.path().display()
+        ));
+        Ok(process)
+    }
+
+    /// Stop the HTTP endpoint, if there is one: remote workers' waits end, then requests.
+    async fn stop_endpoint(&self) {
+        self.remote.stop();
+        let endpoint = self
+            .endpoint
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(endpoint) = endpoint {
+            endpoint.stop().await;
+        }
+        if let Some(file) = &self.address_file {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// Shut the engine down, then stop the workers that are left and remove the temporary
+    /// state directory.
+    async fn stop_engine(self) {
+        self.ops.engine().shutdown().await;
+        self.resolver.stop_all().await;
+        drop(self.ops);
+        drop(self.state);
+    }
+}
+
+/// Write the bound address to `file`, whole or not at all.
+fn write_address(file: &std::path::Path, address: SocketAddr) -> Result<(), String> {
+    let mut partial = file.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = std::path::PathBuf::from(partial);
+    std::fs::write(&partial, format!("{address}\n"))
+        .and_then(|()| std::fs::rename(&partial, file))
+        .map_err(|error| {
+            format!(
+                "cannot write the HTTP address to {}: {error}",
+                file.display()
+            )
+        })
 }
 
 /// Write queued lines in order, flushing after each, until told to finish (then write what is

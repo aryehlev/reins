@@ -197,6 +197,17 @@ class ConnectionClosed(Error):
         super().__init__(Code.INTERNAL, message)
 
 
+class TransportError(Error):
+    """An operation over HTTP got no protocol answer (protocol section 11.3): the connection failed or
+    closed, the request timed out, or the answer was not one the protocol defines (a status it does not
+    use, a body that is not JSON, a status that does not belong to the error code it carries). Its code is
+    ``internal``. The outcome of the operation is unknown, as for a lost reply on a pipe: repeat it under
+    the rules of section 10.3. The client stays usable."""
+
+    def __init__(self, message: str):
+        super().__init__(Code.INTERNAL, message)
+
+
 def describe(exc: BaseException) -> str:
     """``str(exc)``, or a description of the exception when it has no string form (a ``__str__`` that
     raises), so that reporting a failure never fails itself."""

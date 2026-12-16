@@ -1,0 +1,28 @@
+{
+  "operation": "stream",
+  "description": "A stream item of the leased invoke; it does not renew the lease.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/delta",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "delta": {
+        "passed": 120,
+        "of": 240
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {}
+  }
+}

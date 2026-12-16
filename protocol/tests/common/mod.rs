@@ -132,6 +132,7 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
     Some(match (definition.schema(), definition.name()) {
         (Common, "Error") => through::<error::ErrorObject>(value),
         (Common, "ErrorReply") => through::<envelope::ErrorReply>(value),
+        (Common, "ErrorBody") => through::<envelope::ErrorBody>(value),
         (Common, "Usage") => through::<common::Usage>(value),
         (Common, "Evidence") => through::<common::Evidence>(value),
         (Common, "BoundEvidence") => through::<common::BoundEvidence>(value),
@@ -157,6 +158,10 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Adapter, "ModelCallOptions") => through::<adapter::ModelCallOptions>(value),
         (Adapter, "PolicyQuery") => through::<adapter::PolicyQuery>(value),
         (Adapter, "PolicyDecision") => through::<adapter::PolicyDecision>(value),
+        (Adapter, "WorkerAnnouncement") => through::<adapter::WorkerAnnouncement>(value),
+        (Adapter, "LeaseParams") => through::<adapter::LeaseParams>(value),
+        (Adapter, "Lease") => through::<adapter::Lease>(value),
+        (Adapter, "LeaseRenewal") => through::<adapter::LeaseRenewal>(value),
 
         (Config, "RunConfig") => through::<config::RunConfig>(value),
 
@@ -221,6 +226,9 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Host, "ArtifactReply") => through::<host::ArtifactReply>(value),
         (Host, "EventNotification") => through::<host::EventNotification>(value),
         (Host, "EndNotification") => through::<host::EndNotification>(value),
+        (Host, "SignalBody") => through::<host::SignalBody>(value),
+        (Host, "ResolveBody") => through::<host::ResolveBody>(value),
+        (Host, "CancelBody") => through::<host::CancelBody>(value),
 
         (Model, "ChatRequest") => through::<model::ChatRequest>(value),
         (Model, "ChatOutput") => through::<model::ChatOutput>(value),

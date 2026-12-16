@@ -1,0 +1,71 @@
+{
+  "operation": "result",
+  "description": "A long poll that returns when the run leaves running.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/result?wait_ms=30000",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "run": "run_42",
+      "status": "awaiting_approval",
+      "diffs": [],
+      "evidence": [
+        {
+          "name": "check_patch",
+          "passed": false,
+          "summary": "1 of 2 tests failed",
+          "call": "call_2",
+          "effect": "run_42/1",
+          "tool": "check_patch",
+          "workspace": "ws_1",
+          "revision": "rev_5"
+        }
+      ],
+      "usage": {
+        "steps": 5,
+        "input_tokens": 1400,
+        "output_tokens": 300,
+        "cost_usd": 0.0088,
+        "elapsed_ms": 6100
+      },
+      "pending": [
+        {
+          "kind": "approval",
+          "seq": 17,
+          "id": "req_8",
+          "tool": "workspace.apply_patch",
+          "effect": "run_42/5",
+          "workspace": "ws_1",
+          "workspace_revision": "rev_5",
+          "patch_ref": "diff_21",
+          "args": {
+            "patch_ref": "diff_21"
+          },
+          "args_hash": "sha256:41012274788a149f203b21768d52ece6d5a65936c5ffc668ba8d4ce60267094f",
+          "effects": [
+            "fs.write"
+          ],
+          "paths": [
+            "shout.py",
+            "tests/test_shout.py"
+          ],
+          "base_hashes": {
+            "shout.py": "sha256:723acf80efba43c7be0aef80a254cfcd2df912f5a663398d8d8795f981469582",
+            "tests/test_shout.py": null
+          },
+          "expires_at": "2026-12-14T09:45:00Z",
+          "reason": "rule 1 defers every edit of the workspace"
+        }
+      ]
+    }
+  }
+}

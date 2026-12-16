@@ -1,0 +1,31 @@
+{
+  "operation": "events",
+  "description": "A run ID that contains a slash is one percent-encoded path segment.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/nightly%2F2026-12-15/events?after=0&limit=1",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "events": [
+        {
+          "type": "run.started",
+          "run": "nightly/2026-12-15",
+          "seq": 1,
+          "controller": "one-pass"
+        }
+      ],
+      "next": 1,
+      "status": "running",
+      "done": false
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "operation": "artifact",
+  "description": "The reference does not belong to the run.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/artifacts/diff_99",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "run run_42 has no artifact diff_99",
+        "data": {
+          "run": "run_42",
+          "ref": "diff_99"
+        }
+      }
+    }
+  }
+}

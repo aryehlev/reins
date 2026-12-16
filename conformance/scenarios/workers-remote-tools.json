@@ -1,0 +1,25 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-remote-tools",
+  "category": "workers",
+  "title": "Remote tool workers of two other languages lease the tool calls of a host controller's run over HTTP",
+  "description": "Two remote workers (protocol section 11.6) connect to the runtime's HTTP endpoint before the run starts: text.upper, served by the TypeScript worker SDK's HTTP transport (bindings/typescript/test/workers/text-tool-worker.ts with REINS_URL set), and text.stats, served by the Python worker SDK's (bindings/python/tests/workers/text_tool_worker.py). Their tool code is the same that serves them as process workers in workers-tool-workers. The run's configuration names them with entries of kind remote; the host's controller, itself served through a lease, calls one, then the other with the first one's output, and finishes with the second one's.",
+  "spec": ["11.6", "9", "7.3", "8.12"],
+  "capabilities": ["tool", "finish"],
+  "worker_packages": ["python", "typescript"],
+  "remote_workers": {
+    "tsw": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/text-tool-worker.ts"]},
+    "pyw": {"command": ["{python}", "{repo}/bindings/python/tests/workers/text_tool_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}
+  },
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-tool-workers)."},
+  "host": {"controllers": {"mix": {"decisions": [{"action": {"type": "tool", "name": "text.upper", "args": {"text": "hello remote world"}}}, {"expect": {"event": {"type": "tool", "name": "text.upper", "value": {"text": "HELLO REMOTE WORLD", "served_by": "typescript"}}}, "action": {"type": "tool", "name": "text.stats", "args": {"text": {"$from": "/event/value/text"}}}}, {"expect": {"event": {"type": "tool", "name": "text.stats", "value": {"lines": 1, "words": 3, "served_by": "python"}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}},
+  "steps": [
+    {"op": "start", "run": "remote", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "mix"}, "tools": ["text.upper", "text.stats"], "policy": {"default": "allow"}, "workers": {"tsw": {"kind": "remote"}, "pyw": {"kind": "remote"}}}},
+    {"op": "await", "run": "remote", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"lines": 1, "words": 3, "served_by": "python"}}}},
+    {"op": "await", "run": "remote", "event": {"type": "evidence.recorded", "evidence": {"name": "upper", "passed": true}}},
+    {"op": "await", "run": "remote", "event": {"type": "evidence.recorded", "evidence": {"name": "stats", "passed": true, "summary": "1 lines, 3 words"}}},
+    {"op": "calls", "kind": "controller", "name": "mix", "expect": {"invoked": 3}}
+  ]
+}

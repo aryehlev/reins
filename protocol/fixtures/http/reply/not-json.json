@@ -1,0 +1,30 @@
+{
+  "operation": "reply",
+  "description": "A body that is not JSON has no effect; the lease stays active.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "raw": "{\"v\":1,\"id\":\"call_9\","
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "the request body is not a JSON object",
+        "data": {
+          "path": "",
+          "reason": "not_json"
+        }
+      }
+    }
+  }
+}

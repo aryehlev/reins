@@ -1,0 +1,528 @@
+package reins
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/aryehlev/reins/bindings/go/internal/jsonx"
+	"github.com/aryehlev/reins/bindings/go/internal/schema"
+)
+
+// leaser serves controllers, tools and models over the remote-worker lease protocol (protocol
+// section 11.6). The handlers run in a client of their own (the served half), exactly as on a
+// pipe: the leased requests, and a cancel notification for a request whose lease ended, are
+// written to its input, and what it writes (deltas and replies) is posted to the lease of the
+// request it answers.
+type leaser struct {
+	h      *httpConn
+	worker string
+	path   string // "/v1/workers/{worker}"
+	body   []byte // the announcement
+	served *Client
+	feed   *io.PipeWriter
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	slots  chan struct{}
+	loop   chan struct{} // closed when the lease loop returned
+
+	feedMu sync.Mutex
+	mu     sync.Mutex
+	leases map[string]*heldLease // by request ID
+	tail   []byte                // an incomplete line the served half wrote
+	posts  sync.WaitGroup
+}
+
+// heldLease is a lease this client holds.
+type heldLease struct {
+	l       *leaser
+	lease   string
+	request string
+	ctx     context.Context
+	cancel  context.CancelFunc
+
+	mu      sync.Mutex
+	queue   [][]byte // deltas and the reply, in the order the handler wrote them
+	wake    chan struct{}
+	replied bool
+	ended   bool
+	expires time.Time
+}
+
+// serve announces the served handlers and starts the lease loop.
+func (h *httpConn) serve(ctx context.Context) error {
+	opts := h.opts
+	host := opts.Host
+	if host.Name == "" {
+		host.Name = "reins-go"
+	}
+	if host.Version == "" {
+		host.Version = Version
+	}
+	offered := opts.Capabilities
+	if offered == nil {
+		offered = servedCapabilities(opts.Controllers)
+	}
+	reader, writer := io.Pipe()
+	l := &leaser{
+		h:      h,
+		worker: opts.Worker,
+		path:   "/v1/workers/" + segment(opts.Worker),
+		feed:   writer,
+		slots:  make(chan struct{}, opts.Leases),
+		loop:   make(chan struct{}),
+		leases: map[string]*heldLease{},
+	}
+	served, err := newClient(reader, leaseWriter{l}, Options{
+		Controllers: opts.Controllers, Tools: opts.Tools, Models: opts.Models,
+		Logf: opts.Logf, ShutdownTimeout: opts.ShutdownTimeout,
+	}, nil)
+	if err != nil {
+		writer.Close()
+		return err
+	}
+	l.served = served
+	provides := map[string]any{}
+	if items := namedItems(served.controllers); len(items) > 0 {
+		provides["controllers"] = items
+	}
+	if len(opts.Tools) > 0 {
+		specs := make([]ToolSpec, 0, len(opts.Tools))
+		for _, tool := range opts.Tools {
+			specs = append(specs, tool.Spec().normalized())
+		}
+		provides["tools"] = specs
+	}
+	if items := namedItems(served.models); len(items) > 0 {
+		provides["models"] = items
+	}
+	if offered == nil {
+		offered = []string{}
+	}
+	l.body, err = encodeBody(map[string]any{
+		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
+		"worker":       host,
+		"capabilities": offered,
+		"provides":     provides,
+	})
+	if err != nil {
+		writer.Close()
+		served.Close()
+		return err
+	}
+	h.lease = l
+	l.ctx, l.cancel = context.WithCancel(h.owner.ctx)
+	if err := l.announce(ctx, offered); err != nil {
+		l.cancel()
+		writer.Close()
+		served.Close()
+		h.lease = nil
+		return err
+	}
+	go l.run(offered)
+	return nil
+}
+
+// announce sends the announcement and records the runtime's answer as the client's hello.
+func (l *leaser) announce(ctx context.Context, offered []string) error {
+	request := httpRequest{method: http.MethodPost, path: l.path + "/hello", body: l.body}
+	answer, err := l.h.send(ctx, request)
+	if err != nil {
+		return err
+	}
+	if answer.status != http.StatusOK {
+		return transportError("POST "+request.path, "HTTP %d is not an answer of announce", answer.status)
+	}
+	body, err := l.h.result("POST "+request.path, schema.Def("host.schema.json", "HostHelloResult"), answer)
+	if err != nil {
+		return err
+	}
+	var result HelloResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		return invalid(err)
+	}
+	if result.Protocol != ProtocolVersion {
+		return &Error{Code: CodeUnsupportedVersion, Message: fmt.Sprintf("the runtime chose protocol version %d for the remote worker", result.Protocol)}
+	}
+	c := l.h.owner
+	c.mu.Lock()
+	c.hello = result
+	c.negotiated = negotiate(offered, result.Capabilities)
+	c.mu.Unlock()
+	return nil
+}
+
+// run is the lease loop: one long poll at a time, while fewer than Leases requests are held.
+func (l *leaser) run(offered []string) {
+	defer close(l.loop)
+	backoff := 50 * time.Millisecond
+	failingSince := time.Time{}
+	for {
+		select {
+		case l.slots <- struct{}{}:
+		case <-l.ctx.Done():
+			return
+		}
+		leased, err := l.leaseOne()
+		if err == nil {
+			backoff, failingSince = 50*time.Millisecond, time.Time{}
+			if !leased {
+				<-l.slots
+			}
+			continue
+		}
+		<-l.slots
+		if l.ctx.Err() != nil {
+			return
+		}
+		var failure *Error
+		if errors.As(err, &failure) && failure.Code == CodeConflict && failure.Data["reason"] == "hello_required" {
+			// The runtime restarted, or forgot the announcement: announce again (section 11.6).
+			ctx, cancel := context.WithTimeout(l.ctx, l.h.opts.RequestTimeout)
+			err = l.announce(ctx, offered)
+			cancel()
+			if err == nil {
+				l.h.logf("reins: announced the remote worker %s again", l.worker)
+				continue
+			}
+		}
+		if failingSince.IsZero() {
+			failingSince = time.Now()
+		}
+		if time.Since(failingSince) > l.h.opts.ReconnectTimeout {
+			l.h.logf("reins: the lease loop of the remote worker %s keeps failing: %v", l.worker, err)
+			failingSince = time.Now()
+		}
+		if sleepCtx(l.ctx, backoff) != nil {
+			return
+		}
+		backoff *= 2
+		if backoff > 2*time.Second {
+			backoff = 2 * time.Second
+		}
+	}
+}
+
+// leaseOne asks for one request and starts handling it. It reports whether it got one.
+func (l *leaser) leaseOne() (bool, error) {
+	request := httpRequest{
+		method: http.MethodPost, path: l.path + "/lease", body: []byte(`{"wait_ms":30000}`),
+		wait: 30 * time.Second, waiting: true,
+	}
+	answer, err := l.h.send(l.ctx, request)
+	if err != nil {
+		return false, err
+	}
+	if answer.status == http.StatusNoContent {
+		if delay, ok := retryAfter(answer.header); ok {
+			_ = sleepCtx(l.ctx, delay)
+		}
+		return false, nil
+	}
+	body, err := l.h.result("POST "+request.path, schema.Def("adapter.schema.json", "Lease"), answer)
+	if err != nil {
+		l.h.logf("reins: %v", err)
+		return false, err
+	}
+	var lease struct {
+		Lease       string          `json:"lease"`
+		ExpiresInMS int64           `json:"expires_in_ms"`
+		Request     json.RawMessage `json:"request"`
+	}
+	if err := json.Unmarshal(body, &lease); err != nil {
+		return false, invalid(err)
+	}
+	var head struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(lease.Request, &head); err != nil || head.ID == "" {
+		return false, invalid(fmt.Errorf("the leased request has no id"))
+	}
+	ctx, cancel := context.WithCancel(l.ctx)
+	held := &heldLease{
+		l: l, lease: lease.Lease, request: head.ID, ctx: ctx, cancel: cancel,
+		wake: make(chan struct{}, 1), expires: time.Now().Add(time.Duration(lease.ExpiresInMS) * time.Millisecond),
+	}
+	l.mu.Lock()
+	previous := l.leases[head.ID]
+	l.leases[head.ID] = held
+	l.mu.Unlock()
+	if previous != nil {
+		// The request was leased again (its earlier lease expired here unnoticed): the earlier
+		// handler stops, and its reply would be late anyway.
+		previous.end(false)
+	}
+	l.posts.Add(2)
+	go held.post()
+	go held.renew(time.Duration(lease.ExpiresInMS) * time.Millisecond)
+	line := append(bytes.TrimSpace(append([]byte(nil), lease.Request...)), '\n')
+	if !l.write(line) {
+		held.end(false)
+	}
+	return true, nil
+}
+
+// write writes a line to the served half's input.
+func (l *leaser) write(line []byte) bool {
+	l.feedMu.Lock()
+	defer l.feedMu.Unlock()
+	_, err := l.feed.Write(line)
+	return err == nil
+}
+
+// leaseWriter receives what the served half writes.
+type leaseWriter struct{ l *leaser }
+
+func (w leaseWriter) Write(data []byte) (int, error) {
+	l := w.l
+	l.mu.Lock()
+	buffer := append(l.tail, data...)
+	l.tail = nil
+	var lines [][]byte
+	for {
+		index := bytes.IndexByte(buffer, '\n')
+		if index < 0 {
+			break
+		}
+		lines = append(lines, buffer[:index])
+		buffer = buffer[index+1:]
+	}
+	if len(buffer) > 0 {
+		l.tail = append([]byte(nil), buffer...)
+	}
+	l.mu.Unlock()
+	for _, line := range lines {
+		l.route(line)
+	}
+	return len(data), nil
+}
+
+// route hands a message of the served half to the lease of its request.
+func (l *leaser) route(line []byte) {
+	message, err := jsonx.ParseMessage(line)
+	if err != nil {
+		l.h.logf("reins: the served handlers wrote a line that is not a message: %v", err)
+		return
+	}
+	id, _ := message["id"].(string)
+	_, delta := message["delta"]
+	l.mu.Lock()
+	held := l.leases[id]
+	l.mu.Unlock()
+	if held == nil {
+		l.h.logf("reins: dropped a message for %q, whose lease is over", id)
+		return
+	}
+	held.mu.Lock()
+	if held.ended || held.replied {
+		held.mu.Unlock()
+		return
+	}
+	held.queue = append(held.queue, append([]byte(nil), line...))
+	if !delta {
+		held.replied = true
+	}
+	held.mu.Unlock()
+	select {
+	case held.wake <- struct{}{}:
+	default:
+	}
+}
+
+// end stops working on the lease. With cancelled, the handler is told to stop: its request
+// was closed, or its lease is lost.
+func (held *heldLease) end(answered bool) {
+	held.mu.Lock()
+	if held.ended {
+		held.mu.Unlock()
+		return
+	}
+	held.ended = true
+	replied := held.replied
+	held.mu.Unlock()
+	held.cancel()
+	l := held.l
+	l.mu.Lock()
+	if l.leases[held.request] == held {
+		delete(l.leases, held.request)
+	}
+	l.mu.Unlock()
+	if !answered && !replied {
+		cancel, _ := encodeLine(map[string]any{"v": ProtocolVersion, "op": "cancel", "id": held.request})
+		l.write(cancel)
+	}
+	select {
+	case <-l.slots:
+	default:
+	}
+}
+
+// post sends the deltas and then the reply, in order.
+func (held *heldLease) post() {
+	defer held.l.posts.Done()
+	for {
+		held.mu.Lock()
+		if len(held.queue) == 0 {
+			held.mu.Unlock()
+			select {
+			case <-held.wake:
+				continue
+			case <-held.ctx.Done():
+				return
+			}
+		}
+		message := held.queue[0]
+		held.queue = held.queue[1:]
+		held.mu.Unlock()
+		if held.send(message) {
+			return
+		}
+	}
+}
+
+// send posts one message and reports whether the lease is over.
+func (held *heldLease) send(message []byte) bool {
+	l := held.l
+	parsed, _ := jsonx.ParseMessage(message)
+	_, isDelta := parsed["delta"]
+	step := "/reply"
+	if isDelta {
+		step = "/delta"
+	}
+	request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + step, body: message}
+	for {
+		answer, err := l.h.send(held.ctx, request)
+		if err == nil {
+			if _, err := l.h.result("POST "+request.path, schema.Def("common.schema.json", "Empty"), answer); err != nil {
+				l.h.logf("reins: %v", err)
+			}
+			if !isDelta {
+				held.end(true)
+				return true
+			}
+			return false
+		}
+		var failure *Error
+		if errors.As(err, &failure) {
+			if isDelta && failure.Code == CodeInvalidMessage {
+				l.h.logf("reins: the runtime refused a delta of %s: %v", held.request, failure)
+				return false
+			}
+			if failure.Code != CodeLeaseExpired || failure.Data["reason"] != "answered" {
+				l.h.logf("reins: the %s of %s was not taken: %v", step[1:], held.request, failure)
+			}
+			// lease_expired (answered: an earlier attempt arrived), cancelled, deadline_exceeded,
+			// or a reply the runtime examined and refused: either way the lease is over.
+			held.end(!isDelta || failure.Code == CodeLeaseExpired && failure.Data["reason"] == "answered")
+			return true
+		}
+		if held.ctx.Err() != nil {
+			return true
+		}
+		if isDelta {
+			// A delta is progress; a lost one is not sent again.
+			l.h.logf("reins: a delta of %s was lost: %v", held.request, err)
+			return false
+		}
+		// A reply whose answer was lost is sent again until the lease expires (section 11.6).
+		held.mu.Lock()
+		expires := held.expires
+		held.mu.Unlock()
+		if time.Now().After(expires) {
+			l.h.logf("reins: the reply to %s could not be delivered before its lease expired: %v", held.request, err)
+			held.end(true)
+			return true
+		}
+		if sleepCtx(held.ctx, 200*time.Millisecond) != nil {
+			return true
+		}
+	}
+}
+
+// renew renews the lease when half of its time is left, until the lease is over. A renewal
+// that fails because the request was closed stops the handler.
+func (held *heldLease) renew(expiresIn time.Duration) {
+	l := held.l
+	defer l.posts.Done()
+	wait := expiresIn / 2
+	for {
+		if sleepCtx(held.ctx, wait) != nil {
+			return
+		}
+		request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + "/renew", body: []byte("{}")}
+		answer, err := l.h.send(held.ctx, request)
+		if err == nil {
+			body, err := l.h.result("POST "+request.path, schema.Def("adapter.schema.json", "LeaseRenewal"), answer)
+			if err == nil {
+				var renewal struct {
+					ExpiresInMS int64 `json:"expires_in_ms"`
+				}
+				if json.Unmarshal(body, &renewal) == nil && renewal.ExpiresInMS > 0 {
+					expiresIn = time.Duration(renewal.ExpiresInMS) * time.Millisecond
+					held.mu.Lock()
+					held.expires = time.Now().Add(expiresIn)
+					held.mu.Unlock()
+					wait = expiresIn / 2
+					continue
+				}
+			}
+		}
+		if held.ctx.Err() != nil {
+			return
+		}
+		var failure *Error
+		if errors.As(err, &failure) {
+			// cancelled, deadline_exceeded or lease_expired: the request is closed for this
+			// worker (section 11.6). The handler stops; nothing more is sent.
+			held.mu.Lock()
+			replied := held.replied
+			held.mu.Unlock()
+			if !replied {
+				held.end(false)
+			}
+			return
+		}
+		held.mu.Lock()
+		left := time.Until(held.expires)
+		held.mu.Unlock()
+		if left <= 0 {
+			held.mu.Lock()
+			replied := held.replied
+			held.mu.Unlock()
+			if !replied {
+				held.end(false)
+			}
+			return
+		}
+		wait = left / 4
+		if wait < 50*time.Millisecond {
+			wait = 50 * time.Millisecond
+		}
+	}
+}
+
+// stop ends the lease loop and the served handlers. Requests in flight are not answered: their
+// leases expire, and the runtime treats them as unanswered (section 11.6).
+func (l *leaser) stop(timeout time.Duration) error {
+	l.cancel()
+	<-l.loop
+	l.mu.Lock()
+	held := make([]*heldLease, 0, len(l.leases))
+	for _, lease := range l.leases {
+		held = append(held, lease)
+	}
+	l.mu.Unlock()
+	for _, lease := range held {
+		lease.cancel()
+	}
+	l.posts.Wait()
+	l.feed.Close()
+	return l.served.Close()
+}

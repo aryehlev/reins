@@ -1,0 +1,24 @@
+{
+  "operation": "cancel",
+  "description": "An empty body means {}.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/cancel",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-length": "0"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "run": "run_42",
+      "status": "cancelled",
+      "seq": 22
+    }
+  }
+}

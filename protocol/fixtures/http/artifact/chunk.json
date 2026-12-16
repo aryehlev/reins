@@ -1,0 +1,32 @@
+{
+  "operation": "artifact",
+  "description": "A byte range of an artifact.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/artifacts/diff_21?offset=0&limit=65536",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "artifact": {
+        "ref": "diff_21",
+        "kind": "diff",
+        "bytes": 148,
+        "media_type": "text/x-diff",
+        "digest": "sha256:fa3ea0c49e006900111bd25c23cc19b2d4057e923ec93a1793f636a58ad44d1d"
+      },
+      "offset": 0,
+      "next": 148,
+      "eof": true,
+      "encoding": "utf8",
+      "content": "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n"
+    }
+  }
+}

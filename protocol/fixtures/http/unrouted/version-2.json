@@ -1,0 +1,31 @@
+{
+  "operation": null,
+  "description": "Another major version in the path prefix.",
+  "request": {
+    "method": "GET",
+    "target": "/v2/runs/run_42/result",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_version",
+        "message": "protocol version 2 is not supported",
+        "data": {
+          "received": 2,
+          "supported": {
+            "min": 1,
+            "max": 1
+          }
+        }
+      }
+    }
+  }
+}

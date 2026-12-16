@@ -1,0 +1,32 @@
+{
+  "operation": "start",
+  "description": "A body larger than 16 MiB is refused without being read.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json",
+      "content-length": "16777217"
+    },
+    "omitted": "a JSON object of 16 777 217 bytes"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "the request body exceeds 16777216 bytes",
+        "data": {
+          "path": "",
+          "reason": "too_large",
+          "limit": 16777216
+        }
+      }
+    }
+  }
+}

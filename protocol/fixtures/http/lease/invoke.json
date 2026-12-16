@@ -1,0 +1,38 @@
+{
+  "operation": "lease",
+  "description": "A call of a tool the worker provides; deadline_ms is what is left of the call's deadline.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "wait_ms": 30000
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e",
+      "expires_in_ms": 30000,
+      "request": {
+        "v": 1,
+        "op": "invoke",
+        "id": "call_9",
+        "capability": "tool:ci.run",
+        "run": "run_42",
+        "args": {
+          "suite": "unit"
+        },
+        "deadline_ms": 600000,
+        "effect": "run_42/3"
+      }
+    }
+  }
+}

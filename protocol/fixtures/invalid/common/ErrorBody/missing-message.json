@@ -1,0 +1,8 @@
+{
+  "error": {
+    "code": "unauthorized",
+    "data": {
+      "reason": "token_invalid"
+    }
+  }
+}

@@ -4,7 +4,9 @@ description = "Live model adapters for Reins: Anthropic Messages, OpenAI-compati
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# reqwest's URL parsing (url, idna, icu_*) needs Rust 1.88 in the versions of the lock file;
+# checked with `cargo +1.88.0 check --locked` (docs/releasing.md).
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

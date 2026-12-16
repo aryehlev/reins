@@ -7,7 +7,9 @@
 //! * Kind `host`, and the tools, models and policies the host listed under `provides`: served on
 //!   the host connection (section 8.12), with the capability set negotiated in its `hello`.
 //! * Kind `worker`, and what workers provide: the processes of `config.workers`, started when
-//!   the run becomes active here and stopped when it is no longer.
+//!   the run becomes active here and stopped when it is no longer, and the remote workers of
+//!   `config.workers` (kind `remote`, section 11.6), served by leases under the announcement in
+//!   effect when the run became active (see [`crate::lease`]).
 //! * Tools named `mcp.<server>.<tool>` of a server of the settings (`mcp.servers`): the tools of
 //!   MCP servers, started when a run that names them becomes active (see [`crate::mcp`]).
 //! * Everything else: the runtime's built-in tools and model adapters.
@@ -32,6 +34,7 @@ use reins_core::policy::Policy;
 use reins_core::record::RunRecord;
 use reins_core::store::Store;
 use reins_core::tool::Tool;
+use reins_protocol::adapter::WorkerProvides;
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::ToolSpec;
 use reins_protocol::config::{ControllerKind, RunConfig};
@@ -39,6 +42,7 @@ use reins_protocol::ident::{Name, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
 
 use crate::allow::Allowlist;
+use crate::lease::{Announcement, LeasedChannel, Remote};
 use crate::log::Log;
 use crate::mcp::{McpRegistry, RunMcp};
 use crate::peer::Peer;
@@ -64,6 +68,8 @@ pub(crate) struct HostServed {
     pub models: BTreeSet<String>,
     /// `provides.policies`.
     pub policies: BTreeSet<String>,
+    /// Whether the host capability `remote_workers` was negotiated.
+    pub remote_workers: bool,
 }
 
 /// The host connection, as the resolver sees it.
@@ -94,7 +100,29 @@ pub(crate) struct Builtin {
     pub live: BTreeSet<String>,
 }
 
-type RunWorkers = BTreeMap<String, Arc<WorkerHandle>>;
+/// A worker of a run: a process the runtime started, or a remote worker.
+#[derive(Clone)]
+enum RunWorker {
+    Process(Arc<WorkerHandle>),
+    Remote(Arc<Announcement>),
+}
+
+impl RunWorker {
+    fn provides(&self) -> &WorkerProvides {
+        match self {
+            RunWorker::Process(handle) => &handle.served().provides,
+            RunWorker::Remote(announcement) => &announcement.provides,
+        }
+    }
+
+    async fn stop(&self) {
+        if let RunWorker::Process(handle) = self {
+            handle.stop().await;
+        }
+    }
+}
+
+type RunWorkers = BTreeMap<String, RunWorker>;
 
 /// What one `open` of a run started: its workers, and the MCP servers its tools name.
 #[derive(Default)]
@@ -104,7 +132,7 @@ struct Opened {
 }
 
 impl Opened {
-    /// Stop the workers and the MCP servers of scope `run`.
+    /// Stop the worker processes and the MCP servers of scope `run`.
     async fn stop(&self) {
         for worker in self.workers.values() {
             worker.stop().await;
@@ -124,6 +152,8 @@ pub(crate) struct Resolver {
     launcher: Option<PathBuf>,
     /// The MCP servers of the settings.
     mcp: Arc<McpRegistry>,
+    /// The remote workers of the process.
+    remote: Arc<Remote>,
     log: Log,
     /// The workers and MCP servers of every open run: one entry per `open` not yet followed by
     /// its `close`, oldest first.
@@ -166,6 +196,7 @@ impl Resolver {
     ) -> Self {
         Self {
             host,
+            remote: Remote::disabled(store.clone(), log),
             store,
             builtin,
             allow,
@@ -176,6 +207,12 @@ impl Resolver {
             runs: Mutex::new(HashMap::new()),
             closing: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Serve the remote workers of `remote`.
+    pub(crate) fn with_remote(mut self, remote: Arc<Remote>) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// Serve the tools of the MCP servers of `mcp`.
@@ -226,7 +263,7 @@ impl Resolver {
             sources.push(Source::Host);
         }
         for (worker_name, worker) in workers {
-            let provides = &worker.served().provides;
+            let provides = worker.provides();
             if provides
                 .tools
                 .iter()
@@ -253,7 +290,7 @@ impl Resolver {
             sources.push(Source::Host);
         }
         for (worker_name, worker) in workers {
-            let provides = &worker.served().provides;
+            let provides = worker.provides();
             if provides
                 .models
                 .iter()
@@ -343,8 +380,7 @@ impl Resolver {
                 .or_else(|| {
                     workers.values().find_map(|worker| {
                         worker
-                            .served()
-                            .provides
+                            .provides()
                             .tools
                             .iter()
                             .flatten()
@@ -367,16 +403,8 @@ impl Resolver {
         capabilities: CapabilitySet,
         who: &str,
     ) -> Result<(), ErrorObject> {
-        let stored = self
-            .store
-            .load(run)
-            .await
-            .map_err(|error| errors::internal(format!("the store failed: {error}")))?
-            .ok_or_else(|| errors::not_found("run", "run", run.as_str()))?;
-        let record: RunRecord = serde_json::from_value(stored.record)
-            .map_err(|error| errors::internal(format!("the stored run cannot be read: {error}")))?;
-        let missing: Vec<&str> = record
-            .capability_set()
+        let recorded = self.recorded_capabilities(run).await?;
+        let missing: Vec<&str> = recorded
             .iter()
             .filter(|capability| !capabilities.contains(*capability))
             .map(|capability| capability.as_str())
@@ -392,6 +420,64 @@ impl Resolver {
                 ),
             ))
         }
+    }
+
+    /// The capability set a stored run was started with.
+    async fn recorded_capabilities(&self, run: &RunId) -> Result<CapabilitySet, ErrorObject> {
+        let stored = self
+            .store
+            .load(run)
+            .await
+            .map_err(|error| errors::internal(format!("the store failed: {error}")))?
+            .ok_or_else(|| errors::not_found("run", "run", run.as_str()))?;
+        let record: RunRecord = serde_json::from_value(stored.record)
+            .map_err(|error| errors::internal(format!("the stored run cannot be read: {error}")))?;
+        Ok(record.capability_set())
+    }
+
+    /// The announcement a run uses for the remote worker `name`: the one in effect; at a
+    /// recovery, when none is, the one the run was started with (section 11.6: requests then
+    /// wait in the queue until the worker announces).
+    async fn remote_worker(
+        &self,
+        run: &RunId,
+        name: &str,
+        recovering: bool,
+    ) -> Result<Arc<Announcement>, ErrorObject> {
+        let path = format!("/config/workers/{name}");
+        if !self.remote.enabled() {
+            let message = format!(
+                "the worker {name} is a remote worker, and this runtime process serves no HTTP endpoint for it to connect to"
+            );
+            return Err(if recovering {
+                errors::internal(message)
+            } else {
+                errors::validation_failed_at("config", &path, message)
+            });
+        }
+        if let Some(announcement) = self.remote.announcement(name) {
+            return Ok(announcement);
+        }
+        if !recovering {
+            return Err(errors::validation_failed_at(
+                "config",
+                &path,
+                format!("no announcement of the remote worker {name} is in effect"),
+            ));
+        }
+        let stored = self
+            .store
+            .artifact(run, &crate::ops::announcement_ref(name))
+            .await
+            .ok()
+            .flatten()
+            .and_then(|record| serde_json::from_slice::<serde_json::Value>(&record.content).ok())
+            .and_then(|value| Announcement::from_value(&value));
+        stored.map(Arc::new).ok_or_else(|| {
+            errors::internal(format!(
+                "the remote worker {name} has not announced to this process, and the run holds no announcement of it"
+            ))
+        })
     }
 
     /// Stop every worker and MCP server of every open run, wait for those a `close` is
@@ -414,6 +500,15 @@ impl Resolver {
             worker.stop().await;
         }
     }
+
+    /// The decide deadline of a run.
+    fn decide_ms(config: &RunConfig) -> u64 {
+        config
+            .deadlines
+            .as_ref()
+            .and_then(|deadlines| deadlines.decide_ms)
+            .unwrap_or(DEFAULT_DECIDE_MS)
+    }
 }
 
 #[async_trait]
@@ -424,6 +519,21 @@ impl Extensions for Resolver {
             .check(config, |provider| self.builtin.live.contains(provider))?;
         let mut workers = RunWorkers::new();
         for (name, worker) in config.workers.iter().flatten() {
+            if worker.is_remote() {
+                match self
+                    .remote_worker(info.run, name.as_str(), info.recovering)
+                    .await
+                {
+                    Ok(announcement) => {
+                        workers.insert(name.as_str().to_owned(), RunWorker::Remote(announcement));
+                        continue;
+                    }
+                    Err(error) => {
+                        Self::stop(&workers).await;
+                        return Err(error);
+                    }
+                }
+            }
             let started =
                 match Launch::prepare(info.run, name, worker, &|key| std::env::var_os(key)) {
                     Ok(launch) => WorkerHandle::start(
@@ -443,7 +553,7 @@ impl Extensions for Resolver {
                 };
             match started {
                 Ok(handle) => {
-                    workers.insert(name.as_str().to_owned(), handle);
+                    workers.insert(name.as_str().to_owned(), RunWorker::Process(handle));
                 }
                 Err(error) => {
                     Self::stop(&workers).await;
@@ -521,21 +631,52 @@ impl Extensions for Resolver {
                 else {
                     return Ok(None);
                 };
-                let served = worker.served();
-                let controllers = served.provides.controllers.clone().unwrap_or_default();
+                let controllers = worker.provides().controllers.clone().unwrap_or_default();
                 if !controllers.iter().any(|item| item.name == *name) {
                     return Ok(None);
                 }
-                if info.recovering {
-                    self.check_recovered(info.run, served.capabilities, &worker.label())
-                        .await?;
-                }
                 let member = (controllers.len() > 1).then(|| name.clone());
-                Ok(Some(Arc::new(RemoteController::new(
-                    worker.clone(),
-                    served.capabilities,
-                    member,
-                ))))
+                match worker {
+                    RunWorker::Process(handle) => {
+                        let served = handle.served();
+                        if info.recovering {
+                            self.check_recovered(info.run, served.capabilities, &handle.label())
+                                .await?;
+                        }
+                        Ok(Some(Arc::new(RemoteController::new(
+                            handle.clone(),
+                            served.capabilities,
+                            member,
+                        ))))
+                    }
+                    RunWorker::Remote(announcement) => {
+                        // A run keeps its negotiated set (section 3.3). Whether an
+                        // announcement negotiated all of it is checked when a request is
+                        // leased under it, so a recovery need not wait for the worker.
+                        let capabilities = if info.recovering {
+                            self.recorded_capabilities(info.run).await?
+                        } else {
+                            announcement.capabilities
+                        };
+                        let worker_name = config
+                            .controller
+                            .worker
+                            .as_ref()
+                            .map(Name::as_str)
+                            .unwrap_or_default();
+                        let channel = LeasedChannel::controller(
+                            self.remote.clone(),
+                            worker_name,
+                            capabilities,
+                            Self::decide_ms(config),
+                        );
+                        Ok(Some(Arc::new(RemoteController::new(
+                            channel,
+                            capabilities,
+                            member,
+                        ))))
+                    }
+                }
             }
         }
     }
@@ -556,17 +697,22 @@ impl Extensions for Resolver {
         let opened = self.current(info.run);
         opened
             .workers
-            .values()
-            .find_map(|worker| {
+            .iter()
+            .find_map(|(worker_name, worker)| {
                 let spec = worker
-                    .served()
-                    .provides
+                    .provides()
                     .tools
                     .iter()
                     .flatten()
                     .find(|spec| spec.name == *name)?
                     .clone();
-                Some(Arc::new(RemoteTool::new(worker.clone(), spec, true)) as Arc<dyn Tool>)
+                let channel: Arc<dyn Channel> = match worker {
+                    RunWorker::Process(handle) => handle.clone(),
+                    RunWorker::Remote(_) => {
+                        LeasedChannel::adapter(self.remote.clone(), worker_name)
+                    }
+                };
+                Some(Arc::new(RemoteTool::new(channel, spec, true)) as Arc<dyn Tool>)
             })
             .or_else(|| {
                 opened
@@ -594,16 +740,21 @@ impl Extensions for Resolver {
             )));
         }
         let opened = self.current(info.run);
-        opened.workers.values().find_map(|worker| {
+        opened.workers.iter().find_map(|(worker_name, worker)| {
             worker
-                .served()
-                .provides
+                .provides()
                 .models
                 .iter()
                 .flatten()
                 .any(|item| item.name == *name)
                 .then(|| {
-                    Arc::new(RemoteModel::new(worker.clone(), name.clone(), true))
+                    let channel: Arc<dyn Channel> = match worker {
+                        RunWorker::Process(handle) => handle.clone(),
+                        RunWorker::Remote(_) => {
+                            LeasedChannel::adapter(self.remote.clone(), worker_name)
+                        }
+                    };
+                    Arc::new(RemoteModel::new(channel, name.clone(), true))
                         as Arc<dyn ModelProvider>
                 })
         })
@@ -614,12 +765,7 @@ impl Extensions for Resolver {
         if !served.policies.contains(name.as_str()) {
             return None;
         }
-        let deadline_ms = info
-            .config
-            .deadlines
-            .as_ref()
-            .and_then(|deadlines| deadlines.decide_ms)
-            .unwrap_or(DEFAULT_DECIDE_MS);
+        let deadline_ms = Self::decide_ms(info.config);
         let channel: Arc<dyn Channel> = self.host.channel.clone();
         Some(Arc::new(RemotePolicy::new(
             channel,

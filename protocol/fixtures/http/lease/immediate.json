@@ -1,0 +1,18 @@
+{
+  "operation": "lease",
+  "description": "An empty body means wait_ms 0: answered at once.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-length": "0"
+    }
+  },
+  "response": {
+    "status": 204,
+    "headers": {
+      "cache-control": "no-store"
+    }
+  }
+}

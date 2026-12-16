@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	reins "github.com/aryehlev/reins/bindings/go"
+	"github.com/aryehlev/reins/bindings/go/internal/httpruntime"
 )
 
 // The Go runner of the compatibility suite. It reads ../../../conformance/scenarios and plays
@@ -42,10 +43,34 @@ type scenarioFile struct {
 }
 
 type verdict struct {
-	name    string
-	digest  string
-	outcome string
-	detail  string
+	name      string
+	transport string
+	digest    string
+	outcome   string
+	detail    string
+}
+
+// nativeTransport is how the package reaches the runtime in a scenario's run other than HTTP.
+func nativeTransport(doc map[string]any) string {
+	switch doc["transport"] {
+	case "fake":
+		return "attach"
+	case "raw":
+		return "raw"
+	}
+	return "pipes"
+}
+
+// notApplicable is the scenario's reason why it cannot be played over the transport ("pipes"
+// for its run other than HTTP, "http"), or "".
+func notApplicable(doc map[string]any, transport string) string {
+	declared, _ := doc["not_applicable"].(map[string]any)
+	key := transport
+	if transport != "http" {
+		key = "pipes"
+	}
+	reason, _ := declared[key].(string)
+	return reason
 }
 
 // scenarioDigest is the digest of a scenario file in the results file: the SHA-256 of its text
@@ -159,28 +184,38 @@ func TestConformance(t *testing.T) {
 	})
 	for _, scenario := range scenarios {
 		scenario := scenario
-		t.Run(scenario.name, func(t *testing.T) {
-			t.Parallel()
-			started := time.Now()
-			err := runScenario(scenario.doc, runtimePath)
-			expectedFailure := knownFailure(scenario.doc, "go")
-			result := verdict{name: scenario.name, digest: scenario.digest, outcome: "passed"}
-			switch {
-			case err != nil && expectedFailure:
-				result.outcome, result.detail = "expected_failure", err.Error()
-				t.Logf("expected failure: %v", err)
-			case err != nil:
-				result.outcome, result.detail = "failed", err.Error()
-				t.Error(err)
-			case expectedFailure:
-				result.outcome, result.detail = "unexpected_pass", "the scenario is marked expected_failure but passed"
-				t.Error(result.detail)
-			}
-			t.Logf("%s in %s", result.outcome, time.Since(started).Round(time.Millisecond))
-			mu.Lock()
-			verdicts = append(verdicts, result)
-			mu.Unlock()
-		})
+		for _, transport := range []string{nativeTransport(scenario.doc), "http"} {
+			transport := transport
+			t.Run(scenario.name+"/"+transport, func(t *testing.T) {
+				result := verdict{name: scenario.name, transport: transport, digest: scenario.digest, outcome: "passed"}
+				if reason := notApplicable(scenario.doc, transport); reason != "" {
+					result.outcome, result.detail = "not_applicable", reason
+					mu.Lock()
+					verdicts = append(verdicts, result)
+					mu.Unlock()
+					t.Skipf("not applicable over %s: %s", transport, reason)
+				}
+				t.Parallel()
+				started := time.Now()
+				err := runScenario(scenario.doc, runtimePath, transport == "http")
+				expectedFailure := knownFailure(scenario.doc, "go")
+				switch {
+				case err != nil && expectedFailure:
+					result.outcome, result.detail = "expected_failure", err.Error()
+					t.Logf("expected failure: %v", err)
+				case err != nil:
+					result.outcome, result.detail = "failed", err.Error()
+					t.Error(err)
+				case expectedFailure:
+					result.outcome, result.detail = "unexpected_pass", "the scenario is marked expected_failure but passed"
+					t.Error(result.detail)
+				}
+				t.Logf("%s in %s", result.outcome, time.Since(started).Round(time.Millisecond))
+				mu.Lock()
+				verdicts = append(verdicts, result)
+				mu.Unlock()
+			})
+		}
 	}
 }
 
@@ -203,10 +238,15 @@ func knownFailure(doc map[string]any, runner string) bool {
 }
 
 func writeResults(t testing.TB, dir string, verdicts []verdict) {
-	sort.Slice(verdicts, func(i, j int) bool { return verdicts[i].name < verdicts[j].name })
+	sort.Slice(verdicts, func(i, j int) bool {
+		if verdicts[i].name != verdicts[j].name {
+			return verdicts[i].name < verdicts[j].name
+		}
+		return verdicts[i].transport < verdicts[j].transport
+	})
 	items := []map[string]any{}
 	for _, v := range verdicts {
-		item := map[string]any{"name": v.name, "digest": v.digest, "outcome": v.outcome}
+		item := map[string]any{"name": v.name, "transport": v.transport, "digest": v.digest, "outcome": v.outcome}
 		if v.detail != "" {
 			item["detail"] = v.detail
 		}
@@ -218,7 +258,7 @@ func writeResults(t testing.TB, dir string, verdicts []verdict) {
 		"package":    "github.com/aryehlev/reins/bindings/go",
 		"version":    reins.Version,
 		"language":   "Go " + strings.TrimPrefix(runtime.Version(), "go"),
-		"transports": []string{"pipes", "attach", "raw"},
+		"transports": []string{"pipes", "attach", "raw", "http"},
 		"scenarios":  items,
 	}
 	data, err := json.MarshalIndent(report, "", "  ")
@@ -300,9 +340,18 @@ type runner struct {
 	stderr *bytes.Buffer
 	raw    *rawConn
 	fake   *fakeRuntime
+
+	// Over HTTP: the runtime serving the endpoint, the clients of the other principals, the
+	// subscriptions of background subscribe steps and the remote worker processes.
+	http       bool
+	remote     map[string]any
+	server     *httpruntime.Server
+	principals map[string]*reins.Client
+	background map[string]*collector
+	workers    []*remoteWorker
 }
 
-func runScenario(doc map[string]any, runtimePath string) (err error) {
+func runScenario(doc map[string]any, runtimePath string, overHTTP bool) (err error) {
 	tmp, err := os.MkdirTemp("", "reins-conformance-")
 	if err != nil {
 		return err
@@ -326,7 +375,9 @@ func runScenario(doc map[string]any, runtimePath string) (err error) {
 			return err
 		}
 	}
-	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}}
+	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}, http: overHTTP,
+		principals: map[string]*reins.Client{}, background: map[string]*collector{}}
+	r.remote, _ = doc["remote_workers"].(map[string]any)
 	if runtimeSpec, ok := doc["runtime"].(map[string]any); ok {
 		args, _ := runtimeSpec["args"].([]any)
 		for _, arg := range args {
@@ -399,6 +450,9 @@ func (r *runner) play(doc map[string]any) error {
 }
 
 func (r *runner) connect() (*reins.Client, error) {
+	if r.http {
+		return r.connectHTTP()
+	}
 	opts, err := r.host.options()
 	if err != nil {
 		return nil, err
@@ -555,6 +609,14 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 	ctx, cancel := callContext()
 	defer cancel()
 	run := stringOf(step, "run")
+	client := r.client
+	if principal := stringOf(step, "principal"); principal != "" {
+		other, err := r.principalClient(principal)
+		if err != nil {
+			return outcome{}, err
+		}
+		client = other
+	}
 	switch op {
 	case "hello":
 		hello, err := toJSON(r.client.Hello())
@@ -576,7 +638,7 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 		if err := json.Unmarshal(mustJSON(step["config"]), &config); err != nil {
 			return outcome{}, fmt.Errorf("the binding cannot express the configuration: %v", err)
 		}
-		return result(r.client.Start(ctx, reins.StartParams{
+		return result(client.Start(ctx, reins.StartParams{
 			Task:   reins.Task{Input: task.Input, Workspace: task.Workspace, Controller: task.Controller},
 			Config: config,
 			Run:    run,
@@ -592,23 +654,28 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 			ms, _ := asInt(wait)
 			options = append(options, reins.Wait(time.Duration(ms)*time.Millisecond))
 		}
-		return result(r.client.EventsPage(ctx, run, after, options...))
+		return result(client.EventsPage(ctx, run, after, options...))
 	case "subscribe":
+		if name := stringOf(step, "background"); name != "" {
+			return r.subscribeBackground(run, name, step)
+		}
 		return r.subscribe(run, step)
+	case "collect":
+		return r.collect(step)
 	case "signal":
-		return result(r.client.Signal(ctx, run, json.RawMessage(mustJSON(step["input"]))))
+		return result(client.Signal(ctx, run, json.RawMessage(mustJSON(step["input"]))))
 	case "resolve":
 		response, err := responseOf(step["response"])
 		if err != nil {
 			return outcome{}, err
 		}
-		return result(r.client.Resolve(ctx, run, fmt.Sprint(step["request"]), response))
+		return result(client.Resolve(ctx, run, fmt.Sprint(step["request"]), response))
 	case "cancel":
 		var options []reins.CallOption
 		if reason, ok := step["reason"].(string); ok {
 			options = append(options, reins.Reason(reason))
 		}
-		return result(r.client.Cancel(ctx, run, options...))
+		return result(client.Cancel(ctx, run, options...))
 	case "resume":
 		return r.resume(run, step)
 	case "result":
@@ -617,7 +684,7 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 			ms, _ := asInt(wait)
 			options = append(options, reins.Wait(time.Duration(ms)*time.Millisecond))
 		}
-		return result(r.client.Result(ctx, run, options...))
+		return result(client.Result(ctx, run, options...))
 	case "artifact":
 		var options []reins.CallOption
 		if offset, ok := step["offset"]; ok {
@@ -628,9 +695,9 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 			n, _ := asInt(limit)
 			options = append(options, reins.Limit(int(n)))
 		}
-		return result(r.client.Artifact(ctx, run, fmt.Sprint(step["ref"]), options...))
+		return result(client.Artifact(ctx, run, fmt.Sprint(step["ref"]), options...))
 	case "read_artifact":
-		data, descriptor, err := r.client.ReadArtifact(ctx, run, fmt.Sprint(step["ref"]))
+		data, descriptor, err := client.ReadArtifact(ctx, run, fmt.Sprint(step["ref"]))
 		if err != nil {
 			return result(nil, err)
 		}
@@ -847,6 +914,9 @@ func (r *runner) restart(mode string) error {
 		r.raw = raw
 		return err
 	}
+	if r.http {
+		return r.restartHTTP(mode)
+	}
 	if r.client == nil {
 		return errors.New("there is no runtime to restart")
 	}
@@ -870,6 +940,9 @@ func (r *runner) restart(mode string) error {
 
 func (r *runner) finish() error {
 	var first error
+	if r.http {
+		first = r.finishHTTP()
+	}
 	if r.fake != nil {
 		r.fake.closeOutput()
 	}

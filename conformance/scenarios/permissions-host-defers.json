@@ -8,6 +8,7 @@
   "spec": ["7.8", "10.4", "8.7"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",
+  "not_applicable": {"http": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. Static policies with defer rules cover approvals over HTTP."},
   "files": {"repo/notes.txt": "old\n"},
   "host": {
     "controllers": {

@@ -88,6 +88,10 @@
       "required": ["value"],
       "additionalProperties": false
     },
+    "ResolveResponse": {
+      "description": "An approval response for an approval request, an input response for an input request.",
+      "oneOf": [{"$ref": "#/$defs/ApprovalResponse"}, {"$ref": "#/$defs/InputResponse"}]
+    },
     "PendingApproval": {
       "description": "An approval request that awaits `resolve`.",
       "type": "object",
@@ -378,6 +382,13 @@
       "required": ["run", "input"],
       "additionalProperties": false
     },
+    "SignalBody": {
+      "description": "HTTP request body of `signal` (section 11.4): its params without `run`, which is in the path.",
+      "type": "object",
+      "properties": {"input": {"description": "Host-defined content, delivered to the controller verbatim."}},
+      "required": ["input"],
+      "additionalProperties": false
+    },
     "SignalResult": {
       "type": "object",
       "properties": {
@@ -417,12 +428,16 @@
       "properties": {
         "run": {"$ref": "common.schema.json#/$defs/RunId"},
         "request": {"$ref": "common.schema.json#/$defs/RequestId"},
-        "response": {
-          "description": "An approval response for an approval request, an input response for an input request.",
-          "oneOf": [{"$ref": "#/$defs/ApprovalResponse"}, {"$ref": "#/$defs/InputResponse"}]
-        }
+        "response": {"$ref": "#/$defs/ResolveResponse"}
       },
       "required": ["run", "request", "response"],
+      "additionalProperties": false
+    },
+    "ResolveBody": {
+      "description": "HTTP request body of `resolve` (section 11.4): its params without `run` and `request`, which are in the path.",
+      "type": "object",
+      "properties": {"response": {"$ref": "#/$defs/ResolveResponse"}},
+      "required": ["response"],
       "additionalProperties": false
     },
     "ResolveResult": {
@@ -468,6 +483,12 @@
         "reason": {"description": "Why, for people. Reported in `run.cancelled`.", "type": "string"}
       },
       "required": ["run"],
+      "additionalProperties": false
+    },
+    "CancelBody": {
+      "description": "HTTP request body of `cancel` (section 11.4): its params without `run`, which is in the path.",
+      "type": "object",
+      "properties": {"reason": {"description": "Why, for people. Reported in `run.cancelled`.", "type": "string"}},
       "additionalProperties": false
     },
     "CancelResult": {"$ref": "#/$defs/RunSnapshot"},

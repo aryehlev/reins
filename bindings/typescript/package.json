@@ -2,11 +2,29 @@
   "name": "reins",
   "version": "0.1.0",
   "description": "TypeScript binding of the Reins runtime: the host client, host-served controllers, tools, models and policies, script controllers, the composition API and the worker SDK.",
+  "keywords": [
+    "agent",
+    "coding",
+    "harness",
+    "sdk",
+    "llm"
+  ],
+  "homepage": "https://github.com/aryehlev/reins/tree/main/bindings/typescript#readme",
+  "bugs": {
+    "url": "https://github.com/aryehlev/reins/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aryehlev/reins.git",
+    "directory": "bindings/typescript"
+  },
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

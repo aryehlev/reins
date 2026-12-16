@@ -7,10 +7,14 @@ standard input and output, the library over any pair of byte streams. Behind the
 tools, model adapters, reference and coding controllers), serves the controllers, tools, models and policies the
 host itself provides on the same connection (section 8.12), starts, talks to and stops the worker processes
 that run configurations name (contract 3, sections 7 and 9), and offers the tools of the MCP servers its settings
-list ([MCP servers](#mcp-servers)).
+list ([MCP servers](#mcp-servers)). With the `http` setting it also, or instead, serves the **HTTP binding**
+([section 11](../protocol/README.md#11-http-mapping-and-remote-workers)): every host operation for bearer-token principals, and
+**remote workers** that announce themselves and lease their requests ([The HTTP endpoint](#the-http-endpoint-section-11),
+[Remote workers](#remote-workers-section-116)).
 
 ```sh
 reins-runtime --store sqlite:/var/lib/reins/runs.db --state-dir /var/lib/reins/state --recover
+reins-runtime --settings /etc/reins/settings.json --http 127.0.0.1:8411   # HTTP only, principals in the file
 ```
 
 ```rust
@@ -35,7 +39,9 @@ serve(reader, writer, RuntimeOptions::new(Settings::default())).await?;
   Diagnostic lines are written synchronously: with `--log`, the host must read the runtime's standard error.
 * **Exit status:** `0` after a clean shutdown (end of input, SIGTERM, SIGINT, a connection fault, or `--help` and
   `--version`); `1` when the runtime could not be set up (store, state directory, settings that only fail when
-  applied, such as an unreadable replay file); `2` for bad arguments or a bad settings file.
+  applied, such as an unreadable replay file, a token file that cannot be read or holds no valid token, an HTTP
+  address that cannot be bound); `2` for bad arguments or a bad settings file. Serving HTTP only, the binary
+  reads nothing from standard input, writes nothing to standard output, and stops on SIGTERM or SIGINT.
 * **Credentials come only from the runtime's own environment.** Settings name no credentials; run configurations
   can name the *variable* an adapter reads (`api_key_env`), never a value, and only a variable the settings allow
   for that endpoint; nothing on the wire carries one. A run configuration cannot point a built-in model adapter at
@@ -63,7 +69,8 @@ serve(reader, writer, RuntimeOptions::new(Settings::default())).await?;
 reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir DIR]
               [--recover] [--lease-ms N] [--allow-endpoint URL]...
               [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
-              [--allow-env-from NAME]... [--log]
+              [--allow-env-from NAME]... [--http ADDR] [--stdio]
+              [--http-address-file FILE] [--log]
 reins-runtime --help | --version
 ```
 
@@ -78,6 +85,9 @@ reins-runtime --help | --version
 | `--allow-endpoint-key NAME=URL` | `models.allow_endpoints` (appended: `{"url": URL, "key_env": [NAME]}`) | An endpoint run configurations may name, and a credential variable that may be sent to it. Repeatable; entries for one URL are merged. |
 | `--allow-key-env NAME` | `models.allow_key_env` (appended) | A credential variable a binding of a provider's own endpoint may name in `api_key_env`. Repeatable. |
 | `--allow-env-from NAME` | `workers.allow_env_from` (appended) | A variable of the runtime's environment that `{"from": NAME}` may copy into a worker. Repeatable. |
+| `--http ADDR` | `http.listen` | Serve the HTTP binding on `ADDR`: `HOST:PORT`, `[IPv6]:PORT`, `localhost:PORT` or a port alone (on 127.0.0.1). A loopback address only. Port 0 picks a free port. The principals come from the settings file. |
+| `--stdio` | `http.stdio: true` | Serve the pipe on standard input and output as well as HTTP. |
+| `--http-address-file FILE` | `http.address_file` | Write the address the endpoint listens on to `FILE` (`127.0.0.1:41234` and a line feed, written atomically) once it listens; removed at shutdown. |
 | `--log` | `log: true` | Diagnostics on standard error. |
 | `--help`, `-h` / `--version` | | Print the usage / `reins-runtime <version>` and exit with 0. |
 
@@ -119,6 +129,16 @@ A settings file is one JSON object; unknown members are refused, everything is o
       "scratch": {"command": ["/opt/scratch-mcp/bin/server", "--stdio"], "scope": "run"}
     },
     "init_ms": 10000
+  },
+  "http": {
+    "listen": "127.0.0.1:8411",
+    "principals": {
+      "ci": {"tokens": [{"file": "/etc/reins/ci.token"}], "host": true},
+      "desk": {"tokens": [{"env": "REINS_DESK_TOKEN"}], "host": true, "act_for_others": true},
+      "runner": {"tokens": [{"file": "/etc/reins/runner.token"}], "workers": ["ci-runner"]}
+    },
+    "cors": {"origins": ["https://console.example"]},
+    "limits": {"connections": 256, "streams_per_principal": 16}
   }
 }
 ```
@@ -150,6 +170,28 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `mcp.probe_ms` | integer > 0 | `3000` | How long the `server/discover` probe waits before the server is taken to be a legacy one and sent `initialize`. |
 | `mcp.stop_ms` | integer > 0 | `2000` | How long a server has to exit after its standard input was closed, and again after SIGTERM, before it is killed. |
 | `mcp.max_inline_bytes` | integer | `32768` | How many bytes of content a tool's value holds inline; larger content is stored as an artifact of the run. |
+| `http` | object | absent | Serve the HTTP binding ([The HTTP endpoint](#the-http-endpoint-section-11)). Absent: the pipe only. |
+| `http.listen` | `HOST:PORT` | `127.0.0.1:8411` | The address. Anything but a loopback address is refused (exit status 2): the endpoint speaks plain HTTP. |
+| `http.stdio` | bool | `false` | Serve the pipe as well (one engine behind both). Off: HTTP only. |
+| `http.address_file` | path | none | Where to write the bound address (`--http-address-file`). |
+| `http.principals` | object: name → principal | (required, at least one) | Who may call the endpoint. A name is a protocol `Name`; it is the `identity` recorded for its `resolve`s. |
+| `http.principals.<p>.tokens` | non-empty array of `{"file": PATH}` or `{"env": NAME}` | (required) | Where the principal's bearer tokens are read at start (surrounding whitespace trimmed): a file, or a variable of the runtime's environment. A token is 32 to 1024 characters of `b64token` (RFC 6750) and belongs to one principal; otherwise the runtime does not start (exit status 1, naming the principal and the file or variable, never the token). A token variable may not also be in `workers.allow_env_from`, `models.allow_key_env`, a `key_env` of `models.allow_endpoints` or an MCP server's `env`. Tokens never come from the wire or a run configuration. |
+| `http.principals.<p>.host` | bool | `false` | May call the host operations. |
+| `http.principals.<p>.workers` | array of worker names | `[]` | The worker names it may announce and serve. |
+| `http.principals.<p>.act_for_others` | bool | `false` | May `resolve` naming another `identity` (logged with the principal's name). |
+| `http.principals.<p>.process_workers` | bool | `false` | May `start` runs whose `config.workers` start processes; otherwise such a `start` fails with `denied`, `data.reason` `process_workers_not_allowed`. |
+| `http.cors.origins` | non-empty array of origins | absent | Send CORS headers to these origins (exactly, such as `https://console.example`) and answer their preflights. Absent: no CORS headers at all, and `OPTIONS` is `unsupported_op`. |
+| `http.max_wait_ms` | integer ≥ 30000 | `60000` | The cap on `wait_ms` of `events`, `result` and `lease`. |
+| `http.lease_ms` | integer > 0 | `30000` | `expires_in_ms` of every lease. The protocol asks for at least 10000; smaller values are for tests. |
+| `http.heartbeat_ms` | 1 to 15000 | `15000` | How long an event stream may be silent before a `: keep-alive` comment. |
+| `http.limits.connections` | integer > 0 | `256` | Open connections; one more is closed at once. |
+| `http.limits.requests_in_flight` | integer > 0 | `1024` | Requests being answered (an event stream counts only while it is set up); one more is `internal`, `data.reason` `too_many_requests`, `Retry-After: 1`. |
+| `http.limits.waits_per_principal` | integer ≥ 16 | `16` | Waiting `events`, `result` and `lease` of one principal; one more is answered at once with `Retry-After: 1`. |
+| `http.limits.streams_per_principal` | integer ≥ 16 | `16` | Event streams of one principal; one more gets `retry: 5000` and `Retry-After: 5` only. |
+| `http.limits.leases_per_principal`, `leases_total` | integers > 0 | `256`, `4096` | Active leases; beyond them `lease` answers 204 with `Retry-After: 1`. |
+| `http.limits.queued_per_worker` | integer > 0 | `4096` | Requests waiting for one worker name; one more fails its call with `internal`, `data.reason` `too_many_requests`. |
+| `http.limits.stream_queue`, `stream_stall_ms` | integers > 0 | `64`, `10000` | The queue of one event stream, and how long a durable event may wait for room in it before the reader is disconnected. |
+| `http.limits.header_read_ms`, `body_read_ms` | integers > 0 | `30000`, `30000` | Time to read a request's head (also the longest an idle keep-alive connection stays open) and its body; then the connection is closed. |
 
 Settings configure the process. A run configuration arrives with each `start` and cannot change them.
 
@@ -227,7 +269,8 @@ host replies.
 
 The workers of `config.workers` are started when the run becomes active in this process (`start`, or a recovery)
 and stopped when it is no longer (it ends, another process takes it over, or the runtime shuts down): one process
-per run and worker.
+per run and worker. An entry of kind `remote` starts no process and gets nothing of what follows; see
+[Remote workers](#remote-workers-section-116).
 
 * **No shell.** `command` is the argument vector. Its first item is looked up on the runtime's own `PATH` unless
   it contains a path separator; a program that is not found fails `start` with `validation_failed`, stage
@@ -376,6 +419,136 @@ Anything else is refused the same way, `denied` with `data.reason` `key_env_not_
 `/models/<role>/options/api_key_env` (or `.../base_url` when the binding names no variable and would send the
 adapter's default one). `prices` is not checked: it changes reported costs, not where anything is sent.
 
+## The HTTP endpoint (section 11)
+
+With `http` set the process serves the HTTP binding, alone (the default) or next to the pipe (`--stdio`,
+`http.stdio`). One engine, one store and one set of workers serve both: a run started over HTTP can be read,
+resolved or cancelled on the pipe and the other way round, and every operation goes through the same code as on
+the pipe (`src/ops.rs`), so they answer alike. HTTP/1.1 only; requests on one connection are answered in order.
+
+* **Routes** are those of section 11.4: `POST /v1/runs` (`start`), `GET /v1/runs/{run}/events` (`events`, or
+  `subscribe` with `Accept: text/event-stream`), `POST .../signal`, `.../requests/{request}/resolve`,
+  `.../cancel`, `.../resume`, `GET .../result`, `GET .../artifacts/{ref}`, and the remote-worker routes under
+  `/v1/workers/{worker}/` ([Remote workers](#remote-workers-section-116)). `unsubscribe` has no route: closing the
+  stream ends it. A path segment is percent-decoded exactly once (`a%252Fb` is the run `a%2Fb`); a query takes only
+  the operation's names, once each, as integers without sign or leading zeros up to 2^53 − 1.
+* **Order of examination** (section 11.3), first failure wins: request target over 8 KiB (414) and header section
+  over 32 KiB (431), both plain-text answers of the HTTP layer; authentication (401, before anything else is
+  looked at, the body included); another version (`/v2/...`, `unsupported_version`); the route (`unsupported_op`
+  with `data.op` `"METHOD path"`, also for `HEAD`, and for `OPTIONS` unless CORS is configured); the permission
+  (401 `not_permitted`); for `delta`, `renew` and `reply` the lease; the body (over 16 MiB, declared or read:
+  `too_large` with `data.limit`, without reading the rest, and the connection is closed; a `Content-Encoding`
+  other than `identity` or a type other than `application/json` (a `charset` other than UTF-8 included):
+  `content_type`; not one JSON object: `not_json`; a body on a `GET`: `invalid_message`); the params, validated
+  as on the pipe with `data.path` relative to the params (`/run`, `/after`, `/config/version`); the operation.
+* **Answers.** Every response carries `Cache-Control: no-store`; protocol answers are JSON (`{"error": ...}` for
+  errors) with the status of the table of section 11.3, and 204 only for a `lease` without work. Errors are
+  exactly the pipe's, with two additions of section 11: `start` refuses a host controller or a host policy
+  (`validation_failed` at `/config/controller/kind` or `/config/policy/kind`: there is no host connection to serve
+  them) and, unless the principal has `process_workers`, process workers (`denied`).
+* **Authentication.** `Authorization: Bearer <token>`, the scheme in any case, exactly one space, one header.
+  Configured tokens are kept as SHA-256 digests; a presented token is hashed and compared with every digest in
+  time that does not depend on either, examining all of them whatever the outcome. A token in the query, a cookie
+  or the body is no credential. Failures are 401 with `data.reason` `token_missing`, `token_invalid`,
+  `not_permitted` or `identity_not_allowed` and `WWW-Authenticate: Bearer realm="reins"` (with `error=` as
+  section 11.2 lists). No answer, log line, event or stored record repeats a token or the header.
+* **`resolve` records the principal.** A response without `identity` is recorded with the principal's name, one
+  with the principal's own name as it is; one that names someone else is refused with `identity_not_allowed`
+  unless the principal has `act_for_others`, and is then logged with the principal next to it.
+* **Long polls.** `events`, `result` and `lease` with `wait_ms` wait up to `http.max_wait_ms`; the shutdown
+  ends them at once with what there is. A principal with `waits_per_principal` waits open is answered at once as if
+  `wait_ms` were 0, with `Retry-After: 1`. An `events` page is cut to stay under 16 MiB.
+* **Event streams.** `subscribe` sends `retry: 1000`, then one message per event: `id:` the event's `seq` (durable
+  events only), `event:` its type, `data:` the event; `: keep-alive` after `heartbeat_ms` of silence; the stream
+  ends after the run's final event. `Last-Event-ID` overrides `after`; `limit` or `wait_ms` with a stream are
+  `invalid_message` at `/limit` or `/wait_ms`. Each stream has a queue of `stream_queue` messages: an ephemeral
+  event or a heartbeat that finds it full is dropped, a durable one waits up to `stream_stall_ms`, and a reader
+  still that slow is disconnected (logged) and resumes with `Last-Event-ID` without losing an event. A principal
+  with `streams_per_principal` streams open gets a 200 stream holding only `retry: 5000`, with `Retry-After: 5`.
+* **Limits** are the `http.limits` settings above; the HTTP layer adds at most 256 headers, a 64 KiB read
+  buffer, and closes a connection whose head or body is not read in time (`header_read_ms` also bounds an idle
+  keep-alive connection).
+* **Shutdown** (SIGTERM, SIGINT, the end of the pipe in mixed mode, the future of `serve_http_until`): the
+  listener closes, waiting `lease`s, long polls and event streams end at once, connections get 5 s to finish
+  their answers and are then closed, and the engine shuts down as on the pipe. The address file is removed.
+* **Recovery.** With `recover`, an HTTP-only process recovers the store's non-final runs at start; in mixed mode
+  after the pipe host's `hello`, as before. A run whose controller or policy the pipe host served cannot be
+  recovered over HTTP (`internal`, as section 10.3 says for a missing provider).
+
+**Threat model.** The endpoint is plain HTTP on loopback: TLS, other machines and any network exposure are a
+reverse proxy's job (on the same machine, forwarding to the loopback address); the runtime refuses to listen
+anywhere else rather than offer an unencrypted bearer-token endpoint. Whoever holds a host token has the
+authority of a pipe host over every run in the store (section 11.2: no per-run ownership; one runtime and store
+per tenant), except for starting process workers unless `process_workers` says so. Whoever holds a worker token
+receives every request of every run that names its worker: task input, controller state, tool arguments, and
+workspace paths of this machine. Tokens live in files or variables the operator controls, are read once at start,
+and are compared and kept only as digests; to revoke one, change the file or variable and restart. CORS is off
+unless origins are listed; listing one lets pages of that origin use a token they hold, never a cookie. Every
+table the endpoint keeps (connections, requests, waits, streams, stream queues, leases, queues of worker
+requests, ended leases) is bounded, so a client with a valid token can make the endpoint answer `Retry-After` or
+204, not grow without limit; a client without one is refused before its body is read. Not defended against:
+a principal that floods with valid requests up to the limits (there is no rate limit, as section 11.7 has no
+code for one), and anything with the runtime's user's access to the machine.
+
+**Why hyper.** The binding needs HTTP/1.1 with keep-alive, chunked request and response bodies, streamed
+responses with back-pressure (event streams), and timeouts for slow heads and bodies. `hyper` (with
+`hyper-util` for the Tokio glue, and `http`, `http-body`, `bytes`, which it is built on) is the HTTP
+implementation most of the Rust ecosystem runs on, has no TLS or other optional dependency in the features used
+(`http1`, `server`), and is maintained by the Tokio project the runtime already depends on; writing an HTTP/1.1
+parser here would be more code to get right than everything else in the endpoint. Routing, authentication,
+limits and the event-stream format are written here (`src/http/`), with no framework, so that the order of
+section 11.3 is the code's order. `getrandom` makes lease IDs; `sha2` (already in the workspace) the token
+digests.
+
+## Remote workers (section 11.6)
+
+A remote worker is a program anywhere that reaches the endpoint with a token whose principal lists its worker
+name. A run configuration names it with `{"kind": "remote"}` in `config.workers`: its controller, tools and models
+are then served by whatever announced that name. The runtime starts no process for it and gives it nothing of
+its environment: it holds only what the requests carry.
+
+* **Announce.** `POST /v1/workers/{worker}/hello` with a `WorkerAnnouncement` makes the announcement in effect for
+  the name until the next one or the end of the process. The answer is the runtime's version and the capabilities
+  it supports for workers; the set a run of the worker uses is the base set plus what both name. A name listed
+  twice in one list of `provides` is `invalid_message` at the second one.
+* **Start.** A remote entry needs the host capability `remote_workers`: always there over HTTP, negotiated on the
+  pipe only when this process serves HTTP too (otherwise `start` fails with `unsupported_capability`). At `start`
+  the announcement must be in effect (else `validation_failed` at `/config/workers/<name>`); it is stored with
+  the run (`x-remote-worker/<name>`), so that a process that recovers the run can build it before the worker
+  announced there.
+* **Lease.** `POST /v1/workers/{worker}/lease` with `{"wait_ms": n}` takes the oldest request queued for the
+  name (decides, tool calls and model calls of every run, first in, first out; a request whose lease expired goes
+  back to the front with its `id`), or waits; 204 when there is none. A request the announcement in effect cannot
+  serve (a tool it no longer provides, a capability the run uses that it did not announce) fails its call with
+  `unsupported_capability` instead of being leased. The `Lease` holds the complete `decide` or `invoke` message,
+  an `invoke`'s `deadline_ms` being what is left of it. Before the `Lease` of a call to a tool that is not
+  idempotent is sent, a mark is stored with the run, so that the call's fate is known after a crash. Lease IDs
+  are `lease_` and 36 hex digits of the operating system's random numbers. Request IDs are `<run>/<revision>`
+  for decides and `<run>/<call>` for calls, as on the pipe.
+* **delta, renew, reply** are examined in the order of section 11.6: the lease (unknown for the name: 410
+  `unknown`; answered or expired: 410 `answered` or `expired`; closed: 409 `cancelled` or 504
+  `deadline_exceeded`, with `data.lease`), then the body (a JSON object with a string `id`), then the request (an
+  `id` of another request: `mismatched_reply`, and a `delta` for a `decide`: `invalid_message`, both without
+  effect), then the message, exactly as on a pipe: a reply that fails (an action the run may not take, a value of
+  the wrong form) fails the request as there, answers the lease, and is returned with its status. A `delta`
+  becomes a `tool.progress` or `model.delta` event and does not renew the lease; `renew` (no body or `{}`) does,
+  but never extends the request's deadline. An ended lease is remembered until `http.lease_ms` after it would have
+  expired (and at most `4 × leases_total` of them); later it is `unknown`.
+* **Expiry.** A lease that is not renewed in time expires: a decide, a model call or a call of an idempotent tool
+  goes back to the front of its queue with its `id`, its deadline running on; a call of a tool that is not
+  idempotent fails with `unknown_outcome`. A reply after that is late and changes nothing.
+* **Cancellation and deadlines.** A cancelled run's queued requests leave their queue and its leased ones are
+  closed; the worker learns it from the answer to its next `renew`, `delta` or `reply` (`cancelled`, or
+  `deadline_exceeded` when the request's deadline passed). Which of the two a closed lease reports is decided by
+  the time: a request closed within 250 ms of its deadline is reported as `deadline_exceeded`.
+* **Restarts.** Announcements, queues and leases live in the process. After a restart every earlier lease is
+  `unknown`, and `lease` answers `conflict`, `data.reason` `hello_required`, until the worker announces again.
+  Recovered runs follow section 10.3: a decide is queued again with its `id`; a model call or a call of an
+  idempotent tool runs again with a new call ID; a call of a tool that is not idempotent whose `Lease` was sent
+  (its mark is stored) reconciles as `unknown`, one that was only queued is queued again.
+* **Mixing.** One run may use process workers and remote workers together; in mixed mode the pipe host can start
+  such runs too (`tests/remote_workers.rs` runs a remote controller with a tool of a Python process worker).
+
 ## Lifecycle and recovery
 
 * **Shutdown** happens at the end of input, on SIGTERM or SIGINT (the binary installs the handlers before it
@@ -384,7 +557,8 @@ adapter's default one). `prices` is not checked: it changes reported costs, not 
   shuts the engine down (`Engine::shutdown`: run tasks stop, leases are released, extensions are closed); stops
   every worker that is left; ends the requests still in flight to the host (they are told to stop with `cancel`);
   writes what is still queued (for at most 5 s); removes the temporary state directory. Runs stay in the store as
-  they were.
+  they were. With `http`, the endpoint stops first (see [The HTTP endpoint](#the-http-endpoint-section-11)); in
+  HTTP-only mode the end of input does not apply, and the pipe is not read.
 * **Recovery on a new connection** (the `recover` setting, `resume`, or another operation that recovers a run
   that is not active here, such as `resolve`) is served by the *new* connection: a run whose controller is the host's is recovered only when
   this host provides the same controller name and negotiated every capability the run uses (the run keeps its
@@ -400,13 +574,14 @@ adapter's default one). `prices` is not checked: it changes reported costs, not 
 | Item | What it is |
 |---|---|
 | `serve(reader, writer, RuntimeOptions) -> Result<(), RuntimeError>` | Serve one host connection until the end of input, then shut down cleanly. `reader: AsyncRead`, `writer: AsyncWrite`, both `Unpin + Send + 'static`. |
-| `serve_until(reader, writer, RuntimeOptions, shutdown)` | The same, also stopping when `shutdown` (a `Future<Output = ()>`) completes. |
-| `RuntimeOptions { settings, store, worker_launcher }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)` | What `serve` needs; `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly). |
+| `serve_until(reader, writer, RuntimeOptions, shutdown)` | The same, also stopping when `shutdown` (a `Future<Output = ()>`) completes. With `http` in the settings it serves the HTTP endpoint next to the pipe. |
+| `serve_http_until(RuntimeOptions, shutdown)` | Serve the HTTP endpoint alone (`http` must be set) until `shutdown` completes; with `recover`, recover the store's runs at start. |
+| `RuntimeOptions { settings, store, worker_launcher, http_listener }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)`, `.with_http_listener(std::net::TcpListener)` | What `serve` needs; `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly); `http_listener` (an `HttpListener`) is a socket, already bound to a loopback address, to serve the endpoint on instead of binding `http.listen`. |
 | `LAUNCH_WORKER`, `launch_worker(args) -> String` (Linux) | The launcher's side: a program whose first argument is `--launch-worker` passes the rest to `launch_worker`, which sets `PR_SET_PDEATHSIG` and executes the worker, returning only the reason it could not. |
 | `RuntimeError::Setup(String)` | The runtime could not be set up. |
-| `Settings`, `StoreSetting`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
+| `Settings`, `StoreSetting`, `HttpSettings`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope, PrincipalSetting, TokenSource, CorsSettings, HttpLimits}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
 | `Invocation::{Serve, Help, Version}` | What a command line asks for. |
-| `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS}` | The usage text and defaults. |
+| `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS, DEFAULT_HTTP_LISTEN, DEFAULT_HTTP_MAX_WAIT_MS, DEFAULT_HTTP_LEASE_MS}` | The usage text and defaults. |
 | `builtins::REPO_CONTEXT` | `"coding.repo"`. |
 
 ## Tests
@@ -432,13 +607,25 @@ writes to a host, and every message the test worker receives, is validated again
 | `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
 | `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL (Linux). |
 | `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, and a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third. |
+| `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability. |
+| `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed. |
+| `tests/http_process.rs` | The binary over HTTP (Unix): a run on SQLite waiting for approval, the runtime killed with SIGKILL and restarted with `--recover` on the same file; the client resolves the request, the remote worker announces again and the run completes; SIGTERM, the address file removed, no token in any file; bad settings stop the runtime before it listens without showing a token. |
+| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown. |
 
 The worker tests use `python3` and skip a language whose interpreter (`node` 22.6 or later, `perl`, `jq`) is not on
 `PATH`, saying so on standard error.
 
 ## Limits and decisions
 
-* One host per process, one connection per host; the HTTP binding (section 11) is not implemented here.
+* One pipe host per process, one connection per host; with `http`, any number of HTTP clients share the process's
+  engine with it. HTTP/1.1 only, plain text on loopback only (no TLS: put a TLS proxy in front).
+* Remote workers' announcements, queues and leases are not durable: a restart forgets them (section 11.6). The
+  announcement a run was started with is stored with the run; a process that crashes between `start` and storing
+  it, or a store that fails to take it (logged), leaves the run unrecoverable before its workers announce again
+  (`internal`).
+* `http.lease_ms` may be set below the 10 s section 11.6 recommends; small values are for tests.
+* A closed lease reports `deadline_exceeded` rather than `cancelled` when it was closed within 250 ms of the
+  request's deadline: the registry learns that a request ended, not why.
 * Workers are per run: two runs naming the same command get two processes. MCP servers are shared unless their
   `scope` is `run`.
 * MCP servers are reached over stdio only (no Streamable HTTP), and the client declares no capabilities: servers

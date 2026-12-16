@@ -26,6 +26,13 @@
 //!     "replay": {"recorded": {"file": "/var/lib/reins/model.jsonl", "sequential": false}}
 //!   },
 //!   "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]},
+//!   "http": {
+//!     "listen": "127.0.0.1:8411",
+//!     "principals": {
+//!       "ci": {"tokens": [{"file": "/etc/reins/ci.token"}], "host": true},
+//!       "runner": {"tokens": [{"env": "REINS_RUNNER_TOKEN"}], "workers": ["ci-runner"]}
+//!     }
+//!   },
 //!   "mcp": {
 //!     "servers": {
 //!       "tracker": {
@@ -41,8 +48,9 @@
 //!
 //! Flags override the file: see [`Settings::from_args`] and the crate README.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -61,16 +69,27 @@ pub const DEFAULT_MAX_RESTARTS: u32 = 3;
 /// How long a worker has to exit after its input was closed, by default, before it is killed.
 pub const DEFAULT_STOP_MS: u64 = 2_000;
 
+/// The address the HTTP endpoint listens on when the settings name none.
+pub const DEFAULT_HTTP_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8411);
+/// How long a waiting request (`events`, `result`, `lease`) waits at most, by default.
+pub const DEFAULT_HTTP_MAX_WAIT_MS: u64 = 60_000;
+/// How long a lease of a remote worker lasts unless it is renewed, by default.
+pub const DEFAULT_HTTP_LEASE_MS: u64 = 30_000;
+
 /// The usage text of the binary.
 pub const USAGE: &str = "\
 usage: reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir DIR]
                      [--recover] [--lease-ms N] [--allow-endpoint URL]...
                      [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
-                     [--allow-env-from NAME]... [--log]
+                     [--allow-env-from NAME]... [--http ADDR] [--stdio]
+                     [--http-address-file FILE] [--log]
        reins-runtime --help | --version
 
 Speaks the Reins protocol (JSON Lines) with one host on standard input and output.
-Standard output carries protocol messages only; diagnostics go to standard error with --log.";
+With --http (or http.listen in the settings) it serves the HTTP binding on a loopback address
+instead; with --stdio as well, it serves both. Principals and their tokens come from the
+settings file only. Standard output carries protocol messages only; diagnostics go to standard
+error with --log.";
 
 /// Where runs are stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -153,6 +172,344 @@ pub struct Settings {
     /// MCP servers whose tools runs may use, as `mcp.<server>.<tool>`.
     #[serde(default)]
     pub mcp: McpSettings,
+    /// The HTTP endpoint (protocol section 11): absent (the default), the runtime serves one
+    /// host on standard input and output only.
+    #[serde(default)]
+    pub http: Option<HttpSettings>,
+}
+
+/// The HTTP endpoint: where it listens, who may use it, and its limits (protocol section 11).
+///
+/// The endpoint speaks plain HTTP/1.1 and listens on loopback addresses only: a deployment that
+/// serves other machines puts a TLS-terminating reverse proxy on the same machine in front of
+/// it (see the crate README, "Threat model").
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSettings {
+    /// The address and port, a loopback address (`127.0.0.1:8411` by default; port 0 picks a
+    /// free port, see `address_file`).
+    #[serde(default = "default_http_listen")]
+    pub listen: SocketAddr,
+    /// Serve a host on standard input and output as well. Off by default: with an HTTP
+    /// endpoint the process serves HTTP only and runs until it is terminated.
+    #[serde(default)]
+    pub stdio: bool,
+    /// A file the runtime writes the bound address to (`127.0.0.1:41234` and a line feed) once
+    /// it listens: for `listen` with port 0.
+    #[serde(default)]
+    pub address_file: Option<PathBuf>,
+    /// The principals, by name (section 11.2). A request without the token of one of them is
+    /// refused with `unauthorized`.
+    #[serde(default)]
+    pub principals: BTreeMap<String, PrincipalSetting>,
+    /// Cross-origin requests from browsers: absent (the default), the endpoint sends no CORS
+    /// headers and answers `OPTIONS` with `unsupported_op`.
+    #[serde(default)]
+    pub cors: Option<CorsSettings>,
+    /// The longest wait of `events`, `result` and `lease`, in milliseconds (at least 30 000).
+    #[serde(default = "default_http_max_wait_ms")]
+    pub max_wait_ms: u64,
+    /// How long a lease of a remote worker lasts unless it is renewed, in milliseconds
+    /// (`expires_in_ms`, section 11.6).
+    #[serde(default = "default_http_lease_ms")]
+    pub lease_ms: u64,
+    /// How often an event stream without events carries a comment, in milliseconds (at most
+    /// 15 000, section 11.5).
+    #[serde(default = "default_http_heartbeat_ms")]
+    pub heartbeat_ms: u64,
+    /// Limits (section 11.7).
+    #[serde(default)]
+    pub limits: HttpLimits,
+}
+
+impl Default for HttpSettings {
+    fn default() -> Self {
+        Self {
+            listen: DEFAULT_HTTP_LISTEN,
+            stdio: false,
+            address_file: None,
+            principals: BTreeMap::new(),
+            cors: None,
+            max_wait_ms: DEFAULT_HTTP_MAX_WAIT_MS,
+            lease_ms: DEFAULT_HTTP_LEASE_MS,
+            heartbeat_ms: reins_protocol::http::HEARTBEAT_INTERVAL_MS,
+            limits: HttpLimits::default(),
+        }
+    }
+}
+
+fn default_http_listen() -> SocketAddr {
+    DEFAULT_HTTP_LISTEN
+}
+
+fn default_http_max_wait_ms() -> u64 {
+    DEFAULT_HTTP_MAX_WAIT_MS
+}
+
+fn default_http_lease_ms() -> u64 {
+    DEFAULT_HTTP_LEASE_MS
+}
+
+fn default_http_heartbeat_ms() -> u64 {
+    reins_protocol::http::HEARTBEAT_INTERVAL_MS
+}
+
+/// A principal of the HTTP endpoint (section 11.2): its tokens and what it may do.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalSetting {
+    /// Where its bearer tokens are: files and environment variables, never the settings file or
+    /// the command line themselves. Several tokens allow rotation.
+    pub tokens: Vec<TokenSource>,
+    /// The host role: every host operation (section 11.4).
+    #[serde(default)]
+    pub host: bool,
+    /// The remote worker names it may announce and lease as (section 11.6).
+    #[serde(default)]
+    pub workers: Vec<String>,
+    /// Whether a `resolve` of it may record another `identity` than its name.
+    #[serde(default)]
+    pub act_for_others: bool,
+    /// Whether a run it starts may name process workers, which run programs as the runtime's
+    /// user. Off by default: such a `start` fails with `denied`.
+    #[serde(default)]
+    pub process_workers: bool,
+}
+
+/// Where a bearer token is: `{"file": PATH}` (the file holds the token; surrounding white space
+/// is ignored) or `{"env": NAME}` (the runtime's environment variable `NAME` holds it).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum TokenSource {
+    /// A file that holds the token.
+    File(PathBuf),
+    /// An environment variable of the runtime that holds the token.
+    Env(String),
+}
+
+/// Browser origins that may call the endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorsSettings {
+    /// The origins (`https://console.example`), compared exactly.
+    pub origins: Vec<String>,
+}
+
+/// Limits of the HTTP endpoint (section 11.7).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpLimits {
+    /// Open connections; a connection beyond them is closed at once.
+    #[serde(default = "default_connections")]
+    pub connections: usize,
+    /// Requests in flight; more are answered `internal`, `data.reason` `too_many_requests`.
+    #[serde(default = "default_requests_in_flight")]
+    pub requests_in_flight: usize,
+    /// Waiting requests (`events`, `result`, `lease` with `wait_ms`) of one principal at once
+    /// (at least 16); more are answered at once, with `Retry-After`.
+    #[serde(default = "default_per_principal")]
+    pub waits_per_principal: usize,
+    /// Event streams of one principal at once (at least 16).
+    #[serde(default = "default_per_principal")]
+    pub streams_per_principal: usize,
+    /// Leases one principal holds at once; `lease` answers 204 beyond.
+    #[serde(default = "default_leases_per_principal")]
+    pub leases_per_principal: usize,
+    /// Leases held at once by every principal together.
+    #[serde(default = "default_leases_total")]
+    pub leases_total: usize,
+    /// Requests waiting for one remote worker name; more fail with `internal`.
+    #[serde(default = "default_queued_per_worker")]
+    pub queued_per_worker: usize,
+    /// Messages one event stream holds before the client takes them. When it is full,
+    /// ephemeral events are dropped, and a stream that cannot take a durable event for
+    /// `stream_stall_ms` is closed: the client reconnects with `Last-Event-ID`.
+    #[serde(default = "default_stream_queue")]
+    pub stream_queue: usize,
+    /// See `stream_queue`, in milliseconds.
+    #[serde(default = "default_stream_stall_ms")]
+    pub stream_stall_ms: u64,
+    /// How long a client has to send a request's headers, in milliseconds, which is also how
+    /// long an idle connection stays open.
+    #[serde(default = "default_header_read_ms")]
+    pub header_read_ms: u64,
+    /// How long a client has to send a request's body, in milliseconds.
+    #[serde(default = "default_body_read_ms")]
+    pub body_read_ms: u64,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        Self {
+            connections: default_connections(),
+            requests_in_flight: default_requests_in_flight(),
+            waits_per_principal: default_per_principal(),
+            streams_per_principal: default_per_principal(),
+            leases_per_principal: default_leases_per_principal(),
+            leases_total: default_leases_total(),
+            queued_per_worker: default_queued_per_worker(),
+            stream_queue: default_stream_queue(),
+            stream_stall_ms: default_stream_stall_ms(),
+            header_read_ms: default_header_read_ms(),
+            body_read_ms: default_body_read_ms(),
+        }
+    }
+}
+
+fn default_connections() -> usize {
+    256
+}
+
+fn default_requests_in_flight() -> usize {
+    1024
+}
+
+fn default_per_principal() -> usize {
+    reins_protocol::http::MIN_CONCURRENT_PER_PRINCIPAL
+}
+
+fn default_leases_per_principal() -> usize {
+    256
+}
+
+fn default_leases_total() -> usize {
+    4096
+}
+
+fn default_queued_per_worker() -> usize {
+    4096
+}
+
+fn default_stream_queue() -> usize {
+    64
+}
+
+fn default_stream_stall_ms() -> u64 {
+    10_000
+}
+
+fn default_header_read_ms() -> u64 {
+    30_000
+}
+
+fn default_body_read_ms() -> u64 {
+    30_000
+}
+
+impl HttpSettings {
+    /// Check what serde cannot. `allowed_elsewhere` lists the variables other settings allow to
+    /// leave the process (to workers or model endpoints): a token variable must not be one.
+    fn check(&self, allowed_elsewhere: &BTreeSet<&str>) -> Result<(), String> {
+        if !self.listen.ip().is_loopback() {
+            return Err(format!(
+                "http.listen: {} is not a loopback address; the endpoint speaks plain HTTP, so it \
+                 listens on loopback only and a TLS-terminating proxy on the same machine serves \
+                 other machines",
+                self.listen
+            ));
+        }
+        if self.principals.is_empty() {
+            return Err(
+                "http.principals: the HTTP endpoint needs at least one principal with a token"
+                    .to_owned(),
+            );
+        }
+        for (name, principal) in &self.principals {
+            if name.parse::<reins_protocol::ident::Name>().is_err() {
+                return Err(format!("http.principals: {name:?} is not a name"));
+            }
+            if principal.tokens.is_empty() {
+                return Err(format!("http.principals.{name}.tokens: no token"));
+            }
+            for source in &principal.tokens {
+                if let TokenSource::Env(variable) = source {
+                    if !crate::allow::is_variable_name(variable) {
+                        return Err(format!(
+                            "http.principals.{name}.tokens: {variable:?} is not the name of an environment variable"
+                        ));
+                    }
+                    if allowed_elsewhere.contains(variable.as_str()) {
+                        return Err(format!(
+                            "http.principals.{name}.tokens: the variable {variable} is also allowed \
+                             to leave the process (workers.allow_env_from, models or an MCP \
+                             server's env); a token variable must not be"
+                        ));
+                    }
+                }
+            }
+            let mut workers = BTreeSet::new();
+            for worker in &principal.workers {
+                if worker.parse::<reins_protocol::ident::Name>().is_err() {
+                    return Err(format!(
+                        "http.principals.{name}.workers: {worker:?} is not a worker name"
+                    ));
+                }
+                if !workers.insert(worker) {
+                    return Err(format!(
+                        "http.principals.{name}.workers: {worker} is listed twice"
+                    ));
+                }
+            }
+        }
+        if let Some(cors) = &self.cors {
+            if cors.origins.is_empty() {
+                return Err("http.cors.origins: no origin".to_owned());
+            }
+            for origin in &cors.origins {
+                let valid = (origin.starts_with("http://") || origin.starts_with("https://"))
+                    && !origin.ends_with('/')
+                    && origin.is_ascii()
+                    && !origin
+                        .bytes()
+                        .any(|byte| byte.is_ascii_control() || byte == b' ');
+                if !valid {
+                    return Err(format!(
+                        "http.cors.origins: {origin:?} is not an origin such as https://console.example"
+                    ));
+                }
+            }
+        }
+        if self.max_wait_ms < reins_protocol::http::MIN_WAIT_CAP_MS {
+            return Err(format!(
+                "http.max_wait_ms must be at least {}",
+                reins_protocol::http::MIN_WAIT_CAP_MS
+            ));
+        }
+        if self.lease_ms == 0 {
+            return Err("http.lease_ms must be positive".to_owned());
+        }
+        if self.heartbeat_ms == 0 || self.heartbeat_ms > reins_protocol::http::HEARTBEAT_INTERVAL_MS
+        {
+            return Err(format!(
+                "http.heartbeat_ms must be between 1 and {}",
+                reins_protocol::http::HEARTBEAT_INTERVAL_MS
+            ));
+        }
+        let limits = &self.limits;
+        let floor = reins_protocol::http::MIN_CONCURRENT_PER_PRINCIPAL;
+        if limits.waits_per_principal < floor || limits.streams_per_principal < floor {
+            return Err(format!(
+                "http.limits.waits_per_principal and streams_per_principal must be at least {floor}"
+            ));
+        }
+        let positive = [
+            ("connections", limits.connections as u64),
+            ("requests_in_flight", limits.requests_in_flight as u64),
+            ("leases_per_principal", limits.leases_per_principal as u64),
+            ("leases_total", limits.leases_total as u64),
+            ("queued_per_worker", limits.queued_per_worker as u64),
+            ("stream_queue", limits.stream_queue as u64),
+            ("stream_stall_ms", limits.stream_stall_ms),
+            ("header_read_ms", limits.header_read_ms),
+            ("body_read_ms", limits.body_read_ms),
+        ];
+        for (name, value) in positive {
+            if value == 0 {
+                return Err(format!("http.limits.{name} must be positive"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Settings of the built-in tools (`reins-tools`).
@@ -450,6 +807,8 @@ impl Settings {
     /// repeated and allows the endpoint `URL` together with the variable `NAME` sent to it,
     /// `--allow-key-env NAME`, which may be repeated and adds to `models.allow_key_env`, and
     /// `--allow-env-from NAME`, which may be repeated and adds to `workers.allow_env_from`.
+    /// `--http ADDR` sets `http.listen` (a port alone means `127.0.0.1:<port>`),
+    /// `--http-address-file FILE` sets `http.address_file` and `--stdio` sets `http.stdio`.
     /// `--help` and `--version` win over everything else.
     pub fn from_args<I, S>(args: I) -> Result<Invocation, String>
     where
@@ -481,6 +840,8 @@ impl Settings {
                     | "--allow-endpoint-key"
                     | "--allow-key-env"
                     | "--allow-env-from"
+                    | "--http"
+                    | "--http-address-file"
             );
             let value = if takes_value {
                 match inline {
@@ -513,6 +874,9 @@ impl Settings {
                 | "--allow-endpoint-key"
                 | "--allow-key-env"
                 | "--allow-env-from"
+                | "--http"
+                | "--http-address-file"
+                | "--stdio"
                 | "--recover"
                 | "--log" => flags.push((flag.to_owned(), value)),
                 other => return Err(format!("unknown argument {other:?}")),
@@ -561,6 +925,27 @@ impl Settings {
                 }
                 "--allow-key-env" => settings.models.allow_key_env.push(value),
                 "--allow-env-from" => settings.workers.allow_env_from.push(value),
+                "--http" => {
+                    settings
+                        .http
+                        .get_or_insert_with(HttpSettings::default)
+                        .listen = parse_listen(&value)?;
+                }
+                "--http-address-file" => {
+                    if value.is_empty() {
+                        return Err("--http-address-file needs a file".to_owned());
+                    }
+                    settings
+                        .http
+                        .get_or_insert_with(HttpSettings::default)
+                        .address_file = Some(PathBuf::from(value));
+                }
+                "--stdio" => {
+                    settings
+                        .http
+                        .get_or_insert_with(HttpSettings::default)
+                        .stdio = true
+                }
                 "--recover" => settings.recover = true,
                 "--log" => settings.log = true,
                 _ => unreachable!("only known flags are collected"),
@@ -624,13 +1009,52 @@ impl Settings {
                 )
             })?;
         }
+        if let Some(http) = &self.http {
+            let mut leaving: BTreeSet<&str> = self
+                .workers
+                .allow_env_from
+                .iter()
+                .chain(&self.models.allow_key_env)
+                .map(String::as_str)
+                .collect();
+            for endpoint in &self.models.allow_endpoints {
+                leaving.extend(endpoint.key_env.iter().map(String::as_str));
+            }
+            for server in self.mcp.servers.values() {
+                leaving.extend(server.env.values().filter_map(|value| match value {
+                    EnvValue::FromEnvironment(name) => Some(name.as_str()),
+                    EnvValue::Literal(_) => None,
+                }));
+            }
+            http.check(&leaving)?;
+        }
         Ok(())
+    }
+}
+
+/// The value of `--http`: `HOST:PORT`, `[IPv6]:PORT`, or a port alone on `127.0.0.1`.
+fn parse_listen(value: &str) -> Result<SocketAddr, String> {
+    if let Ok(port) = value.parse::<u16>() {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+    }
+    if let Ok(address) = value.parse::<SocketAddr>() {
+        return Ok(address);
+    }
+    match value.rsplit_once(':') {
+        Some(("localhost", port)) => port
+            .parse::<u16>()
+            .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .map_err(|_| format!("--http: {value:?} has no valid port")),
+        _ => Err(format!(
+            "--http needs ADDRESS:PORT or a port, such as 127.0.0.1:8411, not {value:?}"
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn serve(args: &[&str]) -> Settings {
         match Settings::from_args(args.iter().copied()).unwrap() {
@@ -776,6 +1200,195 @@ mod tests {
         let config = mcp.servers["other"].config();
         assert_eq!(config.effects_of("any"), EffectClass::ALL);
         assert_eq!(Settings::default().mcp, McpSettings::default());
+    }
+
+    /// A settings file with one host principal whose token is in a file, and `extra` merged
+    /// into `http`.
+    fn http_file(dir: &Path, extra: serde_json::Value) -> PathBuf {
+        let mut http = serde_json::json!({
+            "principals": {"ops": {"tokens": [{"file": dir.join("ops.token")}], "host": true}}
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            http[key] = value;
+        }
+        let path = dir.join("settings.json");
+        std::fs::write(&path, serde_json::json!({"http": http}).to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn http_settings_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = http_file(dir.path(), serde_json::json!({}));
+        let file = file.to_str().unwrap();
+        assert_eq!(serve(&[]).http, None, "no HTTP unless asked for");
+
+        let http = serve(&["--settings", file]).http.unwrap();
+        assert_eq!(http.listen, DEFAULT_HTTP_LISTEN);
+        assert!(!http.stdio && http.cors.is_none() && http.address_file.is_none());
+        assert_eq!(http.max_wait_ms, DEFAULT_HTTP_MAX_WAIT_MS);
+        assert_eq!(http.lease_ms, DEFAULT_HTTP_LEASE_MS);
+        assert_eq!(
+            http.heartbeat_ms,
+            reins_protocol::http::HEARTBEAT_INTERVAL_MS
+        );
+        assert_eq!(http.limits, HttpLimits::default());
+        let ops = &http.principals["ops"];
+        assert!(ops.host && !ops.act_for_others && !ops.process_workers && ops.workers.is_empty());
+
+        for (flag, expected) in [
+            ("9000", "127.0.0.1:9000"),
+            ("localhost:9001", "127.0.0.1:9001"),
+            ("127.0.0.2:9002", "127.0.0.2:9002"),
+            ("[::1]:9003", "[::1]:9003"),
+        ] {
+            let http = serve(&["--settings", file, "--http", flag]).http.unwrap();
+            assert_eq!(http.listen, expected.parse().unwrap(), "{flag}");
+        }
+        let http = serve(&[
+            "--settings",
+            file,
+            "--stdio",
+            "--http-address-file=/run/x/address",
+        ])
+        .http
+        .unwrap();
+        assert!(http.stdio);
+        assert_eq!(http.address_file, Some(PathBuf::from("/run/x/address")));
+
+        let file = http_file(
+            dir.path(),
+            serde_json::json!({
+                "listen": "127.0.0.1:0", "stdio": true, "max_wait_ms": 30000, "lease_ms": 15000,
+                "cors": {"origins": ["https://console.example", "http://localhost:3000"]},
+                "principals": {
+                    "ops": {"tokens": [{"env": "REINS_OPS_TOKEN"}, {"file": "/etc/reins/ops.token"}],
+                            "host": true, "act_for_others": true, "process_workers": true,
+                            "workers": ["ci-runner", "gpu-box"]}
+                },
+                "limits": {"connections": 8, "streams_per_principal": 32}
+            }),
+        );
+        let http = serve(&["--settings", file.to_str().unwrap()]).http.unwrap();
+        assert_eq!(http.limits.connections, 8);
+        assert_eq!(http.limits.streams_per_principal, 32);
+        assert_eq!(
+            http.limits.waits_per_principal,
+            HttpLimits::default().waits_per_principal
+        );
+        let ops = &http.principals["ops"];
+        assert_eq!(
+            ops.tokens,
+            [
+                TokenSource::Env("REINS_OPS_TOKEN".into()),
+                TokenSource::File("/etc/reins/ops.token".into())
+            ]
+        );
+        assert!(ops.act_for_others && ops.process_workers);
+        assert_eq!(ops.workers, ["ci-runner", "gpu-box"]);
+    }
+
+    #[test]
+    fn http_settings_that_would_weaken_the_endpoint_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = |extra: serde_json::Value, args: &[&str]| {
+            let file = http_file(dir.path(), extra.clone());
+            let mut all = vec!["--settings", file.to_str().unwrap()];
+            all.extend_from_slice(args);
+            let error = Settings::from_args(all.iter().copied())
+                .expect_err(&format!("{extra} {args:?} is refused"));
+            assert!(!error.is_empty());
+            error
+        };
+        // Other machines: plain HTTP is for loopback only.
+        let error = refused(serde_json::json!({}), &["--http", "0.0.0.0:8411"]);
+        assert!(error.contains("loopback"), "{error}");
+        refused(serde_json::json!({"listen": "192.0.2.1:8411"}), &[]);
+        refused(serde_json::json!({}), &["--http", "[::]:8411"]);
+        refused(serde_json::json!({}), &["--http", "example.com:80"]);
+        refused(serde_json::json!({}), &["--http", "8411x"]);
+        refused(serde_json::json!({}), &["--http-address-file="]);
+        // Principals and their tokens.
+        refused(serde_json::json!({"principals": {}}), &[]);
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [], "host": true}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"bad name": {"tokens": [{"file": "/x"}]}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [{"env": "A=B"}]}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [{"value": "inline"}]}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [{"file": "/x"}], "workers": ["a b"]}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [{"file": "/x"}], "workers": ["w", "w"]}}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"principals": {"ops": {"tokens": [{"file": "/x"}], "admin": true}}}),
+            &[],
+        );
+        // A token variable must not be one that may leave the process.
+        let leaving = serde_json::json!({"principals": {"ops": {"tokens": [{"env": "SHARED"}], "host": true}}});
+        let error = refused(leaving.clone(), &["--allow-env-from", "SHARED"]);
+        assert!(error.contains("SHARED"), "{error}");
+        refused(leaving.clone(), &["--allow-key-env", "SHARED"]);
+        refused(
+            leaving.clone(),
+            &["--allow-endpoint-key", "SHARED=https://x.example"],
+        );
+        let file = http_file(dir.path(), leaving);
+        let mut settings: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        settings["mcp"] = serde_json::json!({"servers": {"fx": {"command": ["fx"], "env": {"T": {"from": "SHARED"}}}}});
+        let error = Settings::from_json(&settings.to_string())
+            .expect_err("a token variable handed to an MCP server is refused");
+        assert!(error.contains("SHARED"), "{error}");
+        // CORS and the limits.
+        refused(serde_json::json!({"cors": {"origins": []}}), &[]);
+        refused(serde_json::json!({"cors": {"origins": ["*"]}}), &[]);
+        refused(
+            serde_json::json!({"cors": {"origins": ["https://a.example/"]}}),
+            &[],
+        );
+        refused(serde_json::json!({"max_wait_ms": 29999}), &[]);
+        refused(serde_json::json!({"lease_ms": 0}), &[]);
+        refused(serde_json::json!({"heartbeat_ms": 0}), &[]);
+        refused(serde_json::json!({"heartbeat_ms": 15001}), &[]);
+        refused(
+            serde_json::json!({"limits": {"waits_per_principal": 15}}),
+            &[],
+        );
+        refused(
+            serde_json::json!({"limits": {"streams_per_principal": 1}}),
+            &[],
+        );
+        for limit in [
+            "connections",
+            "requests_in_flight",
+            "leases_per_principal",
+            "leases_total",
+            "queued_per_worker",
+            "stream_queue",
+            "stream_stall_ms",
+            "header_read_ms",
+            "body_read_ms",
+        ] {
+            refused(serde_json::json!({"limits": {limit: 0}}), &[]);
+        }
+        refused(serde_json::json!({"limits": {"unknown": 1}}), &[]);
+        // `--stdio` alone names no principal.
+        assert!(Settings::from_args(["--stdio"]).is_err());
     }
 
     #[test]

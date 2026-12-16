@@ -1,6 +1,8 @@
-//! The `reins-runtime` binary: serves one host on standard input and output.
+//! The `reins-runtime` binary: serves one host on standard input and output, or the HTTP
+//! endpoint of its settings (`--http`), or both (`--http` with `--stdio`).
 //!
-//! Exit status: 0 after a clean shutdown (end of input, SIGTERM, SIGINT, or `--help` and
+//! Exit status: 0 after a clean shutdown (end of input, or for HTTP alone SIGTERM or SIGINT;
+//! SIGTERM and SIGINT end a pipe as well; or `--help` and
 //! `--version`), 1 when the runtime could not be set up, 2 for bad arguments. Standard output
 //! carries protocol messages only (or the text `--help` and `--version` ask for); everything
 //! else goes to standard error, and only with `--log`, except the one line that explains a
@@ -12,7 +14,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use reins_runtime::settings::USAGE;
-use reins_runtime::{serve_until, Invocation, RuntimeOptions, Settings};
+use reins_runtime::{serve_http_until, serve_until, Invocation, RuntimeOptions, Settings};
 
 fn main() -> ExitCode {
     // Started by a runtime to start one of its workers (`reins_runtime::launch_worker`): this
@@ -64,17 +66,24 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let http_only = settings.http.as_ref().is_some_and(|http| !http.stdio);
     let result = runtime.block_on(async {
         // The handlers are installed before anything else happens, so a signal that arrives
         // while the runtime is being set up is not lost.
         let shutdown = termination();
-        serve_until(
-            tokio::io::stdin(),
-            tokio::io::stdout(),
-            options(settings),
-            shutdown,
-        )
-        .await
+        if http_only {
+            // HTTP alone: standard input is not read, and the process runs until it is
+            // terminated.
+            serve_http_until(options(settings), shutdown).await
+        } else {
+            serve_until(
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                options(settings),
+                shutdown,
+            )
+            .await
+        }
     });
     // Reading standard input blocks a thread that only returns with the next line; do not wait
     // for it.

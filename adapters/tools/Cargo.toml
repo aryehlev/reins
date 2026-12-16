@@ -4,7 +4,9 @@ description = "Reins repository tools: local and disposable workspaces, file too
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# ignore 0.4.35 and globset 0.4.22 (the versions of the lock file) need Rust 1.88; checked with
+# `cargo +1.88.0 check --locked` (docs/releasing.md).
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

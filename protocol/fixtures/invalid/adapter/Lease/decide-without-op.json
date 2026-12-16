@@ -1,0 +1,17 @@
+{
+  "lease": "lease_V7kq2mX9bLr4TfK1sZ0aWc",
+  "expires_in_ms": 30000,
+  "request": {
+    "v": 1,
+    "id": "run_42/0",
+    "run": "run_42",
+    "controller": "triage",
+    "input": {
+      "task": "Find out why the nightly build fails."
+    },
+    "state": {},
+    "event": {
+      "type": "start"
+    }
+  }
+}

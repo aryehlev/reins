@@ -172,6 +172,62 @@
       },
       "required": ["decision"],
       "additionalProperties": false
+    },
+    "WorkerAnnouncement": {
+      "description": "Body of the remote-worker step `announce` (section 11.6): what a worker's `hello` result contains, with `protocol` as the range of versions the worker speaks.",
+      "type": "object",
+      "properties": {
+        "protocol": {"$ref": "common.schema.json#/$defs/ProtocolRange"},
+        "worker": {"$ref": "common.schema.json#/$defs/PeerInfo"},
+        "capabilities": {"$ref": "common.schema.json#/$defs/Capabilities"},
+        "provides": {"$ref": "#/$defs/WorkerProvides"}
+      },
+      "required": ["protocol", "worker", "capabilities", "provides"],
+      "additionalProperties": false
+    },
+    "LeaseParams": {
+      "description": "Body of the remote-worker step `lease` (section 11.6).",
+      "type": "object",
+      "properties": {
+        "wait_ms": {
+          "description": "How long to wait for a request when none is available. Absent means 0. The runtime MAY cap it; a cap MUST NOT be lower than 30 000.",
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Lease": {
+      "description": "Response of the remote-worker step `lease` when there is work (section 11.6).",
+      "type": "object",
+      "properties": {
+        "lease": {"$ref": "common.schema.json#/$defs/LeaseId"},
+        "expires_in_ms": {
+          "description": "Milliseconds from the response until the lease expires unless it is renewed.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "request": {
+          "description": "The leased request: a complete `decide` or `invoke` message, as it would be written to a worker's pipe. It always carries `op`.",
+          "oneOf": [{"$ref": "controller.schema.json#/$defs/DecideRequest"}, {"$ref": "#/$defs/InvokeRequest"}],
+          "required": ["op"]
+        }
+      },
+      "required": ["lease", "expires_in_ms", "request"],
+      "additionalProperties": false
+    },
+    "LeaseRenewal": {
+      "description": "Response of the remote-worker step `renew` (section 11.6).",
+      "type": "object",
+      "properties": {
+        "expires_in_ms": {
+          "description": "Milliseconds from the response until the lease expires unless it is renewed again.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": ["expires_in_ms"],
+      "additionalProperties": false
     }
   }
 }

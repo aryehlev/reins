@@ -1,0 +1,21 @@
+{
+  "operation": "lease",
+  "description": "No request arrived before the wait was over.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "wait_ms": 30000
+    }
+  },
+  "response": {
+    "status": 204,
+    "headers": {
+      "cache-control": "no-store"
+    }
+  }
+}

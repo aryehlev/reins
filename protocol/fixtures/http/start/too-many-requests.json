@@ -1,0 +1,44 @@
+{
+  "operation": "start",
+  "description": "The server has reached its limit of requests in flight.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "task": {
+        "input": {
+          "task": "Return an empty string if the input is empty."
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "builtin",
+          "name": "one-pass"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 500,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "retry-after": "1"
+    },
+    "body": {
+      "error": {
+        "code": "internal",
+        "message": "too many requests in flight",
+        "retryable": true,
+        "data": {
+          "reason": "too_many_requests"
+        }
+      }
+    }
+  }
+}

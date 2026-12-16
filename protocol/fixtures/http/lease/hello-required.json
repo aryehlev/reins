@@ -1,0 +1,31 @@
+{
+  "operation": "lease",
+  "description": "No announcement is in effect, for instance after the runtime restarted.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "wait_ms": 30000
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "the worker ci-runner has not announced itself",
+        "data": {
+          "reason": "hello_required"
+        }
+      }
+    }
+  }
+}

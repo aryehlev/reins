@@ -37,7 +37,20 @@ thiserror = { workspace = true }
 async-trait = { workspace = true }
 # The runtime is the one member that does I/O of its own: the host connection on stdin and stdout
 # (`io-std`, `io-util`), worker processes (`process`), and SIGTERM (`signal`).
-tokio = { workspace = true, features = ["io-util", "io-std", "process", "signal"] }
+tokio = { workspace = true, features = ["io-util", "io-std", "process", "signal", "net"] }
+# The HTTP binding (protocol section 11): hyper's HTTP/1.1 server, already in the tree through
+# reqwest (reins-models). No framework: routing, limits and the order of checks of section 11.3
+# are the runtime's own, so nothing between the socket and those checks decides anything.
+hyper = { version = "1.6", features = ["http1", "server"] }
+# `TokioIo` and `TokioTimer`: the adapters between hyper and tokio sockets and timers.
+hyper-util = { version = "0.1.10", features = ["tokio"] }
+http = "1.1"
+http-body = "1.0"
+bytes = "1.6"
+# Lease IDs (section 11.6: at least 128 bits of randomness) from the operating system's source.
+getrandom = "0.4"
+# Bearer tokens are kept as SHA-256 digests and compared in constant time (section 11.2).
+sha2 = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # Workers run in a process group of their own; stopping one kills the whole group (a safe wrapper
@@ -47,8 +60,6 @@ rustix = { version = "1", features = ["process"] }
 [dev-dependencies]
 # State directories and scratch files of the tests.
 tempfile = "3.10"
-# The digests of the conformance scenarios in the results file (conformance/README.md).
-sha2 = { workspace = true }
 
 [lints]
 workspace = true

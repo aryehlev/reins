@@ -1,0 +1,36 @@
+{
+  "operation": "resolve",
+  "description": "An input response to an approval request; the request stays pending.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/requests/req_8/resolve",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "response": {
+        "value": {
+          "branch": "main"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "validation_failed",
+        "message": "req_8 is an approval request",
+        "data": {
+          "stage": "response",
+          "path": "/response"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "unauthorized",
+    "message": "the request carries no bearer token",
+    "data": {
+      "reason": "token_missing"
+    }
+  }
+}

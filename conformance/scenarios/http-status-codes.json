@@ -1,0 +1,61 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "http-status-codes",
+  "category": "http",
+  "title": "Error codes reach the host unchanged, over pipes and through their HTTP statuses",
+  "description": "Each host operation that fails reports the protocol's error code with its data. Over HTTP the code travels with the status of protocol section 11.1 (not_found 404; conflict, already_resolved and request_not_pending 409; validation_failed 422) and the binding checks that the status belongs to the code; over pipes the same steps give the same errors.",
+  "spec": ["11.1", "11.3", "8.3", "8.4", "8.7", "2.6"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "hello"}}},
+          {"action": {"type": "finish", "output": {"done": true}}}
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": true}}]
+      }
+    }
+  },
+  "steps": [
+    {"op": "events", "run": "nowhere", "after": 0, "error": {"code": "not_found"}},
+    {"op": "result", "run": "nowhere", "error": {"code": "not_found"}},
+    {
+      "op": "start",
+      "run": "codes",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["no.such.tool"], "policy": {"default": "defer"}},
+      "error": {"code": "validation_failed"}
+    },
+    {
+      "op": "start",
+      "run": "codes",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}}
+    },
+    {
+      "op": "start",
+      "run": "codes",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}},
+      "error": {"code": "conflict"}
+    },
+    {"op": "await", "run": "codes", "status": "awaiting_approval", "save": {"request": "/pending/0/id"}},
+    {"op": "resolve", "run": "codes", "request": "codes/no-such-request", "response": {"decision": "allow"}, "error": {"code": "not_found"}},
+    {"op": "resolve", "run": "codes", "request": {"$var": "request"}, "response": {"decision": "allow"}},
+    {"op": "resolve", "run": "codes", "request": {"$var": "request"}, "response": {"decision": "allow"}, "error": {"code": "already_resolved"}},
+    {"op": "resolve", "run": "codes", "request": {"$var": "request"}, "response": {"decision": "deny"}, "error": {"code": "request_not_pending", "data": {"state": "resolved"}}},
+    {"op": "await", "run": "codes", "status": "completed", "expect": {"output": {"$exact": {"done": true}}}},
+    {"op": "artifact", "run": "codes", "ref": "sha256:0000000000000000000000000000000000000000000000000000000000000000", "error": {"code": "not_found"}}
+  ]
+}

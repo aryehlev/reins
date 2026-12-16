@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "worker",
+    "name": "triage",
+    "worker": "ci-runner"
+  },
+  "workers": {
+    "ci-runner": {
+      "kind": "remote",
+      "command": [
+        "ci-runner",
+        "--serve"
+      ]
+    }
+  }
+}

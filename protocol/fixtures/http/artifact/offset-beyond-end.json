@@ -1,0 +1,27 @@
+{
+  "operation": "artifact",
+  "description": "offset is beyond the end of the artifact.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/artifacts/diff_21?offset=4096",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "offset 4096 is beyond the end of diff_21 (148 bytes)",
+        "data": {
+          "path": "/offset"
+        }
+      }
+    }
+  }
+}

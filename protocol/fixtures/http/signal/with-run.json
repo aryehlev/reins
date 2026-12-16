@@ -1,0 +1,32 @@
+{
+  "operation": "signal",
+  "description": "run is in the path, not in the body.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/signal",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "run": "run_42",
+      "input": "Also update the changelog."
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "unknown member run",
+        "data": {
+          "path": "/run"
+        }
+      }
+    }
+  }
+}

@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=61"]
+# 77 is the first setuptools that reads `project.license` as an SPDX expression (PEP 639).
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,14 +9,25 @@ version = "0.1.0"
 description = "Python binding of Reins: drive the reins-runtime process, serve controllers, tools, models and policies, write script controllers and workers."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT OR Apache-2.0" }
+license = "MIT OR Apache-2.0"
+keywords = ["agent", "coding", "harness", "sdk", "llm"]
 dependencies = []
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Software Development",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Framework :: AsyncIO",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/aryehlev/reins"
+Repository = "https://github.com/aryehlev/reins"
+Documentation = "https://github.com/aryehlev/reins/tree/main/bindings/python#readme"
+Changelog = "https://github.com/aryehlev/reins/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 test = ["pytest"]

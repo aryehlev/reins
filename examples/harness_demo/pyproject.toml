@@ -9,6 +9,9 @@ description = "Importable in-memory prototype of the Reins harness: a mini runti
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
+# An example, not a release: PyPI refuses any upload that carries this classifier (the Python
+# counterpart of Cargo's `publish = false`).
+classifiers = ["Private :: Do Not Upload"]
 
 [project.optional-dependencies]
 # Needed only to run the tests. The package itself uses the standard library alone.

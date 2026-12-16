@@ -1,0 +1,1 @@
+A remote worker has a command; a remote entry has no member besides kind.

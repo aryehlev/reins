@@ -226,8 +226,12 @@ type WorkerProvides struct {
 // Worker is a process the runtime starts and supervises for a run (section 9). No shell is
 // involved; the worker does not inherit the runtime's environment beyond a fixed baseline.
 type Worker struct {
-	// Command is the program and its arguments.
-	Command []string `json:"command"`
+	// Kind is "process" (the default when empty: the runtime starts Command) or "remote" (a worker
+	// that connects to the runtime's HTTP endpoint and leases its requests, protocol section 11.6;
+	// it has no other member). RemoteWorker returns such an entry.
+	Kind string `json:"kind,omitempty"`
+	// Command is the program and its arguments of a process worker.
+	Command []string `json:"command,omitempty"`
 	// Handshake false means the runtime sends no hello; Provides then says what it serves.
 	Handshake *bool `json:"handshake,omitempty"`
 	// Env adds variables to the worker's environment.
@@ -235,6 +239,11 @@ type Worker struct {
 	// Provides is required without a handshake and forbidden with one.
 	Provides *WorkerProvides `json:"provides,omitempty"`
 }
+
+// RemoteWorker is the entry of a remote worker in RunConfig.Workers: the key names a worker that
+// announced itself over HTTP (protocol section 11.6). It needs the host capability remote_workers,
+// which is always in effect over HTTP.
+func RemoteWorker() Worker { return Worker{Kind: "remote"} }
 
 // PolicyRule is one rule of a static policy (section 10.4).
 type PolicyRule struct {

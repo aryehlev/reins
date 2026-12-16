@@ -1,0 +1,25 @@
+{
+  "operation": "subscribe",
+  "description": "The principal has reached its limit of streams: a stream with only a retry line, then closed.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events?after=18",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "accept": "text/event-stream"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream",
+      "cache-control": "no-store",
+      "retry-after": "5"
+    },
+    "stream": [
+      {
+        "retry": 5000
+      }
+    ]
+  }
+}

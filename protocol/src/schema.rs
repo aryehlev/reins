@@ -306,6 +306,25 @@ definitions! {
     /// The run configuration.
     RUN_CONFIG = Config / "RunConfig",
 
+    /// The body of a failed HTTP response (section 11.1).
+    ERROR_BODY = Common / "ErrorBody",
+    /// An object without members: an HTTP body with nothing to say.
+    EMPTY = Common / "Empty",
+    /// The body of the remote-worker step `announce` (section 11.6).
+    WORKER_ANNOUNCEMENT = Adapter / "WorkerAnnouncement",
+    /// The body of the remote-worker step `lease`.
+    LEASE_PARAMS = Adapter / "LeaseParams",
+    /// The response of the remote-worker step `lease` when there is work.
+    LEASE = Adapter / "Lease",
+    /// The response of the remote-worker step `renew`.
+    LEASE_RENEWAL = Adapter / "LeaseRenewal",
+    /// The HTTP request body of `signal` (section 11.4).
+    SIGNAL_BODY = Host / "SignalBody",
+    /// The HTTP request body of `resolve`.
+    RESOLVE_BODY = Host / "ResolveBody",
+    /// The HTTP request body of `cancel`.
+    CANCEL_BODY = Host / "CancelBody",
+
     /// Canonical `args` of a `model` action.
     CHAT_REQUEST = Model / "ChatRequest",
     /// Canonical `value` of a model reply.
@@ -315,6 +334,12 @@ definitions! {
 }
 
 impl Definition {
+    /// A definition by its file and name, for the constants of this crate. The name is checked by
+    /// the tests, not here.
+    pub(crate) const fn new_unchecked(schema: SchemaFile, name: &'static str) -> Definition {
+        Definition { schema, name }
+    }
+
     /// The definition `name` of `schema`, if the file has one.
     pub fn find(schema: SchemaFile, name: &str) -> Option<Definition> {
         let (name, _) = schema

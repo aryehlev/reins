@@ -1,0 +1,27 @@
+{
+  "operation": "events",
+  "description": "A query parameter the operation does not have.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events?after=0&cursor=5",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "events has no parameter cursor",
+        "data": {
+          "path": "/cursor"
+        }
+      }
+    }
+  }
+}

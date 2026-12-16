@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "worker",
+    "name": "triage",
+    "worker": "ci-runner"
+  },
+  "models": {
+    "coder": {
+      "provider": "scripted"
+    }
+  },
+  "tools": [
+    "ci.run"
+  ],
+  "workers": {
+    "ci-runner": {
+      "kind": "remote"
+    }
+  },
+  "policy": {
+    "default": "deny",
+    "rules": [
+      {
+        "tool": "ci.run",
+        "decision": "allow"
+      }
+    ]
+  },
+  "grants": [
+    "exec"
+  ]
+}

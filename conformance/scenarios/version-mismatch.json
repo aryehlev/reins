@@ -8,6 +8,7 @@
   "spec": ["3.1", "3.2", "2.7", "8.2"],
   "capabilities": [],
   "transport": "raw",
+  "not_applicable": {"http": "The runner writes JSON Lines to the runtime's standard input itself; the HTTP transport has its own malformed-request handling (protocol section 11.3), checked by the runtime's own tests."},
   "steps": [
     {
       "op": "send",

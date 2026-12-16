@@ -1,0 +1,29 @@
+{
+  "operation": "reply",
+  "description": "An error reply is a reply: the call fails as on a pipe, and the lease is answered.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "error": {
+        "code": "tool_failed",
+        "message": "the suite crashed",
+        "retryable": true
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {}
+  }
+}

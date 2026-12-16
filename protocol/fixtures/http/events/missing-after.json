@@ -1,0 +1,27 @@
+{
+  "operation": "events",
+  "description": "events requires the cursor.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/events",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "after is required",
+        "data": {
+          "path": "/after"
+        }
+      }
+    }
+  }
+}

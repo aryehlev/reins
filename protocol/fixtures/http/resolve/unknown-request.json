@@ -1,0 +1,35 @@
+{
+  "operation": "resolve",
+  "description": "No such request in the run.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/requests/req_99/resolve",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "response": {
+        "decision": "allow",
+        "reason": "The patch touches tests only."
+      }
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "run run_42 has no request req_99",
+        "data": {
+          "run": "run_42",
+          "request": "req_99"
+        }
+      }
+    }
+  }
+}

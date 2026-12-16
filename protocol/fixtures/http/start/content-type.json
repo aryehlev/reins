@@ -1,0 +1,30 @@
+{
+  "operation": "start",
+  "description": "A body that is not declared as application/json.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "raw": "task=hello"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "the request body must be application/json",
+        "data": {
+          "path": "",
+          "reason": "content_type"
+        }
+      }
+    }
+  }
+}

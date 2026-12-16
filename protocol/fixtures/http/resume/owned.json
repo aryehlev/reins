@@ -1,0 +1,30 @@
+{
+  "operation": "resume",
+  "description": "Another live runtime process owns the run.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/resume",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "another process owns run run_42",
+        "data": {
+          "reason": "run_owned",
+          "run": "run_42"
+        }
+      }
+    }
+  }
+}

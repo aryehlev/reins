@@ -1,0 +1,42 @@
+{
+  "operation": "reply",
+  "description": "A decision with an action that was not negotiated fails the run as on a pipe; the lease is answered.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_V7kq2mX9bLr4TfK1sZ0aWc/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "run_42/0",
+      "state": {},
+      "action": {
+        "type": "spawn",
+        "children": [
+          {
+            "key": "lint",
+            "input": {}
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_action",
+        "message": "action spawn was not negotiated",
+        "data": {
+          "type": "spawn"
+        }
+      }
+    }
+  }
+}

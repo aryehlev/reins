@@ -1,0 +1,9 @@
+{
+  "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e",
+  "expires_in_ms": 30000,
+  "request": {
+    "v": 1,
+    "op": "cancel",
+    "id": "call_9"
+  }
+}

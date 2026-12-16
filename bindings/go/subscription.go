@@ -238,6 +238,13 @@ func (s *Subscription) push(event Event, size int) {
 	s.signal()
 }
 
+// isOverflowed reports whether the subscription stopped taking events because its queue is full.
+func (s *Subscription) isOverflowed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.overflowed
+}
+
 // finish marks the subscription over; queued events are still delivered.
 func (s *Subscription) finish(err error, ended bool) {
 	s.mu.Lock()

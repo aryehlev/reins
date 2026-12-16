@@ -9,7 +9,7 @@ key words MUST, MUST NOT, SHOULD and MAY are used as in [README.md](README.md), 
 | Number | Where it appears | Current value | Changes when |
 |---|---|---|---|
 | Protocol major version | the member `v` of every message; the range `protocol: {min, max}` in `hello`; the `/v1/` segment of every schema `$id`; the `/v1` prefix of HTTP paths | `1` | the protocol changes in a breaking way (section 3) |
-| Protocol revision | this document's change log and package documentation; never on the wire | `1.2` | the documents of a major version gain something (section 4) |
+| Protocol revision | this document's change log and package documentation; never on the wire | `1.3` | the documents of a major version gain something (section 4) |
 | Configuration version | the member `version` of the run configuration | `1` | the configuration format changes in a breaking way |
 
 `v` is an integer. There is no minor version on the wire: two peers find out what they have in common by
@@ -95,6 +95,13 @@ Version 1 defines no capability that alters a host operation or its result. Shou
 in through the `capabilities` of its `hello`; over HTTP, where a host sends no `hello`, the mechanism to opt in
 is defined together with that capability and the default is always *off*. A host that does not opt in never
 receives a member it does not know.
+
+Revision 1.3 adds the first capability of kind *host* (README.md, section 3.3), `remote_workers`. A host
+capability is negotiated only in a host's `hello` and only permits something the *host* sends: with
+`remote_workers`, a worker entry of kind `remote` in the configuration of `start`. It changes nothing the host
+receives, so the rule above is kept: over HTTP every host capability is in effect, and a host that does not
+know one never sends what it permits and never sees anything new. The runtime never offers a host capability to
+a worker.
 
 **Revisions.** Each published state of the version 1 documents has a revision number `1.n`. A revision can only
 add: capabilities, event types, fixtures and clarifications. Revision `1.0` is the capability table of
@@ -207,6 +214,7 @@ one of the two peers or to configure it to speak a version in the other's range.
 | 1.0 | First publication. Base capabilities `model`, `tool`, `finish`, `fail`; optional capabilities `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |
 | 1.1 | Canonical chat shapes (README.md section 7.7): `Message` gains the optional member `raw`, provider content sent back unchanged on later turns, with fixtures `valid/model/ChatRequest/assistant-raw.json`, `invalid/model/ChatRequest/raw-array.json` and `invalid/model/ChatRequest/raw-string.json`. Clarifications, with no change of behaviour: the input counts of `ModelUsage` do not overlap (section 5.1); a context builder keeps a `ChatRequest` canonical (section 7.7); the reference controllers of section 6.7 send task-shaped model arguments, not chat requests; `WorkspaceSpec.options` holds settings for every workspace kind, not only implementation-defined ones; a line whose string holds an unpaired surrogate escape is a JSON text, not a malformed line, and fails its message at step 7 of section 2.7 (section 2.6); an `artifact` chunk of a text kind whose bytes are not valid UTF-8 is returned as `base64`, because `content` is always the stored bytes and revision 1.0 could not keep both rules for such an artifact (section 8.11), with fixture `valid/host/ArtifactReply/log-not-utf8.json`. |
 | 1.2 | Fixtures and clarifications only, no message or schema changed. The examples of sections 7.8, 8.5, 8.10 and 8.14 carry the real `args_hash` of their `args` (revision 1.0 gave an illustrative value), with seven new valid fixtures `<name>-hashed.json`, each differing from a 1.0 fixture in that digest alone (the 1.0 fixtures stay unchanged and are listed in README.md section 14), and `tools/validate.py` checks every other `args_hash` next to an object `args`. A runtime SHOULD answer `events` for a run in a final state at once, whatever its `wait_ms` (section 8.4). Whether the runtime sends `cancel` for the requests in flight on a connection it closes after a fault is not specified, and a peer must not rely on it (section 2.7). A tool served by a host or a worker runs in that peer: the runtime checks that the isolation level it declares is available but does not contain its execution (section 10.12). |
+| 1.3 | The HTTP binding and remote workers (README.md section 11), completed and published as `openapi.yaml`. Section 11 keeps every statement of 1.0 and adds 11.2 to 11.7: principals and bearer tokens as runtime settings; the order in which a request is examined, path encoding, query syntax, media types, empty bodies and what a non-protocol answer means; bodies of every host operation, host-served extensions unavailable over HTTP; SSE selection, cursor, heartbeats, slow readers and reconnection; the remote-worker steps in full (announcement lifetime, queues, lease states and the order of checks, duplicate and late replies, expiry, cancellation, worker and runtime restarts); limits and `Retry-After`. The 500 row of the status table is spelled out. New host capability `remote_workers` (section 3.3, a new kind *host*) and the optional member `kind` (`process` or `remote`) of a `workers` entry (section 9). New `data` members: `reason` and `limit` of `invalid_message`, `reason` and `lease` of `lease_expired`, `reason` of `unauthorized`. New schema definitions: `LeaseId`, `ErrorBody` and `Empty` (common); `WorkerAnnouncement`, `LeaseParams`, `Lease` and `LeaseRenewal` (adapter); `ResolveResponse`, `SignalBody`, `ResolveBody` and `CancelBody` (host). `ResolveParams.response` refers to `ResolveResponse`, which accepts what the inline `oneOf` accepted. Fixtures for every new definition, two new valid and three new invalid `RunConfig` fixtures, HTTP fixtures under `fixtures/http/` with the manifest member `http`, and `tools/validate.py` checks for `openapi.yaml`, the status table and the HTTP fixtures. |
 
 **Why 1.1 is not breaking.** The canonical chat shapes of section 7.7 describe the content of the `args` of a
 `model` action and the `value` of its event, which the wire protocol treats as free-form slots (section 3): no
@@ -224,3 +232,17 @@ The `artifact` clarification changes no message either: `encoding` is a required
 its digest has the form of a digest, which is all a schema checks. A runtime that answers a read of a final run
 at once returns what it would have returned after waiting, since no event could arrive meanwhile. The other two
 entries say what implementations already do.
+
+**Why 1.3 is not breaking.** Every document an existing definition accepted is still accepted with the same
+meaning, and no existing fixture changed. The `Worker` definition is restructured: an entry without `kind` is
+checked by exactly the rules of 1.2 (`command` required, `provides` exactly when `handshake` is false), and only
+an entry with `kind` `remote` is new. A host sends such an entry only after negotiating `remote_workers` on a pipe;
+a runtime that does not know the capability never offers it, so it never receives one. `ResolveParams.response`
+moved into the definition `ResolveResponse` unchanged. The other definitions are new and describe HTTP bodies and
+remote-worker exchanges, which revision 1.0 named in section 11 without fixing their shape; the messages a
+remote worker handles (`decide`, `invoke`, their replies and stream items) are those of the pipe, unchanged. The
+new `data` members are additions to a free-form slot (section 3). No HTTP endpoint of an earlier revision was
+published: the rules and tables of section 11 in 1.0 are kept word for word (only its introduction, which said
+that `openapi.yaml` was not published yet, changed), and what 1.3 adds settles what they left open. The
+manifest gains the member `http`; readers of the manifest that ignore members they do not know, as every reader
+in this repository does, are unaffected.

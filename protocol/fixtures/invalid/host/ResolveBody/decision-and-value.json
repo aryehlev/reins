@@ -1,0 +1,8 @@
+{
+  "response": {
+    "decision": "allow",
+    "value": {
+      "branch": "main"
+    }
+  }
+}

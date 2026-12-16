@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "worker",
+    "name": "one-pass",
+    "worker": "py"
+  },
+  "workers": {
+    "py": {
+      "kind": "process"
+    }
+  }
+}

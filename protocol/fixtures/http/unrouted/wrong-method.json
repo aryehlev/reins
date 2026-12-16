@@ -1,0 +1,27 @@
+{
+  "operation": null,
+  "description": "A method the binding does not use.",
+  "request": {
+    "method": "DELETE",
+    "target": "/v1/runs/run_42",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_op",
+        "message": "DELETE /v1/runs/run_42 is not an operation",
+        "data": {
+          "op": "DELETE /v1/runs/run_42"
+        }
+      }
+    }
+  }
+}

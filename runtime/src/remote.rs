@@ -14,7 +14,7 @@ use reins_core::controller::{Controller, DecideCall, Decision};
 use reins_core::error::errors;
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
 use reins_core::policy::Policy;
-use reins_core::tool::{Tool, ToolCall, ToolOutput};
+use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_protocol::adapter::{
     InvokeReply, InvokeRequest, ModelCallOptions, PolicyDecision, PolicyQuery,
 };
@@ -67,6 +67,40 @@ pub(crate) trait Channel: Send + Sync {
 
     /// Send the request and wait for its reply message. Dropping the future closes the request.
     async fn call(&self, request: Request) -> Result<Value, ErrorObject>;
+
+    /// What happened to the `invoke` `id` of `run`, a call of a tool that is not idempotent
+    /// whose run was interrupted (section 10.3). Version 1 has no reconcile message for worker
+    /// tools, so it is unknown unless the channel knows the request was never sent.
+    async fn reconcile(&self, _run: &RunId, _id: &str) -> Reconciliation {
+        Reconciliation::Unknown
+    }
+}
+
+/// Examine a reply as section 6.5 (`decide`, with the capability set it is checked against) or
+/// section 7.4 (`invoke`) require, after the steps of section 2.7 that the framing does. An
+/// error reply is a valid reply when it is a valid `ErrorReply`: the request then fails with
+/// the error it carries, which is the sender's, not a fault of the message.
+pub(crate) fn examine_reply(
+    decide: Option<CapabilitySet>,
+    reply: &Value,
+) -> Result<(), ErrorObject> {
+    if reply.get("error").is_some() {
+        return Definition::ERROR_REPLY
+            .validate(reply)
+            .map_err(|issues| schema::invalid_message(&issues));
+    }
+    match decide {
+        // In the order of section 2.7: the action and the capabilities, then the schema.
+        Some(capabilities) => {
+            capabilities.check_decide_reply_value(reply)?;
+            Definition::DECIDE_REPLY
+                .validate(reply)
+                .map_err(|issues| schema::invalid_message(&issues))
+        }
+        None => Definition::INVOKE_REPLY
+            .validate(reply)
+            .map_err(|issues| schema::invalid_message(&issues)),
+    }
 }
 
 /// The host connection as a [`Channel`]. Identifiers of the runtime's requests to the host are
@@ -163,10 +197,7 @@ impl Controller for RemoteController {
         if reply.get("error").is_some() {
             return Err(error_of(&reply));
         }
-        self.capabilities.check_decide_reply_value(&reply)?;
-        Definition::DECIDE_REPLY
-            .validate(&reply)
-            .map_err(|issues| schema::invalid_message(&issues))?;
+        examine_reply(Some(self.capabilities), &reply)?;
         let reply: DecideReply = serde_json::from_value(reply)
             .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
         Ok(Decision::from_reply(reply))
@@ -273,6 +304,11 @@ impl Tool for RemoteTool {
 
     fn restricts_errors(&self) -> bool {
         true
+    }
+
+    async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+        let id = self.channel.invoke_id(&call.run, call.call.as_str());
+        self.channel.reconcile(&call.run, &id).await
     }
 }
 

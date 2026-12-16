@@ -56,6 +56,37 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "remote_workers": {
+      "description": "Remote workers (protocol section 11.6) the runner starts before the steps, over HTTP only: each is a program, named by `command` with the placeholders `{repo}`, `{python}` and `{node}`, that announces itself as the worker named by its key and serves its leases. The runner gives it the environment variables REINS_URL (the endpoint), REINS_TOKEN_FILE (a file holding the token of a principal that may serve the name) and REINS_WORKER (the name), plus `env`; it prints a line `ready` once announced. The runner stops it, by its process ID, after the steps.",
+      "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/Name"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1
+          },
+          "env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      },
+      "minProperties": 1
+    },
     "transport": {
       "description": "`runtime`: the binding starts the runtime and talks to it. `raw`: the runner writes lines to a runtime process itself. `fake`: the binding is attached to a fake runtime that plays `fake`.",
       "enum": [
@@ -100,6 +131,23 @@
       "required": [
         "reason"
       ],
+      "additionalProperties": false
+    },
+    "not_applicable": {
+      "description": "Transports the scenario cannot be played over, each with why. `http`: the runner does not play it over the HTTP transport of protocol section 11 (required for transports `raw` and `fake`, which have no HTTP form, and for a host that serves policies, which a remote worker cannot provide). `pipes`: a scenario of transport `runtime` that exists only over HTTP. A runner reports such a pair as `not_applicable` with the reason; it never skips a pair silently.",
+      "type": "object",
+      "properties": {
+        "pipes": {
+          "type": "string",
+          "minLength": 10
+        },
+        "http": {
+          "type": "string",
+          "minLength": 10
+        }
+      },
+      "minProperties": 1,
+      "maxProperties": 1,
       "additionalProperties": false
     },
     "runtime": {
@@ -232,6 +280,81 @@
           "fake"
         ]
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "transport": {
+            "enum": [
+              "raw",
+              "fake"
+            ]
+          }
+        },
+        "required": [
+          "transport"
+        ]
+      },
+      "then": {
+        "required": [
+          "not_applicable"
+        ],
+        "properties": {
+          "not_applicable": {
+            "required": [
+              "http"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "host": {
+            "required": [
+              "policies"
+            ]
+          }
+        },
+        "required": [
+          "host"
+        ]
+      },
+      "then": {
+        "required": [
+          "not_applicable"
+        ],
+        "properties": {
+          "not_applicable": {
+            "required": [
+              "http"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "remote_workers"
+        ]
+      },
+      "then": {
+        "required": [
+          "not_applicable"
+        ],
+        "properties": {
+          "not_applicable": {
+            "required": [
+              "pipes"
+            ]
+          },
+          "transport": {
+            "const": "runtime"
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -246,7 +369,7 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "Category": {
-      "description": "What part of the suite a scenario belongs to. Each category the step 6 brief lists has at least one scenario.",
+      "description": "What part of the suite a scenario belongs to. Each category the step 6 brief lists has at least one scenario; `http` holds the scenarios of the HTTP transport itself (protocol section 11).",
       "enum": [
         "results",
         "signals",
@@ -259,7 +382,8 @@
         "unknown-types",
         "payloads",
         "version",
-        "workers"
+        "workers",
+        "http"
       ]
     },
     "Capability": {
@@ -301,6 +425,14 @@
         "type": "string",
         "pattern": "^(/.*)?$"
       }
+    },
+    "Principal": {
+      "description": "Over HTTP: the step is sent with the token of another principal of the runner's endpoint instead of the host's (conformance/README.md): `unknown`, a token no principal has; `restricted`, a principal that may serve a worker but not call host operations; `limited`, a host principal without `act_for_others`. Only in scenarios that are not applicable over pipes.",
+      "enum": [
+        "unknown",
+        "restricted",
+        "limited"
+      ]
     },
     "Types": {
       "description": "The exact list of the `type`s of the durable events of the outcome, in order.",
@@ -671,6 +803,9 @@
           "description": "A comment for people.",
           "type": "string"
         },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
         "run": {
           "description": "The run ID.",
           "type": "string",
@@ -719,6 +854,9 @@
           "description": "A comment for people.",
           "type": "string"
         },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
         "run": {
           "description": "The run ID.",
           "type": "string",
@@ -765,7 +903,7 @@
       }
     },
     "SubscribeStep": {
-      "description": "Subscribe after a cursor and collect events until the subscription ends, or until `count` durable events arrived, then close the subscription (protocol section 8.5).",
+      "description": "Subscribe after a cursor and collect events until the subscription ends, or until `count` durable events arrived, then close the subscription (protocol section 8.5). With `background`, the step only subscribes: the subscription keeps collecting under that name until a `collect` step reads it.",
       "type": "object",
       "properties": {
         "op": {
@@ -787,6 +925,10 @@
         "count": {
           "type": "integer",
           "minimum": 1
+        },
+        "background": {
+          "description": "Keep the subscription open under this name; a later `collect` step reads it. The step's outcome is then `{}`.",
+          "$ref": "#/$defs/Name"
         },
         "types": {
           "$ref": "#/$defs/Types"
@@ -819,6 +961,54 @@
         ]
       }
     },
+    "CollectStep": {
+      "description": "Read a subscription that a `subscribe` step with `background` opened: wait until it ends, or until it holds `count` durable events, then close it. The outcome is `{events, ephemeral, ended}` of everything it delivered since it was opened, as for `subscribe`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "collect"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "subscription": {
+          "$ref": "#/$defs/Name"
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "types": {
+          "$ref": "#/$defs/Types"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        },
+        "timeout_ms": {
+          "$ref": "#/$defs/TimeoutMs"
+        }
+      },
+      "required": [
+        "op",
+        "subscription"
+      ],
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
+    },
     "SignalStep": {
       "description": "Send a signal (protocol section 8.6).",
       "type": "object",
@@ -829,6 +1019,9 @@
         "note": {
           "description": "A comment for people.",
           "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
         },
         "run": {
           "description": "The run ID.",
@@ -873,6 +1066,9 @@
         "note": {
           "description": "A comment for people.",
           "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
         },
         "run": {
           "description": "The run ID.",
@@ -922,6 +1118,9 @@
           "description": "A comment for people.",
           "type": "string"
         },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
         "run": {
           "description": "The run ID.",
           "type": "string",
@@ -964,6 +1163,9 @@
         "note": {
           "description": "A comment for people.",
           "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
         },
         "run": {
           "description": "The run ID.",
@@ -1010,6 +1212,9 @@
           "description": "A comment for people.",
           "type": "string"
         },
+        "principal": {
+          "$ref": "#/$defs/Principal"
+        },
         "run": {
           "description": "The run ID.",
           "type": "string",
@@ -1053,6 +1258,9 @@
         "note": {
           "description": "A comment for people.",
           "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/Principal"
         },
         "run": {
           "description": "The run ID.",
@@ -1483,6 +1691,9 @@
         },
         {
           "$ref": "#/$defs/SubscribeStep"
+        },
+        {
+          "$ref": "#/$defs/CollectStep"
         },
         {
           "$ref": "#/$defs/SignalStep"

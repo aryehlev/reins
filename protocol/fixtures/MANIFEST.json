@@ -76,6 +76,34 @@
       "invalid": 3
     },
     {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 4
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseRenewal",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
       "schema": "schema/common.schema.json",
       "definition": "Error",
       "kind": "type",
@@ -88,6 +116,13 @@
       "kind": "message",
       "valid": 5,
       "invalid": 7
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 3
     },
     {
       "schema": "schema/common.schema.json",
@@ -149,8 +184,8 @@
       "schema": "schema/config.schema.json",
       "definition": "RunConfig",
       "kind": "message",
-      "valid": 5,
-      "invalid": 15
+      "valid": 7,
+      "invalid": 18
     },
     {
       "schema": "schema/controller.schema.json",
@@ -490,6 +525,13 @@
     },
     {
       "schema": "schema/host.schema.json",
+      "definition": "SignalBody",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
       "definition": "SignalRequest",
       "kind": "message",
       "valid": 3,
@@ -504,6 +546,13 @@
     },
     {
       "schema": "schema/host.schema.json",
+      "definition": "ResolveBody",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
       "definition": "ResolveRequest",
       "kind": "message",
       "valid": 4,
@@ -513,6 +562,13 @@
       "schema": "schema/host.schema.json",
       "definition": "ResolveReply",
       "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelBody",
+      "kind": "type",
       "valid": 2,
       "invalid": 2
     },
@@ -704,6 +760,36 @@
       "definition": "InvokeRequest",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/Lease/decide.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/Lease/invoke.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/LeaseParams/immediate.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/LeaseParams/long-poll.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/LeaseRenewal/short.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseRenewal",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/LeaseRenewal/thirty-seconds.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseRenewal",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/ModelCallOptions/model-and-options.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "ModelCallOptions",
@@ -747,6 +833,16 @@
     "fixtures/valid/adapter/PolicyQuery/patch.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "PolicyQuery",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerAnnouncement/controller-and-tool.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerAnnouncement/model-only.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
       "expected": "valid"
     },
     "fixtures/valid/adapter/WorkerHelloReply/controller-and-model.json": {
@@ -822,6 +918,21 @@
     "fixtures/valid/common/Error/with-data.json": {
       "schema": "schema/common.schema.json",
       "definition": "Error",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorBody/body-too-large.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorBody/lease-expired.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorBody/unauthorized.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
       "expected": "valid"
     },
     "fixtures/valid/common/ErrorReply/application-code.json": {
@@ -929,7 +1040,17 @@
       "definition": "RunConfig",
       "expected": "valid"
     },
+    "fixtures/valid/config/RunConfig/process-worker-explicit-kind.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
     "fixtures/valid/config/RunConfig/read-only-reviewer.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/remote-worker-controller.json": {
       "schema": "schema/config.schema.json",
       "definition": "RunConfig",
       "expected": "valid"
@@ -1602,6 +1723,16 @@
       "definition": "ArtifactRequest",
       "expected": "valid"
     },
+    "fixtures/valid/host/CancelBody/empty.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelBody",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/CancelBody/with-reason.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelBody",
+      "expected": "valid"
+    },
     "fixtures/valid/host/CancelReply/already-completed.json": {
       "schema": "schema/host.schema.json",
       "definition": "CancelReply",
@@ -1707,6 +1838,16 @@
       "definition": "HostHelloRequest",
       "expected": "valid"
     },
+    "fixtures/valid/host/ResolveBody/allow.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveBody",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ResolveBody/input-value.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveBody",
+      "expected": "valid"
+    },
     "fixtures/valid/host/ResolveReply/running-again.json": {
       "schema": "schema/host.schema.json",
       "definition": "ResolveReply",
@@ -1795,6 +1936,16 @@
     "fixtures/valid/host/ResumeRequest/with-extension.json": {
       "schema": "schema/host.schema.json",
       "definition": "ResumeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalBody/constraint.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalBody",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/SignalBody/string-input.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalBody",
       "expected": "valid"
     },
     "fixtures/valid/host/SignalReply/accepted.json": {
@@ -2129,6 +2280,60 @@
       "expected": "invalid",
       "reason": "v is 2; a version 1 worker answers unsupported_version."
     },
+    "fixtures/invalid/adapter/Lease/cancel-notification.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "invalid",
+      "reason": "The leased request is a cancel notification, which is neither a decide nor an invoke request."
+    },
+    "fixtures/invalid/adapter/Lease/decide-without-op.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "invalid",
+      "reason": "The leased decide request has no op."
+    },
+    "fixtures/invalid/adapter/Lease/missing-expiry.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "invalid",
+      "reason": "The lease does not say when it expires."
+    },
+    "fixtures/invalid/adapter/Lease/zero-expiry.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "invalid",
+      "reason": "expires_in_ms is 0; a lease is valid for at least one millisecond."
+    },
+    "fixtures/invalid/adapter/LeaseParams/negative-wait.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "expected": "invalid",
+      "reason": "wait_ms is negative."
+    },
+    "fixtures/invalid/adapter/LeaseParams/unknown-member.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "expected": "invalid",
+      "reason": "capability is not a member of the lease parameters."
+    },
+    "fixtures/invalid/adapter/LeaseParams/wait-string.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseParams",
+      "expected": "invalid",
+      "reason": "wait_ms is a string instead of an integer."
+    },
+    "fixtures/invalid/adapter/LeaseRenewal/missing-expiry.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseRenewal",
+      "expected": "invalid",
+      "reason": "The renewal does not say when the lease expires."
+    },
+    "fixtures/invalid/adapter/LeaseRenewal/string-expiry.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "LeaseRenewal",
+      "expected": "invalid",
+      "reason": "expires_in_ms is a string instead of an integer."
+    },
     "fixtures/invalid/adapter/ModelCallOptions/credential-member.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "ModelCallOptions",
@@ -2176,6 +2381,24 @@
       "definition": "PolicyQuery",
       "expected": "invalid",
       "reason": "kernel is not a side-effect class."
+    },
+    "fixtures/invalid/adapter/WorkerAnnouncement/missing-provides.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "The worker does not say what it provides."
+    },
+    "fixtures/invalid/adapter/WorkerAnnouncement/protocol-number.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "protocol is a number; an announcement states the range {min, max} it speaks."
+    },
+    "fixtures/invalid/adapter/WorkerAnnouncement/provides-policies.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "A remote worker lists policies; only the host can provide policies."
     },
     "fixtures/invalid/adapter/WorkerHelloReply/missing-provides.json": {
       "schema": "schema/adapter.schema.json",
@@ -2332,6 +2555,24 @@
       "definition": "Error",
       "expected": "invalid",
       "reason": "message is a number instead of a string."
+    },
+    "fixtures/invalid/common/ErrorBody/missing-message.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "expected": "invalid",
+      "reason": "The error object has no message."
+    },
+    "fixtures/invalid/common/ErrorBody/unknown-code.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "expected": "invalid",
+      "reason": "forbidden is not a code of the registry."
+    },
+    "fixtures/invalid/common/ErrorBody/with-version.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorBody",
+      "expected": "invalid",
+      "reason": "An HTTP error body carries no v."
     },
     "fixtures/invalid/common/ErrorReply/error-is-string.json": {
       "schema": "schema/common.schema.json",
@@ -2531,6 +2772,18 @@
       "expected": "invalid",
       "reason": "A worker with handshake false does not declare what it provides."
     },
+    "fixtures/invalid/config/RunConfig/process-worker-without-command.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A process worker has no command."
+    },
+    "fixtures/invalid/config/RunConfig/remote-worker-with-command.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A remote worker has a command; a remote entry has no member besides kind."
+    },
     "fixtures/invalid/config/RunConfig/rule-without-decision.json": {
       "schema": "schema/config.schema.json",
       "definition": "RunConfig",
@@ -2560,6 +2813,12 @@
       "definition": "RunConfig",
       "expected": "invalid",
       "reason": "ask is not a policy decision."
+    },
+    "fixtures/invalid/config/RunConfig/unknown-worker-kind.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "container is not a worker kind."
     },
     "fixtures/invalid/config/RunConfig/version-2.json": {
       "schema": "schema/config.schema.json",
@@ -3497,6 +3756,18 @@
       "expected": "invalid",
       "reason": "v is 2; these schemas describe protocol version 1."
     },
+    "fixtures/invalid/host/CancelBody/reason-number.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelBody",
+      "expected": "invalid",
+      "reason": "reason is a number instead of a string."
+    },
+    "fixtures/invalid/host/CancelBody/with-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "CancelBody",
+      "expected": "invalid",
+      "reason": "run is in the path, not in the body."
+    },
     "fixtures/invalid/host/CancelReply/missing-run.json": {
       "schema": "schema/host.schema.json",
       "definition": "CancelReply",
@@ -3713,6 +3984,18 @@
       "expected": "invalid",
       "reason": "v is 2; a version 1 runtime answers unsupported_version."
     },
+    "fixtures/invalid/host/ResolveBody/decision-and-value.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveBody",
+      "expected": "invalid",
+      "reason": "The response is neither an approval response nor an input response, because it has both decision and value."
+    },
+    "fixtures/invalid/host/ResolveBody/with-request.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ResolveBody",
+      "expected": "invalid",
+      "reason": "request is in the path, not in the body."
+    },
     "fixtures/invalid/host/ResolveReply/missing-status.json": {
       "schema": "schema/host.schema.json",
       "definition": "ResolveReply",
@@ -3856,6 +4139,18 @@
       "definition": "ResumeRequest",
       "expected": "invalid",
       "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/host/SignalBody/missing-input.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalBody",
+      "expected": "invalid",
+      "reason": "The body has no input."
+    },
+    "fixtures/invalid/host/SignalBody/with-run.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "SignalBody",
+      "expected": "invalid",
+      "reason": "run is in the path, not in the body."
     },
     "fixtures/invalid/host/SignalReply/missing-signal.json": {
       "schema": "schema/host.schema.json",
@@ -4218,6 +4513,393 @@
       "reply": "DecideReply",
       "controller": "repair",
       "pairs": 5
+    }
+  },
+  "http": {
+    "fixtures/http/announce/accepted.json": {
+      "operation": "announce",
+      "status": 200,
+      "sha256": "a7ef6a273865b5e5548b35fbecd2872d0268f731f327b72371468be4b3f0291e"
+    },
+    "fixtures/http/announce/not-permitted.json": {
+      "operation": "announce",
+      "status": 401,
+      "sha256": "e2960815d7bf32460d2c997bbb20b907b9198da85060458f22c41c668e7c627b"
+    },
+    "fixtures/http/announce/provides-policies.json": {
+      "operation": "announce",
+      "status": 400,
+      "sha256": "bd0873282d86955c1879c33a917795381662d4cc6d06b0fb83906c59e8ef11fa"
+    },
+    "fixtures/http/announce/version-mismatch.json": {
+      "operation": "announce",
+      "status": 400,
+      "sha256": "004a490959c43ba5c56e4ee28642cccce53a17f9778839e4dba8a786fdc28877"
+    },
+    "fixtures/http/artifact/chunk.json": {
+      "operation": "artifact",
+      "status": 200,
+      "sha256": "97469765a47237ec26179dfce4263276d2668f2900977e0a5b7f575d05a30c87"
+    },
+    "fixtures/http/artifact/not-found.json": {
+      "operation": "artifact",
+      "status": 404,
+      "sha256": "9942696017db878d053acb1541798aeb6b280eba70d190fe89e4912767f8879f"
+    },
+    "fixtures/http/artifact/offset-beyond-end.json": {
+      "operation": "artifact",
+      "status": 400,
+      "sha256": "c44d42414cb2e6f43f03a9c4f070384053f3951aebddd5cdeb008faccee2a8bf"
+    },
+    "fixtures/http/cancel/cancelled.json": {
+      "operation": "cancel",
+      "status": 200,
+      "sha256": "a99bd85684cb19e700f6e14d3204b4d109aeaefecc72c0da9fccfc0085df4435"
+    },
+    "fixtures/http/cancel/empty-body.json": {
+      "operation": "cancel",
+      "status": 200,
+      "sha256": "8212a5794ad2873069ffb78faa5db01a6d585e2f4621e402c87a51158ec10135"
+    },
+    "fixtures/http/cancel/not-found.json": {
+      "operation": "cancel",
+      "status": 404,
+      "sha256": "2f9bc8961dc3d93cd6e362ea40e91e7d10a0e9fd7d7c0f28fc3240bdca8da321"
+    },
+    "fixtures/http/events/bad-query.json": {
+      "operation": "events",
+      "status": 400,
+      "sha256": "0d5c03db8647d4a19af96dac9e4a6a7f968f10997e5d2a523603af9d19274236"
+    },
+    "fixtures/http/events/busy.json": {
+      "operation": "events",
+      "status": 200,
+      "sha256": "edf171c896fd793ebba7ff4c713d81d2847cd3b7d40cdc712f8f343c91a30f0c"
+    },
+    "fixtures/http/events/encoded-run.json": {
+      "operation": "events",
+      "status": 200,
+      "sha256": "9dc2a46cb422c2c4142bdef367b17141179d9561453a8d9d5ba9c653d9d566f1"
+    },
+    "fixtures/http/events/long-poll-empty.json": {
+      "operation": "events",
+      "status": 200,
+      "sha256": "e55134e33118acc4c96bc8b8d835e8562d69c3afb97feb9eee61ceb53e048201"
+    },
+    "fixtures/http/events/missing-after.json": {
+      "operation": "events",
+      "status": 400,
+      "sha256": "5101184f266148d8045e555d079830a426cedaac9e60e8ec8a9239672eea33aa"
+    },
+    "fixtures/http/events/not-found.json": {
+      "operation": "events",
+      "status": 404,
+      "sha256": "eabc7ee5cc4cec494dbd59e0df98f7588c7d6f514f3a32fb6169fabaafea8898"
+    },
+    "fixtures/http/events/page.json": {
+      "operation": "events",
+      "status": 200,
+      "sha256": "63dc4ed3038e51f5d2883cd11f3b93fb2929b596a2cb46413be862d968890963"
+    },
+    "fixtures/http/events/unknown-query.json": {
+      "operation": "events",
+      "status": 400,
+      "sha256": "d7910da4d94788e7b99d6cd5fe3992e6527cae2465bd671445bd9d9eff8ccac4"
+    },
+    "fixtures/http/lease/busy.json": {
+      "operation": "lease",
+      "status": 204,
+      "sha256": "22e9277a086d7ad3caf79f2cc89607157c04829ee961b3520c3ed217f564e8f1"
+    },
+    "fixtures/http/lease/decide.json": {
+      "operation": "lease",
+      "status": 200,
+      "sha256": "867d9bb43293b19634fcd04a5036d7d244f1f40bf2f7342599937d5ab4484d65"
+    },
+    "fixtures/http/lease/hello-required.json": {
+      "operation": "lease",
+      "status": 409,
+      "sha256": "907da4b1a1555aa0282dde824e5fa5d8be82fe5f2a9ef87ddae3dfa50ac3d680"
+    },
+    "fixtures/http/lease/immediate.json": {
+      "operation": "lease",
+      "status": 204,
+      "sha256": "c541d1c2ea1c0f8fff45d2b18abe0d8517cb7d0df03e87cb6cace9eee6166070"
+    },
+    "fixtures/http/lease/invoke.json": {
+      "operation": "lease",
+      "status": 200,
+      "sha256": "0fbec7e8fd9eeb7fa37b755ac0b5593bcb823bdd53e84a35054d6eeb78ade8d2"
+    },
+    "fixtures/http/lease/no-work.json": {
+      "operation": "lease",
+      "status": 204,
+      "sha256": "8ec87cc76ae76a8476498b7ba4469f05607603d50e17118fb77a2bb34f4d5bb2"
+    },
+    "fixtures/http/renew/cancelled.json": {
+      "operation": "renew",
+      "status": 409,
+      "sha256": "c28df38174516d00eb997d4064fdf4b2a9184ca493f921c8572df17a685f4312"
+    },
+    "fixtures/http/renew/expired.json": {
+      "operation": "renew",
+      "status": 410,
+      "sha256": "d7fc57ffca5507162d3a63a5a2800e59b37db3ab5d18e55c39408c7239a497ae"
+    },
+    "fixtures/http/renew/renewed.json": {
+      "operation": "renew",
+      "status": 200,
+      "sha256": "551d8f658068f78499c30687d92d0b65da9ad18a555253ce0478bfa77900bc2d"
+    },
+    "fixtures/http/renew/unknown-lease.json": {
+      "operation": "renew",
+      "status": 410,
+      "sha256": "6ed5443362befdb13c33f10b189708b7cd408ca5626fdfbc446abdfb5930c40e"
+    },
+    "fixtures/http/reply/deadline.json": {
+      "operation": "reply",
+      "status": 504,
+      "sha256": "3b9deaf8f0f8caa0ab63c4aaad3b832ee0d219cbc46696626f9a1273dc716af5"
+    },
+    "fixtures/http/reply/decision.json": {
+      "operation": "reply",
+      "status": 200,
+      "sha256": "948009bb17d24852df6cf21d0e2b58a97ef46243ef47ee0257dd73a175afc4ff"
+    },
+    "fixtures/http/reply/duplicate.json": {
+      "operation": "reply",
+      "status": 410,
+      "sha256": "069dfdbd6ae6149fbe7430079c0adbf4af5b6fbdf8f7bc7c301bd22e6dbefab9"
+    },
+    "fixtures/http/reply/late.json": {
+      "operation": "reply",
+      "status": 410,
+      "sha256": "2a31bf75dbbf506397ee6064f8a33650df58d2300f268ea4f5dba3a0fee2059d"
+    },
+    "fixtures/http/reply/mismatched.json": {
+      "operation": "reply",
+      "status": 409,
+      "sha256": "9f709aa95c42b859e5917d72c1e0dfa66a966c4384419d09bcaa43dd73fd6fdf"
+    },
+    "fixtures/http/reply/not-json.json": {
+      "operation": "reply",
+      "status": 400,
+      "sha256": "5c589abc5e79e69213a3bb115b3b749bbfedc032ec0ea9d542cefe868c369358"
+    },
+    "fixtures/http/reply/other-worker.json": {
+      "operation": "reply",
+      "status": 410,
+      "sha256": "f824c0ca2a58b1a8998e9f8a709cc187f5dfc7d797372edfcad16d67a37dc42b"
+    },
+    "fixtures/http/reply/tool-error.json": {
+      "operation": "reply",
+      "status": 200,
+      "sha256": "55a0a6a38bc9218e19bfa92109bea0172932d0421721dd00c52c8d8b18ce3d70"
+    },
+    "fixtures/http/reply/unsupported-action.json": {
+      "operation": "reply",
+      "status": 400,
+      "sha256": "02a7038ffcaf8df6fd8b20ba267749192bd96dde0b7ba771f7024d1cb956e0bc"
+    },
+    "fixtures/http/reply/value.json": {
+      "operation": "reply",
+      "status": 200,
+      "sha256": "57a788d40f1414c1b0422c026228f94c4c55b50161eeabc163fa73ced70cdbcb"
+    },
+    "fixtures/http/resolve/allow.json": {
+      "operation": "resolve",
+      "status": 200,
+      "sha256": "b1f6f6eff803bf51aae479c06c65c7d54d74928f6edf4d2b28e0dd4a2c1e7429"
+    },
+    "fixtures/http/resolve/already-resolved.json": {
+      "operation": "resolve",
+      "status": 409,
+      "sha256": "a99fbeabc17fa35419421d4f9d2a35289d98c872ff4152017456ff24df7d8504"
+    },
+    "fixtures/http/resolve/identity-refused.json": {
+      "operation": "resolve",
+      "status": 401,
+      "sha256": "93d6cb7525b8b8e978711fb41c34672f2e6bb5f6b1730ed746acb9fd36cbc1cd"
+    },
+    "fixtures/http/resolve/not-pending.json": {
+      "operation": "resolve",
+      "status": 409,
+      "sha256": "66064ece1a492200c93c209cd738d7d088e7f3c11fa35d061c87c20184ed6486"
+    },
+    "fixtures/http/resolve/unknown-request.json": {
+      "operation": "resolve",
+      "status": 404,
+      "sha256": "83f753bda50d2bdca4c220676f8754c0e506b220249f9877c6a56c393fc5c8b0"
+    },
+    "fixtures/http/resolve/wrong-form.json": {
+      "operation": "resolve",
+      "status": 422,
+      "sha256": "7fbbdf23822c93ed7daaecb21e33d2bd911254a51fc7566047da67d3ed7fe125"
+    },
+    "fixtures/http/result/bad-wait.json": {
+      "operation": "result",
+      "status": 400,
+      "sha256": "59c20b3f238eed8d7571193b58ecbbb0e3d0d8e4db5ff568bc2ffab3309be390"
+    },
+    "fixtures/http/result/completed.json": {
+      "operation": "result",
+      "status": 200,
+      "sha256": "9ef8d4010b8d2d4c97ac8655c0dd8534bb801025c0ad0f544f032176312d2f03"
+    },
+    "fixtures/http/result/waiting.json": {
+      "operation": "result",
+      "status": 200,
+      "sha256": "a6f97838776a83af4803352f224015fc6b991f7e83974c36836f186364da8b64"
+    },
+    "fixtures/http/resume/owned.json": {
+      "operation": "resume",
+      "status": 409,
+      "sha256": "39eda8bdfab4de7f4f90878688eae9c836f72e1323400c964bf9be9b811773b4"
+    },
+    "fixtures/http/resume/resumed.json": {
+      "operation": "resume",
+      "status": 200,
+      "sha256": "1340c48f1ab4bf5e88d97289819a8bd4ff75b243896a98dff4d17c71520a3032"
+    },
+    "fixtures/http/signal/accepted.json": {
+      "operation": "signal",
+      "status": 200,
+      "sha256": "d24cce8a11f9c0ac68b83d053e03534b94567bd17fbcb610bdc706cfeb68dbbb"
+    },
+    "fixtures/http/signal/no-capability.json": {
+      "operation": "signal",
+      "status": 400,
+      "sha256": "a765c440b58ba030dea52f0394d735e995c1c0afd1476f6839a38fa2d640c215"
+    },
+    "fixtures/http/signal/run-final.json": {
+      "operation": "signal",
+      "status": 409,
+      "sha256": "2884e9025087b8e621c8208a2f09ca38025c8122491f389ade28a7f3807bca0d"
+    },
+    "fixtures/http/signal/with-run.json": {
+      "operation": "signal",
+      "status": 400,
+      "sha256": "1a4763999f4ac41b981b06e7715d4ae375ca1ff3d07e47bd9e6df83e072eed34"
+    },
+    "fixtures/http/start/content-type.json": {
+      "operation": "start",
+      "status": 400,
+      "sha256": "568922b54d14130046618ffb436cd72e051c1d9bf2a885bbf176df0b876b83c1"
+    },
+    "fixtures/http/start/created.json": {
+      "operation": "start",
+      "status": 200,
+      "sha256": "0de73f67d4a78b2732504d21d1c4fa1c2b3e1473152a97eeaad641f9e40ba95a"
+    },
+    "fixtures/http/start/denied-by-settings.json": {
+      "operation": "start",
+      "status": 500,
+      "sha256": "89a4aea9c956536bb7449ee05809f18eb9e4a1464b41ef0418edf36225e80b5f"
+    },
+    "fixtures/http/start/host-controller.json": {
+      "operation": "start",
+      "status": 422,
+      "sha256": "f0ed3cf7d561f29e47970ea3e56ccfab859aebae7a2ef4bc20c2c895f6d16732"
+    },
+    "fixtures/http/start/invalid-config.json": {
+      "operation": "start",
+      "status": 400,
+      "sha256": "f4eda340579adbdf65e7355f94834557e0f7b713eeb759fc376bd669e0dd88ea"
+    },
+    "fixtures/http/start/invalid-token.json": {
+      "operation": "start",
+      "status": 401,
+      "sha256": "3dae5f9f50a40615af692218e067e8fc48ecf10b2683c97a042ac06c39919f38"
+    },
+    "fixtures/http/start/missing-token.json": {
+      "operation": "start",
+      "status": 401,
+      "sha256": "f6fd65939f4c6ea6a5a18b7422b7ab06e22e2ee7d9f720268e978f529f6872cd"
+    },
+    "fixtures/http/start/remote-worker-not-announced.json": {
+      "operation": "start",
+      "status": 422,
+      "sha256": "58d2b43fe547fcb3ab3774c6295a3615bd1da0e0254bd0f8fe971df1ddd87440"
+    },
+    "fixtures/http/start/remote-worker.json": {
+      "operation": "start",
+      "status": 200,
+      "sha256": "1e69af2919594a49090877b2c64f8f117cb73b6be67032dd36d1ba821bbd03d1"
+    },
+    "fixtures/http/start/run-exists.json": {
+      "operation": "start",
+      "status": 409,
+      "sha256": "1eef45d63bb6f76e3e47a0bd2868bfb9cbc2d846f2fa45bcec272a5aa35a93d3"
+    },
+    "fixtures/http/start/too-large.json": {
+      "operation": "start",
+      "status": 400,
+      "sha256": "015d6703c67495cca5731442b6d737a80341d74d5e53ae81aa1f9a88c55412dd"
+    },
+    "fixtures/http/start/too-many-requests.json": {
+      "operation": "start",
+      "status": 500,
+      "sha256": "1997a284d576d165fb839f3eacb6f1f8af5d74888d0300b7724dc04f983a1a51"
+    },
+    "fixtures/http/stream/cancelled.json": {
+      "operation": "stream",
+      "status": 409,
+      "sha256": "cedf168e5d258f4e5affcaec2d72104f03694d656e79d02883e633afe90adc6b"
+    },
+    "fixtures/http/stream/decide-lease.json": {
+      "operation": "stream",
+      "status": 400,
+      "sha256": "4a89322d07b7aa10e826c869959783f30fba95eb4864990a6ca3b4805654ba21"
+    },
+    "fixtures/http/stream/delta.json": {
+      "operation": "stream",
+      "status": 200,
+      "sha256": "e014f1cdbae33895378cdd87443b1b6bb2b81129f0ac187ad6504b35aa579638"
+    },
+    "fixtures/http/subscribe/busy.json": {
+      "operation": "subscribe",
+      "status": 200,
+      "sha256": "a48906e89400a07518e224eba73faa5003e49887ba35368092a659b05d119931"
+    },
+    "fixtures/http/subscribe/not-found.json": {
+      "operation": "subscribe",
+      "status": 404,
+      "sha256": "41d4b2c86b9821eb5cf0768ffb0327d357d6b2a2883d1381187f21f4e688b6e6"
+    },
+    "fixtures/http/subscribe/reconnect.json": {
+      "operation": "subscribe",
+      "status": 200,
+      "sha256": "57258c3ce6a930be1d37ceb34e5a8b74dfc85483cc9c85ab7bb19393a5fdc3f3"
+    },
+    "fixtures/http/subscribe/stream.json": {
+      "operation": "subscribe",
+      "status": 200,
+      "sha256": "54f28bd97dd32e6aae7894147711225a54b8e41467f64be6b851144cf5db5e81"
+    },
+    "fixtures/http/subscribe/with-limit.json": {
+      "operation": "subscribe",
+      "status": 400,
+      "sha256": "9bb206d603a2550057ea2665640d7e4b8bbe8335316f335aae64b49819cdfc7b"
+    },
+    "fixtures/http/unrouted/unknown-path.json": {
+      "operation": null,
+      "status": 400,
+      "sha256": "223782f8127a6696433f64656d5cacb9b57dd2f5de877272fe8f7c576accbcb3"
+    },
+    "fixtures/http/unrouted/version-2-without-token.json": {
+      "operation": null,
+      "status": 401,
+      "sha256": "514df76d09e27edd9e0b81544b850548b4bbaf9ae5549375d4c12864cd03b1e3"
+    },
+    "fixtures/http/unrouted/version-2.json": {
+      "operation": null,
+      "status": 400,
+      "sha256": "a51796c68b4ca430471fd2e8bcc1c1b4d65def18a34d1af7dcbe02ec6943227a"
+    },
+    "fixtures/http/unrouted/wrong-method.json": {
+      "operation": null,
+      "status": 400,
+      "sha256": "20635cc2fd933848291a7615214a071583f21dc483f55032367fc66ed22b5097"
     }
   }
 }

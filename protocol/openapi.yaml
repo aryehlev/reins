@@ -1,0 +1,1176 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "Reins protocol, version 1: HTTP binding",
+    "version": "1.3",
+    "summary": "Host operations and remote-worker steps of the Reins protocol over HTTP.",
+    "description": "The HTTP binding of protocol/README.md, section 11, which is normative and authoritative where this document says less. Bodies are the JSON Schemas in schema/, referred to by relative $ref. Every request carries `Authorization: Bearer <token>` (section 11.2). Every response carries `Cache-Control: no-store`; a response with a body is `application/json`, except the event stream of `subscribe`. A request that matches no operation answers 400 with `unsupported_op`, or `unsupported_version` for another version prefix (section 11.3). The status of every error code is `x-reins-status` (section 11.1); a client branches on `error.code`, not on the status. An empty `POST` body means `{}`."
+  },
+  "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
+  "externalDocs": {
+    "description": "Reins protocol, version 1, section 11",
+    "url": "README.md#11-http-mapping-and-remote-workers"
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "host",
+      "description": "Host operations (section 11.4). The principal needs the host role."
+    },
+    {
+      "name": "worker",
+      "description": "Remote-worker steps (section 11.6). The principal must be allowed to serve the worker name in the path."
+    }
+  ],
+  "paths": {
+    "/v1/runs": {
+      "post": {
+        "operationId": "start",
+        "tags": [
+          "host"
+        ],
+        "summary": "Create a run (section 8.3).",
+        "description": "The body is the params of `start`. A configuration that names a controller or policy of kind `host` fails with `validation_failed` (`data.stage` `config`), because an HTTP host serves nothing (section 11.4). Worker entries of kind `remote` are allowed: the host capability `remote_workers` is in effect over HTTP. `denied` reports a configuration the runtime's settings do not allow.",
+        "x-reins-operation": "start",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/host.schema.json#/$defs/StartParams"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The run was created and is durable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/StartResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "conflict",
+          "validation_failed",
+          "isolation_unavailable",
+          "denied",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/events": {
+      "get": {
+        "operationId": "events",
+        "tags": [
+          "host"
+        ],
+        "summary": "Read durable events after a cursor (section 8.4), or subscribe to them (section 11.5).",
+        "description": "With `Accept: text/event-stream` this is `subscribe`: the response is an event stream, the cursor is `Last-Event-ID` when present and `after` otherwise, and `limit` and `wait_ms` are not allowed. Otherwise it is `events`, `after` is required, and `wait_ms` makes it a long poll whose cap is at least 30 000.",
+        "x-reins-operation": "events",
+        "x-reins-ops": [
+          "events",
+          "subscribe"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          },
+          {
+            "$ref": "#/components/parameters/after"
+          },
+          {
+            "$ref": "#/components/parameters/eventsLimit"
+          },
+          {
+            "$ref": "#/components/parameters/eventsWaitMs"
+          },
+          {
+            "$ref": "#/components/parameters/lastEventId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page of durable events (`events`), or the event stream (`subscribe`).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/EventsResult"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-reins-ops": [
+                  "subscribe"
+                ],
+                "x-reins-event-data": {
+                  "$ref": "schema/events.schema.json#/$defs/AnyEvent"
+                },
+                "description": "One SSE message per event: `id` is the `seq` of a durable event (absent for an ephemeral event), `event` is its type, `data` is the event object on one line. Comment lines are heartbeats, sent at least every 15 seconds. The stream ends after `run.completed`, `run.failed` or `run.cancelled`."
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/signal": {
+      "post": {
+        "operationId": "signal",
+        "tags": [
+          "host"
+        ],
+        "summary": "Supply a correction or a new constraint (section 8.6).",
+        "description": "The body is the params of `signal` without `run`. A repeated signal is accepted again as a new signal.",
+        "x-reins-operation": "signal",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/host.schema.json#/$defs/SignalBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The signal was accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/SignalResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_capability",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/requests/{request}/resolve": {
+      "post": {
+        "operationId": "resolve",
+        "tags": [
+          "host"
+        ],
+        "summary": "Satisfy exactly one pending request (section 8.7).",
+        "description": "The body is the params of `resolve` without `run` and `request`. The recorded identity is the authenticated principal; a different `identity` is refused with `unauthorized` (`data.reason` `identity_not_allowed`) unless the principal may act for others. `already_resolved` (409) means success.",
+        "x-reins-operation": "resolve",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          },
+          {
+            "$ref": "#/components/parameters/request"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/host.schema.json#/$defs/ResolveBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The response was recorded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/ResolveResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "request_not_pending",
+          "already_resolved",
+          "validation_failed",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/cancel": {
+      "post": {
+        "operationId": "cancel",
+        "tags": [
+          "host"
+        ],
+        "summary": "Stop a run and keep its partial result (section 8.8).",
+        "description": "The body is the params of `cancel` without `run`, or empty. `cancel` is idempotent.",
+        "x-reins-operation": "cancel",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/host.schema.json#/$defs/CancelBody"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The run is cancelled, or was already in a final state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/CancelResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/resume": {
+      "post": {
+        "operationId": "resume",
+        "tags": [
+          "host"
+        ],
+        "summary": "Recover a run from the store (section 8.9).",
+        "description": "The body is `{}` or empty. `resume` is idempotent.",
+        "x-reins-operation": "resume",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/common.schema.json#/$defs/Empty"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The run is active in this runtime process, or in a final state.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/ResumeResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/result": {
+      "get": {
+        "operationId": "result",
+        "tags": [
+          "host"
+        ],
+        "summary": "Read status, output, diffs, evidence, usage and error (section 8.10).",
+        "description": "With `wait_ms` this is a long poll that returns when the run leaves `running`; the cap is at least 30 000.",
+        "x-reins-operation": "result",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          },
+          {
+            "$ref": "#/components/parameters/resultWaitMs"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The result so far.",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/ResultResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "internal"
+        ]
+      }
+    },
+    "/v1/runs/{run}/artifacts/{ref}": {
+      "get": {
+        "operationId": "artifact",
+        "tags": [
+          "host"
+        ],
+        "summary": "Read part of an artifact (section 8.11).",
+        "description": "Byte ranges of an artifact the run produced. `invalid_message` when `offset` is beyond the end.",
+        "x-reins-operation": "artifact",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/run"
+          },
+          {
+            "$ref": "#/components/parameters/ref"
+          },
+          {
+            "$ref": "#/components/parameters/offset"
+          },
+          {
+            "$ref": "#/components/parameters/artifactLimit"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A chunk of the artifact.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/ArtifactResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "not_found",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/hello": {
+      "post": {
+        "operationId": "announce",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Announce what a remote worker provides (section 11.6).",
+        "description": "The body is what a worker's `hello` result contains, with `protocol` as a range. The response states the version of the path and the capabilities the runtime supports for workers. The announcement is in effect until the next one of the same name or until the runtime process stops.",
+        "x-reins-operation": "announce",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/adapter.schema.json#/$defs/WorkerAnnouncement"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The announcement is in effect.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/HostHelloResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_version",
+          "unauthorized",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/lease": {
+      "post": {
+        "operationId": "lease",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Lease the next request addressed to the worker name (section 11.6).",
+        "description": "A long poll. Without an announcement in effect it fails with `conflict` (`data.reason` `hello_required`). The body is `LeaseParams` or empty.",
+        "x-reins-operation": "lease",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/adapter.schema.json#/$defs/LeaseParams"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A request and the lease to answer it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/adapter.schema.json#/$defs/Lease"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "No request arrived before the wait was over, or a limit of the principal was reached (then with `Retry-After`).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "conflict",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/leases/{lease}/delta": {
+      "post": {
+        "operationId": "stream",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Send a stream item of a leased `invoke` (section 11.6).",
+        "description": "Accepted only while the lease is active. A delta does not renew the lease.",
+        "x-reins-operation": "stream",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          },
+          {
+            "$ref": "#/components/parameters/lease"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/adapter.schema.json#/$defs/InvokeDelta"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The stream item was taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/common.schema.json#/$defs/Empty"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/LeaseExpired"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/DeadlineExceeded"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_version",
+          "unauthorized",
+          "mismatched_reply",
+          "cancelled",
+          "lease_expired",
+          "deadline_exceeded",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/leases/{lease}/renew": {
+      "post": {
+        "operationId": "renew",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Extend a lease (section 11.6).",
+        "description": "The body is `{}` or empty. A renewal never extends the request's deadline; it is how a worker learns of a cancellation.",
+        "x-reins-operation": "renew",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          },
+          {
+            "$ref": "#/components/parameters/lease"
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/common.schema.json#/$defs/Empty"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The lease was extended.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/adapter.schema.json#/$defs/LeaseRenewal"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/LeaseExpired"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/DeadlineExceeded"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unauthorized",
+          "cancelled",
+          "lease_expired",
+          "deadline_exceeded",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/leases/{lease}/reply": {
+      "post": {
+        "operationId": "reply",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Answer the leased request (section 11.6).",
+        "description": "The body is the reply message: a decide reply, an invoke reply or an error reply, with the `id` of the leased request. A reply that fails the checks of a pipe fails the request as on a pipe and answers the lease. A second reply fails with `lease_expired` (`data.reason` `answered`).",
+        "x-reins-operation": "reply",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          },
+          {
+            "$ref": "#/components/parameters/lease"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "schema/controller.schema.json#/$defs/DecideReply"
+                  },
+                  {
+                    "$ref": "schema/adapter.schema.json#/$defs/InvokeReply"
+                  },
+                  {
+                    "$ref": "schema/common.schema.json#/$defs/ErrorReply"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The reply was taken and the lease is answered.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/common.schema.json#/$defs/Empty"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/LeaseExpired"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/DeadlineExceeded"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_version",
+          "unsupported_action",
+          "unsupported_capability",
+          "unauthorized",
+          "mismatched_reply",
+          "cancelled",
+          "lease_expired",
+          "deadline_exceeded",
+          "internal"
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "A token of a principal defined in the runtime's settings (section 11.2): RFC 6750 b64token syntax, 32 to 1024 characters, sent only in the Authorization header."
+      }
+    },
+    "parameters": {
+      "run": {
+        "name": "run",
+        "in": "path",
+        "required": true,
+        "description": "The run. Percent-encoded: every byte outside A-Z a-z 0-9 - . _ ~ as %XX (section 11.3).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/RunId"
+        }
+      },
+      "request": {
+        "name": "request",
+        "in": "path",
+        "required": true,
+        "description": "The pending request. Percent-encoded: every byte outside A-Z a-z 0-9 - . _ ~ as %XX (section 11.3).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/RequestId"
+        }
+      },
+      "ref": {
+        "name": "ref",
+        "in": "path",
+        "required": true,
+        "description": "The artifact. Percent-encoded: every byte outside A-Z a-z 0-9 - . _ ~ as %XX (section 11.3).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/ArtifactId"
+        }
+      },
+      "worker": {
+        "name": "worker",
+        "in": "path",
+        "required": true,
+        "description": "The remote worker name. Percent-encoded: every byte outside A-Z a-z 0-9 - . _ ~ as %XX (section 11.3).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/Name"
+        }
+      },
+      "lease": {
+        "name": "lease",
+        "in": "path",
+        "required": true,
+        "description": "The lease. Percent-encoded: every byte outside A-Z a-z 0-9 - . _ ~ as %XX (section 11.3).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/LeaseId"
+        }
+      },
+      "after": {
+        "name": "after",
+        "in": "query",
+        "required": false,
+        "description": "Cursor: events with a greater `seq`. Required for `events`; for `subscribe`, required unless `Last-Event-ID` is sent.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/EventsParams/properties/after"
+        }
+      },
+      "eventsLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of events. Absent means 100. Not with `subscribe`.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/EventsParams/properties/limit"
+        }
+      },
+      "eventsWaitMs": {
+        "name": "wait_ms",
+        "in": "query",
+        "required": false,
+        "description": "How long to wait for a first event. Absent means 0. Not with `subscribe`.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/EventsParams/properties/wait_ms"
+        }
+      },
+      "lastEventId": {
+        "name": "Last-Event-ID",
+        "in": "header",
+        "required": false,
+        "description": "With `subscribe`: the cursor, which takes precedence over `after`. The `seq` of the last durable event received.",
+        "schema": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,15})$"
+        }
+      },
+      "resultWaitMs": {
+        "name": "wait_ms",
+        "in": "query",
+        "required": false,
+        "description": "How long to wait for the run to leave `running`. Absent means 0.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/ResultParams/properties/wait_ms"
+        }
+      },
+      "offset": {
+        "name": "offset",
+        "in": "query",
+        "required": false,
+        "description": "First byte to return. Absent means 0.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/ArtifactParams/properties/offset"
+        }
+      },
+      "artifactLimit": {
+        "name": "limit",
+        "in": "query",
+        "required": false,
+        "description": "Maximum number of bytes. Absent means 65536.",
+        "schema": {
+          "$ref": "schema/host.schema.json#/$defs/ArtifactParams/properties/limit"
+        }
+      }
+    },
+    "headers": {
+      "RetryAfter": {
+        "description": "Seconds, at least 1, before the client may send this request again (sections 11.4, 11.6 and 11.7).",
+        "required": false,
+        "schema": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "WWWAuthenticate": {
+        "description": "`Bearer realm=\"reins\"`, with `error=\"invalid_token\"` or `error=\"insufficient_scope\"` as section 11.2 lists.",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^Bearer realm=\"reins\"(, error=\"(invalid_token|insufficient_scope)\")?$"
+        }
+      }
+    },
+    "responses": {
+      "BadRequest": {
+        "description": "The request is malformed, names another version or no operation, or a reply was refused as on a pipe.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "invalid_message",
+          "unsupported_version",
+          "unsupported_op",
+          "unsupported_action",
+          "unsupported_capability"
+        ]
+      },
+      "Unauthorized": {
+        "description": "The token is missing or invalid, or the principal may not do this (section 11.2).",
+        "headers": {
+          "WWW-Authenticate": {
+            "$ref": "#/components/headers/WWWAuthenticate"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "unauthorized"
+        ]
+      },
+      "NotFound": {
+        "description": "The run, request or artifact does not exist.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "not_found"
+        ]
+      },
+      "Conflict": {
+        "description": "The operation does not fit the current state. `already_resolved` means success.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "conflict",
+          "stale_revision",
+          "request_not_pending",
+          "already_resolved",
+          "mismatched_reply",
+          "cancelled"
+        ]
+      },
+      "LeaseExpired": {
+        "description": "The lease is no longer valid: `data.reason` is `unknown`, `answered` or `expired`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "lease_expired"
+        ]
+      },
+      "Unprocessable": {
+        "description": "Content failed a schema or a semantic check, or an isolation level is not available.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "validation_failed",
+          "isolation_unavailable"
+        ]
+      },
+      "Internal": {
+        "description": "Every other code of the registry. `internal` with `retryable` and `data.reason` `too_many_requests` comes with `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "$ref": "#/components/headers/RetryAfter"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "request_expired",
+          "request_invalidated",
+          "denied",
+          "budget_exceeded",
+          "verification_failed",
+          "tool_failed",
+          "model_failed",
+          "controller_failed",
+          "unknown_outcome",
+          "blocked",
+          "internal"
+        ]
+      },
+      "DeadlineExceeded": {
+        "description": "The request of the lease was closed by its deadline.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "schema/common.schema.json#/$defs/ErrorBody"
+            }
+          }
+        },
+        "x-reins-codes": [
+          "deadline_exceeded"
+        ]
+      }
+    }
+  },
+  "x-reins-status": {
+    "400": [
+      "invalid_message",
+      "unsupported_version",
+      "unsupported_op",
+      "unsupported_action",
+      "unsupported_capability"
+    ],
+    "401": [
+      "unauthorized"
+    ],
+    "404": [
+      "not_found"
+    ],
+    "409": [
+      "conflict",
+      "stale_revision",
+      "request_not_pending",
+      "already_resolved",
+      "mismatched_reply",
+      "cancelled"
+    ],
+    "410": [
+      "lease_expired"
+    ],
+    "422": [
+      "validation_failed",
+      "isolation_unavailable"
+    ],
+    "504": [
+      "deadline_exceeded"
+    ],
+    "500": [
+      "request_expired",
+      "request_invalidated",
+      "denied",
+      "budget_exceeded",
+      "verification_failed",
+      "tool_failed",
+      "model_failed",
+      "controller_failed",
+      "unknown_outcome",
+      "blocked",
+      "internal"
+    ]
+  }
+}

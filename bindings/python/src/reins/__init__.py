@@ -43,12 +43,13 @@ from .config import (
     host_policy,
     hosted,
     openai,
+    remote_worker,
     replay,
     served_model,
     served_policy,
     static_policy,
 )
-from .errors import CODES, Code, ConnectionClosed, Error, code_of
+from .errors import CODES, Code, ConnectionClosed, Error, TransportError, code_of
 from .events import EVENT_TYPES, Event, EventsPage, UnknownEvent
 from .script import (
     DEFAULT_JOURNAL_LIMIT,

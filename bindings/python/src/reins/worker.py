@@ -1,6 +1,7 @@
 """The worker SDK: serve controllers, tools and models from a worker process that the runtime starts (a
 ``workers`` entry of the run configuration) and talks to over standard input and output (protocol
-section 13)::
+section 13), or from a remote worker that leases its requests from a runtime's HTTP endpoint (section
+11.6, :func:`serve_http`)::
 
     import reins
     from reins import worker
@@ -22,20 +23,36 @@ worker cancels what is in flight and returns (see :func:`serve` for handlers tha
 
 Standard output carries protocol lines only: :func:`serve` moves file descriptor 1 to a private one and
 points 1 at standard error, so ``print`` and the output of subprocesses cannot corrupt the protocol.
+
+:func:`serve_http` runs the same handlers as a remote worker: it announces them to the endpoint, leases
+the requests addressed to the worker, streams deltas, renews each lease at half its time (a renewal that
+fails tells the worker the request was cancelled, which cancels the handler as a ``cancel`` notification
+does) and posts the reply. A run configuration names such a worker with ``{"kind": "remote"}``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import signal
 import sys
 from typing import Any, Callable, Mapping, Sequence
 
-from . import _peer
-from .aio import VERSION, served_capabilities
+from . import _http, _peer
+from .aio import _WORKER_NAME, VERSION, served_capabilities
 from .errors import Code, Error
+from .types import HelloResult
 
-__all__ = ["serve", "serve_async"]
+__all__ = ["serve", "serve_async", "serve_http", "serve_http_async", "URL_ENV", "TOKEN_FILE_ENV", "TOKEN_ENV", "WORKER_ENV"]
+
+#: The environment variable :func:`serve_http` reads the endpoint from when no url is given.
+URL_ENV = "REINS_URL"
+#: The environment variable that names a file holding the token, when no token is given.
+TOKEN_FILE_ENV = "REINS_TOKEN_FILE"
+#: The environment variable that holds the token, when neither a token nor a token file is given.
+TOKEN_ENV = "REINS_TOKEN"
+#: The environment variable that names the remote worker, when no worker is given.
+WORKER_ENV = "REINS_WORKER"
 
 PROTOCOL_VERSION = 1
 
@@ -158,3 +175,151 @@ def serve(
     loop.close()
     if protect_stdout:
         os.close(write_fd)
+
+
+def _http_settings(url: str | None, token: str | None, token_file: str | os.PathLike[str] | None,
+                   worker: str | None) -> tuple[str, str, str]:
+    url = url or os.environ.get(URL_ENV)
+    if not url:
+        raise ValueError(f"serve_http needs the endpoint: url= or ${URL_ENV}")
+    if token is None:
+        path = token_file if token_file is not None else os.environ.get(TOKEN_FILE_ENV)
+        if path:
+            with open(path, encoding="utf-8") as handle:
+                token = handle.read().strip()
+        else:
+            token = os.environ.get(TOKEN_ENV)
+    if not token:
+        raise ValueError(f"serve_http needs a token: token=, token_file=, ${TOKEN_FILE_ENV} or ${TOKEN_ENV}")
+    worker = worker or os.environ.get(WORKER_ENV)
+    if not worker or not _WORKER_NAME.fullmatch(worker):
+        raise ValueError(f"serve_http needs the remote worker's name (worker= or ${WORKER_ENV}); {worker!r} is not a name")
+    return url, token, worker
+
+
+async def serve_http_async(
+    url: str | None = None,
+    *,
+    token: str | None = None,
+    token_file: str | os.PathLike[str] | None = None,
+    worker: str | None = None,
+    controllers: Mapping[str, Any] | None = None,
+    tools: Any = None,
+    models: Mapping[str, Any] | None = None,
+    name: str = "reins-python-worker",
+    version: str = VERSION,
+    capabilities: Sequence[str] | None = None,
+    leases: int = 16,
+    request_timeout: float = 120.0,
+    ssl_context: Any = None,
+    log: Callable[[str], None] | None = None,
+    ready: Callable[[HelloResult], None] | None = None,
+    stop: asyncio.Event | None = None,
+    grace: float = 5.0,
+) -> bool:
+    """Serve controllers, tools and models as the remote worker ``worker`` of the runtime's HTTP endpoint
+    ``url`` (protocol section 11.6) until ``stop`` is set (or the task is cancelled).
+
+    The endpoint, token and worker name come from the arguments, else from ``$REINS_URL``, the file named by
+    ``token_file`` or ``$REINS_TOKEN_FILE`` (or ``$REINS_TOKEN``) and ``$REINS_WORKER``. The token's
+    principal must be allowed to serve the worker (the runtime's ``http.principals.<p>.workers``); the token
+    is never logged. The worker is announced before anything is leased (``ready`` then gets the runtime's
+    answer); an announcement that fails raises. Afterwards a failing endpoint is retried, the announcement is
+    repeated when the runtime asks for it (a restart), and at most ``leases`` requests are handled at once.
+
+    Returns whether every handler stopped within ``grace`` seconds of the stop, as :func:`serve_async`
+    does. Policies cannot be served: a remote worker cannot provide them.
+    """
+    url, token, worker = _http_settings(url, token, token_file, worker)
+    handlers = _peer.Handlers.build(controllers, tools, models, None)
+    if capabilities is None:
+        capabilities = served_capabilities(controllers)
+    if log is None:
+
+        def log(text: str) -> None:
+            print(f"{name}: {text}", file=sys.stderr, flush=True)
+
+    if leases < 1:
+        raise ValueError("leases must be at least 1")
+    endpoint = _http.Endpoint(url, token, request_timeout=request_timeout, ssl_context=ssl_context)
+    leaser = _http.Leaser(
+        endpoint,
+        handlers,
+        worker=worker,
+        announcement=_http.announcement(handlers, name=name, version=version, capabilities=list(capabilities)),
+        log=log,
+        leases=leases,
+    )
+    try:
+        answer = await leaser.announce()
+        if ready is not None:
+            ready(HelloResult.from_json(answer))
+        leaser.start()
+        await (stop or asyncio.Event()).wait()
+    finally:
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        returned = await leaser.stop(grace)
+        endpoint.close()
+        stopped = await _peer.threads_stopped(grace - (loop.time() - began))
+    if not returned:
+        log("reins: a handler did not return within the grace after the stop; its reply is not sent")
+    return returned and stopped
+
+
+def serve_http(
+    url: str | None = None,
+    *,
+    token: str | None = None,
+    token_file: str | os.PathLike[str] | None = None,
+    worker: str | None = None,
+    controllers: Mapping[str, Any] | None = None,
+    tools: Any = None,
+    models: Mapping[str, Any] | None = None,
+    name: str = "reins-python-worker",
+    version: str = VERSION,
+    capabilities: Sequence[str] | None = None,
+    leases: int = 16,
+    ssl_context: Any = None,
+    ready: Callable[[HelloResult], None] | None = None,
+    grace: float = 5.0,
+) -> None:
+    """:func:`serve_http_async` on an event loop of its own, until SIGTERM or SIGINT. A handler that is still
+    running ``grace`` seconds after the signal makes the process exit at once with status 0, as for
+    :func:`serve`."""
+    loop = asyncio.new_event_loop()
+    stop = asyncio.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(signum, stop.set)
+        except (NotImplementedError, RuntimeError):  # pragma: no cover - platforms without signal handlers
+            pass
+    try:
+        finished = loop.run_until_complete(
+            serve_http_async(
+                url,
+                token=token,
+                token_file=token_file,
+                worker=worker,
+                controllers=controllers,
+                tools=tools,
+                models=models,
+                name=name,
+                version=version,
+                capabilities=capabilities,
+                leases=leases,
+                ssl_context=ssl_context,
+                ready=ready,
+                stop=stop,
+                grace=grace,
+            )
+        )
+    except BaseException:
+        loop.close()
+        raise
+    if not finished:
+        sys.stderr.flush()
+        os._exit(0)
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    loop.run_until_complete(loop.shutdown_default_executor())
+    loop.close()

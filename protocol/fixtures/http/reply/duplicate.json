@@ -1,0 +1,37 @@
+{
+  "operation": "reply",
+  "description": "The same reply sent again after a lost response: the request is closed and nothing changes.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "value": {
+        "failures": 0,
+        "passed": 240
+      }
+    }
+  },
+  "response": {
+    "status": 410,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "lease_expired",
+        "message": "the lease was already answered",
+        "data": {
+          "reason": "answered",
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

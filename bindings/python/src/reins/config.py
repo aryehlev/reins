@@ -26,6 +26,7 @@ __all__ = [
     "env_from",
     "WorkerProvides",
     "Worker",
+    "remote_worker",
     "PolicyRule",
     "PolicyConfig",
     "static_policy",
@@ -133,14 +134,23 @@ class WorkerProvides(Record):
 
 @dataclass
 class Worker(Record):
-    """A worker process the runtime starts (section 9). ``env`` maps each variable to a literal string or
-    to :func:`env_from` ``(NAME)``; nothing else of the runtime's environment reaches the worker."""
+    """A worker of the run (section 9): a process the runtime starts from ``command`` (kind ``process``, the
+    default), or with ``kind="remote"`` a remote worker that announces itself to the runtime's HTTP endpoint
+    under this entry's name and leases its requests (section 11.6; :func:`remote_worker`). ``env`` maps
+    each variable of a process to a literal string or to :func:`env_from` ``(NAME)``; nothing else of the
+    runtime's environment reaches the worker."""
 
-    command: list[str]
+    command: list[str] | None = None
     handshake: bool | None = None
     env: dict[str, Any] | None = None
     provides: WorkerProvides | None = None
+    kind: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+def remote_worker() -> Worker:
+    """The ``workers`` entry of a remote worker: ``{"kind": "remote"}`` (section 11.6)."""
+    return Worker(kind="remote")
 
 
 @dataclass

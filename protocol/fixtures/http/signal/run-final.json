@@ -1,0 +1,33 @@
+{
+  "operation": "signal",
+  "description": "A run in a final state takes no signal.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/run_42/signal",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "input": "Also update the changelog."
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "run run_42 is completed",
+        "data": {
+          "reason": "run_final",
+          "run": "run_42",
+          "status": "completed"
+        }
+      }
+    }
+  }
+}

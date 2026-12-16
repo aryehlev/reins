@@ -1,0 +1,26 @@
+{
+  "operation": null,
+  "description": "Authentication comes before the version: nothing is revealed without a token.",
+  "request": {
+    "method": "GET",
+    "target": "/v2/runs/run_42/result",
+    "headers": {}
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "www-authenticate": "Bearer realm=\"reins\""
+    },
+    "body": {
+      "error": {
+        "code": "unauthorized",
+        "message": "the request carries no bearer token",
+        "data": {
+          "reason": "token_missing"
+        }
+      }
+    }
+  }
+}

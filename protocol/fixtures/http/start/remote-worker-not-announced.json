@@ -1,0 +1,70 @@
+{
+  "operation": "start",
+  "description": "A remote worker must have announced when a run that names it is started.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "run": "run_43",
+      "task": {
+        "input": {
+          "task": "Find out why the nightly build fails."
+        }
+      },
+      "config": {
+        "version": 1,
+        "controller": {
+          "kind": "worker",
+          "name": "triage",
+          "worker": "ci-runner"
+        },
+        "models": {
+          "coder": {
+            "provider": "scripted"
+          }
+        },
+        "tools": [
+          "ci.run"
+        ],
+        "workers": {
+          "ci-runner": {
+            "kind": "remote"
+          }
+        },
+        "policy": {
+          "default": "deny",
+          "rules": [
+            {
+              "tool": "ci.run",
+              "decision": "allow"
+            }
+          ]
+        },
+        "grants": [
+          "exec"
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 422,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "validation_failed",
+        "message": "no announcement of the remote worker ci-runner is in effect",
+        "data": {
+          "stage": "config",
+          "path": "/config/workers/ci-runner"
+        }
+      }
+    }
+  }
+}

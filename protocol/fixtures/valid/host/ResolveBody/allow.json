@@ -1,0 +1,6 @@
+{
+  "response": {
+    "decision": "allow",
+    "reason": "The patch touches tests only."
+  }
+}

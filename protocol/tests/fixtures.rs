@@ -520,10 +520,11 @@ fn typed_enumerations_match_the_schemas() {
         ActionType, AdapterKind, ApprovalDecision, ArtifactKind, ChangeKind, EffectClass,
         IsolationLevel, PolicyDecisionKind, RunStatus, TerminalStatus,
     };
-    use reins_protocol::config::ControllerKind;
+    use reins_protocol::config::{ControllerKind, WorkerKind};
     use reins_protocol::events::{ActiveStatus, BudgetLimit, Event, ReconcileOutcome};
     use reins_protocol::host::{ArtifactEncoding, HostRequest};
     use reins_protocol::model::{Role, StopReason};
+    use reins_protocol::HostCapability;
 
     fn names<T: ToString>(values: &[T]) -> Value {
         Value::Array(
@@ -594,6 +595,24 @@ fn typed_enumerations_match_the_schemas() {
         &names(ControllerKind::ALL),
         schema(SchemaFile::Config, "/$defs/Controller/properties/kind/enum")
     );
+    assert_eq!(
+        &names(WorkerKind::ALL),
+        schema(SchemaFile::Config, "/$defs/Worker/properties/kind/enum")
+    );
+    // The host capabilities are named in the description of a capability name, after the
+    // capabilities of the decide contract.
+    let described = schema(common, "/$defs/CapabilityName/description")
+        .as_str()
+        .unwrap();
+    for capability in reins_protocol::Capability::ALL {
+        assert!(described.contains(capability.as_str()), "{capability}");
+    }
+    for capability in HostCapability::ALL {
+        assert!(
+            described.contains(&format!("host capability {capability}")),
+            "{capability}"
+        );
+    }
     assert_eq!(
         &names(Role::ALL),
         schema(SchemaFile::Model, "/$defs/Message/properties/role/enum")

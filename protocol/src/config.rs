@@ -183,29 +183,126 @@ impl<'de> Deserialize<'de> for EnvValue {
     }
 }
 
-/// A worker process to launch for the run.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+string_enum! {
+    /// How a worker of the configuration is reached (section 9).
+    WorkerKind, kind = "worker kind" {
+        /// A process the runtime starts and supervises.
+        Process = "process",
+        /// A remote worker that connects to the runtime over HTTP and leases requests (section
+        /// 11.6). It requires the host capability `remote_workers`.
+        Remote = "remote",
+    }
+}
+
+/// A worker of the run: a process to launch, or a remote worker that leases requests.
+///
+/// A remote entry is `{"kind":"remote"}` and nothing else: its key in `workers` is the remote
+/// worker name, and what it provides comes from its announcement (section 11.6). For a remote
+/// entry `command` is empty and the other members are `None`; deserializing refuses a remote
+/// entry with any other member, and a process entry without `command`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Worker {
-    /// Program and arguments. No shell is involved.
+    /// `process` or `remote`. Absent means `process`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WorkerKind>,
+    /// Program and arguments. No shell is involved. Empty for a remote worker.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// Absent means true. With false the runtime sends no `hello` and uses only the base
     /// capabilities (section 3.4).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub handshake: Option<bool>,
     /// Variables added to the environment of the worker. Beyond these and the fixed baseline the
     /// specification lists, nothing is inherited from the runtime.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub env: Option<BTreeMap<EnvName, EnvValue>>,
     /// What the worker serves. Required when `handshake` is false, forbidden otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provides: Option<WorkerProvides>,
 }
 
 impl Worker {
+    /// A process worker that runs `command`, with a handshake and no added environment.
+    pub fn process(command: Vec<String>) -> Self {
+        Self {
+            kind: None,
+            command,
+            handshake: None,
+            env: None,
+            provides: None,
+        }
+    }
+
+    /// The remote worker entry `{"kind":"remote"}`.
+    pub fn remote() -> Self {
+        Self {
+            kind: Some(WorkerKind::Remote),
+            command: Vec::new(),
+            handshake: None,
+            env: None,
+            provides: None,
+        }
+    }
+
+    /// How the worker is reached, with the default applied.
+    pub fn kind(&self) -> WorkerKind {
+        self.kind.unwrap_or(WorkerKind::Process)
+    }
+
+    /// Whether this is a remote worker (section 11.6).
+    pub fn is_remote(&self) -> bool {
+        self.kind() == WorkerKind::Remote
+    }
+
     /// Whether the runtime sends `hello` to the worker, with the default applied.
     pub fn handshake(&self) -> bool {
         self.handshake.unwrap_or(true)
+    }
+}
+
+/// The members of a worker entry as they are read, before the rules that relate them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerMembers {
+    #[serde(default)]
+    kind: Option<WorkerKind>,
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    handshake: Option<bool>,
+    #[serde(default)]
+    env: Option<BTreeMap<EnvName, EnvValue>>,
+    #[serde(default)]
+    provides: Option<WorkerProvides>,
+}
+
+impl<'de> Deserialize<'de> for Worker {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let members = WorkerMembers::deserialize(deserializer)?;
+        if members.kind == Some(WorkerKind::Remote) {
+            let others = [
+                ("command", members.command.is_some()),
+                ("handshake", members.handshake.is_some()),
+                ("env", members.env.is_some()),
+                ("provides", members.provides.is_some()),
+            ];
+            if let Some((member, _)) = others.iter().find(|(_, present)| *present) {
+                return Err(de::Error::custom(format_args!(
+                    "a remote worker has no member besides `kind`, but `{member}` is present"
+                )));
+            }
+            return Ok(Worker::remote());
+        }
+        let command = members
+            .command
+            .ok_or_else(|| de::Error::missing_field("command"))?;
+        Ok(Worker {
+            kind: members.kind,
+            command,
+            handshake: members.handshake,
+            env: members.env,
+            provides: members.provides,
+        })
     }
 }
 
@@ -520,6 +617,50 @@ mod tests {
             json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}, "extra": 1})
         )
         .is_err());
+    }
+
+    #[test]
+    fn workers_are_processes_or_remote() {
+        let remote: Worker = serde_json::from_value(json!({"kind": "remote"})).unwrap();
+        assert_eq!(remote, Worker::remote());
+        assert!(remote.is_remote());
+        assert!(remote.command.is_empty());
+        assert_eq!(
+            serde_json::to_value(&remote).unwrap(),
+            json!({"kind": "remote"})
+        );
+
+        let process: Worker =
+            serde_json::from_value(json!({"command": ["python3", "worker.py"]})).unwrap();
+        assert_eq!(process.kind(), WorkerKind::Process);
+        assert_eq!(
+            process,
+            Worker::process(vec!["python3".into(), "worker.py".into()])
+        );
+        let explicit: Worker =
+            serde_json::from_value(json!({"kind": "process", "command": ["w"]})).unwrap();
+        assert_eq!(explicit.kind, Some(WorkerKind::Process));
+        assert!(!explicit.is_remote());
+        assert_eq!(
+            serde_json::to_value(&explicit).unwrap(),
+            json!({"kind": "process", "command": ["w"]})
+        );
+
+        for bad in [
+            json!({"kind": "remote", "command": ["w"]}),
+            json!({"kind": "remote", "env": {}}),
+            json!({"kind": "remote", "handshake": true}),
+            json!({"kind": "remote", "provides": {}}),
+            json!({"kind": "process"}),
+            json!({}),
+            json!({"kind": "container", "command": ["w"]}),
+            json!({"kind": "remote", "url": "https://example.invalid"}),
+        ] {
+            assert!(
+                serde_json::from_value::<Worker>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

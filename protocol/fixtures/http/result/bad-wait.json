@@ -1,0 +1,27 @@
+{
+  "operation": "result",
+  "description": "wait_ms is a decimal integer.",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_42/result?wait_ms=30s",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "wait_ms must be a non-negative decimal integer",
+        "data": {
+          "path": "/wait_ms"
+        }
+      }
+    }
+  }
+}
