@@ -290,24 +290,25 @@ the conformance suite) before it got an `include` list; with it, 7. Re-measured 
 binding, remote workers and `path_args` landed after the first measurement; `reins-runtime` again after the
 hardening of step 7, which added `tests/http_hardening.rs` and `tests/lease_hardening.rs`), and once more after
 the review of step 7 (`reins-runtime` added `tests/mixed_mode.rs`; the sources of `reins-protocol`,
-`reins-sqlite` and the facade grew):
+`reins-sqlite` and the facade grew), and last after the licence was added: each crate packs `LICENSE`, one
+file more than before:
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
-| `reins-protocol` | 30 | 841.6 KiB (198.3 KiB) |
-| `reins-core` | 51 | 945.9 KiB (214.7 KiB) |
-| `reins-models` | 22 | 396.7 KiB (97.3 KiB) |
-| `reins-tools` | 29 | 563.1 KiB (136.9 KiB) |
-| `reins-sqlite` | 12 | 207.4 KiB (55.3 KiB) |
-| `reins-mcp` | 20 | 304.3 KiB (78.0 KiB) |
-| `reins-coding` | 35 | 606.4 KiB (147.4 KiB) |
-| `reins-runtime` | 57 | 1.2 MiB (292.9 KiB) |
-| `reins` | 7 | 110.5 KiB (35.1 KiB) |
+| `reins-protocol` | 31 | 852.7 KiB (201.8 KiB) |
+| `reins-core` | 52 | 956.9 KiB (218.4 KiB) |
+| `reins-models` | 23 | 407.8 KiB (100.9 KiB) |
+| `reins-tools` | 30 | 574.2 KiB (140.5 KiB) |
+| `reins-sqlite` | 13 | 218.5 KiB (59.0 KiB) |
+| `reins-mcp` | 21 | 315.4 KiB (81.6 KiB) |
+| `reins-coding` | 36 | 617.5 KiB (151.1 KiB) |
+| `reins-runtime` | 58 | 1.2 MiB (296.6 KiB) |
+| `reins` | 8 | 122.2 KiB (39.2 KiB) |
 
 **`cargo package --workspace --allow-dirty`** (with `CARGO_TARGET_DIR` in a scratch directory): every crate
 packaged and verified, the crates that depend on unpublished members against a local overlay registry that
 cargo builds from the packages themselves; it ended with `Verifying reins-runtime v0.1.0` and `Finished`
-after 3 min 28 s (3 min 11 s at the first measurement; 3 min 14 s after the hardening of step 7; 3 min 6 s
+after 3 min 28 s (2 min 55 s with the licence, on a fresh target directory; 3 min 11 s at the first measurement; 3 min 14 s after the hardening of step 7; 3 min 6 s
 after its review). It also
 packages and verifies `reins-bench`, which has `publish = false` and is never published. Until the hardening of
 step 7, that package held whatever lay in `bench/` and git did not track (`__pycache__`, the Go bench binary
@@ -315,7 +316,8 @@ and the outputs of `bench/out`, 10 MiB of it); `bench/Cargo.toml` now has `inclu
 "/src/**/*.rs"]`, and its package holds 9 files, which `bench/test_bench.py` checks with `cargo package
 --list`. The only warnings: `ignoring test 'fixtures'`, `ignoring test
 'http'` and `ignoring test 'plan_examples'` of `reins-protocol`, whose tests read the fixtures that the package
-leaves out on purpose.
+leaves out on purpose, and `ignoring test 'licence'` of the facade, whose test compares the copies of `LICENSE`
+in the repository.
 
 *Pitfall:* cargo extracts the overlay packages under `~/.cargo/registry/src/-<hash>/` and compiles them into the
 target directory as registry crates, which it never rebuilds for the same version. A dry run after the code
@@ -351,17 +353,17 @@ step 7 and after its hardening, with `build` 1.6.1 in a scratch virtual environm
 setuptools warned that `project.license` as a TOML table is deprecated and unsupported from 2027-02-18; the
 license is now the SPDX string and the build requires setuptools 77 or later. Contents:
 
-* wheel (135.9 kB after the review of step 7, 134.7 kB after its hardening and 133.8 kB at its end, 31 files;
+* wheel (140.0 kB and 32 files with the licence; 135.9 kB after the review of step 7, 134.7 kB after its hardening and 133.8 kB at its end, 31 files;
   113.7 kB at the first measurement): the 19 modules of `reins` (18 before `reins/_http.py`), `reins/py.typed`, the 7 schemas
   in `reins/schema/` and the `dist-info` files (`License-Expression: Apache-2.0`, `licenses/LICENSE`, the project URLs and classifiers). No tests, no
   caches.
-* sdist (151.1 kB and 37 files after the review of step 7, 148.7 kB after its hardening; 211.9 kB and 50 files at the end of step 7,
+* sdist (155.2 kB and 38 files with the licence, which it holds as `LICENSE` at its top; 151.1 kB and 37 files after the review of step 7, 148.7 kB after its hardening; 211.9 kB and 50 files at the end of step 7,
   177.2 kB at the first measurement): `pyproject.toml`, `README.md`, `MANIFEST.in`, `PKG-INFO`, `setup.cfg`,
   `src/` with the same modules, `py.typed` and schemas, and `src/reins.egg-info/`. Until the hardening of step
   7 it also held the `tests/test_*.py` modules, which setuptools adds to every sdist by default, without the
   helpers and workers they import, so they did not run from the sdist. `bindings/python/MANIFEST.in` now has
   `prune tests`, and `tests/test_package.py` builds both packages from a copy with compiled caches planted in
-  it and checks that they hold the package and its metadata only (it needs `build` and setuptools 77 or later
+  it and checks that they hold the package, its metadata and the licence only (it needs `build` and setuptools 77 or later
   in the environment that runs it, and skips otherwise).
 * `twine check --strict`: `PASSED` for both (again after the review and the hardening of step 7, when the wheel installed into
   a fresh Python 3.12 environment and `reins.aio.connect_http` and `reins.worker.serve_http` imported; and at
@@ -373,9 +375,9 @@ license is now the SPDX string and the build requires setuptools 77 or later. Co
   schemas are package resources of the installed wheel.
 
 **npm** (`npm pack --dry-run` in `bindings/typescript`): `prepack` ran `npm run build`, then
-`package: reins@0.1.0`, `package size: 141.6 kB`, `unpacked size: 611.5 kB`, `total files: 40` after the
-review of step 7 (140.4 kB and 607.9 kB after its hardening; 139.6 kB, 605.0 kB and 40 files at the end of step 7; 115.4 kB, 507.2 kB and 38 files at
-the first measurement): `README.md`, `package.json` and 38 files
+`package: reins@0.1.0`, `package size: 145.5 kB`, `unpacked size: 622.8 kB`, `total files: 41` with the
+licence (141.6 kB, 611.5 kB and 40 files after the review of step 7; 140.4 kB and 607.9 kB after its hardening; 139.6 kB, 605.0 kB and 40 files at the end of step 7; 115.4 kB, 507.2 kB and 38 files at
+the first measurement): `README.md`, `LICENSE`, `package.json` and 38 files
 under `dist/`, one `.js` and one `.d.ts` for each of the 19 sources in `src/` (18 before `src/http.ts`), and
 nothing else. At the end of step 7 the tarball (`npm pack --ignore-scripts`) installed offline into an empty
 scratch project, and `reins` (with `Client.connectHTTP`), `reins/worker` (with `serve` and `serveHTTP`),
@@ -400,7 +402,7 @@ throw-away `url.<clone>.insteadOf` configuration, and an empty module ran
 github.com/aryehlev/reins/bindings/go v0.1.0`, resolved from `refs/tags/bindings/go/v0.1.0` with
 `"Subdir":"bindings/go"`. The module zip held 54 files, the 7 embedded schemas among them, and a program
 importing `reins`, `reins/coding` and `reins/tools` built and ran. After the hardening of step 7 the module
-directory holds 62 files that a tag would carry, also after its review (61 at the end of step 7; `git ls-files` with untracked files
+directory holds 63 files that a tag would carry with `LICENSE` (62 after the review of step 7; 61 at its end; `git ls-files` with untracked files
 that are not ignored; no nested module, no `vendor`), and `go mod tidy -diff` still printed nothing.
 
 ## 7. Package metadata
