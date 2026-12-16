@@ -1,0 +1,23 @@
+{
+  "operation": "cancel",
+  "description": "A run ID made only of dots is encoded completely (section 11.3), so that no URL library takes it for a dot segment.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/runs/%2E%2E/cancel",
+    "headers": {
+      "authorization": "Bearer example-host-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "run": "..",
+      "status": "cancelled",
+      "seq": 7
+    }
+  }
+}

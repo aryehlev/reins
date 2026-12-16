@@ -270,7 +270,8 @@ pub type MessageId = Id;
 pub type RunId = Id;
 /// Identifier of a pending approval or input request, unique within its run.
 pub type RequestId = Id;
-/// Identifier of one adapter invocation attempt: the `id` of the `invoke` request.
+/// Identifier of one adapter invocation attempt, unique within its run: the `id` of the `invoke`
+/// request, except on the host connection (section 8.12).
 pub type CallId = Id;
 /// Stable identifier of the effect of one accepted decision: the `id` of the `decide` request
 /// whose reply proposed the action.

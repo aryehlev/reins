@@ -60,7 +60,7 @@ async fn a_builtin_controller_and_a_replay_provider_need_nothing_from_the_host()
         )
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    assert_eq!(error["data"]["path"], "/models/coder/provider");
+    assert_eq!(error["data"]["path"], "/config/models/coder/provider");
     for host in [host, host_too] {
         host.close().await;
         host.assert_clean();

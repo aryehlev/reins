@@ -152,7 +152,13 @@ class NamedItem(Record):
 
 @dataclass
 class ToolSpec(Record):
-    """A tool specification (section 5.2). ``effects`` lists every side-effect class the tool can cause."""
+    """A tool specification (section 5.2). ``effects`` lists every side-effect class the tool can cause.
+
+    ``path_args`` (protocol 1.3) are JSON Pointers into the arguments, each to a string or a list of
+    strings holding a workspace-relative path the call touches: with them, policy rules with
+    ``paths`` match the tool's calls and its approval requests carry the paths. Without them the
+    runtime cannot tell which paths a call touches.
+    """
 
     name: str
     description: str = ""
@@ -161,6 +167,7 @@ class ToolSpec(Record):
     effects: list[str] = field(default_factory=list)
     idempotent: bool = False
     isolation: str | None = None
+    path_args: list[str] | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 

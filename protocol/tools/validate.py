@@ -33,7 +33,8 @@ What it checks, in order:
 11. openapi.yaml is one strict JSON text (the JSON syntax of YAML 1.2), declares OpenAPI 3.1.1,
     the 2020-12 dialect, a bearer security scheme and the current revision of VERSIONING.md, and
     is well formed: unique operationIds, declared tags, path parameters that match the template,
-    a description for every response, only application/json and text/event-stream bodies. Every
+    a description for every response, only application/json and text/event-stream bodies, Media
+    Type Objects with only schema, example, examples, encoding and x- extensions. Every
     `$ref` resolves: `#/components/...` within the document, `schema/<file>#/$defs/<Definition>`
     (or a member of one) against the schema files. Definitions it refers to count as referenced.
 12. Every operation of README.md sections 11.4 and 11.6 appears exactly once (`x-reins-ops`), with
@@ -107,6 +108,8 @@ OPENAPI_ID = ID_BASE[: -len("schema/")] + "openapi.yaml"  # so that `schema/<fil
 HTTP_METHODS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 JSON_MEDIA_TYPE = "application/json"
 SSE_MEDIA_TYPE = "text/event-stream"
+# The fixed fields of a Media Type Object of OpenAPI 3.1.1; any other member is an extension (x-...).
+MEDIA_TYPE_FIELDS = {"schema", "example", "examples", "encoding"}
 JSON_MEDIA = re.compile(r"application/json(\s*;\s*charset=utf-8)?", re.I)
 TOKEN_HEADER = re.compile(r"[Bb][Ee][Aa][Rr][Ee][Rr] ([A-Za-z0-9._~+/-]+=*)")  # RFC 6750 b64token, section 11.2
 MIN_TOKEN_CHARS, MAX_TOKEN_CHARS = 32, 1024
@@ -812,7 +815,10 @@ def decode_segment(segment: str):
 
 
 def encode_segment(value: str) -> str:
-    """The percent-encoding a client sends (section 11.3): every byte outside the unreserved set, as %XX."""
+    """The percent-encoding a client sends (section 11.3): every byte outside the unreserved set, as %XX, and
+    every dot of a value made only of dots (protocol 1.3)."""
+    if value and value.strip(".") == "":
+        return "%2E" * len(value)
     return "".join(char if char in UNRESERVED else "".join(f"%{byte:02X}" for byte in char.encode("utf-8")) for char in value)
 
 
@@ -1107,6 +1113,20 @@ def load_openapi(schemas: dict[str, dict], registry: Registry, problems: Problem
                 binding.registry.resolver(base_uri=OPENAPI_ID).lookup(node["$ref"])
             except (Unresolvable, NoSuchResource, Unretrievable) as exc:
                 problems.add(where, f"{pointer}/$ref does not resolve for a validator: {node['$ref']} ({exc.__class__.__name__})")
+
+    # Every Media Type Object (a member of a `content` map) has only the fields of OpenAPI 3.1.1 and
+    # extensions: a description belongs to the Response or Request Body Object around it.
+    for pointer, node in walk(document):
+        if re.search(r"/(schema|x-reins-event-data)(/|$)", pointer) or not isinstance(node.get("content"), dict):
+            continue
+        for media_type, media in node["content"].items():
+            where_media = f"{pointer}/content/{escape_token(media_type)}"
+            if not isinstance(media, dict):
+                problems.add(where, f"{where_media}: is not a Media Type Object")
+                continue
+            extra = sorted(member for member in media if member not in MEDIA_TYPE_FIELDS and not member.startswith("x-"))
+            if extra:
+                problems.add(where, f"{where_media}: a Media Type Object has only {sorted(MEDIA_TYPE_FIELDS)} and x- extensions, not {extra}")
 
     operation_ids: set[str] = set()
     paths = document.get("paths")

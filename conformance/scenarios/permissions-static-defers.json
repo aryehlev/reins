@@ -1,0 +1,86 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-static-defers",
+  "category": "permissions",
+  "title": "A static policy that defers writes outside a path to a person",
+  "description": "Rules decide by effect class and path: a write under docs/ is allowed at once, a patch to notes.txt is deferred with the rule's deadline. Nothing runs until resolve allows it; the approval request names the paths and base hashes it is bound to.",
+  "spec": ["10.4", "8.7", "7.8"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.write", "args": {"path": "docs/log.md", "content": "patched notes\n", "base_hash": null}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.write", "value": {"$type": "object"}}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}
+          },
+          {"expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "value": {"$type": "object"}}}, "action": {"type": "finish", "output": "patched"}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.write", "workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {
+          "default": "deny",
+          "rules": [
+            {"effect": "fs.write", "paths": ["docs/**"], "decision": "allow"},
+            {"effect": "fs.write", "decision": "defer", "deadline_ms": 600000}
+          ]
+        }
+      }
+    },
+    {
+      "op": "await",
+      "run": "edit",
+      "status": "awaiting_approval",
+      "expect": {
+        "pending": [
+          {
+            "kind": "approval",
+            "tool": "workspace.apply_patch",
+            "paths": ["notes.txt"],
+            "base_hashes": {"notes.txt": "sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"},
+            "expires_at": {"$type": "string"}
+          }
+        ]
+      },
+      "save": {"request": "/pending/0/id"}
+    },
+    {"op": "files", "note": "The allowed write ran; the deferred patch has not.", "expect": {"repo/docs/log.md": "patched notes\n", "repo/notes.txt": "old\n"}},
+    {"op": "resolve", "run": "edit", "request": {"$var": "request"}, "response": {"decision": "allow"}},
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "patched"}},
+    {"op": "files", "expect": {"repo/docs/log.md": "patched notes\n", "repo/notes.txt": "new\n"}},
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": [
+        "run.started",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "policy.decided", "approval.requested", "run.status", "approval.resolved", "run.status", "tool.started", "tool.completed",
+        "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {},
+          {}, {"tool": "workspace.write", "decision": "allow"}, {}, {},
+          {}, {"tool": "workspace.apply_patch", "decision": "defer", "request": {"$var": "request"}}, {"id": {"$var": "request"}, "paths": ["notes.txt"], "effects": ["fs.write"], "expires_at": {"$type": "string"}}, {}, {"decision": "allow"}, {}, {}, {},
+          {}, {}
+        ]
+      }
+    }
+  ]
+}

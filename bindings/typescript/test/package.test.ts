@@ -13,11 +13,16 @@ import { after, before, describe, test } from "node:test";
 import { packageDir } from "./paths.ts";
 
 const tsc = join(packageDir, "node_modules", "typescript", "bin", "tsc");
+const npm = process.platform === "win32" ? "npm.cmd" : "npm";
 const consumer = mkdtempSync(join(tmpdir(), "reins-ts-consumer-"));
 
 describe("the built package", () => {
   before(() => {
-    execFileSync(process.execPath, [tsc, "-p", "tsconfig.build.json"], { cwd: packageDir, stdio: ["ignore", "pipe", "pipe"] });
+    // A file an earlier build left in dist/, for a source removed since: the package's own build (which
+    // prepack runs) must not let it ship.
+    mkdirSync(join(packageDir, "dist"), { recursive: true });
+    writeFileSync(join(packageDir, "dist", "removed-since-the-last-build.js"), "export {};\n");
+    execFileSync(npm, ["run", "--silent", "build"], { cwd: packageDir, stdio: ["ignore", "pipe", "pipe"] });
     mkdirSync(join(consumer, "node_modules", "@types"), { recursive: true });
     symlinkSync(packageDir, join(consumer, "node_modules", "reins"), "dir");
     symlinkSync(join(packageDir, "node_modules", "@types", "node"), join(consumer, "node_modules", "@types", "node"), "dir");
@@ -30,9 +35,12 @@ describe("the built package", () => {
       exports: Record<string, { types: string; default: string } | string>;
       dependencies?: unknown;
       files: string[];
+      license: string;
     };
     assert.equal(manifest.dependencies, undefined, "the package has no runtime dependencies");
-    assert.deepEqual(manifest.files, ["dist", "README.md"]);
+    assert.deepEqual(manifest.files, ["dist", "README.md", "LICENSE"]);
+    assert.equal(manifest.license, "Apache-2.0");
+    assert.ok(readFileSync(join(packageDir, "LICENSE"), "utf8").includes("Apache License"), "the package carries the licence text");
     for (const [path, target] of Object.entries(manifest.exports)) {
       if (typeof target === "string") continue;
       assert.ok(existsSync(join(packageDir, target.types)), `${path}: ${target.types}`);
@@ -47,6 +55,15 @@ describe("the built package", () => {
       files.filter((file) => !file.endsWith(".js") && !file.endsWith(".d.ts")),
       [],
     );
+    const sources = new Set(
+      walk(join(packageDir, "src"))
+        .filter((file) => file.endsWith(".ts"))
+        .map((file) => file.slice("src/".length, -".ts".length)),
+    );
+    for (const file of files) {
+      const module = file.slice("dist/".length).replace(/(\.d\.ts|\.js)$/, "");
+      assert.ok(sources.has(module), `${file} has no source in src/: a stale build output would be packed`);
+    }
     for (const file of files.filter((name) => name.endsWith(".js"))) {
       const text = readFileSync(join(packageDir, file), "utf8");
       assert.doesNotMatch(text, /from "\.{1,2}\/[^"]*\.ts"/, `${file} imports a .ts file`);
@@ -54,7 +71,6 @@ describe("the built package", () => {
   });
 
   test("npm pack holds dist, the README and package.json, and nothing else", () => {
-    const npm = process.platform === "win32" ? "npm.cmd" : "npm";
     const output = execFileSync(npm, ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: packageDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const files = (JSON.parse(output) as { files: { path: string }[] }[])[0]!.files.map((file) => file.path);
     for (const needed of ["README.md", "package.json", "dist/index.js", "dist/index.d.ts", "dist/worker.js", "dist/worker.d.ts", "dist/tools.js", "dist/coding.js"]) {

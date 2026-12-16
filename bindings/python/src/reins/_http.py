@@ -122,10 +122,68 @@ class _Answer:
         self.body = body
 
     def retry_after(self) -> float | None:
-        value = self.headers.get("retry-after", "").strip()
-        if not value.isdigit():
-            return None
-        return float(max(1, int(value)))
+        return _retry_after(self.headers)
+
+
+#: The shortest time between two renewals of a lease, in seconds: a runtime that answers with a tiny expires_in_ms
+#: does not make the worker renew in a tight loop.
+_MIN_RENEW_WAIT = 0.1
+#: The least time a renewal may take, in seconds; beyond it, a renewal is bounded by the lease's expiry rather
+#: than by the request timeout.
+_MIN_RENEW_TIMEOUT = 1.0
+
+#: The largest delay a Retry-After header or a retry field may set, as for the Go binding: 2^31 - 1 seconds or
+#: milliseconds. A larger value, or one that is not ASCII digits, is not one the protocol defines and is ignored.
+_MAX_DELAY = (1 << 31) - 1
+_DIGITS = re.compile(r"[0-9]{1,10}")
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """The Retry-After of an answer in seconds, at least one (section 11.7), or None."""
+    value = headers.get("retry-after", "").strip()
+    if not _DIGITS.fullmatch(value) or int(value) > _MAX_DELAY:
+        return None
+    return float(max(1, int(value)))
+
+
+def _retry_field(value: bytes) -> float | None:
+    """The delay of an event stream's ``retry:`` field in seconds (section 11.5), or None."""
+    text = value.decode("ascii", "replace")
+    if not _DIGITS.fullmatch(text) or int(text) > _MAX_DELAY:
+        return None
+    return int(text) / 1000
+
+
+class _Secret:
+    """Holds the token so that no repr, str or vars() of the objects that keep it shows it."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: str):
+        self.value = value
+
+    def __repr__(self) -> str:
+        return "<token>"
+
+    __str__ = __repr__
+
+    def __reduce__(self) -> Any:
+        raise TypeError("the token cannot be pickled")
+
+
+#: What stands for the client's token wherever a server put it into an error.
+REDACTED = "[token]"
+
+
+def _redact(value: Any, token: str) -> Any:
+    """value with the token replaced in every string and member name."""
+    if isinstance(value, str):
+        return value.replace(token, REDACTED)
+    if isinstance(value, dict):
+        return {_redact(name, token): _redact(member, token) for name, member in value.items()}
+    if isinstance(value, list):
+        return [_redact(item, token) for item in value]
+    return value
 
 
 def _media_type(value: str) -> tuple[str, dict[str, str]]:
@@ -212,7 +270,7 @@ class Endpoint:
         self.prefix = parts.path.rstrip("/")
         self.tls = ssl_context or (ssl.create_default_context() if parts.scheme == "https" else None)
         self.url = url
-        self._auth = "Bearer " + check_token(token)
+        self._token = _Secret(check_token(token))
         self.request_timeout = request_timeout
         self.validator = _schema.default()
         self._writers: set[asyncio.StreamWriter] = set()
@@ -241,7 +299,7 @@ class Endpoint:
             lines = [
                 f"{method} {target} HTTP/1.1",
                 f"Host: {self.authority}",
-                f"Authorization: {self._auth}",
+                f"Authorization: Bearer {self._token.value}",
                 f"Accept: {accept}",
                 "Connection: close",
             ]
@@ -280,8 +338,9 @@ class Endpoint:
         writer.transport.abort()
 
     async def _exchange_once(self, method: str, path: str, query: list[tuple[str, str]], body: bytes | None,
-                             wait: float) -> _Answer:
+                             wait: float, timeout: float | None = None) -> _Answer:
         what = f"{method} {path}"
+        limit = wait + self.request_timeout if timeout is None else timeout
 
         async def exchange() -> _Answer:
             status, headers, reader, writer = await self._open(method, path, query, body, "application/json", None)
@@ -299,27 +358,29 @@ class Endpoint:
                 self._done(writer)
 
         try:
-            return await asyncio.wait_for(exchange(), wait + self.request_timeout)
+            return await asyncio.wait_for(exchange(), limit)
         except (asyncio.TimeoutError, TimeoutError):
-            raise TransportError(f"{what}: no answer within {wait + self.request_timeout:.0f}s") from None
+            raise TransportError(f"{what}: no answer within {limit:.1f}s") from None
         except (OSError, ConnectionError, ValueError, asyncio.IncompleteReadError) as exc:
             if self._closed:
                 raise ConnectionClosed("the connection to the runtime is closed: close was called") from None
             raise TransportError(f"{what}: {exc or type(exc).__name__}") from None
 
     async def send(self, method: str, path: str, *, query: list[tuple[str, str]] | None = None, body: Any = None,
-                   wait: float = 0.0, waiting: bool = False) -> _Answer:
+                   wait: float = 0.0, waiting: bool = False, timeout: float | None = None) -> _Answer:
         """Send a request and classify its answer: a 2xx answer is returned, an error status with its
         ErrorBody raises the protocol :class:`Error`, anything else raises :class:`TransportError`. A request
         refused before it ran (500 internal, too_many_requests) is sent again after its Retry-After, at most
-        five times."""
+        five times; a Retry-After longer than the request timeout is not waited for, and the refusal is raised
+        (section 11.7 forbids sending the request sooner). Each attempt takes at most ``timeout`` seconds, by default ``wait`` plus the request
+        timeout."""
         encoded = None if body is None else _encode_body(body)
         for attempt in range(6):
             if waiting:
                 delay = self._waits_not_before - time.monotonic()
                 if delay > 0:
                     await asyncio.sleep(delay)
-            answer = await self._exchange_once(method, path, query or [], encoded, wait)
+            answer = await self._exchange_once(method, path, query or [], encoded, wait, timeout)
             retry = answer.retry_after()
             if waiting and retry is not None:
                 self._waits_not_before = max(self._waits_not_before, time.monotonic() + retry)
@@ -327,7 +388,8 @@ class Endpoint:
                 self.classify(f"{method} {path}", answer)
             except Error as exc:
                 if (attempt < 5 and type(exc) is Error and exc.code == Code.INTERNAL and exc.retryable
-                        and (exc.data or {}).get("reason") == "too_many_requests"):
+                        and (exc.data or {}).get("reason") == "too_many_requests"
+                        and (retry or 1.0) <= self.request_timeout):
                     await asyncio.sleep(retry or 1.0)
                     continue
                 raise
@@ -359,7 +421,8 @@ class Endpoint:
         issues = self.validator.issues(_schema.definition("common.schema.json", "ErrorBody"), message)
         if issues:
             raise TransportError(f"{what}: the error body does not validate: {issues[0].path}: {issues[0].reason}")
-        return Error.from_json(message["error"])
+        # A server or a proxy that echoes the request must not put the token into an error of the client.
+        return Error.from_json(_redact(message["error"], self._token.value))
 
     def result(self, what: str, answer: _Answer, definition: tuple[str, str], envelope: bool) -> Any:
         """The body of a 200 answer, validated against a definition: a host reply definition (the body in a
@@ -439,6 +502,10 @@ def host_request(op: str, params: Mapping[str, Any]) -> tuple[str, str, list[tup
     raise Error(Code.UNSUPPORTED_OP, f"the operation {op} has no HTTP request", data={"op": op})
 
 
+#: How many ended event streams a client remembers (section 8.5).
+_MAX_ENDED = 4096
+
+
 class HttpConnection:
     """The host side of an HTTP endpoint, with the interface :class:`reins.aio.Client` and its subscriptions
     use of a pipe's connection."""
@@ -453,6 +520,9 @@ class HttpConnection:
         self._log = log
         self._loop = asyncio.get_running_loop()
         self._streams: dict[str, _Follow] = {}
+        # The IDs of the last _MAX_ENDED event streams that ended or were unsubscribed, oldest first:
+        # unsubscribing one succeeds, as the runtime answers on a pipe (section 8.5).
+        self._ended: dict[str, None] = {}
         self._next_sub = 0
         self._stream_idle = stream_idle
         self._reconnect_timeout = reconnect_timeout
@@ -473,9 +543,13 @@ class HttpConnection:
         if op == "subscribe":
             return await self._subscribe(params, subscription)
         if op == "unsubscribe":
-            follow = self._streams.pop(params.get("sub"), None)
+            sub_id = params.get("sub")
+            follow = self._streams.pop(sub_id, None)
             if follow is None:
-                raise Error(Code.NOT_FOUND, f"no subscription {params.get('sub')!r} is open on this client", data={"sub": params.get("sub")})
+                if sub_id in self._ended:
+                    return {}
+                raise Error(Code.NOT_FOUND, f"no subscription {sub_id!r} is open on this client", data={"sub": sub_id})
+            self._remember_ended(sub_id)
             follow.stop()
             return {}
         if op == "hello":
@@ -529,16 +603,28 @@ class HttpConnection:
         follow = self._streams.get(sub_id)
         if follow is not None and follow.subscription is subscription:
             del self._streams[sub_id]
+            self._remember_ended(sub_id)
             follow.stop()
 
     def unsubscribe_quietly(self, sub_id: str) -> None:
         follow = self._streams.pop(sub_id, None)
         if follow is not None:
+            self._remember_ended(sub_id)
             follow.stop()
 
     def forget(self, follow: "_Follow") -> None:
         if follow.id is not None and self._streams.get(follow.id) is follow:
             del self._streams[follow.id]
+            self._remember_ended(follow.id)
+
+    def _remember_ended(self, sub_id: str) -> None:
+        # An event stream of this client is over: unsubscribing it succeeds from now on (section 8.5), for
+        # the last _MAX_ENDED of them, as many as the reference runtime remembers on a pipe.
+        if sub_id in self._ended:
+            return
+        if len(self._ended) >= _MAX_ENDED:
+            del self._ended[next(iter(self._ended))]
+        self._ended[sub_id] = None
 
     def fail(self, cause: Error) -> None:
         if self.error is not None:
@@ -650,13 +736,16 @@ class _Follow:
 
     async def _read(self, headers: Mapping[str, str], body: _Body) -> dict[str, Any]:
         outcome: dict[str, Any] = {}
-        retry = headers.get("retry-after", "").strip()
-        if retry.isdigit():
-            outcome["retry"] = float(max(1, int(retry)))
-        buffer = b""
+        retry = _retry_after(headers)
+        if retry is not None:
+            outcome["retry"] = retry
+        buffer = bytearray()
+        scanned = 0  # the bytes of buffer known to hold no line feed
         event_id: str | None = None
         event_type = ""
         data: list[bytes] = []
+        data_size = 0
+        too_long = Error(Code.INVALID_MESSAGE, f"an event of the stream of {self.run} is longer than {MAX_BODY} bytes")
         while True:
             try:
                 part = await asyncio.wait_for(body.read(), self.conn._stream_idle)
@@ -666,9 +755,13 @@ class _Follow:
                 outcome["clean"] = True
                 return outcome
             buffer += part
-            while b"\n" in buffer:
-                raw, _, buffer = buffer.partition(b"\n")
-                line = raw.rstrip(b"\r")
+            start = 0
+            while True:
+                end = buffer.find(b"\n", max(start, scanned))
+                if end < 0:
+                    break
+                line = bytes(buffer[start:end]).rstrip(b"\r")
+                start = end + 1
                 if not line:
                     if data:
                         outcome["received"] = True
@@ -677,7 +770,7 @@ class _Follow:
                             outcome["done"] = done
                             outcome["error"] = failure
                             return outcome
-                    event_id, event_type, data = None, "", []
+                    event_id, event_type, data, data_size = None, "", [], 0
                     continue
                 if line.startswith(b":"):
                     continue
@@ -689,11 +782,19 @@ class _Follow:
                 elif field == b"event":
                     event_type = value.decode("utf-8", "replace")
                 elif field == b"data":
+                    # One event is one line of JSON (section 11.5): data lines that add up to more than a
+                    # message may hold are not buffered without bound.
+                    data_size += len(value) + 1
+                    if data_size > MAX_BODY + 1:
+                        outcome["error"] = too_long
+                        return outcome
                     data.append(value)
-                elif field == b"retry" and value.isdigit():
-                    outcome["retry"] = int(value) / 1000
-            if len(buffer) > MAX_BODY:
-                outcome["error"] = Error(Code.INVALID_MESSAGE, f"an event of the stream of {self.run} is longer than {MAX_BODY} bytes")
+                elif field == b"retry" and _retry_field(value) is not None:
+                    outcome["retry"] = _retry_field(value)
+            del buffer[:start]
+            scanned = len(buffer)
+            if len(buffer) > MAX_BODY + len("data: \r"):
+                outcome["error"] = too_long
                 return outcome
 
     def _dispatch(self, event_id: str | None, event_type: str, data: bytes) -> tuple[bool, Error | None]:
@@ -714,6 +815,8 @@ class _Follow:
         event = Event.from_json(message)
         if message.get("type") != event_type:
             return False, bad(f"has the type {message.get('type')!r} but the message names {event_type!r}")
+        if message.get("run") != self.run:
+            return False, bad(f"belongs to the run {message.get('run')!r}")
         if message.get("ephemeral") is True:
             if event_id is not None:
                 return False, bad(f"is ephemeral but carries the id {event_id!r}")
@@ -724,6 +827,9 @@ class _Follow:
             return False, bad(f"has seq {seq} but the message id {event_id!r}")
         if seq <= self.last:
             return False, None  # delivered at least once across reconnections (section 11.5)
+        if seq != self.last + 1:
+            # Durable events have no gaps (section 8.13): one was lost on the way.
+            return False, bad(f"has seq {seq}, but the last durable event delivered has seq {self.last}: the stream skipped durable events")
         self.last = seq
         self.subscription._push(event, len(data))
         if self.subscription._overflowed:
@@ -740,16 +846,15 @@ class _Follow:
 
 
 class _LeaseTransport(_peer.Transport):
-    """What a served half's :class:`reins._peer.Connection` reads and writes: leased requests and cancel
-    notifications in, deltas and replies out to the lease of their request."""
+    """What a served half's :class:`reins._peer.Connection` reads and writes: nothing comes in but the end (the
+    leaser hands it each request with :meth:`reins._peer.Connection.serve_request` and cancels with
+    :meth:`reins._peer.Connection.cancel_inbound`), and deltas and replies go out to the lease of their
+    request."""
 
     def __init__(self, leaser: "Leaser"):
         self._leaser = leaser
         self._input: asyncio.Queue[bytes] = asyncio.Queue()
         self._tail = b""
-
-    def feed(self, line: bytes) -> None:
-        self._input.put_nowait(line)
 
     def end(self) -> None:
         self._input.put_nowait(b"")
@@ -770,9 +875,14 @@ class _LeaseTransport(_peer.Transport):
 
 
 class _Held:
-    def __init__(self, lease: str, request: str, expires_in: float):
+    """A lease this worker holds. The served half handles its request under the lease ID, which is unique where
+    request IDs are not (call IDs are unique within a run only); what is posted to the lease carries the
+    request's own id."""
+
+    def __init__(self, lease: str, request: str, run: str, expires_in: float):
         self.lease = lease
         self.request = request
+        self.run = run
         self.expires = time.monotonic() + expires_in
         self.queue: asyncio.Queue[bytes] = asyncio.Queue()
         self.replied = False
@@ -793,7 +903,8 @@ class Leaser:
         self.announcement = announcement
         self._log = log
         self._slots = asyncio.Semaphore(leases)
-        self._held: dict[str, _Held] = {}
+        self._held: dict[str, _Held] = {}  # by lease ID
+        self._requests: dict[tuple[str, str], _Held] = {}  # by run and request ID
         self._transport = _LeaseTransport(self)
         self.served = _peer.Connection(self._transport, handlers, role="worker", peer="the runtime", log=log)
         self._task: asyncio.Task[None] | None = None
@@ -860,15 +971,17 @@ class Leaser:
             return False
         lease = self.endpoint.result(f"POST {self.path}/lease", answer, ("adapter.schema.json", "Lease"), False)
         request = lease["request"]
-        held = _Held(lease["lease"], request["id"], lease["expires_in_ms"] / 1000)
-        previous = self._held.get(held.request)
-        self._held[held.request] = held
+        held = _Held(lease["lease"], request["id"], request.get("run", ""), lease["expires_in_ms"] / 1000)
+        previous = self._requests.get((held.run, held.request))
+        self._held[held.lease] = held
+        self._requests[(held.run, held.request)] = held
         if previous is not None:
+            # The request was leased again (its earlier lease expired here unnoticed): the earlier handler stops.
             self._end(previous, answered=False)
         loop = asyncio.get_running_loop()
         held.tasks.append(loop.create_task(self._post(held)))
         held.tasks.append(loop.create_task(self._renew(held, lease["expires_in_ms"] / 1000)))
-        self._transport.feed(_peer.encode_line(request))
+        self.served.serve_request(request, held.lease)
         return True
 
     def route(self, line: bytes) -> None:
@@ -877,7 +990,7 @@ class Leaser:
         except _json.Malformed as exc:
             self._log(f"reins: the served handlers wrote a line that is not a message: {exc}")
             return
-        held = self._held.get(message.get("id"))
+        held = self._held.get(message.get("id"))  # the served half answers under the lease ID
         if held is None or held.ended or held.replied:
             return
         if "delta" not in message:
@@ -888,10 +1001,12 @@ class Leaser:
         if held.ended:
             return
         held.ended = True
-        if self._held.get(held.request) is held:
-            del self._held[held.request]
+        if self._held.get(held.lease) is held:
+            del self._held[held.lease]
+        if self._requests.get((held.run, held.request)) is held:
+            del self._requests[(held.run, held.request)]
         if not answered and not held.replied:
-            self._transport.feed(_peer.encode_line({"v": 1, "op": "cancel", "id": held.request}))
+            self.served.cancel_inbound(held.lease)
         current = asyncio.current_task()
         for task in held.tasks:
             if task is not current:
@@ -905,6 +1020,7 @@ class Leaser:
             step = "/delta" if delta else "/reply"
             path = f"{self.path}/leases/{segment(held.lease)}{step}"
             body = _json.parse_line(line)
+            body["id"] = held.request  # the runtime expects the leased request's own id
             while True:
                 try:
                     answer = await self.endpoint.send("POST", path, body=body)
@@ -936,16 +1052,20 @@ class Leaser:
                 break
 
     async def _renew(self, held: _Held, expires_in: float) -> None:
-        wait = expires_in / 2
+        """Renew the lease when half of its time is left, but at most every :data:`_MIN_RENEW_WAIT` seconds;
+        a renewal that has no answer once the lease expired (or within :data:`_MIN_RENEW_TIMEOUT`) is a
+        transport failure."""
+        wait = max(expires_in / 2, _MIN_RENEW_WAIT)
         path = f"{self.path}/leases/{segment(held.lease)}/renew"
         while True:
             await asyncio.sleep(wait)
             try:
-                answer = await self.endpoint.send("POST", path, body={})
+                bound = max(held.expires - time.monotonic(), _MIN_RENEW_TIMEOUT)
+                answer = await self.endpoint.send("POST", path, body={}, timeout=bound)
                 renewal = self.endpoint.result(f"POST {path}", answer, ("adapter.schema.json", "LeaseRenewal"), False)
                 expires_in = renewal["expires_in_ms"] / 1000
                 held.expires = time.monotonic() + expires_in
-                wait = expires_in / 2
+                wait = max(expires_in / 2, _MIN_RENEW_WAIT)
                 continue
             except TransportError:
                 left = held.expires - time.monotonic()

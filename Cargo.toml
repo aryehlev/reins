@@ -3,13 +3,13 @@
 
 [workspace]
 resolver = "2"
-members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "adapters/mcp", "coding", "runtime"]
+members = ["protocol", "core", "adapters/models", "adapters/tools", "adapters/sqlite", "adapters/mcp", "coding", "runtime", "bench"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 repository = "https://github.com/aryehlev/reins"
 homepage = "https://github.com/aryehlev/reins"
 keywords = ["agent", "coding", "harness", "sdk", "llm"]
@@ -59,7 +59,7 @@ readme = "README.md"
 # The facade is the crate at the repository root: without this list its package would also hold
 # the bindings, the conformance suite, the examples and the documentation. The member crates are
 # packaged on their own.
-include = ["/src/**", "/README.md", "/CHANGELOG.md", "/Cargo.toml"]
+include = ["/src/**", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.toml"]
 version.workspace = true
 edition.workspace = true
 # The default features `models` and `tools` need Rust 1.88 (reins-models, reins-tools), the

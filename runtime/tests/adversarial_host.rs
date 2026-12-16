@@ -508,6 +508,11 @@ async fn lines_that_are_not_messages_are_answered_ignored_or_close_the_connectio
         "[".repeat(100_000),
         "]".repeat(100_000)
     );
+    let deep_anonymous = format!(
+        "{{\"v\":1,\"op\":\"result\",\"params\":{{\"run\":\"r1\",\"x\":{}{}}}}}",
+        "[".repeat(100_000),
+        "]".repeat(100_000)
+    );
     let cases: Vec<(&str, Vec<u8>, Expect)> = vec![
         ("empty line", b"".to_vec(), Expect::Ignored),
         ("whitespace", b" \t ".to_vec(), Expect::Ignored),
@@ -524,7 +529,9 @@ async fn lines_that_are_not_messages_are_answered_ignored_or_close_the_connectio
         ("a number id", br#"{"v":1,"id":5,"op":"result","params":{"run":"r1"}}"#.to_vec(), Expect::Fault),
         ("no id", br#"{"v":1,"op":"result","params":{"run":"r1"}}"#.to_vec(), Expect::Fault),
         ("a member twice", br#"{"v":1,"id":"twice","id":"other","op":"result","params":{"run":"r1"}}"#.to_vec(), Expect::Fault),
-        ("nesting 100 000 deep", deep.into_bytes(), Expect::Fault),
+        // A JSON text, too deep to be a message (section 12, rule 8): its request fails at step 7.
+        ("nesting 100 000 deep", deep.into_bytes(), Expect::Error("invalid_message")),
+        ("nesting 100 000 deep without an id", deep_anonymous.into_bytes(), Expect::Fault),
         // A missing `v` is a schema violation (`data.path` `/v`), as runtime/tests/host.rs has it.
         ("no v", br#"{"id":"nov","op":"result","params":{"run":"r1"}}"#.to_vec(), Expect::Error("invalid_message")),
         ("v 2", br#"{"v":2,"id":"v2","op":"result","params":{"run":"r1"}}"#.to_vec(), Expect::Error("unsupported_version")),
@@ -602,6 +609,98 @@ fn id_of(line: &[u8]) -> Value {
         Err(rejection) => json!(rejection.reply().expect("an answerable line").id.as_str()),
         Ok(None) => panic!("a blank line has no id"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision() {
+    // The result and the final event carry the output inline, in a line of at most 16 MiB. An
+    // output that fills a decide reply would complete a run whose result can never be read
+    // (`internal` forever); the runtime refuses it at the decision instead, 1 MiB short of a line.
+    const LIMIT: usize = MAX_LINE_BYTES - 1024 * 1024;
+    let mut wire = Wire::open(RuntimeOptions::new(Settings::default()), 1 << 20);
+    wire.hello_ctl().await;
+    for (run, output_bytes, completes) in [
+        ("fits", LIMIT, true),
+        ("over", LIMIT + 1, false),
+        ("full", MAX_LINE_BYTES - 200, false),
+    ] {
+        let decide = wire.start_ctl(run).await;
+        // A JSON string of `output_bytes` bytes, quotes included.
+        let output = "x".repeat(output_bytes - 2);
+        wire.decide(&decide, json!({"type": "finish", "output": output}))
+            .await;
+        let result = wire
+            .ok("result", json!({"run": run, "wait_ms": 30_000}))
+            .await;
+        if completes {
+            assert_eq!(result["status"], "completed", "{run}");
+            assert_eq!(
+                result["output"].as_str().map(str::len),
+                Some(output_bytes - 2)
+            );
+        } else {
+            assert_eq!(result["status"], "failed", "{run}: {}", result["error"]);
+            assert_eq!(result["error"]["code"], "controller_failed", "{run}");
+            assert_eq!(
+                result["error"]["data"]["cause"]["code"], "internal",
+                "{run}"
+            );
+            assert!(
+                result["error"]["data"]["cause"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{output_bytes} bytes")),
+                "{run}: {}",
+                result["error"]
+            );
+        }
+        // The events can be read too.
+        let events = wire.ok("events", json!({"run": run, "after": 0})).await;
+        assert!(
+            events["events"]
+                .as_array()
+                .is_some_and(|page| !page.is_empty()),
+            "{run}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_message_nests_128_levels_and_a_deeper_request_fails_alone() {
+    // Section 12, rule 8: 128 levels, the message itself included. A `start` nests three levels
+    // (the message, `params`, `task`) around its input.
+    let mut wire = Wire::open(RuntimeOptions::new(Settings::default()), 1 << 20);
+    wire.hello_ctl().await;
+    for (levels, accepted) in [(127, true), (128, true), (129, false), (130, false)] {
+        let arrays = levels - 3;
+        let mut params = hosted(&format!("deep{levels}"), json!({}));
+        params["task"]["input"] = json!("INPUT");
+        let line = json!({"v": 1, "id": format!("s{levels}"), "op": "start", "params": params})
+            .to_string()
+            .replace(
+                "\"INPUT\"",
+                &format!("{}{}", "[".repeat(arrays), "]".repeat(arrays)),
+            );
+        wire.write(format!("{line}\n").as_bytes()).await;
+        let reply = wire.reply(&format!("s{levels}")).await;
+        if accepted {
+            assert!(reply.get("result").is_some(), "{levels}: {reply}");
+        } else {
+            let (code, path) = code_and(&reply["error"], "path");
+            assert_eq!(code, "invalid_message", "{levels}: {reply}");
+            // The first array of level 129: the input is level 4.
+            assert_eq!(
+                path,
+                json!(format!("/params/task/input{}", "/0".repeat(125))),
+                "{levels}"
+            );
+        }
+    }
+    // The connection goes on.
+    let error = wire.err("result", json!({"run": "deep129"})).await;
+    assert_eq!(error["code"], "not_found", "{error}");
+    let result = wire.ok("result", json!({"run": "deep128"})).await;
+    assert_eq!(result["status"], "running", "{result}");
 }
 
 #[tokio::test]

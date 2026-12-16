@@ -9,7 +9,8 @@ version = "0.1.0"
 description = "Python binding of Reins: drive the reins-runtime process, serve controllers, tools, models and policies, write script controllers and workers."
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 keywords = ["agent", "coding", "harness", "sdk", "llm"]
 dependencies = []
 classifiers = [

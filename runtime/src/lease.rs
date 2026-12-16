@@ -41,11 +41,11 @@ use reins_protocol::capability::{select_version, CapabilitySet};
 use reins_protocol::codec::{self, MessageClass, Receiver};
 use reins_protocol::host::HostHelloResult;
 use reins_protocol::http::LeaseExpiredReason;
-use reins_protocol::ident::{EffectId, RunId, MAX_ID_LENGTH};
+use reins_protocol::http::MAX_BODY_BYTES;
+use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::Instant;
 
@@ -365,28 +365,27 @@ fn new_lease_id() -> Result<String, ErrorObject> {
     Ok(id)
 }
 
-/// The request `id` of the `invoke` of call `call` of `run` to a remote worker: `<run>/<call>`,
-/// because one worker name serves the requests of every run. An identifier that would be too
-/// long keeps a stem and a digest of the whole, so that it is the same at every computation.
-pub(crate) fn leased_id(run: &RunId, call: &str) -> String {
-    let id = format!("{run}/{call}");
-    if id.len() <= MAX_ID_LENGTH {
-        return id;
-    }
-    let digest = Sha256::digest(id.as_bytes());
-    let mut suffix = String::from("~");
-    for byte in &digest[..8] {
-        suffix.push_str(&format!("{byte:02x}"));
-    }
-    let room = MAX_ID_LENGTH - suffix.len();
-    let mut stem = String::new();
-    for character in id.chars() {
-        if stem.len() + character.len_utf8() > room {
-            break;
-        }
-        stem.push(character);
-    }
-    stem + &suffix
+/// The size of the body of the `Lease` of `message` at its largest: its lease ID, the longest
+/// `expires_in_ms`, and the request (whose `deadline_ms` only shrinks). `None` when the request
+/// cannot be serialized at all.
+fn lease_size(message: &Value) -> Option<usize> {
+    let request = serde_json::to_vec(message).ok()?.len();
+    let frame = json!({
+        "lease": format!("lease_{}", "0".repeat(36)),
+        "expires_in_ms": u64::MAX,
+        "request": null,
+    });
+    let frame = serde_json::to_vec(&frame).ok()?.len() - "null".len();
+    Some(frame + request)
+}
+
+/// The request `id` of the `invoke` of call `call` of `run` to a remote worker: the call ID
+/// itself, as on a worker's pipe, so that it is the `call` of the run's events and evidence
+/// (section 7.3). One worker name serves the requests of every run, and call IDs are unique
+/// within a run only; a reply is matched to its request by the lease it is posted to, never by
+/// `id` alone, and the mark of a call is keyed by its run and `id`.
+pub(crate) fn leased_id(_run: &RunId, call: &str) -> String {
+    call.to_owned()
 }
 
 /// The content of the mark stored before the `Lease` of a call of a tool that is not idempotent
@@ -521,7 +520,7 @@ impl Remote {
         };
         notify.notify_waiters();
         self.log.say(format_args!(
-            "the remote worker {worker} announced ({} {})",
+            "the remote worker {worker} announced ({:?} {:?})",
             announcement.worker.name, announcement.worker.version
         ));
         Ok(HostHelloResult {
@@ -597,6 +596,9 @@ impl Remote {
         principal: &str,
     ) -> Result<Option<Leased>, ErrorObject> {
         loop {
+            // Drawn before a request leaves its queue: when no random identifier can be had, the
+            // request stays queued, untouched, instead of being left half leased.
+            let lease = new_lease_id()?;
             let (key, marked) = {
                 let mut state = lock(&self.state);
                 let Some(announcement) = state.announcements.get(worker).cloned() else {
@@ -675,7 +677,6 @@ impl Remote {
                     continue;
                 }
             }
-            let lease = new_lease_id()?;
             let now = Instant::now();
             let expires = now + Duration::from_millis(self.settings.lease_ms);
             let mut state = lock(&self.state);
@@ -824,6 +825,12 @@ impl Remote {
                     Some("/id"),
                 ));
             };
+            if body.contains_key("op") {
+                // A request, which a worker never sends: on a pipe the runtime answers such a
+                // line with an error and the request it names stays pending (section 2.7), so
+                // here it has no effect either.
+                return Err(request_refusal(body));
+            }
             if id != pending.id {
                 return Err(ErrorObject::new(
                     ErrorCode::MismatchedReply,
@@ -934,6 +941,16 @@ impl Remote {
                     .unwrap_or(u64::MAX),
             },
         };
+        if let Some(size) = lease_size(&request.message).filter(|size| *size > MAX_BODY_BYTES) {
+            // As on a pipe, where the line of the request cannot be written: the request is
+            // never sent, so it cannot be leased.
+            return Err(ErrorObject::new(
+                ErrorCode::Internal,
+                format!(
+                    "the request to the remote worker {worker} cannot be written: its lease would be {size} bytes, larger than {MAX_BODY_BYTES}"
+                ),
+            ));
+        }
         let capability = request
             .message
             .get("capability")
@@ -1062,6 +1079,20 @@ enum Examined {
     Reply(Value),
 }
 
+/// The error a pipe answers a request from a worker with (section 2.7, steps 3 and 4):
+/// `unsupported_version`, `invalid_message` at `/op`, or `unsupported_op`, since a worker sends
+/// no requests.
+fn request_refusal(body: &Map<String, Value>) -> ErrorObject {
+    let head: Map<String, Value> = ["v", "id", "op"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), body.get(key)?.clone())))
+        .collect();
+    match codec::classify(head, Receiver::RuntimeFromWorker) {
+        Err(rejection) => rejection.error,
+        Ok(_) => ErrorObject::unsupported_op(body["op"].as_str().unwrap_or_default()),
+    }
+}
+
 fn examine_delta(
     body: Map<String, Value>,
     defect: Option<ErrorObject>,
@@ -1185,15 +1216,25 @@ mod tests {
     }
 
     #[test]
-    fn leased_ids_are_scoped_to_the_run_and_stay_identifiers() {
+    fn the_size_of_a_lease_is_never_underestimated() {
+        let message = json!({"v": 1, "id": "c1", "deadline_ms": 30_000, "args": {"text": "é\n"}});
+        let lease = json!({
+            "lease": new_lease_id().unwrap(),
+            "expires_in_ms": u64::MAX,
+            "request": message,
+        });
+        assert_eq!(
+            lease_size(&message),
+            Some(serde_json::to_vec(&lease).unwrap().len())
+        );
+    }
+
+    #[test]
+    fn leased_ids_are_the_call_ids_of_events() {
         let run: RunId = "run_1".parse().unwrap();
-        assert_eq!(leased_id(&run, "call_3"), "run_1/call_3");
-        let long: RunId = "r".repeat(150).parse().unwrap();
-        let id = leased_id(&long, &"c".repeat(100));
-        assert!(id.len() <= MAX_ID_LENGTH);
-        assert_eq!(id, leased_id(&long, &"c".repeat(100)));
-        assert_ne!(id, leased_id(&long, &"c".repeat(99)));
-        assert!(id.parse::<reins_protocol::ident::MessageId>().is_ok());
+        let other: RunId = "run_2".parse().unwrap();
+        assert_eq!(leased_id(&run, "call_3"), "call_3");
+        assert_eq!(leased_id(&other, "call_3"), "call_3");
     }
 
     #[test]

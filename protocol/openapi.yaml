@@ -116,7 +116,7 @@
         ],
         "responses": {
           "200": {
-            "description": "A page of durable events (`events`), or the event stream (`subscribe`).",
+            "description": "A page of durable events (`events`), or the event stream (`subscribe`). The stream has one SSE message per event: `id` is the `seq` of a durable event (absent for an ephemeral event), `event` is its type, `data` is the event object on one line. Comment lines are heartbeats, sent at least every 15 seconds. The stream ends after `run.completed`, `run.failed` or `run.cancelled`.",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/RetryAfter"
@@ -137,8 +137,7 @@
                 ],
                 "x-reins-event-data": {
                   "$ref": "schema/events.schema.json#/$defs/AnyEvent"
-                },
-                "description": "One SSE message per event: `id` is the `seq` of a durable event (absent for an ephemeral event), `event` is its type, `data` is the event object on one line. Comment lines are heartbeats, sent at least every 15 seconds. The stream ends after `run.completed`, `run.failed` or `run.cancelled`."
+                }
               }
             }
           },
@@ -695,6 +694,7 @@
         "x-reins-errors": [
           "invalid_message",
           "unsupported_version",
+          "unsupported_op",
           "unauthorized",
           "mismatched_reply",
           "cancelled",
@@ -841,6 +841,7 @@
         "x-reins-errors": [
           "invalid_message",
           "unsupported_version",
+          "unsupported_op",
           "unsupported_action",
           "unsupported_capability",
           "unauthorized",

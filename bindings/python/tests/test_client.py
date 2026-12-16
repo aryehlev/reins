@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 
@@ -67,3 +68,76 @@ def test_the_sync_client(runtime, tracer):
         assert types[0] == "run.started" and types[-1] == "run.completed"
         assert events.ended and events.error is None
     tracer.check()
+
+
+HEADLESS_HOST = '''
+import json, os, sys
+
+import reins
+
+# No terminal anywhere: the standard streams are not terminals and there is no controlling terminal.
+assert not any(os.isatty(fd) for fd in (0, 1, 2))
+try:
+    open("/dev/tty", "rb").close()
+except OSError:
+    pass
+else:
+    raise SystemExit("this process has a controlling terminal")
+
+
+@reins.tool("note", description="Record a note.", effects=[], idempotent=True)
+def note(call, progress):
+    return reins.ToolResult({"noted": call.args["text"]})
+
+
+async def script(ctx, task):
+    value = await ctx.tool("note", text="ship it")
+    return ctx.success(value)
+
+
+with reins.Client(sys.argv[1], controllers={"script": reins.Script(script)}, tools=[note],
+                  logger=lambda text: None) as client:
+    snapshot = client.start(
+        reins.Task(goal="note something"),
+        reins.RunConfig(
+            controller=reins.hosted("script"),
+            tools=["note"],
+            policy=reins.static_policy(reins.DENY, reins.PolicyRule(tool="note", decision=reins.DEFER)),
+        ),
+    )
+    asked = 0
+    with client.subscribe(snapshot.run) as events:
+        for event in events:
+            if event.type == "approval.requested":
+                asked += 1
+                client.resolve(snapshot.run, event.id, reins.allow(reason="approved by the host program"))
+    result = client.result(snapshot.run)
+    print(json.dumps({"status": result.status, "output": result.output, "asked": asked}))
+'''
+
+
+def test_a_host_program_runs_without_a_terminal_or_input(runtime, tmp_path):
+    """Release test "run without a terminal": a host program in a new session (no controlling terminal),
+    with standard input at end of file and an empty environment, runs a run whose tool call needs an
+    approval, answers it through the API, and gets the structured result. Nothing is read from a terminal
+    and nothing is printed but the result."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = tmp_path / "host.py"
+    script.write_text(HEADLESS_HOST, encoding="utf-8")
+    source = Path(__file__).resolve().parent.parent / "src"
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {str(source)!r}); "
+         f"sys.argv = [{str(script)!r}, {runtime!r}]; exec(open({str(script)!r}).read())"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env={},
+        start_new_session=True,
+        timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == ""
+    assert json.loads(done.stdout) == {"status": "completed", "output": {"noted": "ship it"}, "asked": 1}

@@ -767,3 +767,90 @@ func TestScriptsAndTheVerificationGate(t *testing.T) {
 		})
 	}
 }
+
+// TestPathArgsBindAServedToolsPaths: a served tool names the paths of a call with PathArgs
+// (protocol 1.3), so rules with paths match it, its approval requests carry the paths, and a
+// path outside the workspace fails the call before policy is asked.
+func TestPathArgsBindAServedToolsPaths(t *testing.T) {
+	var mu sync.Mutex
+	var wrote []string
+	edit := reins.NewTool(reins.ToolSpec{
+		Name:        "docs.edit",
+		Description: "Edit documents.",
+		InputSchema: map[string]any{"type": "object"},
+		Effects:     []string{reins.EffectNet},
+		Idempotent:  true,
+		PathArgs:    []string{"/path", "/also"},
+	}, func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+		var args struct {
+			Path string `json:"path"`
+		}
+		if err := call.Decode(&args); err != nil {
+			return reins.ToolResult{}, err
+		}
+		mu.Lock()
+		wrote = append(wrote, args.Path)
+		mu.Unlock()
+		return reins.ToolResult{Value: map[string]any{"ok": true}}, nil
+	})
+	script := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		if _, err := ctx.Tool("docs.edit", map[string]any{"path": "docs/a.md", "also": []string{"docs/b.md"}}); err != nil {
+			return reins.Outcome{}, fmt.Errorf("the call under docs/: %w", err)
+		}
+		_, denied := ctx.Tool("docs.edit", map[string]any{"path": "docs/c.md", "also": []string{"src/main.go"}})
+		_, outside := ctx.Tool("docs.edit", map[string]any{"path": "docs/../../etc/passwd"})
+		return ctx.Success(map[string]any{
+			"denied":  reins.IsCode(denied, reins.CodeDenied),
+			"outside": reins.IsCode(outside, reins.CodeValidationFailed),
+		})
+	})
+	client, _ := connect(t, reins.Options{
+		Controllers: map[string]reins.Controller{"script": script},
+		Tools:       []reins.Tool{edit},
+	})
+	ctx := timeout(t)
+	snapshot, err := client.Start(ctx, reins.StartParams{
+		Task: reins.Task{Goal: "edit"},
+		Config: reins.RunConfig{
+			Controller: reins.Hosted("script"),
+			Tools:      []string{"docs.edit"},
+			Policy: reins.StaticPolicy(reins.DecisionDeny,
+				reins.PolicyRule{Tool: "docs.edit", Paths: []string{"docs/**"}, Decision: reins.DecisionAllow},
+				reins.PolicyRule{Tool: "docs.edit", Decision: reins.DecisionDefer}),
+			Grants: []string{reins.EffectNet},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := client.Subscribe(ctx, snapshot.Run, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths [][]string
+	events := collect(t, ctx, client, sub, func(event reins.Event) {
+		if typed, _ := event.Decode(); typed != nil {
+			if approval, ok := typed.(*reins.ApprovalRequested); ok {
+				paths = append(paths, approval.Paths)
+				if _, err := client.Resolve(ctx, snapshot.Run, approval.ID, reins.Deny()); err != nil {
+					t.Errorf("resolve: %v", err)
+				}
+			}
+		}
+	})
+	result, err := client.Result(ctx, snapshot.Run)
+	if err != nil || result.Status != reins.StatusCompleted {
+		t.Fatalf("result %+v %v; events %v", result, err, types(events))
+	}
+	if got := string(result.Output); got != `{"denied":true,"outside":true}` {
+		t.Errorf("output %s", got)
+	}
+	if !reflect.DeepEqual(paths, [][]string{{"docs/c.md", "src/main.go"}}) {
+		t.Errorf("approval paths %v", paths)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(wrote, []string{"docs/a.md"}) {
+		t.Errorf("calls %v", wrote)
+	}
+}

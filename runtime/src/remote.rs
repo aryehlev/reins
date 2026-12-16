@@ -26,6 +26,7 @@ use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{Map, Value};
 
+use crate::log::Log;
 use crate::peer::{error_of, payload, Outcome, Peer};
 
 /// What to do with a request whose connection ended while it was in flight.
@@ -317,16 +318,39 @@ pub(crate) struct RemoteModel {
     channel: Arc<dyn Channel>,
     provider: Name,
     restartable: bool,
+    log: Log,
 }
 
 impl RemoteModel {
-    pub(crate) fn new(channel: Arc<dyn Channel>, provider: Name, restartable: bool) -> Self {
+    pub(crate) fn new(
+        channel: Arc<dyn Channel>,
+        provider: Name,
+        restartable: bool,
+        log: Log,
+    ) -> Self {
         Self {
             channel,
             provider,
             restartable,
+            log,
         }
     }
+}
+
+/// The sink of the deltas of a model call whose `args` are a `ChatRequest`: the call uses the
+/// canonical shapes, so its deltas are `ChatDelta` (section 7.4). One that is not is dropped and
+/// logged, and the host never sees it as a `model.delta`.
+fn chat_deltas(deltas: DeltaSink, label: String, log: Log) -> DeltaSink {
+    let target = deltas.clone();
+    DeltaSink::new(move |delta| match Definition::CHAT_DELTA.validate(&delta) {
+        Ok(()) => {
+            target.send(delta);
+        }
+        Err(issues) => log.say(format_args!(
+            "dropped a delta of {label} that is not a ChatDelta: {}",
+            schema::invalid_message(&issues).message
+        )),
+    })
 }
 
 #[async_trait]
@@ -338,6 +362,18 @@ impl ModelProvider for RemoteModel {
         cancel: CancelToken,
     ) -> Result<ModelOutput, ErrorObject> {
         let id = self.channel.invoke_id(&call.run, call.call.as_str());
+        let deltas = if Definition::CHAT_REQUEST
+            .validate(&Value::Object(call.args.clone()))
+            .is_ok()
+        {
+            chat_deltas(
+                deltas,
+                format!("the model {} of {}", self.provider, self.channel.label()),
+                self.log,
+            )
+        } else {
+            deltas
+        };
         let mut request = InvokeRequest::new(
             id.parse()
                 .map_err(|_| internal("the invoke id is not an identifier"))?,

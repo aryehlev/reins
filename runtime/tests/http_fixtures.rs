@@ -20,6 +20,7 @@ const STATELESS: &[&str] = &[
     "events/not-found",
     "events/unknown-query",
     "lease/hello-required",
+    "lease/query-parameter",
     "renew/unknown-lease",
     "reply/other-worker",
     "resolve/identity-refused",

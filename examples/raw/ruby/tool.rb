@@ -48,7 +48,8 @@ class WorkspaceTools
         "required" => %w[path encoding content bytes sha256], "additionalProperties" => false
       },
       "effects" => ["fs.read"],
-      "idempotent" => true
+      "idempotent" => true,
+      "path_args" => ["/path"]
     },
     {
       "name" => "file.write",
@@ -70,7 +71,8 @@ class WorkspaceTools
         "required" => %w[path sha256 bytes changed], "additionalProperties" => false
       },
       "effects" => ["fs.read", "fs.write"],
-      "idempotent" => true
+      "idempotent" => true,
+      "path_args" => ["/path"]
     },
     {
       "name" => "ruby.test",
@@ -89,7 +91,8 @@ class WorkspaceTools
       },
       "effects" => ["fs.read", "exec"],
       "idempotent" => true,
-      "isolation" => "process"
+      "isolation" => "process",
+      "path_args" => ["/path"]
     }
   ].freeze
 
@@ -133,21 +136,27 @@ class WorkspaceTools
     failure("validation_failed", reason, { "stage" => "input", "path" => path, "reason" => reason })
   end
 
-  # The workspace handle is the only resource a call may touch (section 7.3), within its grants.
+  # The workspace handle is the only resource a call may touch (section 7.3), within its grants. A call
+  # without a usable handle, or whose handle lacks a grant, fails with tool_failed and data.missing
+  # (section 7.6, obligation 3).
   def workspace_root(request, needs)
     handle = request.dig("handles", "workspace")
-    raise failure("x_no_workspace", "this tool needs a workspace handle with a root on this machine") unless handle.is_a?(Hash) && handle["root"].is_a?(String)
+    raise no_workspace("this tool needs a workspace handle with a root on this machine") unless handle.is_a?(Hash) && handle["root"].is_a?(String)
 
     grants = handle["grants"].is_a?(Array) ? handle["grants"] : []
     missing = needs - grants
-    raise failure("x_grant_missing", "the workspace handle does not grant #{missing.join(', ')}", { "missing" => missing }) unless missing.empty?
+    raise failure("tool_failed", "the workspace handle does not grant #{missing.join(', ')}", { "missing" => missing }) unless missing.empty?
 
     root = handle["root"]
-    raise failure("x_no_workspace", "the workspace root is not an absolute path") unless root.start_with?("/")
+    raise no_workspace("the workspace root is not an absolute path") unless root.start_with?("/")
 
     File.realpath(root)
   rescue SystemCallError
-    raise failure("x_no_workspace", "the workspace root cannot be opened")
+    raise no_workspace("the workspace root cannot be opened")
+  end
+
+  def no_workspace(message)
+    failure("tool_failed", message, { "missing" => ["workspace"] })
   end
 
   # Resolves a workspace-relative path; the result is a real path inside the root (section 7.6 rule 3).

@@ -14,11 +14,12 @@
 # from the command line itself, so it does not show in process listings. A remote worker stops on SIGTERM or
 # SIGINT: it asks for no new lease, answers the requests it holds, and exits with 0.
 #
-# Only the Ruby standard library is used: json, net/http and uri (with socket underneath) here; digest and
-# rbconfig in tool.rb.
+# Only the Ruby standard library is used: json, net/http, timeout and uri (with socket underneath) here; digest
+# and rbconfig in tool.rb.
 
 require "json"
 require "net/http"
+require "timeout"
 require "uri"
 
 module Reins
@@ -221,6 +222,25 @@ module Reins
       { "v" => PROTOCOL, "id" => id }.merge(payload)
     end
 
+    # The JSON text of a reply, without its line feed. A reply that cannot be sent as it is (larger than a message
+    # may be, section 2.1, or holding a string that is not UTF-8) becomes an `internal` error reply, so that the
+    # request is still answered instead of left to its deadline.
+    def reply_text(reply)
+      text = begin
+        JSON.generate(reply)
+      rescue JSON::GeneratorError, EncodingError => e
+        return JSON.generate(internal_error(reply, "the reply cannot be encoded as JSON (#{e.class})"))
+      end
+      return text if text.bytesize < MAX_LINE
+
+      JSON.generate(internal_error(reply, "the reply needs #{text.bytesize} bytes, more than the #{MAX_LINE - 1} a " \
+                                          "message may hold; larger content travels as an artifact"))
+    end
+
+    def internal_error(reply, text)
+      { "v" => PROTOCOL, "id" => reply["id"], "error" => { "code" => "internal", "message" => text } }
+    end
+
     def kind_of(message)
       op = message["op"]
       return :decide if op == "decide" || (!message.key?("op") && message.key?("event"))
@@ -306,7 +326,10 @@ module Reins
     end
 
     def write(message)
-      line = JSONText.line(message)
+      emit(JSONText.line(message))
+    end
+
+    def emit(line)
       @write_lock.synchronize do
         @output.write(line)
         @output.flush
@@ -414,7 +437,7 @@ module Reins
       entry[0] = Thread.new do
         reply = Dispatch.handle(@handler, message, context)
         # After a `cancel` the runtime discards whatever arrives (section 7.5), so nothing is written.
-        write(reply) unless context.cancelled?
+        emit("#{Dispatch.reply_text(reply)}\n") unless context.cancelled?
       ensure
         @lock.synchronize { @inflight.delete(id) if @inflight[id].equal?(entry) }
       end
@@ -450,6 +473,9 @@ module Reins
   # The remote-worker loop of sections 11.6 and 13: announce, lease, handle, renew, reply.
   class RemoteServer
     LEASE_WAIT_MS = 30_000
+    # The shortest time between two renewals, in seconds: a runtime that answers with a tiny expires_in_ms does
+    # not make the worker renew in a tight loop.
+    MIN_RENEW_WAIT = 0.1
 
     def initialize(handler, url:, worker:, token:, parallel: 1, errors: $stderr)
       @handler = handler
@@ -467,7 +493,10 @@ module Reins
       @busy_lock = Mutex.new
     end
 
+    # Every line goes through here, and a server may put the token into what it answers (an error message that
+    # quotes the Authorization header): it is replaced before anything is written.
     def log(text)
+      text = text.to_s.gsub(@token, "[token]")
       @errors.write("#{@handler.info['name']}: #{text}\n")
       @errors.flush
     rescue IOError, SystemCallError
@@ -529,17 +558,17 @@ module Reins
       @announce_lock.synchronize do
         attempt = 0
         loop do
-          status, answer, = post(worker_path("/hello"), body, timeout: 30)
+          status, answer, headers = post(worker_path("/hello"), body, timeout: 30)
           if status == 200 && answer.is_a?(Hash) && answer["capabilities"].is_a?(Array)
             @negotiated = Dispatch.negotiate(answer["capabilities"].grep(String), @handler.capabilities)
             log("announced as #{@worker}; negotiated #{@negotiated.join(',')}")
             return
           end
-          fatal!("announce", status, answer) if status && status != 500 && status < 600 && status != 0
+          fatal!("announce", status, answer) if status && ![0, 204, 500].include?(status) && status < 600
           return if @stopping
 
           attempt += 1
-          sleep(backoff(attempt))
+          sleep(retry_after(headers) || backoff(attempt))
         end
       end
     end
@@ -562,7 +591,8 @@ module Reins
           end
         when 204
           attempt = 0
-          sleep(retry_after(headers)) if headers["retry-after"]
+          after = retry_after(headers)
+          sleep(after) if after
         when 409
           error = answer.is_a?(Hash) ? answer["error"] : nil
           if error.is_a?(Hash) && error["code"] == "conflict" && error.dig("data", "reason") == "hello_required"
@@ -572,6 +602,11 @@ module Reins
           end
         when 400, 401, 404
           fatal!("lease", status, answer)
+        when 500 # with Retry-After the next lease waits that long (section 11.7); without, it backs off
+          attempt += 1
+          after = retry_after(headers)
+          log("lease slot #{slot}: #{status} #{answer.dig('error', 'code') if answer.is_a?(Hash)}; retrying")
+          sleep(after || backoff(attempt))
         else # a transport failure (status nil) or an answer that is not a protocol answer
           attempt += 1
           log("lease slot #{slot}: no protocol answer (#{status.inspect}); retrying")
@@ -599,21 +634,33 @@ module Reins
           stop_on(context, status, answer) unless status == 200
         end
       )
+      # The handler runs on a thread of its own, so that a lease that ends (cancelled, deadline, expired) frees
+      # this slot even when the handler never returns: it is told through the context and left behind.
+      outcome = Queue.new
+      context.on_cancel { outcome << :cancelled }
       renewer = Thread.new { renew_loop(lease_path, context, lease["expires_in_ms"]) }
-      reply = Dispatch.handle(@handler, request, context)
+      handler = Thread.new do
+        outcome << Dispatch.handle(@handler, request, context)
+      rescue Exception => e # rubocop:disable Lint/RescueException -- the slot must learn that the handler ended
+        outcome << Dispatch.internal_error(request, "the worker failed: #{e.class}")
+        raise
+      end
+      reply = outcome.pop
       renewer.kill
       renewer.join
-      if context.cancelled?
-        log("request #{id}: not replying (#{context.cancelled})")
+      if reply == :cancelled || context.cancelled?
+        left = handler.alive? ? "; its handler has not returned and is left behind" : ""
+        log("request #{id}: not replying (#{context.cancelled})#{left}")
         return
       end
       send_reply(lease_path, reply)
     end
 
-    # Renew when half of the lease is left (section 11.6); the answer is also how cancellation arrives.
+    # Renew when half of the lease is left (section 11.6), but at most every MIN_RENEW_WAIT seconds; the answer is
+    # also how cancellation arrives. A renewal takes at most half the lease (at least a second).
     def renew_loop(lease_path, context, lease_ms)
       expires_at = monotonic + (lease_ms / 1000.0)
-      next_at = monotonic + (lease_ms / 2000.0)
+      next_at = monotonic + [lease_ms / 2000.0, MIN_RENEW_WAIT].max
       loop do
         sleep([next_at - monotonic, 0.01].max)
         break if context.cancelled?
@@ -623,7 +670,7 @@ module Reins
         if status == 200 && answer.is_a?(Hash) && answer["expires_in_ms"].is_a?(Integer)
           lease_ms = answer["expires_in_ms"]
           expires_at = now + (lease_ms / 1000.0)
-          next_at = now + (lease_ms / 2000.0)
+          next_at = now + [lease_ms / 2000.0, MIN_RENEW_WAIT].max
         elsif [409, 410, 504].include?(status)
           stop_on(context, status, answer)
           break
@@ -646,8 +693,9 @@ module Reins
     def send_reply(lease_path, reply)
       attempt = 0
       give_up = monotonic + 60
+      text = Dispatch.reply_text(reply)
       loop do
-        status, answer, = post("#{lease_path}/reply", reply, timeout: 30)
+        status, answer, = post("#{lease_path}/reply", text, timeout: 30)
         return if status == 200
 
         error = answer.is_a?(Hash) ? answer["error"] : nil
@@ -673,10 +721,16 @@ module Reins
       exit!(3)
     end
 
+    # Section 11.7: Retry-After is a number of seconds, at least 1. Returns nil when there is none, or when the
+    # value is not such a number (a date, a sign, more than 2^31 - 1).
     def retry_after(headers)
-      seconds = headers["retry-after"].to_s
-      seconds.match?(/\A[0-9]{1,6}\z/) ? [seconds.to_i, 1].max : 1
+      text = headers["retry-after"].to_s.strip
+      return nil unless text.match?(/\A[0-9]{1,10}\z/) && text.to_i <= MAX_DELAY
+
+      [text.to_i, 1].max
     end
+
+    MAX_DELAY = (2**31) - 1
 
     def backoff(attempt)
       [0.2 * (2**[attempt, 5].min), 5].min
@@ -686,35 +740,59 @@ module Reins
       Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
 
-    # One HTTP exchange. Returns [status, parsed body or nil, headers]; status nil for a transport failure,
-    # and 0 for an answer that is not a protocol answer (section 11.3: wrong media type, unexpected status).
+    # An answer longer than a message may be (section 11.7), or an exchange that outlasts its time.
+    class TransportFailure < StandardError; end
+
+    # One HTTP exchange, `timeout` seconds at most in all: connecting, sending, and reading an answer of at most
+    # MAX_LINE bytes, so that a server that trickles an endless header section or body, or sends a huge one, is
+    # cut off. Redirects are not followed (the token goes with every request). Returns [status, parsed body or
+    # nil, headers]; status nil for a transport failure, and 0 for an answer that is not a protocol answer
+    # (section 11.3: wrong media type, unexpected status). `body` is an object, or JSON text already.
     def post(path, body, timeout:)
       http = Net::HTTP.new(@base.host, @base.port, nil) # nil: never through a proxy from the environment
       http.use_ssl = @base.scheme == "https"
-      http.open_timeout = 10
+      http.open_timeout = [timeout, 10].min
       http.read_timeout = timeout
       http.write_timeout = 30
       request = Net::HTTP::Post.new(path)
       request["Authorization"] = "Bearer #{@token}"
       request["Accept"] = "application/json"
+      # Otherwise Net::HTTP asks for gzip and inflates the answer itself: without a bound, and with Zlib errors
+      # that are no transport failure.
+      request["Accept-Encoding"] = "identity"
       if body
         request["Content-Type"] = "application/json"
-        request.body = JSON.generate(body)
+        request.body = body.is_a?(String) ? body : JSON.generate(body)
       end
-      response = http.start { |connection| connection.request(request) }
-      headers = response.each_header.to_h
-      status = response.code.to_i
+      status, headers, data = Timeout.timeout(timeout, TransportFailure, "no answer within #{timeout} s") do
+        exchange(http, request)
+      end
       return [status, nil, headers] if status == 204
-      return [0, nil, headers] unless headers["content-type"].to_s.start_with?("application/json")
+      return [0, nil, headers] unless headers["content-type"].to_s.match?(%r{\Aapplication/json\s*(;|\z)}i)
 
-      parsed, reason = JSONText.parse_message(response.body.to_s)
+      parsed, reason = JSONText.parse_message(data)
       return [0, nil, headers] if reason
 
       [status, parsed, headers]
-    rescue Net::OpenTimeout, Net::ReadTimeout, Net::WriteTimeout, SystemCallError, IOError, EOFError,
-           OpenSSL::SSL::SSLError, Net::HTTPBadResponse => e
-      log("#{path}: transport failure (#{e.class})")
+    rescue StandardError => e # every way an exchange can fail is a transport failure (section 11.3)
+      log("#{path}: transport failure (#{e.class}#{": #{e.message}" if e.is_a?(TransportFailure)})")
       [nil, nil, {}]
+    end
+
+    def exchange(http, request)
+      http.start do |connection|
+        connection.request(request) do |response|
+          length = response.content_length
+          raise TransportFailure, "the answer is longer than #{MAX_LINE} bytes" if length && length > MAX_LINE
+
+          data = +""
+          response.read_body do |chunk|
+            data << chunk
+            raise TransportFailure, "the answer is longer than #{MAX_LINE} bytes" if data.bytesize > MAX_LINE
+          end
+          return [response.code.to_i, response.each_header.to_h, data]
+        end
+      end
     end
   end
 

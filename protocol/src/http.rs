@@ -407,11 +407,13 @@ pub fn route(method: Method, path: &str) -> Option<(Operation, Vec<(&'static str
 }
 
 /// Percent-encode a path parameter: every byte outside `A-Z a-z 0-9 - . _ ~` becomes `%XX` with
-/// upper-case hex digits (section 11.3).
+/// upper-case hex digits, and so does every `.` of a value made only of dots, which clients and
+/// intermediaries would otherwise take for the dot segments `.` and `..` (section 11.3).
 pub fn encode_path_segment(value: &str) -> String {
+    let only_dots = !value.is_empty() && value.bytes().all(|byte| byte == b'.');
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+        if byte.is_ascii_alphanumeric() || b"-_~".contains(&byte) || (byte == b'.' && !only_dots) {
             encoded.push(char::from(byte));
         } else {
             encoded.push_str(&format!("%{byte:02X}"));
@@ -589,7 +591,7 @@ mod tests {
         .unwrap();
         assert_eq!(operation, Operation::REPLY);
         assert_eq!(parameters[0], ("worker", "ci-runner".to_owned()));
-        for identifier in ["run_42/0", "a b", "%", "?#&=+", "~.-_", "é"] {
+        for identifier in ["run_42/0", "a b", "%", "?#&=+", "~.-_", "é", ".", ".."] {
             let path = Operation::RESULT.path_for(&[identifier]);
             assert_eq!(
                 route(Method::Get, &path).unwrap().1,
@@ -599,6 +601,18 @@ mod tests {
         }
         assert_eq!(encode_path_segment("run_42/0"), "run_42%2F0");
         assert_eq!(encode_path_segment("ä"), "%C3%A4");
+        // A value made only of dots is encoded completely; dots among other characters are not.
+        assert_eq!(encode_path_segment("."), "%2E");
+        assert_eq!(encode_path_segment(".."), "%2E%2E");
+        assert_eq!(encode_path_segment("..."), "%2E%2E%2E");
+        assert_eq!(encode_path_segment("..a"), "..a");
+        assert_eq!(encode_path_segment("v1.2"), "v1.2");
+        for value in [".", "..", "...", "..a"] {
+            assert_eq!(
+                decode_path_segment(&encode_path_segment(value)).as_deref(),
+                Some(value)
+            );
+        }
     }
 
     #[test]

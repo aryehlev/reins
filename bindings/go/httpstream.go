@@ -86,24 +86,54 @@ func (h *httpConn) subscribe(ctx context.Context, sub *Subscription, params map[
 	return nil
 }
 
+// maxEndedStreams is how many ended event streams a client remembers, as many as the reference
+// runtime remembers ended subscriptions of a pipe.
+const maxEndedStreams = 4096
+
 // unsubscribe closes an event stream of this client (Unsubscribe over HTTP is local: closing
-// the stream ends the runtime's subscription).
+// the stream ends the runtime's subscription). A stream that already ended, or was
+// unsubscribed, is not unknown: unsubscribing it succeeds and does nothing, as the runtime
+// answers on a pipe (section 8.5), for the last maxEndedStreams of them.
 func (h *httpConn) unsubscribe(id string) error {
 	h.mu.Lock()
 	stream := h.streams[id]
-	delete(h.streams, id)
+	_, ended := h.ended[id]
+	if stream != nil {
+		delete(h.streams, id)
+		h.rememberEnded(id)
+	}
 	h.mu.Unlock()
 	if stream == nil {
+		if ended {
+			return nil
+		}
 		return &Error{Code: CodeNotFound, Message: fmt.Sprintf("no subscription %q is open on this client", id), Data: map[string]any{"sub": id}}
 	}
 	stream.cancel()
 	return nil
 }
 
+// rememberEnded records that the stream id is over. h.mu must be held.
+func (h *httpConn) rememberEnded(id string) {
+	if _, known := h.ended[id]; known {
+		return
+	}
+	if h.ended == nil {
+		h.ended = map[string]struct{}{}
+	}
+	if len(h.endedOrder) == maxEndedStreams {
+		delete(h.ended, h.endedOrder[0])
+		h.endedOrder = h.endedOrder[1:]
+	}
+	h.ended[id] = struct{}{}
+	h.endedOrder = append(h.endedOrder, id)
+}
+
 func (s *sseStream) forget() {
 	s.h.mu.Lock()
 	if s.h.streams[s.id] == s {
 		delete(s.h.streams, s.id)
+		s.h.rememberEnded(s.id)
 	}
 	s.h.mu.Unlock()
 	s.h.owner.dropSubscription(s.id, s.sub)
@@ -269,7 +299,12 @@ func (s *sseStream) read(response *streamResponse) (outcome streamOutcome) {
 	var data bytes.Buffer
 	var hasData bool
 	for {
-		line, err := readLine(reader)
+		line, err := readStreamLine(reader)
+		if errors.Is(err, errLineTooLong) {
+			// The server would send the same message again after a reconnection.
+			outcome.err = &Error{Code: CodeInvalidMessage, Message: fmt.Sprintf("a line of the event stream of %s is longer than %d bytes", s.run, jsonx.MaxLine)}
+			return outcome
+		}
 		if err != nil && len(line) == 0 {
 			if errors.Is(err, io.EOF) {
 				outcome.clean = true
@@ -298,6 +333,12 @@ func (s *sseStream) read(response *streamResponse) (outcome streamOutcome) {
 			case "event":
 				event = string(value)
 			case "data":
+				if data.Len()+len(value)+1 > jsonx.MaxLine {
+					// One event is at most one line of JSON (section 11.5): data lines that add up
+					// to more are not buffered without bound.
+					outcome.err = &Error{Code: CodeInvalidMessage, Message: fmt.Sprintf("an event of the stream of %s is longer than %d bytes", s.run, jsonx.MaxLine)}
+					return outcome
+				}
 				if hasData {
 					data.WriteByte('\n')
 				}
@@ -315,6 +356,25 @@ func (s *sseStream) read(response *streamResponse) (outcome streamOutcome) {
 			}
 			return outcome
 		}
+	}
+}
+
+// readStreamLine reads one line of an event stream without its line end. A line longer than any
+// message fails with errLineTooLong as soon as that is known, before the rest of it is read.
+func readStreamLine(reader *bufio.Reader) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > jsonx.MaxLine+len("data: \r\n") {
+			return nil, errLineTooLong
+		}
+		line = append(line, chunk...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		line = bytes.TrimSuffix(line, []byte{'\n'})
+		line = bytes.TrimSuffix(line, []byte{'\r'})
+		return line, err
 	}
 }
 
@@ -339,6 +399,9 @@ func (s *sseStream) dispatch(id string, hasID bool, eventType string, data []byt
 	if event.Type != eventType {
 		return false, invalidMessage("has the type %q but the message names %q", event.Type, eventType)
 	}
+	if event.Run != s.run {
+		return false, invalidMessage("belongs to the run %q", event.Run)
+	}
 	if event.Ephemeral {
 		if hasID {
 			return false, invalidMessage("is ephemeral but carries the id %q", id)
@@ -350,14 +413,19 @@ func (s *sseStream) dispatch(id string, hasID bool, eventType string, data []byt
 		return false, invalidMessage("has seq %d but the message id %q", event.Seq, id)
 	}
 	s.mu.Lock()
-	duplicate := event.Seq <= s.last
-	if !duplicate {
+	last := s.last
+	duplicate := event.Seq <= last
+	if !duplicate && event.Seq == last+1 {
 		s.last = event.Seq
 	}
 	s.mu.Unlock()
 	if duplicate {
 		// Delivery is at least once across reconnections (section 11.5).
 		return false, nil
+	}
+	if event.Seq != last+1 {
+		// Durable events have no gaps (section 8.13): one was lost on the way.
+		return false, invalidMessage("has seq %d, but the last durable event delivered has seq %d: the stream skipped durable events", event.Seq, last)
 	}
 	s.sub.push(event, len(data))
 	if s.sub.isOverflowed() {

@@ -1,0 +1,45 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-static-allows",
+  "category": "permissions",
+  "title": "A static policy that authorizes everything",
+  "description": "With a static policy whose default is allow, the runtime decides itself: a patch that passed the grants check runs at once, with a policy.decided event and no approval request.",
+  "spec": ["10.4", "7.8"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}},
+          {"expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "value": {"$type": "object"}}}, "action": {"type": "finish", "output": "patched"}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow"}
+      }
+    },
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "patched", "diffs": [{"$any": true}], "pending": []}},
+    {"op": "files", "expect": {"repo/notes.txt": "new\n"}},
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": ["run.started", "step.decided", "policy.decided", "tool.started", "tool.completed", "step.decided", "run.completed"],
+      "expect": {"events": [{}, {}, {"tool": "workspace.apply_patch", "decision": "allow", "request": {"$absent": true}}, {"tool": "workspace.apply_patch"}, {}, {}, {}]}
+    }
+  ]
+}

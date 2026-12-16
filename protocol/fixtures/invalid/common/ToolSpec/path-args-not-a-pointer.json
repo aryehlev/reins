@@ -1,0 +1,34 @@
+{
+  "name": "docs.edit",
+  "description": "Replace the text of one document and of the documents it links to.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "linked": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "text": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "path",
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "effects": [
+    "fs.read",
+    "fs.write"
+  ],
+  "idempotent": true,
+  "path_args": [
+    "path"
+  ]
+}

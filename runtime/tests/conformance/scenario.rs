@@ -1,7 +1,7 @@
 //! Running one scenario: its files, its runtime (or fake runtime, or raw channel), its host and
-//! its steps.
+//! its steps; over the scenario's own transport, or over HTTP (protocol section 11, [`crate::http`]).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use crate::http::{self, Bridge, Principal, RemoteWorker, Server};
 use crate::mutant::{Mutated, Mutation};
 use crate::pattern::{self, Vars};
 use crate::peer::{lock, negotiate, CallError, Host, Peer};
@@ -22,9 +23,10 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the runtime has to exit after its input ended.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Run a scenario: `Ok` when it passed, the first problem otherwise.
-pub fn run(scenario: &Value, runtime: &Path) -> Result<(), String> {
-    run_mutated(scenario, runtime, None)
+/// Run a scenario over its own transport, or over HTTP when `over_http`: `Ok` when it passed,
+/// the first problem otherwise.
+pub fn run(scenario: &Value, runtime: &Path, over_http: bool) -> Result<(), String> {
+    run_with(scenario, runtime, None, over_http)
 }
 
 /// Run a scenario against `runtime` whose output passes through `mutation` (a deliberately
@@ -33,6 +35,15 @@ pub fn run_mutated(
     scenario: &Value,
     runtime: &Path,
     mutation: Option<Mutation>,
+) -> Result<(), String> {
+    run_with(scenario, runtime, mutation, false)
+}
+
+fn run_with(
+    scenario: &Value,
+    runtime: &Path,
+    mutation: Option<Mutation>,
+    over_http: bool,
 ) -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|error| format!("a scratch directory: {error}"))?;
     let root = tmp
@@ -69,6 +80,16 @@ pub fn run_mutated(
         conn: None,
         raw: None,
         fake: None,
+        http: over_http.then(|| Http {
+            remote: scenario["remote_workers"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            server: None,
+            principals: HashMap::new(),
+            workers: Vec::new(),
+        }),
+        background: HashMap::new(),
     };
     let outcome = runner.play(&scenario);
     let closing = runner.finish();
@@ -146,7 +167,28 @@ struct Conn {
     stderr: Arc<Mutex<Vec<u8>>>,
     hello: Value,
     negotiated: Vec<String>,
+    /// Over HTTP: what connects the peer to the endpoint.
+    bridge: Option<Bridge>,
 }
+
+/// A scenario played over HTTP: the runtime serving the endpoint, the connections of the other
+/// principals and the remote worker processes.
+struct Http {
+    /// The scenario's `remote_workers`.
+    remote: Map<String, Value>,
+    server: Option<Server>,
+    /// By the scenario's name for the principal (a step's `principal`).
+    principals: HashMap<String, Conn>,
+    workers: Vec<RemoteWorker>,
+}
+
+/// The endpoint's principals other than the host, by the scenario's name for them (`unknown`
+/// has none: its token is in no settings).
+const PRINCIPALS: [(&str, &str); 3] = [
+    ("restricted", "conformance-restricted"),
+    ("limited", "conformance-limited"),
+    ("unknown", ""),
+];
 
 /// The fake runtime of transport `fake`.
 struct Fake {
@@ -189,6 +231,10 @@ struct Runner {
     conn: Option<Conn>,
     raw: Option<Raw>,
     fake: Option<Fake>,
+    /// Set when the scenario is played over HTTP.
+    http: Option<Http>,
+    /// The subscriptions of `subscribe` steps with `background`: the peer and the subscription.
+    background: HashMap<String, (Arc<Peer>, String)>,
 }
 
 fn collect_stderr(stream: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
@@ -267,6 +313,14 @@ fn outcome_of(result: Result<Value, CallError>) -> StepOutcome {
     }
 }
 
+fn call(peer: &Arc<Peer>, op: &str, params: Value) -> StepOutcome {
+    outcome_of(peer.call(op, params))
+}
+
+fn count_of(step: &Value) -> Option<usize> {
+    step["count"].as_u64().map(|count| count as usize)
+}
+
 impl Runner {
     fn play(&mut self, scenario: &Value) -> Result<(), String> {
         let transport = scenario["transport"].as_str().unwrap_or_default();
@@ -291,7 +345,7 @@ impl Runner {
                     (Err(error), _) => return Err(format!("connecting failed: {error}")),
                 }
             }
-            _ => match (self.start_runtime(), scenario.get("connect")) {
+            _ => match (self.connect(), scenario.get("connect")) {
                 (Ok(conn), None) => self.conn = Some(conn),
                 (Ok(_), Some(_)) => {
                     return Err("connecting succeeded, but the scenario expects it to fail".into())
@@ -385,8 +439,12 @@ impl Runner {
             .ok_or_else(|| "there is no connection".to_owned())
     }
 
-    fn call(&self, op: &str, params: Value) -> StepOutcome {
-        outcome_of(self.conn()?.peer.call(op, params))
+    /// The peer a step goes through: the host's, or that of the step's `principal`.
+    fn peer_of(&mut self, step: &Value) -> Result<Arc<Peer>, String> {
+        match step.get("principal").and_then(Value::as_str) {
+            Some(principal) => self.principal_peer(principal),
+            None => Ok(self.conn()?.peer.clone()),
+        }
     }
 
     /// A step of transport `runtime` or `fake`. `None`: the step has no outcome to check.
@@ -396,6 +454,19 @@ impl Runner {
         step: &Value,
     ) -> Result<Option<Result<Value, Value>>, String> {
         let run = step.get("run").cloned().unwrap_or(Value::Null);
+        let connected = !matches!(
+            op,
+            "hello" | "calls" | "restart" | "files" | "transcript" | "collect"
+        );
+        let peer = if connected {
+            Some(self.peer_of(step)?)
+        } else {
+            None
+        };
+        let peer = || {
+            peer.clone()
+                .ok_or_else(|| "there is no connection".to_owned())
+        };
         let outcome = match op {
             "hello" => {
                 let conn = self.conn()?;
@@ -403,47 +474,77 @@ impl Runner {
                 hello["negotiated"] = json!(conn.negotiated);
                 Ok(hello)
             }
-            "start" => self.call(
+            "start" => call(
+                &peer()?,
                 "start",
                 json!({"run": run, "task": step["task"], "config": step["config"]}),
             )?,
             "events" => {
                 let mut params = json!({"run": run, "after": step["after"]});
                 optional(&mut params, step, &["limit", "wait_ms"]);
-                self.call("events", params)?
+                call(&peer()?, "events", params)?
             }
             "subscribe" => {
-                let count = step["count"].as_u64().map(|count| count as usize);
-                outcome_of(self.conn()?.peer.subscribe(
-                    &run,
-                    &step["after"],
-                    count,
-                    timeout_of(step),
-                ))?
+                let peer = peer()?;
+                match step.get("background").and_then(Value::as_str) {
+                    Some(name) => {
+                        if self.background.contains_key(name) {
+                            return Err(format!(
+                                "a background subscription {name:?} is open already"
+                            ));
+                        }
+                        match peer.open_subscription(&run, &step["after"]) {
+                            Ok(sub) => {
+                                self.background.insert(name.to_owned(), (peer, sub));
+                                Ok(json!({}))
+                            }
+                            Err(error) => outcome_of(Err(error))?,
+                        }
+                    }
+                    None => outcome_of(peer.subscribe(
+                        &run,
+                        &step["after"],
+                        count_of(step),
+                        timeout_of(step),
+                    ))?,
+                }
             }
-            "signal" => self.call("signal", json!({"run": run, "input": step["input"]}))?,
-            "resolve" => self.call(
+            "collect" => {
+                let name = step["subscription"].as_str().unwrap_or_default();
+                let (peer, sub) = self
+                    .background
+                    .remove(name)
+                    .ok_or_else(|| format!("no background subscription {name:?}"))?;
+                outcome_of(peer.collect(&sub, count_of(step), timeout_of(step)))?
+            }
+            "signal" => call(
+                &peer()?,
+                "signal",
+                json!({"run": run, "input": step["input"]}),
+            )?,
+            "resolve" => call(
+                &peer()?,
                 "resolve",
                 json!({"run": run, "request": step["request"], "response": step["response"]}),
             )?,
             "cancel" => {
                 let mut params = json!({"run": run});
                 optional(&mut params, step, &["reason"]);
-                self.call("cancel", params)?
+                call(&peer()?, "cancel", params)?
             }
-            "resume" => self.resume(&run, step["retry_ms"].as_u64())?,
+            "resume" => resume(&peer()?, &run, step["retry_ms"].as_u64())?,
             "result" => {
                 let mut params = json!({"run": run});
                 optional(&mut params, step, &["wait_ms"]);
-                self.call("result", params)?
+                call(&peer()?, "result", params)?
             }
             "artifact" => {
                 let mut params = json!({"run": run, "ref": step["ref"]});
                 optional(&mut params, step, &["offset", "limit"]);
-                self.call("artifact", params)?
+                call(&peer()?, "artifact", params)?
             }
-            "read_artifact" => self.read_artifact(&run, &step["ref"])?,
-            "await" => Ok(self.wait_for(&run, step)?),
+            "read_artifact" => read_artifact(&peer()?, &run, &step["ref"])?,
+            "await" => Ok(wait_for(&peer()?, &run, step)?),
             "calls" => {
                 let kind = step["kind"].as_str().unwrap_or_default();
                 let name = step["name"].as_str().unwrap_or_default();
@@ -482,146 +583,167 @@ impl Runner {
         Ok(Some(outcome))
     }
 
-    fn resume(&self, run: &Value, retry_ms: Option<u64>) -> StepOutcome {
-        let deadline = Instant::now() + Duration::from_millis(retry_ms.unwrap_or(0));
-        loop {
-            let outcome = self.call("resume", json!({"run": run}))?;
-            let owned = matches!(&outcome, Err(error)
-                if error["code"] == "conflict" && error["data"]["reason"] == "run_owned");
-            if !owned || Instant::now() >= deadline {
-                return Ok(outcome);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn read_artifact(&self, run: &Value, reference: &Value) -> StepOutcome {
-        let mut bytes = Vec::new();
-        let mut offset = 0u64;
-        let descriptor = loop {
-            let chunk = match self.call(
-                "artifact",
-                json!({"run": run, "ref": reference, "offset": offset}),
-            )? {
-                Ok(chunk) => chunk,
-                Err(error) => return Ok(Err(error)),
-            };
-            if chunk["offset"].as_u64() != Some(offset) {
-                return Err(format!(
-                    "a chunk at {offset} says offset {}",
-                    chunk["offset"]
-                ));
-            }
-            let content = chunk["content"].as_str().unwrap_or_default();
-            match chunk["encoding"].as_str() {
-                Some("utf8") => bytes.extend_from_slice(content.as_bytes()),
-                Some("base64") => bytes.extend(base64_decode(content)?),
-                other => return Err(format!("a chunk with the encoding {other:?}")),
-            }
-            let next = chunk["next"].as_u64().unwrap_or(0);
-            if next != bytes.len() as u64 {
-                return Err(format!(
-                    "a chunk ends at {next}, but the content read so far has {} bytes",
-                    bytes.len()
-                ));
-            }
-            if chunk["eof"] == true {
-                break chunk["artifact"].clone();
-            }
-            if next == offset {
-                return Err("a chunk returned no bytes before the end".into());
-            }
-            offset = next;
-        };
-        if descriptor["bytes"].as_u64() != Some(bytes.len() as u64) {
-            return Err(format!(
-                "the artifact has {} bytes, its descriptor says {}",
-                bytes.len(),
-                descriptor["bytes"]
-            ));
-        }
-        if let Some(digest) = descriptor["digest"].as_str() {
-            let actual = format!("sha256:{}", reins_core::hash::sha256_hex(&bytes));
-            if actual != digest {
-                return Err(format!(
-                    "the artifact's digest is {actual}, its descriptor says {digest}"
-                ));
-            }
-        }
-        let text = String::from_utf8(bytes.clone()).ok();
-        let mut outcome = json!({"artifact": descriptor, "size": bytes.len(), "text": text});
-        if let Some(parsed) = text
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        {
-            outcome["json"] = parsed;
-        }
-        Ok(Ok(outcome))
-    }
-
-    fn wait_for(&self, run: &Value, step: &Value) -> Result<Value, String> {
-        let timeout = timeout_of(step);
-        let deadline = Instant::now() + timeout;
-        if let Some(status) = step.get("status") {
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
-                let result = self
-                    .call("result", json!({"run": run, "wait_ms": wait}))?
-                    .map_err(|error| format!("result failed: {error}"))?;
-                if &result["status"] == status {
-                    return Ok(result);
-                }
-                let final_status = matches!(
-                    result["status"].as_str(),
-                    Some("completed" | "failed" | "cancelled")
-                );
-                if final_status || Instant::now() >= deadline {
-                    return Err(format!(
-                        "the run did not become {status} (it is {}): {}",
-                        result["status"],
-                        brief(&result)
-                    ));
-                }
-                if result["status"] != "running" {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        }
-        let wanted = &step["event"];
-        let mut after = 0u64;
-        let mut seen = Vec::new();
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
-            let page = self
-                .call(
-                    "events",
-                    json!({"run": run, "after": after, "limit": 1000, "wait_ms": wait}),
-                )?
-                .map_err(|error| format!("events failed: {error}"))?;
-            for event in page["events"].as_array().cloned().unwrap_or_default() {
-                if pattern::check(wanted, Some(&event), "").is_ok() {
-                    return Ok(event);
-                }
-                seen.push(event["type"].clone());
-            }
-            after = page["next"].as_u64().unwrap_or(after);
-            if page["done"] == true || Instant::now() >= deadline {
-                return Err(format!(
-                    "no event matches {wanted}; the run has {}",
-                    Value::Array(seen)
-                ));
-            }
-        }
-    }
-
     /// The runtime's output as the host reads it: through the mutation, if there is one.
     fn output(&self, stdout: Box<dyn Read + Send>) -> Box<dyn Read + Send> {
         match self.mutation {
             Some(mutation) => Box::new(Mutated::new(stdout, mutation)),
             None => stdout,
         }
+    }
+
+    /// Connect the host: start the runtime and say hello on its pipes, or, over HTTP, start the
+    /// runtime serving the endpoint and announce what the host serves.
+    fn connect(&mut self) -> Result<Conn, CallError> {
+        if self.http.is_some() {
+            self.connect_http()
+        } else {
+            self.start_runtime()
+        }
+    }
+
+    /// The runtime serving the endpoint, started with the runner's principals (and then the
+    /// scenario's remote workers) the first time.
+    fn server(&mut self) -> Result<&Server, String> {
+        let http = self
+            .http
+            .as_mut()
+            .ok_or("the scenario is not played over HTTP")?;
+        if http.server.is_none() {
+            let mut remote: Vec<String> = http.remote.keys().cloned().collect();
+            remote.sort();
+            let mut principals = vec![
+                Principal {
+                    name: "conformance-host",
+                    host: true,
+                    workers: vec![http::HOST_WORKER.to_owned()],
+                    act_for_others: true,
+                    process_workers: true,
+                },
+                Principal {
+                    name: "conformance-restricted",
+                    host: false,
+                    workers: vec!["conformance-nobody".to_owned()],
+                    act_for_others: false,
+                    process_workers: false,
+                },
+                Principal {
+                    name: "conformance-limited",
+                    host: true,
+                    workers: Vec::new(),
+                    act_for_others: false,
+                    process_workers: false,
+                },
+            ];
+            if !remote.is_empty() {
+                principals.push(Principal {
+                    name: "conformance-workers",
+                    host: false,
+                    workers: remote.clone(),
+                    act_for_others: false,
+                    process_workers: false,
+                });
+            }
+            // Short leases make a served handler learn of a cancellation within half a second.
+            let server = Server::start(
+                &self.runtime,
+                &self.tmp.join(".http"),
+                &self.tmp,
+                &self.args,
+                &principals,
+                json!({"lease_ms": 1000, "heartbeat_ms": 1000}),
+            )
+            .map_err(|problem| format!("starting the runtime: {problem}"))?;
+            for name in remote {
+                let worker = RemoteWorker::start(&name, &http.remote[&name], &server)?;
+                http.workers.push(worker);
+            }
+            http.server = Some(server);
+        }
+        Ok(http.server.as_ref().expect("the server was started"))
+    }
+
+    /// The host over HTTP: a [`Bridge`] for the host's token, announcing what the host serves as
+    /// the remote worker `conformance-host` when the peer says hello.
+    fn connect_http(&mut self) -> Result<Conn, CallError> {
+        let params = self.host.hello_params();
+        if params["provides"].get("policies").is_some() {
+            return Err(CallError::Broken(
+                "the host serves policies, which a remote worker cannot provide; the scenario \
+                 must declare not_applicable.http"
+                    .into(),
+            ));
+        }
+        let controllers: Vec<String> = params["provides"]["controllers"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(|item| item["name"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let host = self.host.clone();
+        let server = self.server().map_err(CallError::Broken)?;
+        let (bridge, reader, writer) = Bridge::new(
+            &server.address(),
+            &server.token("conformance-host"),
+            host.clone(),
+            Some(http::HOST_WORKER),
+            controllers,
+        );
+        let peer = Peer::new(Box::new(reader), Box::new(writer), host, true);
+        let mut conn = Conn {
+            peer,
+            child: None,
+            stderr: Arc::default(),
+            hello: Value::Null,
+            negotiated: Vec::new(),
+            bridge: Some(bridge),
+        };
+        match self.handshake(&mut conn) {
+            Ok(()) => Ok(conn),
+            Err(error) => {
+                let _ = stop(&mut conn, false);
+                Err(error)
+            }
+        }
+    }
+
+    /// The peer of another principal of the endpoint (a step's `principal`), connected the first
+    /// time a step names it.
+    fn principal_peer(&mut self, principal: &str) -> Result<Arc<Peer>, String> {
+        let host = self.host.clone();
+        let http = self.http.as_mut().ok_or_else(|| {
+            format!("the step names the principal {principal:?}, which exists only over HTTP")
+        })?;
+        if let Some(conn) = http.principals.get(principal) {
+            return Ok(conn.peer.clone());
+        }
+        let name = PRINCIPALS
+            .iter()
+            .find(|(known, _)| *known == principal)
+            .map(|(_, name)| *name)
+            .ok_or_else(|| format!("unknown principal {principal:?}"))?;
+        let server = http.server.as_ref().ok_or("there is no runtime")?;
+        let token = if name.is_empty() {
+            http::new_token()
+        } else {
+            server.token(name)
+        };
+        let (bridge, reader, writer) =
+            Bridge::new(&server.address(), &token, host.clone(), None, Vec::new());
+        let peer = Peer::new(Box::new(reader), Box::new(writer), host, true);
+        http.principals.insert(
+            principal.to_owned(),
+            Conn {
+                peer: peer.clone(),
+                child: None,
+                stderr: Arc::default(),
+                hello: Value::Null,
+                negotiated: Vec::new(),
+                bridge: Some(bridge),
+            },
+        );
+        Ok(peer)
     }
 
     fn start_runtime(&self) -> Result<Conn, CallError> {
@@ -645,6 +767,7 @@ impl Runner {
             stderr,
             hello: Value::Null,
             negotiated: Vec::new(),
+            bridge: None,
         };
         match self.handshake(&mut conn) {
             Ok(()) => Ok(conn),
@@ -698,6 +821,7 @@ impl Runner {
             stderr: Arc::default(),
             hello: Value::Null,
             negotiated: Vec::new(),
+            bridge: None,
         };
         let outcome = match self.handshake(&mut conn) {
             Ok(()) => Ok(conn),
@@ -748,6 +872,33 @@ impl Runner {
             close_raw(raw)?;
             self.raw = Some(self.start_raw()?);
             return Ok(());
+        }
+        if let Some(http) = &self.http {
+            // The runtime stops (SIGKILL, or SIGTERM, which must end it with status 0) and starts
+            // again on the same address, store and arguments. The connections stay: their
+            // requests and event streams reconnect, and the host's remote worker announces
+            // itself again when the runtime asks for it.
+            let server = http
+                .server
+                .as_ref()
+                .ok_or("there is no runtime to restart")?;
+            if mode == "kill" {
+                server.kill();
+            } else {
+                match server.stop() {
+                    Ok(Some(0)) => {}
+                    Ok(code) => {
+                        return Err(format!(
+                            "stopping the runtime: it exited with {code:?}: {}",
+                            server.stderr()
+                        ))
+                    }
+                    Err(problem) => return Err(format!("stopping the runtime: {problem}")),
+                }
+            }
+            return server
+                .restart()
+                .map_err(|problem| format!("the new runtime: {problem}"));
         }
         let mut conn = self.conn.take().ok_or("there is no runtime to restart")?;
         stop(&mut conn, mode == "kill")?;
@@ -880,6 +1031,30 @@ impl Runner {
     /// Close everything; the first problem.
     fn finish(&mut self) -> Result<(), String> {
         let mut problems = Vec::new();
+        self.background.clear();
+        if let Some(mut http) = self.http.take() {
+            for (_, mut conn) in http.principals.drain() {
+                let _ = stop(&mut conn, false);
+            }
+            for worker in &mut http.workers {
+                worker.stop();
+            }
+            if let Some(mut conn) = self.conn.take() {
+                if let Err(problem) = stop(&mut conn, false) {
+                    problems.push(problem);
+                }
+            }
+            if let Some(server) = http.server.take() {
+                match server.stop() {
+                    Ok(Some(0)) => {}
+                    Ok(code) => problems.push(format!(
+                        "stopping the runtime: it exited with {code:?}: {}",
+                        server.stderr()
+                    )),
+                    Err(problem) => problems.push(format!("stopping the runtime: {problem}")),
+                }
+            }
+        }
         if let Some(fake) = self.fake.as_mut() {
             lock(&fake.writer).take();
         }
@@ -958,6 +1133,10 @@ fn close_raw(mut raw: Raw) -> Result<(), String> {
 fn stop(conn: &mut Conn, kill: bool) -> Result<(), String> {
     let Some(mut child) = conn.child.take() else {
         conn.peer.close_writer();
+        if let Some(bridge) = conn.bridge.take() {
+            // Over HTTP: what is in flight is aborted, and the peer sees the end of its input.
+            bridge.stop();
+        }
         conn.peer.join();
         return Ok(());
     };
@@ -978,6 +1157,140 @@ fn stop(conn: &mut Conn, kill: bool) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn resume(peer: &Arc<Peer>, run: &Value, retry_ms: Option<u64>) -> StepOutcome {
+    let deadline = Instant::now() + Duration::from_millis(retry_ms.unwrap_or(0));
+    loop {
+        let outcome = call(peer, "resume", json!({"run": run}))?;
+        let owned = matches!(&outcome, Err(error)
+            if error["code"] == "conflict" && error["data"]["reason"] == "run_owned");
+        if !owned || Instant::now() >= deadline {
+            return Ok(outcome);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn read_artifact(peer: &Arc<Peer>, run: &Value, reference: &Value) -> StepOutcome {
+    let mut bytes = Vec::new();
+    let mut offset = 0u64;
+    let descriptor = loop {
+        let chunk = match call(
+            peer,
+            "artifact",
+            json!({"run": run, "ref": reference, "offset": offset}),
+        )? {
+            Ok(chunk) => chunk,
+            Err(error) => return Ok(Err(error)),
+        };
+        if chunk["offset"].as_u64() != Some(offset) {
+            return Err(format!(
+                "a chunk at {offset} says offset {}",
+                chunk["offset"]
+            ));
+        }
+        let content = chunk["content"].as_str().unwrap_or_default();
+        match chunk["encoding"].as_str() {
+            Some("utf8") => bytes.extend_from_slice(content.as_bytes()),
+            Some("base64") => bytes.extend(base64_decode(content)?),
+            other => return Err(format!("a chunk with the encoding {other:?}")),
+        }
+        let next = chunk["next"].as_u64().unwrap_or(0);
+        if next != bytes.len() as u64 {
+            return Err(format!(
+                "a chunk ends at {next}, but the content read so far has {} bytes",
+                bytes.len()
+            ));
+        }
+        if chunk["eof"] == true {
+            break chunk["artifact"].clone();
+        }
+        if next == offset {
+            return Err("a chunk returned no bytes before the end".into());
+        }
+        offset = next;
+    };
+    if descriptor["bytes"].as_u64() != Some(bytes.len() as u64) {
+        return Err(format!(
+            "the artifact has {} bytes, its descriptor says {}",
+            bytes.len(),
+            descriptor["bytes"]
+        ));
+    }
+    if let Some(digest) = descriptor["digest"].as_str() {
+        let actual = format!("sha256:{}", reins_core::hash::sha256_hex(&bytes));
+        if actual != digest {
+            return Err(format!(
+                "the artifact's digest is {actual}, its descriptor says {digest}"
+            ));
+        }
+    }
+    let text = String::from_utf8(bytes.clone()).ok();
+    let mut outcome = json!({"artifact": descriptor, "size": bytes.len(), "text": text});
+    if let Some(parsed) = text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+    {
+        outcome["json"] = parsed;
+    }
+    Ok(Ok(outcome))
+}
+
+fn wait_for(peer: &Arc<Peer>, run: &Value, step: &Value) -> Result<Value, String> {
+    let timeout = timeout_of(step);
+    let deadline = Instant::now() + timeout;
+    if let Some(status) = step.get("status") {
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
+            let result = call(peer, "result", json!({"run": run, "wait_ms": wait}))?
+                .map_err(|error| format!("result failed: {error}"))?;
+            if &result["status"] == status {
+                return Ok(result);
+            }
+            let final_status = matches!(
+                result["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            );
+            if final_status || Instant::now() >= deadline {
+                return Err(format!(
+                    "the run did not become {status} (it is {}): {}",
+                    result["status"],
+                    brief(&result)
+                ));
+            }
+            if result["status"] != "running" {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    let wanted = &step["event"];
+    let mut after = 0u64;
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let wait = left.min(Duration::from_secs(1)).as_millis() as u64;
+        let page = call(
+            peer,
+            "events",
+            json!({"run": run, "after": after, "limit": 1000, "wait_ms": wait}),
+        )?
+        .map_err(|error| format!("events failed: {error}"))?;
+        for event in page["events"].as_array().cloned().unwrap_or_default() {
+            if pattern::check(wanted, Some(&event), "").is_ok() {
+                return Ok(event);
+            }
+            seen.push(event["type"].clone());
+        }
+        after = page["next"].as_u64().unwrap_or(after);
+        if page["done"] == true || Instant::now() >= deadline {
+            return Err(format!(
+                "no event matches {wanted}; the run has {}",
+                Value::Array(seen)
+            ));
+        }
+    }
 }
 
 /// Play a fake runtime's transcript on its side of the pipes.

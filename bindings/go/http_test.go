@@ -179,6 +179,16 @@ func TestHTTPServedControllerToolAndModel(t *testing.T) {
 	if rest := collect(t, ctx, client, again, nil); len(rest) != 0 || !again.Ended() {
 		t.Fatalf("a subscription after the end: %v, ended %v", types(rest), again.Ended())
 	}
+	// Unsubscribing a subscription that ended succeeds and sends nothing, also a second time, as on
+	// a pipe (section 8.5); a subscription this client never had is not_found.
+	for _, id := range []string{sub.ID(), again.ID(), again.ID()} {
+		if err := client.Unsubscribe(ctx, id); err != nil {
+			t.Fatalf("unsubscribe %q after its end: %v", id, err)
+		}
+	}
+	if err := client.Unsubscribe(ctx, "sse-never"); !reins.IsCode(err, reins.CodeNotFound) {
+		t.Fatalf("unsubscribe of an unknown subscription: %v", err)
+	}
 }
 
 func TestHTTPErrorsKeepTheirCodesAndNeverShowTheToken(t *testing.T) {
@@ -339,6 +349,21 @@ func TestHTTPAnswersOutsideTheProtocolAreTransportFailures(t *testing.T) {
 	var failure *reins.Error
 	if _, err := client.Cancel(ctx, "r/1"); !errors.As(err, &failure) || failure.Code != reins.CodeStaleRevision || !failure.Retryable {
 		t.Errorf("a protocol error: %v", err)
+	}
+	// Version mismatch over HTTP: a runtime that serves another major version answers 400
+	// unsupported_version with the versions it supports (section 11.3); that is a protocol
+	// error with its data, not a transport failure.
+	mu.Lock()
+	answer = func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error":{"code":"unsupported_version","message":"this runtime serves version 2","data":{"supported":{"min":2,"max":2},"received":1}}}`))
+	}
+	mu.Unlock()
+	failure = nil
+	if _, err := client.Result(ctx, "r/1"); !errors.As(err, &failure) || failure.Code != reins.CodeUnsupportedVersion ||
+		errors.Is(err, reins.ErrTransport) || fmt.Sprint(failure.Data["received"]) != "1" {
+		t.Errorf("a version mismatch: %v", err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -545,5 +570,91 @@ func TestHTTPCloseCancelsInFlightRequests(t *testing.T) {
 	}
 	if _, err := client.Result(ctx, "run"); !errors.Is(err, reins.ErrClosed) {
 		t.Fatalf("after Close: %v", err)
+	}
+}
+
+// Two runs call the same served tool at the same time. Call IDs are unique within a run only,
+// so both leased requests have the same id; the binding keeps them apart by their leases, each
+// run gets its own value, and a handler sees the call ID of its run's events (section 11.6).
+func TestHTTPLeasesOfTwoRunsWithTheSameCallIDStayApart(t *testing.T) {
+	server := startHTTP(t, nil)
+	var mu sync.Mutex
+	seen := map[string]string{} // run -> the call's ID
+	both := make(chan struct{})
+	var once sync.Once
+	gate := reins.NewTool(reins.ToolSpec{
+		Name: "gate", Description: "Waits for the other run's call.", InputSchema: map[string]any{"type": "object"}, Idempotent: true,
+	}, func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+		mu.Lock()
+		seen[call.Run] = call.ID
+		if len(seen) == 2 {
+			once.Do(func() { close(both) })
+		}
+		mu.Unlock()
+		select {
+		case <-both:
+		case <-ctx.Done():
+			return reins.ToolResult{}, ctx.Err()
+		}
+		return reins.ToolResult{Value: map[string]any{"run": call.Run}}, nil
+	})
+	script := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		result, err := ctx.Tool("gate", map[string]any{})
+		if err != nil {
+			return reins.Outcome{}, err
+		}
+		return ctx.Success(result.Value)
+	})
+	client, _ := connectHTTP(t, server, reins.HTTPOptions{
+		Controllers: map[string]reins.Controller{"script": script},
+		Tools:       []reins.Tool{gate},
+		Worker:      "go-host",
+	})
+	ctx := timeout(t)
+	for _, run := range []string{"first", "second"} {
+		if _, err := client.Start(ctx, reins.StartParams{
+			Run: run,
+			Config: reins.RunConfig{
+				Controller: reins.Hosted("script"),
+				Tools:      []string{"gate"},
+				Policy:     reins.StaticPolicy(reins.DecisionAllow),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, run := range []string{"first", "second"} {
+		result, err := client.Wait(ctx, run)
+		if err != nil || result.Status != reins.StatusCompleted {
+			t.Fatalf("%s: %+v %v", run, result, err)
+		}
+		if want := fmt.Sprintf(`{"run":%q}`, run); string(result.Output) != want {
+			t.Fatalf("%s: output %s, want %s", run, result.Output, want)
+		}
+		page, err := client.EventsPage(ctx, run, 0, reins.Limit(1000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var started struct {
+			Call string `json:"call"`
+		}
+		for _, event := range page.Events {
+			if event.Type == "tool.started" {
+				if err := event.Into(&started); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		mu.Lock()
+		id := seen[run]
+		mu.Unlock()
+		if started.Call == "" || id != started.Call {
+			t.Fatalf("%s: the handler saw the ID %q, the events say %q", run, id, started.Call)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if seen["first"] != seen["second"] {
+		t.Fatalf("the call IDs of the two runs differ (%v): the test needs equal ones", seen)
 	}
 }

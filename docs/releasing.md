@@ -28,9 +28,9 @@ classifier `Private :: Do Not Upload`, which PyPI refuses, and the Go modules of
 `bindings/python/tests/gojournal` and `bindings/typescript/test/gojournal` are never tagged), and the protocol's
 fixtures and tools, which live in the repository.
 
-Every package is at **0.1.0** and speaks protocol version 1 (revision 1.2 when this was written; the HTTP work
-of step 7 is to add revision 1.3). The minimum Rust versions are verified with the lock file of the repository
-(section 6): 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for `reins-models`, `reins-tools`,
+Every package is at **0.1.0** and speaks protocol version 1 at revision 1.3 (the HTTP binding, remote workers
+and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions are verified with the lock file of
+the repository (section 6): 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for `reins-models`, `reins-tools`,
 `reins-coding` and the facade with its default features; 1.89 for `reins-sqlite`, `reins-runtime` and the
 facade's feature `sqlite`.
 
@@ -38,19 +38,17 @@ facade's feature `sqlite`.
 
 These block a real release. None of them can be done from here.
 
-1. **Licence texts.** Every manifest declares `MIT OR Apache-2.0` (`Cargo.toml`, `pyproject.toml` as an SPDX
-   expression, `package.json`), but the repository has no licence files. The owner chooses and adds the texts
-   (conventionally `LICENSE-MIT` and `LICENSE-APACHE` at the root), and then makes every package carry them,
-   because each package holds only its own directory:
-   - crates: a copy or a symbolic link in each crate directory (cargo packs the content of a link), and
-     `"/LICENSE-*"` added to the `include` lists of `protocol/Cargo.toml` and the root `Cargo.toml`;
-   - Python: copies in `bindings/python/` and `license-files = ["LICENSE-*"]` in `[project]` (PEP 639 does not
-     allow paths outside the project directory);
-   - npm: copies in `bindings/typescript/` (npm always packs `LICENSE*`), and the assertion of
-     `test/package.test.ts` that only `dist/`, `README.md` and `package.json` are packed extended to them;
-   - Go: copies in `bindings/go/`, because the module zip holds only that directory (pkg.go.dev shows the
-     documentation of a module only when it finds a licence it recognises).
-2. **Names.** Checked read-only on 2026-12-16:
+The licence is settled: the Apache License, Version 2.0 (SPDX `Apache-2.0`), chosen by the owner on
+2026-12-16. Its text is `LICENSE` at the root, and every package carries a copy, because each package holds
+only its own directory: each crate directory (`"/LICENSE"` is in the `include` lists of `protocol/Cargo.toml`
+and the root `Cargo.toml`; the other crates pack their whole directory), `bindings/python/`
+(`license-files = ["LICENSE"]`; the wheel holds it as `reins-0.1.0.dist-info/licenses/LICENSE`),
+`bindings/typescript/` (in `files`) and `bindings/go/` (the module zip holds only that directory, and
+pkg.go.dev shows a module's documentation only when it finds a licence it recognises). `tests/licence.rs`
+fails when a copy is missing or differs from the root file; the packaging tests of the Python and
+TypeScript packages check that the licence is in what they ship.
+
+1. **Names.** Checked read-only on 2026-12-16:
    - crates.io: `reins` is taken by an unrelated crate (version 0.0.1). `reins-protocol`, `reins-core`,
      `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and `reins-runtime` are free.
    - PyPI: `reins` is taken by an unrelated project (version 0.1.0).
@@ -61,10 +59,10 @@ These block a real release. None of them can be done from here.
    with `[lib] name = "reins"`, so that code still says `use reins::…`. A different PyPI distribution name keeps
    the import package `reins` (`[project] name` changes, `src/reins` does not); the READMEs' install lines
    change with it. Until then, publish the crates with `--exclude reins` (section 5) and skip PyPI.
-3. **Accounts and credentials** on crates.io (an API token with the `publish-new` and `publish-update`
+2. **Accounts and credentials** on crates.io (an API token with the `publish-new` and `publish-update`
    scopes), PyPI (trusted publishing or an API token) and npm (an account with two-factor authentication),
    kept in the owner's environment or keychain, never in the repository.
-4. **The `CHANGELOG.md` entry** for the version (section 3, item 9).
+3. **The `CHANGELOG.md` entry** for the version (section 3, item 9).
 
 ## 3. Pre-release checklist
 
@@ -164,10 +162,30 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    Commit the regenerated `conformance/results/*.json` and `conformance/MATRIX.md`; the matrix is the
    "tested transport and capability matrix for each package" that the plan asks every release to publish,
    and the root README links it.
-7. **Step 7 checks.** The HTTP step adds the OpenAPI checks to `protocol/tools/validate.py` (step 2 runs
-   them), the HTTP conformance runs (step 6, which then fills the `http` column), the raw-integration test, the
-   bench scripts and `docs/release-tests.md`. Their commands are added to this list, in the step that runs
-   them, when that work lands; until then this item is open.
+7. **HTTP, raw integrations, release tests and benchmarks.** `protocol/tools/validate.py` (step 2) also checks
+   `openapi.yaml` and the HTTP fixtures, and the conformance runs of step 6 play every scenario over HTTP too and
+   fill the `http` column. Then the raw integrations (Ruby 3.3, `curl` and `jq` on `PATH`; the test skips without
+   Ruby or `curl`, and a release needs it run, not skipped):
+
+   ```sh
+   (cd examples && python3 -m pytest raw -q)
+   ```
+
+   Check that [`release-tests.md`](release-tests.md) still names the tests that exist (a renamed or removed test
+   is a hole in the table) and that its gaps are still the gaps. The benchmark scripts have tests of their own
+   (statistics, the numbers `benchmarks.md` quotes, no runtime left behind when a script is stopped):
+
+   ```sh
+   python3 -m pytest bench -q
+   ```
+
+   The benchmarks themselves are not a pass/fail check; run them when the numbers of
+   [`benchmarks.md`](benchmarks.md) are to be refreshed, and then update `bench/results/` and section 4 together
+   (the tests above compare them):
+
+   ```sh
+   bench/run.sh
+   ```
 8. **Live smoke tests** (optional, with the owner's own keys in the environment, never committed): see
    "Live smoke tests" in [`adapters/models/README.md`](../adapters/models/README.md). They are not part of
    the offline verification and were not run for 0.1.0.
@@ -177,7 +195,7 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    empty headings and the placeholder comments; replace "not published yet" with the release date
    (`YYYY-MM-DD`); leave an empty `[Unreleased]` section on top.
 10. **Dry runs** of section 6 on the release commit, without `--allow-dirty`.
-11. **Licence texts and names** of section 2 are settled and committed.
+11. **Names** of section 2 are settled and committed.
 
 ## 4. Tags
 
@@ -268,34 +286,58 @@ for the minimum versions), Python 3.12.3 with `build` 1.6.1 and, in the isolated
 84.2.1; Node.js 22.23.5 with npm 10.9.9; Go 1.24.7.
 
 **`cargo package --list -p <crate>`** for each crate. The facade listed 297 files (every binding, example and
-the conformance suite) before it got an `include` list; with it, 7.
+the conformance suite) before it got an `include` list; with it, 7. Re-measured at the end of step 7 (the HTTP
+binding, remote workers and `path_args` landed after the first measurement; `reins-runtime` again after the
+hardening of step 7, which added `tests/http_hardening.rs` and `tests/lease_hardening.rs`), and once more after
+the review of step 7 (`reins-runtime` added `tests/mixed_mode.rs`; the sources of `reins-protocol`,
+`reins-sqlite` and the facade grew):
 
 | Crate | Files | Packaged size (compressed) |
 |---|---|---|
-| `reins-protocol` | 29 | 711.6 KiB (164.1 KiB) |
-| `reins-core` | 51 | 945.5 KiB (214.6 KiB) |
+| `reins-protocol` | 30 | 841.6 KiB (198.3 KiB) |
+| `reins-core` | 51 | 945.9 KiB (214.7 KiB) |
 | `reins-models` | 22 | 396.7 KiB (97.3 KiB) |
 | `reins-tools` | 29 | 563.1 KiB (136.9 KiB) |
-| `reins-sqlite` | 12 | 204.8 KiB (54.5 KiB) |
+| `reins-sqlite` | 12 | 207.4 KiB (55.3 KiB) |
 | `reins-mcp` | 20 | 304.3 KiB (78.0 KiB) |
 | `reins-coding` | 35 | 606.4 KiB (147.4 KiB) |
-| `reins-runtime` | 42 | 713.5 KiB (171.6 KiB) |
-| `reins` | 7 | 91.7 KiB (28.5 KiB) |
+| `reins-runtime` | 57 | 1.2 MiB (292.9 KiB) |
+| `reins` | 7 | 110.5 KiB (35.1 KiB) |
 
 **`cargo package --workspace --allow-dirty`** (with `CARGO_TARGET_DIR` in a scratch directory): every crate
 packaged and verified, the crates that depend on unpublished members against a local overlay registry that
 cargo builds from the packages themselves; it ended with `Verifying reins-runtime v0.1.0` and `Finished`
-after 3 min 11 s. The only warnings: `ignoring test 'fixtures'` and `ignoring test 'plan_examples'` of
-`reins-protocol`, whose tests read the fixtures that the package leaves out on purpose. The packaged tests of
-the other crates also read files of the repository (fixtures, scenarios, workers of other languages); they
-run from the repository, not from an unpacked crate.
+after 3 min 28 s (3 min 11 s at the first measurement; 3 min 14 s after the hardening of step 7; 3 min 6 s
+after its review). It also
+packages and verifies `reins-bench`, which has `publish = false` and is never published. Until the hardening of
+step 7, that package held whatever lay in `bench/` and git did not track (`__pycache__`, the Go bench binary
+and the outputs of `bench/out`, 10 MiB of it); `bench/Cargo.toml` now has `include = ["/Cargo.toml",
+"/src/**/*.rs"]`, and its package holds 9 files, which `bench/test_bench.py` checks with `cargo package
+--list`. The only warnings: `ignoring test 'fixtures'`, `ignoring test
+'http'` and `ignoring test 'plan_examples'` of `reins-protocol`, whose tests read the fixtures that the package
+leaves out on purpose.
 
-**`cargo publish --workspace --dry-run --allow-dirty`**: the same packaging and verification, then, in this
-order, `Uploading reins-protocol`, `reins-core`, `reins-mcp`, `reins-models`, `reins-sqlite`, `reins-tools`,
+*Pitfall:* cargo extracts the overlay packages under `~/.cargo/registry/src/-<hash>/` and compiles them into the
+target directory as registry crates, which it never rebuilds for the same version. A dry run after the code
+changed (the version stays 0.1.0) therefore compiled the dependents against the sources of an earlier dry run
+and failed (`reins-core`: no field `path_args`). Before each dry run, remove the earlier extractions and use a
+fresh target directory:
+
+```sh
+rm -rf ~/.cargo/registry/src/-*/reins-*-0.1.0 /tmp/reins-package
+CARGO_TARGET_DIR=/tmp/reins-package cargo package --workspace --allow-dirty
+```
+
+The packaged tests of the other crates also read files of the repository (fixtures, scenarios, workers of
+other languages); they run from the repository, not from an unpacked crate.
+
+**`cargo publish --workspace --dry-run --allow-dirty`**: the same packaging and verification (20 s on the target
+directory of the package run; `reins-bench` is skipped), then, in this order, `Uploading reins-protocol`, `reins-core`, `reins-mcp`, `reins-models`, `reins-sqlite`, `reins-tools`,
 `reins-coding`, `reins`, `reins-runtime`, each followed by `warning: aborting upload due to dry run`; exit
 status 0. A dry run does not check name ownership, so it does not show that `reins` is taken (section 2).
 
-**Minimum Rust versions** (`--locked`, scratch target directory): 1.85.0 checks `reins-protocol`,
+**Minimum Rust versions** (`--locked`, scratch target directory; measured once, before the HTTP work of step 7
+landed, and not repeated at its end, when the three toolchains were no longer installed): 1.85.0 checks `reins-protocol`,
 `reins-core` and `reins-mcp`; 1.88.0 checks `reins-models`, `reins-tools`, `reins-coding` and `reins` with its
 default features; 1.89.0 checks the workspace with all features. With 1.85.0, `reins-models`, `reins-tools` and
 `reins-coding` stop at `rustc 1.85.0 is not supported by the following packages: globset@0.4.22 requires rustc
@@ -304,32 +346,49 @@ workspace's 1.85).
 
 **Python** (`python -m build --outdir <scratch> .` in a copy of the files of `bindings/python` that git does not
 ignore):
-`Successfully built reins-0.1.0.tar.gz and reins-0.1.0-py3-none-any.whl`, with no warning. Before this step
+`Successfully built reins-0.1.0.tar.gz and reins-0.1.0-py3-none-any.whl`, with no warning (also at the end of
+step 7 and after its hardening, with `build` 1.6.1 in a scratch virtual environment of Python 3.12). Before this step
 setuptools warned that `project.license` as a TOML table is deprecated and unsupported from 2027-02-18; the
 license is now the SPDX string and the build requires setuptools 77 or later. Contents:
 
-* wheel (113.7 kB): the 18 modules of `reins`, `reins/py.typed`, the 7 schemas in `reins/schema/` and the
-  `dist-info` files (`License-Expression: MIT OR Apache-2.0`, the project URLs and classifiers). No tests, no
+* wheel (135.9 kB after the review of step 7, 134.7 kB after its hardening and 133.8 kB at its end, 31 files;
+  113.7 kB at the first measurement): the 19 modules of `reins` (18 before `reins/_http.py`), `reins/py.typed`, the 7 schemas
+  in `reins/schema/` and the `dist-info` files (`License-Expression: Apache-2.0`, `licenses/LICENSE`, the project URLs and classifiers). No tests, no
   caches.
-* sdist (177.2 kB): `pyproject.toml`, `README.md`, `PKG-INFO`, `setup.cfg`, `src/` with the same modules,
-  `py.typed` and schemas, and `src/reins.egg-info/`. It also holds the 13 `tests/test_*.py` modules, which
-  setuptools adds to every sdist by default, without the helpers and workers they import, so they do not run
-  from the sdist. Harmless; a `MANIFEST.in` in `bindings/python` with the line `prune tests` would drop them
-  (not added yet).
-* `twine check --strict`: `PASSED` for both. The wheel installed with `pip install --no-index` into a fresh
+* sdist (151.1 kB and 37 files after the review of step 7, 148.7 kB after its hardening; 211.9 kB and 50 files at the end of step 7,
+  177.2 kB at the first measurement): `pyproject.toml`, `README.md`, `MANIFEST.in`, `PKG-INFO`, `setup.cfg`,
+  `src/` with the same modules, `py.typed` and schemas, and `src/reins.egg-info/`. Until the hardening of step
+  7 it also held the `tests/test_*.py` modules, which setuptools adds to every sdist by default, without the
+  helpers and workers they import, so they did not run from the sdist. `bindings/python/MANIFEST.in` now has
+  `prune tests`, and `tests/test_package.py` builds both packages from a copy with compiled caches planted in
+  it and checks that they hold the package and its metadata only (it needs `build` and setuptools 77 or later
+  in the environment that runs it, and skips otherwise).
+* `twine check --strict`: `PASSED` for both (again after the review and the hardening of step 7, when the wheel installed into
+  a fresh Python 3.12 environment and `reins.aio.connect_http` and `reins.worker.serve_http` imported; and at
+  the end of step 7, when the wheel also installed with
+  `pip install --no-index` into a fresh Python 3.12 environment and `reins.aio.connect_http` and
+  `reins.worker.serve_http` imported). At the first measurement the wheel installed with `pip install --no-index` into a fresh
   Python 3.12 environment and the sdist with `pip install` (which fetched setuptools from PyPI to build it);
   `import reins, reins.aio, reins.worker, reins.tools, reins.coding` worked in both, and `py.typed` and the
   schemas are package resources of the installed wheel.
 
-**npm** (`npm pack --dry-run` in `bindings/typescript`): `prepack` ran `tsc -p tsconfig.build.json`, then
-`package: reins@0.1.0`, `package size: 115.4 kB`, `unpacked size: 507.2 kB`, `total files: 38`: `README.md`,
-`package.json` and 36 files under `dist/`, one `.js` and one `.d.ts` for each of the 18 sources in `src/`, and
-nothing else. A real `npm pack --ignore-scripts --pack-destination <scratch>` tarball installed into an empty
+**npm** (`npm pack --dry-run` in `bindings/typescript`): `prepack` ran `npm run build`, then
+`package: reins@0.1.0`, `package size: 141.6 kB`, `unpacked size: 611.5 kB`, `total files: 40` after the
+review of step 7 (140.4 kB and 607.9 kB after its hardening; 139.6 kB, 605.0 kB and 40 files at the end of step 7; 115.4 kB, 507.2 kB and 38 files at
+the first measurement): `README.md`, `package.json` and 38 files
+under `dist/`, one `.js` and one `.d.ts` for each of the 19 sources in `src/` (18 before `src/http.ts`), and
+nothing else. At the end of step 7 the tarball (`npm pack --ignore-scripts`) installed offline into an empty
+scratch project, and `reins` (with `Client.connectHTTP`), `reins/worker` (with `serve` and `serveHTTP`),
+`reins/tools` and `reins/coding` imported. A real `npm pack --ignore-scripts --pack-destination <scratch>` tarball installed into an empty
 scratch project with `npm install --offline <tarball>` (the package has no dependencies); `reins`,
 `reins/worker`, `reins/tools`, `reins/coding` and `reins/package.json` imported, and a TypeScript consumer
 using `Client`, `script`, `serve`, `editing` and `repair` type-checked against the installed declarations
 (`tsc --strict --module nodenext`). `test/package.test.ts` checks the same through a symbolic link to the
-package on every `npm test`; this dry run added the tarball and the install. `npm install --package-lock-only`
+package on every `npm test`; this dry run added the tarball and the install. Until the hardening of step 7,
+`npm run build` (and so `prepack`) only ran `tsc`, which leaves the outputs of a deleted or renamed source in
+`dist/`, and `npm pack` would have shipped them unless `dist/` was removed by hand (section 5 still does, to be
+safe). The build now removes `dist/` first, and `test/package.test.ts` plants a stale file in `dist/`, builds,
+and checks that every file left maps to a module of `src/`. `npm install --package-lock-only`
 left `package-lock.json` unchanged.
 
 **Go**: in `bindings/go`, `go mod tidy -diff` printed nothing, `go build ./...` and `go vet ./...` passed, and
@@ -340,24 +399,26 @@ throw-away `url.<clone>.insteadOf` configuration, and an empty module ran
 `GOPROXY=direct go get github.com/aryehlev/reins/bindings/go@v0.1.0`: `go: added
 github.com/aryehlev/reins/bindings/go v0.1.0`, resolved from `refs/tags/bindings/go/v0.1.0` with
 `"Subdir":"bindings/go"`. The module zip held 54 files, the 7 embedded schemas among them, and a program
-importing `reins`, `reins/coding` and `reins/tools` built and ran.
+importing `reins`, `reins/coding` and `reins/tools` built and ran. After the hardening of step 7 the module
+directory holds 62 files that a tag would carry, also after its review (61 at the end of step 7; `git ls-files` with untracked files
+that are not ignored; no nested module, no `vendor`), and `go mod tidy -diff` still printed nothing.
 
 ## 7. Package metadata
 
 What the manifests declare, and where to change it. The metadata of all packages agrees on: version 0.1.0,
-licence `MIT OR Apache-2.0`, repository `https://github.com/aryehlev/reins`, keywords `agent`, `coding`,
+licence `Apache-2.0` (text in `LICENSE`, copied into every package directory), repository `https://github.com/aryehlev/reins`, keywords `agent`, `coding`,
 `harness`, `sdk`, `llm`.
 
 * `Cargo.toml` (`[workspace.package]`, inherited by every crate): version, edition, `rust-version` 1.85,
   licence, repository, homepage, keywords, categories (`development-tools`). Each crate sets `description` and
   `readme`; `reins-models`, `reins-tools`, `reins-coding` and the facade set `rust-version` 1.88,
-  `reins-sqlite` and `reins-runtime` 1.89. `reins-protocol` and the facade have `include` lists.
-* `bindings/python/pyproject.toml`: `license` as an SPDX expression (setuptools 77 or later), keywords,
+  `reins-sqlite` and `reins-runtime` 1.89. `reins-protocol`, the facade and `reins-bench` have `include` lists.
+* `bindings/python/pyproject.toml`: `license` as an SPDX expression and `license-files` (setuptools 77 or later), keywords,
   classifiers (development status alpha, Linux, typed), project URLs (home page, repository, documentation,
   changelog). `requires-python = ">=3.10"`, no dependencies.
 * `bindings/typescript/package.json`: keywords, home page, issues, repository with `directory`, `license`,
   `engines.node >= 22.18`, `main` and `types` for tools that do not read `exports`, `exports` for `.`,
-  `./worker`, `./tools`, `./coding`, `files: ["dist", "README.md"]`, no dependencies.
+  `./worker`, `./tools`, `./coding`, `files: ["dist", "README.md", "LICENSE"]`, no dependencies.
 * `bindings/go/go.mod`: module path and `go 1.24`; the module has no dependencies.
 
 The READMEs of the Python and TypeScript packages link to files of the repository with relative paths (for

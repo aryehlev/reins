@@ -18,7 +18,7 @@
     "url": "git+https://github.com/aryehlev/reins.git",
     "directory": "bindings/typescript"
   },
-  "license": "MIT OR Apache-2.0",
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=22.18"
@@ -46,11 +46,12 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "sync-schemas": "node scripts/sync-schemas.ts",
     "test": "node --test --test-timeout=300000 --test-reporter=spec \"test/**/*.test.ts\"",

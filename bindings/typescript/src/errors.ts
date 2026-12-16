@@ -175,6 +175,21 @@ export class ClosedError extends Error {
 }
 
 /**
+ * The error of an operation over HTTP that got no answer of the protocol (section 11.3): the
+ * connection failed or closed, the request timed out, or the answer was not one the protocol
+ * defines (a status the section does not use, a body that is not application/json, a status that
+ * does not belong to the error code it carries). The outcome of the operation is unknown, as for a
+ * lost reply on a pipe: repeat it under the rules of section 10.3. Its code is internal; the client
+ * stays usable.
+ */
+export class TransportError extends ReinsError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super("internal", message, options?.cause === undefined ? {} : { cause: options.cause });
+    this.name = "TransportError";
+  }
+}
+
+/**
  * The error a handler's thrown value is reported as. A ReinsError is kept when its code is in the
  * registry or an application code; with any other code it would not be a valid message, so it
  * gets the fallback code and the message names the code. An AbortError becomes cancelled, a

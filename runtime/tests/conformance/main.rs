@@ -4,7 +4,10 @@
 //! that cargo builds for this test. Its host side is written against `reins_protocol::codec`
 //! and the embedded schemas: every line the runtime writes is classified and validated as a
 //! host must (protocol section 2.7), and anything a correct runtime never writes fails the
-//! scenario. Scenarios run in parallel, each in a scratch directory of its own.
+//! scenario. Every scenario is played twice: over its own transport (`pipes` for transport
+//! `runtime`, `attach` for `fake`, `raw`) and over HTTP (protocol section 11, [`http`]), unless
+//! it declares the transport `not_applicable`, which is then reported with the reason. Scenarios
+//! run in parallel, each in a scratch directory of its own.
 //!
 //! * `REINS_RUNTIME=path`: run the scenarios against this binary instead of the one cargo built.
 //! * `REINS_CONFORMANCE_ONLY=name,name`: run only the scenarios whose names contain one of these.
@@ -16,6 +19,7 @@
 //! relay.
 
 mod files;
+mod http;
 mod mutant;
 mod pattern;
 mod peer;
@@ -103,6 +107,21 @@ fn runtime_under_test() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_reins-runtime")))
 }
 
+/// The transport a scenario is played over besides HTTP, by its `transport`.
+fn native_transport(scenario: &Value) -> &'static str {
+    match scenario["transport"].as_str() {
+        Some("fake") => "attach",
+        Some("raw") => "raw",
+        _ => "pipes",
+    }
+}
+
+/// The scenario's reason why it cannot be played over `transport`, if it declares one.
+fn not_applicable(scenario: &Value, transport: &str) -> Option<String> {
+    let key = if transport == "http" { "http" } else { "pipes" };
+    scenario["not_applicable"][key].as_str().map(str::to_owned)
+}
+
 #[test]
 fn conformance() {
     let runtime = runtime_under_test();
@@ -115,10 +134,15 @@ fn conformance() {
                 .collect()
         })
         .unwrap_or_default();
-    let scenarios: Vec<(String, Value, String)> = load_scenarios()
+    let scenarios: Vec<(String, Value, String, &str)> = load_scenarios()
         .into_iter()
         .filter(|(name, _, _)| {
             only.is_empty() || only.iter().any(|wanted| name.contains(wanted.as_str()))
+        })
+        .flat_map(|(name, scenario, digest)| {
+            let native = native_transport(&scenario);
+            [native, "http"]
+                .map(|transport| (name.clone(), scenario.clone(), digest.clone(), transport))
         })
         .collect();
     let results: Mutex<Vec<Verdict>> = Mutex::default();
@@ -131,11 +155,22 @@ fn conformance() {
         for _ in 0..workers {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some((name, scenario, digest)) = scenarios.get(index) else {
+                let Some((name, scenario, digest, transport)) = scenarios.get(index) else {
                     return;
                 };
+                if let Some(reason) = not_applicable(scenario, transport) {
+                    eprintln!("conformance {name} over {transport}: not_applicable: {reason}");
+                    peer::lock(&results).push(Verdict {
+                        name: name.clone(),
+                        transport,
+                        digest: digest.clone(),
+                        outcome: "not_applicable",
+                        detail: Some(reason),
+                    });
+                    continue;
+                }
                 let started = Instant::now();
-                let outcome = scenario::run(scenario, &runtime);
+                let outcome = scenario::run(scenario, &runtime, *transport == "http");
                 let expected_failure = scenario.get("expected_failure").is_some_and(|known| {
                     known["runners"]
                         .as_array()
@@ -151,7 +186,7 @@ fn conformance() {
                     ),
                 };
                 eprintln!(
-                    "conformance {name}: {verdict} ({} ms){}",
+                    "conformance {name} over {transport}: {verdict} ({} ms){}",
                     started.elapsed().as_millis(),
                     detail
                         .as_ref()
@@ -160,6 +195,7 @@ fn conformance() {
                 );
                 peer::lock(&results).push(Verdict {
                     name: name.clone(),
+                    transport,
                     digest: digest.clone(),
                     outcome: verdict,
                     detail,
@@ -168,7 +204,7 @@ fn conformance() {
         }
     });
     let mut results = results.into_inner().unwrap();
-    results.sort_by(|a, b| a.name.cmp(&b.name));
+    results.sort_by(|a, b| (&a.name, a.transport).cmp(&(&b.name, b.transport)));
     if let Ok(dir) = std::env::var("REINS_CONFORMANCE_RESULTS") {
         if only.is_empty() {
             write_results(Path::new(&dir), &results);
@@ -181,24 +217,27 @@ fn conformance() {
         .filter(|verdict| matches!(verdict.outcome, "failed" | "unexpected_pass"))
         .map(|verdict| {
             format!(
-                "{}: {}",
+                "{} over {}: {}",
                 verdict.name,
+                verdict.transport,
                 verdict.detail.clone().unwrap_or_default()
             )
         })
         .collect();
     assert!(
         failed.is_empty(),
-        "{} of {} scenarios failed:\n{}",
+        "{} of {} scenario plays failed:\n{}",
         failed.len(),
         results.len(),
         failed.join("\n")
     );
 }
 
-/// The outcome of one scenario.
+/// The outcome of one scenario over one transport.
 struct Verdict {
     name: String,
+    /// `pipes`, `attach`, `raw` or `http`.
+    transport: &'static str,
     /// The digest of the scenario file that was run.
     digest: String,
     outcome: &'static str,
@@ -211,6 +250,7 @@ fn write_results(dir: &Path, results: &[Verdict]) {
         .map(|verdict| {
             let mut item = json!({
                 "name": verdict.name,
+                "transport": verdict.transport,
                 "digest": verdict.digest,
                 "outcome": verdict.outcome,
             });
@@ -226,7 +266,7 @@ fn write_results(dir: &Path, results: &[Verdict]) {
         "package": "reins-runtime (binary) with a reins-protocol host",
         "version": env!("CARGO_PKG_VERSION"),
         "language": "Rust",
-        "transports": ["pipes", "attach", "raw"],
+        "transports": ["pipes", "attach", "raw", "http"],
         "scenarios": scenarios,
     });
     std::fs::create_dir_all(dir).expect("the results directory");

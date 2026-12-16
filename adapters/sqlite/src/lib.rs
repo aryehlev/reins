@@ -54,14 +54,19 @@ use reins_protocol::common::{ArtifactRef, RunStatus};
 use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::ErrorObject;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use schema::SCHEMA_VERSION;
 
-/// How many levels of nested arrays and objects a stored JSON document may have: serde_json reads
-/// no deeper. A commit with a deeper record, event or effect result is rejected rather than stored
-/// in a form that could not be loaded again.
-pub const MAX_JSON_DEPTH: usize = 127;
+/// How many levels of nested arrays and objects a stored JSON document may have. A protocol
+/// message nests up to 128 levels ([`reins_protocol::codec::MAX_NESTING_DEPTH`]), and a record
+/// nests what a message carried a few levels deeper (a tool's value sits three levels down), so
+/// the limit leaves 32 levels of room above the protocol's. A commit
+/// with a deeper record, event or effect result is rejected rather than stored; reading measures a
+/// document before it parses it, so a file holding a deeper one never makes the reader recurse
+/// further.
+pub const MAX_JSON_DEPTH: usize = reins_protocol::codec::MAX_NESTING_DEPTH + 32;
 
 /// What a returned commit survives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -431,8 +436,51 @@ fn encode(value: &Value, what: impl FnOnce() -> String) -> Result<String, StoreE
     serde_json::to_string(value).map_err(|error| StoreError::Rejected(error.to_string()))
 }
 
+/// The deepest nesting of arrays and objects in a JSON text, counted without recursion.
+fn text_depth(text: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    let (mut in_string, mut escaped) = (false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
+/// Read a stored JSON document of at most [`MAX_JSON_DEPTH`] levels. serde_json reads 127 by
+/// itself; its limit is lifted only once the text is known to be no deeper than ours.
+fn read<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    let depth = text_depth(text);
+    if depth > MAX_JSON_DEPTH {
+        return Err(format!(
+            "it nests {depth} levels of arrays and objects, more than {MAX_JSON_DEPTH}"
+        ));
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    deserializer.disable_recursion_limit();
+    let value = T::deserialize(&mut deserializer).map_err(|error| error.to_string())?;
+    deserializer.end().map_err(|error| error.to_string())?;
+    Ok(value)
+}
+
 fn parse_effect(run: &RunId, text: &str) -> Result<EffectRecord, StoreError> {
-    serde_json::from_str(text).map_err(|error| corrupt(run, "effect record", error))
+    read(text).map_err(|error| corrupt(run, "effect record", error))
 }
 
 /// The columns of a run that every write reads first.
@@ -712,8 +760,7 @@ impl Store for SqliteStore {
                     .map_err(database)?;
                 row.map(|(version, seq, lease, record)| {
                     Ok(StoredRun {
-                        record: serde_json::from_str(&record)
-                            .map_err(|error| corrupt(&run, "record", error))?,
+                        record: read(&record).map_err(|error| corrupt(&run, "record", error))?,
                         run: run.clone(),
                         version,
                         seq,
@@ -784,9 +831,7 @@ impl Store for SqliteStore {
                     .map_err(database)?;
                 texts
                     .iter()
-                    .map(|text| {
-                        serde_json::from_str(text).map_err(|error| corrupt(&run, "event", error))
-                    })
+                    .map(|text| read(text).map_err(|error| corrupt(&run, "event", error)))
                     .collect()
             })
         })
@@ -838,7 +883,7 @@ impl Store for SqliteStore {
                     .optional()
                     .map_err(database)?;
                 row.map(|(descriptor, content)| {
-                    let descriptor: ArtifactRef = serde_json::from_str(&descriptor)
+                    let descriptor: ArtifactRef = read(&descriptor)
                         .map_err(|error| corrupt(&run, "artifact descriptor", error))?;
                     // SQLite keeps no checksums of its pages: damage inside a value goes
                     // unnoticed by it. An artifact is checked against its own descriptor, so a
@@ -978,12 +1023,13 @@ mod tests {
     }
 
     #[test]
-    fn the_depth_limit_is_the_one_serde_json_reads() {
+    fn the_depth_limit_is_the_one_the_store_reads() {
         for depth in [MAX_JSON_DEPTH - 1, MAX_JSON_DEPTH] {
             let value = nested(depth);
             assert!(!too_deep(&value, MAX_JSON_DEPTH));
             let text = encode(&value, String::new).unwrap();
-            assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+            assert_eq!(text_depth(&text), depth);
+            assert_eq!(read::<Value>(&text).unwrap(), value);
         }
         let value = nested(MAX_JSON_DEPTH + 1);
         assert!(too_deep(&value, MAX_JSON_DEPTH));
@@ -991,7 +1037,14 @@ mod tests {
             encode(&value, || "x".into()),
             Err(StoreError::Rejected(_))
         ));
-        assert!(serde_json::from_str::<Value>(&serde_json::to_string(&value).unwrap()).is_err());
+        assert!(read::<Value>(&serde_json::to_string(&value).unwrap()).is_err());
+        // A file can hold anything: a document nested a million levels deep is refused without
+        // recursion, and brackets inside strings do not count.
+        let deep = format!("{}{}", "[".repeat(1_000_000), "]".repeat(1_000_000));
+        assert!(read::<Value>(&deep).unwrap_err().contains("1000000 levels"));
+        assert_eq!(text_depth(r#"{"a":"[[[{\"]]","b":[1]}"#), 2);
+        // Every message the protocol accepts, nested a few levels deeper, is stored.
+        const { assert!(MAX_JSON_DEPTH >= reins_protocol::codec::MAX_NESTING_DEPTH + 5) };
     }
 
     #[test]

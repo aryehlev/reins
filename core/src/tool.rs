@@ -132,9 +132,10 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
 
     /// The workspace-relative paths a call with `args` touches, when the tool can tell. Policy
-    /// rules with `paths` and approvals are bound to them.
-    fn paths(&self, _args: &Map<String, Value>) -> Option<Vec<String>> {
-        None
+    /// rules with `paths` and approvals are bound to them. The default reads the `path_args` of
+    /// the [declaration](Tool::spec) ([`ToolSpec::paths_in`]): unknown when it has none.
+    fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
+        self.spec().paths_in(args)
     }
 
     /// The unified diff a call with `args` would apply to its workspace, when the tool is a
@@ -298,6 +299,7 @@ impl ScriptedTool {
             effects,
             idempotent,
             isolation: None,
+            path_args: None,
         };
         Self::with_spec(spec)
     }
@@ -437,7 +439,10 @@ impl Tool for ScriptedTool {
     }
 
     fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
-        self.paths.as_ref().and_then(|paths| paths(args))
+        match &self.paths {
+            Some(paths) => paths(args),
+            None => self.spec.paths_in(args),
+        }
     }
 
     async fn invoke(
@@ -561,7 +566,10 @@ impl Tool for FnTool {
     }
 
     fn paths(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
-        self.paths.as_ref().and_then(|paths| paths(args))
+        match &self.paths {
+            Some(paths) => paths(args),
+            None => self.spec.paths_in(args),
+        }
     }
 
     fn patch(&self, args: &Map<String, Value>) -> Option<String> {

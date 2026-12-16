@@ -21,8 +21,13 @@ struct Process {
 
 impl Process {
     fn spawn(args: &[&str]) -> Process {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_reins-runtime"))
-            .args(args)
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reins-runtime"));
+        command.args(args);
+        Process::spawn_command(command)
+    }
+
+    fn spawn_command(mut command: Command) -> Process {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -160,6 +165,32 @@ async fn the_binary_serves_one_host_on_standard_input_and_output() {
     assert_eq!(code, 0);
     assert!(rest.is_empty(), "{rest:?}");
     assert_eq!(stderr, "", "nothing on standard error without --log");
+}
+
+/// Release test "run without a terminal": in a new session, so with no controlling terminal, and
+/// with an empty environment (no `TERM`, `HOME` or `PATH`), the binary serves a host on its pipes
+/// and writes nothing else.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_binary_needs_no_terminal_and_no_environment() {
+    let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        .expect("setsid(1) of util-linux, to start the runtime in a new session");
+    let mut command = Command::new(setsid);
+    command.arg(env!("CARGO_BIN_EXE_reins-runtime")).env_clear();
+    let mut process = Process::spawn_command(command);
+    one_run(&mut process).await;
+    // The runtime leads its own session and has no controlling terminal (tty_nr 0).
+    let pid = process.child.id().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let fields: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
+    assert_eq!(fields[3], pid.to_string(), "session of {stat}");
+    assert_eq!(fields[4], "0", "tty_nr of {stat}");
+    let (code, rest, stderr) = process.finish().await;
+    assert_eq!(code, 0);
+    assert!(rest.is_empty(), "{rest:?}");
+    assert_eq!(stderr, "");
 }
 
 #[tokio::test]

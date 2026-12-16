@@ -396,7 +396,7 @@ exists so that a filter program with no notion of a session, such as a `jq` scri
 <!-- members: schema/common.schema.json#/$defs/Error -->
 | Member | Type | Required | Meaning |
 |---|---|---|---|
-| `code` | ErrorCode | yes | Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools). |
+| `code` | ErrorCode | yes | Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools and model adapters). |
 | `message` | string | yes | Human-readable explanation. It MUST NOT contain credentials. |
 | `retryable` | boolean | no | True when repeating the same request may succeed. Absent means false. |
 | `data` | object | no | Machine-readable details. Members defined per code in the specification; otherwise free-form. |
@@ -455,24 +455,25 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `unsupported_op` | `op` | The unknown `op`. Over HTTP, the method and path that match no operation (section 11.3). |
 | `unsupported_action` | `type` | The action type. |
 | `unsupported_capability` | `capability` | The protocol capability or adapter capability name. |
-| `not_found` | `run`, `request`, `ref`, `tool`, `sub` | Whichever identifies what was not found. |
+| `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). |
 | `conflict` | `reason`, `run`, `status` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. |
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
 | `denied` | `source`, `request`, `rule`, `reason` | `policy`, `host`, `grants` or `previous`; the request ID for `host`; the rule index for `policy`. |
 | `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
-| `validation_failed` | `stage`, `path`, `reason` | `input`, `output`, `response` or `config`. |
+| `validation_failed` | `stage`, `path`, `reason` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
+| `tool_failed` | `missing` | What a call lacked (section 7.6, obligation 3): the effect classes its workspace handle does not grant, or `["workspace"]` when it has no usable workspace handle. |
 | `lease_expired` | `reason`, `lease` | `unknown`, `answered` or `expired` (section 11.6); the lease. |
 | `unauthorized` | `reason` | `token_missing`, `token_invalid`, `not_permitted` or `identity_not_allowed` (section 11.2). |
 
 ### 4.4 Application-defined codes
 
-A controller in a `fail` action, and a tool in an error reply, MAY use a code of its own. Such a code MUST match
-`^x_[a-z0-9_]{1,62}$`. The runtime passes it through unchanged to events and results. No other party may
-introduce codes.
+A controller in a `fail` action, and a tool or model adapter in an error reply, MAY use a code of its own. Such a
+code MUST match `^x_[a-z0-9_]{1,62}$`. The runtime passes it through unchanged to events and results. No other
+party may introduce codes.
 
 To keep a broken or hostile adapter from imitating a decision of the runtime, the runtime restricts what an
 adapter's error reply can turn into:
@@ -531,10 +532,61 @@ does not count against `max_tokens`, and `cost_usd` covers it when the adapter k
 | `effects` | EffectClasses | yes | Every side-effect class the tool can cause. Empty for a pure tool. |
 | `idempotent` | boolean | yes | True when executing the same call again is harmless. The runtime never blindly repeats a call to a tool that declares false. |
 | `isolation` | IsolationLevel | no | Absent means `none`. |
+| `path_args` | array of string | no | JSON Pointers into `args`, each to a string or an array of strings that holds a workspace-relative path the call touches: the paths P of section 10.4. Absent: the runtime cannot tell which paths a call touches. |
 
 `effects` uses the side-effect classes that policy reasons about: `fs.read`, `fs.write`, `exec`, `net`, `model`.
 `input_schema` and `output_schema` are JSON Schema draft 2020-12 documents. They MUST be self-contained: the
 runtime never fetches a schema over the network.
+
+`path_args` (protocol 1.3) lets a tool that no runtime knows, such as a worker's, say which paths a call
+touches. Each member is a JSON Pointer ([RFC 6901](https://www.rfc-editor.org/rfc/rfc6901)) into the
+arguments, which the runtime has already validated against `input_schema`. P is the set of every string a
+pointer resolves to and of every string in an array one resolves to; a pointer that resolves to nothing adds
+nothing. If a pointer resolves to anything else, P is unknown for that call. P is then what policy rules with
+`paths` match (section 10.4) and what `approval.requested` and the policy query carry as `paths`. Every path in
+P MUST be relative, use `/` separators and have no empty, `.` or `..` segment; a call whose P breaks that fails
+with `validation_failed` before policy is consulted, so that a path cannot leave the workspace or slip past a
+glob. A tool without `path_args` cannot tell P: rules with `paths` do not match its calls, and its approval
+requests carry no `paths`. A runtime's built-in tools can tell P without `path_args`.
+
+<!-- fixture: fixtures/valid/common/ToolSpec/path-args.json -->
+```json
+{
+  "name": "docs.edit",
+  "description": "Replace the text of one document and of the documents it links to.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "linked": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "text": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "path",
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "effects": [
+    "fs.read",
+    "fs.write"
+  ],
+  "idempotent": true,
+  "path_args": [
+    "/path",
+    "/linked"
+  ]
+}
+```
 
 <!-- fixture: fixtures/valid/common/ToolSpec/parity.json -->
 ```json
@@ -599,7 +651,7 @@ was given (section 10.9). Bound evidence is what controllers, hosts and results 
 | `passed` | boolean | yes | Whether the check held. |
 | `summary` | string | no | One line for people. |
 | `data` | any JSON | no | Free-form details. |
-| `call` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `call` | CallId | yes | Identifier of one adapter invocation attempt, unique within its run. It is the `id` of the `invoke` request, except on the host connection (section 8.12). |
 | `effect` | EffectId | yes | Stable identifier of the effect of one accepted decision. It equals the `id` of the decide request whose reply proposed the action, and it does not change when the effect is attempted again. |
 | `tool` | Name | yes | Tool that returned the evidence. |
 | `workspace` | WorkspaceId | no | Identifier of a workspace handle, scoped to a run. |
@@ -1276,7 +1328,13 @@ If the version ranges do not overlap the worker replies `unsupported_version` an
 | `handles` | Handles | no | Scoped resource handles of one call. |
 | `options` | object | no | Static configuration of the adapter taken from the run configuration. |
 
-* `id` is the call ID. Every attempt has its own.
+* `id` is the call ID. Every attempt has its own. Call IDs are unique within a run only, and the call ID is the
+  `call` of the run's events (`tool.started`, `tool.completed`, bound evidence). A runtime gives an `invoke`
+  the call ID as `id`, on a pipe and in a lease (section 11.6), except where the `id` must stay unique on a
+  connection that has used the call ID before (section 2.3): an attempt sent again to a restarted worker, and
+  the host connection, which carries the calls of every run (section 8.12). The reference runtime then
+  appends `~<n>`, or prefixes the run. A receiver does not parse the `id` (section 2.4). A party that sees the
+  calls of several runs and keeps state per call, such as a remote worker, keys it by `run` and `id`.
 * `effect` is the stable effect ID of the action that the call executes. It is identical in every attempt of
   the same effect, across restarts. A tool that is not naturally idempotent can use it as a deduplication key.
   It is absent when the call does not execute a controller action (a policy query).
@@ -1325,7 +1383,7 @@ Success:
 | Member | Type | Required | Meaning |
 |---|---|---|---|
 | `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
-| `id` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `id` | CallId | yes | Identifier of one adapter invocation attempt, unique within its run. It is the `id` of the `invoke` request, except on the host connection (section 8.12). |
 | `value` | any JSON | yes | Result. For tools it is validated against `output_schema`. |
 | `evidence` | array of Evidence | no | Observations of the call. The engine binds them. |
 
@@ -1362,12 +1420,16 @@ While a call runs, the adapter MAY send stream items:
 | Member | Type | Required | Meaning |
 |---|---|---|---|
 | `v` | Version | yes | Protocol major version, carried by every message as `v`. These schemas describe version 1. |
-| `id` | CallId | yes | Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request. |
+| `id` | CallId | yes | Identifier of one adapter invocation attempt, unique within its run. It is the `id` of the `invoke` request, except on the host connection (section 8.12). |
 | `delta` | any JSON | yes | Increment. Model adapters with canonical shapes send ChatDelta. |
 
 Deltas are progress for the host only. The runtime forwards them as ephemeral events (`model.delta`,
 `tool.progress`), may merge or drop them when a consumer is slow, and never gives them to the controller. The
 final reply MUST contain the complete result; a receiver MUST NOT have to assemble the result from deltas.
+
+The deltas of a model call whose `args` are a `ChatRequest` (section 7.7) MUST be `ChatDelta`s. The runtime
+validates each against `ChatDelta`, drops one that fails and logs it; the call itself goes on (protocol 1.3).
+Other deltas are free-form. A host treats every `delta` as untrusted data in any case.
 
 ### 7.5 Deadlines, cancellation and late replies
 
@@ -1410,7 +1472,9 @@ Obligations of a tool:
 2. Declare `idempotent` truthfully. After a restart the runtime invokes an idempotent tool again, and it never
    blindly invokes a tool again that is not idempotent (section 10.3).
 3. Stay within the handles and their grants. Resolve every path against the workspace root and refuse paths
-   that leave it, including through symbolic links.
+   that leave it, including through symbolic links. A call that needs a workspace handle and has none, or
+   whose handle lacks a grant the tool needs, fails with `tool_failed` and `data.missing`: the missing effect
+   classes, or `["workspace"]`. The runtime's grants check (section 10.4) normally prevents such a call.
 4. Return evidence as observations only (`name`, `passed`, `summary`, `data`). A tool cannot bind evidence to
    a revision; a reply that tries is invalid.
 5. Treat `args` as untrusted. They frequently originate in model output.
@@ -1879,6 +1943,13 @@ durable event has been delivered, the runtime sends one final notification and t
 sent, and no `end` is sent. An unknown `sub` fails with `not_found`. Subscriptions end when the connection
 closes. Subscribing to a run in a final state is allowed: the remaining events are delivered, then `end`.
 
+A subscription whose `end` was sent is over, but not unknown: `unsubscribe` of it succeeds with `{}` and sends
+nothing, for as long as the runtime remembers it. A runtime remembers a bounded number of ended subscriptions
+per connection (the reference runtime the last 4096) and MAY answer `not_found` for an older one; a host treats
+that answer to the `unsubscribe` of a subscription it saw end as success. Over HTTP a subscription is the event
+stream of one request (section 11.5) and ends when that stream closes; a client that offers `unsubscribe` there
+answers it locally, by the same rules.
+
 <!-- fixture: fixtures/valid/host/EventNotification/durable-event-hashed.json -->
 ```json
 {
@@ -1974,6 +2045,12 @@ Exactly one response satisfies a pending request. Section 10.4 defines the lifec
 Two approval responses are equal when their `decision` is equal. Two input responses are equal when their
 `value` is equal as JSON. `already_resolved` tells a host that retried after a lost reply that its response is
 the one on record; it can treat the code as success.
+
+A host that reads events from an earlier cursor, after a reconnect or from `0`, meets `approval.requested` and
+`input.requested` events of requests that are no longer pending. It may skip a request that a later
+`approval.resolved`, `approval.expired`, `approval.invalidated`, `input.resolved` or `input.expired` with the
+same `id` follows, ask `result` for the requests that are still pending (`pending`), or answer it anyway and
+treat `already_resolved` and `request_not_pending` as done. A second answer never changes the one on record.
 
 <!-- fixture: fixtures/valid/host/ResolveRequest/allow-with-identity.json -->
 ```json
@@ -2180,6 +2257,13 @@ is a reply to one of the host's requests; `decide` and `invoke` are requests to 
 
 The capability set for these `decide` exchanges is the one negotiated in the host's `hello`.
 
+One host connection carries the requests of every run the host started, and call IDs are unique within a run
+only (section 7.3). The `id` of an `invoke` on this connection is therefore not the bare call ID: the reference
+runtime sends `<run>/<call>`, with `~<n>` appended when that `id` was used on the connection before, and a
+policy query `<effect>/policy`. A `decide` carries its usual `id` (section 6.1). The host does not parse these
+identifiers (section 2.4); it finds the run in `run`, the effect in `effect`, and keys any state it keeps per
+call by `id`.
+
 None of this exists over HTTP: an HTTP host serves nothing, and obtains controllers, tools and models through
 remote workers instead (section 11.4).
 
@@ -2383,6 +2467,11 @@ controller takes its settings from the task input.
 `provider` names a model adapter: one built into the runtime, or one listed under `provides.models` by a
 worker or by the host. `options` is handed to the adapter. `fallback` is an ordered list of
 `{provider, model?, options?}`.
+
+Which providers are built in is implementation-defined. The examples in this document use `scripted` as the name
+of a provider of the reader's choosing. A deterministic test needs no built-in provider: a worker that provides
+a model answering from a script of its own is enough (section 13). The reference runtime can also answer from a
+recorded file, with providers its settings configure (`models.replay` in its documentation).
 
 **`tools`** lists the names of the tools the run may use. Tools come from the runtime's built-in set and from
 the `provides.tools` of the configured workers and of the host. A tool that is not listed does not exist for
@@ -3080,15 +3169,24 @@ digits. A server splits the path at `/` first and percent-decodes each segment e
 does not decode to a valid identifier (or, for `{worker}`, a valid Name) fails at step 7 with `data.path`
 `/run`, `/request`, `/ref`, `/worker` or `/lease`. Paths have no trailing `/` and no empty segments.
 
+A path parameter made only of `.` characters, such as the run ID `..`, is encoded completely: every `.` as
+`%2E` (protocol 1.3). URL libraries, proxies and servers remove the dot segments `.` and `..` from paths
+(RFC 3986 section 5.2.4), and would send such a request to another route. A client MUST NOT pass the request
+target through a parser that also takes `%2E` for a dot, as the WHATWG URL parser does; it sends the encoded
+path as it is. A server routes the path it receives and never removes dot segments itself.
+
 **Query parameters.** Only the names in the operation's row of section 11.4 are allowed, each at most once.
-An integer is written in decimal without sign or leading zeros (`0|[1-9][0-9]*`), at most 2^53 − 1, and then
+The steps of a remote worker (section 11.6) have none: any query parameter refuses them, `wait_ms` of `lease`
+included, which is a member of the body (protocol 1.3). An integer is written in decimal without sign or leading zeros (`0|[1-9][0-9]*`), at most 2^53 − 1, and then
 checked against the schema bounds. An unknown, repeated, empty or malformed parameter fails at step 7 with
 `data.path` `/<name>`.
 
 **Request bodies.**
 
 * A body is one JSON text with the rules of section 2.1 except framing: UTF-8 without a byte order mark, an
-  object, no duplicate member names. Line feeds and other insignificant whitespace are allowed.
+  object, no duplicate member names. Line feeds and other insignificant whitespace are allowed. A body nested
+  deeper than the server accepts (section 12, rule 8) is a JSON text all the same: it fails at step 7 as on a
+  pipe, with `data.path`, not with `not_json`.
 * `Content-Type` is `application/json`, optionally with the parameter `charset=utf-8` (case-insensitive). A
   non-empty body with another or no media type fails with `data.reason` `content_type` and `data.path` `""`.
   A body that is not a JSON object fails with `data.reason` `not_json` and `data.path` `""`. A server MAY
@@ -3172,7 +3270,11 @@ provide them. An HTTP host obtains
 
 A run started on a pipe with host-served extensions can be read, followed and cancelled over HTTP. An operation
 that recovers it over HTTP (`resume`, and `resolve` or `signal` for a run that is not active, section 10.3)
-fails as recovery fails for a pipe host that does not provide those extensions.
+fails as recovery fails for a pipe host that does not provide those extensions. A runtime that serves a pipe
+host and HTTP at once offers what the pipe host serves only to runs a pipe operation starts or recovers: a run
+that an HTTP operation starts or recovers, and a run started over HTTP whoever recovers it later, is served as
+if the pipe host provided nothing (protocol 1.3), so that an HTTP principal never makes the pipe host serve a
+run it did not start.
 
 **Waiting reads.** `events` and `result` with `wait_ms` are long polls: the server answers when the condition
 of section 8.4 or 8.10 holds or the wait is over, and then with 200 and whatever the operation returns at that
@@ -3340,7 +3442,8 @@ requests of runs active in that process are offered there only.
 * When a request is queued, the response is a `Lease` at once. Otherwise the server waits up to `wait_ms`
   (capped as for `events`, section 11.4) for one, and answers 204 without a body when the wait is over.
   A principal that has reached its limit of concurrent waits or of leases held (section 11.7) receives 204 at
-  once, with `Retry-After`.
+  once, with `Retry-After`. `Retry-After` goes with a 204 only: a `Lease` is answered without it, also when it
+  is granted at once to a principal whose waits are all taken (protocol 1.3).
 * One lease carries one request. A worker that can work on several requests at once calls `lease` several
   times; workers that call `lease` concurrently for one name compete, and each request goes to exactly one of
   them.
@@ -3359,6 +3462,11 @@ requests of runs active in that process are offered there only.
   that deadline when the lease is granted.
 * A request that is leased again keeps its `id`: it is the same request, offered again. The `decide` deadline
   covers every lease of the request together, as it covers resending to a restarted worker (section 6.5).
+* The `id` of a leased `invoke` is its call ID, the `call` of the run's events, as on a pipe (section 7.3); a
+  leased `decide` has its usual `id` (section 6.1). Call IDs are unique within a run only, and one queue holds
+  the requests of every run that names the worker, so two leases can carry the same `id`. A step names its
+  lease, which tells them apart; a worker that keeps state per request keys it by `run` and `id`, or by the
+  lease (protocol 1.3).
 * The runtime chooses `expires_in_ms`; it SHOULD NOT be shorter than 10 000. A lease ID is chosen by the
   runtime, has at least 128 bits of randomness, uses only the characters `A-Z a-z 0-9 - . _ ~`, and is never
   reused, not even by another runtime process on the same store.
@@ -3396,7 +3504,10 @@ the three steps is examined in this order, after steps 1 to 5 of section 11.3:
    with `lease_expired`, `data.reason` `answered`; an expired one with `lease_expired`, `data.reason`
    `expired`; a closed one with `cancelled` (409) or `deadline_exceeded` (504). `data.lease` is the lease.
 2. **The body** (`delta` and `reply` only). A body that is not a JSON object with a string `id` fails with
-   `invalid_message` and has no effect; the lease stays as it was.
+   `invalid_message` and has no effect; the lease stays as it was. A body with an `op` member is a request,
+   which a worker never sends: it fails as such a line does on a pipe (section 2.7, steps 3 and 4:
+   `unsupported_version`, `invalid_message` with `data.path` `/op`, or `unsupported_op`) and has no effect
+   either (protocol 1.3).
 3. **The request.** An `id` that is not the `id` of the leased request fails with `mismatched_reply` and has no
    effect; the lease stays as it was. A `delta` for a leased `decide` request fails with `invalid_message`
    and has no effect.
@@ -3447,6 +3558,21 @@ its next `renew`, `delta` or `reply`.
   and no result runs again with a new call ID; a call to a tool that is not idempotent whose `Lease` was sent
   has a started mark and reconciles as `unknown`, while one that was only queued has none and is queued again.
 
+**Answers to a worker** (protocol 1.3). How a worker treats what it receives, besides the successes above:
+
+* To `announce` and `lease`: 204 means lease again, after `Retry-After` if it is given. 409 `conflict` with
+  `data.reason` `hello_required` means announce again. 400, 401 and 404 mean that the configuration is wrong
+  (the version, the token, the worker name or the body) and that repeating the request will not help: the
+  worker reports it and stops, or keeps trying after a growing delay until an operator fixes it. A 500 with
+  `Retry-After` means wait that long; any other 500, and every transport failure (section 11.3), means try again
+  after a growing delay.
+* To `renew` and `delta`: 409 `cancelled`, 504 `deadline_exceeded` and 410 `lease_expired` mean that the lease is
+  over: the worker stops the work and sends nothing more for it.
+* To `reply`: 200, and 410 `lease_expired` with `data.reason` `answered`, mean done. Every other protocol answer
+  also ends the worker's part: the reply was not taken, sending it again cannot change that, and the worker logs
+  it. A transport failure leaves the outcome unknown: the worker sends the same reply again until the lease
+  would have expired, and a duplicate is answered `answered`.
+
 **What a remote worker is trusted with.** A principal that may serve a worker name receives every request of
 every run that names it: task input, controller state and tool arguments. Workspace handles in an `invoke`
 name paths on the runtime's machine, so a remote tool that uses them must run where those paths are
@@ -3463,7 +3589,7 @@ of its own.
 | Response body | At most 16 777 216 bytes. `events` returns fewer events rather than a larger page. | — |
 | Request target (path and query) | MUST accept 4 096 bytes. | 414 from the HTTP layer, a transport failure. |
 | Header section | MUST accept 16 384 bytes. | 431 from the HTTP layer, a transport failure. |
-| JSON nesting | SHOULD accept 128 levels (section 12) and MAY refuse deeper bodies. | 400 `invalid_message`. |
+| JSON nesting | SHOULD accept 128 levels, the body object included (section 12), and MAY refuse deeper bodies. | 400 `invalid_message` at step 7, with `data.path` the first value nested too deeply and no `data.reason`: the body is a JSON text (protocol 1.3). |
 | `wait_ms` of `events`, `result` and `lease` | MAY be capped; a cap is at least 30 000. | The server answers when the cap is reached. |
 | Concurrent waiting requests per principal (`events`, `result` and `lease` that wait) | SHOULD be limited, to no fewer than 16. | Answered at once as if `wait_ms` were 0, with `Retry-After`. |
 | Concurrent event streams per principal | SHOULD be limited, to no fewer than 16. | A stream with `Retry-After` and only a `retry:` line, then closed (section 11.5). |
@@ -3505,7 +3631,13 @@ status this section does not use.
    logs and file names. An implementation MUST NOT use an identifier as a file path without encoding it.
 8. **Resource limits.** A receiver MUST enforce the line limit of section 2.1 and SHOULD limit JSON nesting
    depth (128 levels is enough for every message this document defines, apart from free-form slots). Budgets
-   and deadlines bound everything a controller can request.
+   and deadlines bound everything a controller can request. A receiver that limits nesting accepts at least
+   128 levels of arrays and objects, the message object included (`{"a":[[1]]}` nests three). A deeper message
+   is still a JSON text, not a malformed line: when its `id` can be read it fails at step 7 of section 2.7, as
+   a string with an unpaired surrogate escape does (section 2.6), with `invalid_message` and `data.path` the
+   first array or object nested too deeply (protocol 1.3). A free-form slot filled to the limit can make a
+   message that carries it deeper than 128 levels (an `event` notification wraps an event, a `Lease` wraps a
+   request); a sender cannot rely on such a message being accepted.
 9. **Display.** Events carry untrusted strings (tool names from model output, file paths, prompts). A host
    MUST treat them as untrusted when rendering them.
 10. **Transport.** Pipes to child processes are private to the two processes. The HTTP endpoint requires
@@ -3534,6 +3666,10 @@ Everything a worker needs is in sections 2, 3, 4, 6 and 7. The loop is the same 
         write each reply as one line, then flush
     at end of input: exit
 
+Read and write the pipe as bytes and decode and encode UTF-8 yourself (section 2.1). The runtime copies `LANG`
+and `LC_ALL` to a worker only where it has them (section 9), so a worker may run without a locale, and a
+language's default text encoding may then not be UTF-8 (Ruby, for one, reads standard input as US-ASCII).
+
 **A controller worker** additionally:
 
 1. computes its reply from `input`, `state` and `event` alone, and returns everything it must remember in
@@ -3542,7 +3678,9 @@ Everything a worker needs is in sections 2, 3, 4, 6 and 7. The loop is the same 
 3. returns one of `model`, `tool`, `finish`, `fail`, and other actions only if it offered their capability in
    `hello` and the runtime's `hello` offered it too (section 3.3);
 4. handles an `error` in any event, at least by returning `fail`;
-5. replies with an error object, not with silence, when it cannot decide.
+5. replies with an error object, not with silence, when it cannot decide;
+6. replies `not_found` with `data.controller` to a `decide` whose `controller` names a controller it does not
+   provide; a worker that provides no controller replies the same to every `decide`.
 
 A controller that implements only the base profile can be validated against `DecideRequestBase` and
 `DecideReplyBase` and tested against the exchanges in [`fixtures/exchanges/`](fixtures/exchanges): send every
@@ -3553,8 +3691,10 @@ odd line, compare the reply with the following even line as JSON values.
 1. declares each tool in its `hello` reply with `input_schema`, `effects` and `idempotent` (section 5.2), or,
    without a handshake, has the same declaration written in the run configuration;
 2. answers `invoke` for `tool:<name>` with `value` (`null` if there is nothing to return) or with an error
-   whose code is one of those in section 4.4;
-3. uses only the workspace in `handles` and stays within its `grants` (section 7.6);
+   whose code section 4.4 passes through from a tool, or one of the protocol errors of section 2.7 and of
+   point 5;
+3. uses only the workspace in `handles` and stays within its `grants`, and fails a call without the handle or
+   grant it needs with `tool_failed` and `data.missing` (section 7.6);
 4. returns evidence as `{name, passed, summary?, data?}` and nothing else;
 5. replies `unsupported_capability` to an `invoke` that names something it does not provide;
 6. keeps standard output for protocol lines and writes diagnostics to standard error.
@@ -3569,12 +3709,19 @@ conforming runtime. No knowledge of the runtime's implementation, and no Reins p
         POST /v1/workers/{worker}/lease with {wait_ms: 30000}
         204:                                         lease again (after Retry-After, if given)
         409 conflict, data.reason hello_required:    announce again, then lease again
+        400, 401 or 404 (to hello or lease):         the configuration is wrong: report it and stop,
+                                                     or retry after a growing delay
+        500 with Retry-After:                        wait that long, then lease again
+        other 500, or not a protocol answer:         wait (longer each time), then lease again
         200 {lease, expires_in_ms, request}:
-            handle request as above, renewing the lease (POST …/leases/{lease}/renew) when half of
-            expires_in_ms has passed; on 409 cancelled, 504 deadline_exceeded or 410 lease_expired, stop
+            handle request as above, keeping any state per request by run and id (call IDs repeat
+            across runs); renew the lease (POST …/leases/{lease}/renew) when half of expires_in_ms
+            has passed; on 409 cancelled, 504 deadline_exceeded or 410 lease_expired, stop
             POST …/leases/{lease}/reply with the reply message
             200, or 410 lease_expired with data.reason answered:   done
-            anything else that is not a protocol answer:            send the same reply again
+            another protocol answer:                                 done; the reply was not taken (log it)
+            not a protocol answer:                                   send the same reply again, until the
+                                                                     lease would have expired
 
 Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{lease}` are percent-encoded.
 
@@ -3709,6 +3856,7 @@ follows. Each is normative where it is stated above; the list is an index.
 | `resolve` and `signal` recover a stored run implicitly; reads and `cancel` do not. | 10.3 |
 | A `checkpoint` action has no effect besides making `state` durable; restarting from it is the controller's job. | 10.3 |
 | `model` actions are not subject to policy rules. The order of the permission check, the rule-matching algorithm and the glob syntax. | 10.4 |
+| `path_args` names the paths of a call of a tool the runtime does not know; a call whose paths are not confined to its workspace fails with `validation_failed`. | 5.2, 10.4 |
 | An approval that was allowed but whose binding no longer holds at execution time fails the action with `request_invalidated`. `args_hash` uses RFC 8785. | 10.4 |
 | The runtime states the complete binding in `approval.requested`, although the schema keeps those members optional. | 10.4 |
 | Signals are delivered with the next decide request and do not wake a waiting run. | 10.6 |
@@ -3718,9 +3866,11 @@ follows. Each is normative where it is stated above; the list is an index.
 | The HTTP status mapping, the SSE mapping and the lease rules beyond the list of endpoints. | 11 |
 | Principals and bearer tokens are runtime settings, never on the wire; which principal may host and which remote worker names it may serve. | 11.2 |
 | The order in which an HTTP request is examined; percent-encoding of path parameters; query syntax; an empty `POST` body means `{}`; media types; what a non-protocol answer means. | 11.3 |
+| A path parameter made only of dots is percent-encoded completely, and a server never removes dot segments. | 11.3 |
 | Host-served extensions do not exist over HTTP; HTTP hosts use remote workers and static policies with `defer`. Every host capability is in effect over HTTP. | 11.4, 3.3 |
 | SSE: selection by `Accept`, `Last-Event-ID` before `after`, heartbeats every 15 s, no `end` message, slow readers are disconnected and resume from the log. | 11.5 |
 | Remote workers: `workers` entries of kind `remote` (host capability `remote_workers`); announcements live in memory, the latest wins; leasing is writing; lease states and the order of checks; duplicate and late replies; expiry, cancellation and restarts. | 9, 11.6 |
+| Call IDs are unique within a run only; a leased `invoke` carries the call ID, the host connection's `invoke` an `id` of its own; how a remote worker treats every answer it can receive. | 7.3, 8.12, 11.6 |
 | Limits of the HTTP endpoint and `Retry-After` instead of a rate-limit code. | 11.7 |
 | Schema `$id`s are under `https://github.com/aryehlev/reins/protocol/v1/schema/`; they are identifiers and are never fetched. | 14 |
 | `fixtures/malformed/` for lines that no schema can describe, and the format of `fixtures/MANIFEST.json`. | 14 |

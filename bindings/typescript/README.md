@@ -1,16 +1,17 @@
 # Reins for TypeScript
 
 `reins` is the TypeScript binding of Reins. It starts a `reins-runtime` process and speaks the Reins protocol
-([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output. It has no
+([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output, or connects
+to a runtime's HTTP endpoint (section 11, [Over HTTP](#over-http)). It has no
 runtime dependencies: Node.js 22.18 or later (which runs TypeScript sources directly), ESM only. The package ships
 JavaScript and declarations built with `tsc` (`npm run build` writes `dist/`).
 
 | Import | What it holds |
 |---|---|
-| `reins` | The connection (`Client.connect`, `Client.attach`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`script`), and the composition layer (`Agent`, `ToolSet`, loops, stores). |
+| `reins` | The connection (`Client.connect`, `Client.attach`, `Client.connectHTTP`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`script`), and the composition layer (`Agent`, `ToolSet`, loops, stores). |
 | `reins/tools` | Names of the runtime's built-in tools, the sets `readOnly()` and `editing()`, and `combine` for built-in, host and worker tools; `grants(set)`. |
 | `reins/coding` | The built-in coding controllers: `repair` (`coding.repair`), `review` (`coding.review`), their options, `requireEvidence` for the verification gate, and `repoContext` (`coding.repo`). |
-| `reins/worker` | `serve`: a worker process the runtime starts, serving controllers, tools and models. |
+| `reins/worker` | `serve`: a worker process the runtime starts, serving controllers, tools and models; `serveHTTP`: the same handlers as a remote worker of a runtime's HTTP endpoint. |
 
 ## Finding the runtime
 
@@ -116,6 +117,58 @@ together with a `ReinsError` whose code is `validation_failed`, as the Go and Py
 runtime without `v` fails its call with `invalid_message` (`data.path` `/v`, a missing member), one framed with
 another integer version with `unsupported_version` (`data.received`, `data.supported`).
 
+## Over HTTP
+
+```ts
+import { readFileSync } from "node:fs";
+import { Client, hosted } from "reins";
+
+const token = readFileSync("/run/secrets/reins-host.token", "utf8").trim(); // never in code, a configuration or a log
+const client = await Client.connectHTTP("http://127.0.0.1:8411", token, { worker: "harness", controllers: { mine }, tools: [lint] });
+const snapshot = await client.start({ task: {}, config: { controller: hosted("mine"), tools: ["lint"] } });
+for await (const event of await client.subscribe(snapshot.run, 0)) console.log(event.type);
+await client.close();
+```
+
+`Client.connectHTTP(url, token, options)` is a client of a runtime started with `--http` (see
+[`runtime/README.md`](../../runtime/README.md)). Plain `http://` is accepted only for a loopback address; any
+other host needs `https://` (`options.tls` sets trusted certificates and the like). The token goes in the
+`Authorization` header of every request and nowhere else: it never appears in an error, a diagnostic or an
+event. A URL with a path (`https://host/reins`) prefixes every request path.
+
+Every host operation behaves as on a pipe, with the same types and error codes: `events` with a `waitMs` is a
+long poll, and `subscribe` is an event stream reconnected with `Last-Event-ID` after a dropped connection or a
+restarted runtime (for up to `reconnectTimeoutMs`, 60 s), with the same bounded queue as on a pipe (a reader that
+falls behind ends the stream and opens another after the last event it holds; durable events arrive once, in
+order). `unsubscribe` is local (it closes the stream); unsubscribing a stream that already ended or was
+unsubscribed succeeds, as on a pipe (section 8.5), for the last 4096 of them, and one the client never had is
+`not_found`. Aborting a call's signal closes its request; `close()` closes every request in flight and stops the served
+handlers (the runtime and its runs go on; there is no process to wait for, and `kill()` is `close()`). An answer
+the protocol does not define (a status outside section 11.3, a body that is not JSON, a status that does not
+match its error code, a connection that closed, no answer within the wait plus `requestTimeoutMs`) rejects with a
+`TransportError`, a `ReinsError` with code `internal`: its outcome is unknown, as for a lost reply, and the client
+stays usable. A request the runtime refused before it ran (`too_many_requests`) is sent again after its
+`Retry-After`, at most five times. `wait` shortens its waits so that the answer can arrive within `timeoutMs`.
+
+An HTTP request cannot carry the runtime's requests to the host, so controllers, tools and models are served over
+the remote-worker lease protocol (section 11.6) as the remote worker `options.worker` (a name the token's
+principal may serve): `connectHTTP` announces them before it resolves (`client.hello` is the runtime's answer,
+`client.capabilities` the negotiated capabilities), and a loop leases the requests addressed to them, at most
+`options.leases` (16) at a time, and runs the same handler code as on a pipe: deltas are posted as they come, a
+lease is renewed at half its time (at most every 100 ms, whatever `expires_in_ms` the runtime answers), a renewal
+that fails (the run was cancelled, the deadline passed) or has no answer by the time the lease expires (at least
+1 s) aborts the handler's signal as a `cancel` notification would, and the reply is posted (again, until the lease expires, when
+the connection drops). `start` turns a controller of kind `host` that the client serves into the remote worker's
+(`{kind: "worker", worker}`) and adds the worker to the configuration's `workers` as `{kind: "remote"}`
+(`remoteWorker()`); a tool or model the client serves is named as on a pipe. When the runtime restarts, the loop
+announces the worker again. `policies` is refused with a `TypeError`: a remote worker cannot provide a policy
+(section 11.6), and the runtime refuses a policy of kind `host` over HTTP; use a static policy whose `defer` rules
+the host answers with `resolve`. Without `options.worker` nothing is announced and `hello` throws.
+
+The client uses `node:http` and `node:https`, not `fetch`: the WHATWG URL parser behind `fetch` turns a
+percent-encoded dot segment (`%2E%2E`) back into `..`, so a run named `..` would never reach the runtime. Each
+request has a connection of its own (no agent, no proxy), so that aborting it closes its socket at once.
+
 ## Serving controllers, tools, models and policies
 
 What a host serves is fixed by its `hello` and named in `ClientOptions`:
@@ -138,6 +191,11 @@ const client = await Client.connect({
   policies: { gate: (query) => (query.effects.includes("fs.write") ? policyDefer("writes need approval") : policyAllow()) },
 });
 ```
+
+A tool that names paths in its arguments lists JSON Pointers to them in its spec's `path_args` (protocol 1.3,
+section 5.2), for example `path_args: ["/path"]`: the runtime reads the paths of each call from them, so `paths`
+policy rules match the call, approvals carry and are bound to the paths, and a path outside the workspace is
+refused with `validation_failed` before the tool runs.
 
 Every request runs at once, concurrently with the others, with `call.signal`: it aborts when the runtime sends
 `cancel` (the reply is then never sent), when the request's deadline passes (the reply is `deadline_exceeded`;
@@ -321,6 +379,20 @@ to `graceMs` (5 s) for the handlers and exits with status 0. While it serves, wh
 child processes `"pipe"` or `"ignore"` for theirs. `serve({input, output, exit: false})` serves other streams and
 resolves instead of exiting. Workers serve no policies (only hosts do).
 
+`serveHTTP(options)` serves the same handlers as a remote worker (protocol section 11.6) of a runtime's HTTP
+endpoint: a process the runtime does not start, named in a run's `workers` as `remoteWorker()`. The endpoint,
+token and name come from `options.url`, `options.token` (or the file `options.tokenFile`) and `options.worker`,
+else from `REINS_URL`, the file named by `REINS_TOKEN_FILE` (or `REINS_TOKEN`) and `REINS_WORKER`; the token's
+principal must be allowed to serve the worker (the runtime's `http.principals.<p>.workers`), and the token is never
+logged. serveHTTP deletes `REINS_TOKEN` from `process.env` once it has read the settings, whether it used it or not,
+so that the processes the handlers start do not inherit the token; `REINS_TOKEN_FILE` is still the better choice,
+since the variable is in the process's initial environment (`/proc/<pid>/environ`). It announces the handlers (an announcement that fails rejects), calls `options.ready` with the runtime's
+answer, then leases at most `options.leases` (16) requests at a time until `options.signal` aborts, or, without
+one, until SIGTERM or SIGINT, after which it exits with status 0 (`exit: false` resolves instead). A failing
+endpoint is retried and the announcement repeated when the runtime asks for it (after a restart). Each handler's
+signal is aborted by the request's cancellation, its deadline or the stop; deltas and the reply go to its lease.
+`test/workers/text-tool-worker.ts` serves either way: over HTTP when `REINS_URL` is set.
+
 ## Tests
 
 `npm ci && npx tsc --noEmit && npm test` runs everything (`node --test`). The tests that need a runtime use
@@ -335,27 +407,30 @@ Python out, saying why, without one.
 | File | What it covers |
 |---|---|
 | `json.test.ts`, `schema.test.ts`, `errors.test.ts` | Strict parsing, numbers, RFC 8785 and serde forms; the embedded schemas against the protocol's and its fixtures; the 28 codes. |
-| `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime. |
+| `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime; the release test "run without a terminal": a host program in a new session, with standard input closed and an empty environment, answers an approval through the API and prints the structured result. |
 | `served.test.ts` | A script with host tools, models and a policy against the runtime; capability narrowing; cancellation of a tool call in flight; handlers that throw, block, ignore deadlines, return what cannot be encoded; duplicate IDs; deadlines beyond the longest timer (2^31 ms up to 2^53 − 1 ms) kept, and chained timers that fire at their time. |
 | `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go, Python and TypeScript deciding the same requests and continuing each other's journals (an action created but awaited later, or never, takes its step when awaited, as in Rust and Python), the recorded exchanges, edge cases, the journal bound to the byte, journals in another member order, strings that differ only in normalization, and reordered effects (the same determinism error in every language). |
 | `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store. |
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
 | `adversarial.test.ts` | Every operation abandoned through an aborted signal and through `AbortSignal.timeout`, with no listener or pending call left; `close` with calls, handlers and subscriptions in flight; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count, by bytes, ephemeral bytes, an aborted wait or `close` while it subscribes again, the end of the connection), and against the runtime's log; thrown values without a string form; results and decisions that would not validate; every registry code from a handler; the runtime killed under a subscription, a streamed model and a wait; a worker process (`test/workers/adversarial-worker.ts`) given malformed lines, invalid UTF-8, lone surrogates, exact Unicode, 16 MiB values and deltas, thrown values without a string form, and a handler that ignores its deadline, a cancel and the end of its input. |
 | `process.test.ts` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls; resume by another process after a close and after a kill; many runs on one runtime, closed while calls wait. |
-| `package.test.ts` | `dist/` built with `tsc`, imported through `node_modules` by name and subpath, type-checked by a consumer, and a worker written against it. |
+| `package.test.ts` | `dist/` built with `npm run build` (which removes it first: a file planted there beforehand is gone, and every file left maps to a module of `src/`), imported through `node_modules` by name and subpath, type-checked by a consumer, and a worker written against it. |
 | `mixed.test.ts` | Workers of two languages in one run: a TypeScript controller worker (`test/workers/mixed-controller-worker.ts`) whose run uses a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`, with `PYTHONPATH` in its `env`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a `python3` of 3.10 or later. `test/workers/text-tool-worker.ts` is the TypeScript tool worker of the Python mixed-language test. |
 | `exit.test.ts` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to a JavaScript module with a served editor and small host `capture` and `parity` tools; then `coding.repair` again with a provider served by the test, and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
-| `conformance.test.ts` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance-runner.ts`, `conformance-patterns.ts`); with `REINS_CONFORMANCE_RESULTS` set it writes `typescript.json` for `conformance/MATRIX.md`. |
+| `http.test.ts` | The HTTP transport against a runtime serving `--http` with principals whose tokens the test generates (`http-runtime.ts`): a served controller, tool and model on a run named `..`, and `unsubscribe` of ended streams; error codes kept and tokens absent from errors and diagnostics; a lease renewed past its period and cancelled with the run; abandoned waits; a subscription resumed with `Last-Event-ID` across a runtime killed and restarted on its SQLite store, the remote worker announced again; a reader that falls behind its queue; `serveHTTP` in process and in a worker process, and `REINS_TOKEN` taken out of the environment. Against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, codes kept in chunked bodies, `Retry-After`, path encoding, `close` and aborted calls closing their requests. |
+| `http-faults.test.ts` | `connectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end (also a refusal whose body never ends), wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, a huge or malformed `Retry-After` (one longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `util.inspect` of the client and its open streams; aborted calls with no request or socket left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire. |
+| `conformance.test.ts` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance-runner.ts`, `conformance-patterns.ts`), each scenario over its own transport and over HTTP (or recorded as not applicable there, with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `typescript.json` for `conformance/MATRIX.md`. |
 
 ## Gaps
 
 What the protocol and the runtime lack for the bindings is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
-carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
+carries no deadline), G8 (the journal format is specified only by
 `core/src/script.rs`), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff: the
 exit test reads the diff's text and applies nothing), P7 (no workspace discard) and P8 (no served context builders,
-verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
+verifiers or observers) apply as they do to Go, with H1 (no host-served policies over HTTP) and H2 (a remote
+worker announces again after a runtime restart) of section "Step 7", and so do entries 1 and 2 of step 4 (a decide request carries
 neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
 one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no
 structured model call: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something

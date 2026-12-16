@@ -1,8 +1,9 @@
 # Reins for Python
 
 `reins` is the Python binding of Reins. It starts a `reins-runtime` process and speaks the Reins protocol
-([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output. It also
-serves controllers, tools and models from a worker process that the runtime starts (`reins.worker`). Python 3.10
+([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output, or connects
+to a runtime's HTTP endpoint (section 11, [below](#over-http)). It also serves controllers, tools and models from
+a worker process that the runtime starts, or from a remote worker over HTTP (`reins.worker`). Python 3.10
 or later, standard library only at run time; `pytest` for the tests.
 
 ```sh
@@ -12,11 +13,11 @@ python3 -m pip install bindings/python                         # or as a package
 
 | Module | What it holds |
 |---|---|
-| `reins.aio` | The primary asyncio API: `connect` (starts the runtime), `attach` (any stream pair), `Client` with every host operation, `Subscription` (an async iterator), `find_runtime`, `runtime_args`, `served_capabilities`. |
+| `reins.aio` | The primary asyncio API: `connect` (starts the runtime), `attach` (any stream pair), `connect_http` (a runtime's HTTP endpoint), `Client` with every host operation, `Subscription` (an async iterator), `find_runtime`, `runtime_args`, `served_capabilities`. |
 | `reins` | Typed messages, events and errors; `reins.Client`, a blocking wrapper of `reins.aio` for scripts; served controllers, tools, models and policies; the script controller (`Script`); the composition layer (`Agent`, `Loop`, `ToolSet`, `Run`). |
 | `reins.tools` | Names of the runtime's built-in tools, the sets `read_only()` and `editing()`, `host()`, `worker()` and `combine()` for built-in, host and worker tools, and `grants()`. |
 | `reins.coding` | The built-in coding loops: `repair()` (`coding.repair`), `review()` (`coding.review`), their options, `require()` for the verification gate, and `repo_context()` (`coding.repo`). |
-| `reins.worker` | The worker SDK: `serve(controllers=..., tools=..., models=...)` over standard input and output (section 13). |
+| `reins.worker` | The worker SDK: `serve(controllers=..., tools=..., models=...)` over standard input and output (section 13), `serve_http(...)` as a remote worker of an HTTP endpoint (section 11.6). |
 | `reins.events`, `reins.chat`, `reins.script` | Every event class, the canonical chat shapes of model adapters, and the script controller's helpers. |
 
 ## Finding the runtime
@@ -152,6 +153,57 @@ bounded by `shutdown_timeout`: it cancels served handlers, waits for them and fo
 when a plain-function handler ignores `call.cancelled` (its thread is left running). `async with` and `with`
 close the client; an error from closing does not hide an exception that is already propagating.
 
+## Over HTTP
+
+```python
+token = open("/run/secrets/reins-host.token").read().strip()   # never in code, a configuration or a log
+async with await aio.connect_http("http://127.0.0.1:8411", token, worker="harness",
+                                  controllers={"mine": mine}, tools=[lint]) as client:
+    snapshot = await client.start(reins.Task(), reins.RunConfig(controller=reins.hosted("mine"), tools=["lint"]))
+    async with await client.subscribe(snapshot.run) as events:
+        async for event in events:
+            ...
+```
+
+`aio.connect_http(url, token, ...)` (and `reins.Client.connect_http(url, token, ...)`, blocking) is a client of a
+runtime started with `--http` (see [`runtime/README.md`](../../runtime/README.md)). Plain `http://` is accepted only
+for a loopback address; any other host needs `https://` (`ssl_context=` overrides the default TLS settings). The
+token goes in the `Authorization` header of every request and nowhere else: it never appears in an error, a
+diagnostic or a `repr`. A URL with a path (`https://host/reins`) prefixes every request path.
+
+Every host operation behaves as on a pipe, with the same types and error codes: `events` with a `wait` is a long
+poll, and a `subscribe` is an event stream reconnected with `Last-Event-ID` after a dropped connection or a
+restarted runtime, with the same bounded queue as on a pipe (a reader that falls behind ends the stream and opens
+another after the last event it holds; durable events arrive once, in order). `unsubscribe` is local (it closes
+the stream); unsubscribing a stream that already ended or was unsubscribed succeeds, as on a pipe (section 8.5),
+for the last 4096 of them, and one the client never had is `not_found`. Cancelling the task that awaits a
+call closes its request; `close()` closes every request in flight and stops the served handlers (the runtime and
+its runs go on). An answer the protocol does not define (a status outside section 11.3, a body that is not JSON,
+a status that does not match its error code, a connection that closed, a timeout) raises `reins.TransportError`, a
+`reins.Error` with code `internal`: its outcome is unknown, as for a lost reply, and the client stays usable. A
+request the runtime refused before it ran (`too_many_requests`) is sent again after its `Retry-After`, at most five
+times. The blocking client shortens a `wait` so that the answer can arrive within the call's `timeout`.
+
+An HTTP request cannot carry the runtime's requests to the host, so controllers, tools and models are served over
+the remote-worker lease protocol (section 11.6) as the remote worker `worker=` (a name the token's principal may
+serve): `connect_http` announces them before it returns (`client.hello` holds the answer, `client.capabilities`
+the negotiated capabilities), and a loop leases the requests addressed to them, at most `leases=` (16) at a time,
+and runs the same handler code as on a pipe: deltas are posted as they come, a lease is renewed at half its time
+(at most every 0.1 s, whatever `expires_in_ms` the runtime answers), a renewal that fails (the run was cancelled,
+the deadline passed) or has no answer by the time the lease expires (at least 1 s) cancels the handler as a
+`cancel` notification would, and the reply is posted (again, until the lease expires, when the connection drops). `start` turns a
+controller of kind `host` that the client serves into the remote worker's (`{"kind": "worker", "worker": ...}`)
+and adds the worker to the configuration's `workers` as `{"kind": "remote"}` (`reins.remote_worker()`); a tool or
+model the client serves is named as on a pipe. When the runtime restarts, the loop announces the worker again.
+`policies=` is refused with `ValueError`: a remote worker cannot provide a policy (section 11.6), and the runtime
+refuses a policy of kind `host` over HTTP; use a static policy whose `defer` rules the host answers with
+`resolve`. Without `worker=` nothing is announced and `hello` is `None`.
+
+This is a small HTTP/1.1 client on asyncio streams, standard library only, one connection per request, rather
+than `http.client`: every request must be cancellable while it waits (a cancelled task, `close()`, a long poll
+the caller gave up on, an event stream that stays open for a whole run), and a thread blocked in `http.client`
+cannot be interrupted, while cancelling an asyncio task closes its socket at once. It does not use proxies.
+
 ## Serving controllers, tools, models and policies
 
 ```python
@@ -180,7 +232,11 @@ handler)` or the `@reins.tool` decorator; a model an object with `call(call, del
 object with `decide(query)` or a function. Actions are built with `call_model`, `call_tool`, `finish`, `fail`,
 `fail_with`, `blocked`, `ask_input`, `checkpoint`, `spawn` and `join`. A model receives the canonical chat request
 (`call.chat()`) and returns a `ChatOutput` or its JSON object; `delta(item)` streams `model.delta` events, and a
-tool's `progress(item)` streams `tool.progress` events.
+tool's `progress(item)` streams `tool.progress` events. A tool that names paths in its arguments lists JSON
+Pointers to them in `path_args` (protocol 1.3, section 5.2), for example `@reins.tool("touch", effects=[...],
+path_args=["/path"])`: the runtime reads the paths of each call from them, so `paths` policy rules match the call,
+approvals carry and are bound to the paths, and a path outside the workspace is refused with `validation_failed`
+before the tool runs.
 
 Coroutine functions run as tasks on the connection's loop; plain functions run in threads. Every request runs
 concurrently with the others. The runtime's `cancel` notification (deadline passed, run cancelled, reply no
@@ -369,6 +425,18 @@ still running then cannot be stopped from Python, and a coroutine that swallows 
 loop alive, so `serve` ends the process with `os._exit(0)` after flushing standard error. `serve_async(...)` is
 the same on a running loop with any file descriptors, and returns whether every handler stopped.
 
+`worker.serve_http(url, token_file=..., worker="py", tools=[parity])` serves the same handlers as a remote
+worker of a runtime's HTTP endpoint (section 11.6), with the lease loop described [above](#over-http): a run
+names it with `workers={"py": reins.remote_worker()}`, and the runtime does not start it. The endpoint, token
+and name default to `$REINS_URL`, the file named by `$REINS_TOKEN_FILE` (or `$REINS_TOKEN`) and
+`$REINS_WORKER`; the token's principal must be allowed to serve the name (`http.principals.<p>.workers`).
+`serve_http` removes `$REINS_TOKEN` from `os.environ` once it has read the settings, whether it used it or
+not, so that the processes the handlers start do not inherit the token; `$REINS_TOKEN_FILE` is still the
+better choice, since the variable stays in the process's initial environment (`/proc/<pid>/environ`).
+`ready=` is called with the runtime's answer once the announcement was taken; an announcement that fails raises.
+It serves until SIGTERM or SIGINT, then stops leasing and cancels what is in flight as `serve` does at the end of
+its input. `serve_http_async(..., stop=event)` is the same on a running loop.
+
 ## Tests
 
 `cd bindings/python && python3 -m pytest -q` runs everything, offline, without credentials, a terminal or
@@ -389,7 +457,7 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | File | What it covers |
 |---|---|
 | `test_json.py`, `test_schema.py` | RFC 8785 canonical JSON, strict parsing, `serde_json` number text, unpaired surrogates found by path, the line splitter and encoder at 16 MiB, the schema validator against the protocol's fixtures, schema drift. |
-| `test_client.py` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`, the synchronous client. |
+| `test_client.py` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`, the synchronous client; the release test "run without a terminal": a host program in a new session, with standard input at end of file and an empty environment, answers an approval through the API and prints the structured result. |
 | `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
 | `test_fake.py` | A fake runtime over a socket pair (`aio.attach`): lines of 16 MiB and one byte more, `unsupported_version`, `unsupported_op`, `invalid_message` with `data.path`, decide without `op`, ignored cancels and replies, connection faults, unknown event types and members, ephemeral floods, no deltas after `cancel`, handlers that raise, return bad codes, values, evidence or data, block, or ignore their deadline, duplicate request IDs, artifact reads that are not the artifact, `wait` near its deadline (one `result` request), every registry code. |
 | `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
@@ -399,17 +467,21 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
 | `test_exit.py` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to Python with a served editor and the parity worker `tests/workers/parity_worker.py`; then `coding.repair` again with a provider served by the test (part E), and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
 | `test_adversarial.py` | Cancellation (task cancel, `wait_for`) of every call without leaked tasks; exceptions without a string form and decisions or results that would not validate, answered once; `close` with calls, handlers and subscriptions in flight; the runtime killed under a subscription, a streamed model and the synchronous client; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count and by bytes, against a fake and against the runtime); subscriptions closed by either side; unknown members and codes kept; every registry code (checked against the schema) raised by a handler; handlers that swallow cancellation or return what cannot be sent; the synchronous client in a running loop; a worker (`tests/workers/adversarial_worker.py`) given malformed lines, invalid UTF-8, lone surrogates, Unicode, 16 MiB replies, cancels and a handler that never returns. |
-| `test_conformance.py` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance_runner.py`, `conformance_patterns.py`); with `REINS_CONFORMANCE_RESULTS` set it writes `python.json` for `conformance/MATRIX.md`. |
+| `test_http.py` | The HTTP client against the runtime (`tests/http_runtime.py` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): served controller, tool and model with a run ID of `..`, event streams that end, `unsubscribe` of ended streams, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file (the worker announced again), a slow reader that loses no durable event, a remote worker served with `serve_http_async` and one in a process (`text_tool_worker.py` with `$REINS_URL`), `$REINS_TOKEN` taken out of the environment; against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, protocol errors in chunked bodies, `Retry-After`, path encoding and prefixes, `close` and cancellation closing requests in flight. |
+| `test_http_faults.py` | The HTTP client and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, `Retry-After` and `retry:` values that are huge or malformed (a `Retry-After` longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `repr` and `vars`; every call cancelled with no task or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire. |
+| `test_conformance.py` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance_runner.py`, `conformance_patterns.py`), each scenario over its own transport and over HTTP (or recorded as not applicable there, with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `python.json` for `conformance/MATRIX.md`. |
+| `test_package.py` | The sdist and the wheel, built with `python -m build --no-isolation` from a copy with compiled caches planted in it, hold the package and its metadata and nothing else (no tests, no caches); skipped without `build` or setuptools 77 or later. |
 
 ## Gaps
 
 What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), G4 (a decide request
-carries no deadline), G6 (`unsubscribe` of a finished subscription), G8 (the journal format is specified only by
+carries no deadline), G8 (the journal format is specified only by
 `core/src/script.rs`), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff:
 the exit test reads the diff's text and applies nothing), P7 (a trial workspace cannot be discarded) and P8 (no
-served context builders, verifiers or observers) apply to Python as they do to Go, and so do entries 1 and 2 of
+served context builders, verifiers or observers) apply to Python as they do to Go, with H1 (no host-served
+policies over HTTP) and H2 (a remote worker announces again after a runtime restart) of section "Step 7", and so do entries 1 and 2 of
 step 4 (a decide request carries neither the run's tool specifications nor its `verify.require`: `coding.repair`
 writes its checks and the gate from one list and checks that the tools it uses are tools of the run, and a script
 names its tools itself); S1 (no structured model call), S2 (an output cannot hold the diff) and S3 (a worker's

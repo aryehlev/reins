@@ -115,7 +115,8 @@ def run_config(workers: dict) -> dict:
             "default": "deny",
             "rules": [
                 {"effect": "fs.read", "decision": "allow"},
-                {"tool": "file.write", "decision": "defer", "deadline_ms": 60000},
+                # Matches only because the tool names its paths with path_args (section 5.2).
+                {"tool": "file.write", "paths": ["*.rb"], "decision": "defer", "deadline_ms": 60000},
                 {"tool": "ruby.test", "decision": "allow"},
             ],
         },
@@ -497,9 +498,9 @@ def test_tool_worker_on_its_pipe(schemas, tmp_path):
 
         no_grant = call("file.write", {"path": "greet.rb", "content": FIX_2, "base_sha256": sha256(GREET.encode())},
                         grants=("fs.read",))
-        assert no_grant["error"]["code"] == "x_grant_missing" and no_grant["error"]["data"]["missing"] == ["fs.write"]
+        assert no_grant["error"]["code"] == "tool_failed" and no_grant["error"]["data"]["missing"] == ["fs.write"]
         no_root = call("file.read", {"path": "greet.rb"}, handles={})
-        assert no_root["error"]["code"] == "x_no_workspace"
+        assert no_root["error"]["code"] == "tool_failed" and no_root["error"]["data"]["missing"] == ["workspace"]
 
         stale = call("file.write", {"path": "greet.rb", "content": FIX_2, "base_sha256": sha256(b"something else")})
         assert stale["error"]["code"] == "stale_revision" and stale["error"]["data"]["paths"] == ["greet.rb"]
@@ -647,6 +648,45 @@ def test_controller_and_model_workers_on_their_pipes(schemas, tmp_path):
     assert traffic.unanswered() == []
 
 
+def test_a_cancelled_model_stream_stops_on_its_pipe(schemas, tmp_path):
+    """Section 7.5 for a model: a cancel in the middle of a stream stops the deltas and the call is never
+    answered; the worker goes on serving the next call."""
+    script = tmp_path / "turns.json"
+    script.write_text(json.dumps(turns(delay_ms=3000)))
+    traffic = WorkerTraffic(schemas)
+    model = ruby_worker("model", "--script", str(script))
+    try:
+        handshake(model, traffic, ["model", "tool", "finish", "fail"])
+        chat = {"v": 1, "id": "call_slow", "op": "invoke", "capability": "model:ruby-scripted", "run": "r1",
+                "args": {"system": "You fix Ruby.", "messages": [{"role": "user", "content": TASK["task"]}]},
+                "deadline_ms": 10000, "effect": "r1/1", "options": {"role": "coder"}}
+        traffic.to_worker("slow model", chat)
+        model.send(chat)
+        first = model.next(10)
+        assert first["id"] == "call_slow" and "delta" in first, first
+        traffic.from_worker("slow model delta", first)
+        cancel = {"v": 1, "op": "cancel", "id": "call_slow"}
+        traffic.to_worker("cancel", cancel)
+        model.send(cancel)
+        # Without the cancel, the next of its four deltas would come within 0.75 s.
+        assert model.silent(1.5), "a cancelled stream stops and its call is not answered"
+
+        again = dict(chat, id="call_next", args={**chat["args"], "messages": [
+            {"role": "user", "content": TASK["task"]}, {"role": "assistant", "content": "first"},
+            {"role": "user", "content": "again"}]})
+        traffic.to_worker("next model", again)
+        model.send(again)
+        answer, items = model.reply("call_next")
+        for item in items:
+            traffic.from_worker("next model delta", item)
+        traffic.from_worker("next model", answer)
+        assert answer["value"]["text"].startswith("Treat an empty name"), answer
+    finally:
+        assert model.close() == 0
+    assert traffic.problems == [], traffic.problems
+    assert traffic.unanswered() == []
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # 3. A run over stdio: the runtime starts the Ruby workers; a JSON Lines host written here drives it
 
@@ -773,6 +813,7 @@ def test_stdio_run_with_ruby_workers(schemas, runtime_bin, tmp_path):
 
         types = [event["type"] for event in events]
         assert types.count("approval.requested") == 2 and types.count("approval.resolved") == 2
+        assert [e.get("paths") for e in events if e["type"] == "approval.requested"] == [["greet.rb"]] * 2
         assert [e["data"] for e in events if e["type"] == "custom"] == [{"attempt": 1, "passed": False},
                                                                          {"attempt": 2, "passed": True}]
         assert "model.delta" in types and "tool.progress" in types, "worker stream items reach the host"

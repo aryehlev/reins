@@ -22,6 +22,7 @@ mod sse;
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -203,6 +204,13 @@ impl Endpoint {
         let address = listener
             .local_addr()
             .map_err(|error| format!("the HTTP listener has no address: {error}"))?;
+        // The endpoint is plain HTTP with bearer tokens: on loopback only (section 12, rule 10),
+        // whether the settings name the address or an embedder hands over a listener.
+        if !address.ip().is_loopback() {
+            return Err(format!(
+                "the HTTP listener is bound to {address}, which is not a loopback address; the endpoint has no TLS and serves loopback only"
+            ));
+        }
         listener
             .set_nonblocking(true)
             .map_err(|error| format!("the HTTP listener cannot be used: {error}"))?;
@@ -294,8 +302,103 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
+/// A connection whose writes wait at most `stall` for the client to take bytes. hyper bounds
+/// the time to read a request head and the runtime the time to read a body, but nothing bounds
+/// a write: a client that pipelines requests and reads none of the answers, or stops reading an
+/// event stream, would otherwise keep its connection (and its place among the connections)
+/// forever, without even a token.
+struct Guarded {
+    stream: tokio::net::TcpStream,
+    stall: Duration,
+    /// Set while a write waits; reset by every write that makes progress.
+    waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Guarded {
+    fn new(stream: tokio::net::TcpStream, stall: Duration) -> Self {
+        Self {
+            stream,
+            stall,
+            waiting: None,
+        }
+    }
+
+    /// The outcome of a write that made progress, or the end of the connection once its
+    /// writes have waited `stall`.
+    fn guard<T>(
+        &mut self,
+        context: &mut Context<'_>,
+        polled: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if polled.is_ready() {
+            self.waiting = None;
+            return polled;
+        }
+        let stall = self.stall;
+        let waiting = self
+            .waiting
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(stall)));
+        match waiting.as_mut().poll(context) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client took nothing of the answer in time",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for Guarded {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_read(context, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for Guarded {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_write(context, buffer);
+        this.guard(context, polled)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_write_vectored(context, buffers);
+        this.guard(context, polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_flush(context);
+        this.guard(context, polled)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.stream).poll_shutdown(context);
+        this.guard(context, polled)
+    }
+}
+
 async fn serve(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
     let limits = &shared.settings.limits;
+    let stream = Guarded::new(stream, Duration::from_millis(limits.write_stall_ms));
     let service_shared = shared.clone();
     let service = service_fn(move |request| {
         let shared = service_shared.clone();

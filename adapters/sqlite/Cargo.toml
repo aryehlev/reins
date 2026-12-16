@@ -19,7 +19,10 @@ reins-core = { workspace = true }
 # serde_json parses about a third of all doubles one unit in the last place off, so a record read
 # back would differ from the one committed (the engine compares them to find out whether a commit
 # it never heard back from was applied).
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# `unbounded_depth`: documents nest up to `MAX_JSON_DEPTH` levels, more than serde_json's own 127;
+# the store measures a document before it lifts that limit.
+serde_json = { workspace = true, features = ["float_roundtrip", "unbounded_depth"] }
+serde = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 # SQLite compiled into the crate (`bundled`): no system library, the same SQLite everywhere.
@@ -27,7 +30,6 @@ tokio = { workspace = true }
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
 [dev-dependencies]
-serde = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # Temporary database files for the tests.
 tempfile = "3.10"

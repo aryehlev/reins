@@ -1,5 +1,7 @@
 // The TypeScript runner of the compatibility suite: every scenario of conformance/scenarios through
-// the public API of this package (conformance/README.md, "Writing a runner").
+// the public API of this package (conformance/README.md, "Writing a runner"), once over the
+// scenario's own transport (pipes, attach or raw) and once over HTTP. A scenario that declares
+// not_applicable for a transport is recorded as not applicable there, with its reason, and skipped.
 //
 // REINS_CONFORMANCE_ONLY=a,b runs only the scenarios whose names contain one of the substrings, and
 // then writes no results file; REINS_CONFORMANCE_RESULTS=dir writes dir/typescript.json after an
@@ -24,10 +26,30 @@ const PARALLEL = 8;
 
 interface Verdict {
   name: string;
+  transport: string;
   digest: string;
   outcome: string;
   detail?: string;
   ms: number;
+}
+
+/** How the package reaches the runtime in a scenario's run other than HTTP. */
+function nativeTransport(doc: JsonMap): string {
+  const transport = doc["transport"];
+  return transport === "fake" ? "attach" : transport === "raw" ? "raw" : "pipes";
+}
+
+/** The scenario's reason why it cannot be played over the transport, or undefined. */
+function notApplicable(doc: JsonMap, transport: string): string | undefined {
+  const declared = doc["not_applicable"];
+  if (!isObject(declared)) return undefined;
+  const reason = declared[transport === "http" ? "http" : "pipes"];
+  return typeof reason === "string" ? reason : undefined;
+}
+
+function compare(a: Verdict, b: Verdict): number {
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  return a.transport < b.transport ? -1 : a.transport > b.transport ? 1 : 0;
 }
 
 function only(): string[] {
@@ -76,9 +98,11 @@ function writeResults(directory: string, verdicts: Verdict[]): void {
     package: "reins (bindings/typescript)",
     runner: RUNNER,
     scenarios: [...verdicts]
-      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-      .map(({ name, digest, outcome, detail }) => (detail === undefined ? { digest, name, outcome } : { detail, digest, name, outcome })),
-    transports: ["pipes", "attach", "raw"],
+      .sort(compare)
+      .map(({ name, transport, digest, outcome, detail }) =>
+        detail === undefined ? { digest, name, outcome, transport } : { detail, digest, name, outcome, transport },
+      ),
+    transports: ["pipes", "attach", "raw", "http"],
     version: VERSION,
   };
   mkdirSync(directory, { recursive: true });
@@ -89,15 +113,20 @@ test("conformance", { skip: noRuntime }, async (t) => {
   const runtime = needRuntime();
   const scenarios = loadScenarios();
   const verdicts: Verdict[] = [];
-  const queue = [...scenarios];
+  const queue = scenarios.flatMap((scenario) => [nativeTransport(scenario.doc), "http"].map((transport) => ({ ...scenario, transport })));
   const worker = async () => {
     for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-      const { doc, digest } = next;
-      const started = Date.now();
+      const { doc, digest, transport } = next;
       const name = String(doc["name"]);
-      const failure = await runScenario(doc, runtime);
+      const reason = notApplicable(doc, transport);
+      if (reason !== undefined) {
+        verdicts.push({ name, transport, digest, outcome: "not_applicable", detail: reason, ms: 0 });
+        continue;
+      }
+      const started = Date.now();
+      const failure = await runScenario(doc, runtime, transport === "http");
       const expected = knownFailure(doc, RUNNER);
-      const verdict: Verdict = { name, digest, outcome: "passed", ms: Date.now() - started };
+      const verdict: Verdict = { name, transport, digest, outcome: "passed", ms: Date.now() - started };
       if (failure !== undefined && expected) Object.assign(verdict, { outcome: "expected_failure", detail: failure });
       else if (failure !== undefined) Object.assign(verdict, { outcome: "failed", detail: failure });
       else if (expected) Object.assign(verdict, { outcome: "unexpected_pass", detail: "the scenario is marked expected_failure but passed" });
@@ -107,12 +136,14 @@ test("conformance", { skip: noRuntime }, async (t) => {
   await Promise.all(Array.from({ length: PARALLEL }, worker));
   const directory = process.env["REINS_CONFORMANCE_RESULTS"] ?? "";
   if (directory !== "" && only().length === 0) writeResults(directory, verdicts);
-  for (const verdict of [...verdicts].sort((a, b) => (a.name < b.name ? -1 : 1))) {
-    await t.test(`${verdict.name} (${verdict.outcome} in ${verdict.ms} ms)`, () => {
-      assert.ok(
-        verdict.outcome !== "failed" && verdict.outcome !== "unexpected_pass",
-        `${verdict.name}: ${verdict.outcome}: ${verdict.detail ?? ""}`,
-      );
+  for (const verdict of [...verdicts].sort(compare)) {
+    const label = `${verdict.name}/${verdict.transport}`;
+    if (verdict.outcome === "not_applicable") {
+      await t.test(label, { skip: `not applicable over ${verdict.transport}: ${verdict.detail ?? ""}` }, () => undefined);
+      continue;
+    }
+    await t.test(`${label} (${verdict.outcome} in ${verdict.ms} ms)`, () => {
+      assert.ok(verdict.outcome !== "failed" && verdict.outcome !== "unexpected_pass", `${label}: ${verdict.outcome}: ${verdict.detail ?? ""}`);
     });
   }
 });

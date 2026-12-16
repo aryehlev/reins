@@ -162,6 +162,13 @@ def test_served_controller_tool_and_model(server: HttpRuntime) -> None:
             # After the final event a subscription ends at once, as on a pipe.
             again = await client.subscribe(snapshot.run, page.next)
             assert await drain(again) == [] and again.ended
+            # Unsubscribing a subscription that ended succeeds and sends nothing, also a second time, as on a
+            # pipe (section 8.5); a subscription this client never had is not found.
+            for sub in [subscription.id, again.id, again.id]:
+                await client.unsubscribe(sub)
+            with pytest.raises(reins.Error) as unknown:
+                await client.unsubscribe("sse-never")
+            assert unknown.value.code == reins.Code.NOT_FOUND
             # The artifact of a run that has none is not found, with the code of a pipe.
             with pytest.raises(reins.Error) as missing:
                 await client.artifact(snapshot.run, "sha256:" + "0" * 64)
@@ -347,6 +354,15 @@ def test_answers_outside_the_protocol_are_transport_failures() -> None:
                     with pytest.raises(reins.TransportError):
                         await client.result("r/1")
                     assert not answers, name
+                # A version mismatch (a runtime of another major version, section 11.3) is a protocol error
+                # with its data, not a transport failure.
+                answers.append(response(400, b'{"error":{"code":"unsupported_version","message":"this runtime serves '
+                                             b'version 2","data":{"supported":{"min":2,"max":2},"received":1}}}'))
+                with pytest.raises(reins.Error) as mismatch:
+                    await client.result("r/1")
+                assert not isinstance(mismatch.value, reins.TransportError)
+                assert mismatch.value.code == reins.Code.UNSUPPORTED_VERSION
+                assert mismatch.value.data == {"supported": {"min": 2, "max": 2}, "received": 1}
                 # A protocol error keeps its code, in a chunked body too.
                 answers.append(response(409, b'{"error":{"code":"stale_revision","message":"x","retryable":true}}', chunked=True))
                 with pytest.raises(reins.Error) as stale:
@@ -628,6 +644,32 @@ def test_a_remote_worker_serves_a_tool(server: HttpRuntime) -> None:
     run(main(), timeout=120)
 
 
+def test_serve_http_takes_the_token_out_of_the_environment(server: HttpRuntime,
+                                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token read from $REINS_TOKEN is removed from the environment, so that the processes a handler starts
+    do not inherit it; one given as token= removes the variable too."""
+    monkeypatch.delenv(worker.TOKEN_FILE_ENV, raising=False)
+
+    async def serve_once(**token: str) -> None:
+        # The announcement needs the token; the worker stops as soon as it was taken.
+        stop = asyncio.Event()
+        serving = worker.serve_http_async(server.endpoint, worker="pyw", tools=[], log=lambda text: None,
+                                          ready=lambda answer: stop.set(), stop=stop, **token)
+        assert await asyncio.wait_for(serving, 30) is True
+        assert stop.is_set()
+
+    secret = server.tokens["workers"]
+    monkeypatch.setenv(worker.TOKEN_ENV, secret)
+    run(serve_once(), timeout=60)
+    assert (worker.TOKEN_ENV in os.environ) is False
+    child = subprocess.run(["env"], capture_output=True, check=True, text=True).stdout
+    assert (secret in child or f"{worker.TOKEN_ENV}=" in child) is False
+
+    monkeypatch.setenv(worker.TOKEN_ENV, new_token())
+    run(serve_once(token=secret), timeout=60)
+    assert (worker.TOKEN_ENV in os.environ) is False
+
+
 def test_serve_http_in_a_worker_process(server: HttpRuntime) -> None:
     """The text tool worker of the mixed-language tests serves over HTTP when $REINS_URL is set, prints
     ready once announced, and exits 0 on SIGTERM."""
@@ -680,3 +722,52 @@ def test_serve_http_in_a_worker_process(server: HttpRuntime) -> None:
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+def test_leases_of_two_runs_with_the_same_call_id_stay_apart(server: HttpRuntime) -> None:
+    """Two runs call the same served tool at once. Call IDs are unique within a run only, so both leased requests
+    have the same id; the binding keeps them apart by their leases, each run gets its own value, and a handler
+    sees the call ID of its run's events (section 11.6)."""
+    seen: dict[str, str] = {}
+    calls: list[str] = []
+    both = asyncio.Event()
+
+    @reins.tool("gate", description="Waits for the other run's call.", input_schema={"type": "object"}, idempotent=True)
+    async def gate(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+        calls.append(call.run)
+        seen[call.run] = call.id
+        if len(seen) == 2:
+            both.set()
+        await both.wait()
+        return reins.ToolResult({"run": call.run})
+
+    async def caller(call: reins.DecideCall) -> reins.Decision:
+        if call.event.type == "start":
+            return reins.Decision(reins.call_tool("gate", {}))
+        return reins.Decision(reins.finish(call.event.value))
+
+    async def main() -> None:
+        logs = Logs()
+        client = await connect(server, logs, worker="py-host", controllers={"caller": caller}, tools=[gate])
+        try:
+            for name in ("first", "second"):
+                await client.start(
+                    reins.Task(),
+                    reins.RunConfig(controller=reins.hosted("caller"), tools=["gate"], policy=reins.static_policy(reins.ALLOW)),
+                    run=name,
+                )
+            for name in ("first", "second"):
+                # Well within the lease time: neither call was taken for the other and leased again.
+                result = await client.wait(name, timeout=15)
+                assert result.status == reins.Status.COMPLETED, result
+                assert result.output == {"run": name}
+                page = await client.events(name, limit=1000)
+                started = [event.raw for event in page.events if event.type == "tool.started"]
+                assert len(started) == 1 and started[0]["call"] == seen[name], (started, seen)
+            assert seen["first"] == seen["second"], f"the test needs equal call IDs: {seen}"
+            assert sorted(calls) == ["first", "second"], calls
+        finally:
+            await client.close()
+        logs.check(server)
+
+    run(main(), timeout=120)

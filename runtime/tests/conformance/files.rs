@@ -75,20 +75,68 @@ fn scenario_and_result_files_satisfy_their_schemas() {
             .collect::<Vec<_>>(),
         ["go", "python", "rust", "typescript"]
     );
+    let by_name: std::collections::HashMap<&str, &Value> = found
+        .iter()
+        .map(|(stem, scenario)| (stem.as_str(), scenario))
+        .collect();
+    let mut pairs: Vec<(&str, &str)> = names
+        .iter()
+        .flat_map(|name| {
+            [
+                (*name, crate::native_transport(by_name[name])),
+                (*name, "http"),
+            ]
+        })
+        .collect();
+    pairs.sort_unstable();
     for (stem, report) in &reports {
         if let Err(issues) = results.validate(report) {
             panic!("results/{stem}.json: {issues:?}");
         }
         assert_eq!(report["runner"], stem.as_str());
-        // Every scenario has a result, and every result a scenario.
-        let mut reported: Vec<&str> = report["scenarios"]
+        assert_eq!(
+            report["transports"],
+            json!(["pipes", "attach", "raw", "http"]),
+            "results/{stem}.json: every runner plays every transport"
+        );
+        // Every scenario has a result over its own transport and one over HTTP, and every
+        // result a scenario.
+        let mut reported: Vec<(&str, &str)> = report["scenarios"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|item| item["name"].as_str().unwrap())
+            .map(|item| {
+                (
+                    item["name"].as_str().unwrap(),
+                    item["transport"].as_str().unwrap(),
+                )
+            })
             .collect();
         reported.sort_unstable();
-        assert_eq!(reported, names, "results/{stem}.json");
+        assert_eq!(reported, pairs, "results/{stem}.json");
+        // A pair is not applicable exactly when its scenario declares it, for the reason the
+        // scenario gives.
+        for item in report["scenarios"].as_array().unwrap() {
+            let name = item["name"].as_str().unwrap();
+            let transport = item["transport"].as_str().unwrap();
+            match crate::not_applicable(by_name[name], transport) {
+                Some(reason) => {
+                    assert_eq!(
+                        item["outcome"], "not_applicable",
+                        "results/{stem}.json: {name} over {transport}"
+                    );
+                    assert_eq!(
+                        item["detail"],
+                        reason.as_str(),
+                        "results/{stem}.json: {name}"
+                    );
+                }
+                None => assert_ne!(
+                    item["outcome"], "not_applicable",
+                    "results/{stem}.json: {name} over {transport} applies"
+                ),
+            }
+        }
         // ... for the scenario file as it is now.
         for item in report["scenarios"].as_array().unwrap() {
             let name = item["name"].as_str().unwrap();
@@ -224,6 +272,31 @@ fn broken_scenarios_and_results_are_rejected() {
             "a digest that is not one",
             changed(&report, |r| {
                 r["scenarios"][0]["digest"] = json!("SHA256:0123456789abcdef")
+            }),
+        ),
+        (
+            "a result without its transport",
+            changed(&report, |r| {
+                drop(
+                    r["scenarios"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("transport"),
+                )
+            }),
+        ),
+        (
+            "a result over an unknown transport",
+            changed(&report, |r| {
+                r["scenarios"][0]["transport"] = json!("carrier-pigeon")
+            }),
+        ),
+        (
+            "not_applicable without the reason",
+            changed(&report, |r| {
+                let item = r["scenarios"][0].as_object_mut().unwrap();
+                item.insert("outcome".into(), json!("not_applicable"));
+                item.remove("detail");
             }),
         ),
     ];
@@ -374,7 +447,9 @@ fn the_matrix_generator_is_deterministic() {
     let (status, stderr) = copy.generate(&["--check"], &[]);
     assert_eq!(status, 1, "a changed scenario left its results current");
     assert!(
-        stderr.contains("4 stale results") && stderr.contains("go: results-events-cursor"),
+        stderr.contains("8 stale results")
+            && stderr.contains("go: results-events-cursor (pipes)")
+            && stderr.contains("go: results-events-cursor (http)"),
         "{stderr}"
     );
     let (status, stderr) = copy.generate(&[], &[]);
@@ -385,11 +460,15 @@ fn the_matrix_generator_is_deterministic() {
         .find(|line| line.starts_with("| [`results-events-cursor`]"))
         .unwrap();
     assert!(
-        row.ends_with("| **STALE** | **STALE** | **STALE** | **STALE** |"),
+        row.ends_with(
+            "| **STALE** · **STALE** | **STALE** · **STALE** | **STALE** · **STALE** \
+             | **STALE** · **STALE** |"
+        ),
         "{row}"
     );
     assert!(stale.contains("## Stale results"));
-    assert!(stale.contains("* `python`: `results-events-cursor`"));
+    assert!(stale.contains("* `python`: `results-events-cursor (pipes)`"));
+    assert!(stale.contains("* `python`: `results-events-cursor (http)`"));
     let (status, _) = copy.generate(&["--check"], &[]);
     assert_eq!(status, 1, "--check passed with stale results");
     // Line endings do not change a digest: the same file with CR LF is current.
@@ -415,7 +494,7 @@ fn the_matrix_generator_is_deterministic() {
             .unwrap();
     let raw_failed = changed(&go, |report| {
         for item in report["scenarios"].as_array_mut().unwrap() {
-            if item["name"] == "version-mismatch" {
+            if item["name"] == "version-mismatch" && item["transport"] == "raw" {
                 item["outcome"] = json!("failed");
                 item["detail"] = json!("the runtime answered wrongly");
             }
@@ -459,7 +538,7 @@ fn the_matrix_generator_is_deterministic() {
         .find(|line| line.starts_with("| [`version-mismatch`]"))
         .unwrap();
     assert!(
-        cells.ends_with("| pass† | **FAIL**† | pass† | pass† |"),
+        cells.ends_with("| pass · n/a† | **FAIL** · n/a† | pass · n/a† | pass · n/a† |"),
         "{cells}"
     );
     copy.write("results/go.json", &go, true);

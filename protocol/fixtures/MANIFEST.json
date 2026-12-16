@@ -163,8 +163,8 @@
       "schema": "schema/common.schema.json",
       "definition": "ToolSpec",
       "kind": "type",
-      "valid": 3,
-      "invalid": 7
+      "valid": 4,
+      "invalid": 12
     },
     {
       "schema": "schema/common.schema.json",
@@ -976,6 +976,11 @@
       "expected": "valid"
     },
     "fixtures/valid/common/ToolSpec/parity.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ToolSpec/path-args.json": {
       "schema": "schema/common.schema.json",
       "definition": "ToolSpec",
       "expected": "valid"
@@ -2663,6 +2668,36 @@
       "definition": "ToolSpec",
       "expected": "invalid",
       "reason": "A tool name contains a space."
+    },
+    "fixtures/invalid/common/ToolSpec/path-args-bad-escape.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "path_args holds /a~2b, whose ~ is not followed by 0 or 1."
+    },
+    "fixtures/invalid/common/ToolSpec/path-args-not-a-pointer.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "path_args holds path, which is not a JSON Pointer: it does not start with /."
+    },
+    "fixtures/invalid/common/ToolSpec/path-args-not-strings.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "path_args holds an array where a pointer string is required."
+    },
+    "fixtures/invalid/common/ToolSpec/path-args-repeated.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "path_args lists /path twice."
+    },
+    "fixtures/invalid/common/ToolSpec/path-args-whole-document.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ToolSpec",
+      "expected": "invalid",
+      "reason": "path_args holds the empty pointer, which names all of args, not a path."
     },
     "fixtures/invalid/common/ToolSpec/unknown-effect.json": {
       "schema": "schema/common.schema.json",
@@ -4556,6 +4591,11 @@
       "status": 200,
       "sha256": "a99bd85684cb19e700f6e14d3204b4d109aeaefecc72c0da9fccfc0085df4435"
     },
+    "fixtures/http/cancel/dot-segment-run.json": {
+      "operation": "cancel",
+      "status": 200,
+      "sha256": "0062c0f148f94a7bfec9bd1dde28960b20e0709669d82d3ee01608508e3f8def"
+    },
     "fixtures/http/cancel/empty-body.json": {
       "operation": "cancel",
       "status": 200,
@@ -4636,6 +4676,11 @@
       "status": 204,
       "sha256": "8ec87cc76ae76a8476498b7ba4469f05607603d50e17118fb77a2bb34f4d5bb2"
     },
+    "fixtures/http/lease/query-parameter.json": {
+      "operation": "lease",
+      "status": 400,
+      "sha256": "de152bbb598e25abdfe8c50791c3488c0a1c1e86969d3e6e52927b74e8f0d06b"
+    },
     "fixtures/http/renew/cancelled.json": {
       "operation": "renew",
       "status": 409,
@@ -4690,6 +4735,11 @@
       "operation": "reply",
       "status": 410,
       "sha256": "f824c0ca2a58b1a8998e9f8a709cc187f5dfc7d797372edfcad16d67a37dc42b"
+    },
+    "fixtures/http/reply/request-shaped.json": {
+      "operation": "reply",
+      "status": 400,
+      "sha256": "c5ab3e35463b1a8db3436d4736fc523b15c6eedc524ca5e42718bbd295b24ad3"
     },
     "fixtures/http/reply/tool-error.json": {
       "operation": "reply",

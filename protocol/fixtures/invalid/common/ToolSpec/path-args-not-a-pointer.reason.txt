@@ -1,0 +1,1 @@
+path_args holds path, which is not a JSON Pointer: it does not start with /.

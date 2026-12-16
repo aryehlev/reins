@@ -2,11 +2,12 @@
 
 `github.com/aryehlev/reins/bindings/go` is the Go binding of Reins. It starts a `reins-runtime` process and
 speaks the Reins protocol ([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard
-input and output. It uses the standard library only. Go 1.24 or later.
+input and output, or connects to a runtime's HTTP endpoint (section 11, [`ConnectHTTP`](#over-http)). It uses
+the standard library only. Go 1.24 or later.
 
 | Package | What it holds |
 |---|---|
-| `reins` | The connection (`Connect`, `Attach`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`Script`), and the composition layer (`New`, `Config`, `Agent`). |
+| `reins` | The connection (`Connect`, `Attach`, `ConnectHTTP`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`Script`), and the composition layer (`New`, `Config`, `Agent`). |
 | `reins/tools` | Names of the runtime's built-in tools, the sets `ReadOnly` and `Editing`, and `Combine` for built-in, host and worker tools. |
 | `reins/coding` | The built-in coding controllers: `Repair` (`coding.repair`), `Review` (`coding.review`), their options, `Require` for the verification gate, and `RepoContext` (`coding.repo`). |
 
@@ -115,6 +116,56 @@ its call with `invalid_message` (`data.path` `/v`, a missing member), one framed
 The composition layer (`reins.New`, `Agent`, the `coding` options) refuses a configuration with a `*reins.Error`
 whose code is `validation_failed`, as the Python and TypeScript bindings do.
 
+## Over HTTP
+
+```go
+token, err := os.ReadFile("/run/secrets/reins-host.token") // never in code, a configuration or a log
+client, err := reins.ConnectHTTP(ctx, "http://127.0.0.1:8411", strings.TrimSpace(string(token)), reins.HTTPOptions{
+	Controllers: map[string]reins.Controller{"mine": mine},
+	Tools:       []reins.Tool{lint},
+	Worker:      "harness",
+})
+defer client.Close()
+snapshot, err := client.Start(ctx, reins.StartParams{Config: reins.RunConfig{Controller: reins.Hosted("mine"), Tools: []string{"lint"}}})
+```
+
+`ConnectHTTP(ctx, endpoint, token, opts)` returns a `*Client` of a runtime started with `--http` (see
+[`runtime/README.md`](../../runtime/README.md)), on `net/http`. Plain `http://` is accepted only for a loopback
+address; any other host needs `https://`. The token goes in the `Authorization` header of every request and
+nowhere else: it never appears in an error or in `HTTPOptions.Logf`. Redirects are never followed: the client
+uses a copy of an `HTTPOptions.HTTPClient` it is given (its transport, timeout and cookie jar) whose
+`CheckRedirect` is replaced, so a redirect answer fails the request with `ErrTransport` whatever the given client
+would do. A path in the endpoint prefixes every request path.
+
+Every host operation of `Client` works as on a pipe, with the same types and `*Error` codes: `Events` with
+`Wait` is a long poll whose `wait_ms` is shortened to the context's deadline, and `Subscribe` is an event stream
+reconnected with `Last-Event-ID` after a dropped connection or a restarted runtime (for `ReconnectTimeout`), with
+the same bounded queue and resubscription as on a pipe; durable events arrive once, in order. `Unsubscribe` is
+local (it closes the stream); unsubscribing a stream that already ended or was unsubscribed succeeds, as on a pipe
+(section 8.5), for the last 4096 of them, and one the client never had is `not_found`. A cancelled
+context closes its request; `Close` closes every request in flight and stops the served handlers (the runtime and
+its runs go on). An answer the protocol does not define (a status outside section 11.3, a body that is not JSON,
+a status that does not match its error code, a redirect, a connection that closed, a timeout) is an error that
+wraps `ErrTransport`: its outcome is unknown, as for a lost reply, and the client stays usable. A request the
+runtime refused before it ran (`too_many_requests`) is sent again after its `Retry-After`, at most five times.
+
+An HTTP request cannot carry the runtime's requests to the host, so `HTTPOptions.Controllers`, `Tools` and
+`Models` are served over the remote-worker lease protocol (section 11.6) as the remote worker
+`HTTPOptions.Worker` (a name the token's principal may serve): `ConnectHTTP` announces them before it returns
+(`Hello` is the runtime's answer), and a loop leases their requests, at most `Leases` (16) at a time, and runs
+the same handler code as on a pipe: deltas are posted as they come, a lease is renewed at half its time (at most
+every 100 ms, whatever `expires_in_ms` the runtime answers), a renewal that fails (the run was cancelled, the
+deadline passed) or has no answer by the time the lease expires (at least 1 s) cancels the handler's context,
+and the reply is posted (again, until the lease expires, when the connection drops). `Start` turns a controller of kind `host` that
+the client serves into the remote worker's and adds the worker to the configuration's `Workers` as
+`reins.RemoteWorker()` (`{"kind": "remote"}`). When the runtime restarts, the loop announces the worker again.
+There is no field for policies: a remote worker cannot provide one (section 11.6), and the runtime refuses a
+policy of kind `host` over HTTP; use a static policy whose `defer` rules the host answers with `Resolve`.
+
+Go has no worker SDK (a Go program serves handlers as a host, on a pipe or through `ConnectHTTP`), so there is
+no Go counterpart of the Python and TypeScript `serve_http`/`serveHTTP`; a Go program that only serves a remote
+worker calls `ConnectHTTP` with `Worker` and its handlers and starts no run.
+
 ## Serving controllers, tools, models and policies
 
 ```go
@@ -137,6 +188,11 @@ gate := reins.PolicyFunc(func(ctx context.Context, q reins.PolicyQuery) (reins.P
 	return reins.PolicyAllow(""), nil
 })
 ```
+
+A tool that names paths in its arguments lists JSON Pointers to them in `ToolSpec.PathArgs` (protocol 1.3,
+section 5.2), for example `PathArgs: []string{"/path"}`: the runtime reads the paths of each call from them, so
+`paths` policy rules match the call, approvals carry and are bound to the paths, and a path outside the workspace
+is refused with `validation_failed` before the tool runs.
 
 Actions are built with `CallModel`, `CallTool`, `CallToolIn`, `Finish`, `FinishIn`, `Fail`, `FailWith`, `Blocked`,
 `AskInput`, `Checkpoint`, `Spawn` and `Join`. A model is a `reins.Model` (`ModelFunc`) whose `Call` receives the
@@ -263,12 +319,16 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
 | `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget` or `children`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
 | `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
+| `http_test.go` | `ConnectHTTP` against the runtime (`internal/httpruntime` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): a served script controller, tool and model with a run ID of `..`, event streams that end, `Unsubscribe` of ended subscriptions, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned and deadline-capped waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file; against `httptest` servers: answers outside the protocol as `ErrTransport`, a 400 `unsupported_version` as a protocol error with its data (a version mismatch over HTTP), path encoding and prefixes, `Close` cancelling requests in flight. |
+| `http_faults_test.go` | `ConnectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects to another host or port, never followed and never sent the token, also with an `HTTPClient` of the caller's; 401, 410 and 5xx answers, `Retry-After` honoured and bounded (one longer than `RequestTimeout` is not waited for), a token the server echoes redacted in errors; every call cancelled or timed out with no goroutine or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; requests in origin form. |
+| `headless_test.go` | The release test "run without a terminal": a copy of the test binary started in a new session (no controlling terminal), with standard input at end of file and an environment that holds only the runtime's path, runs a run whose tool call is deferred, answers the approval through the API and prints the structured result (Linux and macOS). |
 | `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
-| `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only; with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
+| `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only, each scenario over its own transport and over HTTP (`ConnectHTTP`, or recorded as not applicable there with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
 | `internal/jsonx` | RFC 8785, `serde_json` number text and Rust `Debug` escaping; `args_hash` of every hashed fixture of `protocol/fixtures`. |
 
 ## Gaps
 
 What the protocol and the runtime lack for this binding is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md), sections "Step 5: the Go binding" and "Step 6"
-(which records G5 as resolved and the binding defects fixed in step 6).
+[`docs/missing-primitives.md`](../../docs/missing-primitives.md), sections "Step 5: the Go binding", "Step 6"
+(which records G5 as resolved and the binding defects fixed in step 6) and "Step 7" (G6 resolved; over HTTP, H1:
+no host-served policies, H2: a remote worker announces again after a runtime restart; H5: no worker SDK).

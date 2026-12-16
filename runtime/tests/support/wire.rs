@@ -85,7 +85,8 @@ impl Wire {
                         frame.validate(definition).unwrap();
                     }
                 }
-                return Some(serde_json::from_slice(&line).unwrap());
+                // As the codec read it: serde_json alone reads 127 levels, a message 128.
+                return Some(frame.into_message());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let count = tokio::time::timeout(left, self.reader.read(&mut chunk))

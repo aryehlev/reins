@@ -398,11 +398,29 @@ impl Peer {
         count: Option<usize>,
         timeout: Duration,
     ) -> Result<Value, CallError> {
+        let sub = self.open_subscription(run, after)?;
+        self.collect(&sub, count, timeout)
+    }
+
+    /// Subscribe: the subscription's ID. Its events are kept until [`Peer::collect`] reads them.
+    pub fn open_subscription(&self, run: &Value, after: &Value) -> Result<String, CallError> {
         let reply = self.call("subscribe", json!({"run": run, "after": after}))?;
-        let sub = reply["sub"]
+        reply["sub"]
             .as_str()
-            .ok_or_else(|| CallError::Broken(format!("subscribe answered {reply}")))?
-            .to_owned();
+            .map(str::to_owned)
+            .ok_or_else(|| CallError::Broken(format!("subscribe answered {reply}")))
+    }
+
+    /// Collect the events of an open subscription until it ends or holds `count` durable events
+    /// (then unsubscribe). The outcome is `{events, ephemeral, ended}` of everything it
+    /// delivered since it was opened.
+    pub fn collect(
+        &self,
+        sub: &str,
+        count: Option<usize>,
+        timeout: Duration,
+    ) -> Result<Value, CallError> {
+        let sub = sub.to_owned();
         let deadline = Instant::now() + timeout;
         let mut durable = Vec::new();
         let mut ephemeral = Vec::new();

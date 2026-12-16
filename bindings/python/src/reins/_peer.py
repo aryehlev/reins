@@ -595,6 +595,13 @@ class Connection:
             )
         self.send_line(line)
 
+    def serve_request(self, message: dict[str, Any], msg_id: str) -> None:
+        """Handle a request that did not arrive on this connection's transport, a leased one (section 11.6),
+        under ``msg_id``: its replies and deltas carry ``msg_id`` and :meth:`cancel_inbound` takes it, while the
+        handlers see the request's own ``id``. Call IDs are unique within a run only, so a remote worker
+        passes the lease ID, which is unique."""
+        self._request(message, msg_id, message.get("op", MISSING))
+
     def _request(self, message: dict[str, Any], msg_id: str, op: Any) -> None:
         if not version_ok(message.get("v", MISSING)):
             self.send_error(msg_id, version_error(message.get("v", MISSING)))
@@ -716,7 +723,7 @@ class Connection:
                 unsupported()
                 return
             call = ToolCall(
-                id=msg_id, run=message["run"], tool=name, args=args, deadline=deadline,
+                id=message["id"], run=message["run"], tool=name, args=args, deadline=deadline,
                 effect=message.get("effect"), workspace=workspace, options=message.get("options"),
             )
 
@@ -740,7 +747,7 @@ class Connection:
                 return
             options = message.get("options") or {}
             model_call = ModelCall(
-                id=msg_id, run=message["run"], provider=name, args=args, deadline=deadline,
+                id=message["id"], run=message["run"], provider=name, args=args, deadline=deadline,
                 effect=message.get("effect"), role=options.get("role"), model=options.get("model"),
                 options=options.get("options"),
             )

@@ -1,0 +1,6 @@
+{
+  "name": "reins-bench-typescript",
+  "private": true,
+  "description": "Decision latency bench of the TypeScript binding; see docs/benchmarks.md.",
+  "type": "module"
+}

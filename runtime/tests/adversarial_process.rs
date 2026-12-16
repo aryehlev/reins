@@ -723,25 +723,25 @@ async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_wo
         (
             json!({"coder": {"provider": "openai", "model": "m",
                 "options": {"base_url": KEYLESS, "api_key_env": "ANTHROPIC_API_KEY"}}}),
-            "/models/coder/options/api_key_env",
+            "/config/models/coder/options/api_key_env",
         ),
         (
             json!({"coder": {"provider": "anthropic", "model": "m",
                 "options": {"base_url": KEYLESS, "api_key_env": "OPENAI_API_KEY"}}}),
-            "/models/coder/options/api_key_env",
+            "/config/models/coder/options/api_key_env",
         ),
         (
             json!({"coder": {"provider": "anthropic", "model": "m", "options": {"base_url": KEYLESS}}}),
-            "/models/coder/options/base_url",
+            "/config/models/coder/options/base_url",
         ),
         (
             json!({"coder": {"provider": "anthropic", "model": "m", "options": {"api_key_env": "OPENAI_API_KEY"}}}),
-            "/models/coder/options/api_key_env",
+            "/config/models/coder/options/api_key_env",
         ),
         (
             json!({"coder": {"provider": "openai", "model": "m",
                 "options": {"base_url": upstream.url, "api_key_env": "OPENAI_API_KEY"}}}),
-            "/models/coder/options/api_key_env",
+            "/config/models/coder/options/api_key_env",
         ),
     ]
     .into_iter()
@@ -775,7 +775,7 @@ async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_wo
         )
         .await;
     assert_eq!(refused["error"]["code"], "denied", "{refused}");
-    assert_eq!(refused["error"]["data"]["path"], "/workers/tw/env/K");
+    assert_eq!(refused["error"]["data"]["path"], "/config/workers/tw/env/K");
     assert_eq!(refused["error"]["data"]["reason"], "env_not_allowed");
 
     let mut worker = test_worker("tool_worker.py", &log);

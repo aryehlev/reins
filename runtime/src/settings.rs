@@ -336,6 +336,11 @@ pub struct HttpLimits {
     /// How long a client has to send a request's body, in milliseconds.
     #[serde(default = "default_body_read_ms")]
     pub body_read_ms: u64,
+    /// How long a write to a client may wait for it to take bytes, in milliseconds; then the
+    /// connection is closed. Without it, a client that sends requests and reads none of the
+    /// answers would keep its connection, and with enough of them every connection, forever.
+    #[serde(default = "default_write_stall_ms")]
+    pub write_stall_ms: u64,
 }
 
 impl Default for HttpLimits {
@@ -352,6 +357,7 @@ impl Default for HttpLimits {
             stream_stall_ms: default_stream_stall_ms(),
             header_read_ms: default_header_read_ms(),
             body_read_ms: default_body_read_ms(),
+            write_stall_ms: default_write_stall_ms(),
         }
     }
 }
@@ -394,6 +400,10 @@ fn default_header_read_ms() -> u64 {
 
 fn default_body_read_ms() -> u64 {
     30_000
+}
+
+fn default_write_stall_ms() -> u64 {
+    10_000
 }
 
 impl HttpSettings {
@@ -502,6 +512,7 @@ impl HttpSettings {
             ("stream_stall_ms", limits.stream_stall_ms),
             ("header_read_ms", limits.header_read_ms),
             ("body_read_ms", limits.body_read_ms),
+            ("write_stall_ms", limits.write_stall_ms),
         ];
         for (name, value) in positive {
             if value == 0 {
@@ -1383,6 +1394,7 @@ mod tests {
             "stream_stall_ms",
             "header_read_ms",
             "body_read_ms",
+            "write_stall_ms",
         ] {
             refused(serde_json::json!({"limits": {limit: 0}}), &[]);
         }

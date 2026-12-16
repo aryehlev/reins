@@ -336,6 +336,173 @@ async fn a_worker_that_crashes_mid_lease_gets_idempotent_calls_again_and_others_
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart() {
+    // Two runs each call the same tool: call IDs are unique within a run only, so both leased
+    // requests have the same `id`, which is the `call` of their run's events (section 7.3).
+    // Each reply goes to its own lease and reaches its own run.
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    start(&server, remote_run("r1", false)).await;
+    let first = leased_call(&server, "ci.run").await;
+    start(&server, remote_run("r2", false)).await;
+    let second = leased_call(&server, "ci.run").await;
+    assert_eq!(first["request"]["run"], "r1");
+    assert_eq!(second["request"]["run"], "r2");
+    let id = first["request"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(second["request"]["id"], id.as_str(), "{second}");
+    assert!(!id.contains('/'), "the bare call ID, without the run: {id}");
+
+    // Answered in the other order, with a value of each run's own.
+    for (lease, run) in [(&second, "r2"), (&first, "r1")] {
+        let reply = server
+            .on_lease(
+                &id_of(lease),
+                "reply",
+                Some(
+                    json!({"v": 1, "id": lease["request"]["id"], "value": {"passed": run == "r1"}}),
+                ),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{:?}", reply.json());
+    }
+    // The next decides are queued in the order of the replies: r2's first.
+    for run in ["r2", "r1"] {
+        let next = server.leased().await;
+        assert_eq!(next["request"]["run"], run, "{next}");
+        assert_eq!(
+            next["request"]["event"]["value"],
+            json!({"passed": run == "r1"}),
+            "each run receives the value of its own lease: {next}"
+        );
+        answer(&server, &next, json!({"type": "finish", "output": run})).await;
+    }
+    for run in ["r1", "r2"] {
+        assert_eq!(server.settle(run).await["output"], run);
+        let started = server.wait_event(run, "tool.started").await;
+        assert_eq!(started["call"], id.as_str(), "{started}");
+        let completed = server.wait_event(run, "tool.completed").await;
+        assert_eq!(completed["call"], id.as_str(), "{completed}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to() {
+    // A worker tool names the paths of a call with `path_args` (section 5.2): `paths` rules
+    // match it, its approval requests carry the paths, and a path outside the workspace fails
+    // the call before anyone is asked.
+    let server = Server::start().await;
+    let mut provides = worker_provides();
+    provides["tools"].as_array_mut().unwrap().push(json!({
+        "name": "docs.edit", "description": "Edit documents.",
+        "input_schema": {"type": "object"}, "effects": ["net"], "idempotent": true,
+        "path_args": ["/path", "/also"]
+    }));
+    server.announce(provides).await;
+    start(
+        &server,
+        run_with("r1", false, |config| {
+            config["tools"] = json!(["docs.edit"]);
+            config["policy"] = json!({"default": "deny", "rules": [
+                {"tool": "docs.edit", "paths": ["docs/**"], "decision": "allow"},
+                {"tool": "docs.edit", "decision": "defer"}
+            ]});
+        }),
+    )
+    .await;
+
+    // Every path under docs/: the `paths` rule allows the call.
+    let decide = server.leased().await;
+    let args = json!({"path": "docs/a.md", "also": ["docs/b.md", "docs/a.md"]});
+    answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "docs.edit", "args": args}),
+    )
+    .await;
+    let call = server.leased().await;
+    assert_eq!(call["request"]["capability"], "tool:docs.edit", "{call}");
+    let reply = server
+        .on_lease(
+            &id_of(&call),
+            "reply",
+            Some(json!({"v": 1, "id": call["request"]["id"], "value": {"ok": true}})),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+
+    // A path outside docs/: the rule does not match, and the approval is bound to the paths.
+    let decide = server.leased().await;
+    assert_eq!(
+        decide["request"]["event"]["value"],
+        json!({"ok": true}),
+        "{decide}"
+    );
+    let args = json!({"path": "docs/c.md", "also": ["src/main.rs"]});
+    answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "docs.edit", "args": args}),
+    )
+    .await;
+    let approval = server.wait_event("r1", "approval.requested").await;
+    assert_eq!(
+        approval["paths"],
+        json!(["docs/c.md", "src/main.rs"]),
+        "{approval}"
+    );
+    let denied = server
+        .post(
+            &format!(
+                "/v1/runs/r1/requests/{}/resolve",
+                approval["id"].as_str().unwrap()
+            ),
+            json!({"response": {"decision": "deny"}}),
+        )
+        .await;
+    assert_eq!(denied.status, 200, "{:?}", denied.json());
+
+    // A path that leaves the workspace: the call fails validation and policy is not asked.
+    let decide = server.leased().await;
+    assert_eq!(
+        decide["request"]["event"]["error"]["code"], "denied",
+        "{decide}"
+    );
+    let args = json!({"path": "docs/../../etc/passwd"});
+    answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "docs.edit", "args": args}),
+    )
+    .await;
+    let decide = server.leased().await;
+    let error = &decide["request"]["event"]["error"];
+    assert_eq!(error["code"], "validation_failed", "{decide}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("outside its workspace"),
+        "{error}"
+    );
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(server.settle("r1").await["output"], "done");
+    let requested = server
+        .events("r1")
+        .await
+        .into_iter()
+        .filter(|event| event["type"] == "approval.requested")
+        .count();
+    assert_eq!(requested, 1, "only the call outside docs/ was deferred");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn competing_workers_each_get_a_different_request_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let other_token = fake_token("other-worker");
@@ -629,6 +796,96 @@ async fn deltas_reach_subscribers_tool_errors_fail_calls_and_models_are_served_t
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_free() {
+    // A model call whose args are a ChatRequest uses the canonical shapes: a delta that is not a
+    // ChatDelta is dropped, never a model.delta (section 7.4). A call with other args streams
+    // whatever its provider sends.
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    start(
+        &server,
+        run_with("r1", false, |config| {
+            config["models"] = json!({"coder": {"provider": "remote-model"}});
+        }),
+    )
+    .await;
+    let mut events = server.stream("/v1/runs/r1/events?after=0", &[]).await;
+    let deltas_of = |args: Value| {
+        let server = &server;
+        async move {
+            let decide = server.leased().await;
+            answer(
+                server,
+                &decide,
+                json!({"type": "model", "name": "coder", "args": args}),
+            )
+            .await;
+            let model = server.leased().await;
+            assert_eq!(model["request"]["capability"], "model:remote-model");
+            let (lease, id) = (id_of(&model), model["request"]["id"].clone());
+            for delta in [
+                json!({"text": "ok"}),
+                json!({"text": "no", "extra": 1}),
+                json!({"step": 3}),
+                json!({"text": "end"}),
+            ] {
+                let sent = server
+                    .on_lease(
+                        &lease,
+                        "delta",
+                        Some(json!({"v": 1, "id": id, "delta": delta})),
+                    )
+                    .await;
+                assert_eq!(sent.status, 200, "{:?}", sent.json());
+            }
+            let reply = server
+                .on_lease(
+                    &lease,
+                    "reply",
+                    Some(json!({"v": 1, "id": id, "value": {"text": "done", "tool_calls": [], "stop": "end", "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+                )
+                .await;
+            assert_eq!(reply.status, 200, "{:?}", reply.json());
+        }
+    };
+    deltas_of(json!({"messages": [{"role": "user", "content": "Hi"}]})).await;
+    let mut canonical = Vec::new();
+    loop {
+        let message = events.next(EXCHANGE).await.expect("a message");
+        match message.event.as_deref() {
+            Some("model.delta") => canonical.push(message.data.unwrap()["delta"].clone()),
+            Some("model.completed") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        canonical,
+        [json!({"text": "ok"}), json!({"text": "end"})],
+        "only ChatDelta items reach the host"
+    );
+
+    deltas_of(json!({"script": "free"})).await;
+    let mut free = Vec::new();
+    loop {
+        let message = events.next(EXCHANGE).await.expect("a message");
+        match message.event.as_deref() {
+            Some("model.delta") => free.push(message.data.unwrap()["delta"].clone()),
+            Some("model.completed") => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        free.len(),
+        4,
+        "a call with other args streams anything: {free:?}"
+    );
+    let next = server.leased().await;
+    answer(&server, &next, json!({"type": "finish", "output": "ok"})).await;
+    assert_eq!(server.settle("r1").await["status"], "completed");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn leases_are_bounded_per_principal() {
     let server = Server::with(json!({"limits": {"leases_per_principal": 1}}), json!({})).await;
     server.announce(worker_provides()).await;
@@ -891,4 +1148,209 @@ async fn the_shutdown_ends_waiting_leases() {
         "{:?}",
         begun.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_whose_body_is_a_request_has_no_effect() {
+    // On a pipe, a line with `op` from a worker is a request: the runtime answers it with an
+    // error and the request it names stays pending (section 2.7). Over a lease it is refused at
+    // step 2 the same way, and the lease stays as it was.
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    start(&server, remote_run("r1", false)).await;
+    let decide = server.leased().await;
+    let lease = id_of(&decide);
+    let id = decide["request"]["id"].clone();
+    let request = server
+        .on_lease(
+            &lease,
+            "reply",
+            Some(json!({"v": 1, "id": id, "op": "bogus"})),
+        )
+        .await;
+    assert_eq!(
+        (request.status, request.code()),
+        (400, "unsupported_op".into()),
+        "{:?}",
+        request.json()
+    );
+    assert_eq!(request.data()["op"], "bogus");
+    let other_version = server
+        .on_lease(
+            &lease,
+            "reply",
+            Some(json!({"v": 2, "id": id, "op": "decide", "state": {}, "action": {"type": "finish"}})),
+        )
+        .await;
+    assert_eq!(
+        other_version.code(),
+        "unsupported_version",
+        "{:?}",
+        other_version.json()
+    );
+    let not_a_string = server
+        .on_lease(&lease, "reply", Some(json!({"v": 1, "id": id, "op": 7})))
+        .await;
+    assert_eq!(
+        (not_a_string.code(), not_a_string.data()["path"].clone()),
+        ("invalid_message".into(), json!("/op"))
+    );
+    let renewed = server.on_lease(&lease, "renew", None).await;
+    assert_eq!(renewed.status, 200, "{:?}", renewed.json());
+    let reply = answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "ci.run", "args": {}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+
+    // The same for a delta of an invoke.
+    let call = server.leased().await;
+    let lease = id_of(&call);
+    let id = call["request"]["id"].clone();
+    let delta = server
+        .on_lease(
+            &lease,
+            "delta",
+            Some(json!({"v": 1, "id": id, "op": "cancel", "delta": {}})),
+        )
+        .await;
+    assert_eq!(
+        (delta.status, delta.code()),
+        (400, "unsupported_op".into()),
+        "{:?}",
+        delta.json()
+    );
+    let reply = server
+        .on_lease(
+            &lease,
+            "reply",
+            Some(json!({"v": 1, "id": id, "value": "green"})),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let events = server.events("r1").await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "tool.completed" && event["value"] == "green"),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event["type"] == "tool.failed"),
+        "{events:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_after() {
+    let server = Server::with(json!({"limits": {"waits_per_principal": 16}}), json!({})).await;
+    // Every step refuses a query parameter (section 11.3), at /<name>.
+    for (target, path) in [
+        (format!("/v1/workers/{WORKER}/hello?x=1"), "/x"),
+        (
+            format!("/v1/workers/{WORKER}/lease?wait_ms=1000"),
+            "/wait_ms",
+        ),
+        (
+            format!("/v1/workers/{WORKER}/lease?bogus=1&bogus=2"),
+            "/bogus",
+        ),
+    ] {
+        let reply = server.worker_post(&target, Some(json!({}))).await;
+        assert_eq!(
+            (reply.status, reply.code(), reply.data()["path"].clone()),
+            (400, "invalid_message".into(), json!(path)),
+            "{target}: {:?}",
+            reply.json()
+        );
+    }
+    server.announce(worker_provides()).await;
+    start(&server, remote_run("r1", false)).await;
+    let decide = server.leased().await;
+    let lease = id_of(&decide);
+    let renewed = server
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/leases/{lease}/renew?wait_ms=1"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        (renewed.status, renewed.data()["path"].clone()),
+        (400, json!("/wait_ms")),
+        "{:?}",
+        renewed.json()
+    );
+
+    // 16 waiting leases of the principal on another name; a lease of a queued request is
+    // granted at once, without Retry-After, which goes with 204 only (section 11.6).
+    let other = Server::with(
+        json!({"limits": {"waits_per_principal": 16},
+            "principals": {"runner": {"workers": [WORKER, "idle-box"]}}}),
+        json!({}),
+    )
+    .await;
+    let idle = other
+        .worker_post(
+            "/v1/workers/idle-box/hello",
+            Some(
+                json!({"protocol": {"min": 1, "max": 1}, "worker": {"name": "w", "version": "1"},
+                "capabilities": ["finish"], "provides": {"controllers": [{"name": "spare"}]}}),
+            ),
+        )
+        .await;
+    assert_eq!(idle.status, 200, "{:?}", idle.json());
+    other.announce(worker_provides()).await;
+    start(&other, remote_run("r2", false)).await;
+    let other = Arc::new(other);
+    let wait = |other: Arc<Server>| {
+        tokio::spawn(async move {
+            other
+                .worker_post(
+                    "/v1/workers/idle-box/lease",
+                    Some(json!({"wait_ms": 60000})),
+                )
+                .await
+        })
+    };
+    let mut waits: Vec<_> = (0..16).map(|_| wait(other.clone())).collect();
+    // Until a probe finds every place taken: a probe that takes a place for a millisecond can
+    // turn a wait away, which then ends at once and is replaced.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let probe = other
+            .worker_post("/v1/workers/idle-box/lease", Some(json!({"wait_ms": 1})))
+            .await;
+        assert_eq!(probe.status, 204, "{:?}", probe.json());
+        if probe.header("retry-after").is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the waits never took every place"
+        );
+        for slot in waits.iter_mut() {
+            if slot.is_finished() {
+                *slot = wait(other.clone());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let granted = other.lease(5000).await;
+    assert_eq!(granted.status, 200, "{:?}", granted.json());
+    assert_eq!(granted.header("retry-after"), None);
+    let empty = other
+        .worker_post("/v1/workers/idle-box/lease", Some(json!({"wait_ms": 5000})))
+        .await;
+    assert_eq!(
+        (empty.status, empty.header("retry-after")),
+        (204, Some("1"))
+    );
+    other.stop().await;
+    for wait in waits {
+        assert_eq!(wait.await.unwrap().status, 204);
+    }
+    server.stop().await;
 }

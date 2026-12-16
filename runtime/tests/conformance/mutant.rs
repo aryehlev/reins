@@ -47,7 +47,12 @@ pub const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "reports a denial as a tool failure",
         mutation: weaken_denials,
-        kills: &["permissions-grants", "permissions-host-denies-writes"],
+        kills: &[
+            "permissions-grants",
+            "permissions-host-denies-writes",
+            "permissions-static-denies-writes",
+            "permissions-static-grants",
+        ],
     },
     Mutant {
         name: "loses the first event of a page of the log",

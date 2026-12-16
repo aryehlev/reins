@@ -20,16 +20,20 @@ tools, policies) do the work.
 
 This repository is being built in steps. **Today it contains the protocol, its Rust types, the engine as a
 Rust library with an in-memory store, a durable SQLite store, live model adapters, repository tools, an MCP
-client, the default coding loop and a read-only reviewer, the runtime process `reins-runtime`, the Go, Python and
-TypeScript bindings (Python and TypeScript with worker SDKs and the script helpers `trial` and structured model
-calls; Go has neither yet), a conformance suite that all four of Rust, Go, Python and TypeScript pass, the
-Go-to-Rust migration harness example, and an in-memory Python prototype.** A Rust program embeds the
-engine; a Go, Python or TypeScript program uses its binding (`bindings/go`, `bindings/python`,
-`bindings/typescript`), which starts `reins-runtime` and speaks the protocol to it; a program in any other
-language starts `reins-runtime` and speaks the protocol to it over standard input and output itself. Controllers
-and tools can also run as worker processes that the runtime starts, in any language, and one run can mix
-workers of several languages. On the SQLite store runs outlive the process that started them, and another
-process can resume them. The
+client, the default coding loop and a read-only reviewer, the runtime process `reins-runtime` with its JSON Lines
+pipe and its HTTP endpoint, remote workers that lease requests over HTTP, the Go, Python and TypeScript bindings
+over both transports (Python and TypeScript with worker SDKs and the script helpers `trial` and structured model
+calls; Go has neither yet), a conformance suite that all four of Rust, Go, Python and TypeScript pass over pipes
+and over HTTP, a controller and tools in Ruby written from the specification alone, benchmarks with
+deterministic fixtures, the Go-to-Rust migration harness example, and an in-memory Python prototype.** A Rust
+program embeds the engine; a Go, Python or TypeScript program uses its binding (`bindings/go`,
+`bindings/python`, `bindings/typescript`), which starts `reins-runtime` and speaks the protocol to it, or
+connects to a runtime's HTTP endpoint; a program in any other language starts `reins-runtime` and speaks the
+protocol to it over standard input and output itself, or uses HTTP (`curl` will do, as
+[`examples/raw`](examples/raw) shows). Controllers, tools and models can also run as worker processes that the
+runtime starts, in any language, or as remote workers on other machines that lease their requests over HTTP,
+and one run can mix workers of several languages. On the SQLite store runs outlive the process that started
+them, and another process can resume them. The
 `reins` crate at the root re-exports the Rust crates as `reins::protocol`, `reins::core`, `reins::models`,
 `reins::tools` and `reins::coding`, each behind a default feature of the same name (`coding` without
 `tools` keeps the loop and the reviewer but leaves out `CodingAgent` and `ReviewAgent`, which use the
@@ -45,7 +49,7 @@ contracts are exercised end to end before the engine is built on them.
 | JSON Schemas (draft 2020-12) | [`protocol/schema/`](protocol/schema) | Available |
 | Valid, invalid and malformed fixtures, recorded exchanges, manifest | [`protocol/fixtures/`](protocol/fixtures) | Available |
 | Schema and fixture validator | [`protocol/tools/validate.py`](protocol/tools/validate.py) | Available |
-| OpenAPI description of the HTTP binding | `protocol/openapi.yaml` | Planned. The mapping is specified in prose in the wire specification, section 11. |
+| OpenAPI description of the HTTP binding | [`protocol/openapi.yaml`](protocol/openapi.yaml) | Available: OpenAPI 3.1 for every route of section 11 (host operations, event streams, remote-worker leases), checked by `validate.py` against the schemas, the status table and the HTTP fixtures. |
 | Rust types, embedded schemas, validation and JSON Lines codec (`reins-protocol`) | `protocol/src/` | Available |
 | Engine: session reducer, event log, budgets, policy, in-memory store (`reins-core`) | [`core/`](core) | Available: host API, run semantics, recovery (including from an unavailable store and from panicking extensions), cross-engine cancellation, script controller, `Agent` layer, controller factories and a per-run extension resolver, with an in-memory store and scripted effects only. Child runs (capability `children`) are not implemented yet; host and worker controllers are served by the runtime process (`reins-runtime`). |
 | Live model adapters: Anthropic Messages, OpenAI-compatible chat completions, role router, recording and replay (`reins-models`) | [`adapters/models/`](adapters/models) | Available: streaming deltas, retries with backoff, deadlines, cancellation, credentials from the environment only (never in errors, deltas or outputs), redirects refused, Anthropic prices. Tested against a local mock server; live smoke tests are opt-in. Text and tool calls only: images and documents are not part of the canonical request yet. |
@@ -54,22 +58,26 @@ contracts are exercised end to end before the engine is built on them.
 | MCP client: the tools of MCP servers as reins tools (`reins-mcp`) | [`adapters/mcp/`](adapters/mcp) | Available: MCP revision 2026-07-28 over stdio, with the `initialize` fallback for servers of 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05; tools named `mcp.<server>.<tool>` whose effects come from configuration (every class unless configured); deadlines and cancellation (`notifications/cancelled`), progress, restarts, misbehaving servers; content blocks as values, large content as artifacts; servers started without a shell under the environment baseline, in a process group of their own. The runtime registers servers with its `mcp` setting. Tested against a standard-library Python server, with the engine and through the runtime. Stdio only; no sampling, elicitation or roots. |
 | Default coding loop and read-only reviewer (`reins-coding`) | [`coding/`](coding) | Available: the repair loop (checks after each attempt, repair attempts with the failing output, append-only history with a recap at the size cap, the verification gate) and the reviewer (structured findings whose locations are checked against the workspace) as ordinary controllers built on the public API only; a repository-context builder; `CodingAgent`/`ReviewAgent` over `reins-tools` (feature `tools`). Tested offline with scripted models and against local mock servers of both model APIs; the live smoke test is opt-in. Gaps in the public API it had to work around are listed in [`docs/missing-primitives.md`](docs/missing-primitives.md). |
 | Runtime process: JSON Lines over standard input and output, host-served extensions, worker supervisor (`reins-runtime`) | [`runtime/`](runtime) | Available: every host operation with schema validation and concurrent requests; controllers, tools, models and policies served by the host on the same connection; worker processes with the environment, restart and resend rules of the specification; the built-in store (memory or SQLite), workspaces, tools, model adapters and controllers; allowlists of model endpoints, the credential variables each may receive, and the variables workers may copy; clean shutdown and recovery by another process. The HTTP endpoint of section 11 on loopback, alone or next to the pipe: every host operation for bearer-token principals (tokens from files or allowlisted variables), long polls and server-sent events with `Last-Event-ID`, the limits of section 11.7, graceful shutdown; remote workers that announce themselves and lease decides, tool calls and model calls, with expiry, renewal, cancellation and deadlines, and no environment from the runtime. Tested in-process, with the example workers in four languages as peers, with the recorded exchanges and the HTTP fixtures, and as a subprocess (an HTTP client finishing a run after the runtime was killed and restarted). |
-| Go binding | [`bindings/go/`](bindings/go) | Available: starts or attaches to `reins-runtime`; every host operation, typed events and errors; controllers, tools, models and policies served by the Go host; the script controller (checked against the Rust one on the same journals); the composition layer (`reins.New`, `Agent`). No worker SDK yet (a worker in Go speaks the protocol itself, as protocol section 13 describes), and no script helpers for trial workspaces or structured model calls. Standard library only, Go 1.24 or later. Tested against the real runtime (also with `-race`), a fake runtime, killed runtimes and recovery in a second process, with a Python tool worker in a run its host controls, and with the conformance suite. |
-| Python binding | [`bindings/python/`](bindings/python) | Available: `reins.aio` (asyncio) and a synchronous `reins.Client`; every host operation, typed events and errors; controllers, tools, models and policies served by the host; the script controller (checked against Rust and Go on the same journals); the composition layer (`reins.Agent`, `reins.tools`, `reins.coding`); the worker SDK (`reins.worker.serve`). Standard library only, Python 3.10 or later (the tests run on 3.13; 3.11 and 3.12 were smoke-tested). Tested against the real runtime, a fake runtime, killed runtimes and recovery in a second process, with workers of other languages, and with the exit test of weeks 6-8 (`tests/test_exit.py`). |
-| TypeScript binding | [`bindings/typescript/`](bindings/typescript) | Available: the same surface for Node 22.18 or later (`Client`, served controllers, tools, models and policies, `script`, `Agent`, `reins/tools`, `reins/coding`, `reins/worker`), with no runtime dependencies; numbers kept exactly beyond 2^53. Tested against the real runtime, a fake runtime, killed runtimes, a packed `dist/`, workers of other languages, and with the exit test of weeks 6-8 (`test/exit.test.ts`). Bun and Deno are not tested. |
+| Go binding | [`bindings/go/`](bindings/go) | Available: starts or attaches to `reins-runtime`, or connects to its HTTP endpoint (`ConnectHTTP`, the served handlers leased as a remote worker); every host operation, typed events and errors; controllers, tools, models and policies served by the Go host; the script controller (checked against the Rust one on the same journals); the composition layer (`reins.New`, `Agent`). No worker SDK yet (a worker in Go speaks the protocol itself, as protocol section 13 describes), and no script helpers for trial workspaces or structured model calls. Standard library only, Go 1.24 or later. Tested against the real runtime (also with `-race`), a fake runtime, killed runtimes and recovery in a second process, with a Python tool worker in a run its host controls, and with the conformance suite. |
+| Python binding | [`bindings/python/`](bindings/python) | Available: `reins.aio` (asyncio) and a synchronous `reins.Client`, on a pipe or over HTTP (`connect_http`); every host operation, typed events and errors; controllers, tools, models and policies served by the host; the script controller (checked against Rust and Go on the same journals); the composition layer (`reins.Agent`, `reins.tools`, `reins.coding`); the worker SDK (`reins.worker.serve`, and `serve_http` for a remote worker). Standard library only, Python 3.10 or later (the tests run on 3.13; 3.11 and 3.12 were smoke-tested). Tested against the real runtime, a fake runtime, killed runtimes and recovery in a second process, with workers of other languages, and with the exit test of weeks 6-8 (`tests/test_exit.py`). |
+| TypeScript binding | [`bindings/typescript/`](bindings/typescript) | Available: the same surface for Node 22.18 or later (`Client`, `Client.connectHTTP`, served controllers, tools, models and policies, `script`, `Agent`, `reins/tools`, `reins/coding`, `reins/worker` with `serveHTTP`), with no runtime dependencies; numbers kept exactly beyond 2^53. Tested against the real runtime, a fake runtime, killed runtimes, a packed `dist/`, workers of other languages, and with the exit test of weeks 6-8 (`test/exit.test.ts`). Bun and Deno are not tested. |
 | In-memory Python prototype with Python, TypeScript, Perl and jq controller workers | [`examples/harness_demo/`](examples/harness_demo) | Available (prototype) |
 | Go-to-Rust migration harness: a Go host and controller, a Python parity worker, a scripted editor model | [`examples/port/`](examples/port) | Available (example): offline and deterministic, no credentials; tested with a two-process exit test on SQLite. |
-| Other examples (reviewer, raw protocol) | `examples/` | Planned |
-| Conformance suite for bindings | [`conformance/`](conformance) | Available: 41 language-neutral scenarios (results, signals and resolution, cancellation, recovery in a new runtime process, permissions, host-served extensions, Python and TypeScript workers serving a host of another language, malformed messages in both directions, unknown types, payloads, versions) with a schema, a runner per binding in its own test suite (Rust, Go, Python, TypeScript, all passing every scenario) and the generated transport, capability and worker-SDK matrix [`MATRIX.md`](conformance/MATRIX.md), which marks results for an older version of a scenario as stale. The worker scenarios need Python 3.10+ and Node.js 22.18+ next to every runner. |
+| Raw integrations: a controller, tools and a model in Ruby (no binding) from the specification alone, a host in POSIX `sh` with `curl` and `jq` | [`examples/raw/`](examples/raw) | Available (example): the exit test of weeks 9 to 12, over a pipe and as remote workers over HTTP; every wire line recorded and checked against the schemas; the specification's gaps it found (F1 to F9) and how each was resolved. Needs Ruby 3.3, `curl` and `jq`. |
+| Other examples (reviewer) | `examples/` | Planned |
+| Conformance suite for bindings | [`conformance/`](conformance) | Available: 50 language-neutral scenarios (results, signals and resolution, cancellation, recovery in a new runtime process, permissions with host-served and static policies, approvals invalidated by a changed file, host-served extensions, Python and TypeScript workers serving a host of another language, local and remote, malformed messages in both directions, unknown types, payloads, versions, HTTP authentication, status codes and resumed event streams) with a schema, a runner per binding in its own test suite (Rust, Go, Python, TypeScript, all passing every scenario over their own transport and over HTTP, where a scenario applies there) and the generated transport, capability and worker-SDK matrix [`MATRIX.md`](conformance/MATRIX.md), which marks results for an older version of a scenario as stale. The worker scenarios need Python 3.10+ and Node.js 22.18+ next to every runner. |
 | Missing public primitives found by building on the public API | [`docs/missing-primitives.md`](docs/missing-primitives.md) | Available (grows with each step) |
-| Change log of every package | [`CHANGELOG.md`](CHANGELOG.md) | Available: the 0.1.0 entry; nothing is published yet |
-| Release procedure, pre-release checklist and packaging dry runs | [`docs/releasing.md`](docs/releasing.md) | Available: crates, Python wheel and sdist, npm package and the Go module tag were dry-run; licence texts and two registry names are for the owner to settle |
+| Release tests: each release test of the plan mapped to the tests that cover it, per package and transport, with the gaps | [`docs/release-tests.md`](docs/release-tests.md) | Available |
+| Benchmarks with deterministic fixtures: decision latency, time to first model output, cancellation delay, memory per session, usage accounting, verified task success | [`bench/`](bench), [`docs/benchmarks.md`](docs/benchmarks.md) | Available: one run on one machine, not a performance guarantee; live evaluations are described, not run. |
+| Change log of every package | [`CHANGELOG.md`](CHANGELOG.md) | Available: the 0.1.0 entry and the unreleased work of step 7; nothing is published yet |
+| Release procedure, pre-release checklist and packaging dry runs | [`docs/releasing.md`](docs/releasing.md) | Available: crates, Python wheel and sdist, npm package and the Go module tag were dry-run; two registry names are for the owner to settle |
 | Roadmap: design of child runs (parallel workers) and the open items by priority | [`docs/roadmap.md`](docs/roadmap.md) | Available |
-| Guides, benchmarks | `docs/` | Planned. The transport and capability matrix of the bindings is [`conformance/MATRIX.md`](conformance/MATRIX.md). |
+| Guides | `docs/` | Planned. The transport and capability matrix of the bindings is [`conformance/MATRIX.md`](conformance/MATRIX.md). |
 
 Every package is at version 0.1.0, and none is published to a registry yet. What each package provides is
 in [`CHANGELOG.md`](CHANGELOG.md), the tested transports and capabilities of each package in
-[`conformance/MATRIX.md`](conformance/MATRIX.md), how a release is made in [`docs/releasing.md`](docs/releasing.md),
+[`conformance/MATRIX.md`](conformance/MATRIX.md), which tests prove each release test of the plan in
+[`docs/release-tests.md`](docs/release-tests.md), how a release is made in [`docs/releasing.md`](docs/releasing.md),
 and what comes next in [`docs/roadmap.md`](docs/roadmap.md).
 
 The protocol was written first so that every later part, in any language, is built against one fixed
@@ -124,7 +132,8 @@ protocol/                 the language-neutral protocol
   fixtures/exchanges/     recorded decide conversations of two reference controllers
   fixtures/MANIFEST.json  what every fixture is and what is expected of it
   tools/validate.py       checks schemas, fixtures, manifest and the examples quoted in the specification
-  openapi.yaml            (planned) HTTP binding
+  openapi.yaml            the HTTP binding (section 11) as OpenAPI 3.1
+  fixtures/http/          HTTP requests and answers that must validate against openapi.yaml
   src/, tests/            Rust crate reins-protocol
 src/                      reins: the facade crate, re-exporting the crates below behind features
 core/                     reins-core: engine, event log, budgets, policy, in-memory store
@@ -139,11 +148,16 @@ bindings/python/          Python package: the runtime connection, served extensi
 bindings/typescript/      TypeScript package (Node): the same, with no runtime dependencies
 examples/harness_demo/    in-memory Python prototype with controller workers in four languages
 examples/port/            Go-to-Rust migration harness on the Go binding
-examples/                 (planned) further demo harnesses and raw-protocol workers
+examples/raw/             Ruby workers and a POSIX sh host written from the specification alone
+examples/                 (planned) further demo harnesses
 conformance/              compatibility suite every binding must pass: scenarios, schema, matrix generator
-docs/                     missing-primitives.md: gaps in the public API; releasing.md: how packages are
-                          released; roadmap.md: child runs and the open items; (planned) guides
+bench/                    benchmarks with deterministic fixtures (reins-bench, binding scripts, run.sh)
+docs/                     release-tests.md: the release tests and the tests that prove them;
+                          benchmarks.md: method and numbers; missing-primitives.md: gaps in the public
+                          API; releasing.md: how packages are released; roadmap.md: child runs and the
+                          open items; (planned) guides
 CHANGELOG.md              changes of every package, by version
+LICENSE                   the Apache License 2.0; every package directory holds a copy
 ```
 
 ## Checking the protocol
@@ -169,3 +183,7 @@ writes lines to standard output can be a worker; the specification has a section
 [Implementing a worker from this document](protocol/README.md#13-implementing-a-worker-from-this-document),
 and `protocol/fixtures/MANIFEST.json` lists every fixture with the schema definition it belongs to, so the
 fixtures can drive tests in any language.
+
+## Licence
+
+Reins is licensed under the [Apache License, Version 2.0](LICENSE). Every package carries the same text.

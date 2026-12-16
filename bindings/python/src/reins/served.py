@@ -408,8 +408,12 @@ def tool(
     effects: Sequence[str] = (),
     idempotent: bool = False,
     isolation: str | None = None,
+    path_args: Sequence[str] | None = None,
 ) -> Callable[[ToolHandler], Tool]:
-    """Decorator: a :class:`Tool` from a function ``(call, progress) -> ToolResult | value``."""
+    """Decorator: a :class:`Tool` from a function ``(call, progress) -> ToolResult | value``.
+
+    ``path_args`` are JSON Pointers into the arguments that name the paths a call touches
+    (:class:`ToolSpec`)."""
 
     def wrap(handler: ToolHandler) -> Tool:
         spec = ToolSpec(
@@ -420,6 +424,7 @@ def tool(
             effects=list(effects),
             idempotent=idempotent,
             isolation=isolation,
+            path_args=list(path_args) if path_args is not None else None,
         )
         return Tool(spec, handler)
 

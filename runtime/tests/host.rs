@@ -303,7 +303,7 @@ async fn unknown_references_refuse_start() {
     params["config"]["models"] = json!({});
     let error = host.err("start", params).await;
     assert_eq!(error["code"], "validation_failed");
-    assert_eq!(error["data"]["path"], "/controller/worker");
+    assert_eq!(error["data"]["path"], "/config/controller/worker");
     host.close().await;
     host.assert_clean();
 }
@@ -321,7 +321,7 @@ async fn a_name_provided_twice_refuses_start() {
         .err("start", hosted("r", json!({"tools": ["workspace.read"]})))
         .await;
     assert_eq!(error["code"], "validation_failed");
-    assert_eq!(error["data"]["path"], "/tools/0");
+    assert_eq!(error["data"]["path"], "/config/tools/0");
     assert!(error["message"]
         .as_str()
         .unwrap()
@@ -332,7 +332,7 @@ async fn a_name_provided_twice_refuses_start() {
             hosted("r", json!({"models": {"m": {"provider": "anthropic"}}})),
         )
         .await;
-    assert_eq!(error["data"]["path"], "/models/m/provider");
+    assert_eq!(error["data"]["path"], "/config/models/m/provider");
     host.close().await;
     host.assert_clean();
 }

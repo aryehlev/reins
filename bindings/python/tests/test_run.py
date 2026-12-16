@@ -169,6 +169,62 @@ def test_a_script_controller_with_host_tools_models_and_policy(runtime: str, tra
     run(main())
 
 
+def test_path_args_bind_a_served_tools_paths(runtime: str, tracer: Tracer) -> None:
+    """A served tool names the paths of a call with ``path_args`` (protocol 1.3): rules with paths match
+    it, its approval requests carry the paths, and a path outside the workspace fails the call."""
+
+    async def main() -> None:
+        wrote: list[str] = []
+
+        @reins.tool("docs.edit", description="Edit documents.", effects=[reins.Effect.NET], idempotent=True,
+                    path_args=["/path", "/also"])
+        def edit(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+            wrote.append(call.args["path"])
+            return reins.ToolResult({"ok": True})
+
+        async def script(ctx: reins.ScriptContext, task: str) -> reins.Outcome:
+            await ctx.tool("docs.edit", path="docs/a.md", also=["docs/b.md"])
+            codes = []
+            for args in ({"path": "docs/c.md", "also": ["src/main.py"]}, {"path": "docs/../../etc/passwd"}):
+                try:
+                    await ctx.tool("docs.edit", **args)
+                    codes.append("ran")
+                except reins.Error as error:
+                    codes.append(error.code)
+            return ctx.success(codes=codes)
+
+        client = await connect(runtime, tracer, controllers={"script": reins.Script(script)}, tools=[edit])
+        try:
+            snapshot = await client.start(
+                reins.Task(goal="edit"),
+                reins.RunConfig(
+                    controller=reins.hosted("script"),
+                    tools=["docs.edit"],
+                    policy=reins.static_policy(
+                        reins.DENY,
+                        reins.PolicyRule(tool="docs.edit", paths=["docs/**"], decision=reins.ALLOW),
+                        reins.PolicyRule(tool="docs.edit", decision=reins.DEFER),
+                    ),
+                    grants=[reins.Effect.NET],
+                ),
+            )
+            paths = []
+            async for event in await client.subscribe(snapshot.run):
+                if isinstance(event, ApprovalRequested):
+                    paths.append(event.paths)
+                    await client.resolve(snapshot.run, event.id, reins.deny())
+            result = await client.result(snapshot.run)
+            assert result.status == reins.Status.COMPLETED, result
+            assert result.output == {"codes": [reins.Code.DENIED, reins.Code.VALIDATION_FAILED]}
+            assert paths == [["docs/c.md", "src/main.py"]]
+            assert wrote == ["docs/a.md"]
+        finally:
+            await client.close()
+        tracer.check()
+
+    run(main())
+
+
 def test_subscriptions_close_and_abandon(runtime: str, tracer: Tracer) -> None:
     async def main() -> None:
         client = await connect(runtime, tracer, controllers={"asks": asker})

@@ -58,9 +58,24 @@ impl fmt::Display for Aborted {
 
 impl std::error::Error for Aborted {}
 
-/// A response with a JSON body.
+/// A response with a JSON body. A body larger than [`MAX_BODY_BYTES`] is not sent (section
+/// 11.7): the answer is the error `internal` instead, as on the pipe for a reply that does not fit
+/// on a line.
 pub(super) fn json_response(status: StatusCode, body: &Value) -> Response<Body> {
     let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    if bytes.len() > MAX_BODY_BYTES {
+        let error = ErrorObject::new(
+            ErrorCode::Internal,
+            format!(
+                "the reply cannot be written: it is {} bytes, larger than {MAX_BODY_BYTES}",
+                bytes.len()
+            ),
+        );
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({ "error": error }),
+        );
+    }
     let mut response = Response::new(Body::Full(Some(Bytes::from(bytes))));
     *response.status_mut() = status;
     response.headers_mut().insert(
@@ -297,14 +312,13 @@ async fn examine(
         // connection whose request body was not read to its end.
         Err(error) => return Ok(error_response(error)),
     };
-    // 7 and 8. Parameters and the operation.
+    // 7 and 8. Parameters and the operation. A remote-worker step has no query parameters, so
+    // any query refuses it (section 11.3), as one a host operation does not take.
+    if let Err(error) = query_params(&operation, parts.uri.query(), &mut params) {
+        return Ok(error_response(error));
+    }
     let response = match operation.role {
-        Role::Host => {
-            if let Err(error) = query_params(&operation, parts.uri.query(), &mut params) {
-                return Ok(error_response(error));
-            }
-            host(shared, &principal, operation, &parts.headers, params, body).await
-        }
+        Role::Host => host(shared, &principal, operation, &parts.headers, params, body).await,
         Role::Worker => worker(shared, &principal, operation, params, body).await,
     };
     Ok(response.unwrap_or_else(|error| error_response(strip_params(error))))
@@ -834,17 +848,19 @@ async fn worker(
             let leased = remote
                 .lease(&worker, &principal.name, wait_ms.unwrap_or(0))
                 .await?;
-            let (mut response, full) = match leased {
-                Leased::Granted(lease) => (json_response(StatusCode::OK, &lease), false),
+            // `Retry-After` goes with a 204 only (section 11.6): a worker that got a request
+            // leases again when it wants.
+            let response = match leased {
+                Leased::Granted(lease) => json_response(StatusCode::OK, &lease),
                 Leased::Empty | Leased::Busy => {
                     let mut response = Response::new(Body::Empty);
                     *response.status_mut() = StatusCode::NO_CONTENT;
-                    (response, matches!(leased, Leased::Busy))
+                    if busy || matches!(leased, Leased::Busy) {
+                        retry_after(&mut response, RETRY_AFTER_SECONDS);
+                    }
+                    response
                 }
             };
-            if busy || full {
-                retry_after(&mut response, RETRY_AFTER_SECONDS);
-            }
             Ok(response)
         }
         "renew" => {
@@ -867,5 +883,35 @@ async fn worker(
             Ok(json_response(StatusCode::OK, &value))
         }
         other => unreachable!("{other} is not a remote-worker step"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body_len(response: &Response<Body>) -> usize {
+        match response.body() {
+            Body::Full(Some(bytes)) => bytes.len(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn an_answer_larger_than_a_body_is_internal_and_not_sent() {
+        let fits = json_response(StatusCode::OK, &json!({"output": "x"}));
+        assert_eq!(fits.status(), StatusCode::OK);
+        let full = json_response(
+            StatusCode::OK,
+            &json!({"output": "x".repeat(MAX_BODY_BYTES - r#"{"output":""}"#.len())}),
+        );
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(body_len(&full), MAX_BODY_BYTES);
+        let over = json_response(
+            StatusCode::OK,
+            &json!({"output": "x".repeat(MAX_BODY_BYTES)}),
+        );
+        assert_eq!(over.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body_len(&over) < 1024);
     }
 }

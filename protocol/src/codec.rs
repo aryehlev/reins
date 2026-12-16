@@ -12,6 +12,11 @@
 //! [`decode`] runs stages 2 and 3 on one line. What comes out is a [`Frame`], which is then
 //! validated against its schema and turned into a typed message with [`Frame::decode`].
 //!
+//! A JSON text nests at most [`MAX_NESTING_DEPTH`] (128) levels of arrays and objects, the
+//! object of the message itself included (section 12, rule 8). A deeper line is a JSON text and
+//! not malformed either: [`parse_line`] refuses it, and [`decode`] reads it with `null` in place
+//! of each value nested too deeply, so that it fails step 7 like a line with an unpaired escape.
+//!
 //! A line whose strings hold an unpaired surrogate escape such as `"\ud83d"` is a JSON text, so
 //! it is not malformed, but it holds no valid string (section 2.6). [`parse_line`] cannot build
 //! an object from it and reports it as not a JSON text; [`decode`] reads it anyway, with U+FFFD in
@@ -25,12 +30,14 @@
 //!
 //! Sending is [`encode`], or [`write_line`], which also flushes.
 
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io;
 
 use serde::de::{
-    self, DeserializeOwned, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor,
+    self, DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess,
+    Visitor,
 };
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
@@ -43,6 +50,12 @@ use crate::schema::{self, Definition};
 
 /// The longest line a receiver must accept, including its line feed: 16 MiB.
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// How many levels of arrays and objects a JSON text may nest, the outermost object included
+/// (section 12, rule 8): `{"a":[[1]]}` nests three levels. A text that nests deeper is refused by
+/// [`parse_text`] and [`parse_line`], and fails step 7 of section 2.7 in [`decode`] and
+/// [`parse_body`].
+pub const MAX_NESTING_DEPTH: usize = 128;
 
 /// Why a line is not well-formed (section 2.1).
 ///
@@ -72,7 +85,8 @@ pub enum LineError {
         /// Offset of the line feed or carriage return.
         offset: usize,
     },
-    /// The line is not a JSON text.
+    /// The line is not a JSON text, or is one that nests deeper than [`MAX_NESTING_DEPTH`]
+    /// levels.
     #[error("the line is not a JSON text: {message}")]
     NotJson {
         /// What the JSON parser reported.
@@ -107,9 +121,30 @@ impl LineError {
 /// Builds a [`Value`] and refuses an object with two members of the same name.
 ///
 /// The name is handed out through `duplicate`, because an error raised inside a visitor reaches
-/// the caller only as text.
+/// the caller only as text. An array or object nested deeper than [`MAX_NESTING_DEPTH`] levels is
+/// read without being built (serde_json skips a value without recursion) and becomes `null`, and
+/// `deep` is set: the recursion never goes deeper than that.
 struct NoDuplicates<'a> {
     duplicate: &'a RefCell<Option<String>>,
+    deep: &'a Cell<bool>,
+    /// How many arrays and objects enclose the value.
+    enclosing: usize,
+}
+
+impl<'a> NoDuplicates<'a> {
+    /// The reader of a value in an array or object that `self` reads.
+    fn inner(&self) -> NoDuplicates<'a> {
+        NoDuplicates {
+            duplicate: self.duplicate,
+            deep: self.deep,
+            enclosing: self.enclosing + 1,
+        }
+    }
+
+    /// Whether an array or object read here nests too deeply.
+    fn too_deep(&self) -> bool {
+        self.enclosing >= MAX_NESTING_DEPTH
+    }
 }
 
 impl<'de> DeserializeSeed<'de> for NoDuplicates<'_> {
@@ -158,16 +193,24 @@ impl<'de> Visitor<'de> for NoDuplicates<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut sequence: A) -> Result<Value, A::Error> {
+        if self.too_deep() {
+            self.deep.set(true);
+            while sequence.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        }
         let mut items = Vec::new();
-        while let Some(item) = sequence.next_element_seed(NoDuplicates {
-            duplicate: self.duplicate,
-        })? {
+        while let Some(item) = sequence.next_element_seed(self.inner())? {
             items.push(item);
         }
         Ok(Value::Array(items))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        if self.too_deep() {
+            self.deep.set(true);
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Value::Null);
+        }
         let mut object = Map::new();
         while let Some(name) = map.next_key::<String>()? {
             if object.contains_key(&name) {
@@ -175,9 +218,7 @@ impl<'de> Visitor<'de> for NoDuplicates<'_> {
                 *self.duplicate.borrow_mut() = Some(name);
                 return Err(error);
             }
-            let value = map.next_value_seed(NoDuplicates {
-                duplicate: self.duplicate,
-            })?;
+            let value = map.next_value_seed(self.inner())?;
             object.insert(name, value);
         }
         Ok(Value::Object(object))
@@ -212,15 +253,31 @@ pub fn parse_text(text: &str) -> Result<Map<String, Value>, LineError> {
     if text.bytes().all(is_json_whitespace) {
         return Err(LineError::Blank);
     }
+    match read_object(text)? {
+        (object, false) => Ok(object),
+        (_, true) => Err(LineError::NotJson {
+            message: too_deep(text).message,
+        }),
+    }
+}
+
+/// Read a JSON text that holds one object, with `null` in place of every array or object nested
+/// deeper than [`MAX_NESTING_DEPTH`] levels, and whether there was one.
+fn read_object(text: &str) -> Result<(Map<String, Value>, bool), LineError> {
     let duplicate = RefCell::new(None);
+    let deep = Cell::new(false);
     let mut deserializer = serde_json::Deserializer::from_str(text);
+    // `NoDuplicates` bounds the depth itself, one level beyond serde_json's own limit.
+    deserializer.disable_recursion_limit();
     let parsed = NoDuplicates {
         duplicate: &duplicate,
+        deep: &deep,
+        enclosing: 0,
     }
     .deserialize(&mut deserializer)
     .and_then(|value| deserializer.end().map(|()| value));
     match parsed {
-        Ok(Value::Object(object)) => Ok(object),
+        Ok(Value::Object(object)) => Ok((object, deep.get())),
         Ok(other) => Err(LineError::NotAnObject {
             found: json_type(&other),
         }),
@@ -243,8 +300,9 @@ pub fn parse_text(text: &str) -> Result<Map<String, Value>, LineError> {
 /// is not UTF-8, holds a raw line feed or carriage return, is not a JSON text, is not a JSON
 /// object, or holds an object with two members of the same name.
 ///
-/// A string with an unpaired surrogate escape cannot be read into an object either, and is
-/// reported as [`LineError::NotJson`] here. Such a line is not malformed (section 2.6): a
+/// A string with an unpaired surrogate escape cannot be read into an object either, and neither
+/// can a text that nests deeper than [`MAX_NESTING_DEPTH`] levels: both are reported as
+/// [`LineError::NotJson`] here. Such a line is not malformed (section 2.6, section 12 rule 8): a
 /// receiver of messages uses [`decode`], which answers it at step 7 instead.
 pub fn parse_line(line: &[u8]) -> Result<Option<Map<String, Value>>, LineError> {
     let (content, length) = match line.strip_suffix(b"\n") {
@@ -657,12 +715,15 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
 /// read with U+FFFD in place of each such escape and classified as usual, so that it can be
 /// answered. The [`Frame`] carries the defect ([`Frame::defect`]) and fails step 7. When the
 /// escape is in the `id` itself, the `id` cannot be read: a fault of the connection (step 2).
+/// A line that nests deeper than [`MAX_NESTING_DEPTH`] levels is read the same way, with `null`
+/// in place of each value nested too deeply; its defect is `invalid_message` with `data.path`
+/// the first such value.
 pub fn decode(line: &[u8], receiver: Receiver) -> Result<Option<Frame>, Rejection> {
     match parse_line(line) {
         Ok(Some(message)) => classify(message, receiver).map(Some),
         Ok(None) => Ok(None),
         Err(error @ LineError::NotJson { .. }) => match read_unpaired(line) {
-            Some((message, unpaired)) => {
+            Some((message, Defect::Unpaired(unpaired))) => {
                 if unpaired.pointer == "/id" && !unpaired.in_name {
                     return Err(Rejection {
                         error: ErrorObject::invalid_message(
@@ -679,6 +740,11 @@ pub fn decode(line: &[u8], receiver: Receiver) -> Result<Option<Frame>, Rejectio
                 frame.defect = Some(unpaired.error());
                 Ok(Some(frame))
             }
+            Some((message, Defect::TooDeep(deep))) => {
+                let mut frame = classify(message, receiver)?;
+                frame.defect = Some(deep);
+                Ok(Some(frame))
+            }
             None => Err(Rejection::connection_fault(&error)),
         },
         Err(error) => Err(Rejection::connection_fault(&error)),
@@ -690,10 +756,11 @@ pub fn decode(line: &[u8], receiver: Receiver) -> Result<Option<Frame>, Rejectio
 /// several lines; [`MAX_LINE_BYTES`] still bounds it, and the
 /// caller enforces that before reading it.
 ///
-/// A body whose only fault is an unpaired surrogate escape in a string (section 2.6) is read
-/// as [`decode`] reads such a line: with U+FFFD in place of each such escape, together with the
-/// `invalid_message` error that step 7 reports for it, so that a server answers it as it would
-/// on a pipe instead of refusing the body as not JSON.
+/// A body whose only fault is an unpaired surrogate escape in a string (section 2.6), or that
+/// nests deeper than [`MAX_NESTING_DEPTH`] levels, is read as [`decode`] reads such a line: with
+/// U+FFFD in place of each such escape and `null` in place of each value nested too deeply,
+/// together with the `invalid_message` error that step 7 reports for it, so that a server
+/// answers it as it would on a pipe instead of refusing the body as not JSON.
 pub fn parse_body(body: &[u8]) -> Result<(Map<String, Value>, Option<ErrorObject>), LineError> {
     if body.starts_with(b"\xef\xbb\xbf") {
         return Err(LineError::ByteOrderMark);
@@ -703,25 +770,127 @@ pub fn parse_body(body: &[u8]) -> Result<(Map<String, Value>, Option<ErrorObject
     })?;
     match parse_text(text) {
         Ok(message) => Ok((message, None)),
-        Err(error @ LineError::NotJson { .. }) => match find_unpaired(text) {
-            Some((unpaired, offsets)) => {
-                let mut replaced = String::with_capacity(text.len());
-                let mut copied = 0;
-                for offset in offsets {
-                    replaced.push_str(&text[copied..offset]);
-                    replaced.push_str("\\ufffd");
-                    copied = offset + 6;
-                }
-                replaced.push_str(&text[copied..]);
-                match parse_text(&replaced) {
-                    Ok(message) => Ok((message, Some(unpaired.error()))),
-                    Err(_) => Err(error),
-                }
-            }
+        Err(error @ LineError::NotJson { .. }) => match read_defective(text) {
+            Some((message, defect)) => Ok((message, Some(defect.error()))),
             None => Err(error),
         },
         Err(error) => Err(error),
     }
+}
+
+/// Why a JSON text that holds an object cannot be read as it is.
+enum Defect {
+    /// A string holds an unpaired surrogate escape; the first one.
+    Unpaired(Unpaired),
+    /// An array or object nests deeper than [`MAX_NESTING_DEPTH`] levels; the error that says
+    /// where the first one is.
+    TooDeep(ErrorObject),
+}
+
+impl Defect {
+    fn error(self) -> ErrorObject {
+        match self {
+            Defect::Unpaired(unpaired) => unpaired.error(),
+            Defect::TooDeep(error) => error,
+        }
+    }
+}
+
+/// Read a JSON text that [`parse_text`] refused as not a JSON text, in case its only faults are
+/// unpaired surrogate escapes or nesting too deep: the object, with U+FFFD in place of every
+/// unpaired escape and `null` in place of every value nested too deeply, and the first defect
+/// (an unpaired escape before nesting).
+fn read_defective(text: &str) -> Option<(Map<String, Value>, Defect)> {
+    let (unpaired, replaced) = match find_unpaired(text) {
+        Some((unpaired, offsets)) => {
+            let mut replaced = String::with_capacity(text.len());
+            let mut copied = 0;
+            for offset in offsets {
+                replaced.push_str(&text[copied..offset]);
+                replaced.push_str("\\ufffd");
+                copied = offset + 6;
+            }
+            replaced.push_str(&text[copied..]);
+            (Some(unpaired), Cow::Owned(replaced))
+        }
+        None => (None, Cow::Borrowed(text)),
+    };
+    let (message, deep) = read_object(&replaced).ok()?;
+    match (unpaired, deep) {
+        (Some(unpaired), _) => Some((message, Defect::Unpaired(unpaired))),
+        (None, true) => Some((message, Defect::TooDeep(too_deep(&replaced).error))),
+        (None, false) => None,
+    }
+}
+
+/// What is wrong with a JSON text that nests deeper than [`MAX_NESTING_DEPTH`] levels: a
+/// description, and the `invalid_message` error with `data.path` the first array or object nested
+/// too deeply.
+struct TooDeep {
+    message: String,
+    error: ErrorObject,
+}
+
+fn too_deep(text: &str) -> TooDeep {
+    let place = deep_pointer(text);
+    let message = match &place {
+        Some(pointer) => format!(
+            "the value at {pointer:?} nests deeper than {MAX_NESTING_DEPTH} levels of arrays and objects (section 12, rule 8)"
+        ),
+        None => format!(
+            "the text nests deeper than {MAX_NESTING_DEPTH} levels of arrays and objects (section 12, rule 8)"
+        ),
+    };
+    let error = ErrorObject::invalid_message(message.clone(), place.as_deref());
+    TooDeep { message, error }
+}
+
+/// The JSON Pointer of the first array or object of a JSON text that has more than
+/// [`MAX_NESTING_DEPTH`] arrays and objects around it, itself included. `None` when there is
+/// none, or when the text is not JSON enough to tell.
+fn deep_pointer(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut stack: Vec<Container> = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'{' | b'[' if stack.len() == MAX_NESTING_DEPTH => {
+                return Some(pointer(&stack, false));
+            }
+            b'{' => stack.push(Container::Object {
+                name: None,
+                expects_name: true,
+            }),
+            b'[' => stack.push(Container::Array { index: 0 }),
+            b'}' | b']' => {
+                stack.pop()?;
+            }
+            b',' => match stack.last_mut() {
+                Some(Container::Object { expects_name, .. }) => *expects_name = true,
+                Some(Container::Array { index }) => *index += 1,
+                None => return None,
+            },
+            b':' => match stack.last_mut() {
+                Some(Container::Object { expects_name, .. }) => *expects_name = false,
+                _ => return None,
+            },
+            b'"' => {
+                let (end, decoded, _) = read_string(text, at)?;
+                if let Some(Container::Object {
+                    name,
+                    expects_name: true,
+                }) = stack.last_mut()
+                {
+                    *name = Some(decoded);
+                }
+                at = end;
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The first unpaired surrogate escape of a JSON text.
@@ -758,24 +927,12 @@ impl Unpaired {
     }
 }
 
-/// Read a line that [`parse_line`] refused as not a JSON text, in case the only fault is an
-/// unpaired surrogate escape: the object, with U+FFFD in place of every unpaired escape, and
-/// where the first one is.
-fn read_unpaired(line: &[u8]) -> Option<(Map<String, Value>, Unpaired)> {
+/// Read a line that [`parse_line`] refused as not a JSON text, in case its only faults are
+/// unpaired surrogate escapes or nesting too deep ([`read_defective`]).
+fn read_unpaired(line: &[u8]) -> Option<(Map<String, Value>, Defect)> {
     let content = line.strip_suffix(b"\n").unwrap_or(line);
     let content = content.strip_suffix(b"\r").unwrap_or(content);
-    let text = std::str::from_utf8(content).ok()?;
-    let (unpaired, offsets) = find_unpaired(text)?;
-    let mut replaced = String::with_capacity(text.len());
-    let mut copied = 0;
-    for offset in offsets {
-        replaced.push_str(&text[copied..offset]);
-        replaced.push_str("\\ufffd");
-        copied = offset + 6;
-    }
-    replaced.push_str(&text[copied..]);
-    let message = parse_text(&replaced).ok()?;
-    Some((message, unpaired))
+    read_defective(std::str::from_utf8(content).ok()?)
 }
 
 /// Where a JSON text is while [`find_unpaired`] scans it.
@@ -1125,6 +1282,118 @@ mod tests {
             parse_body(b"\xff"),
             Err(LineError::InvalidUtf8 { .. })
         ));
+    }
+
+    /// A message of `depth` levels in all: the object and `depth - 1` arrays in its `value`.
+    fn nested_reply(depth: usize) -> String {
+        format!(
+            r#"{{"v":1,"id":"call_1","value":{}{}}}"#,
+            "[".repeat(depth - 1),
+            "]".repeat(depth - 1)
+        )
+    }
+
+    #[test]
+    fn a_text_nests_128_levels_and_no_more() {
+        // 128 levels are read everywhere, as section 12 allows.
+        let line = nested_reply(MAX_NESTING_DEPTH);
+        assert!(parse_text(&line).is_ok());
+        assert!(parse_line(line.as_bytes()).unwrap().is_some());
+        let (body, defect) = parse_body(line.as_bytes()).unwrap();
+        assert!(defect.is_none());
+        // serde_json alone reads 127 levels: the expected value is built by hand.
+        let mut value = json!([]);
+        for _ in 0..MAX_NESTING_DEPTH - 2 {
+            value = json!([value]);
+        }
+        assert_eq!(
+            Value::Object(body),
+            json!({"v": 1, "id": "call_1", "value": value})
+        );
+        let frame = decode(line.as_bytes(), Receiver::RuntimeFromWorker)
+            .unwrap()
+            .unwrap();
+        assert!(frame.defect().is_none());
+        assert!(frame.validate(Definition::INVOKE_REPLY).is_ok());
+
+        // 129 levels: a JSON text, refused as a document, and failing step 7 as a message, at the
+        // first array nested too deeply.
+        let line = nested_reply(MAX_NESTING_DEPTH + 1);
+        // The object is level 1, `value` level 2: level 129 is 127 elements further.
+        let pointer = format!("/value{}", "/0".repeat(MAX_NESTING_DEPTH - 1));
+        match parse_line(line.as_bytes()) {
+            Err(LineError::NotJson { message }) => {
+                assert!(message.contains("nests deeper than 128"), "{message}");
+                assert!(message.contains(&pointer), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(parse_text(&line), Err(LineError::NotJson { .. })));
+        let frame = decode(line.as_bytes(), Receiver::RuntimeFromWorker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.class(), MessageClass::Reply);
+        let defect = frame.defect().unwrap();
+        assert_eq!(defect.code, ErrorCode::InvalidMessage);
+        assert_eq!(defect.data.as_ref().unwrap()["path"], json!(pointer));
+        let rejection = frame.validate(Definition::INVOKE_REPLY).unwrap_err();
+        assert_eq!(
+            rejection.disposition,
+            Disposition::FailRequest("call_1".parse().unwrap())
+        );
+        let (_, defect) = parse_body(line.as_bytes()).unwrap();
+        assert_eq!(defect.unwrap().data.unwrap()["path"], json!(pointer));
+
+        // Absurd depth costs no recursion: a request is answered, wherever its `id` is.
+        let deep = format!(
+            r#"{{"v":1,"op":"result","params":{{"run":"r","x":{}{}}},"id":"far"}}"#,
+            "[".repeat(1_000_000),
+            "]".repeat(1_000_000)
+        );
+        let frame = decode(deep.as_bytes(), Receiver::RuntimeFromHost)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            frame.message()["params"]["x"].as_array().map(Vec::len),
+            Some(1)
+        );
+        let rejection = frame
+            .validate(Definition::host_request("result").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            rejection.disposition,
+            Disposition::Reply("far".parse().unwrap())
+        );
+        assert!(
+            rejection.error.message.contains("nests deeper"),
+            "{}",
+            rejection.error.message
+        );
+        // Without an `id`, or with a fault besides the depth, it is still a fault.
+        let anonymous = format!(
+            r#"{{"v":1,"op":"result","x":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert!(decode(anonymous.as_bytes(), Receiver::RuntimeFromHost)
+            .unwrap_err()
+            .is_connection_fault());
+        let broken = format!(
+            r#"{{"v":1,"id":"b","x":{}{}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert!(decode(broken.as_bytes(), Receiver::RuntimeFromHost)
+            .unwrap_err()
+            .is_connection_fault());
+        let twice = format!(
+            r#"{{"v":1,"id":"b","id":"c","x":{}{}}}"#,
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        assert!(decode(twice.as_bytes(), Receiver::RuntimeFromHost)
+            .unwrap_err()
+            .is_connection_fault());
     }
 
     #[test]

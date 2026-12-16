@@ -15,6 +15,7 @@ copied. Where the specification was not enough, the choice made is listed under 
 | [`ruby/model.rb`](ruby/model.rb) | The model `ruby-scripted`: canonical chat shapes (section 7.7), streamed `ChatDelta`s, answers from a script file. Needed because the runtime has no offline model a spec-only implementer can configure (finding F1). |
 | [`sh/host.sh`](sh/host.sh) | A host in POSIX `sh` with `curl` and `jq`: starts a run over HTTP, follows its events with long polls, answers approval requests, fetches the result and the diff artifacts. Its exit status is the run's outcome. |
 | [`test_raw.py`](test_raw.py) | The test (pytest, standard library only). |
+| [`test_raw_http_faults.py`](test_raw_http_faults.py) | The Ruby remote worker and `host.sh` against a hostile HTTP server written on raw sockets (pytest, standard library only). |
 | [`raw_schema.py`](raw_schema.py) | The JSON Schema (draft 2020-12) subset validator the test uses, and strict JSON reading (duplicate members, framing, integers beyond 2^53 − 1). |
 | [`pipe_tap.py`](pipe_tap.py) | Sits between the runtime and a process worker and records every line in both directions, byte for byte. |
 
@@ -41,7 +42,8 @@ What it does:
    (no reply, process group gone), `v: 2`, an unknown `op`, a message without `op`, an integer beyond 2^53 − 1,
    a capability it does not provide, a `decide`, and lines that are not JSON, carry a BOM, repeat a member or
    are not UTF-8. The controller and model workers get a conversation, a denial, bad input, an unknown
-   controller and a script that has run out. Every reply is checked against the schemas, tool values against
+   controller and a script that has run out; the model worker also gets a `cancel` in the middle of a slow
+   stream (its deltas stop, the call is never answered, and it serves the next call). Every reply is checked against the schemas, tool values against
    the `output_schema` the tool declared.
 3. **A run over stdio.** `reins-runtime` starts the three Ruby workers as process workers (through
    `pipe_tap.py`); a JSON Lines host written in the test (`StdioHost`) says `hello`, starts the run, subscribes,
@@ -67,6 +69,19 @@ What it does:
    token may appear in any body, path, log, event file or output.
 5. **`host.sh` alone**: a token on the command line is refused, a missing or short token is a usage error, and
    a runtime that cannot be reached is exit status 4.
+6. **A hostile server** (`test_raw_http_faults.py`, no runtime needed). The Ruby worker gets answers that break
+   off, are not JSON, come gzip-compressed unasked, are 64 MiB long with and without a length, a `500` with
+   `Retry-After` (to its announcement and to a lease), a `Retry-After` of years, a redirect to another port and
+   a `401` that quotes its token; it must keep serving (or exit 3 on the 401), read no more than 16 MiB of an
+   answer, wait out each `Retry-After`, never contact the other port and never print the token. Leases then
+   come with a slow handler (renewed at half-life), a renewal answered `410`, renewals that trickle and never
+   end until the lease runs out, a handler that never returns and is cancelled, Unicode arguments and a reply
+   of 18 MiB: the ended leases get no reply, the lease slot is free again afterwards, the Unicode comes back
+   unchanged and the oversized reply becomes an `internal` error. Renewals answered with an `expires_in_ms` of 1
+   come at most ten times a second. `host.sh` gets a retryable `500` with
+   `Retry-After`, a body that breaks off, a page whose `Retry-After` is followed by an approval, pages that skip
+   or repeat a durable event, a `Retry-After` of years, 64 MiB bodies, a redirect (also with a `~/.curlrc` that
+   says `location-trusted`) and a `401` that quotes its token.
 
 ## Running the pieces by hand
 
@@ -115,7 +130,10 @@ transport failures. Standard output is the result as one JSON line, standard err
 * The Ruby workers read the token from `--token-file`, or from `REINS_WORKER_TOKEN` (deleted from the
   environment once read, with the same `/proc` caveat). The file path, not the token, is on the command line.
 * Both check that the token is a `b64token` of 32 to 1024 characters before sending it (section 11.2), never
-  print it, and never put it anywhere but the `Authorization` header.
+  print it, and never put it anywhere but the `Authorization` header. Where a server quotes it back (an error
+  message that repeats the header), both print `[token]` in its place.
+* Neither follows a redirect: the token goes with every request. `host.sh` runs curl with `-q`, so that no
+  curl configuration file can turn on `--location` or `--location-trusted`.
 
 ### Why jq
 
@@ -139,12 +157,26 @@ for (it keeps exactly `A-Z a-z 0-9 - _ . ~`). Everything else is POSIX `sh`, `cu
   once on the pipe; `--parallel N` concurrent leases over HTTP). `cancel`, a renewal answered with `cancelled`
   or `deadline_exceeded`, and an expired lease all stop the work; a cancelled request is never answered.
   `ruby.test` kills the test's process group and stops early enough to answer before the call's deadline.
-* **Remote loop (section 13).** Announce, lease with `wait_ms` 30000, honour `Retry-After` on 204, announce again
-  on `conflict`/`hello_required`, renew at half-life, send the reply again only on transport failures, treat
-  `410 answered` as done. A 4xx answer to the announcement, or a 400, 401 or 404 to a lease, is a configuration
-  error: the worker exits with status 3 (finding F5).
-* **Tools (sections 5.2, 7.6, 10.10).** Paths are workspace-relative; the real path must stay under the real
-  root. `file.write` takes `base_sha256` (the digest the change is based on, `null` for a new file): equal to the
+* **Remote loop (section 13).** Announce, lease with `wait_ms` 30000, honour `Retry-After` on 204 and 500, announce
+  again on `conflict`/`hello_required`, renew at half-life (at most every 0.1 s, whatever `expires_in_ms` the
+  answer says), send the reply again only on transport failures, treat `410 answered` as done. A 4xx answer to the
+  announcement, or a 400, 401 or 404 to a lease, is a configuration error: the worker exits with status 3 (finding
+  F5). Each exchange has a limit for all of it (connecting, sending, the whole answer: 60 s for a lease poll, half
+  the lease, at least 1 s, for a renewal) and reads at most 16 MiB of an answer, asking for no compression;
+  anything else that goes wrong is a transport failure. The handler runs on a thread of its own: when the lease
+  ends (`cancelled`, `deadline_exceeded`, `410`, or no renewal before it expired) the lease slot is free at once,
+  even if the handler never returns, and nothing is sent for it. A reply larger than a message may be becomes an
+  `internal` error reply, on the pipe as over HTTP.
+* **`host.sh` against a server that misbehaves.** At most 16 MiB a body and `--max-time` an exchange; a `500`
+  marked `retryable` is sent again after its `Retry-After` (every operation `host.sh` repeats is safe to
+  repeat); a `Retry-After` longer than 600 s ends the script with status 4 instead of leaving it asleep; the
+  `Retry-After` of an events page is kept apart from the headers of the resolve calls that follow it; a page of
+  events that does not continue exactly after the cursor (a skipped or repeated `seq`, a `next` that jumps,
+  sections 8.4 and 8.13) is status 4.
+* **Tools (sections 5.2, 7.6, 10.10).** Each tool names its path argument with `"path_args": ["/path"]`, so
+  the run's policy can select `file.write` by path and its approval requests carry the path. A call without a
+  workspace handle, or whose handle lacks a grant, fails with `tool_failed` and `data.missing`. Paths are
+  workspace-relative; the real path must stay under the real root. `file.write` takes `base_sha256` (the digest the change is based on, `null` for a new file): equal to the
   new content is `changed: false`, neither base nor new content is `stale_revision`, so repeating the call is
   harmless and `idempotent: true` is true. Writes go to a temporary file (`O_EXCL|O_NOFOLLOW`), are fsynced and
   renamed into place. `ruby.test` runs `ruby --disable-gems ./PATH` with an environment of `PATH`, `LANG` and
@@ -155,6 +187,23 @@ for (it keeps exactly `A-Z a-z 0-9 - _ . ~`). Everything else is POSIX `sh`, `cu
 
 Places where the specification was not enough to write these programs, or where it says less than a raw
 implementer needs. For each: the section, the problem, what was assumed here, and proposed wording.
+
+**All nine findings and the runtime defect D1 are resolved** in protocol revision 1.3
+([VERSIONING.md](../../protocol/VERSIONING.md), change log) and in the runtime. The entries below are the record
+of what this attempt found; this table says where each one went.
+
+| Finding | Resolution | Tested by |
+|---|---|---|
+| F1 | Section 9: which providers are built in is implementation-defined, `scripted` is a name of the reader's choosing, and a model worker is enough for a deterministic test. The replay file format is in the runtime README (`models.replay`). | `test_raw.py` (the Ruby model worker) |
+| F2 | New optional `ToolSpec` member `path_args` (section 5.2); the runtime reads P from it, `paths` rules match, approvals carry `paths`, and paths that leave the workspace fail with `validation_failed`. The Ruby tools declare `"path_args": ["/path"]`, and the run's `file.write` rule is a `paths` rule. | `test_raw.py::test_stdio_run_with_ruby_workers` and the HTTP run (approvals carry `["greet.rb"]`); `runtime/tests/remote_workers.rs::path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to`; one test per binding |
+| F3 | Section 13, controller worker point 6, and `controller` in the `not_found` row of section 4.3. | `bindings/go/handlers_test.go::TestServedHandlersThatMisbehave`, `bindings/python/tests/test_worker.py`, `bindings/typescript/test/served.test.ts` ("every request that is not cancelled gets exactly one valid reply") |
+| F4 | Section 4.4 (model adapters may use `x_` codes), section 13 tool worker point 2, and section 7.6 obligation 3: `tool_failed` with `data.missing`. The Ruby tools now answer `tool_failed` with `data.missing` `["fs.write"]` or `["workspace"]`. | `test_raw.py` (the tool worker alone) |
+| F5 | Section 11.6, "Answers to a worker", and the remote loop of section 13. The bindings already behaved so. | `bindings/{go/http_test.go,python/tests/test_http.py,typescript/test/http.test.ts}`: an announcement refused with `not_permitted` is reported, a `500` with `Retry-After` is retried after it |
+| F6 | Sections 7.3, 8.12 and 11.6 and `CallId`: a leased `invoke` carries the call ID; leases keep runs apart. | see D1 |
+| F7 | Section 7.4: the deltas of a model call whose `args` are a `ChatRequest` must be `ChatDelta`s; the runtime drops one that is not and logs it. | `runtime/tests/remote_workers.rs::the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_free` |
+| F8 | Section 13: read the pipe as bytes and decode UTF-8 yourself; the runtime copies `LANG` and `LC_ALL` only where it has them. | `ruby/wire.rb` does so |
+| F9 | Section 8.7: a host that re-reads events skips requests that are no longer pending, or answers them and treats `already_resolved` and `request_not_pending` as done. | `test_raw.py` (`host.sh` run twice) |
+| D1 | The runtime leases an `invoke` with the bare call ID; the bindings' remote-worker transports route by lease and give their handlers the call ID. | `runtime/tests/remote_workers.rs::a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart`; `TestHTTPLeasesOfTwoRunsWithTheSameCallIDStayApart` (Go), `test_leases_of_two_runs_with_the_same_call_id_stay_apart` (Python), "the leases of two runs with the same call ID stay apart" (TypeScript) |
 
 **F1. No offline model a spec-only implementer can configure** (sections 7.7, 9; examples at section 9 and in
 `fixtures/valid/config/RunConfig/*`, `fixtures/http/start/*`).
@@ -284,8 +333,8 @@ print("invoke id:", call["id"], "| tool.started call:", [e["call"] for e in even
 rt.terminate(); rt.wait()
 ```
 
-Output with `target/debug/reins-runtime` of 2026-12-16: `invoke id: r1/call_1 | tool.started call: ['call_1']`.
-Expected: the same ID on both sides.
+Output with `target/debug/reins-runtime` of 2026-12-16, before the fix: `invoke id: r1/call_1 | tool.started
+call: ['call_1']`. Expected, and printed since the fix: the same ID on both sides (`call_1`).
 
 No other deviation was found. Checked by hand against sections 11.1 to 11.6 besides what the test covers: the
 order of checks of section 11.3 (version, route, permission, body, parameters), `token_missing` for a token in

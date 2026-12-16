@@ -113,8 +113,10 @@ pub struct RuntimeOptions {
     /// that is killed, until they see their input end. The `reins-runtime` binary sets
     /// `/proc/self/exe`, itself. Ignored on other platforms.
     pub worker_launcher: Option<std::path::PathBuf>,
-    /// A socket to serve the HTTP endpoint on, already bound (to a loopback address), instead
-    /// of binding `http.listen`. The endpoint is served only when the settings have `http`.
+    /// A socket to serve the HTTP endpoint on, already bound to a loopback address, instead of
+    /// binding `http.listen`. The endpoint is served only when the settings have `http`; a
+    /// listener bound to any other address refuses to serve ([`RuntimeError::Setup`]), as
+    /// `http.listen` does.
     pub http_listener: Option<HttpListener>,
 }
 

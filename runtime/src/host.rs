@@ -54,7 +54,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::log::Log;
-use crate::ops::{HostOp, Ops, Origin};
+use crate::ops::{with_origin, HostOp, Ops, Origin};
 use crate::peer::Outbox;
 use crate::resolver::{HostLink, HostServed};
 use crate::worker::{runtime_info, supported};
@@ -429,8 +429,16 @@ impl Connection {
         ));
         if self.recover {
             let connection = self.clone();
+            // The pipe host asks for these recoveries: they are its operations (crate::ops).
+            let origin = Origin::Pipe {
+                remote_workers: self
+                    .host
+                    .served
+                    .get()
+                    .is_some_and(|served| served.remote_workers),
+            };
             self.spawn(async move {
-                match connection.engine.recover_all().await {
+                match with_origin(origin, connection.engine.recover_all()).await {
                     Ok(runs) => connection.log.say(format_args!(
                         "recovered {} run(s) from the store",
                         runs.len()

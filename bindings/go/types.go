@@ -86,7 +86,10 @@ type NamedItem struct {
 
 // ToolSpec declares a tool: typed input, typed output and side effects (section 5.2).
 // InputSchema and OutputSchema are JSON Schema documents: a map, a json.RawMessage or any value
-// that encodes to an object (or a boolean).
+// that encodes to an object (or a boolean). PathArgs (protocol 1.3) are JSON Pointers into the
+// arguments, each to a string or an array of strings holding a workspace-relative path the call
+// touches; with them, policy rules with paths match the tool's calls and its approval requests
+// carry the paths. Without them the runtime cannot tell which paths a call touches.
 type ToolSpec struct {
 	Name         string   `json:"name"`
 	Description  string   `json:"description"`
@@ -95,6 +98,7 @@ type ToolSpec struct {
 	Effects      []string `json:"effects"`
 	Idempotent   bool     `json:"idempotent"`
 	Isolation    string   `json:"isolation,omitempty"`
+	PathArgs     []string `json:"path_args,omitempty"`
 }
 
 // normalized fills in what the wire requires: an empty effects list and the trivial input

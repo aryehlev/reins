@@ -1,0 +1,17 @@
+{
+  "goal": "greet() in greet.py must return \"Hello, <name>!\"; make test_greet.py pass.",
+  "max_repairs": 2,
+  "expect": "failed",
+  "note": "The model refuses: the loop fails with blocked, reason refusal. Not a success.",
+  "outputs": [
+    {
+      "text": "I cannot help with this request.",
+      "tool_calls": [],
+      "stop": "refusal",
+      "usage": {
+        "input_tokens": 900,
+        "output_tokens": 9
+      }
+    }
+  ]
+}

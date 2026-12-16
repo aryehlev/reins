@@ -136,7 +136,7 @@ impl Allowlist {
                 self.check_options(
                     provider.as_str(),
                     options.as_ref(),
-                    &format!("/models/{role}/options"),
+                    &format!("/config/models/{role}/options"),
                 )?;
             }
             for (index, target) in fallback.iter().flatten().enumerate() {
@@ -144,7 +144,7 @@ impl Allowlist {
                     self.check_options(
                         target.provider.as_str(),
                         target.options.as_ref(),
-                        &format!("/models/{role}/fallback/{index}/options"),
+                        &format!("/config/models/{role}/fallback/{index}/options"),
                     )?;
                 }
             }
@@ -226,7 +226,7 @@ impl Allowlist {
                     if !self.env_from.contains(from.as_str()) {
                         return Err(denied(
                             "a worker of the run configuration copies a variable of the runtime's environment that this runtime does not hand to workers; the runtime's settings must list it in workers.allow_env_from",
-                            format!("/workers/{name}/env/{key}"),
+                            format!("/config/workers/{name}/env/{key}"),
                             "env_not_allowed",
                         ));
                     }
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Denied);
         assert_eq!(
             error.data_member("path"),
-            Some(&json!("/models/coder/options/base_url"))
+            Some(&json!("/config/models/coder/options/base_url"))
         );
         assert_eq!(
             error.data_member("reason"),
@@ -304,7 +304,7 @@ mod tests {
         let error = listed.check(&fallback, live).unwrap_err();
         assert_eq!(
             error.data_member("path"),
-            Some(&json!("/models/coder/fallback/1/options/base_url"))
+            Some(&json!("/config/models/coder/fallback/1/options/base_url"))
         );
 
         // Defaults are allowed; so is a provider that is not a built-in live adapter.
@@ -385,7 +385,7 @@ mod tests {
                 refusal(&error),
                 (
                     ErrorCode::Denied,
-                    json!("/models/coder/options/api_key_env"),
+                    json!("/config/models/coder/options/api_key_env"),
                     json!("key_env_not_allowed")
                 ),
                 "{provider} {refused}"
@@ -400,7 +400,9 @@ mod tests {
         let error = listed.check(&fallback, live).unwrap_err();
         assert_eq!(
             error.data_member("path"),
-            Some(&json!("/models/coder/fallback/0/options/api_key_env"))
+            Some(&json!(
+                "/config/models/coder/fallback/0/options/api_key_env"
+            ))
         );
         assert!(!is_variable_name("A=B"));
         assert!(!is_variable_name(""));
@@ -492,7 +494,7 @@ mod tests {
                 refusal(&error),
                 (
                     ErrorCode::Denied,
-                    json!(format!("/models/coder/options/{path}")),
+                    json!(format!("/config/models/coder/options/{path}")),
                     json!("key_env_not_allowed")
                 ),
                 "{provider} {options}"
@@ -541,7 +543,7 @@ mod tests {
                 refusal(&error),
                 (
                     ErrorCode::Denied,
-                    json!(format!("/workers/w/env/{key}")),
+                    json!(format!("/config/workers/w/env/{key}")),
                     json!("env_not_allowed")
                 ),
                 "{env}"
@@ -553,7 +555,10 @@ mod tests {
                 live,
             )
             .unwrap_err();
-        assert_eq!(error.data_member("path"), Some(&json!("/workers/w/env/K")));
+        assert_eq!(
+            error.data_member("path"),
+            Some(&json!("/config/workers/w/env/K"))
+        );
         assert!(!error.message.contains("OPENAI_API_KEY"));
     }
 }

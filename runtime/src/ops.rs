@@ -11,7 +11,14 @@
 //! * Over HTTP the host serves nothing, so a controller or policy of kind `host` is refused
 //!   before a run is created (section 11.4), and the settings decide whether a principal may
 //!   name process workers (section 11.2).
+//! * A runtime that serves a pipe and HTTP at once must not let an HTTP principal reach what the
+//!   pipe host serves: the origin of the operation in progress is in scope ([`current_origin`])
+//!   while the engine opens a run, so the resolver leaves the pipe host out of every run an HTTP
+//!   operation starts or recovers, and a run started over HTTP is marked in the store
+//!   ([`ORIGIN_REF`]) so that no later recovery serves it what a pipe host provides (section
+//!   11.4).
 
+use std::future::Future;
 use std::sync::Arc;
 
 use reins_core::error::errors;
@@ -51,6 +58,32 @@ pub(crate) enum Origin {
     Http { process_workers: bool },
 }
 
+tokio::task_local! {
+    /// The origin of the host operation this task performs, for the resolver.
+    static ORIGIN: Origin;
+}
+
+/// The origin of the host operation in progress on this task, if any: set by [`Ops::perform`]
+/// and by [`with_origin`].
+pub(crate) fn current_origin() -> Option<Origin> {
+    ORIGIN.try_with(|origin| *origin).ok()
+}
+
+/// Run `future` as part of an operation of `origin` (a recovery a pipe host asked for).
+pub(crate) async fn with_origin<F: Future>(origin: Origin, future: F) -> F::Output {
+    ORIGIN.scope(origin, future).await
+}
+
+/// The reference of the artifact that marks a run started over HTTP. Store references the
+/// runtime does not set itself are drawn by the store (`<kind>_<hex>`), and an artifact cannot be
+/// stored again with other content, so neither a run nor a host can forge or remove the mark.
+pub(crate) const ORIGIN_REF: &str = "x-origin";
+
+/// The content of the mark.
+pub(crate) fn origin_mark() -> Value {
+    serde_json::json!({"origin": "http"})
+}
+
 /// The reference under which a run stores the announcement of a remote worker it uses, for
 /// its recovery by a process the worker has not announced to yet.
 pub(crate) fn announcement_ref(worker: &str) -> String {
@@ -84,8 +117,12 @@ impl Ops {
         &self.engine
     }
 
-    /// Run `op`.
+    /// Run `op`, with `origin` in scope for the resolver.
     pub(crate) async fn perform(&self, op: HostOp, origin: Origin) -> Result<Value, ErrorObject> {
+        with_origin(origin, self.dispatch(op, origin)).await
+    }
+
+    async fn dispatch(&self, op: HostOp, origin: Origin) -> Result<Value, ErrorObject> {
         let engine = &self.engine;
         match op {
             HostOp::Start(params) => self.start(*params, origin).await,
@@ -120,10 +157,36 @@ impl Ops {
         check_origin(&params.config, origin)?;
         let snapshot = self.engine.start(params.clone()).await;
         let snapshot = snapshot.map_err(reins_core::Error::into_object)?;
+        if let Origin::Http { .. } = origin {
+            self.mark_http(&snapshot.run).await;
+        }
         self.store_announcements(&snapshot.run, &params.config)
             .await;
         serde_json::to_value(snapshot)
             .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
+    }
+
+    /// Mark `run` as started over HTTP. When the mark cannot be stored, the run is cancelled:
+    /// without it, a later recovery in a process that also serves a pipe could serve the run
+    /// what the pipe host provides.
+    async fn mark_http(&self, run: &RunId) {
+        let mut record = ArtifactRecord::json(&origin_mark());
+        if let Ok(reference) = ORIGIN_REF.parse() {
+            record.descriptor.reference = reference;
+        }
+        let Err(error) = self.store.put_artifact(run, record).await else {
+            return;
+        };
+        self.remote.log().say(format_args!(
+            "the run {run} was started over HTTP and the mark that says so could not be stored ({error}); the run is cancelled"
+        ));
+        let reason = "the runtime could not record that the run was started over HTTP".to_owned();
+        if let Err(error) = self.engine.cancel(run, Some(reason)).await {
+            self.remote.log().say(format_args!(
+                "the run {run} could not be cancelled either: {}",
+                error.object().message
+            ));
+        }
     }
 
     /// Store the announcements the run was started with, for a process that recovers it before

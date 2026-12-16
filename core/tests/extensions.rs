@@ -239,7 +239,7 @@ async fn a_factory_that_refuses_its_options_points_at_the_member() {
     assert_eq!(refused.data_member("stage"), Some(&json!("config")));
     assert_eq!(
         refused.data_member("path"),
-        Some(&json!("/controller/options/max_repairs"))
+        Some(&json!("/config/controller/options/max_repairs"))
     );
     assert!(
         refused
@@ -261,7 +261,7 @@ async fn a_factory_that_refuses_its_options_points_at_the_member() {
         .into_object();
     assert_eq!(
         refused.data_member("path"),
-        Some(&json!("/controller/options"))
+        Some(&json!("/config/controller/options"))
     );
     // An error without a pointer gives no path, and is still the cause.
     let refused = engine

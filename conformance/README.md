@@ -5,7 +5,10 @@ This directory holds the language-neutral compatibility suite of the Reins proto
 and what it must observe. Each binding has a runner that interprets the same files through that
 binding's public API, and each runner writes a results file. [`MATRIX.md`](MATRIX.md) is generated
 from those results files and shows, for each package, its transports and which capabilities, host
-operations, served extensions and worker SDKs it has shown to work.
+operations, served extensions and worker SDKs it has shown to work. Every runner plays every scenario
+twice: over the scenario's own transport and over the HTTP transport of protocol section 11 (see
+[The HTTP transport](#the-http-transport)), unless the scenario declares that it cannot be played
+over one of them.
 
 | Path | What it holds |
 |---|---|
@@ -32,8 +35,8 @@ To add a runner for another binding, see [Writing a runner](#writing-a-runner).
 From the repository root:
 
 ```sh
-# Rust runner. It builds reins-runtime and runs every scenario, then the mutation check (about 15 s
-# once built, of which the scenarios take about 5 s).
+# Rust runner. It builds reins-runtime and runs every scenario over its own transport and over
+# HTTP, then the mutation check (about 15 s once built, of which the scenarios take about 7 s).
 REINS_CONFORMANCE_RESULTS=$PWD/conformance/results cargo test -p reins-runtime --test conformance
 
 # Go runner. It runs `cargo build -p reins-runtime` itself unless REINS_RUNTIME names a binary.
@@ -62,8 +65,9 @@ Every runner understands the same environment variables:
 | `REINS_CONFORMANCE_ONLY=a,b` | Run only the scenarios whose names contain one of these substrings. A filtered run writes no results file, so a partial run never replaces a full one. |
 | `REINS_RUNTIME=path` | The `reins-runtime` binary to use. Without it, the Rust runner uses the binary cargo built for the test, and the other runners build one (or use `target/debug/reins-runtime`). |
 
-A runner prints one line for each scenario (its verdict and duration, and the reason when it did
-not pass). The test fails when a scenario is `failed` or `unexpected_pass`.
+A runner prints one line for each scenario and transport (its verdict and duration, and the reason
+when it did not pass or is not applicable). The test fails when a scenario is `failed` or
+`unexpected_pass` over either transport.
 
 ## Scenario files
 
@@ -114,7 +118,7 @@ call, and the tool is never invoked.
 |---|---|---|
 | `format` | yes | `1`, the version of this format. |
 | `name` | yes | The file's stem: `^[a-z0-9][a-z0-9-]{0,79}$`. |
-| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `workers`, `malformed`, `unknown-types`, `payloads`, `version`. MATRIX.md groups scenarios by category. |
+| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `workers`, `malformed`, `unknown-types`, `payloads`, `version`, `http` (the HTTP transport itself). MATRIX.md groups scenarios by category. |
 | `title` | yes | One line for people and for the matrix. |
 | `description` | no | Longer prose. |
 | `spec` | yes | Sections of `protocol/README.md` that the scenario exercises, for example `"8.7"`. |
@@ -128,7 +132,9 @@ call, and the tool is never invoked.
 | `steps` | yes | The steps, run in order. |
 | `optional` | no | `{"reason": "..."}`: a binding that cannot express the scenario may report it as `unsupported` instead of `failed`. |
 | `expected_failure` | no | `{"reason": "...", "runners": ["go"]}`: a known defect makes the scenario fail for these runners, or for every runner when `runners` is absent. See [Verdicts](#verdicts). |
-| `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime): some of `python` (`reins.worker`) and `typescript` (`reins/worker`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
+| `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime, or `remote_workers`): some of `python` (`reins.worker`) and `typescript` (`reins/worker`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
+| `not_applicable` | no | `{"http": "why"}` or `{"pipes": "why"}`: the one transport the scenario cannot be played over, with the reason (at least 10 characters). `pipes` stands for the scenario's own transport. Required with `http` for transports `raw` and `fake` and for a `host` that serves policies; required with `pipes` with `remote_workers`. See [The HTTP transport](#the-http-transport). |
+| `remote_workers` | no | Over HTTP only: worker processes that the runner starts and that connect to the runtime's endpoint as remote workers (protocol section 11.6). See [Remote workers](#remote-workers). Only with transport `runtime` and `not_applicable.pipes`. |
 
 ### The scenario directory and placeholders
 
@@ -166,6 +172,78 @@ the controllers, tools (with their specification), models and policies in `host`
 whose `protocol` is not 1 must fail the connection with `unsupported_version`. Connecting fails
 when the scenario has `connect` and connecting succeeded, when connecting failed and the scenario
 has no `connect`, and when the error does not match `connect.error`.
+
+### The HTTP transport
+
+Each scenario is played a second time over the HTTP transport of protocol section 11, through the
+binding's HTTP option (`reins.ConnectHTTP` in Go, `Client.connect_http` in Python,
+`Client.connectHTTP` in TypeScript; the Rust runner's own bridge, see
+[below](#why-the-rust-runner-is-in-runtimetests)). MATRIX.md shows the two outcomes side by side.
+
+A scenario that cannot be played over HTTP says why in `not_applicable.http`, and the schema
+requires it where HTTP has nothing to offer: transports `raw` and `fake` (there is no HTTP form of
+the runner's own lines or of a fake runtime attached to the binding's streams) and a host that
+serves policies (a remote worker cannot provide policies, protocol section 11.6). A scenario that
+exists only over HTTP says why in `not_applicable.pipes`. A runner reports such a pair as
+`not_applicable` with the scenario's reason in `detail`, and never skips a pair silently.
+
+Over HTTP, the runner:
+
+1. Writes `settings.json` and one token file for each principal (mode 0600) under `{tmp}/.http`.
+   The tokens are random strings generated for the run (`test-token-` and 56 hex digits), written
+   nowhere else, and never printed. The settings are `http.principals` (below), `lease_ms` 1000 and
+   `heartbeat_ms` 1000 (short leases make a served handler learn of a cancellation within half a
+   second).
+2. Starts `reins-runtime` in the scenario directory with `runtime.args` and `--settings
+   {tmp}/.http/settings.json --http 127.0.0.1:0 --http-address-file {tmp}/.http/address`, and
+   reads the endpoint's address once that file holds a whole line. Then it starts the scenario's
+   `remote_workers`.
+3. Connects the host with the token of `conformance-host`. The host's controllers, tools and
+   models are served as the remote worker `conformance-host`: the announcement (`POST
+   /v1/workers/conformance-host/hello`) offers what the pipe hello's `provides` would, and the
+   host's handlers run on leased requests (protocol section 11.6). The `hello` step reports the
+   announcement's `HostHelloResult`. A `start` whose `config.controller` is a controller of kind
+   `host` that the host serves goes out with `{"kind": "worker", "worker": "conformance-host"}`
+   instead, and with `config.workers.conformance-host` `{"kind": "remote"}`; the bindings' HTTP
+   options do this themselves, as they would for an application.
+4. Plays the steps. Host operations are the requests of section 11.4, subscriptions are event
+   streams (section 11.5) that reconnect with `Last-Event-ID` and deliver each durable event once,
+   and errors come back as the same protocol error objects as over pipes. An answer that is not one
+   of section 11.3 (a status outside its table, a status that is not that of the error code it
+   carries, a body that is not JSON or not an `ErrorBody`) is a transport failure and fails the
+   scenario.
+5. Stops the remote workers by process ID, closes the connections, and stops the runtime with
+   SIGTERM. It must exit with status 0.
+
+The principals of the endpoint:
+
+| Principal | Settings | Used by |
+|---|---|---|
+| `conformance-host` | `host`, `workers: ["conformance-host"]`, `act_for_others`, `process_workers` | The host: every step without `principal`, and the remote worker that serves the host's handlers. |
+| `conformance-restricted` | `workers: ["conformance-nobody"]` | Steps with `"principal": "restricted"`: a principal that may serve a worker but not call host operations. |
+| `conformance-limited` | `host` | Steps with `"principal": "limited"`: a host principal without `act_for_others`. |
+| `conformance-workers` | `workers`: the names of `remote_workers` | The scenario's remote workers. Present only when the scenario has some. |
+| none | | Steps with `"principal": "unknown"`: a fresh token that no principal has. |
+
+`restart` over HTTP stops the runtime (`kill`: SIGKILL; `close`: SIGTERM, which must end it with
+status 0) and starts it again with the same arguments on the same address, so a recovery scenario
+continues on the same SQLite file. The connections stay: what was in flight fails, event streams
+reconnect, and the host's remote worker announces itself again when a lease answers `conflict`
+with `data.reason` `hello_required`.
+
+The scenarios of category `http` check the transport itself:
+
+* `http-auth`: an unknown token, a principal without host rights and an identity a principal may
+  not name each fail with their protocol error (`principal` steps), and the run is unaffected.
+* `http-status-codes`: errors reach the host with their codes and data. Over HTTP each travels with
+  the status of section 11.1, which the binding checks; over pipes the same steps give the same
+  errors.
+* `http-subscribe-resume`: an event stream opened before the runtime is killed and started again on
+  the same SQLite file delivers every durable event once and in order, then ends (`subscribe` with
+  `background`, then `collect`).
+
+`workers-remote-tools` (category `workers`) runs tools served by remote workers of two other
+languages; see [Remote workers](#remote-workers).
 
 ### Templates
 
@@ -219,6 +297,7 @@ Members that most steps share:
 | `save` | `{"name": "/json/pointer"}`: after a successful step, store the value at that pointer in the outcome as variable `name`. A pointer that resolves to nothing is a failure. `""` saves the whole outcome. |
 | `types` | (`events`, `subscribe`) The exact list of `type`s of the outcome's durable events (`ephemeral` not `true`), in order. |
 | `timeout_ms` | (waiting steps) How long to wait before failing. The default is 10000. |
+| `principal` | (binding steps that call the runtime) Over HTTP: send the step with the token of another principal, `unknown`, `restricted` or `limited` (see [The HTTP transport](#the-http-transport)). Only in scenarios with `not_applicable.pipes`. |
 
 A step without `error` must succeed. A protocol error fails it, and the error is reported. A step
 with `error` must fail with a protocol error. An error that is not a protocol error (a broken
@@ -239,7 +318,8 @@ them.
 | `hello` | | Nothing: it reports the connection's handshake. | The runtime's hello reply, plus `negotiated`: the negotiated capability list (protocol section 3.3). The order is not significant, so check it with `$contains` or `$len`. |
 | `start` | `run`, `task`, `config` | `start` with this run ID, task and configuration. | The `start` result. |
 | `events` | `run`, `after`, `limit?`, `wait_ms?`, `types?` | One `events` call. | `{events, next, done}`. |
-| `subscribe` | `run`, `after`, `count?`, `types?`, `timeout_ms?` | `subscribe`, then collects events until the subscription ends (`end` notification) or until `count` durable events have arrived. In the second case it closes the subscription (`unsubscribe`). Fails when neither happens within the timeout. When the binding ends the subscription with a protocol error (a notification that does not validate), the step fails with that error. | `{events, ephemeral, ended}`: durable events, ephemeral events, and whether the runtime ended the subscription. |
+| `subscribe` | `run`, `after`, `count?`, `background?`, `types?`, `timeout_ms?` | `subscribe`, then collects events until the subscription ends (`end` notification) or until `count` durable events have arrived. In the second case it closes the subscription (`unsubscribe`). Fails when neither happens within the timeout. When the binding ends the subscription with a protocol error (a notification that does not validate), the step fails with that error. With `background` (a name), it only subscribes: the subscription keeps collecting under that name, across later steps, until a `collect` step reads it. | `{events, ephemeral, ended}`: durable events, ephemeral events, and whether the runtime ended the subscription. With `background`, `{}`. |
+| `collect` | `subscription`, `count?`, `types?`, `timeout_ms?` | Reads the subscription that a `subscribe` step with `background` opened under that name, as `subscribe` would: until it ends or holds `count` durable events (then it closes it). | `{events, ephemeral, ended}` of everything it delivered since it was opened. |
 | `signal` | `run`, `input` | `signal`. | The `signal` result. |
 | `resolve` | `run`, `request`, `response` | `resolve`. `response` is the wire form: `{"decision": "allow"\|"deny", "reason"?, "identity"?}` for an approval, or `{"value": ..., "identity"?}` for an input request. The runner maps it onto the binding's own types. | The `resolve` result. |
 | `cancel` | `run`, `reason?` | `cancel`. | The `cancel` result. |
@@ -380,7 +460,9 @@ Recovery scenarios restart the runtime in the middle of a run (protocol section 
 1. `restart` with `mode` `kill` sends SIGKILL to the runtime process, as a crash would, and waits
    for it to be reaped. With `close`, the runner closes the runtime's standard input and waits for
    the process to exit (the Rust runner also requires status 0). Either way, every call the binding still has in flight fails,
-   and every served invocation in flight is abandoned.
+   and every served invocation in flight is abandoned. Over HTTP the runner stops and starts the
+   runtime behind the same address instead, and the connections stay (see
+   [The HTTP transport](#the-http-transport)).
 2. The runner connects again exactly as at the start: same binary, same `runtime.args` (which name
    the SQLite store and the state directory under `{tmp}`), same working directory, same host
    (capabilities, `provides`, handlers). The new connection's handshake is not a step.
@@ -411,9 +493,28 @@ Python and TypeScript host. `worker_packages` names the SDKs a scenario runs, an
 These scenarios need Python 3.10 or later and Node.js 22.18 or later wherever they run (see
 [placeholders](#the-scenario-directory-and-placeholders)).
 
+#### Remote workers
+
+`workers-remote-tools` runs the same tool code as `workers-tool-workers`, served over HTTP instead:
+the TypeScript worker SDK's HTTP transport (`serveHTTP`) serves `text.upper` and the Python worker
+SDK's (`serve_http`) serves `text.stats`, and the run's `config.workers` names them with entries of
+kind `remote`. A scenario's `remote_workers` maps each worker name to `{"command": [...], "env"?:
+{...}}` (with the placeholders `{repo}`, `{python}` and `{node}`). Over HTTP, after the runtime is
+listening, the runner writes the token of `conformance-workers` to `{tmp}/.http/worker-<name>.token`
+and starts each command with these environment variables, plus `env`:
+
+| Variable | Value |
+|---|---|
+| `REINS_URL` | The endpoint, `http://127.0.0.1:<port>`. |
+| `REINS_TOKEN_FILE` | The token file. The token is never in the environment or on a command line. |
+| `REINS_WORKER` | The worker's name: the key in `remote_workers`. |
+
+The worker announces itself and prints a line `ready`; a worker that does not within 30 s fails the
+scenario, with what it wrote on standard error. After the steps, the runner stops it by process ID.
+
 ### Verdicts
 
-Each scenario gets one outcome:
+Each scenario gets one outcome for each transport it is played over:
 
 | Outcome | When |
 |---|---|
@@ -422,6 +523,7 @@ Each scenario gets one outcome:
 | `unsupported` | The binding cannot express the scenario, and the scenario is `optional`. The runner must name what it cannot express in `detail`. |
 | `expected_failure` | The scenario's `expected_failure` names this runner (or names no runners), and it failed. The run counts as successful. |
 | `unexpected_pass` | The same, but it passed. The marker is stale. This fails the run, so the marker is removed when the defect is fixed. |
+| `not_applicable` | The scenario declares the transport in `not_applicable`. `detail` is the scenario's reason. |
 
 "Cannot express" means that the binding's public API has no way to do what a step or the host
 needs. It does not mean that the runner has not been written yet. All four runners express every
@@ -438,10 +540,17 @@ A runner writes `results/<runner>.json` (format: `schema/result.schema.json`):
   "package": "github.com/aryehlev/reins/bindings/go",
   "version": "0.1.0",
   "language": "Go 1.24.7",
-  "transports": ["pipes", "attach", "raw"],
+  "transports": ["pipes", "attach", "raw", "http"],
   "scenarios": [
     {
       "name": "cancel-model-call",
+      "transport": "http",
+      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "outcome": "passed"
+    },
+    {
+      "name": "cancel-model-call",
+      "transport": "pipes",
       "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
       "outcome": "passed"
     }
@@ -451,9 +560,12 @@ A runner writes `results/<runner>.json` (format: `schema/result.schema.json`):
 
 `runner` is the runner's short name: lower case, equal to the file's stem, and the name that
 `expected_failure.runners` uses. `transports` lists the transports the package offers: `pipes`,
-`attach`, later `http` (protocol section 11), and `raw` when the runner plays the `raw` scenarios
-(with its own line writer, not the package). `scenarios` holds one entry for each scenario run,
-sorted by name, with a `detail` string for anything that did not pass. `digest` is the SHA-256 of
+`attach`, `http` (protocol section 11), and `raw` when the runner plays the `raw` scenarios (with its
+own line writer, not the package). `scenarios` holds two entries for each scenario, sorted by name
+and then by transport: one for its own transport (`transport` `pipes` for transport `runtime`,
+`attach` for `fake`, `raw` for `raw`) and one for `http`, with a `detail` string for anything that
+did not pass. A pair the scenario declares not applicable has the outcome `not_applicable` and the
+scenario's reason as `detail`. `digest` is the SHA-256 of
 the scenario file the runner read, with every CR LF turned into LF (so a checkout with Windows line
 endings gives the same digest), in lowercase hex. A results file must come from an unfiltered run.
 
@@ -466,6 +578,10 @@ how many of the scenarios that exercise it passed, and the other outcomes); know
 (`expected_failure`); optional scenarios; and the details of everything that did not pass. The
 output depends only on its inputs.
 
+* A cell holds the outcome over the scenario's own transport and the outcome over HTTP, as
+  `pipes · http`. A transport the scenario declares not applicable shows as `n/a`, and its reason is
+  listed under "Not applicable"; the packages table has a column for each transport of the
+  packages and counts the `n/a` pairs apart.
 * A scenario without a result for a runner shows as "not run".
 * A result whose `digest` is not that of the scenario file as it is now is **stale**: the scenario
   changed after the run. It shows as `**STALE**`, never as its outcome, is counted as stale, and is
@@ -480,8 +596,10 @@ name equal to the stem, a known category and transport, a title, steps with an `
 packages, a digest in each result), and with `--check` it exits 1 when `MATRIX.md` is not what the
 inputs give or when a result is stale; it never exits 1 for malformed input. The Rust runner's
 `files` tests check that: they validate every scenario and results file against its schema (and that
-broken variants are rejected), check that every committed result is for the scenario file as it is
-now, and run the generator on a copy of the inputs under several hash seeds and locales, with the
+broken variants are rejected), check that every committed results file has one result for each
+scenario over its own transport and one over HTTP, `not_applicable` exactly where the scenario
+declares it, and that every committed result is for the scenario file as it is now, and run the
+generator on a copy of the inputs under several hash seeds and locales, with the
 results files rewritten in another order and layout, and compare the output with the committed
 `MATRIX.md`. They also change a scenario file of the copy and require `--check` to fail with its
 results stale (and the same file with CR LF line endings to leave them current), and fail a `raw`
@@ -503,7 +621,7 @@ that it does.
   | mangles text that is not ASCII | `payloads-unicode` |
   | forgets the `signals` of a decide request | `signals-step-boundary` |
   | reports an unsupported version as `internal` | `version-mismatch` |
-  | reports a denial as `tool_failed` | `permissions-grants`, `permissions-host-denies-writes` |
+  | reports a denial as `tool_failed` | `permissions-grants`, `permissions-host-denies-writes`, `permissions-static-denies-writes`, `permissions-static-grants` |
   | loses the first event of a page of the log | `results-events-cursor` |
 
 * **By hand, against a broken build**: change the source, build `reins-runtime`, and run a runner
@@ -533,22 +651,25 @@ A runner for another binding is a test in that binding's own test suite that:
    already use (Python's `jsonschema`, for example). A file that does not validate fails the whole
    run.
 2. Honours `REINS_CONFORMANCE_ONLY`, `REINS_CONFORMANCE_RESULTS` and `REINS_RUNTIME`.
-3. For each scenario (in parallel if it wants to, since scenarios are independent): creates the
-   scenario directory, substitutes the [placeholders](#the-scenario-directory-and-placeholders),
-   writes `files`, connects according to `transport`,
-   serves `host`, runs the steps with the semantics above, then stops what it started (by process
-   handle, never by name) and removes the directory.
+3. For each scenario and each of its two transports (in parallel if it wants to, since plays are
+   independent): reports a transport the scenario declares in `not_applicable` as
+   `not_applicable`; otherwise creates the scenario directory, substitutes the
+   [placeholders](#the-scenario-directory-and-placeholders), writes `files`, connects according to
+   `transport` or, for `http`, as [The HTTP transport](#the-http-transport) says, serves `host`,
+   runs the steps with the semantics above, then stops what it started (by process handle, never by
+   name) and removes the directory.
 4. Uses only the binding's public API for `runtime` and `fake` scenarios. Raw scenarios need only
    a subprocess with pipes.
 5. Maps the binding's own types back to wire JSON for outcomes, and the step's wire JSON onto the
    binding's types for inputs. A member the binding cannot represent is a failure with a clear
    message ("the binding cannot express ...").
-6. Writes `results/<runner>.json`, with the digest of each scenario file it read, and fails the
-   test on any `failed` or `unexpected_pass`.
+6. Writes `results/<runner>.json`, with one entry for each scenario and transport and the digest
+   of each scenario file it read, and fails the test on any `failed` or `unexpected_pass`.
 7. Adds its name to `RUNNER_ORDER` in `tools/matrix.py` if it should not sort after the others.
 
-The four existing runners are reference implementations. They are 1,300 to 3,300 lines each, and most
-of that is the host and the fake runtime. When a runner and a scenario disagree, check the scenario
+The four existing runners are reference implementations. They are 1,600 to 4,600 lines each, and most
+of that is the host, the fake runtime and the HTTP side (the runtime serving the endpoint, its
+principals and the remote workers; the Rust runner also has its own HTTP client). When a runner and a scenario disagree, check the scenario
 against `protocol/README.md` first. A scenario encodes the specification, not any implementation.
 
 ## Adding a scenario
@@ -577,3 +698,12 @@ rather than a crate of its own under `conformance/runner-rust` for these reasons
   existing dev-dependencies. Every line the runtime writes is classified and validated as a strict
   host must (protocol section 2.7). This is the "through the runtime binary" option of the brief.
   It exercises the process boundary, which `serve()` in-process would skip.
+* Over HTTP the same pipe host is used, unchanged: a bridge (`runtime/tests/conformance/http.rs`)
+  speaks the pipe protocol to it and HTTP to the endpoint, with a minimal HTTP/1.1 client of its own
+  over `std::net`. A host operation becomes its request and the answer a reply line; a
+  subscription becomes an event stream whose events become `event` notifications and whose end
+  after the run's final event an `end`; the host's hello becomes the announcement of
+  `conformance-host`, whose leased requests become request lines (a refused renewal a `cancel`
+  notification) and whose replies and deltas go to their leases. So every reply, event and request
+  is still validated as on a pipe, and the bridge itself checks the HTTP layer (statuses, bodies,
+  event stream ids) as section 11 requires.

@@ -1,0 +1,33 @@
+{
+  "operation": "reply",
+  "description": "A body with op is a request, which a worker never sends: refused as on a pipe, and the lease stays active.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/reply",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "v": 1,
+      "id": "call_9",
+      "op": "cancel"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "unsupported_op",
+        "message": "unknown operation \"cancel\"",
+        "data": {
+          "op": "cancel"
+        }
+      }
+    }
+  }
+}

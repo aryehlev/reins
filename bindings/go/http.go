@@ -58,8 +58,9 @@ type HTTPOptions struct {
 	Leases int
 
 	// HTTPClient sends the requests. Nil means a client of its own with keep-alive connections,
-	// which Close closes. A client given here must not follow redirects to another host: it
-	// sends the token with every request.
+	// which Close closes. The client uses a copy of the one given here whose CheckRedirect never
+	// follows a redirect: every request carries the token, and a redirect is not an answer of
+	// the protocol (it fails with ErrTransport).
 	HTTPClient *http.Client
 	// RequestTimeout bounds how long a request may take beyond the wait it asks for (wait_ms).
 	// Zero means 2 minutes.
@@ -82,7 +83,6 @@ type HTTPOptions struct {
 
 // tokenPattern is b64token of RFC 6750, at least 32 and at most 1024 characters (section 11.2).
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9\-._~+/]+=*$`)
-
 
 // ConnectHTTP returns a client of the HTTP endpoint at endpoint, for example
 // "http://127.0.0.1:8411" (a loopback address) or "https://reins.example/" (any other host only
@@ -107,9 +107,16 @@ func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) 
 	if (serving || opts.Worker != "") && !namePattern.MatchString(opts.Worker) {
 		return nil, fmt.Errorf("reins: serving controllers, tools or models over HTTP needs HTTPOptions.Worker, a remote worker name the token's principal may serve; %q is not a name", opts.Worker)
 	}
-	client := opts.HTTPClient
+	// The token goes with every request; a redirect is not a protocol answer and is never
+	// followed, whatever the CheckRedirect of a client the caller gives.
+	noRedirects := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	var client *http.Client
 	owned := false
-	if client == nil {
+	if opts.HTTPClient != nil {
+		copied := *opts.HTTPClient
+		copied.CheckRedirect = noRedirects
+		client = &copied
+	} else {
 		owned = true
 		client = &http.Client{
 			Transport: &http.Transport{
@@ -121,8 +128,7 @@ func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) 
 				TLSHandshakeTimeout: 10 * time.Second,
 				ForceAttemptHTTP2:   false,
 			},
-			// The token goes with every request; a redirect is not a protocol answer.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			CheckRedirect: noRedirects,
 		}
 	}
 	h := &httpConn{
@@ -217,6 +223,10 @@ type httpConn struct {
 	waitsNotBefore time.Time
 	nextSub        uint64
 	streams        map[string]*sseStream
+	// ended holds the IDs of the last maxEndedStreams event streams that ended or were
+	// unsubscribed, in endedOrder: Unsubscribe of one succeeds, as on a pipe (section 8.5).
+	ended      map[string]struct{}
+	endedOrder []string
 
 	lease   *leaser
 	serving bool
@@ -299,7 +309,8 @@ func transportError(what string, format string, args ...any) error {
 // send makes one HTTP request and returns its answer: a 2xx answer, or a protocol error (an
 // *Error) for an error status, or a transport error. A refused request (500 internal,
 // too_many_requests) is sent again after its Retry-After while ctx allows, at most 5 times: it
-// was refused before it was executed.
+// was refused before it was executed. A Retry-After longer than RequestTimeout is not waited
+// for: the refusal is the answer (section 11.7 forbids sending the request sooner).
 func (h *httpConn) send(ctx context.Context, request httpRequest) (httpAnswer, error) {
 	for attempt := 0; ; attempt++ {
 		if request.waiting {
@@ -323,6 +334,9 @@ func (h *httpConn) send(ctx context.Context, request httpRequest) (httpAnswer, e
 			delay, ok := retryAfter(answer.header)
 			if !ok {
 				delay = time.Second
+			}
+			if delay > h.opts.RequestTimeout {
+				return answer, err
 			}
 			if sleepCtx(ctx, delay) != nil {
 				return answer, err
@@ -372,15 +386,23 @@ func retryAfter(header http.Header) (time.Duration, bool) {
 }
 
 func (h *httpConn) newRequest(ctx context.Context, request httpRequest) (*http.Request, error) {
-	target := *h.base
-	target.Path = h.base.Path + request.path
-	target.RawPath = target.Path
+	// request.path is percent-encoded already (segment): the request line carries it as it is,
+	// in origin form (RFC 9112 section 3.2.1), with the endpoint's own path as a prefix.
+	escaped := h.base.EscapedPath() + request.path
+	decoded, err := url.PathUnescape(escaped)
+	if err != nil {
+		return nil, err
+	}
+	target := url.URL{Scheme: h.base.Scheme, Host: h.base.Host, Path: decoded, RawPath: escaped}
 	if len(request.query) > 0 {
 		parts := make([]string, 0, len(request.query))
 		for _, pair := range request.query {
 			parts = append(parts, pair[0]+"="+pair[1])
 		}
 		target.RawQuery = strings.Join(parts, "&")
+	}
+	if target.EscapedPath() != escaped {
+		return nil, fmt.Errorf("the path %q cannot be sent as it is", escaped)
 	}
 	var body io.Reader
 	if request.body != nil {
@@ -390,8 +412,7 @@ func (h *httpConn) newRequest(ctx context.Context, request httpRequest) (*http.R
 	if err != nil {
 		return nil, err
 	}
-	// The path is encoded already: send it as it is, without the URL type's re-encoding.
-	req.URL = &url.URL{Scheme: target.Scheme, Host: target.Host, Opaque: "//" + target.Host + target.RawPath, RawQuery: target.RawQuery}
+	req.URL = &target
 	req.Host = target.Host
 	req.Header.Set("Authorization", h.auth)
 	accept := request.accept
@@ -508,7 +529,40 @@ func (h *httpConn) errorBody(body []byte) (*Error, error) {
 	if err := json.Unmarshal(body, &decoded); err != nil || decoded.Error == nil {
 		return nil, fmt.Errorf("the error body cannot be decoded: %v", err)
 	}
+	token := strings.TrimPrefix(h.auth, "Bearer ")
+	decoded.Error.Message = strings.ReplaceAll(decoded.Error.Message, token, redactedToken)
+	if data, ok := redactToken(decoded.Error.Data, token).(map[string]any); ok {
+		decoded.Error.Data = data
+	}
 	return decoded.Error, nil
+}
+
+// redactedToken stands for the client's token wherever a server put it into an error.
+const redactedToken = "[token]"
+
+// redactToken is value with the token replaced in every string and member name: a server or a
+// proxy that echoes the request must not put the token into an error the client returns.
+func redactToken(value any, token string) any {
+	switch value := value.(type) {
+	case string:
+		return strings.ReplaceAll(value, token, redactedToken)
+	case map[string]any:
+		if value == nil {
+			return value
+		}
+		out := make(map[string]any, len(value))
+		for name, member := range value {
+			out[strings.ReplaceAll(name, token, redactedToken)] = redactToken(member, token)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for index, item := range value {
+			out[index] = redactToken(item, token)
+		}
+		return out
+	}
+	return value
 }
 
 func mediaType(contentType string) string {

@@ -347,7 +347,7 @@ async fn workers_that_cannot_be_started_refuse_start() {
         .err("start", driven("r1", worker, &["pid"], json!({})))
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    assert_eq!(error["data"]["path"], "/workers/tw/env/TOKEN");
+    assert_eq!(error["data"]["path"], "/config/workers/tw/env/TOKEN");
     assert_eq!(error["data"]["stage"], "config");
 
     // A variable the settings do not list is not copied, whether it is set or not.
@@ -357,7 +357,7 @@ async fn workers_that_cannot_be_started_refuse_start() {
         .err("start", driven("r0", worker, &["pid"], json!({})))
         .await;
     assert_eq!(error["code"], "denied", "{error}");
-    assert_eq!(error["data"]["path"], "/workers/tw/env/COPIED");
+    assert_eq!(error["data"]["path"], "/config/workers/tw/env/COPIED");
     assert_eq!(error["data"]["reason"], "env_not_allowed");
 
     let error = host
@@ -372,7 +372,7 @@ async fn workers_that_cannot_be_started_refuse_start() {
         )
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    assert_eq!(error["data"]["path"], "/workers/tw/command/0");
+    assert_eq!(error["data"]["path"], "/config/workers/tw/command/0");
 
     // A worker that exits before it answers hello.
     let error = host
@@ -387,7 +387,7 @@ async fn workers_that_cannot_be_started_refuse_start() {
         )
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    assert_eq!(error["data"]["path"], "/workers/tw");
+    assert_eq!(error["data"]["path"], "/config/workers/tw");
 
     // A tool that no source provides.
     let error = host

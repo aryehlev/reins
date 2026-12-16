@@ -1,0 +1,1049 @@
+{
+ "format": 1,
+ "label": "one machine, one run",
+ "machine": {
+  "date": "2026-12-16T13:05:57Z",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+  "cores": "4 logical CPUs (1 socket(s) x 4 core(s) x 1 thread(s))",
+  "memory": "15.7 GiB",
+  "os": "Ubuntu 24.04.5 LTS",
+  "kernel": "6.18.44-fc-v2641",
+  "arch": "x86_64",
+  "virtualized": "yes (the CPU reports the hypervisor flag)",
+  "loadavg_before": "3.34 2.70 1.85",
+  "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
+  "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+  "go": "go version go1.24.7 linux/amd64",
+  "node": "v22.23.5",
+  "python": "Python 3.13.18",
+  "profile": "release (cargo build --release)",
+  "commit": "da82a9c (with uncommitted changes)",
+  "loadavg_after": "3.10 2.68 1.86"
+ },
+ "counts": {
+  "rust": {
+   "cancel_runs": 30,
+   "cancel_warmup": 5,
+   "decide_runs": 5,
+   "decide_steps": 200,
+   "memory_sessions": [
+    100,
+    500
+   ],
+   "memory_warmup": 20,
+   "ttfmo_runs": 50,
+   "ttfmo_warmup": 10
+  },
+  "go": {
+   "decide_runs": 5,
+   "decide_steps": 200
+  },
+  "python": {
+   "decide_steps": 200,
+   "decide_runs": 5
+  },
+  "typescript": {
+   "decide_steps": 200,
+   "decide_runs": 5
+  }
+ },
+ "stats": [
+  {
+   "language": "rust",
+   "metric": "decide_latency",
+   "name": "decide_latency/rust/in-process",
+   "span": "decide call to the next decide call of one run (checkpoint actions)",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 108.14150000000001,
+   "p95": 167.668,
+   "min": 49.439,
+   "max": 326.549,
+   "run_medians": [
+    112.092,
+    106.043,
+    113.61500000000001,
+    108.263,
+    100.51499999999999
+   ],
+   "run_median_min": 100.51499999999999,
+   "run_median_max": 113.61500000000001
+  },
+  {
+   "language": "rust",
+   "metric": "decide_latency",
+   "name": "decide_latency/rust/pipes/memory",
+   "span": "decide request read by the host to the next one of the same run (checkpoint actions)",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 197.446,
+   "p95": 314.746,
+   "min": 114.37,
+   "max": 1190.557,
+   "run_medians": [
+    193.684,
+    187.317,
+    207.6055,
+    210.9835,
+    194.30599999999998
+   ],
+   "run_median_min": 187.317,
+   "run_median_max": 210.9835
+  },
+  {
+   "language": "rust",
+   "metric": "decide_latency",
+   "name": "decide_latency/rust/pipes/sqlite",
+   "span": "decide request read by the host to the next one of the same run (checkpoint actions)",
+   "store": "sqlite",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 562.908,
+   "p95": 1030.595,
+   "min": 301.655,
+   "max": 4514.017,
+   "run_medians": [
+    537.6935,
+    492.4175,
+    634.7275,
+    544.403,
+    609.336
+   ],
+   "run_median_min": 492.4175,
+   "run_median_max": 634.7275
+  },
+  {
+   "language": "rust",
+   "metric": "ttfmo",
+   "name": "ttfmo/rust/in-process/from-decision",
+   "span": "controller returns the model action to the first model.delta at a subscriber",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 10,
+   "n": 50,
+   "runs": 1,
+   "median": 200.16500000000002,
+   "p95": 321.273,
+   "min": 131.284,
+   "max": 428.885
+  },
+  {
+   "language": "rust",
+   "metric": "ttfmo",
+   "name": "ttfmo/rust/in-process/from-start",
+   "span": "start called to the first model.delta at a subscriber (subscribed right after start)",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 10,
+   "n": 50,
+   "runs": 1,
+   "median": 291.971,
+   "p95": 388.282,
+   "min": 201.54,
+   "max": 821.059
+  },
+  {
+   "language": "rust",
+   "metric": "ttfmo",
+   "name": "ttfmo/rust/pipes/from-decision",
+   "span": "host writes the decide reply with the model action to the first model.delta it reads",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 10,
+   "n": 50,
+   "runs": 1,
+   "median": 604.4055,
+   "p95": 926.811,
+   "min": 407.638,
+   "max": 991.354
+  },
+  {
+   "language": "rust",
+   "metric": "ttfmo",
+   "name": "ttfmo/rust/pipes/from-start",
+   "span": "host writes start to the first model.delta it reads (start, subscribe, first decide, model)",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 10,
+   "n": 50,
+   "runs": 1,
+   "median": 1027.5845,
+   "p95": 1338.797,
+   "min": 740.498,
+   "max": 1491.862
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/tool/final",
+   "span": "tool in flight: cancel called to its reply (the run is cancelled, durably)",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 70.083,
+   "p95": 131.767,
+   "min": 59.941,
+   "max": 231.309
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/tool/stop",
+   "span": "tool in flight: cancel called to the call's cancellation token firing",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 93.0415,
+   "p95": 160.531,
+   "min": 74.63,
+   "max": 223.036
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/tool/event",
+   "span": "tool in flight: cancel called to the run.cancelled event at a subscriber",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 149.91750000000002,
+   "p95": 236.106,
+   "min": 116.884,
+   "max": 342.075
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/model/final",
+   "span": "model in flight: cancel called to its reply (the run is cancelled, durably)",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 62.532,
+   "p95": 90.601,
+   "min": 52.589,
+   "max": 123.386
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/model/stop",
+   "span": "model in flight: cancel called to the call's cancellation token firing",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 79.82300000000001,
+   "p95": 146.5,
+   "min": 67.059,
+   "max": 154.629
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/in-process/model/event",
+   "span": "model in flight: cancel called to the run.cancelled event at a subscriber",
+   "store": "memory",
+   "transport": "in-process",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 135.7065,
+   "p95": 244.974,
+   "min": 103.819,
+   "max": 495.179
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/tool/final",
+   "span": "host-served tool in flight: host writes cancel to reading its reply (the run is cancelled, durably)",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 225.1695,
+   "p95": 342.878,
+   "min": 150.393,
+   "max": 399.261
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/tool/stop",
+   "span": "host-served tool in flight: host writes cancel to reading the runtime's cancel notification for the call",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 306.706,
+   "p95": 496.634,
+   "min": 209.266,
+   "max": 549.318
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/tool/event",
+   "span": "host-served tool in flight: host writes cancel to reading the run.cancelled event",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 419.4645,
+   "p95": 621.002,
+   "min": 228.614,
+   "max": 653.436
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/model/final",
+   "span": "host-served model in flight: host writes cancel to reading its reply (the run is cancelled, durably)",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 194.7715,
+   "p95": 335.745,
+   "min": 139.408,
+   "max": 337.831
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/model/stop",
+   "span": "host-served model in flight: host writes cancel to reading the runtime's cancel notification for the call",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 283.8125,
+   "p95": 628.194,
+   "min": 188.252,
+   "max": 704.702
+  },
+  {
+   "language": "rust",
+   "metric": "cancel_delay",
+   "name": "cancel_delay/rust/pipes/model/event",
+   "span": "host-served model in flight: host writes cancel to reading the run.cancelled event",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 5,
+   "n": 30,
+   "runs": 1,
+   "median": 313.853,
+   "p95": 648.038,
+   "min": 195.515,
+   "max": 958.284
+  },
+  {
+   "language": "go",
+   "metric": "decide_latency",
+   "name": "decide_latency/go/pipes",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions)",
+   "store": "memory",
+   "transport": "pipes",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 379.89200000000005,
+   "p95": 630.918,
+   "min": 241.309,
+   "max": 4470.39,
+   "run_medians": [
+    419.05899999999997,
+    366.275,
+    355.6355,
+    352.34900000000005,
+    415.1105
+   ],
+   "run_median_min": 352.34900000000005,
+   "run_median_max": 419.05899999999997
+  },
+  {
+   "language": "go",
+   "metric": "decide_latency",
+   "name": "decide_latency/go/http",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions); the controller is served as a remote worker through leases",
+   "store": "memory",
+   "transport": "http",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 762.142,
+   "p95": 1489.05,
+   "min": 418.207,
+   "max": 5563.843,
+   "run_medians": [
+    767.167,
+    813.867,
+    731.4375,
+    735.8135,
+    761.627
+   ],
+   "run_median_min": 731.4375,
+   "run_median_max": 813.867
+  },
+  {
+   "name": "decide_latency/python/pipes",
+   "metric": "decide_latency",
+   "language": "python",
+   "transport": "pipes",
+   "store": "memory",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions)",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 909.139,
+   "p95": 1340.877,
+   "min": 513.969,
+   "max": 4238.229,
+   "run_medians": [
+    972.5595000000001,
+    808.2145,
+    869.655,
+    926.1679999999999,
+    940.636
+   ],
+   "run_median_min": 808.2145,
+   "run_median_max": 972.5595000000001
+  },
+  {
+   "name": "decide_latency/python/http",
+   "metric": "decide_latency",
+   "language": "python",
+   "transport": "http",
+   "store": "memory",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions); the controller is served as a remote worker through leases",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 1729.6309999999999,
+   "p95": 2486.278,
+   "min": 1174.606,
+   "max": 4487.709,
+   "run_medians": [
+    1806.536,
+    1748.7835,
+    1857.3925,
+    1680.5015,
+    1537.824
+   ],
+   "run_median_min": 1537.824,
+   "run_median_max": 1857.3925
+  },
+  {
+   "name": "decide_latency/typescript/pipes",
+   "metric": "decide_latency",
+   "language": "typescript",
+   "transport": "pipes",
+   "store": "memory",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions)",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 593.861,
+   "p95": 913.079,
+   "min": 252.431,
+   "max": 3929.005,
+   "run_medians": [
+    589.4825,
+    432.762,
+    651.8254999999999,
+    608.3275,
+    633.461
+   ],
+   "run_median_min": 432.762,
+   "run_median_max": 651.8254999999999
+  },
+  {
+   "name": "decide_latency/typescript/http",
+   "metric": "decide_latency",
+   "language": "typescript",
+   "transport": "http",
+   "store": "memory",
+   "span": "decide call to the next decide call of one run, in the served controller (checkpoint actions); the controller is served as a remote worker through leases",
+   "unit": "us",
+   "warmup": 1,
+   "n": 1000,
+   "runs": 5,
+   "median": 1491.935,
+   "p95": 2551.049,
+   "min": 905.078,
+   "max": 35062.817,
+   "run_medians": [
+    1556.3885,
+    1566.2735,
+    1450.4470000000001,
+    1435.364,
+    1424.3525
+   ],
+   "run_median_min": 1424.3525,
+   "run_median_max": 1566.2735
+  }
+ ],
+ "cancel_order": [
+  {
+   "path": "in-process",
+   "kind": "tool",
+   "runs": 30,
+   "final_before_stop": 29,
+   "stop_before_event": 30
+  },
+  {
+   "path": "in-process",
+   "kind": "model",
+   "runs": 30,
+   "final_before_stop": 30,
+   "stop_before_event": 30
+  },
+  {
+   "path": "pipes",
+   "kind": "tool",
+   "runs": 30,
+   "final_before_stop": 29,
+   "stop_before_event": 23
+  },
+  {
+   "path": "pipes",
+   "kind": "model",
+   "runs": 30,
+   "final_before_stop": 30,
+   "stop_before_event": 19
+  }
+ ],
+ "usage": [
+  {
+   "calls": 6,
+   "checks": [
+    {
+     "equal": true,
+     "expected": 7,
+     "reported": 7,
+     "what": "run usage steps"
+    },
+    {
+     "equal": true,
+     "expected": 2000002974,
+     "reported": 2000002974,
+     "what": "run usage input_tokens"
+    },
+    {
+     "equal": true,
+     "expected": 3000641,
+     "reported": 3000641,
+     "what": "run usage output_tokens"
+    },
+    {
+     "equal": true,
+     "expected": 12.509929,
+     "reported": 12.509929,
+     "what": "run usage cost_usd"
+    },
+    {
+     "equal": true,
+     "expected": 6,
+     "reported": 6,
+     "what": "model.completed events"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.00573,
+      "input_tokens": 1200,
+      "output_tokens": 340
+     },
+     "reported": {
+      "cost_usd": 0.00573,
+      "input_tokens": 1200,
+      "output_tokens": 340
+     },
+     "what": "usage of model call 0"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cache_read_tokens": 4000,
+      "cache_write_tokens": 512,
+      "cost_usd": 0.0021,
+      "input_tokens": 800,
+      "output_tokens": 95,
+      "reasoning_tokens": 64
+     },
+     "reported": {
+      "cache_read_tokens": 4000,
+      "cache_write_tokens": 512,
+      "cost_usd": 0.0021,
+      "input_tokens": 800,
+      "output_tokens": 95,
+      "reasoning_tokens": 64
+     },
+     "what": "usage of model call 1"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.0011,
+      "input_tokens": 640,
+      "output_tokens": 128
+     },
+     "reported": {
+      "cost_usd": 0.0011,
+      "input_tokens": 640,
+      "output_tokens": 128
+     },
+     "what": "usage of model call 2"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "input_tokens": 1,
+      "output_tokens": 1
+     },
+     "reported": {
+      "input_tokens": 1,
+      "output_tokens": 1
+     },
+     "what": "usage of model call 3"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 12.5,
+      "input_tokens": 2000000000,
+      "output_tokens": 3000000
+     },
+     "reported": {
+      "cost_usd": 12.5,
+      "input_tokens": 2000000000,
+      "output_tokens": 3000000
+     },
+     "what": "usage of model call 4"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.000999,
+      "input_tokens": 333,
+      "output_tokens": 77
+     },
+     "reported": {
+      "cost_usd": 0.000999,
+      "input_tokens": 333,
+      "output_tokens": 77
+     },
+     "what": "usage of model call 5"
+    },
+    {
+     "equal": true,
+     "expected": 1,
+     "reported": 1,
+     "what": "model.failed events (primaries that failed before a fallback)"
+    }
+   ],
+   "elapsed_ms": 2,
+   "pass": true,
+   "path": "in-process"
+  },
+  {
+   "calls": 6,
+   "checks": [
+    {
+     "equal": true,
+     "expected": 7,
+     "reported": 7,
+     "what": "run usage steps"
+    },
+    {
+     "equal": true,
+     "expected": 2000002974,
+     "reported": 2000002974,
+     "what": "run usage input_tokens"
+    },
+    {
+     "equal": true,
+     "expected": 3000641,
+     "reported": 3000641,
+     "what": "run usage output_tokens"
+    },
+    {
+     "equal": true,
+     "expected": 12.509929,
+     "reported": 12.509929,
+     "what": "run usage cost_usd"
+    },
+    {
+     "equal": true,
+     "expected": 6,
+     "reported": 6,
+     "what": "model.completed events"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.00573,
+      "input_tokens": 1200,
+      "output_tokens": 340
+     },
+     "reported": {
+      "cost_usd": 0.00573,
+      "input_tokens": 1200,
+      "output_tokens": 340
+     },
+     "what": "usage of model call 0"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cache_read_tokens": 4000,
+      "cache_write_tokens": 512,
+      "cost_usd": 0.0021,
+      "input_tokens": 800,
+      "output_tokens": 95,
+      "reasoning_tokens": 64
+     },
+     "reported": {
+      "cache_read_tokens": 4000,
+      "cache_write_tokens": 512,
+      "cost_usd": 0.0021,
+      "input_tokens": 800,
+      "output_tokens": 95,
+      "reasoning_tokens": 64
+     },
+     "what": "usage of model call 1"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.0011,
+      "input_tokens": 640,
+      "output_tokens": 128
+     },
+     "reported": {
+      "cost_usd": 0.0011,
+      "input_tokens": 640,
+      "output_tokens": 128
+     },
+     "what": "usage of model call 2"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "input_tokens": 1,
+      "output_tokens": 1
+     },
+     "reported": {
+      "input_tokens": 1,
+      "output_tokens": 1
+     },
+     "what": "usage of model call 3"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 12.5,
+      "input_tokens": 2000000000,
+      "output_tokens": 3000000
+     },
+     "reported": {
+      "cost_usd": 12.5,
+      "input_tokens": 2000000000,
+      "output_tokens": 3000000
+     },
+     "what": "usage of model call 4"
+    },
+    {
+     "equal": true,
+     "expected": {
+      "cost_usd": 0.000999,
+      "input_tokens": 333,
+      "output_tokens": 77
+     },
+     "reported": {
+      "cost_usd": 0.000999,
+      "input_tokens": 333,
+      "output_tokens": 77
+     },
+     "what": "usage of model call 5"
+    },
+    {
+     "equal": true,
+     "expected": 1,
+     "reported": 1,
+     "what": "model.failed events (primaries that failed before a fallback)"
+    }
+   ],
+   "elapsed_ms": 4,
+   "pass": true,
+   "path": "pipes"
+  }
+ ],
+ "memory": [
+  {
+   "baseline_rss_kib": 22628,
+   "per_session_kib": 41.03,
+   "per_session_kib_from_baseline": 40.696,
+   "points": [
+    {
+     "elapsed_ms": 39,
+     "rss_kib": 26564,
+     "sessions": 100
+    },
+    {
+     "elapsed_ms": 169,
+     "rss_kib": 42976,
+     "sessions": 500
+    }
+   ],
+   "state": "active",
+   "store": "memory"
+  },
+  {
+   "baseline_rss_kib": 22504,
+   "per_session_kib": 36.05,
+   "per_session_kib_from_baseline": 36.296,
+   "points": [
+    {
+     "elapsed_ms": 52,
+     "rss_kib": 26232,
+     "sessions": 100
+    },
+    {
+     "elapsed_ms": 302,
+     "rss_kib": 40652,
+     "sessions": 500
+    }
+   ],
+   "state": "suspended",
+   "store": "memory"
+  },
+  {
+   "baseline_rss_kib": 24608,
+   "per_session_kib": 30.64,
+   "per_session_kib_from_baseline": 30.088,
+   "points": [
+    {
+     "elapsed_ms": 118,
+     "rss_kib": 27396,
+     "sessions": 100
+    },
+    {
+     "elapsed_ms": 464,
+     "rss_kib": 39652,
+     "sessions": 500
+    }
+   ],
+   "state": "active",
+   "store": "sqlite"
+  },
+  {
+   "baseline_rss_kib": 24740,
+   "per_session_kib": 18.67,
+   "per_session_kib_from_baseline": 19.112,
+   "points": [
+    {
+     "elapsed_ms": 151,
+     "rss_kib": 26828,
+     "sessions": 100
+    },
+    {
+     "elapsed_ms": 685,
+     "rss_kib": 34296,
+     "sessions": 500
+    }
+   ],
+   "state": "suspended",
+   "store": "sqlite"
+  }
+ ],
+ "tasks": {
+  "as_expected": 6,
+  "label": "fixture result (scripted model outputs), not a model evaluation",
+  "results": [
+   {
+    "as_expected": true,
+    "attempts": 1,
+    "check_runs": 2,
+    "error": null,
+    "expected_status": "completed",
+    "input_tokens": 2700,
+    "model_calls": 3,
+    "output_tokens": 140,
+    "scripted_outputs": 3,
+    "status": "completed",
+    "steps": 8,
+    "success": true,
+    "task": "01-add-sign",
+    "tool_calls": 4,
+    "unused_outputs": 0,
+    "verified_by_rerun": true,
+    "wall_ms": 143
+   },
+   {
+    "as_expected": true,
+    "attempts": 2,
+    "check_runs": 3,
+    "error": null,
+    "expected_status": "completed",
+    "input_tokens": 4500,
+    "model_calls": 5,
+    "output_tokens": 240,
+    "scripted_outputs": 5,
+    "status": "completed",
+    "steps": 12,
+    "success": true,
+    "task": "02-reverse-words",
+    "tool_calls": 6,
+    "unused_outputs": 0,
+    "verified_by_rerun": true,
+    "wall_ms": 202
+   },
+   {
+    "as_expected": true,
+    "attempts": 1,
+    "check_runs": 2,
+    "error": null,
+    "expected_status": "completed",
+    "input_tokens": 3600,
+    "model_calls": 4,
+    "output_tokens": 180,
+    "scripted_outputs": 4,
+    "status": "completed",
+    "steps": 10,
+    "success": true,
+    "task": "03-range-sum",
+    "tool_calls": 5,
+    "unused_outputs": 0,
+    "verified_by_rerun": true,
+    "wall_ms": 165
+   },
+   {
+    "as_expected": true,
+    "attempts": null,
+    "check_runs": 3,
+    "error": {
+     "code": "blocked",
+     "reason": "checks_failed"
+    },
+    "expected_status": "failed",
+    "input_tokens": 3600,
+    "model_calls": 4,
+    "output_tokens": 200,
+    "scripted_outputs": 4,
+    "status": "failed",
+    "steps": 10,
+    "success": false,
+    "task": "04-slugify",
+    "tool_calls": 5,
+    "unused_outputs": 0,
+    "verified_by_rerun": false,
+    "wall_ms": 209
+   },
+   {
+    "as_expected": true,
+    "attempts": 1,
+    "check_runs": 2,
+    "error": null,
+    "expected_status": "completed",
+    "input_tokens": 3600,
+    "model_calls": 4,
+    "output_tokens": 180,
+    "scripted_outputs": 4,
+    "status": "completed",
+    "steps": 10,
+    "success": true,
+    "task": "05-stale-patch",
+    "tool_calls": 5,
+    "unused_outputs": 0,
+    "verified_by_rerun": true,
+    "wall_ms": 146
+   },
+   {
+    "as_expected": true,
+    "attempts": null,
+    "check_runs": 1,
+    "error": {
+     "code": "blocked",
+     "reason": "refusal"
+    },
+    "expected_status": "failed",
+    "input_tokens": 900,
+    "model_calls": 1,
+    "output_tokens": 9,
+    "scripted_outputs": 1,
+    "status": "failed",
+    "steps": 3,
+    "success": false,
+    "task": "06-refusal",
+    "tool_calls": 1,
+    "unused_outputs": 0,
+    "verified_by_rerun": false,
+    "wall_ms": 69
+   }
+  ],
+  "steps_of_successes": [
+   8,
+   12,
+   10,
+   10
+  ],
+  "succeeded": 4,
+  "success_rate": 0.6666666666666666,
+  "tasks": 6
+ },
+ "wall_ms": {
+  "rust": 5318,
+  "go": 1648,
+  "python": 3419,
+  "typescript": 2942
+ },
+ "note": "The reference run quoted in docs/benchmarks.md: statistics only. bench/run.sh writes the raw samples to bench/out/results.json."
+}

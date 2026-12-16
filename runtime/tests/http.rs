@@ -691,6 +691,16 @@ async fn paths_queries_and_versions_are_examined_in_order() {
     let encoded = get("/v1/runs/nightly%2F2026-12-15/result".into()).await;
     assert_eq!(encoded.status, 404, "{:?}", encoded.json());
     assert_eq!(encoded.data()["run"], "nightly/2026-12-15");
+    // A run ID made only of dots is a run ID: encoded completely (protocol 1.3) or not, the
+    // server routes the path as it receives it and removes no dot segments.
+    let dots = reins_protocol::http::Operation::RESULT.path_for(&[".."]);
+    assert_eq!(dots, "/v1/runs/%2E%2E/result");
+    for target in [dots.as_str(), "/v1/runs/../result", "/v1/runs/./result"] {
+        let reply = get(target.into()).await;
+        assert_eq!(reply.status, 404, "{target}: {:?}", reply.json());
+        let run = if target.contains("/./") { "." } else { ".." };
+        assert_eq!(reply.data()["run"], run, "{target}");
+    }
     for (target, path) in [
         ("/v1/runs/%ZZ/result", "/run"),
         ("/v1/runs/%00/result", "/run"),
@@ -1372,4 +1382,39 @@ async fn a_signal_needs_the_capability_the_controller_negotiated() {
     assert_eq!(refused.code(), "unsupported_capability");
     assert_eq!(refused.data()["capability"], "signal");
     server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listener_that_is_not_on_loopback_is_refused() {
+    // `RuntimeOptions::with_http_listener` hands over a socket that is already bound: the
+    // endpoint, plain HTTP with bearer tokens, refuses one that is not on loopback, as it refuses
+    // such an `http.listen` (section 12, rule 10).
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings_json(
+        dir.path(),
+        &fake_token("host"),
+        &fake_token("worker"),
+        json!({}),
+        json!({}),
+    );
+    let settings = reins_runtime::Settings::from_json(&settings.to_string()).unwrap();
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let options = reins_runtime::RuntimeOptions::new(settings).with_http_listener(listener);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        reins_runtime::serve_http_until(options, std::future::pending::<()>()),
+    )
+    .await
+    .expect("refused at once");
+    match outcome {
+        Err(reins_runtime::RuntimeError::Setup(message)) => {
+            assert!(message.contains("not a loopback address"), "{message}")
+        }
+        other => panic!("served on 0.0.0.0: {other:?}"),
+    }
+    assert!(
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+        "nothing listens any more"
+    );
 }

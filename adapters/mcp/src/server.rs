@@ -565,6 +565,7 @@ impl McpServer {
                 effects: self.config.effects_of(name),
                 idempotent: self.config.idempotent_of(name),
                 isolation: None,
+                path_args: None,
             },
             output_schema,
             annotations,

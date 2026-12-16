@@ -1,6 +1,6 @@
 // The host side of the protocol: a connection to a reins-runtime process over its standard input
-// and output (sections 2, 3 and 8), the host operations, and the decide and invoke requests the
-// runtime sends to what this host serves.
+// and output (sections 2, 3 and 8) or to its HTTP endpoint (section 11, see http.ts), the host
+// operations, and the decide and invoke requests the runtime sends to what this host serves.
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, statSync } from "node:fs";
@@ -12,6 +12,7 @@ import type { ReinsEvent } from "./events.ts";
 import { JsonNumber, type Tree, type TreeObject, blank, digest, isTreeObject, parseMessage, stringify, toPlain, toTree } from "./json.ts";
 import { def, validator } from "./internal/schema.ts";
 import { timeoutSignal } from "./internal/timer.ts";
+import { Endpoint, HttpHost, type HttpClientOptions, Leaser, NAME, announcement } from "./http.ts";
 import {
   Responder,
   SUPPORTED,
@@ -358,9 +359,10 @@ const described = new WeakSet<Error>();
  */
 export class Client implements SubscriptionOwner {
   private readonly options: ClientOptions;
-  private readonly input: Readable;
-  private readonly output: Writable;
+  private readonly input: Readable | undefined;
+  private readonly output: Writable | undefined;
   private readonly proc: RuntimeProcess | undefined;
+  private readonly http: HttpHost | undefined;
   private next = 0;
   private readonly calls = new Map<string, PendingCall>();
   private readonly subs = new Map<string, Subscription>();
@@ -376,15 +378,22 @@ export class Client implements SubscriptionOwner {
   private outputEnded = false;
   private readonly limits: { events: number; bytes: number };
 
-  private constructor(input: Readable, output: Writable, options: ClientOptions, proc: RuntimeProcess | undefined) {
+  private constructor(
+    input: Readable | undefined,
+    output: Writable | undefined,
+    options: ClientOptions,
+    proc: RuntimeProcess | undefined,
+    http?: HttpHost,
+  ) {
     this.options = options;
     this.input = input;
     this.output = output;
     this.proc = proc;
+    this.http = http;
     this.finished = new Promise((resolve) => {
       this.resolveFinished = resolve;
     });
-    this.served = servedMaps(options);
+    this.served = http?.served ?? servedMaps(options);
     const bound = (value: number | undefined, otherwise: number, name: string) => {
       if (value === undefined) return otherwise;
       if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`reins: ${name} must be a positive integer`);
@@ -399,10 +408,10 @@ export class Client implements SubscriptionOwner {
       { write: (line) => this.write(line), closed: () => this.failure !== undefined, log: (message) => this.log(message) },
       "host",
     );
-    output.on("error", (error: Error) => {
+    output?.on("error", (error: Error) => {
       this.fail(new ClosedError(`writing to the runtime failed: ${error.message}`, { cause: error }));
     });
-    this.readerDone = this.read();
+    this.readerDone = input === undefined ? Promise.resolve() : this.read();
   }
 
   /**
@@ -440,6 +449,79 @@ export class Client implements SubscriptionOwner {
   static async attach(input: Readable, output: Writable, options: ClientOptions = {}): Promise<Client> {
     const client = new Client(input, output, options, undefined);
     await client.open();
+    return client;
+  }
+
+  /**
+   * Connects to the HTTP endpoint of a runtime (protocol section 11): url is its base URL
+   * (https://, or http:// to a loopback address), token the bearer token of a principal of the
+   * runtime's http settings. The token is sent in the Authorization header of every request and
+   * appears nowhere else: not in errors, diagnostics or events.
+   *
+   * Operations keep their types and error codes; an answer outside the protocol (another status,
+   * a body that is not JSON, a lost connection, no answer within waitMs + requestTimeoutMs) is a
+   * TransportError, whose operation may or may not have taken effect. Subscriptions are event
+   * streams resumed with Last-Event-ID and keep the queue bounds of a pipe. There is no hello for
+   * hosts over HTTP and no runtime process: close aborts the requests in flight.
+   *
+   * Controllers, tools and models in options are served over the remote-worker lease protocol
+   * (section 11.6) as the remote worker options.worker, with the same handler code as on a pipe;
+   * start rewrites a host controller this client serves into that worker's. Policies cannot be
+   * served over HTTP.
+   */
+  static async connectHTTP(url: string, token: string, options: HttpClientOptions = {}): Promise<Client> {
+    if (Object.hasOwn(options, "policies")) {
+      throw new TypeError(
+        "reins: policies cannot be served over HTTP: a remote worker provides controllers, tools and models (protocol section 11.6); use a static policy and answer its defer rules with resolve",
+      );
+    }
+    const served = servedMaps(options);
+    const serving = served.controllers.size + served.tools.size + served.models.size > 0;
+    const worker = options.worker;
+    if (serving && worker === undefined) {
+      throw new TypeError("reins: serving controllers, tools or models over HTTP needs options.worker, the name of the remote worker they are served as");
+    }
+    if (worker !== undefined && !NAME.test(worker)) {
+      throw new TypeError(`reins: the worker name ${JSON.stringify(worker)} is not a protocol name (letters, digits, _ . -, at most 128)`);
+    }
+    const log = (message: string) => {
+      try {
+        options.log?.(message);
+      } catch {
+        // a failing log sink is ignored
+      }
+    };
+    const endpoint = new Endpoint(url, token, { requestTimeoutMs: options.requestTimeoutMs, tls: options.tls });
+    const http = new HttpHost(endpoint, served, {
+      log,
+      streamIdleMs: options.streamIdleMs ?? 45_000,
+      reconnectTimeoutMs: options.reconnectTimeoutMs ?? 60_000,
+    });
+    const clientOptions: ClientOptions = { shutdownTimeoutMs: options.shutdownTimeoutMs ?? 10_000, log };
+    if (options.maxQueuedEvents !== undefined) clientOptions.maxQueuedEvents = options.maxQueuedEvents;
+    if (options.maxQueuedBytes !== undefined) clientOptions.maxQueuedBytes = options.maxQueuedBytes;
+    const client = new Client(undefined, undefined, clientOptions, undefined, http);
+    if (worker === undefined) return client;
+    const offered = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
+    const peer = { name: options.host?.name || "reins-ts", version: options.host?.version || VERSION };
+    const leaser = new Leaser(endpoint, served, worker, announcement(served, peer.name, peer.version, offered), log, options.leases ?? 16);
+    leaser.onAnnounce = (result) => {
+      const hello = toPlain(result) as unknown as HelloResult;
+      client.helloResult = hello;
+      client.negotiated = negotiate(offered, hello.capabilities);
+    };
+    http.worker = worker;
+    http.leaser = leaser;
+    try {
+      await leaser.announce(options.signal);
+    } catch (error) {
+      await client.terminate(error as Error, false).catch(() => undefined);
+      throw error;
+    }
+    if (serving) {
+      http.serving = true;
+      leaser.start();
+    }
     return client;
   }
 
@@ -497,7 +579,13 @@ export class Client implements SubscriptionOwner {
 
   /** The runtime's answer to hello. */
   get hello(): HelloResult {
-    if (this.helloResult === undefined) throw new Error("reins: the handshake has not completed");
+    if (this.helloResult === undefined) {
+      throw new Error(
+        this.http !== undefined
+          ? "reins: there is no hello over HTTP; a client that announces a remote worker (options.worker) has the runtime's answer to the announcement"
+          : "reins: the handshake has not completed",
+      );
+    }
     return this.helloResult;
   }
 
@@ -581,7 +669,8 @@ export class Client implements SubscriptionOwner {
 
   /** @internal */
   forget(sub: string, subscription: Subscription): void {
-    if (this.subs.get(sub) === subscription) this.subs.delete(sub);
+    if (this.http !== undefined) this.http.forget(sub, subscription);
+    else if (this.subs.get(sub) === subscription) this.subs.delete(sub);
   }
 
   /** @internal Subscribes a subscription whose queue overflowed again, after its last durable event. */
@@ -746,11 +835,18 @@ export class Client implements SubscriptionOwner {
 
   private async terminate(cause: Error, kill: boolean): Promise<void> {
     this.fail(cause);
+    if (this.http !== undefined) {
+      const limit = this.options.shutdownTimeoutMs ?? 10_000;
+      if (!(await this.http.shutdown(limit))) {
+        this.log(`reins: a served handler did not return within ${limit} ms of close; it keeps running, and its reply is not sent`);
+      }
+      return;
+    }
     const proc = this.proc;
     if (proc === undefined) {
       const timeout = this.options.shutdownTimeoutMs ?? 1000;
       const deadline = Date.now() + timeout;
-      if (!(await within(this.readerDone, timeout))) this.input.destroy();
+      if (!(await within(this.readerDone, timeout))) this.input?.destroy();
       await this.waitHandlers(deadline - Date.now());
       return;
     }
@@ -790,9 +886,10 @@ export class Client implements SubscriptionOwner {
     this.subs.clear();
     for (const sub of subs) sub.finish(error, false);
     this.responder.abortAll(error);
+    this.http?.fail(error);
     if (!this.outputEnded) {
       this.outputEnded = true;
-      this.output.end();
+      this.output?.end();
     }
     this.resolveFinished(error);
   }
@@ -816,7 +913,7 @@ export class Client implements SubscriptionOwner {
   // Requests this host sends
 
   private write(line: string): boolean {
-    if (this.outputEnded) return false;
+    if (this.outputEnded || this.output === undefined) return false;
     this.options.trace?.("send", line.slice(0, -1));
     this.output.write(line);
     return true;
@@ -826,6 +923,15 @@ export class Client implements SubscriptionOwner {
     const signal = options.signal;
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.failure !== undefined) return Promise.reject(this.failure);
+    if (this.http !== undefined) {
+      let tree: Tree;
+      try {
+        tree = toTree(params);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return this.http.call(op, tree, { signal }, sub);
+    }
     const id = `h${++this.next}`;
     let line: string;
     try {
@@ -888,7 +994,7 @@ export class Client implements SubscriptionOwner {
       faulted = true;
     };
     const error = await splitLines(
-      this.input,
+      this.input!,
       (line) => {
         if (faulted) return;
         if (this.options.trace !== undefined) this.options.trace("recv", new TextDecoder().decode(line));

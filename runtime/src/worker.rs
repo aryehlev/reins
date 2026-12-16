@@ -182,13 +182,13 @@ impl Launch {
     ) -> Result<Self, ErrorObject> {
         let Some(first) = worker.command.first() else {
             return Err(config_error(
-                format!("/workers/{name}/command"),
+                format!("/config/workers/{name}/command"),
                 format!("the worker {name} has an empty command"),
             ));
         };
         let program = find_program(first, environment("PATH")).ok_or_else(|| {
             config_error(
-                format!("/workers/{name}/command/0"),
+                format!("/config/workers/{name}/command/0"),
                 format!("the program {first:?} of the worker {name} is not on the runtime's PATH"),
             )
         })?;
@@ -210,7 +210,7 @@ impl Launch {
                 EnvValue::FromEnvironment(from) => environment(from.as_str())
                     .ok_or_else(|| {
                         config_error(
-                            format!("/workers/{name}/env/{key}"),
+                            format!("/config/workers/{name}/env/{key}"),
                             format!(
                                 "the variable {from} that the worker {name} copies into {key} is not set in the runtime's environment"
                             ),
@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ValidationFailed);
         assert_eq!(
             error.data_member("path"),
-            Some(&json!("/workers/w/env/TOKEN"))
+            Some(&json!("/config/workers/w/env/TOKEN"))
         );
         assert_eq!(error.data_member("stage"), Some(&json!("config")));
 
@@ -1031,7 +1031,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.data_member("path"),
-            Some(&json!("/workers/w/command/0"))
+            Some(&json!("/config/workers/w/command/0"))
         );
 
         // A path is used as it is; the runtime's PATH is not consulted.

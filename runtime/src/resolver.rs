@@ -14,6 +14,12 @@
 //!   MCP servers, started when a run that names them becomes active (see [`crate::mcp`]).
 //! * Everything else: the runtime's built-in tools and model adapters.
 //!
+//! What the host serves is offered only to runs a pipe operation opens: a run that an operation
+//! over HTTP starts or recovers, and a run started over HTTP (marked in the store, see
+//! [`crate::ops::ORIGIN_REF`]) whoever recovers it, are served nothing by the pipe host of a
+//! runtime that serves both (section 11.4). A controller of kind `host` then cannot be resolved
+//! and the recovery fails; a host tool, provider or policy is missing for the run.
+//!
 //! A name the run refers to that more than one of these sources provides refuses the run
 //! (`validation_failed`, stage `config`), so that a run never depends on an order of precedence.
 //! When a stored run is recovered on a new host connection, it is served by that connection if
@@ -45,6 +51,7 @@ use crate::allow::Allowlist;
 use crate::lease::{Announcement, LeasedChannel, Remote};
 use crate::log::Log;
 use crate::mcp::{McpRegistry, RunMcp};
+use crate::ops::Origin;
 use crate::peer::Peer;
 use crate::remote::{
     Channel, HostChannel, RemoteController, RemoteModel, RemotePolicy, RemoteTool,
@@ -129,6 +136,9 @@ type RunWorkers = BTreeMap<String, RunWorker>;
 struct Opened {
     workers: RunWorkers,
     mcp: RunMcp,
+    /// Whether the pipe host serves this run (see the module documentation). False by default,
+    /// so a run the resolver did not open is served nothing by it.
+    host: bool,
 }
 
 impl Opened {
@@ -241,8 +251,36 @@ impl Resolver {
             .unwrap_or_default()
     }
 
+    /// What the pipe host serves, when it serves this run.
+    fn served(&self, host: bool) -> Option<&HostServed> {
+        host.then(|| self.host.served.get()).flatten()
+    }
+
+    /// Whether the pipe host may serve the run `info` is about to open (see the module
+    /// documentation).
+    async fn host_serves(&self, info: &RunInfo<'_>) -> bool {
+        if self.host.served.get().is_none() {
+            return false;
+        }
+        if matches!(crate::ops::current_origin(), Some(Origin::Http { .. })) {
+            return false;
+        }
+        !(info.recovering && self.started_over_http(info.run).await)
+    }
+
+    /// Whether a stored run carries the mark of a start over HTTP. A store that cannot answer
+    /// counts as a mark: the pipe host then serves the run nothing.
+    async fn started_over_http(&self, run: &RunId) -> bool {
+        match self.store.artifact(run, crate::ops::ORIGIN_REF).await {
+            Ok(None) => false,
+            Ok(Some(record)) => serde_json::from_slice::<serde_json::Value>(&record.content)
+                .map_or(true, |value| value == crate::ops::origin_mark()),
+            Err(_) => true,
+        }
+    }
+
     fn tool_sources(&self, opened: &Opened, name: &str) -> Vec<Source> {
-        let mut sources = self.other_tool_sources(&opened.workers, name);
+        let mut sources = self.other_tool_sources(&opened.workers, name, opened.host);
         if opened.mcp.tool(name).is_some() {
             if let Some((server, _)) = reins_mcp::split_tool_name(name) {
                 sources.push(Source::Mcp(server.to_owned()));
@@ -252,12 +290,10 @@ impl Resolver {
     }
 
     /// The sources of a tool other than the MCP servers.
-    fn other_tool_sources(&self, workers: &RunWorkers, name: &str) -> Vec<Source> {
+    fn other_tool_sources(&self, workers: &RunWorkers, name: &str, host: bool) -> Vec<Source> {
         let mut sources = Vec::new();
         if self
-            .host
-            .served
-            .get()
+            .served(host)
             .is_some_and(|served| served.tools.contains_key(name))
         {
             sources.push(Source::Host);
@@ -279,12 +315,10 @@ impl Resolver {
         sources
     }
 
-    fn provider_sources(&self, workers: &RunWorkers, name: &str) -> Vec<Source> {
+    fn provider_sources(&self, workers: &RunWorkers, name: &str, host: bool) -> Vec<Source> {
         let mut sources = Vec::new();
         if self
-            .host
-            .served
-            .get()
+            .served(host)
             .is_some_and(|served| served.models.contains(name))
         {
             sources.push(Source::Host);
@@ -327,21 +361,24 @@ impl Resolver {
                 return Err(twice(
                     "tool",
                     name.as_str(),
-                    format!("/tools/{index}"),
+                    format!("/config/tools/{index}"),
                     &sources,
                 ));
             }
         }
         for (role, binding) in config.models.iter().flatten() {
-            let mut targets = vec![(binding.provider.clone(), format!("/models/{role}/provider"))];
+            let mut targets = vec![(
+                binding.provider.clone(),
+                format!("/config/models/{role}/provider"),
+            )];
             for (index, target) in binding.fallback.iter().flatten().enumerate() {
                 targets.push((
                     target.provider.clone(),
-                    format!("/models/{role}/fallback/{index}/provider"),
+                    format!("/config/models/{role}/fallback/{index}/provider"),
                 ));
             }
             for (provider, path) in targets {
-                let sources = self.provider_sources(workers, provider.as_str());
+                let sources = self.provider_sources(workers, provider.as_str(), opened.host);
                 if sources.len() > 1 {
                     return Err(twice("model provider", provider.as_str(), path, &sources));
                 }
@@ -351,14 +388,14 @@ impl Resolver {
             let worker = config.controller.worker.as_ref().ok_or_else(|| {
                 errors::validation_failed_at(
                     "config",
-                    "/controller/worker",
+                    "/config/controller/worker",
                     "a controller of kind worker names its worker",
                 )
             })?;
             if !workers.contains_key(worker.as_str()) {
                 return Err(errors::validation_failed_at(
                     "config",
-                    "/controller/worker",
+                    "/config/controller/worker",
                     format!("there is no worker {worker} in config.workers"),
                 ));
             }
@@ -373,9 +410,7 @@ impl Resolver {
         for name in config.tools.iter().flatten() {
             let name = name.as_str();
             let spec = self
-                .host
-                .served
-                .get()
+                .served(opened.host)
                 .and_then(|served| served.tools.get(name).cloned())
                 .or_else(|| {
                     workers.values().find_map(|worker| {
@@ -517,6 +552,7 @@ impl Extensions for Resolver {
         let config = info.config;
         self.allow
             .check(config, |provider| self.builtin.live.contains(provider))?;
+        let host = self.host_serves(&info).await;
         let mut workers = RunWorkers::new();
         for (name, worker) in config.workers.iter().flatten() {
             if worker.is_remote() {
@@ -545,7 +581,7 @@ impl Extensions for Resolver {
                     .map_err(|reason| {
                         errors::validation_failed_at(
                             "config",
-                            &format!("/workers/{name}"),
+                            &format!("/config/workers/{name}"),
                             format!("the worker {name} could not be started: {reason}"),
                         )
                     }),
@@ -565,7 +601,7 @@ impl Extensions for Resolver {
         let mcp = match self
             .mcp
             .open(info.run, &tools, info.recovering, |name| {
-                !self.other_tool_sources(&workers, name).is_empty()
+                !self.other_tool_sources(&workers, name, host).is_empty()
             })
             .await
         {
@@ -575,7 +611,7 @@ impl Extensions for Resolver {
                 return Err(error);
             }
         };
-        let opened = Opened { workers, mcp };
+        let opened = Opened { workers, mcp, host };
         if let Err(error) = self.check_sources(config, &opened) {
             opened.stop().await;
             return Err(error);
@@ -591,8 +627,130 @@ impl Extensions for Resolver {
         &self,
         info: RunInfo<'_>,
     ) -> Result<Option<Arc<dyn Controller>>, ErrorObject> {
+        let controller = self.find_controller(info).await?;
+        Ok(controller.map(|inner| Arc::new(Bounded(inner)) as Arc<dyn Controller>))
+    }
+
+    async fn tool(&self, info: RunInfo<'_>, name: &Name) -> Option<Arc<dyn Tool>> {
+        let opened = self.current(info.run);
+        if let Some(spec) = self
+            .served(opened.host)
+            .and_then(|served| served.tools.get(name.as_str()))
+        {
+            return Some(Arc::new(RemoteTool::new(
+                self.host.channel.clone(),
+                spec.clone(),
+                false,
+            )));
+        }
+        opened
+            .workers
+            .iter()
+            .find_map(|(worker_name, worker)| {
+                let spec = worker
+                    .provides()
+                    .tools
+                    .iter()
+                    .flatten()
+                    .find(|spec| spec.name == *name)?
+                    .clone();
+                let channel: Arc<dyn Channel> = match worker {
+                    RunWorker::Process(handle) => handle.clone(),
+                    RunWorker::Remote(_) => {
+                        LeasedChannel::adapter(self.remote.clone(), worker_name)
+                    }
+                };
+                Some(Arc::new(RemoteTool::new(channel, spec, true)) as Arc<dyn Tool>)
+            })
+            .or_else(|| {
+                opened
+                    .mcp
+                    .tool(name.as_str())
+                    .map(|tool| tool as Arc<dyn Tool>)
+            })
+    }
+
+    async fn model_provider(
+        &self,
+        info: RunInfo<'_>,
+        name: &Name,
+    ) -> Option<Arc<dyn ModelProvider>> {
+        let opened = self.current(info.run);
+        if self
+            .served(opened.host)
+            .is_some_and(|served| served.models.contains(name.as_str()))
+        {
+            return Some(Arc::new(RemoteModel::new(
+                self.host.channel.clone(),
+                name.clone(),
+                false,
+                self.log,
+            )));
+        }
+        opened.workers.iter().find_map(|(worker_name, worker)| {
+            worker
+                .provides()
+                .models
+                .iter()
+                .flatten()
+                .any(|item| item.name == *name)
+                .then(|| {
+                    let channel: Arc<dyn Channel> = match worker {
+                        RunWorker::Process(handle) => handle.clone(),
+                        RunWorker::Remote(_) => {
+                            LeasedChannel::adapter(self.remote.clone(), worker_name)
+                        }
+                    };
+                    Arc::new(RemoteModel::new(channel, name.clone(), true, self.log))
+                        as Arc<dyn ModelProvider>
+                })
+        })
+    }
+
+    async fn policy(&self, info: RunInfo<'_>, name: &Name) -> Option<Arc<dyn Policy>> {
+        let served = self.served(self.current(info.run).host)?;
+        if !served.policies.contains(name.as_str()) {
+            return None;
+        }
+        let deadline_ms = Self::decide_ms(info.config);
+        let channel: Arc<dyn Channel> = self.host.channel.clone();
+        Some(Arc::new(RemotePolicy::new(
+            channel,
+            name.clone(),
+            info.run.clone(),
+            deadline_ms,
+        )))
+    }
+
+    async fn close(&self, run: &RunId) {
+        let opened = {
+            let mut runs = self.lock();
+            let opened = runs
+                .get_mut(run.as_str())
+                .and_then(|opens| opens.pop_front());
+            if runs.get(run.as_str()).is_some_and(VecDeque::is_empty) {
+                runs.remove(run.as_str());
+            }
+            opened
+        };
+        if let Some(opened) = opened {
+            self.closing().push(opened.clone());
+            opened.stop().await;
+            self.closing()
+                .retain(|closing| !Arc::ptr_eq(closing, &opened));
+        }
+    }
+}
+
+impl Resolver {
+    /// The controller of a run, from the source its kind names.
+    async fn find_controller(
+        &self,
+        info: RunInfo<'_>,
+    ) -> Result<Option<Arc<dyn Controller>>, ErrorObject> {
         let config = info.config;
         let name = info.controller;
+
         match config.controller.kind {
             ControllerKind::Builtin => {
                 let specs = self.run_tool_specs(config, &self.current(info.run));
@@ -604,7 +762,7 @@ impl Extensions for Resolver {
                 .transpose()
             }
             ControllerKind::Host => {
-                let Some(served) = self.host.served.get() else {
+                let Some(served) = self.served(self.current(info.run).host) else {
                     return Ok(None);
                 };
                 if !served.controllers.contains(name.as_str()) {
@@ -680,117 +838,64 @@ impl Extensions for Resolver {
             }
         }
     }
+}
 
-    async fn tool(&self, info: RunInfo<'_>, name: &Name) -> Option<Arc<dyn Tool>> {
-        if let Some(spec) = self
-            .host
-            .served
-            .get()
-            .and_then(|served| served.tools.get(name.as_str()))
-        {
-            return Some(Arc::new(RemoteTool::new(
-                self.host.channel.clone(),
-                spec.clone(),
-                false,
-            )));
-        }
-        let opened = self.current(info.run);
-        opened
-            .workers
-            .iter()
-            .find_map(|(worker_name, worker)| {
-                let spec = worker
-                    .provides()
-                    .tools
-                    .iter()
-                    .flatten()
-                    .find(|spec| spec.name == *name)?
-                    .clone();
-                let channel: Arc<dyn Channel> = match worker {
-                    RunWorker::Process(handle) => handle.clone(),
-                    RunWorker::Remote(_) => {
-                        LeasedChannel::adapter(self.remote.clone(), worker_name)
-                    }
-                };
-                Some(Arc::new(RemoteTool::new(channel, spec, true)) as Arc<dyn Tool>)
-            })
-            .or_else(|| {
-                opened
-                    .mcp
-                    .tool(name.as_str())
-                    .map(|tool| tool as Arc<dyn Tool>)
-            })
+/// The largest output of `finish` the runtime accepts, in bytes of JSON: 1 MiB less than a line
+/// (section 2.1). The `result` of a run and its final event carry the output inline, next to the
+/// run's ID, diffs, evidence and usage, in one message of at most 16 MiB (section 11.7 over HTTP),
+/// so a larger output would complete a run whose result could never be read.
+pub(crate) const MAX_FINISH_OUTPUT_BYTES: usize =
+    reins_protocol::codec::MAX_LINE_BYTES - 1024 * 1024;
+
+/// A controller whose `finish` the runtime can return: a decision to finish with an output
+/// larger than [`MAX_FINISH_OUTPUT_BYTES`] fails the run (`controller_failed`, with the cause
+/// `internal`) at the decision, instead of completing it.
+struct Bounded(Arc<dyn Controller>);
+
+/// Counts the bytes written to it.
+struct Counted(usize);
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
     }
 
-    async fn model_provider(
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Controller for Bounded {
+    async fn decide(
         &self,
-        info: RunInfo<'_>,
-        name: &Name,
-    ) -> Option<Arc<dyn ModelProvider>> {
-        if self
-            .host
-            .served
-            .get()
-            .is_some_and(|served| served.models.contains(name.as_str()))
+        call: reins_core::controller::DecideCall,
+    ) -> Result<reins_core::controller::Decision, ErrorObject> {
+        let decision = self.0.decide(call).await?;
+        if let reins_protocol::controller::Action::Finish {
+            output: Some(output),
+            ..
+        } = &decision.action
         {
-            return Some(Arc::new(RemoteModel::new(
-                self.host.channel.clone(),
-                name.clone(),
-                false,
-            )));
-        }
-        let opened = self.current(info.run);
-        opened.workers.iter().find_map(|(worker_name, worker)| {
-            worker
-                .provides()
-                .models
-                .iter()
-                .flatten()
-                .any(|item| item.name == *name)
-                .then(|| {
-                    let channel: Arc<dyn Channel> = match worker {
-                        RunWorker::Process(handle) => handle.clone(),
-                        RunWorker::Remote(_) => {
-                            LeasedChannel::adapter(self.remote.clone(), worker_name)
-                        }
-                    };
-                    Arc::new(RemoteModel::new(channel, name.clone(), true))
-                        as Arc<dyn ModelProvider>
-                })
-        })
-    }
-
-    async fn policy(&self, info: RunInfo<'_>, name: &Name) -> Option<Arc<dyn Policy>> {
-        let served = self.host.served.get()?;
-        if !served.policies.contains(name.as_str()) {
-            return None;
-        }
-        let deadline_ms = Self::decide_ms(info.config);
-        let channel: Arc<dyn Channel> = self.host.channel.clone();
-        Some(Arc::new(RemotePolicy::new(
-            channel,
-            name.clone(),
-            info.run.clone(),
-            deadline_ms,
-        )))
-    }
-
-    async fn close(&self, run: &RunId) {
-        let opened = {
-            let mut runs = self.lock();
-            let opened = runs
-                .get_mut(run.as_str())
-                .and_then(|opens| opens.pop_front());
-            if runs.get(run.as_str()).is_some_and(VecDeque::is_empty) {
-                runs.remove(run.as_str());
+            let mut counted = Counted(0);
+            let size = match serde_json::to_writer(&mut counted, output) {
+                Ok(()) => counted.0,
+                Err(_) => usize::MAX,
+            };
+            if size > MAX_FINISH_OUTPUT_BYTES {
+                return Err(ErrorObject::new(
+                    ErrorCode::Internal,
+                    format!(
+                        "the output of finish is {size} bytes of JSON; the runtime returns an output of at most {MAX_FINISH_OUTPUT_BYTES}, so that the result of the run fits in a message"
+                    ),
+                ));
             }
-            opened
-        };
-        if let Some(opened) = opened {
-            self.closing().push(opened.clone());
-            opened.stop().await;
-            self.closing()
-                .retain(|closing| !Arc::ptr_eq(closing, &opened));
         }
+        Ok(decision)
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        self.0.capabilities()
     }
 }

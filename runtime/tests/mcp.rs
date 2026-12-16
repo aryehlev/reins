@@ -257,7 +257,7 @@ async fn a_run_naming_a_tool_no_server_offers_is_refused() {
         .err("start", params("r1", &["mcp.fx.echo", "mcp.fx.nope"]))
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
-    assert_eq!(error["data"]["path"], "/tools/1");
+    assert_eq!(error["data"]["path"], "/config/tools/1");
     assert!(error["message"]
         .as_str()
         .unwrap()
@@ -290,7 +290,7 @@ async fn a_run_naming_a_tool_no_server_offers_is_refused() {
     host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
     let error = host.err("start", params("r1", &["mcp.fx.echo"])).await;
     assert_eq!(error["code"], "validation_failed");
-    assert_eq!(error["data"]["path"], "/tools/0");
+    assert_eq!(error["data"]["path"], "/config/tools/0");
     assert!(
         error["message"]
             .as_str()

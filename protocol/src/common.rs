@@ -773,6 +773,50 @@ pub struct ToolSpec {
     /// Isolation the tool requires. Absent means `none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<IsolationLevel>,
+    /// JSON Pointers into the arguments, each to a string or an array of strings that holds a
+    /// workspace-relative path the call touches (protocol 1.3). Absent: the paths of a call are
+    /// unknown. [`paths_in`](ToolSpec::paths_in) reads them. Reading a `ToolSpec` refuses a
+    /// pointer that does not name a member (one that does not start with `/`, or has a `~` not
+    /// followed by `0` or `1`), as the schema does.
+    #[serde(
+        default,
+        deserialize_with = "member_pointers",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path_args: Option<Vec<String>>,
+}
+
+/// Read `path_args`: each string must be a JSON Pointer to a member, the schema's
+/// `^(/([^~/]|~[01])*)+$`.
+fn member_pointers<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    let pointers = Option::<Vec<String>>::deserialize(deserializer)?;
+    if let Some(bad) = pointers
+        .iter()
+        .flatten()
+        .find(|pointer| !is_member_pointer(pointer))
+    {
+        return Err(serde::de::Error::custom(format!(
+            "path_args: {bad:?} is not a JSON Pointer to a member of the arguments"
+        )));
+    }
+    Ok(pointers)
+}
+
+/// Whether `pointer` is a JSON Pointer (RFC 6901) that names a member: it starts with `/`, and
+/// every `~` is followed by `0` or `1`.
+fn is_member_pointer(pointer: &str) -> bool {
+    let Some(tokens) = pointer.strip_prefix('/') else {
+        return false;
+    };
+    let mut chars = tokens.chars();
+    while let Some(char) = chars.next() {
+        if char == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return false;
+        }
+    }
+    true
 }
 
 impl ToolSpec {
@@ -780,6 +824,80 @@ impl ToolSpec {
     pub fn required_isolation(&self) -> IsolationLevel {
         self.isolation.unwrap_or(IsolationLevel::None)
     }
+
+    /// The paths P (section 10.4) a call with `args` touches, as [`path_args`](ToolSpec::path_args)
+    /// names them: every string a pointer resolves to, and every string of an array one resolves
+    /// to, in order and without repeats. A pointer that resolves to nothing contributes nothing.
+    /// `None` when the tool declares no `path_args`, or when a pointer is malformed or resolves to
+    /// anything other than a string or an array of strings: P is then unknown, as section 5.2
+    /// says. The paths are returned as the call gives them; the runtime rejects a call whose
+    /// paths are not confined to its workspace.
+    pub fn paths_in(&self, args: &Map<String, Value>) -> Option<Vec<String>> {
+        let pointers = self.path_args.as_ref()?;
+        let mut paths: Vec<String> = Vec::new();
+        let mut add = |path: &String| {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        };
+        for pointer in pointers {
+            match resolve_pointer(args, pointer)? {
+                None => {}
+                Some(Value::String(path)) => add(path),
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        match item {
+                            Value::String(path) => add(path),
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(paths)
+    }
+}
+
+/// Resolve the JSON Pointer `pointer` (RFC 6901) against the object `args`: `None` when the
+/// pointer is malformed (it does not start with `/`, or a `~` is not followed by `0` or `1`),
+/// `Some(None)` when it names nothing.
+fn resolve_pointer<'a>(args: &'a Map<String, Value>, pointer: &str) -> Option<Option<&'a Value>> {
+    let mut tokens = pointer.strip_prefix('/')?.split('/');
+    let first = unescape_token(tokens.next()?)?;
+    let mut value = args.get(&first);
+    for token in tokens {
+        let token = unescape_token(token)?;
+        value = match value {
+            Some(Value::Object(members)) => members.get(&token),
+            Some(Value::Array(items)) => {
+                let canonical = token == "0" || !token.starts_with('0');
+                let index = token.parse::<usize>().ok().filter(|_| canonical);
+                index.and_then(|index| items.get(index))
+            }
+            _ => None,
+        };
+    }
+    Some(value)
+}
+
+/// One reference token of a JSON Pointer with `~1` and `~0` decoded, or `None` when it has a
+/// `~` that is not followed by `0` or `1`.
+fn unescape_token(token: &str) -> Option<String> {
+    let mut decoded = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(character) = chars.next() {
+        if character == '~' {
+            match chars.next() {
+                Some('0') => decoded.push('~'),
+                Some('1') => decoded.push('/'),
+                _ => return None,
+            }
+        } else {
+            decoded.push(character);
+        }
+    }
+    Some(decoded)
 }
 
 /// Kind of workspace.
@@ -1188,5 +1306,100 @@ mod tests {
             .unwrap(),
             json!({"steps": 3, "cost_usd": 1.5})
         );
+    }
+
+    #[test]
+    fn path_args_name_the_paths_of_a_call() {
+        let spec = |path_args: Value| -> ToolSpec {
+            let mut spec = json!({
+                "name": "edit",
+                "description": "Edit files.",
+                "input_schema": {"type": "object"},
+                "effects": ["fs.write"],
+                "idempotent": false,
+            });
+            if !path_args.is_null() {
+                spec["path_args"] = path_args;
+            }
+            serde_json::from_value(spec).unwrap()
+        };
+        let args = |value: Value| value.as_object().unwrap().clone();
+
+        // No `path_args`: the paths are unknown, and the member is not written back.
+        let plain = spec(Value::Null);
+        assert_eq!(plain.paths_in(&args(json!({"path": "a.txt"}))), None);
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("path_args")
+            .is_none());
+
+        // Strings and arrays of strings, in order, without repeats; absent members add nothing.
+        let edit = spec(json!(["/path", "/also", "/more/0", "/a~1b", "/t~0"]));
+        assert_eq!(
+            serde_json::to_value(&edit).unwrap()["path_args"],
+            json!(["/path", "/also", "/more/0", "/a~1b", "/t~0"])
+        );
+        assert_eq!(
+            edit.paths_in(&args(json!({
+                "path": "src/a.rs",
+                "also": ["src/b.rs", "src/a.rs"],
+                "more": ["docs/c.md", "ignored.md"],
+                "a/b": "x.txt",
+                "t~": "y.txt",
+            }))),
+            Some(vec![
+                "src/a.rs".to_owned(),
+                "src/b.rs".to_owned(),
+                "docs/c.md".to_owned(),
+                "x.txt".to_owned(),
+                "y.txt".to_owned(),
+            ])
+        );
+        assert_eq!(edit.paths_in(&args(json!({}))), Some(Vec::new()));
+        assert_eq!(edit.paths_in(&args(json!({"more": []}))), Some(Vec::new()));
+
+        // Anything other than a string or an array of strings makes the paths unknown.
+        assert_eq!(edit.paths_in(&args(json!({"path": 3}))), None);
+        assert_eq!(edit.paths_in(&args(json!({"path": null}))), None);
+        assert_eq!(edit.paths_in(&args(json!({"also": ["a", 1]}))), None);
+        assert_eq!(edit.paths_in(&args(json!({"also": {"a": "b"}}))), None);
+
+        // A pointer that does not name a member is refused when the spec is read, as by the schema.
+        for bad in ["", "path", "/a~2", "/a~", "/ok/~x"] {
+            let error = serde_json::from_value::<ToolSpec>(json!({
+                "name": "edit",
+                "description": "Edit files.",
+                "input_schema": {"type": "object"},
+                "effects": ["fs.write"],
+                "idempotent": false,
+                "path_args": ["/path", bad],
+            }))
+            .unwrap_err();
+            assert!(error.to_string().contains("path_args"), "{bad:?}: {error}");
+        }
+        assert!(serde_json::from_value::<ToolSpec>(json!({
+            "name": "edit",
+            "description": "Edit files.",
+            "input_schema": {"type": "object"},
+            "effects": ["fs.write"],
+            "idempotent": false,
+            "path_args": ["/", "/~0~1", "/a/0"],
+        }))
+        .is_ok());
+
+        // Array indexes are canonical decimal numbers.
+        let indexed = spec(json!(["/files/1"]));
+        let files = args(json!({"files": ["a", "b"]}));
+        assert_eq!(indexed.paths_in(&files), Some(vec!["b".to_owned()]));
+        let leading_zero = spec(json!(["/files/01"]));
+        assert_eq!(leading_zero.paths_in(&files), Some(Vec::new()));
+
+        // A malformed pointer, which reading a spec refuses but code can still set, makes the
+        // paths unknown.
+        for bad in ["path", "/a~2", "/a~"] {
+            let mut malformed = spec(json!(["/files/0"]));
+            malformed.path_args = Some(vec![bad.to_owned()]);
+            assert_eq!(malformed.paths_in(&files), None, "{bad}");
+        }
     }
 }

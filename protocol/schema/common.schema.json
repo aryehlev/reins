@@ -20,7 +20,7 @@
     "RunId": {"description": "Identifier of a run.", "$ref": "#/$defs/Id"},
     "RequestId": {"description": "Identifier of a pending approval or input request, unique within its run.", "$ref": "#/$defs/Id"},
     "CallId": {
-      "description": "Identifier of one adapter invocation attempt. It is the `id` of the `invoke` request.",
+      "description": "Identifier of one adapter invocation attempt, unique within its run. It is the `id` of the `invoke` request, except on the host connection (section 8.12).",
       "$ref": "#/$defs/Id"
     },
     "EffectId": {
@@ -125,7 +125,7 @@
       "additionalProperties": false
     },
     "ErrorCode": {
-      "description": "Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools).",
+      "description": "Error code: a member of the closed version 1 registry, or an application-defined code starting with `x_` (permitted only in `fail` actions and in errors returned by tools and model adapters).",
       "anyOf": [
         {
           "enum": [
@@ -332,7 +332,14 @@
           "description": "True when executing the same call again is harmless. The runtime never blindly repeats a call to a tool that declares false.",
           "type": "boolean"
         },
-        "isolation": {"description": "Absent means `none`.", "$ref": "#/$defs/IsolationLevel"}
+        "isolation": {"description": "Absent means `none`.", "$ref": "#/$defs/IsolationLevel"},
+        "path_args": {
+          "description": "JSON Pointers into `args`, each to a string or an array of strings that holds a workspace-relative path the call touches: the paths P of section 10.4. Absent: the runtime cannot tell which paths a call touches.",
+          "type": "array",
+          "items": {"type": "string", "pattern": "^(/([^~/]|~[01])*)+$", "maxLength": 1024},
+          "maxItems": 64,
+          "uniqueItems": true
+        }
       },
       "required": ["name", "description", "input_schema", "effects", "idempotent"],
       "additionalProperties": false

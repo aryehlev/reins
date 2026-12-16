@@ -1,0 +1,76 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-static-denies-writes",
+  "category": "permissions",
+  "title": "A static policy that denies every write leaves the files unchanged",
+  "description": "A rule denies the fs.write effect class and the default allows the rest. Reads run; a patch and a new file are denied (data.source policy). Proposing the identical denied action again is denied as previous. No file changes.",
+  "spec": ["10.4", "7.8", "6.2"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.read", "args": {"path": "notes.txt"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.read", "value": {"$type": "object"}}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "error": {"code": "denied", "data": {"source": "policy"}}}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "error": {"code": "denied", "data": {"source": "previous"}}}},
+            "action": {"type": "tool", "name": "workspace.write", "args": {"path": "created.txt", "content": "should not exist\n", "base_hash": null}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.write", "error": {"code": "denied", "data": {"source": "policy"}}}},
+            "action": {"type": "finish", "output": "nothing written"}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.read", "workspace.apply_patch", "workspace.write"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow", "rules": [{"effect": "fs.write", "decision": "deny"}]}
+      }
+    },
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "nothing written", "diffs": []}},
+    {"op": "files", "expect": {"repo/notes.txt": "old\n", "repo/created.txt": null}},
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": [
+        "run.started",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "policy.decided", "tool.failed",
+        "step.decided", "tool.failed",
+        "step.decided", "policy.decided", "tool.failed",
+        "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {},
+          {}, {"tool": "workspace.read", "decision": "allow"}, {}, {},
+          {}, {"tool": "workspace.apply_patch", "decision": "deny"}, {"error": {"code": "denied", "data": {"source": "policy"}}},
+          {}, {"error": {"code": "denied", "data": {"source": "previous"}}},
+          {}, {"tool": "workspace.write", "decision": "deny"}, {"tool": "workspace.write", "error": {"code": "denied", "data": {"source": "policy"}}},
+          {}, {}
+        ]
+      }
+    }
+  ]
+}

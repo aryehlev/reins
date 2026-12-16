@@ -1129,6 +1129,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "reins-bench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "reins-coding",
+ "reins-core",
+ "reins-models",
+ "reins-protocol",
+ "reins-tools",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "reins-coding"
 version = "0.1.0"
 dependencies = [

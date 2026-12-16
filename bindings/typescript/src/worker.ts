@@ -17,11 +17,18 @@
 // deadline (the reply is then deadline_exceeded); deltas stream until the reply. A line that is
 // not a request is described on standard error and the worker goes on. When standard input ends
 // the worker aborts what is in flight, waits for the handlers (graceMs) and exits.
+//
+// serveHTTP runs the same handlers as a remote worker (protocol section 11.6): instead of being
+// started by the runtime, the program connects to the runtime's HTTP endpoint, announces what it
+// serves and leases the run's requests:
+//
+//     await serveHTTP({ tools: [parity], name: "parity-worker" }); // REINS_URL, REINS_TOKEN_FILE, REINS_WORKER
 
+import { readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 
 import { ReinsError } from "./errors.ts";
-import { type JsonNumber, type TreeObject, blank, parseMessage, stringify } from "./json.ts";
+import { type JsonNumber, type TreeObject, blank, parseMessage, stringify, toPlain } from "./json.ts";
 import {
   Responder,
   SUPPORTED,
@@ -36,8 +43,9 @@ import {
   versionOK,
 } from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
+import { Endpoint, type HttpTlsOptions, Leaser, NAME, announcement } from "./http.ts";
 import { type Controller, type ControllerFunction, type ModelFunction, type ModelProvider, type Tool, normalizedSpec } from "./served.ts";
-import { PROTOCOL_VERSION, VERSION } from "./types.ts";
+import { type HelloResult, PROTOCOL_VERSION, VERSION } from "./types.ts";
 
 /** What a worker serves and how. */
 export interface ServeOptions {
@@ -248,4 +256,158 @@ function describe(message: TreeObject): string {
     return `an object with the members ${JSON.stringify(Object.keys(message))}`;
   }
   return text.length > 200 ? `${text.slice(0, 200)}...` : text;
+}
+
+/** The environment variable of serveHTTP's endpoint (url). */
+export const URL_ENV = "REINS_URL";
+/** The environment variable that names the file of serveHTTP's token (tokenFile). */
+export const TOKEN_FILE_ENV = "REINS_TOKEN_FILE";
+/**
+ * The environment variable of serveHTTP's token when there is no token file. serveHTTP deletes it
+ * from process.env, so that the processes its handlers start do not get it.
+ */
+export const TOKEN_ENV = "REINS_TOKEN";
+/** The environment variable of serveHTTP's remote worker name (worker). */
+export const WORKER_ENV = "REINS_WORKER";
+
+/** What a remote worker serves and how (serveHTTP). */
+export interface ServeHTTPOptions {
+  /** Controllers by name; the runtime names one with fromWorker(name, worker). */
+  controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
+  /** Tools; the runtime invokes them as tool:<name>. */
+  tools?: readonly Tool[];
+  /** Model providers by provider name. */
+  models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+  /** The runtime's HTTP endpoint (https://, or http:// to a loopback address). Default $REINS_URL. */
+  url?: string;
+  /**
+   * The bearer token of a principal allowed to serve the worker (the runtime's
+   * http.principals.<p>.workers). Default the content of tokenFile, else $REINS_TOKEN. It is never
+   * logged, and $REINS_TOKEN is deleted from process.env whether it was used or not.
+   */
+  token?: string;
+  /** A file holding the token (surrounding white space is ignored). Default $REINS_TOKEN_FILE. */
+  tokenFile?: string;
+  /** The remote worker name the handlers are announced as; runs name it in workers. Default $REINS_WORKER. */
+  worker?: string;
+  /** Names the program in the announcement. Default "reins-ts-worker". */
+  name?: string;
+  /** Its version in the announcement. Default the binding's VERSION. */
+  version?: string;
+  /** The capabilities announced; absent means as for serve. */
+  capabilities?: readonly string[];
+  /** How many leased requests are handled at once. Default 16. */
+  leases?: number;
+  /** How long a request may take beyond the wait it asks for. Default 120 000 ms. */
+  requestTimeoutMs?: number;
+  /** TLS settings of an https endpoint. */
+  tls?: HttpTlsOptions;
+  /** Receives diagnostics. Default: standard error, prefixed with the name. */
+  log?: (message: string) => void;
+  /** Called with the runtime's answer to the announcement, before anything is leased. */
+  ready?: (hello: HelloResult) => void;
+  /**
+   * Stops serving when it aborts. Without one, serveHTTP stops on SIGTERM or SIGINT, which it
+   * then handles.
+   */
+  signal?: AbortSignal;
+  /** How long the handlers have to return once serving stops. Default 5000 ms. */
+  graceMs?: number;
+  /**
+   * Ends the process (exit status 0) once serving has stopped and the handlers have returned or
+   * graceMs has passed. Default true when there is no signal.
+   */
+  exit?: boolean;
+}
+
+function httpSettings(options: ServeHTTPOptions): { url: string; token: string; worker: string } {
+  const url = options.url || process.env[URL_ENV] || "";
+  if (url === "") throw new TypeError(`reins: serveHTTP needs the endpoint: options.url or $${URL_ENV}`);
+  let token = options.token;
+  if (token === undefined) {
+    const path = options.tokenFile ?? process.env[TOKEN_FILE_ENV];
+    if (path !== undefined && path !== "") token = readFileSync(path, "utf8").trim();
+    else token = process.env[TOKEN_ENV];
+  }
+  // The handlers' child processes must not inherit the token: delete it whether or not it was used.
+  delete process.env[TOKEN_ENV];
+  if (token === undefined || token === "") {
+    throw new TypeError(`reins: serveHTTP needs a token: options.token, options.tokenFile, $${TOKEN_FILE_ENV} or $${TOKEN_ENV}`);
+  }
+  const worker = options.worker || process.env[WORKER_ENV] || "";
+  if (!NAME.test(worker)) {
+    throw new TypeError(`reins: serveHTTP needs the remote worker's name (options.worker or $${WORKER_ENV}); ${JSON.stringify(worker)} is not a name`);
+  }
+  return { url, token, worker };
+}
+
+/**
+ * Serves controllers, tools and models as a remote worker of the runtime's HTTP endpoint
+ * (protocol section 11.6), with the same handlers as serve: it announces them (an announcement
+ * that fails rejects), calls ready, then leases at most options.leases requests at a time until
+ * options.signal aborts (without one, until SIGTERM or SIGINT). A failing endpoint is retried and
+ * the announcement repeated when the runtime asks for it (after a restart). Each leased request's
+ * handler gets an AbortSignal that the request's cancellation, its deadline or the stop aborts;
+ * deltas and the reply go to its lease. Policies cannot be served: a remote worker cannot provide
+ * them. Resolves with whether every handler returned within graceMs of the stop; with exit (the
+ * default without a signal) the process ends instead.
+ */
+export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean> {
+  const { url, token, worker } = httpSettings(options);
+  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models });
+  const name = options.name || "reins-ts-worker";
+  const version = options.version || VERSION;
+  const capabilities = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
+  const graceMs = options.graceMs ?? 5000;
+  const exit = options.exit ?? options.signal === undefined;
+  const log =
+    options.log ??
+    ((message: string) => {
+      process.stderr.write(`${name}: ${message.replace(/^reins: /, "")}\n`);
+    });
+  const say = (message: string) => {
+    try {
+      log(message);
+    } catch {
+      // a failing log sink is ignored
+    }
+  };
+  const endpoint = new Endpoint(url, token, { requestTimeoutMs: options.requestTimeoutMs, tls: options.tls });
+  const leaser = new Leaser(endpoint, served, worker, announcement(served, name, version, capabilities), say, options.leases ?? 16);
+
+  let stop: AbortSignal;
+  let removeHandlers = () => {};
+  if (options.signal !== undefined) {
+    stop = options.signal;
+  } else {
+    const controller = new AbortController();
+    const onSignal = () => controller.abort(new DOMException("the worker received a signal to stop", "AbortError"));
+    process.once("SIGTERM", onSignal);
+    process.once("SIGINT", onSignal);
+    removeHandlers = () => {
+      process.off("SIGTERM", onSignal);
+      process.off("SIGINT", onSignal);
+    };
+    stop = controller.signal;
+  }
+
+  let returned: boolean;
+  try {
+    const answer = await leaser.announce(stop);
+    options.ready?.(toPlain(answer) as unknown as HelloResult);
+    if (!stop.aborted) {
+      leaser.start();
+      await new Promise<void>((resolve) => {
+        if (stop.aborted) resolve();
+        else stop.addEventListener("abort", () => resolve(), { once: true });
+      });
+    }
+  } finally {
+    returned = await leaser.stop(graceMs);
+    endpoint.close();
+    removeHandlers();
+  }
+  if (!returned) say(`reins: a handler did not return within ${graceMs} ms of the stop; its reply is not sent`);
+  if (exit) process.exit(0);
+  return returned;
 }

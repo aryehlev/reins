@@ -1,0 +1,43 @@
+[package]
+name = "reins-bench"
+description = "Benchmarks of Reins with deterministic fixtures: decision latency, time to first model output, cancellation delay, memory per session, usage accounting and verified task success."
+version.workspace = true
+edition.workspace = true
+# reins-tools and reins-models (through reins-coding) need Rust 1.88.
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# A measuring tool of this repository, not a library: never published. `cargo package --workspace`
+# still packages and verifies it, so the package holds what the build needs and nothing else: not the
+# scripts, the corpus, the outputs of run.sh (a Go binary among them) or caches.
+publish = false
+include = ["/Cargo.toml", "/src/**/*.rs"]
+
+# A plain binary, not criterion: criterion is not in the offline crate cache of this repository
+# (it would add plotters, rayon and their dependencies), and its model (one closure called many
+# times in one process) does not fit what is measured here, most of which crosses a process
+# boundary (reins-runtime over standard input and output) and needs per-step timestamps taken by a
+# host. The binary writes raw samples as JSON; bench/summarize.py computes every statistic, for
+# this binary and for the binding scripts alike.
+[[bin]]
+name = "reins-bench"
+path = "src/main.rs"
+
+[dependencies]
+reins-protocol = { workspace = true }
+reins-core = { workspace = true }
+# `record::call_key` and `Recording`: the replay fixtures the runtime answers model calls from.
+reins-models = { workspace = true }
+# The coding loop over directory workspaces and the check tool, for the task corpus.
+reins-tools = { workspace = true }
+reins-coding = { workspace = true, features = ["tools"] }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+# The bench starts reins-runtime and speaks JSON Lines with it (`process`, `io-util`).
+tokio = { workspace = true, features = ["process", "io-util"] }
+# Scratch directories for stores, settings, recordings and the task corpus's checkouts.
+tempfile = "3.10"
+
+[lints]
+workspace = true

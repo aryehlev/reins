@@ -39,7 +39,7 @@ let store = SqliteStore::open_with(
 | `SqliteOptions { durability, busy_timeout, max_idle_readers }` | Settings, `#[non_exhaustive]`; build them with `SqliteOptions::default().with_…()`. Defaults: `Durability::Full`, 5 s, 4. |
 | `Durability::{Full, Normal}` | What a returned commit survives (below). |
 | `SCHEMA_VERSION` | The schema version this release writes and the newest it opens (1). |
-| `MAX_JSON_DEPTH` | The deepest JSON document the store accepts (127 levels; below). |
+| `MAX_JSON_DEPTH` | The deepest JSON document the store accepts (160 levels; below). |
 
 Opening fails with an `internal` error object whose `data.reason` says why and whose `data.path` names the file:
 `schema_too_new` (with `data.found` and `data.supported`), `not_a_reins_store` (an SQLite database of another
@@ -125,12 +125,14 @@ same run has on `MemoryStore` without interruption.
 **JSON.** Records, events and effect records are stored as JSON text and parsed again on reading. Two details make
 that exact: serde_json's `float_roundtrip` feature is enabled (without it about a third of all doubles read back
 one unit in the last place off, and the engine compares a reloaded record with the one it committed), and a
-document nested deeper than `MAX_JSON_DEPTH` (127) levels of arrays and objects, which serde_json would refuse to
-read back, is rejected at commit time with `StoreError::Rejected` instead of being stored unreadable.
-`MemoryStore` has no such limit. Wire messages are parsed with the same limit, but the engine nests what they carry
-a few levels deeper (a tool's value sits three levels down in the record), so a value within two or three levels of
-the limit can still be refused; the engine then stops executing the run at that step, as it does with any commit a
-store rejects.
+document nested deeper than `MAX_JSON_DEPTH` (160) levels of arrays and objects is rejected at commit time with
+`StoreError::Rejected` instead of being stored. A protocol message nests up to 128 levels
+(`reins_protocol::codec::MAX_NESTING_DEPTH`), and the engine nests what a message carries a few levels deeper
+in a record (a tool's value sits three levels down), so the limit leaves 32 levels of room above the protocol's.
+serde_json reads 127 levels by itself; the store measures a
+document's depth first (a scan without recursion) and lifts serde_json's limit only for a document within
+`MAX_JSON_DEPTH`, so a file holding a deeper one is reported as unreadable instead of exhausting the stack.
+`MemoryStore` has no such limit.
 
 A row that does not hold valid JSON (a file edited by hand, say) is reported as `Unavailable` with the run and the
 column; it is never trusted or silently skipped.

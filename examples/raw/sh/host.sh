@@ -14,11 +14,18 @@
 # The bearer token never appears on a command line: it is read from the file named by REINS_TOKEN_FILE, or from
 # the variable REINS_TOKEN (which is then removed from the environment, so curl and jq do not inherit it), and
 # handed to curl on its standard input as a config line (`--config -` with a here-document, which the shell
-# writes itself). `ps` therefore shows neither the token nor the Authorization header.
+# writes itself). `ps` therefore shows neither the token nor the Authorization header. Nothing this script prints
+# shows it either, even where a server quotes it back in an error message. curl reads no configuration file
+# (`-q`): a ~/.curlrc with `--location-trusted` would otherwise send the token to wherever a redirect points.
+#
+# What a server answers is bounded: at most 16 MiB a body (section 11.7) and --max-time per exchange; a page of
+# events must continue exactly where the last one ended (sections 8.4 and 8.13); a 500 marked retryable is sent
+# again after its Retry-After, and a Retry-After longer than 600 s ends the script rather than leave it waiting.
 
 set -uf # no pathname expansion: words split from JSON are never globbed
 
 me=host.sh
+token=
 url=
 start=
 run=
@@ -51,7 +58,19 @@ EOF
 	exit 2
 }
 
-say() { printf '%s: %s\n' "$me" "$*" >&2; }
+# Everything goes to standard error through here, with the token replaced wherever a server put it.
+say() {
+	_said="$me: $*"
+	if [ -n "$token" ]; then
+		while :; do
+			case $_said in
+			*"$token"*) _said="${_said%%"$token"*}[token]${_said#*"$token"}" ;;
+			*) break ;;
+			esac
+		done
+	fi
+	printf '%s\n' "$_said" >&2
+}
 die() { _code=$1; shift; say "$*"; exit "$_code"; }
 
 while [ $# -gt 0 ]; do
@@ -106,6 +125,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 max_time=$((wait_ms / 1000 + 30)) # longer than any wait (section 11.4)
+max_body=16777216                 # section 11.7
+max_retry_after=600
 
 # api METHOD PATH [BODY_FILE]: one HTTP exchange. Sets $status (000 for a transport failure) and leaves the body
 # in $tmp/body and the headers in $tmp/headers. A status that comes without a JSON body, other than 204, is not
@@ -119,7 +140,7 @@ api() {
 	else
 		set --
 	fi
-	status=$(curl --silent --show-error --max-time "$max_time" --request "$_method" \
+	status=$(curl -q --silent --show-error --max-time "$max_time" --max-filesize "$max_body" --request "$_method" \
 		--header 'Accept: application/json' --output "$tmp/body" --dump-header "$tmp/headers" \
 		--write-out '%{http_code}' --config - "$@" "$url$_path" <<EOF
 header = "Authorization: Bearer $token"
@@ -132,27 +153,44 @@ EOF
 	fi
 }
 
-# call METHOD PATH [BODY_FILE]: api, repeated after transport failures. Every operation this script repeats
-# is safe to repeat (section 10.3): reads, resolve (already_resolved) and start with a chosen run ID.
+error_code() { jq -r '.error.code // empty' "$tmp/body"; }
+error_text() { jq -r '"\(.error.code): \(.error.message)"' "$tmp/body" 2>/dev/null || echo "HTTP $status"; }
+
+# retry_after HEADERS WHAT: section 11.7, Retry-After is a number of seconds (at least 1) before the next such
+# request of this principal. Sets $after to it, or to nothing when the answer has none or a value that is not a
+# number of seconds. A wait longer than $max_retry_after is not waited out: the script gives up instead.
+retry_after() {
+	after=$(sed -n 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$1" | head -n 1)
+	[ -n "$after" ] || return 0
+	after=${after#"${after%%[!0]*}"} # without leading zeros
+	[ -n "$after" ] || after=1
+	if [ ${#after} -gt 6 ] || [ "$after" -gt "$max_retry_after" ]; then
+		die 4 "$2: the server asks to wait $after s before the next request, longer than $max_retry_after s"
+	fi
+	return 0
+}
+
+# call METHOD PATH [BODY_FILE]: api, repeated after transport failures, and after a 500 marked retryable (a
+# limit of requests in flight, section 11.7) once its Retry-After has passed. Every operation this script
+# repeats is safe to repeat (section 10.3): reads, resolve (already_resolved) and start with a chosen run ID.
 call() {
 	_try=0
 	while :; do
 		api "$@"
-		[ "$status" != 000 ] && return 0
+		if [ "$status" = 000 ]; then
+			_why="no protocol answer"
+		elif [ "$status" = 500 ] && [ "$(jq -r '.error.retryable // false' "$tmp/body" 2>/dev/null)" = true ]; then
+			_why=$(error_text)
+		else
+			return 0
+		fi
 		_try=$((_try + 1))
-		[ "$_try" -lt "$attempts" ] || die 4 "$1 $2: no protocol answer after $_try attempts"
-		sleep "$_try"
+		[ "$_try" -lt "$attempts" ] || die 4 "$1 $2: $_why after $_try attempts"
+		after=
+		[ "$status" = 000 ] || retry_after "$tmp/headers" "$1 $2"
+		say "$1 $2: $_why; trying again"
+		sleep "${after:-$_try}"
 	done
-}
-
-error_code() { jq -r '.error.code // empty' "$tmp/body"; }
-error_text() { jq -r '"\(.error.code): \(.error.message)"' "$tmp/body" 2>/dev/null || echo "HTTP $status"; }
-
-# Section 11.7: Retry-After is a number of seconds before the next waiting request of this principal.
-honour_retry_after() {
-	_after=$(sed -n 's/^[Rr][Ee][Tt][Rr][Yy]-[Aa][Ff][Tt][Ee][Rr]:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$tmp/headers" | head -n 1)
-	[ -n "$_after" ] && sleep "$_after"
-	return 0
 }
 
 # Path parameters are percent-encoded (section 11.3); jq's @uri keeps exactly A-Z a-z 0-9 - _ . ~.
@@ -193,6 +231,13 @@ while :; do
 	call GET "/v1/runs/$run_path/events?after=$cursor&wait_ms=$wait_ms"
 	[ "$status" = 200 ] || die 4 "events: HTTP $status $(error_text)"
 	cp "$tmp/body" "$tmp/page"
+	cp "$tmp/headers" "$tmp/page-headers" # resolve below replaces $tmp/headers
+	# Durable events have no gaps (section 8.13) and a page starts right after the cursor (section 8.4): a page
+	# that skipped or repeated one would lose or double an approval request.
+	jq -e --argjson after "$cursor" '[.events[].seq] as $seqs
+		| $seqs == [range($after + 1; $after + 1 + ($seqs | length))] and .next == $after + ($seqs | length)' \
+		"$tmp/page" >/dev/null 2>&1 ||
+		die 4 "events: the page after $cursor does not continue it (skipped or repeated durable events)"
 	jq -c '.events[]' "$tmp/page" >"$tmp/events" || die 4 "events: the page is not an EventsResult"
 	while IFS= read -r event; do
 		[ -n "$events_out" ] && printf '%s\n' "$event" >>"$events_out"
@@ -207,7 +252,8 @@ while :; do
 	done <"$tmp/events"
 	cursor=$(jq -r '.next' "$tmp/page")
 	[ "$(jq -r '.done' "$tmp/page")" = true ] && break
-	honour_retry_after
+	retry_after "$tmp/page-headers" events
+	[ -z "$after" ] || sleep "$after"
 done
 
 # The result (section 8.10).

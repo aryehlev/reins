@@ -1,0 +1,89 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "resolve-modified-file",
+  "category": "resolution",
+  "title": "An approval is invalidated when a file it is bound to changed before the answer",
+  "description": "A patch to notes.txt waits for approval, bound to the file's base hash. Another run writes notes.txt meanwhile. The allow that arrives afterwards is refused with request_not_pending and data.state invalidated, approval.invalidated names the path, the controller receives request_invalidated for the call, and the patch never runs.",
+  "spec": ["8.7", "10.4", "6.2"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "edit": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+new\n"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "error": {"code": "request_invalidated"}}},
+            "action": {"type": "finish", "output": {"$from": "/event/error/code"}}
+          }
+        ]
+      },
+      "meddle": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.write", "args": {"path": "notes.txt", "content": "changed meanwhile\n", "base_hash": "sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"}}},
+          {"expect": {"event": {"type": "tool", "name": "workspace.write", "value": {"$type": "object"}}}, "action": {"type": "finish", "output": "written"}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "edit",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "edit"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "deny", "rules": [{"tool": "workspace.apply_patch", "decision": "defer"}]}
+      }
+    },
+    {
+      "op": "await",
+      "run": "edit",
+      "status": "awaiting_approval",
+      "expect": {"pending": [{"kind": "approval", "tool": "workspace.apply_patch", "paths": ["notes.txt"], "base_hashes": {"notes.txt": "sha256:01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"}}]},
+      "save": {"request": "/pending/0/id"}
+    },
+    {
+      "op": "start",
+      "run": "meddle",
+      "note": "Another run changes the file the pending patch is bound to.",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "meddle"},
+        "tools": ["workspace.write"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow"}
+      }
+    },
+    {"op": "await", "run": "meddle", "status": "completed", "expect": {"output": "written"}},
+    {"op": "files", "expect": {"repo/notes.txt": "changed meanwhile\n"}},
+    {
+      "op": "resolve",
+      "run": "edit",
+      "request": {"$var": "request"},
+      "response": {"decision": "allow"},
+      "error": {"code": "request_not_pending", "data": {"state": "invalidated"}}
+    },
+    {"op": "await", "run": "edit", "status": "completed", "expect": {"output": "request_invalidated"}},
+    {"op": "files", "note": "The patch never ran.", "expect": {"repo/notes.txt": "changed meanwhile\n"}},
+    {
+      "op": "events",
+      "run": "edit",
+      "after": 0,
+      "types": ["run.started", "step.decided", "policy.decided", "approval.requested", "run.status", "approval.invalidated", "run.status", "tool.failed", "step.decided", "run.completed"],
+      "note": "No approval.resolved and no tool.started: the patch never ran.",
+      "expect": {
+        "events": [
+          {}, {}, {"decision": "defer", "request": {"$var": "request"}}, {"id": {"$var": "request"}},
+          {}, {"id": {"$var": "request"}, "tool": "workspace.apply_patch", "paths": ["notes.txt"]}, {}, {"tool": "workspace.apply_patch", "error": {"code": "request_invalidated"}}, {}, {}
+        ]
+      }
+    }
+  ]
+}

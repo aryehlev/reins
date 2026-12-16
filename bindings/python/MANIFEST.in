@@ -1,0 +1,4 @@
+# The sdist holds the package (src/reins: modules, py.typed, schemas) and its metadata. The tests stay out:
+# they import helpers, workers and fixtures of the repository that an sdist does not hold, so they cannot run
+# from it. Compiled caches stay out without a rule here (tests/test_package.py plants some and checks).
+prune tests

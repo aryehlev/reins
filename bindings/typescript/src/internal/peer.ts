@@ -349,6 +349,9 @@ export class Responder {
     const name = colon < 0 ? "" : capability.slice(colon + 1);
     const deadline = Date.now() + Number((message["deadline_ms"] as JsonNumber).text);
     const run = message["run"] as string;
+    // The handlers see the request's own id; a remote worker serves a leased request under its
+    // lease ID (`id`), which is unique where call IDs are not (section 11.6).
+    const callID = typeof message["id"] === "string" ? message["id"] : id;
     const effect = typeof message["effect"] === "string" ? message["effect"] : "";
     const args = toPlain(message["args"] ?? null);
     const unsupported = () =>
@@ -361,7 +364,7 @@ export class Responder {
         const workspace = handles !== undefined && Object.hasOwn(handles, "workspace") ? toPlain(handles["workspace"]!) : undefined;
         this.serve(id, deadline, "tool_failed", `the tool ${name}`, async (signal, progress) => {
           const call: ToolCall = {
-            id,
+            id: callID,
             run,
             effect,
             tool: name,
@@ -398,7 +401,7 @@ export class Responder {
         const options = isTreeObject(message["options"]) ? (toPlain(message["options"]) as JsonObject) : {};
         this.serve(id, deadline, "model_failed", `the model ${name}`, async (signal, progress) => {
           const call: ModelCall = {
-            id,
+            id: callID,
             run,
             effect,
             provider: name,

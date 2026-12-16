@@ -1,5 +1,7 @@
 """The Python runner of the compatibility suite: every scenario of ``conformance/scenarios`` through the
-public API of ``reins`` (conformance/README.md, "Writing a runner").
+public API of ``reins`` (conformance/README.md, "Writing a runner"), once over the scenario's own transport
+(pipes, attach or raw) and once over HTTP. A scenario that declares ``not_applicable`` for a transport is
+recorded as not applicable there, with its reason, and skipped.
 
 ``REINS_CONFORMANCE_ONLY=a,b`` runs only the scenarios whose names contain one of the substrings, and then
 writes no results file; ``REINS_CONFORMANCE_RESULTS=dir`` writes ``dir/python.json`` after an unfiltered run;
@@ -73,31 +75,51 @@ def load_scenarios() -> list[dict[str, Any]]:
 SCENARIOS = load_scenarios()
 
 
-def write_results(directory: str, verdicts: dict[str, dict[str, Any]]) -> None:
+def native_transport(doc: dict[str, Any]) -> str:
+    """How the package reaches the runtime in a scenario's run other than HTTP."""
+    return {"fake": "attach", "raw": "raw"}.get(doc.get("transport", "runtime"), "pipes")
+
+
+def not_applicable(doc: dict[str, Any], transport: str) -> str | None:
+    """The scenario's reason why it cannot be played over the transport, or None."""
+    declared = doc.get("not_applicable") or {}
+    return declared.get("http" if transport == "http" else "pipes")
+
+
+#: Every (scenario, transport) pair the runner plays or records as not applicable.
+PAIRS = [(doc["name"], transport) for doc in SCENARIOS for transport in (native_transport(doc), "http")]
+
+
+def write_results(directory: str, verdicts: dict[tuple[str, str], dict[str, Any]]) -> None:
     report = {
         "format": 1,
         "runner": RUNNER,
         "package": "reins (bindings/python)",
         "version": aio.VERSION,
         "language": f"Python {platform.python_version()}",
-        "transports": ["pipes", "attach", "raw"],
-        "scenarios": [verdicts[name] for name in sorted(verdicts)],
+        "transports": ["pipes", "attach", "raw", "http"],
+        "scenarios": [verdicts[key] for key in sorted(verdicts)],
     }
     Path(directory).mkdir(parents=True, exist_ok=True)
     path = Path(directory) / f"{RUNNER}.json"
     path.write_text(json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-async def _play_all(runtime: str) -> dict[str, dict[str, Any]]:
+async def _play_all(runtime: str) -> dict[tuple[str, str], dict[str, Any]]:
     limit = asyncio.Semaphore(PARALLEL)
-    verdicts: dict[str, dict[str, Any]] = {}
+    verdicts: dict[tuple[str, str], dict[str, Any]] = {}
 
-    async def one(doc: dict[str, Any]) -> None:
+    async def one(doc: dict[str, Any], transport: str) -> None:
+        verdict: dict[str, Any] = {"name": doc["name"], "transport": transport, "digest": DIGESTS[doc["name"]], "outcome": "passed"}
+        reason = not_applicable(doc, transport)
+        if reason is not None:
+            verdict.update(outcome="not_applicable", detail=reason, seconds=0.0)
+            verdicts[(doc["name"], transport)] = verdict
+            return
         async with limit:
             started = time.monotonic()
-            failure = await run_scenario(doc, runtime)
+            failure = await run_scenario(doc, runtime, http=transport == "http")
             expected = known_failure(doc, RUNNER)
-            verdict: dict[str, Any] = {"name": doc["name"], "digest": DIGESTS[doc["name"]], "outcome": "passed"}
             if failure is not None and expected:
                 verdict.update(outcome="expected_failure", detail=failure)
             elif failure is not None:
@@ -105,25 +127,28 @@ async def _play_all(runtime: str) -> dict[str, dict[str, Any]]:
             elif expected:
                 verdict.update(outcome="unexpected_pass", detail="the scenario is marked expected_failure but passed")
             verdict["seconds"] = round(time.monotonic() - started, 3)
-            verdicts[doc["name"]] = verdict
+            verdicts[(doc["name"], transport)] = verdict
 
-    await asyncio.gather(*(one(doc) for doc in SCENARIOS))
+    by_name = {doc["name"]: doc for doc in SCENARIOS}
+    await asyncio.gather(*(one(by_name[name], transport) for name, transport in PAIRS))
     return verdicts
 
 
 @pytest.fixture(scope="module")
-def verdicts() -> dict[str, dict[str, Any]]:
+def verdicts() -> dict[tuple[str, str], dict[str, Any]]:
     runtime = runtime_path()
     results = asyncio.run(_play_all(runtime))
     directory = os.environ.get("REINS_CONFORMANCE_RESULTS", "")
     if directory and not _only():
-        write_results(directory, {name: {k: v for k, v in item.items() if k != "seconds"} for name, item in results.items()})
+        write_results(directory, {key: {k: v for k, v in item.items() if k != "seconds"} for key, item in results.items()})
     return results
 
 
-@pytest.mark.parametrize("name", [doc["name"] for doc in SCENARIOS])
-def test_scenario(verdicts: dict[str, dict[str, Any]], name: str) -> None:
-    verdict = verdicts[name]
-    print(f"{name}: {verdict['outcome']} in {verdict['seconds']}s")
+@pytest.mark.parametrize(("name", "transport"), PAIRS, ids=[f"{name}/{transport}" for name, transport in PAIRS])
+def test_scenario(verdicts: dict[tuple[str, str], dict[str, Any]], name: str, transport: str) -> None:
+    verdict = verdicts[(name, transport)]
+    if verdict["outcome"] == "not_applicable":
+        pytest.skip(f"not applicable over {transport}: {verdict['detail']}")
+    print(f"{name}/{transport}: {verdict['outcome']} in {verdict['seconds']}s")
     if verdict["outcome"] in ("failed", "unexpected_pass"):
-        pytest.fail(f"{name}: {verdict['outcome']}: {verdict.get('detail', '')}")
+        pytest.fail(f"{name}/{transport}: {verdict['outcome']}: {verdict.get('detail', '')}")

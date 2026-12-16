@@ -7,213 +7,629 @@
     {
       "digest": "1ce9054144341c90d5cbf7f2112e34a28395a23a16b3308bee4e68dbe94a5f1c",
       "name": "cancel-awaiting-approval",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "1ce9054144341c90d5cbf7f2112e34a28395a23a16b3308bee4e68dbe94a5f1c",
+      "name": "cancel-awaiting-approval",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
       "name": "cancel-model-call",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "name": "cancel-model-call",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "cf4191c9d333776abdf0b61215a73cc81794a3650810387d84dcc01113009dce",
       "name": "cancel-tool-call",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "cf4191c9d333776abdf0b61215a73cc81794a3650810387d84dcc01113009dce",
+      "name": "cancel-tool-call",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "f22c8f75b8dae834cf594e63ef35f4673ac4af99d6fb545d83cf8094e560e568",
       "name": "host-controller-capabilities",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
     },
     {
-      "digest": "9d5a29441a8cc3603b7b436367d2c993deba922e19ffdc3da5ab8971eb28eb9d",
+      "digest": "f22c8f75b8dae834cf594e63ef35f4673ac4af99d6fb545d83cf8094e560e568",
+      "name": "host-controller-capabilities",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. Static policies with defer rules cover approvals over HTTP.",
+      "digest": "689af399b00ad042380f60f44133b18245196f9a436ad14da2e40f939cea53ec",
       "name": "host-controller-tool-roundtrip",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "689af399b00ad042380f60f44133b18245196f9a436ad14da2e40f939cea53ec",
+      "name": "host-controller-tool-roundtrip",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "c33dbb00cd54efff9502ac59b100b7b1e118e69b7b0d33ae12bd66c7ebb22e8a",
       "name": "host-handler-errors",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
     },
     {
-      "digest": "6524151d60b4414bfffe840c6960bbac8219e139d836b6547d4b2e728b46a2c6",
+      "digest": "c33dbb00cd54efff9502ac59b100b7b1e118e69b7b0d33ae12bd66c7ebb22e8a",
+      "name": "host-handler-errors",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "db3ed9b669bbb286aecaae3e75979614fb359caf7f4877450253b4a7542e3b02",
+      "name": "http-auth",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Principals and bearer tokens exist only over HTTP: a pipe's host is whoever started the runtime.",
+      "digest": "db3ed9b669bbb286aecaae3e75979614fb359caf7f4877450253b4a7542e3b02",
+      "name": "http-auth",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "digest": "c20669b156c2790523068d77106c8bd17b946e9627fe348ca24b49964349f68f",
+      "name": "http-status-codes",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "c20669b156c2790523068d77106c8bd17b946e9627fe348ca24b49964349f68f",
+      "name": "http-status-codes",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "efacb0a945722781f279d5c207b8a4093f0152b24576d009598df09038ac9336",
+      "name": "http-subscribe-resume",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Over pipes a subscription belongs to its connection, which a restart of the runtime ends; recovery-close-awaiting-input and recovery-kill-awaiting-approval cover continuing from a cursor after a restart.",
+      "digest": "efacb0a945722781f279d5c207b8a4093f0152b24576d009598df09038ac9336",
+      "name": "http-subscribe-resume",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The runner writes JSON Lines to the runtime's standard input itself; the HTTP transport has its own malformed-request handling (protocol section 11.3), checked by the runtime's own tests.",
+      "digest": "92c945ea76159400bcf18c5c8043314b3a0c08e0e94652fdf70993b41617d2f7",
       "name": "malformed-connection-faults",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
-      "digest": "97931c70b2d96b61789afc80241ac8bf3306c628d75c1e3431f75ab61f5281f6",
+      "digest": "92c945ea76159400bcf18c5c8043314b3a0c08e0e94652fdf70993b41617d2f7",
+      "name": "malformed-connection-faults",
+      "outcome": "passed",
+      "transport": "raw"
+    },
+    {
+      "detail": "The runner writes JSON Lines to the runtime's standard input itself; the HTTP transport has its own malformed-request handling (protocol section 11.3), checked by the runtime's own tests.",
+      "digest": "1cda807dc30b90080a6d9a9b2c082b480a4f1a8fefa9c4a371f74b207f9377b4",
       "name": "malformed-requests",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
-      "digest": "904450fb9a685eda79e8a5b9113e193bd849eb246e58034e60e943e8a75932b9",
+      "digest": "1cda807dc30b90080a6d9a9b2c082b480a4f1a8fefa9c4a371f74b207f9377b4",
+      "name": "malformed-requests",
+      "outcome": "passed",
+      "transport": "raw"
+    },
+    {
+      "digest": "edb8d9bbc755a3329d98d793a03cc5233fc8cbccd59bc76759171ef1f10fd2db",
       "name": "malformed-runtime-no-id",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "add7c77cda716a8ff7f2cec1728a3eb4b9e96b29fbab5db56955f521963cad24",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "edb8d9bbc755a3329d98d793a03cc5233fc8cbccd59bc76759171ef1f10fd2db",
+      "name": "malformed-runtime-no-id",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "2c4fe2d7504f778d92351fb240350e1627c19b2ac40ea8e6f12f2b53fe8d5870",
       "name": "malformed-runtime-not-json",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "6cf848c411cd177ec2f4d893a2d9b7d7275aaaca5656ab4881e488c67af3d06a",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "2c4fe2d7504f778d92351fb240350e1627c19b2ac40ea8e6f12f2b53fe8d5870",
+      "name": "malformed-runtime-not-json",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "6f168c448bbad34a32c14ac5926dfd315c1e97b9a7bd0d930928c42d9f3899c1",
       "name": "malformed-runtime-not-object",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "4d686457512c3035f43bec0e19ae595a215d49c3ace0ed9e8c9a10d5341f2d17",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "6f168c448bbad34a32c14ac5926dfd315c1e97b9a7bd0d930928c42d9f3899c1",
+      "name": "malformed-runtime-not-object",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "b592538efe10ea2f894b3cbfd904c0597f2e4d752ed9975160d20d2b3643a3df",
       "name": "malformed-runtime-oversized-line",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "9543e3bf7f1f3e09e7c9f9131d4557617e34d007bd1f226128c21b71d0c2e0e1",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "b592538efe10ea2f894b3cbfd904c0597f2e4d752ed9975160d20d2b3643a3df",
+      "name": "malformed-runtime-oversized-line",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "decdf5d32e18baa8d28156afaeae5970447885c3f9ec78eb0aa031ad105f1dc5",
       "name": "malformed-runtime-replies",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
+    },
+    {
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "decdf5d32e18baa8d28156afaeae5970447885c3f9ec78eb0aa031ad105f1dc5",
+      "name": "malformed-runtime-replies",
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
       "digest": "1220f72303c7f03194a7fb6ab568a6169730b8fc6ad7646c73a1f509301cd46d",
       "name": "payloads-large-output",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "1220f72303c7f03194a7fb6ab568a6169730b8fc6ad7646c73a1f509301cd46d",
+      "name": "payloads-large-output",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "60d54f54cd203498afa94a1e65fbf4201841cc8f4188824ae0df2fc67e052d75",
       "name": "payloads-unicode",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
     },
     {
-      "digest": "e59dd8763a9c2294534c08b13dbf82a9eb11fea0e41541358015eede4192cfef",
+      "digest": "60d54f54cd203498afa94a1e65fbf4201841cc8f4188824ae0df2fc67e052d75",
+      "name": "payloads-unicode",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "be9e538fb8c16ad48a1f26434b3b1b8997201a421a41c8ace1d9363fae81e23d",
       "name": "permissions-grants",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
-      "digest": "53ee6042279906f61cba7065de5e07e6dbee14dd40c56e7abb17b4909b1733d6",
+      "digest": "be9e538fb8c16ad48a1f26434b3b1b8997201a421a41c8ace1d9363fae81e23d",
+      "name": "permissions-grants",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "1347241ecba0150eeedf26ce1cb45d79d1392c5f2aa8832e9f1644136ba9a5e1",
       "name": "permissions-host-allows",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
-      "digest": "c3dbb3307f706fe3a65e73ccc580b7eb4b534d0bd6c76dd59528210caab78985",
+      "digest": "1347241ecba0150eeedf26ce1cb45d79d1392c5f2aa8832e9f1644136ba9a5e1",
+      "name": "permissions-host-allows",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "9a7bc802fe74953c337330c872f1b1faeb1ade39a85e624afae87e27945f46d2",
       "name": "permissions-host-defers",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
     },
     {
-      "digest": "e1bb8257c653c9e195657315d6b1afa644b3e8aa9ee1b174069b0bdf168250e5",
+      "digest": "9a7bc802fe74953c337330c872f1b1faeb1ade39a85e624afae87e27945f46d2",
+      "name": "permissions-host-defers",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "2465a02cf80ccff21e7e2ea92d48973933afb36b14da9c9032ff4d959c260ca6",
       "name": "permissions-host-denies-writes",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "2465a02cf80ccff21e7e2ea92d48973933afb36b14da9c9032ff4d959c260ca6",
+      "name": "permissions-host-denies-writes",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "5d6728e3e85105ed1704fbc881fafbad33ea2a63026ee5f75c20d3aa616b4885",
       "name": "permissions-isolation-unavailable",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "5d6728e3e85105ed1704fbc881fafbad33ea2a63026ee5f75c20d3aa616b4885",
+      "name": "permissions-isolation-unavailable",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "47a2228a290839c6b9870a5a4c757bac56b9934bb60c8d55ab8659eb62db3b5d",
+      "name": "permissions-static-allows",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "47a2228a290839c6b9870a5a4c757bac56b9934bb60c8d55ab8659eb62db3b5d",
+      "name": "permissions-static-allows",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "ccd60714542c145d09ade7675da3733fb4b8537ad7a164e2f712d87af4e273a3",
+      "name": "permissions-static-defers",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "ccd60714542c145d09ade7675da3733fb4b8537ad7a164e2f712d87af4e273a3",
+      "name": "permissions-static-defers",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "874c9fa7e63499bd5bc0ede136e9ec434285f4ab1ef369f5c1bc3e80d352a128",
+      "name": "permissions-static-denies-writes",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "874c9fa7e63499bd5bc0ede136e9ec434285f4ab1ef369f5c1bc3e80d352a128",
+      "name": "permissions-static-denies-writes",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "092fc8c4f8b4496a7381f82d409bcebb1cdae75ab05ac16b495d1b00bbab0779",
+      "name": "permissions-static-grants",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "092fc8c4f8b4496a7381f82d409bcebb1cdae75ab05ac16b495d1b00bbab0779",
+      "name": "permissions-static-grants",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "d1e1b2624baabb27569db6052404b7f52aa0ece0c5244a386f7c2f4e20468580",
       "name": "recovery-close-awaiting-input",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "d1e1b2624baabb27569db6052404b7f52aa0ece0c5244a386f7c2f4e20468580",
+      "name": "recovery-close-awaiting-input",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "7d2c4d975406152ca91c30582be05c7a6968da229d8e0bdca525b02cd2b403ec",
       "name": "recovery-kill-awaiting-approval",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "7d2c4d975406152ca91c30582be05c7a6968da229d8e0bdca525b02cd2b403ec",
+      "name": "recovery-kill-awaiting-approval",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "566c8d555dfd603bf166a8d4d92c8a9afd823434e52a0fa588761f8ba758f333",
       "name": "recovery-kill-during-tool",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "566c8d555dfd603bf166a8d4d92c8a9afd823434e52a0fa588761f8ba758f333",
+      "name": "recovery-kill-during-tool",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "850877821f1e6e8c3a46ede4b7c8d586d16a9ac96afb0a11b41d31b490ab730f",
       "name": "resolve-allow",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
     },
     {
-      "digest": "499807ddb63e99804fa58c6dd1108fd84b40c210f75e8354f4a610a9b44e652f",
+      "digest": "850877821f1e6e8c3a46ede4b7c8d586d16a9ac96afb0a11b41d31b490ab730f",
+      "name": "resolve-allow",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "a0b9b27b82b13b95fd6e2e17eb7501c49f9effe243659989fb2dcece4e64bd2a",
       "name": "resolve-deny",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "a0b9b27b82b13b95fd6e2e17eb7501c49f9effe243659989fb2dcece4e64bd2a",
+      "name": "resolve-deny",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "e668729b3a2ef3bf9a075826eeba539c502acc82f36e715cc4f26c3b18e01fc4",
       "name": "resolve-deny-reason",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "e668729b3a2ef3bf9a075826eeba539c502acc82f36e715cc4f26c3b18e01fc4",
+      "name": "resolve-deny-reason",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "ac1db47e6581c46b11b6192405379fa52532a7a6433df280af83dd3c21eef525",
       "name": "resolve-duplicate-stale",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "ac1db47e6581c46b11b6192405379fa52532a7a6433df280af83dd3c21eef525",
+      "name": "resolve-duplicate-stale",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "37dd403e5c388c0d58b1ade9fb99e08f85e5143032b802df629050fbdf3128f3",
       "name": "resolve-expired",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "37dd403e5c388c0d58b1ade9fb99e08f85e5143032b802df629050fbdf3128f3",
+      "name": "resolve-expired",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "794634563ac3fa88d8dbf983c88fbdfd8e4492aa36f5b4602cefa649c01bae91",
       "name": "resolve-input-value",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "794634563ac3fa88d8dbf983c88fbdfd8e4492aa36f5b4602cefa649c01bae91",
+      "name": "resolve-input-value",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "ec30a878f1feb41047e4bb1d40606a5132f28dbc2131775d1497ff9463167c62",
+      "name": "resolve-modified-file",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "ec30a878f1feb41047e4bb1d40606a5132f28dbc2131775d1497ff9463167c62",
+      "name": "resolve-modified-file",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "281628aeae9385232691032bf18e643571d0cc45d575976f9f82d3448bd0a458",
       "name": "results-events-cursor",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "281628aeae9385232691032bf18e643571d0cc45d575976f9f82d3448bd0a458",
+      "name": "results-events-cursor",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "759de34f8e7f9cf98c925bc34168772d7cfd22f515a9d20035d8d31df4355943",
       "name": "results-start-result",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "759de34f8e7f9cf98c925bc34168772d7cfd22f515a9d20035d8d31df4355943",
+      "name": "results-start-result",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "4c4dbc47ceb7368d023eb11f4b9e26d1e59cb4f96f170e6a6e4d2c53f7678544",
       "name": "results-subscribe-end",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "4c4dbc47ceb7368d023eb11f4b9e26d1e59cb4f96f170e6a6e4d2c53f7678544",
+      "name": "results-subscribe-end",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "8b6382404d3cd04d53c151d95193bed9d036ce5cd85f4de6e5946ec256889273",
       "name": "signals-not-negotiated",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "8b6382404d3cd04d53c151d95193bed9d036ce5cd85f4de6e5946ec256889273",
+      "name": "signals-not-negotiated",
+      "outcome": "passed",
+      "transport": "pipes"
     },
     {
       "digest": "fe3bdb4e3ddfa8aa7496a49a66f1593f44e0d1bec74d86adda72d5ca2579ce07",
       "name": "signals-step-boundary",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
     },
     {
-      "digest": "a7ce6739a85d65c78b5bcef381ee459125f25d3f6314ea1a5ede3989e8f9dc95",
+      "digest": "fe3bdb4e3ddfa8aa7496a49a66f1593f44e0d1bec74d86adda72d5ca2579ce07",
+      "name": "signals-step-boundary",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "4ba36381302b4d7946da6a3473054b8bfa59750e2847326d699b0cc639f5268e",
       "name": "unknown-event-types",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "2fe096e366cf19087a330b614d6c19a35cae9c40fa69ddbd1aaacc2554e9a3cf",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "4ba36381302b4d7946da6a3473054b8bfa59750e2847326d699b0cc639f5268e",
+      "name": "unknown-event-types",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "38fd08f1bc338036e7934b6c54a5f46eef7f6593f63bdd836546aad40fb73598",
       "name": "version-binding-requests",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "f62e7f59f0b46167d8c26d354bf71fc0c165a328cfd692212272b4e36c7b1dbd",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "38fd08f1bc338036e7934b6c54a5f46eef7f6593f63bdd836546aad40fb73598",
+      "name": "version-binding-requests",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "9ac70a544d62d9e81f2e00d6c383c590c45ce6629c8fa9ec004119054c30dfee",
       "name": "version-hello-out-of-range",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "bfed46064a4a7094de4d4ab7a0bc6c00ffde28a39c11187efe3292867748166f",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "9ac70a544d62d9e81f2e00d6c383c590c45ce6629c8fa9ec004119054c30dfee",
+      "name": "version-hello-out-of-range",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "3b22939c0bd3c1ef4664b52024ace6547f2afafcdd3caa435add7228c26fabcc",
       "name": "version-hello-reply",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "attach"
     },
     {
-      "digest": "193a0b2cc1e6fe4551b618c45558d9b7516cf79d2f524beb729e8463ee05b134",
+      "detail": "A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way.",
+      "digest": "3b22939c0bd3c1ef4664b52024ace6547f2afafcdd3caa435add7228c26fabcc",
+      "name": "version-hello-reply",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "detail": "The runner writes JSON Lines to the runtime's standard input itself; the HTTP transport has its own malformed-request handling (protocol section 11.3), checked by the runtime's own tests.",
+      "digest": "80254e1b0ae2decdf441d33b0bcd99383777e4514c5f2a6c0ad1bff9c4ffe81e",
       "name": "version-mismatch",
-      "outcome": "passed"
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "80254e1b0ae2decdf441d33b0bcd99383777e4514c5f2a6c0ad1bff9c4ffe81e",
+      "name": "version-mismatch",
+      "outcome": "passed",
+      "transport": "raw"
     },
     {
       "digest": "4b48601cbd698ad892e9b16854c8b8c7dac0822b48c945442ffbdd9e33228cb6",
       "name": "workers-controller-worker",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "4b48601cbd698ad892e9b16854c8b8c7dac0822b48c945442ffbdd9e33228cb6",
+      "name": "workers-controller-worker",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "90b764f2e363f2e4b21a0868589c1b4d462a9b63b607fc21bde3abf09f86d275",
+      "name": "workers-remote-tools",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-tool-workers).",
+      "digest": "90b764f2e363f2e4b21a0868589c1b4d462a9b63b607fc21bde3abf09f86d275",
+      "name": "workers-remote-tools",
+      "outcome": "not_applicable",
+      "transport": "pipes"
     },
     {
       "digest": "360e47b7074e6409932a62068b5fab5700eda5cf0112d76241bb78d27ba62bed",
       "name": "workers-tool-workers",
-      "outcome": "passed"
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "360e47b7074e6409932a62068b5fab5700eda5cf0112d76241bb78d27ba62bed",
+      "name": "workers-tool-workers",
+      "outcome": "passed",
+      "transport": "pipes"
     }
   ],
   "transports": [
     "pipes",
     "attach",
-    "raw"
+    "raw",
+    "http"
   ],
   "version": "0.1.0"
 }

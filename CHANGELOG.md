@@ -9,29 +9,202 @@ its own ([`protocol/VERSIONING.md`](protocol/VERSIONING.md), whose section 8 is 
 
 ## [Unreleased]
 
-Work of step 7 of the plan (weeks 9 to 12) that is still in progress. Nothing below is released, and nothing
-is recorded here before the work has landed with its tests. Each part adds its entries under the heading its
-comment names; headings that stay empty are removed when the version is cut.
+Work of step 7 of the plan (weeks 9 to 12): the HTTP binding and remote workers, the raw integrations, the
+release tests and the benchmarks. Nothing below is released. The protocol moves to revision 1.3 of version 1
+(`min` 1, `max` 1 are unchanged); [`protocol/VERSIONING.md`](protocol/VERSIONING.md) says why 1.3 is not
+breaking.
 
 ### Added
 
-<!-- Part A, HTTP transport: protocol section 11 additions and revision 1.3 (VERSIONING.md), protocol/openapi.yaml
-     and its validate.py checks, fixtures under protocol/fixtures/http/, `reins-runtime --http`, the HTTP connection
-     option of the Go, Python and TypeScript bindings, the `http` column of conformance/MATRIX.md. -->
-<!-- Part B, remote workers with leases: the worker endpoints of section 11, the `remote` worker kind of a run
-     configuration, lease expiry and recovery. -->
-<!-- Part C, raw integrations: the controller and tool workers and the curl host under examples/raw/, and what
-     they changed in protocol section 13. -->
-<!-- Part D, release tests: docs/release-tests.md and the tests it maps. -->
-<!-- Part E, benchmarks: the bench binary and scripts, docs/benchmarks.md. -->
+#### Protocol, revision 1.3 (`protocol/`)
+
+- The HTTP binding of section 11 completed and published as [`protocol/openapi.yaml`](protocol/openapi.yaml):
+  principals and bearer tokens, the order in which a request is examined, path encoding (a path parameter made
+  only of dots is percent-encoded completely), media types, the body of every host operation, long polls,
+  server-sent events with `Last-Event-ID`, limits and `Retry-After`, and what an answer outside the protocol
+  means. HTTP fixtures under `protocol/fixtures/http/` (manifest member `http`); `tools/validate.py` checks
+  `openapi.yaml`, the status table and every HTTP fixture.
+- Remote workers (section 11.6): announcements, lease queues, lease states, renewal, expiry, cancellation,
+  duplicate and late replies, worker and runtime restarts; the host capability `remote_workers` (the first of
+  the new kind *host*, section 3.3) and the optional `kind` (`process` or `remote`) of a `workers` entry
+  (section 9).
+- New schema definitions `LeaseId`, `ErrorBody`, `Empty`, `WorkerAnnouncement`, `LeaseParams`, `Lease`,
+  `LeaseRenewal`, `ResolveResponse`, `SignalBody`, `ResolveBody` and `CancelBody`, and new `data` members of
+  `invalid_message`, `lease_expired` and `unauthorized`, each with valid and invalid fixtures.
+- The optional member `path_args` of `ToolSpec` (section 5.2): JSON Pointers into a call's arguments that name
+  the paths it touches, so that `paths` policy rules and approvals apply to tools the runtime does not know.
+  Fixture `valid/common/ToolSpec/path-args.json` and five invalid `path-args-*` fixtures.
+- Clarifications from implementing a controller and tools in a language without a binding (findings F1 to F9
+  of [`examples/raw/README.md`](examples/raw/README.md#findings)): a call ID is unique within a run only, and a
+  leased `invoke` carries the bare call ID (sections 7.3, 8.12, 11.6); the deltas of a model call whose `args`
+  are a `ChatRequest` are `ChatDelta`s (7.4); a model adapter may use `x_` codes (4.4); a tool call without the
+  handle or grant it needs fails with `tool_failed` and `data.missing` (4.3, 7.6); a worker answers `not_found`
+  with `data.controller` for a controller it does not provide (4.3, 13); `unsubscribe` of a subscription that
+  already ended succeeds (8.5); a host that re-reads events skips requests that are no longer pending (8.7);
+  which model providers are built in is implementation-defined (9); how a remote worker treats every answer
+  (11.6); a worker decodes UTF-8 itself (13).
+- Clarifications from the review of step 7: the `data.path` of a configuration's `validation_failed` starts at
+  `/config` (4.3); in mixed mode a run started over HTTP uses no extension of the pipe host, and an HTTP
+  operation cannot recover a run whose controller is the pipe host's (11.4); the remote-worker steps take no
+  query parameter (11.3); a `delta` or reply body shaped as a request fails with `unsupported_op` and has no
+  effect (11.6); `Retry-After` goes with a 204 `lease` answer only (11.6); a message or body nested exactly 128
+  levels deep is accepted, and a deeper one fails at step 7 with `invalid_message` and the `data.path` of the
+  value, the connection kept (11.7, 12 rule 8). New fixtures `http/lease/query-parameter.json` and
+  `http/reply/request-shaped.json`; `tools/validate.py` also checks that every Media Type Object of
+  `openapi.yaml` has only the fields OpenAPI 3.1 allows.
+
+#### Rust crates
+
+- `reins-protocol`: types for the HTTP binding and remote workers (`http` module: routes, path encoding and
+  decoding, query parameters, status mapping; announcements, leases and renewals; the new host bodies),
+  `ToolSpec::path_args` (reading a `ToolSpec` refuses a pointer that does not name a member, as the schema does)
+  and `ToolSpec::paths_in`.
+- `reins-runtime`: the HTTP endpoint of section 11 (`--http ADDR`, `--http-address-file`, the `http` settings):
+  loopback only, bearer-token principals whose tokens come from files or allowlisted variables, every host
+  operation sharing the pipe's code path, long polls and server-sent events, the limits of section 11.7,
+  graceful shutdown; remote workers that announce themselves and lease decides, tool calls and model calls,
+  with expiry, renewal, cancellation and deadlines, and no environment from the runtime. It can serve HTTP
+  alone or next to the pipe.
+- `reins-runtime`: the setting `http.limits.write_stall_ms` (positive, default 10000): a connection whose writes
+  take no bytes for that long is closed, so a client that stops reading cannot keep a connection (hardening H1).
+- `reins-protocol`: `codec::MAX_NESTING_DEPTH` (128), the nesting every message and body may have; the codec
+  checks it itself instead of relying on serde_json's recursion limit (127).
+
+#### Bindings
+
+- Go: `ConnectHTTP` (a `*Client` over HTTP with every host operation, event streams over server-sent events or
+  long polls, typed errors), and handlers served over HTTP as a remote worker through `HTTPOptions.Worker`;
+  `ToolSpec.PathArgs`. Go still has no worker SDK.
+- Python: `reins.aio.connect_http` and `reins.Client.connect_http`, `reins.worker.serve_http` (a remote worker
+  over leases), and `path_args` of `reins.ToolSpec` and `@reins.tool`.
+- TypeScript: `Client.connectHTTP`, `serveHTTP` of `reins/worker` (a remote worker over leases), and
+  `path_args` of `ToolSpec`.
+
+#### Conformance, examples, documents
+
+- Conformance over HTTP: the `http` column of [`conformance/MATRIX.md`](conformance/MATRIX.md); every runner
+  runs each scenario over its own transport and over HTTP, or records it as not applicable there with the
+  scenario's reason. New scenarios `http-auth`, `http-status-codes`, `http-subscribe-resume`,
+  `workers-remote-tools`, `resolve-modified-file` (an approval invalidated by a file changed meanwhile) and
+  `permissions-static-allows`, `-defers`, `-denies-writes`, `-grants` (the decisions of the host-policy
+  scenarios with static policies, which also run over HTTP): 50 scenarios.
+- [`examples/raw/`](examples/raw): a controller, tools and a model in Ruby, which has no binding, written from
+  the specification alone, over a pipe and as remote workers over HTTP, and a host in POSIX `sh` with `curl`
+  and `jq`; the exit test of weeks 9 to 12 (`cd examples && python3 -m pytest raw -q`).
+- [`docs/release-tests.md`](docs/release-tests.md): every release test of the plan mapped to the tests that
+  cover it in each package and transport, with the gaps and their reasons, and where the exit test of weeks 9
+  to 12 is proven. New tests for the holes it found: a host program and the runtime binary run without a
+  terminal, input or environment (Rust, Go, Python, TypeScript); a version mismatch over HTTP is a protocol
+  error with its data (Go, Python, TypeScript); a cancelled model stream stops on its pipe (`examples/raw`).
+- `bench/` and [`docs/benchmarks.md`](docs/benchmarks.md): the `reins-bench` binary (not published) and
+  scripts for the Go, Python and TypeScript bindings, measuring decision latency, time to first model output,
+  cancellation delay, memory per session, usage accounting and verified task success with deterministic
+  fixtures only; `bench/run.sh` runs them all.
 
 ### Changed
 
-<!-- Behaviour changes of existing packages made by step 7, one entry per package. -->
+- Licence: every package is licensed under the Apache License, Version 2.0 (SPDX `Apache-2.0`). The manifests
+  declared `MIT OR Apache-2.0` without any licence text; the text is now `LICENSE` at the root, with a copy in
+  every package directory, packed into each crate, the wheel and sdist, the npm package and the Go module.
+  `tests/licence.rs` checks the copies.
+- `reins-runtime`: the `id` of a leased `invoke` is the bare call ID (`call_<n>`, the `call` of the run's
+  events), as on a worker pipe, instead of `<run>/<call>`; two runs' leases may carry the same `id`, and the
+  lease tells them apart. The bindings key a leased request by its lease.
+- `reins-runtime`: the deltas of a model served by a worker, a remote worker or the host, in a call whose
+  `args` are a `ChatRequest`, are validated as `ChatDelta`s; one that is not is dropped and logged instead of
+  reaching the event log.
+- `reins-runtime`, `reins-core`: a tool with `path_args` (served by a worker, a remote worker or the host) has
+  the paths of each call read from its arguments, so `paths` rules match it, its approvals carry the paths and
+  are bound to their hashes, and a path outside the workspace fails with `validation_failed` before policy is
+  asked.
+- `reins-core`: `Tool::paths` defaults to `ToolSpec::paths_in` of the call's arguments.
+- The `not_applicable.http` reasons of the host-policy conformance scenarios name the static-policy scenarios
+  that cover the same decisions over HTTP.
+- `reins-runtime`: no HTTP answer is larger than a message (16 MiB): a larger one is replaced by 500 `internal`,
+  as the pipe does with a reply too large for a line (H2); a request whose `Lease` would be larger fails with
+  `internal` before it is queued instead of being leased (H3).
+- `reins-runtime`: a `finish` whose output is more than 15 MiB of JSON fails the run at the decision
+  (`controller_failed`, cause `internal`), so that the run's final event and its `result` still fit in a message.
+- `reins-runtime`, `reins-core`: the `data.path` of a refused configuration member (controller options, a worker
+  or MCP server entry, the allowlist) starts at `/config`.
+- `reins-runtime`: a message or body nested 128 levels deep is accepted; a deeper request fails with
+  `invalid_message` and the path of the value at step 7, and the connection stays open (on the pipe, a deeper
+  line without a readable `id` is still a fault). `reins-sqlite` reads stored JSON up to 160 levels deep.
+- `reins-runtime`: diagnostics are always one line: control and bidirectional characters in a name that a
+  peer chose (a remote worker's name, a lease) are escaped.
+- `reins-runtime`: `RuntimeOptions::with_http_listener` refuses a listener that is not on a loopback address, as
+  `--http` does.
+- Go, Python, TypeScript, Ruby (`examples/raw`): a lease is renewed at most every 100 ms whatever
+  `expires_in_ms` the runtime answers, and a renewal (in Go, Python and TypeScript) takes no longer than the
+  lease has left, at least a second, instead of the request timeout; a request refused with `too_many_requests`
+  and a `Retry-After` longer than the request timeout is not waited for: the refusal is the answer (Go,
+  Python, TypeScript).
+- Python `reins.worker.serve_http` and TypeScript `serveHTTP` remove `REINS_TOKEN` from the environment once
+  they have read their settings, so that the processes their handlers start do not inherit the token.
+- `npm run build` (and so `prepack`) of the TypeScript package removes `dist/` first, so the outputs of deleted
+  sources are never packed; the Python sdist leaves out `tests/` (`prune tests`); the `reins-bench` crate
+  package holds its sources only (`include`).
 
 ### Fixed
 
-<!-- Defects found and fixed by step 7, each with the test that shows it. -->
+- A leased `invoke` carried `<run>/<call>` instead of the call ID of the run's events, so a remote tool could
+  not match a call to its events (runtime defect D1, finding F6). Tests:
+  `runtime/tests/remote_workers.rs::a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart`,
+  Go `TestHTTPLeasesOfTwoRunsWithTheSameCallIDStayApart`, Python
+  `test_leases_of_two_runs_with_the_same_call_id_stay_apart`, TypeScript "the leases of two runs with the same
+  call ID stay apart".
+- A remote model's deltas were not checked against `ChatDelta` (finding F7). Test:
+  `the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_free`.
+- `reins_protocol::http::encode_path_segment` left a value made only of dots as it was, so a run ID `.` or `..`
+  became a dot segment that HTTP clients and intermediaries remove (client gap a). Tests:
+  `protocol/src/http.rs::tests::routes_decode_each_segment_once`, the fixture `http/cancel/dot-segment-run.json`
+  (checked by `tools/validate.py`) and `runtime/tests/http.rs::paths_queries_and_versions_are_examined_in_order`.
+- The HTTP clients of the Go, Python and TypeScript bindings answered `not_found` to `unsubscribe` of an event
+  stream that had already ended, where the runtime answers `{}` on a pipe (client gap b, now stated in protocol
+  section 8.5). They remember the last 4096 ended streams. Tests: Go `TestHTTPServedControllerToolAndModel`,
+  Python `test_served_controller_tool_and_model` (`tests/test_http.py`), TypeScript "a served controller, tool
+  and model" (`test/http.test.ts`).
+- `reins-tools`: a `manual_is_multiple_of` warning of Clippy 1.97 in `vdiff`.
+- `reins-runtime`: a client that stopped reading (pipelined requests whose answers it never read, an event
+  stream it never read) kept its connection for ever, so any client could take every connection (H1). Tests:
+  `runtime/tests/http_hardening.rs::a_client_that_stops_reading_does_not_keep_its_connection` (made
+  deterministic in the review: its writers never stop writing) and
+  `an_event_stream_nobody_reads_gives_its_connection_back`.
+- `reins-runtime`: a run's `result` or an `events` page could be larger than 16 MiB (H2), and a lease of a
+  request too large for a body was granted and answered 500 for ever (H3). Tests:
+  `http_hardening.rs::no_response_body_is_larger_than_the_largest_message`,
+  `lease_hardening.rs::a_request_too_large_for_a_lease_fails_and_is_never_leased`.
+- `reins-runtime`: in mixed mode (`--stdio` and `http`), a run started over HTTP could use the tools and models
+  the pipe host serves, and an HTTP `resume`, `resolve` or `signal` could recover a run whose controller is the
+  pipe host's. Tests: `runtime/tests/mixed_mode.rs`.
+- `reins-runtime`: a finish output that fit a reply but not the final event made the run's `result` `internal`
+  for ever, on both transports. Test: `runtime/tests/adversarial_host.rs::a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision`.
+- `reins-runtime`: the remote-worker steps ignored the query string; a `delta` or reply body shaped as a
+  request failed the leased request; a granted lease carried `Retry-After`; a body nested exactly 128 levels
+  deep was refused as `not_json`, and a pipe line 128 deep closed the connection; a remote worker's name could
+  forge a line of the log. Tests: `remote_workers.rs::remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_after`,
+  `remote_workers.rs::a_step_whose_body_is_a_request_has_no_effect`,
+  `http_hardening.rs::a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value`,
+  `adversarial_host.rs::a_message_nests_128_levels_and_a_deeper_request_fails_alone`,
+  `http_process.rs::a_peer_cannot_forge_a_line_of_the_log`, `http.rs::a_listener_that_is_not_on_loopback_is_refused`.
+- `reins-runtime`: the lease ID was drawn after the request was taken from its queue, so a failure to draw it
+  (the system's random source) would have left the request stuck in the leasing state; it is now drawn first.
+  No test: the failure cannot be induced.
+- `protocol/openapi.yaml`: the `text/event-stream` Media Type Object of `subscribe` had a `description`, which
+  OpenAPI 3.1 does not allow there.
+- Go: an `HTTPOptions.HTTPClient` of the caller's followed redirects and sent the token to another host; the
+  client now uses a copy whose `CheckRedirect` is replaced (G1). Requests use origin form (G2).
+- Go, Python, TypeScript: a token that the server echoed back appeared in errors and is now redacted (G3); an
+  event stream that skipped a sequence number (G4) or carried another run's event (G5) was accepted; event
+  stream data lines were not bounded (G6, G7). Python: a `Retry-After` or `retry:` of hundreds of digits
+  raised `OverflowError` (P1, P2), and `vars()` of the endpoint showed the token (P3). TypeScript: a refusal
+  whose body never ended was read for ever (T1), a huge `Retry-After` slept for ever (T2), and `util.inspect`
+  showed the token (T3). Tests: `http_faults_test.go`, `tests/test_http_faults.py`, `test/http-faults.test.ts`.
+- `examples/raw`: the Ruby worker and `host.sh` against a server that misbehaves (compressed, unbounded and
+  trickling answers, `Retry-After`, redirects, a token quoted back, handlers that never return, replies larger
+  than a message). Tests: `examples/raw/test_raw_http_faults.py`.
+- `bench/`: the Python, TypeScript and Go scripts left their HTTP runtime running after SIGTERM or SIGINT, and
+  `bench/run.sh` did not pass a signal on to the bench it waited for. Tests: `bench/test_bench.py`.
 
 ## [0.1.0] - not published yet
 

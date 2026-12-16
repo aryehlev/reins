@@ -17,9 +17,9 @@ import (
 
 // leaser serves controllers, tools and models over the remote-worker lease protocol (protocol
 // section 11.6). The handlers run in a client of their own (the served half), exactly as on a
-// pipe: the leased requests, and a cancel notification for a request whose lease ended, are
-// written to its input, and what it writes (deltas and replies) is posted to the lease of the
-// request it answers.
+// pipe: each leased request is handed to it under its lease ID, which is unique where request
+// IDs are not (call IDs are unique within a run only), a lease that ends unanswered cancels
+// it, and what it writes (deltas and replies) is posted to the lease with the request's own id.
 type leaser struct {
 	h      *httpConn
 	worker string
@@ -33,18 +33,25 @@ type leaser struct {
 	slots  chan struct{}
 	loop   chan struct{} // closed when the lease loop returned
 
-	feedMu sync.Mutex
 	mu     sync.Mutex
-	leases map[string]*heldLease // by request ID
-	tail   []byte                // an incomplete line the served half wrote
-	posts  sync.WaitGroup
+	leases map[string]*heldLease // by lease ID
+	// requests are the held leases by run and request ID: call IDs are unique within a run
+	// only, so two runs' requests can have the same id (section 11.6).
+	requests map[requestKey]*heldLease
+	tail     []byte // an incomplete line the served half wrote
+	posts    sync.WaitGroup
 }
 
-// heldLease is a lease this client holds.
+// requestKey names a leased request: its run and its id.
+type requestKey struct{ run, id string }
+
+// heldLease is a lease this client holds. The served half handles its request under the lease
+// ID, which is unique; what is posted to the lease carries the request's own id again.
 type heldLease struct {
 	l       *leaser
 	lease   string
 	request string
+	key     requestKey
 	ctx     context.Context
 	cancel  context.CancelFunc
 
@@ -72,13 +79,14 @@ func (h *httpConn) serve(ctx context.Context) error {
 	}
 	reader, writer := io.Pipe()
 	l := &leaser{
-		h:      h,
-		worker: opts.Worker,
-		path:   "/v1/workers/" + segment(opts.Worker),
-		feed:   writer,
-		slots:  make(chan struct{}, opts.Leases),
-		loop:   make(chan struct{}),
-		leases: map[string]*heldLease{},
+		h:        h,
+		worker:   opts.Worker,
+		path:     "/v1/workers/" + segment(opts.Worker),
+		feed:     writer,
+		slots:    make(chan struct{}, opts.Leases),
+		loop:     make(chan struct{}),
+		leases:   map[string]*heldLease{},
+		requests: map[requestKey]*heldLease{},
 	}
 	served, err := newClient(reader, leaseWriter{l}, Options{
 		Controllers: opts.Controllers, Tools: opts.Tools, Models: opts.Models,
@@ -239,20 +247,21 @@ func (l *leaser) leaseOne() (bool, error) {
 	if err := json.Unmarshal(body, &lease); err != nil {
 		return false, invalid(err)
 	}
-	var head struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(lease.Request, &head); err != nil || head.ID == "" {
-		return false, invalid(fmt.Errorf("the leased request has no id"))
+	message, parseErr := jsonx.ParseMessage(lease.Request)
+	id, _ := message["id"].(string)
+	run, _ := message["run"].(string)
+	if parseErr == nil && id == "" {
+		parseErr = fmt.Errorf("the leased request has no id")
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
 	held := &heldLease{
-		l: l, lease: lease.Lease, request: head.ID, ctx: ctx, cancel: cancel,
+		l: l, lease: lease.Lease, request: id, key: requestKey{run, id}, ctx: ctx, cancel: cancel,
 		wake: make(chan struct{}, 1), expires: time.Now().Add(time.Duration(lease.ExpiresInMS) * time.Millisecond),
 	}
 	l.mu.Lock()
-	previous := l.leases[head.ID]
-	l.leases[head.ID] = held
+	previous := l.requests[held.key]
+	l.leases[held.lease] = held
+	l.requests[held.key] = held
 	l.mu.Unlock()
 	if previous != nil {
 		// The request was leased again (its earlier lease expired here unnoticed): the earlier
@@ -262,19 +271,20 @@ func (l *leaser) leaseOne() (bool, error) {
 	l.posts.Add(2)
 	go held.post()
 	go held.renew(time.Duration(lease.ExpiresInMS) * time.Millisecond)
-	line := append(bytes.TrimSpace(append([]byte(nil), lease.Request...)), '\n')
-	if !l.write(line) {
-		held.end(false)
+	if parseErr != nil {
+		// The lease carries a request this client cannot read: it is answered with the error.
+		line, err := encodeLine(errorReplyMessage{V: ProtocolVersion, ID: held.lease, Error: invalid(parseErr)})
+		if err == nil {
+			l.route(bytes.TrimSuffix(line, []byte{'\n'}))
+		}
+		return true, nil
 	}
+	opValue, hasOp := message["op"]
+	op, _ := opValue.(string)
+	// Handled under the lease ID, so that two runs' requests with the same id stay apart; the
+	// handlers see the request's own id.
+	l.served.request(message, lease.Request, held.lease, op, hasOp)
 	return true, nil
-}
-
-// write writes a line to the served half's input.
-func (l *leaser) write(line []byte) bool {
-	l.feedMu.Lock()
-	defer l.feedMu.Unlock()
-	_, err := l.feed.Write(line)
-	return err == nil
 }
 
 // leaseWriter receives what the served half writes.
@@ -350,13 +360,15 @@ func (held *heldLease) end(answered bool) {
 	held.cancel()
 	l := held.l
 	l.mu.Lock()
-	if l.leases[held.request] == held {
-		delete(l.leases, held.request)
+	if l.leases[held.lease] == held {
+		delete(l.leases, held.lease)
+	}
+	if l.requests[held.key] == held {
+		delete(l.requests, held.key)
 	}
 	l.mu.Unlock()
 	if !answered && !replied {
-		cancel, _ := encodeLine(map[string]any{"v": ProtocolVersion, "op": "cancel", "id": held.request})
-		l.write(cancel)
+		l.served.cancelInbound(held.lease)
 	}
 	select {
 	case <-l.slots:
@@ -396,7 +408,16 @@ func (held *heldLease) send(message []byte) bool {
 	if isDelta {
 		step = "/delta"
 	}
-	request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + step, body: message}
+	body, err := withID(message, held.request)
+	if err != nil {
+		l.h.logf("reins: the %s of %s cannot be encoded: %v", step[1:], held.request, err)
+		if !isDelta {
+			held.end(false)
+			return true
+		}
+		return false
+	}
+	request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + step, body: body}
 	for {
 		answer, err := l.h.send(held.ctx, request)
 		if err == nil {
@@ -446,18 +467,38 @@ func (held *heldLease) send(message []byte) bool {
 	}
 }
 
+// minRenewWait is the shortest time between two renewals of a lease: a runtime that answers
+// with a tiny expires_in_ms does not make the worker renew in a tight loop.
+const minRenewWait = 100 * time.Millisecond
+
+// minRenewTimeout is the least time a renewal may take; beyond it, a renewal is bounded by the
+// lease's expiry rather than by RequestTimeout.
+const minRenewTimeout = time.Second
+
+// renewWait is when to renew a lease that expires in expiresIn: when half of its time is left,
+// but not sooner than minRenewWait.
+func renewWait(expiresIn time.Duration) time.Duration {
+	return max(expiresIn/2, minRenewWait)
+}
+
 // renew renews the lease when half of its time is left, until the lease is over. A renewal
-// that fails because the request was closed stops the handler.
+// that fails because the request was closed stops the handler; one that has no answer by the
+// time the lease expires (or within minRenewTimeout) is a transport failure.
 func (held *heldLease) renew(expiresIn time.Duration) {
 	l := held.l
 	defer l.posts.Done()
-	wait := expiresIn / 2
+	wait := renewWait(expiresIn)
 	for {
 		if sleepCtx(held.ctx, wait) != nil {
 			return
 		}
 		request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + "/renew", body: []byte("{}")}
-		answer, err := l.h.send(held.ctx, request)
+		held.mu.Lock()
+		bound := max(time.Until(held.expires), minRenewTimeout)
+		held.mu.Unlock()
+		ctx, cancel := context.WithTimeout(held.ctx, bound)
+		answer, err := l.h.send(ctx, request)
+		cancel()
 		if err == nil {
 			body, err := l.h.result("POST "+request.path, schema.Def("adapter.schema.json", "LeaseRenewal"), answer)
 			if err == nil {
@@ -469,7 +510,7 @@ func (held *heldLease) renew(expiresIn time.Duration) {
 					held.mu.Lock()
 					held.expires = time.Now().Add(expiresIn)
 					held.mu.Unlock()
-					wait = expiresIn / 2
+					wait = renewWait(expiresIn)
 					continue
 				}
 			}
@@ -525,4 +566,20 @@ func (l *leaser) stop(timeout time.Duration) error {
 	l.posts.Wait()
 	l.feed.Close()
 	return l.served.Close()
+}
+
+// withID is message with its id replaced by id: the served half answers under the lease ID, and
+// the runtime expects the id of the leased request (section 11.6). The other members are kept
+// as they are.
+func withID(message []byte, id string) ([]byte, error) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(message, &members); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(id)
+	if err != nil {
+		return nil, err
+	}
+	members["id"] = encoded
+	return encodeBody(members)
 }

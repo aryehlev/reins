@@ -131,7 +131,8 @@ def test_a_worker_line_by_line() -> None:
         assert worker.next()["error"]["code"] == "unsupported_capability"
         worker.send({"v": 1, "id": "run_1/0", "op": "decide", "run": "run_1", "controller": "nobody",
                      "input": None, "state": {}, "event": {"type": "start"}})
-        assert worker.next()["error"]["code"] == "not_found"
+        unknown = worker.next()["error"]
+        assert unknown["code"] == "not_found" and unknown["data"] == {"controller": "nobody"}, unknown
         # The script controller decides in the worker.
         worker.send({"v": 1, "id": "run_1/0", "run": "run_1", "input": {"task": "hey"}, "state": {}, "event": {"type": "start"}})
         decided = worker.next()

@@ -50,6 +50,7 @@ URL_ENV = "REINS_URL"
 #: The environment variable that names a file holding the token, when no token is given.
 TOKEN_FILE_ENV = "REINS_TOKEN_FILE"
 #: The environment variable that holds the token, when neither a token nor a token file is given.
+#: :func:`serve_http` removes it from the environment, so that the processes its handlers start do not get it.
 TOKEN_ENV = "REINS_TOKEN"
 #: The environment variable that names the remote worker, when no worker is given.
 WORKER_ENV = "REINS_WORKER"
@@ -189,6 +190,8 @@ def _http_settings(url: str | None, token: str | None, token_file: str | os.Path
                 token = handle.read().strip()
         else:
             token = os.environ.get(TOKEN_ENV)
+    # The handlers' child processes must not inherit the token: remove it whether or not it was used.
+    os.environ.pop(TOKEN_ENV, None)
     if not token:
         raise ValueError(f"serve_http needs a token: token=, token_file=, ${TOKEN_FILE_ENV} or ${TOKEN_ENV}")
     worker = worker or os.environ.get(WORKER_ENV)
@@ -223,7 +226,8 @@ async def serve_http_async(
     The endpoint, token and worker name come from the arguments, else from ``$REINS_URL``, the file named by
     ``token_file`` or ``$REINS_TOKEN_FILE`` (or ``$REINS_TOKEN``) and ``$REINS_WORKER``. The token's
     principal must be allowed to serve the worker (the runtime's ``http.principals.<p>.workers``); the token
-    is never logged. The worker is announced before anything is leased (``ready`` then gets the runtime's
+    is never logged, and ``$REINS_TOKEN`` is removed from the environment (whether it was used or not), so
+    that the processes the handlers start do not inherit it. The worker is announced before anything is leased (``ready`` then gets the runtime's
     answer); an announcement that fails raises. Afterwards a failing endpoint is retried, the announcement is
     repeated when the runtime asks for it (a restart), and at most ``leases`` requests are handled at once.
 

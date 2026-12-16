@@ -17,6 +17,7 @@ import {
   type ToolCall,
   allow,
   chatRequest,
+  deny,
   disposable,
   finish,
   hostPolicy,
@@ -223,6 +224,59 @@ describe("served handlers with the runtime", { skip }, () => {
     assert.deepEqual(result.output, { answer: true });
   });
 
+  test("path_args bind a served tool's paths", async (t) => {
+    // A served tool names the paths of a call with path_args (protocol 1.3): rules with paths
+    // match it, its approval requests carry the paths, and a path outside the workspace fails
+    // the call before policy is asked.
+    const wrote: string[] = [];
+    const edit = tool(
+      { name: "docs.edit", description: "Edit documents.", effects: ["net"], idempotent: true, path_args: ["/path", "/also"] },
+      (call) => {
+        wrote.push((call.args as { path: string }).path);
+        return { value: { ok: true } };
+      },
+    );
+    const controller = script(async (ctx) => {
+      await ctx.tool("docs.edit", { path: "docs/a.md", also: ["docs/b.md"] });
+      const codes: string[] = [];
+      for (const args of [{ path: "docs/c.md", also: ["src/main.ts"] }, { path: "docs/../../etc/passwd" }]) {
+        try {
+          await ctx.tool("docs.edit", args);
+          codes.push("ran");
+        } catch (error) {
+          codes.push(error instanceof ReinsError ? error.code : String(error));
+        }
+      }
+      return ctx.success({ codes });
+    });
+    const { client } = await connect(t, { controllers: { s: controller }, tools: [edit] });
+    const snapshot = await client.start(
+      {
+        task: { goal: "edit" },
+        config: {
+          controller: hosted("s"),
+          tools: ["docs.edit"],
+          policy: staticPolicy("deny", { tool: "docs.edit", paths: ["docs/**"], decision: "allow" }, { tool: "docs.edit", decision: "defer" }),
+          grants: ["net"],
+        },
+      },
+      step(),
+    );
+    const paths: unknown[] = [];
+    const subscription = await client.subscribe(snapshot.run, 0, step());
+    for await (const event of subscription) {
+      if (isEvent(event, "approval.requested")) {
+        paths.push(event.paths);
+        await client.resolve(snapshot.run, event.id, deny(), step());
+      }
+    }
+    const result = await client.wait(snapshot.run, step());
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    assert.deepEqual(result.output, { codes: ["denied", "validation_failed"] });
+    assert.deepEqual(paths, [["docs/c.md", "src/main.ts"]]);
+    assert.deepEqual(wrote, ["docs/a.md"]);
+  });
+
   test("a cancelled run cancels the tool call in flight", async (t) => {
     const started = deferred();
     const aborted = deferred<unknown>();
@@ -367,9 +421,11 @@ describe("served handlers that misbehave", () => {
       fake.send({ v: 1, op: "decide", id: `decide/${name}`, run: "run_1", controller: name, input: {}, state: {}, event: { type: "start" } });
     }
     for (const [name, [code, message]] of Object.entries(decides)) {
-      const error = (await replyTo(`decide/${name}`))["error"] as { code: string; message: string };
+      const error = (await replyTo(`decide/${name}`))["error"] as { code: string; message: string; data?: unknown };
       assert.equal(error?.code, code, `${name}: ${JSON.stringify(error)}`);
       assert.ok(error.message.includes(message), `${name}: ${error.message}`);
+      // A controller this host does not serve is named in data.controller (protocol section 13).
+      if (code === "not_found") assert.deepEqual(error.data, { controller: name });
     }
 
     // A handler that blocks until its deadline gets deadline_exceeded, sent at the deadline.

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   Client,
@@ -326,5 +328,65 @@ describe("the runtime process", () => {
     );
     assert.ok(Date.now() - started < 10_000);
     await assert.rejects(Client.connect({ runtime: "/nonexistent/reins-runtime" }), /nonexistent/);
+  });
+});
+
+// Release test "run without a terminal": a host program in a new session (no controlling
+// terminal), with standard input closed and an empty environment, runs a run whose tool call
+// needs an approval, answers it through the API, and prints only the structured result.
+const HEADLESS_HOST = `
+import { openSync, closeSync } from "node:fs";
+import { isatty } from "node:tty";
+
+const reins = await import(process.argv[2]);
+if ([0, 1, 2].some((fd) => isatty(fd))) throw new Error("a standard stream is a terminal");
+let tty;
+try {
+  tty = openSync("/dev/tty", "r");
+} catch {
+  tty = undefined;
+}
+if (tty !== undefined) {
+  closeSync(tty);
+  throw new Error("this process has a controlling terminal");
+}
+
+const note = reins.tool({ name: "note", description: "Record a note.", effects: [], idempotent: true }, (call) => ({ value: { noted: call.args.text } }));
+const controller = reins.script(async (ctx) => ctx.success(await ctx.tool("note", { text: "ship it" })));
+const client = await reins.Client.connect({ runtime: process.argv[3], controllers: { s: controller }, tools: [note], log: () => {} });
+try {
+  const snapshot = await client.start({
+    task: { goal: "note something" },
+    config: { controller: reins.hosted("s"), tools: ["note"], policy: reins.staticPolicy("deny", { tool: "note", decision: "defer" }) },
+  });
+  let asked = 0;
+  for await (const event of await client.subscribe(snapshot.run, 0)) {
+    if (reins.isEvent(event, "approval.requested")) {
+      asked += 1;
+      await client.resolve(snapshot.run, event.id, reins.allow({ reason: "approved by the host program" }));
+    }
+  }
+  const result = await client.wait(snapshot.run);
+  process.stdout.write(JSON.stringify({ status: result.status, output: result.output, asked }) + "\\n");
+} finally {
+  await client.close();
+}
+`;
+
+describe("headless hosts", { skip }, () => {
+  test("a host program runs without a terminal or input", async (t) => {
+    const dir = tempDir(t, "reins-headless-");
+    const host = join(dir, "host.mjs");
+    writeFileSync(host, HEADLESS_HOST);
+    const index = pathToFileURL(fileURLToPath(new URL("../src/index.ts", import.meta.url))).href;
+    const child = spawn(process.execPath, [host, index, needRuntime()], { detached: true, env: {}, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (text: string) => (stdout += text));
+    child.stderr.setEncoding("utf8").on("data", (text: string) => (stderr += text));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(code, 0, stderr);
+    assert.equal(stderr, "");
+    assert.deepEqual(JSON.parse(stdout), { status: "completed", output: { noted: "ship it" }, asked: 1 });
   });
 });

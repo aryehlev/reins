@@ -892,15 +892,15 @@ fn shut_down() -> ErrorObject {
 /// The error of `start` for a controller factory that refused `config.controller.options`:
 /// `validation_failed` (stage `config`) with the factory's message, the factory's whole error as
 /// `data.cause`, and, when the factory's error has a JSON pointer in `data.path` (into the
-/// options it was given), that pointer relative to the run configuration
-/// (`/controller/options/max_repairs` for `/max_repairs`), so that a host can point at the
+/// options it was given), that pointer relative to the params of `start`
+/// (`/config/controller/options/max_repairs` for `/max_repairs`), so that a host can point at the
 /// member.
 fn refused_options(controller: &Name, error: ErrorObject) -> ErrorObject {
     let path = error
         .data_member("path")
         .and_then(Value::as_str)
         .filter(|path| path.is_empty() || path.starts_with('/'))
-        .map(|path| format!("/controller/options{path}"));
+        .map(|path| format!("/config/controller/options{path}"));
     let mut refused = errors::validation_failed(
         "config",
         format!(

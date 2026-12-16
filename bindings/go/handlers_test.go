@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -182,7 +183,8 @@ func TestServedHandlersThatMisbehave(t *testing.T) {
 		}
 	}
 	decideOn(fake, "decide/unknown", "nobody")
-	if failure := replyError(t, fake, "decide/unknown"); failure["code"] != "not_found" {
+	if failure := replyError(t, fake, "decide/unknown"); failure["code"] != "not_found" ||
+		!reflect.DeepEqual(failure["data"], map[string]any{"controller": "nobody"}) {
 		t.Errorf("an unknown controller: %v", failure)
 	}
 

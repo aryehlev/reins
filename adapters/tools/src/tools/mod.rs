@@ -55,6 +55,7 @@ pub(crate) fn spec(
         effects,
         idempotent,
         isolation,
+        path_args: None,
     }
 }
 

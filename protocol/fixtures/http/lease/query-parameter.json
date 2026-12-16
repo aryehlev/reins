@@ -1,0 +1,29 @@
+{
+  "operation": "lease",
+  "description": "A remote-worker step takes no query parameters: wait_ms belongs in the body.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/lease?wait_ms=30000",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "\"wait_ms\" is not a query parameter of lease (allowed: none)",
+        "data": {
+          "path": "/wait_ms"
+        }
+      }
+    }
+  }
+}

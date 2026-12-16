@@ -60,7 +60,7 @@ type Server struct {
 	stderr bytes.Buffer
 }
 
-// NewToken returns a random token of 64 hexadecimal characters with a fixed prefix that marks
+// NewToken returns a random token of 56 hexadecimal characters with a fixed prefix that marks
 // it as a test value.
 func NewToken() string {
 	random := make([]byte, 28)

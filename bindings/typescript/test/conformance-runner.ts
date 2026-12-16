@@ -3,6 +3,12 @@
 // "runtime", Client.attach over in-process streams for transport "fake" (the other end plays the
 // scenario's transcript), and a plain child process for transport "raw". What the scenario's host
 // serves is served with the binding's own handler types, and every handler records what it saw.
+//
+// Over HTTP (runScenario(..., true)) the runtime serves its HTTP endpoint only, with the runner's
+// principals (test/http-runtime.ts); the host is a client of Client.connectHTTP that serves the
+// host's controllers, tools and models as the remote worker "conformance-host", steps that name
+// another principal go through clients of their own, and the scenario's remote_workers are
+// processes that serve over the endpoint (conformance/README.md, "Transports").
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -23,6 +29,8 @@ import {
   type PolicyDecision,
   type PolicyQuery,
   ClosedError,
+  type HttpClientOptions,
+  type Subscription,
   ReinsError,
   type Response,
   type RunConfig,
@@ -50,9 +58,17 @@ import {
   pointer,
   short,
 } from "./conformance-patterns.ts";
+import { HttpRuntime, type Principal, newToken } from "./http-runtime.ts";
 import { repoRoot } from "./paths.ts";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+/** The remote worker name the host announces over HTTP. */
+const HOST_WORKER = "conformance-host";
+/**
+ * The endpoint's principals other than the host, by the scenario's name for them ("unknown" has
+ * none: its token is in no settings).
+ */
+const PRINCIPALS: Readonly<Record<string, string>> = { restricted: "conformance-restricted", limited: "conformance-limited", unknown: "" };
 /** Bounds every host operation. */
 const CALL_TIMEOUT_MS = 30_000;
 const FINAL = new Set(["completed", "failed", "cancelled"]);
@@ -695,6 +711,129 @@ class RawConnection {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Over HTTP
+
+/**
+ * The events of a background subscription (a subscribe step with background), read as they arrive
+ * until a collect step takes them.
+ */
+class Collector {
+  readonly subscription: Subscription;
+  readonly durable: Json[] = [];
+  readonly ephemeral: Json[] = [];
+  ended = false;
+  error: unknown;
+  done = false;
+  private readonly stop = new AbortController();
+  private waiters: (() => void)[] = [];
+  private readonly reading: Promise<void>;
+
+  constructor(subscription: Subscription) {
+    this.subscription = subscription;
+    this.reading = this.read();
+  }
+
+  private wake(): void {
+    for (const wake of this.waiters.splice(0)) wake();
+  }
+
+  private async read(): Promise<void> {
+    try {
+      for (;;) {
+        const event = await this.subscription.next({ signal: this.stop.signal });
+        if (event === undefined) {
+          this.ended = this.subscription.ended;
+          if (!this.ended) this.error = this.subscription.error;
+          return;
+        }
+        (event.ephemeral === true ? this.ephemeral : this.durable).push(wire(event));
+        this.wake();
+      }
+    } catch (error) {
+      this.error = error;
+    } finally {
+      this.done = true;
+      this.wake();
+    }
+  }
+
+  /** Resolves when an event arrives or the subscription ends, or after ms. */
+  changed(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, Math.max(0, ms));
+      this.waiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
+  async close(): Promise<void> {
+    this.stop.abort();
+    await before(this.subscription.close().catch(() => undefined), 5000);
+    await before(this.reading, 5000);
+  }
+}
+
+/**
+ * A remote worker process of a scenario: it gets the endpoint in REINS_URL, a file with the token of
+ * the principal conformance-workers in REINS_TOKEN_FILE and its name in REINS_WORKER, and prints
+ * "ready" once announced.
+ */
+class RemoteWorker {
+  readonly name: string;
+  stderr = "";
+  private readonly child: ChildProcess;
+  private readonly exited: Promise<void>;
+
+  private constructor(name: string, child: ChildProcess) {
+    this.name = name;
+    this.child = child;
+    this.exited = new Promise((resolve) => child.once("exit", () => resolve()));
+    child.stderr!.on("data", (chunk: Buffer) => {
+      this.stderr = (this.stderr + chunk.toString("utf8")).slice(-8192);
+    });
+  }
+
+  static async start(name: string, spec: JsonMap, server: HttpRuntime): Promise<RemoteWorker> {
+    const tokenFile = join(server.options.dir, `worker-${name}.token`);
+    writeFileSync(tokenFile, `${server.tokens.get("conformance-workers")!}\n`, { mode: 0o600 });
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+    Object.assign(env, { REINS_URL: server.endpoint, REINS_TOKEN_FILE: tokenFile, REINS_WORKER: name });
+    for (const [key, value] of Object.entries(isObject(spec["env"]) ? spec["env"] : {})) env[key] = String(value);
+    const command = ((spec["command"] as Json[]) ?? []).map(String);
+    const child = spawn(command[0]!, command.slice(1), { env, stdio: ["ignore", "pipe", "pipe"] });
+    child.on("error", () => undefined);
+    const worker = new RemoteWorker(name, child);
+    const lines = new Lines(child.stdout!);
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const line = await lines.next(Math.max(0, deadline - Date.now()));
+      if (line === undefined) {
+        await worker.stop();
+        throw new Problem(`the remote worker ${name} did not print ready within 30 s: ${worker.stderr}`);
+      }
+      if (line === null) {
+        await before(worker.exited, 1000);
+        await worker.stop();
+        throw new Problem(`the remote worker ${name} ended its output without printing ready: ${worker.stderr}`);
+      }
+      if (line.toString("utf8").trim() === "ready") break;
+    }
+    // What it writes after ready is read and dropped, so that it never blocks on a full pipe.
+    child.stdout!.on("data", () => undefined);
+    return worker;
+  }
+
+  /** Kills the worker by its process ID. */
+  async stop(): Promise<void> {
+    if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
+    await before(this.exited, 5000);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The runner
 
 interface Outcome {
@@ -758,20 +897,86 @@ class Runner {
   private readonly tmp: string;
   private readonly args: string[];
   readonly host: Host;
+  // Over HTTP: the runtime serving the endpoint, the clients of the other principals, the
+  // background subscriptions and the remote worker processes.
+  private readonly http: boolean;
+  private readonly remote: JsonMap;
+  private server: HttpRuntime | undefined;
+  private readonly principals = new Map<string, Client>();
+  private readonly background = new Map<string, Collector>();
+  private readonly workers: RemoteWorker[] = [];
 
-  constructor(runtime: string, tmp: string, args: string[], host: Host) {
+  constructor(runtime: string, tmp: string, args: string[], host: Host, http = false, remote: JsonMap = {}) {
     this.runtime = runtime;
     this.tmp = tmp;
     this.args = args;
     this.host = host;
+    this.http = http;
+    this.remote = remote;
   }
 
   connect(): Promise<Client> {
+    if (this.http) return this.connectHTTP();
     return within(
       Client.connect({ runtime: this.runtime, args: this.args, cwd: this.tmp, stderr: () => undefined, ...this.host.options() }),
       CALL_TIMEOUT_MS,
       "connecting",
     );
+  }
+
+  private async connectHTTP(): Promise<Client> {
+    if (this.server === undefined) await this.startServer();
+    const server = this.server!;
+    const served = this.host.options();
+    if (served.policies !== undefined) {
+      throw new Problem("the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http");
+    }
+    const options: HttpClientOptions = { worker: HOST_WORKER };
+    if (served.capabilities !== undefined) options.capabilities = served.capabilities;
+    if (served.controllers !== undefined) options.controllers = served.controllers;
+    if (served.tools !== undefined) options.tools = served.tools;
+    if (served.models !== undefined) options.models = served.models;
+    return within(Client.connectHTTP(server.endpoint, server.tokens.get("conformance-host")!, options), CALL_TIMEOUT_MS, "connecting");
+  }
+
+  /** Starts the runtime with the runner's principals, then the scenario's remote workers. */
+  private async startServer(): Promise<void> {
+    const remote = Object.keys(this.remote).sort();
+    const principals: Principal[] = [
+      { name: "conformance-host", host: true, workers: [HOST_WORKER], actForOthers: true, processWorkers: true },
+      { name: "conformance-restricted", workers: ["conformance-nobody"] },
+      { name: "conformance-limited", host: true },
+    ];
+    if (remote.length > 0) principals.push({ name: "conformance-workers", workers: remote });
+    const server = new HttpRuntime({
+      runtime: this.runtime,
+      dir: join(this.tmp, ".http"),
+      principals,
+      // Short leases make a served handler learn of a cancellation within half a second.
+      http: { lease_ms: 1000, heartbeat_ms: 1000 },
+      args: this.args,
+      cwd: this.tmp,
+    });
+    this.server = server;
+    try {
+      await server.start();
+    } catch (error) {
+      throw new Problem(`starting the runtime: ${(error as Error).message}`);
+    }
+    for (const name of remote) this.workers.push(await RemoteWorker.start(name, this.remote[name] as JsonMap, server));
+  }
+
+  /** The client of another principal of the endpoint. */
+  private async principalClient(principal: string): Promise<Client> {
+    if (!this.http || this.server === undefined) throw new Problem(`the step names the principal ${JSON.stringify(principal)}, which exists only over HTTP`);
+    const known = this.principals.get(principal);
+    if (known !== undefined) return known;
+    if (!Object.hasOwn(PRINCIPALS, principal)) throw new Problem(`unknown principal ${JSON.stringify(principal)}`);
+    const name = PRINCIPALS[principal]!;
+    const token = name !== "" ? this.server.tokens.get(name)! : newToken();
+    const client = await Client.connectHTTP(this.server.endpoint, token);
+    this.principals.set(principal, client);
+    return client;
   }
 
   async startFake(transcript: JsonMap[]): Promise<Client> {
@@ -871,8 +1076,11 @@ class Runner {
         if (this.fake === undefined) throw new Problem("there is no fake runtime");
         await this.fake.wait(timeoutOf(step));
         return { none: true };
+      case "collect":
+        return this.collect(step);
     }
-    const client = this.needClient();
+    let client = this.needClient();
+    if (step["principal"] !== undefined) client = await this.principalClient(String(step["principal"]));
     switch (op) {
       case "hello": {
         const hello = wire(client.hello) as JsonMap;
@@ -889,6 +1097,7 @@ class Runner {
           }),
         );
       case "subscribe":
+        if (step["background"] !== undefined) return this.subscribeBackground(client, run, String(step["background"]), step);
         return this.subscribe(client, run, step);
       case "signal":
         return outcomeOf(client.signal(run, step["input"] ?? null));
@@ -988,6 +1197,45 @@ class Runner {
     return { value: { events: durable, ephemeral, ended } };
   }
 
+  private async subscribeBackground(client: Client, run: string, name: string, step: JsonMap): Promise<Outcome> {
+    if (this.background.has(name)) throw new Problem(`a background subscription ${JSON.stringify(name)} is open already`);
+    let subscription: Subscription;
+    try {
+      subscription = await within(client.subscribe(run, asInt(step["after"] ?? 0, "after")), CALL_TIMEOUT_MS, "subscribe");
+    } catch (error) {
+      const failure = protocolError(error);
+      if (failure !== undefined) return { failure: wire(failure) };
+      throw error;
+    }
+    this.background.set(name, new Collector(subscription));
+    return { value: {} };
+  }
+
+  /** The events a background subscription delivered: until count durable events, its end or its failure. */
+  private async collect(step: JsonMap): Promise<Outcome> {
+    const name = String(step["subscription"]);
+    const collector = this.background.get(name);
+    if (collector === undefined) throw new Problem(`no background subscription ${JSON.stringify(name)}`);
+    const count = step["count"] !== undefined ? asInt(step["count"], "count") : -1;
+    const timeout = timeoutOf(step);
+    const deadline = Date.now() + timeout;
+    while (!collector.done && (count < 0 || collector.durable.length < count)) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Problem(`the subscription ${name} delivered ${collector.durable.length} durable events and no end within ${timeout} ms`);
+      await collector.changed(left);
+    }
+    this.background.delete(name);
+    let ended = false;
+    if (collector.done) {
+      ended = collector.ended;
+      const failure = protocolError(collector.error);
+      if (!ended && failure !== undefined) return { failure: wire(failure) };
+    } else {
+      await collector.close();
+    }
+    return { value: { events: [...collector.durable], ephemeral: [...collector.ephemeral], ended } };
+  }
+
   private async resume(client: Client, run: string, step: JsonMap): Promise<Outcome> {
     const retry = step["retry_ms"] !== undefined ? asInt(step["retry_ms"], "retry_ms") : 0;
     const deadline = Date.now() + retry;
@@ -1047,6 +1295,10 @@ class Runner {
       this.raw = RawConnection.start(this.runtime, this.args, this.tmp);
       return;
     }
+    if (this.http) {
+      await this.restartHTTP(mode);
+      return;
+    }
     if (this.client === undefined) throw new Problem("there is no runtime to restart");
     const client = this.client;
     this.client = undefined;
@@ -1057,6 +1309,32 @@ class Runner {
     }
     try {
       this.client = await this.connect();
+    } catch (error) {
+      throw new Problem(`the new runtime: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * Stops the runtime (kill: SIGKILL; close: SIGTERM, which must end it with status 0) and starts it
+   * again on the same address, store and arguments. The clients stay: they reconnect, and the
+   * host's remote worker announces itself again.
+   */
+  private async restartHTTP(mode: string): Promise<void> {
+    const server = this.server;
+    if (server === undefined) throw new Problem("there is no runtime to restart");
+    if (mode === "kill") {
+      await server.kill();
+    } else {
+      let code: number | null;
+      try {
+        code = await server.stop();
+      } catch (error) {
+        throw new Problem(`stopping the runtime: ${(error as Error).message}`);
+      }
+      if (code !== 0) throw new Problem(`stopping the runtime: it exited with ${String(code)}: ${server.stderr().slice(-2000)}`);
+    }
+    try {
+      await server.restart();
     } catch (error) {
       throw new Problem(`the new runtime: ${(error as Error).message}`);
     }
@@ -1095,8 +1373,38 @@ class Runner {
     throw new Problem(`unknown raw step ${JSON.stringify(op)}`);
   }
 
+  private async finishHTTP(): Promise<string | undefined> {
+    let first: string | undefined;
+    for (const collector of this.background.values()) await collector.close();
+    this.background.clear();
+    for (const client of this.principals.values()) await client.close().catch(() => undefined);
+    this.principals.clear();
+    for (const worker of this.workers.splice(0)) await worker.stop();
+    if (this.client !== undefined) {
+      const client = this.client;
+      this.client = undefined;
+      try {
+        await client.close();
+      } catch (error) {
+        first = `closing the client: ${(error as Error).message}`;
+      }
+    }
+    if (this.server !== undefined) {
+      const server = this.server;
+      this.server = undefined;
+      try {
+        const code = await server.stop();
+        if (code !== 0) first ??= `stopping the runtime: it exited with ${String(code)}: ${server.stderr().slice(-2000)}`;
+      } catch (error) {
+        first ??= `stopping the runtime: ${(error as Error).message}`;
+      }
+    }
+    return first;
+  }
+
   /** Stops what the scenario started; the first problem in doing so. */
   async finish(): Promise<string | undefined> {
+    if (this.http) return this.finishHTTP();
     let first: string | undefined;
     this.fake?.closeOutput();
     if (this.client !== undefined) {
@@ -1122,8 +1430,8 @@ class Runner {
   }
 }
 
-/** Plays one scenario: undefined when it passed, otherwise why it failed. */
-export async function runScenario(source: JsonMap, runtime: string): Promise<string | undefined> {
+/** Plays one scenario, over HTTP when http: undefined when it passed, otherwise why it failed. */
+export async function runScenario(source: JsonMap, runtime: string, http = false): Promise<string | undefined> {
   const tmp = realpathSync(mkdtempSync(join(tmpdir(), "reins-conformance-")));
   try {
     let values: [string, string][];
@@ -1141,7 +1449,7 @@ export async function runScenario(source: JsonMap, runtime: string): Promise<str
     const runtimeSpec = isObject(doc["runtime"]) ? doc["runtime"] : {};
     const args = Array.isArray(runtimeSpec["args"]) ? (runtimeSpec["args"] as string[]) : [];
     const host = new Host(doc["host"]);
-    const runner = new Runner(runtime, tmp, args, host);
+    const runner = new Runner(runtime, tmp, args, host, http, isObject(doc["remote_workers"]) ? doc["remote_workers"] : {});
     let failure: string | undefined;
     try {
       await runner.play(doc);

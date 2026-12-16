@@ -14,8 +14,10 @@ the runtime process (`runtime/`), the Go binding (`bindings/go/`) and the migrat
 (`examples/port/`), which also rechecked every earlier entry (see "Step 5: `examples/port`" below).
 Step 6 is the Python and TypeScript bindings, workers in several languages, the MCP adapter
 (`adapters/mcp/`) and the conformance suite (`conformance/`); it rechecked the binding entries in two
-more languages (see "Step 6" below). None of the open entries blocks an exit test of the plan through
-week 8.
+more languages (see "Step 6" below). Step 7 is the HTTP binding and remote workers, the clients of the three
+bindings over HTTP, a controller and tools written in Ruby from the specification alone (`examples/raw/`), the
+release tests and the benchmarks (see "Step 7" below). None of the open entries blocks an exit test of the plan
+through week 12.
 
 ## Step 4: `reins-coding`
 
@@ -119,9 +121,9 @@ week 8.
 * **Who:** in-process controllers registered with `EngineBuilder::controller_factory`.
 * **Was:** the engine wrapped the factory's error into a new `validation_failed` (`data.stage`
   `config`) whose `data` held only `stage` and `reason`.
-* **Resolved:** the engine's error keeps the factory's JSON pointer, made relative to the run
-  configuration (`/max_repairs` becomes `data.path` `/controller/options/max_repairs`, and `""`
-  becomes `/controller/options`), and carries the factory's whole error as `data.cause`; a factory
+* **Resolved:** the engine's error keeps the factory's JSON pointer, made relative to the params
+  of `start` (`/max_repairs` becomes `data.path` `/config/controller/options/max_repairs`, and `""`
+  becomes `/config/controller/options`; protocol 1.3 states that base, section 4.3), and carries the factory's whole error as `data.cause`; a factory
   error without a pointer gives no `data.path` (`core/tests/extensions.rs`,
   `coding/tests/adversarial_options.rs`). `reins-coding` still names the option in its messages
   ("option /max_repairs: ..."), not as a workaround but so that a message reads on its own: many
@@ -181,7 +183,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   settings do not list (`models.allow_endpoints`), with an error a host can act on.
 * **Who:** `reins-runtime`, and any runtime that guards its own credentials.
 * **Workaround:** `start` fails with `denied`, `data.path` at the option (for example
-  `/models/coder/options/base_url`) and `data.reason` `endpoint_not_allowed`, without `data.source`: the closed
+  `/config/models/coder/options/base_url`) and `data.reason` `endpoint_not_allowed`, without `data.source`: the closed
   registry has no `permission_denied`, `denied` documents only the sources `policy`, `host`, `grants` and
   `previous`, and section 8.3 does not list `denied` among the errors of `start`.
   The same holds for the other refusals of the runtime's allowlists (R5): `data.reason` `key_env_not_allowed`
@@ -190,7 +192,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
 * **Proposed fix:** list `denied` among the errors of `start` with a new `data.source` value `settings` (additive
   in the specification and the error data table), or a dedicated code.
 
-### R2. Call IDs are unique per run, but a host connection serves many runs
+### R2. Call IDs are unique per run, but a host connection serves many runs (resolved in step 7)
 
 * **Needed:** an `invoke` `id` that is unique on a connection that carries the calls of several runs, and that a
   host can match with the `call` of events and evidence.
@@ -201,6 +203,9 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   correlates by the run prefix or by `effect`.
 * **Proposed fix:** state in section 7 that the `id` of an `invoke` on a connection that serves several runs is
   `<run>/<call>`, or have the engine issue call IDs that are unique per store.
+* **Resolved in step 7** (protocol revision 1.3): sections 7.3, 8.12 and 11.6 and `CallId` say that call IDs are
+  unique within a run only, that the host connection's `invoke` ids are not call IDs and are not parsed, and that
+  a leased `invoke` carries the bare call ID, the lease telling runs apart (see "Step 7" below, D1).
 
 ### R3. A tool cannot report `unknown_outcome` from `invoke` (partly resolved in step 5)
 
@@ -328,7 +333,7 @@ behaviour.
   `bindings/typescript/test/json.test.ts`. The invalid fixtures that copy the old digest are invalid for another
   reason and were left as they are.
 
-### G6. `unsubscribe` of a subscription that is over is not specified
+### G6. `unsubscribe` of a subscription that is over is not specified (resolved in step 7)
 
 * **Needed:** a defined answer to a second `unsubscribe` of the same subscription, and to an `unsubscribe` that
   races the subscription's `end`.
@@ -341,6 +346,8 @@ behaviour.
 * **Proposed fix:** state in section 8.5 that `unsubscribe` is idempotent (`{}` for a subscription the connection
   had, at least for a bounded number of recent ones) and that a host must not treat `not_found` for an old one as
   an error.
+* **Resolved in step 7** (protocol revision 1.3): section 8.5 says so, and the HTTP clients of the three bindings
+  answer `unsubscribe` of their ended event streams by the same rules (see "Step 7" below, client gap b).
 
 ### G7. Go cannot tell that a script waits on something other than its context
 
@@ -512,8 +519,9 @@ Each entry was checked against the code as it stands after step 5, and against w
   tool whose evidence the built-in gate reads (`parity`), reads events with `subscribe` instead of observing, and
   chooses between the runtime's `memory` and `sqlite:` stores.
 * **Proposed fix:** negotiated capabilities that let a host or a worker serve a context builder and an observer
-  (a verifier is already reachable as a tool plus `verify.require`); a store served over the wire is better left
-  to the HTTP transport of step 7, since every operation of the engine depends on it.
+  (a verifier is already reachable as a tool plus `verify.require`). A store served over the wire was left for
+  the HTTP transport of step 7, since every operation of the engine depends on it; step 7 did not add one (the
+  HTTP binding is for hosts and remote workers; the store stays a setting of the runtime process, G1).
 
 ## Step 6: Python and TypeScript bindings, workers, MCP and the conformance suite
 
@@ -692,3 +700,123 @@ The review of step 6 found more, fixed with a test each:
   ("the client MUST NOT write JSON-RPC responses"); it now ignores them and reports the first eight. `stop` waited
   for a start in progress, and defining the tools of a listing could run past `init_ms`; both are bounded now, and
   listings of more than 1024 tools or 16 MiB are refused (`tests/adversarial.rs`).
+
+## Step 7: HTTP binding, remote workers, raw integrations, release tests
+
+Found while building the HTTP endpoint and remote workers of `reins-runtime`, the HTTP clients and remote-worker
+transports of the Go, Python and TypeScript bindings, the conformance runs over HTTP, and, above all, a
+controller, tools and a model in Ruby, which has no binding, written from `protocol/` and the runtime README
+alone, with a host in POSIX `sh` and `curl` ([`examples/raw/`](../examples/raw)). That attempt is the exit test of
+weeks 9 to 12 ([`docs/release-tests.md`](release-tests.md#the-exit-test-of-weeks-912)); it found one runtime
+defect and nine places where the specification said too little, all resolved in protocol revision 1.3
+([`protocol/VERSIONING.md`](../protocol/VERSIONING.md)). The clients found two more.
+
+### Status of the earlier entries
+
+| Entry | Status | What step 7 showed |
+|---|---|---|
+| R2 | Resolved in step 7 (specified) | Sections 7.3, 8.12 and 11.6 and `CallId` now say that a call ID is unique within a run only, that the host connection's `invoke` ids are not call IDs (the host keys its state by `id` and finds the run in `run`), and that a leased `invoke` carries the bare call ID, as a worker pipe does: the lease, not the `id`, tells two runs apart. The runtime had sent `<run>/<call>` on leases too (D1 below). |
+| G2 | Open, confirmed over HTTP | A client over HTTP announces what it serves as a remote worker when it connects (`ConnectHTTP`, `connect_http`, `Client.connectHTTP` with a worker name); what it serves is fixed until it announces again. |
+| G6 | Resolved in step 7 | Section 8.5 now says that `unsubscribe` of a subscription that already ended succeeds with `{}`, for a bounded number of recent ones, and that a host treats `not_found` for one it saw end as success; over HTTP the client answers by the same rules (client gap b below). |
+| P1 | Open | Remote workers cannot read or create artifacts either; a host over HTTP can read one (`GET /v1/runs/{run}/artifacts/{ref}`). |
+| P8 | Open | Over HTTP a host serves even less: no policies (a remote worker cannot provide one, section 11.6), see H1. |
+| Entries 1, 2, G1, G3, G4, G7, G8, P2, P3, P5 to P7, S1 to S5 | Open, unchanged | Step 7 did not touch them. |
+
+### Resolved in step 7
+
+| Item | What was missing or wrong | What changed | Tested by |
+|---|---|---|---|
+| D1 (runtime defect), F6 | A leased `invoke` carried `<run>/<call>` while the run's events and bound evidence said `call_<n>`, and the runtime README claimed the pipe did the same. | The runtime leases an `invoke` with the bare call ID; the bindings route a leased request by its lease and hand their handlers the call ID. Sections 7.3, 8.12, 11.6, `CallId`. | `runtime/tests/remote_workers.rs::a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart`; `TestHTTPLeasesOfTwoRunsWithTheSameCallIDStayApart` (Go), `test_leases_of_two_runs_with_the_same_call_id_stay_apart` (Python), "the leases of two runs with the same call ID stay apart" (TypeScript) |
+| F1 | No offline model a specification-only implementer could configure; the replay format was defined only by Rust code. | Section 9: which providers are built in is implementation-defined, and a model worker is enough for a deterministic test. The replay file format is in the runtime README (`models.replay`). | `examples/raw/test_raw.py` (the Ruby model worker) |
+| F2 | A tool the runtime does not know could not say which paths a call touches, so `paths` rules never matched it and its approvals carried no `paths`. | New optional `ToolSpec.path_args` (section 5.2), JSON Pointers into the arguments; `ToolSpec::paths_in` in `reins-protocol`, the default of `Tool::paths` in `reins-core`; `PathArgs` / `path_args` in the bindings. A path that leaves the workspace fails with `validation_failed`. | `runtime/tests/remote_workers.rs::path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to`, `protocol/src/common.rs::path_args_name_the_paths_of_a_call`, `TestPathArgsBindAServedToolsPaths` (Go), `test_path_args_bind_a_served_tools_paths` (Python), "path_args bind a served tool's paths" (TypeScript), `examples/raw/test_raw.py`; fixtures `valid/common/ToolSpec/path-args.json` and five `invalid/common/ToolSpec/path-args-*` |
+| F3 | No code for a `decide` naming a controller the worker does not provide. | Section 13 and the `not_found` row of section 4.3: `not_found` with `data.controller`. | `handlers_test.go` (Go), `tests/test_worker.py` (Python), `test/served.test.ts` (TypeScript) |
+| F4 | Model adapters could not use `x_` codes, a tool worker's allowed error codes left out protocol errors, and there was no code for a missing grant or handle. | Sections 4.4, 7.6 (obligation 3: `tool_failed` with `data.missing`) and 13. | `examples/raw/test_raw.py` (the Ruby tool worker alone) |
+| F5 | The remote loop did not say what to do with 400, 401 or 404 to an announcement or lease, a 500 with `Retry-After`, or other answers to a reply. | Section 11.6, "Answers to a worker", and the remote loop of section 13. | the HTTP tests of the three bindings (an announcement refused with `not_permitted`, a 500 with `Retry-After`) |
+| F7 | A remote model's delta with an extra member reached the event log as a `model.delta`. | Section 7.4; the runtime validates the deltas of a model call whose `args` are a `ChatRequest` as `ChatDelta`s and drops and logs one that is not. | `runtime/tests/remote_workers.rs::the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_free` |
+| F8 | A worker gets no locale, so a language's default text encoding may not be UTF-8. | Section 13: read the pipe as bytes and decode UTF-8 yourself. | `examples/raw/ruby/wire.rb` |
+| F9 | A host that re-reads events from an earlier cursor met approval requests that were no longer pending. | Section 8.7: skip them, or answer and treat `already_resolved` and `request_not_pending` as done. | `examples/raw/test_raw.py` (`host.sh` run twice) |
+| Client gap a | `reins_protocol::http::encode_path_segment("..")` returned `..`, a dot segment that clients and intermediaries remove, so a run ID `..` reached another route. The bindings already encoded it. | Section 11.3: a path parameter made only of dots is percent-encoded completely; `encode_path_segment` does so, and `validate.py` checks it of the HTTP fixtures. | `protocol/src/http.rs::tests::routes_decode_each_segment_once`, fixture `http/cancel/dot-segment-run.json`, `runtime/tests/http.rs::paths_queries_and_versions_are_examined_in_order` |
+| Client gap b | Over HTTP `unsubscribe` is local to the client, and nothing said how it answers for a stream that already ended; the three clients answered `not_found`, where the runtime answers `{}` on a pipe (G6). | Section 8.5; the clients remember their last 4096 ended streams and answer `{}` for them. | `TestHTTPServedControllerToolAndModel` (Go), `test_served_controller_tool_and_model` (Python, `tests/test_http.py`), "a served controller, tool and model" (TypeScript, `test/http.test.ts`) |
+| Review 1 (runtime defect) | A runtime serving a pipe host and HTTP at once offered the pipe host's tools, models and policies to runs started over HTTP, and a resume over HTTP could recover a run whose controller the pipe host served. | The pipe host's extensions serve only runs a pipe operation starts or recovers; a run started over HTTP is marked in the store (`x-origin`) and is never served by the pipe host, whoever recovers it; when the mark cannot be stored the run is cancelled. Section 11.4. | `runtime/tests/mixed_mode.rs` (three tests) |
+| Review 2, 4, 8 | Remote-worker steps ignored query parameters; a `delta` or `reply` body that was a request (`op`) failed the leased request, where a pipe answers such a line and leaves the request pending; a `Lease` granted to a principal whose waits were full carried `Retry-After`. | Sections 11.3 and 11.6: no query on worker steps, a request-shaped body refused as on a pipe without effect (`unsupported_op` listed for `stream` and `reply` in `openapi.yaml`), `Retry-After` with a 204 only. Fixtures `http/lease/query-parameter.json`, `http/reply/request-shaped.json`. | `runtime/tests/remote_workers.rs::a_step_whose_body_is_a_request_has_no_effect`, `::remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_after`, `runtime/tests/http_fixtures.rs` |
+| Review 5, 12 | A message nested exactly 128 levels, which section 12 says is enough, was refused: over HTTP as `not_json`, on a pipe as a line that is not JSON, closing the connection. | `reins-protocol` reads 128 levels; a deeper message is a JSON text that fails step 7 with `invalid_message` and `data.path` at the first value nested too deeply (a connection fault only without a readable `id`), on both transports; the SQLite store keeps documents up to 160 levels. Sections 11.3, 11.7 and 12 (rule 8). | `protocol/src/codec.rs::tests::a_text_nests_128_levels_and_no_more`, `runtime/tests/adversarial_host.rs::a_message_nests_128_levels_and_a_deeper_request_fails_alone`, `runtime/tests/http_hardening.rs::a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value`, `adapters/sqlite/src/lib.rs::tests::the_depth_limit_is_the_one_the_store_reads` |
+| Review 9 | `data.path` of a `validation_failed` at stage `config` had three bases: `/controller/options/...` (core), `/workers/<name>` (process workers) and `/config/workers/<name>` (remote workers). | Every such path points into the params of `start` and starts with `/config`; section 4.3 says so. | `core/tests/extensions.rs::a_factory_that_refuses_its_options_points_at_the_member`, `coding/tests/adversarial_options.rs`, `runtime/tests/workers.rs::workers_that_cannot_be_started_refuse_start` |
+| Review 11 | A `finish` whose output filled a decide reply completed the run, but its `result` and final event, which carry the output inline, no longer fit in a message: `result` answered `internal` for ever. | The runtime refuses at the decision a `finish` output larger than 15 MiB of JSON (1 MiB short of a line): the run fails with `controller_failed`, `data.cause` `internal`, and its result can be read. What remains is H6. | `runtime/tests/adversarial_host.rs::a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision` |
+| Review 13 | The Python and TypeScript worker SDKs read a token from `REINS_TOKEN` and left it in the environment, so every process a handler started inherited it. | `serve_http` and `serveHTTP` remove `REINS_TOKEN` from the environment once they have read their settings, whether they used it or not (as `host.sh` does); `REINS_TOKEN_FILE` stays the better choice. | `bindings/python/tests/test_http.py::test_serve_http_takes_the_token_out_of_the_environment`, `bindings/typescript/test/http.test.ts::"serveHTTP takes the token out of the environment"` |
+| Clients, renewals and `Retry-After` | A renewal answered with a tiny `expires_in_ms` made a tight renew loop (hundreds a second) in every client; a renewal that got no answer was bounded by the request timeout (120 s) rather than by the lease, so the handler of an expired lease ran on; a `Retry-After` of up to 2^31 - 1 s on a refused request was waited for, bounded only by the caller's deadline. | The clients renew at most every 100 ms; a renewal takes no longer than the lease has left, at least a second; a refusal whose `Retry-After` is longer than the request timeout is returned at once instead of waited for (section 11.7 forbids sending the request sooner, so waiting or giving up are the only choices). A worker's lease loop still waits out a `Retry-After` until it is stopped. No change to the protocol. | `bindings/go/http_faults_test.go::TestHTTPFaultsRenewalsAreBounded`, `::TestHTTPFaultsStatusesRetryAfterAndTheToken`, `bindings/python/tests/test_http_faults.py::test_renewals_are_bounded`, `::test_statuses_retry_after_and_the_token`, `bindings/typescript/test/http-faults.test.ts::"renewals are bounded"`, `::"statuses, Retry-After and the token"`, `examples/raw/test_raw_http_faults.py::test_ruby_worker_renews_a_tiny_lease_at_most_ten_times_a_second` |
+
+### H1. Host-served policies are not available over HTTP
+
+* **Needed:** a policy of kind `host` for a run started over HTTP.
+* **Who:** hosts over HTTP that decide permissions in code.
+* **Workaround:** a remote worker provides controllers, tools and models only (section 11.6), so the runtime
+  refuses a policy of kind `host` over HTTP. A host uses a static policy whose `defer` rules it answers with
+  `resolve`; the conformance scenarios `permissions-static-*` check the same decisions as the host-policy
+  scenarios, over pipes and over HTTP.
+* **Proposed fix:** let a remote worker provide policies (`provides.policies` in the announcement) and lease policy
+  queries like the other requests, with the deadline rules of R4.
+
+### H2. Remote workers are not durable across a runtime restart
+
+* **Needed:** a remote worker that keeps its leases when the runtime restarts.
+* **Who:** remote workers and the runs that use them.
+* **Workaround:** announcements and leases live in the runtime process. After a restart every earlier lease is
+  unknown (`410`), and `lease` answers `409 conflict` with `data.reason` `hello_required` until the worker
+  announces again; the remote-worker loops of the bindings announce again by themselves (tested across a runtime
+  killed and restarted on its SQLite file in each binding's HTTP tests). The fate of a call to a tool that is not
+  idempotent is known after the restart from the mark stored before its lease was sent.
+* **Proposed fix:** store announcements with the runs that use them, so that a recovered run can be leased
+  before its worker announces again.
+
+### H3. Principals are not scoped to runs
+
+* **Needed:** a host principal that may act only on its own runs, and a worker principal that sees only some
+  runs' requests.
+* **Who:** deployments where several hosts or several teams share one runtime.
+* **Workaround:** a host principal has the authority of a pipe host over the whole store, and a worker principal
+  receives every request of every run that names its worker (sections 11.2 and 11.6). Separate runtimes and
+  stores keep tenants apart.
+* **Proposed fix:** an owner recorded with each run at `start` and checked by every host operation, and worker
+  names scoped per principal.
+
+### H4. A closed lease tells `cancelled` from `deadline_exceeded` by timing
+
+* **Needed:** a definite reason when a renewal or reply finds its lease closed.
+* **Who:** remote workers that report why they stopped.
+* **Workaround:** the runtime answers `409 cancelled` or `504 deadline_exceeded` with `data.lease`; a lease
+  closed within 250 ms of its request's deadline counts as closed by the deadline (`DEADLINE_MARGIN` in
+  `runtime/src/lease.rs`), since the engine drops a call at its deadline measured from just before the request
+  was queued. A worker treats both answers alike: it stops and sends nothing more.
+* **Proposed fix:** record the reason with the lease when it closes, and answer from the record.
+
+### H5. Go has no worker SDK
+
+* **Needed:** a Go program that serves only a worker, on a pipe or as a remote worker.
+* **Who:** worker authors in Go.
+* **Workaround:** a Go program serves handlers as a host (`Connect`, or `ConnectHTTP` with `HTTPOptions.Worker`
+  and no run); a Go process worker speaks the protocol itself (section 13). Python (`reins.worker.serve`,
+  `serve_http`) and TypeScript (`serve`, `serveHTTP`) have one.
+* **Proposed fix:** a `worker` package in the Go binding with the same surface as the other two.
+
+### H6. A result whose diffs and evidence fill a message cannot be returned
+
+* **Needed:** a `result` (and a final event) that can always be written, whatever a run accumulated.
+* **Who:** hosts of runs with very large outputs, many diffs or much evidence.
+* **Workaround:** the runtime refuses a `finish` output larger than 15 MiB of JSON at the decision, which leaves
+  1 MiB for the run's ID, diffs, evidence and usage. A run whose diffs and evidence fill that room still completes
+  with a `result` that is `internal` ("the reply cannot be written") on both transports. Large outputs belong in
+  artifacts, which are read in chunks (section 8.11); workers cannot create artifacts yet (P1).
+* **Proposed fix:** a result that refers to an artifact for what does not fit (an `output_ref`, as `value_ref`
+  does for tool values), checked by the engine when the run completes.
+
+### H7. A value near the nesting limit can make a derived message too deep
+
+* **Needed:** every message the runtime derives from an accepted one within the 128 levels of section 12.
+* **Who:** receivers that enforce the limit, such as `reins-protocol`'s codec in a Rust host.
+* **Workaround:** a free-form value (task input, a tool's value, an output) that nests nearly 128 levels in the
+  message that brought it can be wrapped deeper elsewhere: an `event` notification wraps an event, a `Lease`
+  wraps a request, an `events` page wraps events. A receiver that enforces 128 levels fails such a message at
+  step 7 (a notification is discarded, a reply fails its request). Section 12 says so; the Go, Python and
+  TypeScript bindings parse deeper values. Keep free-form values a few levels below the limit.
+* **Proposed fix:** a limit on the nesting of free-form values, a few levels below that of messages, checked
+  where they enter.

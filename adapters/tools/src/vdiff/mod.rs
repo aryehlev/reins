@@ -331,7 +331,7 @@ fn git_names(rest: &str) -> Option<String> {
         return (first == second).then(|| first.to_owned());
     }
     let length = rest.len();
-    if length < 7 || (length - 5) % 2 != 0 || !rest.starts_with("a/") {
+    if length < 7 || !(length - 5).is_multiple_of(2) || !rest.starts_with("a/") {
         return None;
     }
     let half = (length - 5) / 2;

@@ -51,15 +51,23 @@ impl Reply {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The body as JSON.
+    /// The body as JSON, read as a client of the protocol reads it: up to 128 levels deep, where
+    /// serde_json alone reads 127.
     pub fn json(&self) -> Value {
-        serde_json::from_slice(&self.body).unwrap_or_else(|error| {
-            panic!(
+        match reins_protocol::codec::parse_body(&self.body) {
+            Ok((body, None)) => Value::Object(body),
+            Ok((_, Some(defect))) => panic!(
+                "the body of a {} is not a message ({}): {:?}",
+                self.status,
+                defect.message,
+                String::from_utf8_lossy(&self.body)
+            ),
+            Err(error) => panic!(
                 "the body of a {} is not JSON ({error}): {:?}",
                 self.status,
                 String::from_utf8_lossy(&self.body)
-            )
-        })
+            ),
+        }
     }
 
     /// The error code of an error response.

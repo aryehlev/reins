@@ -1098,6 +1098,7 @@ func (c *Client) sendError(id string, failure *Error) {
 
 func (c *Client) decide(line []byte, id string) {
 	var request struct {
+		ID         string           `json:"id"`
 		Run        string           `json:"run"`
 		Controller string           `json:"controller"`
 		Input      json.RawMessage  `json:"input"`
@@ -1127,8 +1128,10 @@ func (c *Client) decide(line []byte, id string) {
 		})
 		return
 	}
+	// The handler sees the request's own id. A remote worker's served half answers under the
+	// lease (id), which is unique where request IDs need not be (section 11.6).
 	call := DecideCall{
-		ID: id, Run: request.Run, Controller: request.Controller, Input: request.Input,
+		ID: request.ID, Run: request.Run, Controller: request.Controller, Input: request.Input,
 		State: request.State, Event: request.Event, Signals: request.Signals, Budget: request.Budget,
 	}
 	c.serve(id, time.Time{}, CodeInternal, "the controller", func(ctx context.Context, _ func(any)) (any, error) {
@@ -1151,6 +1154,7 @@ func (c *Client) decide(line []byte, id string) {
 
 func (c *Client) invoke(line []byte, id string) {
 	var request struct {
+		ID         string          `json:"id"`
 		Capability string          `json:"capability"`
 		Run        string          `json:"run"`
 		Args       json.RawMessage `json:"args"`
@@ -1181,7 +1185,7 @@ func (c *Client) invoke(line []byte, id string) {
 			unsupported()
 			return
 		}
-		call := ToolCall{ID: id, Run: request.Run, Effect: request.Effect, Tool: name, Args: request.Args, Deadline: deadline}
+		call := ToolCall{ID: request.ID, Run: request.Run, Effect: request.Effect, Tool: name, Args: request.Args, Deadline: deadline}
 		if request.Handles != nil {
 			call.Workspace = request.Handles.Workspace
 		}
@@ -1217,7 +1221,7 @@ func (c *Client) invoke(line []byte, id string) {
 			}
 		}
 		call := ModelCall{
-			ID: id, Run: request.Run, Effect: request.Effect, Provider: name, Role: options.Role,
+			ID: request.ID, Run: request.Run, Effect: request.Effect, Provider: name, Role: options.Role,
 			Model: options.Model, Options: options.Options, Args: request.Args, Deadline: deadline,
 		}
 		c.serve(id, deadline, CodeModelFailed, "the model "+name, func(ctx context.Context, progress func(any)) (any, error) {

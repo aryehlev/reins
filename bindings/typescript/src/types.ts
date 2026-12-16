@@ -97,6 +97,13 @@ export interface ToolSpec {
   effects?: string[];
   idempotent?: boolean;
   isolation?: string;
+  /**
+   * JSON Pointers into the arguments, each to a string or an array of strings holding a
+   * workspace-relative path the call touches (protocol 1.3). With them, policy rules with
+   * `paths` match the tool's calls and its approval requests carry the paths; without them the
+   * runtime cannot tell which paths a call touches.
+   */
+  path_args?: string[];
 }
 
 /** Evidence a tool returns (section 5.3); the engine binds it to the call. */

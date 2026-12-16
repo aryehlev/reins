@@ -40,7 +40,10 @@ async fn an_endpoint_the_settings_do_not_list_refuses_start() {
         )
         .await;
     assert_eq!(error["code"], "denied", "{error}");
-    assert_eq!(error["data"]["path"], "/models/coder/options/base_url");
+    assert_eq!(
+        error["data"]["path"],
+        "/config/models/coder/options/base_url"
+    );
     assert_eq!(error["data"]["reason"], "endpoint_not_allowed");
     assert!(!error["message"].as_str().unwrap().contains("example"));
 
@@ -59,7 +62,7 @@ async fn an_endpoint_the_settings_do_not_list_refuses_start() {
     assert_eq!(error["code"], "denied", "{error}");
     assert_eq!(
         error["data"]["path"],
-        "/models/coder/fallback/0/options/base_url"
+        "/config/models/coder/fallback/0/options/base_url"
     );
 
     // A refused start leaves no run behind.

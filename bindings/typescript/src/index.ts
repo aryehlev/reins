@@ -1,7 +1,8 @@
 // Reins: the TypeScript binding of the Reins runtime.
 //
 // A host starts a reins-runtime process and drives runs over its standard input and output
-// (Client), serves controllers, tools, model providers and policies on that connection, writes
+// (Client), or connects to a runtime's HTTP endpoint (Client.connectHTTP), serves controllers,
+// tools, model providers and policies on that connection (policies on a pipe only), writes
 // controllers as scripts (script), and composes agents from the runtime's building blocks
 // (Agent, tools, coding). Workers, processes the runtime starts for a run, use "reins/worker".
 
@@ -25,6 +26,7 @@ export {
 } from "./script.ts";
 export { JsonNumber, type JsonObject, type JsonValue, type Tree, type TreeObject, jsonEqual, parseTree, stringify, toPlain, toTree } from "./json.ts";
 export { MAX_QUEUED_BYTES, MAX_QUEUED_EPHEMERAL, MAX_QUEUED_EVENTS, Subscription } from "./subscription.ts";
+export { type HttpClientOptions, type HttpTlsOptions, segment, statusOf } from "./http.ts";
 export {
   Agent,
   type AgentConfig,

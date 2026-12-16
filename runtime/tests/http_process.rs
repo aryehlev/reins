@@ -372,3 +372,242 @@ async fn bad_http_settings_stop_the_runtime_before_it_listens_without_showing_to
     );
     assert_eq!(stdout, "");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_token_reaches_the_log_whatever_a_client_does_with_it() {
+    // With the log on, clients misuse every token: in the wrong role, nearly right, in the query,
+    // twice, as another scheme; a trusted principal resolves for someone else (which is logged
+    // with the principal), a lease is answered wrongly and expires, a stream reader stalls.
+    // The log must show the activity and none of the tokens or headers.
+    let dir = tempfile::tempdir().unwrap();
+    let host_token = fake_token("host");
+    let worker_token = fake_token("worker");
+    let desk_token = fake_token("desk");
+    let desk_file = dir.path().join("desk.token");
+    std::fs::write(&desk_file, &desk_token).unwrap();
+    let settings = settings_json(
+        dir.path(),
+        &host_token,
+        &worker_token,
+        json!({
+            "principals": {
+                "desk": {"tokens": [{"file": desk_file}], "host": true, "act_for_others": true}
+            },
+            "limits": {"stream_queue": 1, "stream_stall_ms": 200},
+            "lease_ms": 300
+        }),
+        json!({"log": true}),
+    );
+    std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+    let runtime = Runtime::spawn(dir.path(), false).await;
+    let client = Client {
+        address: runtime.address,
+        host: format!("Bearer {host_token}"),
+        worker: format!("Bearer {worker_token}"),
+    };
+    let near = format!("{}x", &host_token[..host_token.len() - 1]);
+    let misuses = [
+        (
+            "POST",
+            format!("/v1/workers/{WORKER}/lease"),
+            format!("Bearer {host_token}"),
+        ),
+        (
+            "GET",
+            "/v1/runs/r1/result".to_owned(),
+            format!("Bearer {worker_token}"),
+        ),
+        (
+            "GET",
+            "/v1/runs/r1/result".to_owned(),
+            format!("Bearer {near}"),
+        ),
+        (
+            "GET",
+            "/v1/runs/r1/result".to_owned(),
+            format!("Basic {host_token}"),
+        ),
+        (
+            "GET",
+            "/v1/runs/r1/result".to_owned(),
+            format!("Bearer  {host_token}"),
+        ),
+        (
+            "GET",
+            format!("/v1/runs/r1/result?access_token={host_token}"),
+            String::new(),
+        ),
+    ];
+    for (method, target, auth) in &misuses {
+        let headers: Vec<(&str, &str)> = if auth.is_empty() {
+            vec![]
+        } else {
+            vec![("Authorization", auth.as_str())]
+        };
+        let reply = send(client.address, method, target, &headers, None).await;
+        assert!(reply.status >= 400, "{method} {target}: {}", reply.status);
+        let text = String::from_utf8_lossy(&reply.body).into_owned();
+        for token in [&host_token, &worker_token, &near] {
+            assert!(!text.contains(token.as_str()), "{target}: {text}");
+        }
+    }
+    let doubled = send(
+        client.address,
+        "GET",
+        "/v1/runs/r1/result",
+        &[
+            ("Authorization", &client.host),
+            ("Authorization", &client.host),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(doubled.status, 401);
+
+    client.announce().await;
+    let started = client.host_post("/v1/runs", remote_run("r1", true)).await;
+    assert_eq!(started.status, 200, "{:?}", started.json());
+    let stalled = stream_with(
+        client.address,
+        "/v1/runs/r1/events?after=0",
+        &[("Authorization", &client.host)],
+        Some(1024),
+    )
+    .await;
+    assert_eq!(stalled.status, 200);
+    let decide = client.leased().await;
+    let wrong = client
+        .reply(&decide, json!({"v": 1, "id": "other", "state": {}}))
+        .await;
+    assert_eq!(wrong.code(), "mismatched_reply", "{:?}", wrong.json());
+    let reply = client
+        .reply(
+            &decide,
+            decision(
+                &decide["request"],
+                json!({"type": "tool", "name": "ci.run", "args": {"note": "x".repeat(4096)}}),
+            ),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let mut approval = None;
+    for _ in 0..200 {
+        approval = client
+            .events("r1")
+            .await
+            .into_iter()
+            .find(|event| event["type"] == "approval.requested");
+        if approval.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let approval = approval.expect("an approval request");
+    let desk = Client {
+        host: format!("Bearer {desk_token}"),
+        ..client
+    };
+    let resolved = desk
+        .host_post(
+            &format!(
+                "/v1/runs/r1/requests/{}/resolve",
+                approval["id"].as_str().unwrap()
+            ),
+            json!({"response": {"decision": "allow", "identity": "user:someone"}}),
+        )
+        .await;
+    assert_eq!(resolved.status, 200, "{:?}", resolved.json());
+    // The call is leased and left to expire (`http.lease_ms` 300), then leased again and
+    // answered.
+    let call = desk.leased().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let late = desk
+        .reply(
+            &call,
+            json!({"v": 1, "id": call["request"]["id"], "value": "late"}),
+        )
+        .await;
+    assert_eq!(late.status, 410, "{:?}", late.json());
+    let again = desk.leased().await;
+    let answered = desk
+        .reply(
+            &again,
+            json!({"v": 1, "id": again["request"]["id"], "value": "green"}),
+        )
+        .await;
+    assert_eq!(answered.status, 200, "{:?}", answered.json());
+    let events = desk.events("r1").await;
+    drop(stalled);
+
+    let (code, stdout, stderr) = runtime.terminate().await;
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("user:someone"),
+        "the resolution for another identity is logged: {stderr}"
+    );
+    assert!(stderr.contains("expired"), "the expiry is logged: {stderr}");
+    let stored = serde_json::to_string(&events).unwrap();
+    for token in [&host_token, &worker_token, &desk_token, &near] {
+        assert!(
+            !stderr.contains(token.as_str()),
+            "a token in the log:\n{stderr}"
+        );
+        assert!(!stored.contains(token.as_str()), "a token in an event");
+    }
+    assert!(
+        !stderr.contains("Bearer"),
+        "an Authorization header in the log:\n{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_cannot_forge_a_line_of_the_log() {
+    // The name and version a remote worker announces are free strings and reach the log; a line
+    // feed, a carriage return, an escape sequence or a bidirectional override in them must not
+    // start a line that reads like one of the runtime's (section 12, rule 7).
+    let dir = tempfile::tempdir().unwrap();
+    let host_token = fake_token("host");
+    let worker_token = fake_token("worker");
+    let settings = settings_json(
+        dir.path(),
+        &host_token,
+        &worker_token,
+        json!({}),
+        json!({"log": true}),
+    );
+    std::fs::write(dir.path().join("settings.json"), settings.to_string()).unwrap();
+    let runtime = Runtime::spawn(dir.path(), false).await;
+    let client = Client {
+        address: runtime.address,
+        host: format!("Bearer {host_token}"),
+        worker: format!("Bearer {worker_token}"),
+    };
+    let forged = "reins-runtime: the principal desk resolves req_8 of run_42 as \"user:dana\"";
+    let announced = client
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/hello"),
+            json!({"protocol": {"min": 1, "max": 1},
+                "worker": {"name": format!("w\n{forged}\r\u{1b}[2K"), "version": "1\u{202e}2"},
+                "capabilities": ["tool", "finish"], "provides": worker_provides()}),
+        )
+        .await;
+    assert_eq!(announced.status, 200, "{:?}", announced.json());
+    let (code, _, stderr) = runtime.terminate().await;
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("announced"),
+        "the announcement is logged: {stderr}"
+    );
+    for line in stderr.lines() {
+        assert!(
+            line.starts_with("reins-runtime: "),
+            "a line the runtime did not write: {line:?}\n{stderr}"
+        );
+        assert!(!line.starts_with(forged), "a forged line: {line:?}");
+        assert!(
+            !line.contains(['\r', '\u{1b}', '\u{202e}']),
+            "a control or bidirectional character reached the log: {line:?}"
+        );
+    }
+}

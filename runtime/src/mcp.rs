@@ -160,7 +160,7 @@ impl McpRegistry {
                 continue;
             };
             let refuse = |reason: String| {
-                errors::validation_failed_at("config", &format!("/tools/{index}"), reason)
+                errors::validation_failed_at("config", &format!("/config/tools/{index}"), reason)
             };
             if !opened.servers.contains_key(server_name) {
                 let registered = &self.servers[server_name];

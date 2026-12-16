@@ -1,0 +1,461 @@
+# Release tests
+
+The plan's section 6 names the tests a release must pass:
+
+> Run without a terminal, presentation dependency or interactive input. Test hosts that authorize
+> automatically, defer a request and deny every write. Interrupt at each persistence boundary. Test duplicate
+> approvals, modified files, expired requests, unavailable isolation, unknown command outcomes and cancelled
+> model streams. Test malformed messages, mixed language implementations, Unicode, large outputs and version
+> mismatch. Publish the tested transport and capability matrix for each package.
+
+This page maps each of these release tests to the tests that cover it in each package, per transport where
+the transport matters. It also lists where coverage is missing, with the reason, and says where the exit
+test of weeks 9–12 is proven. The tested transport and capability matrix of the bindings is
+[`conformance/MATRIX.md`](../conformance/MATRIX.md). The four runners regenerate it, and
+`python3 conformance/tools/matrix.py --check` fails when it is out of date.
+
+Every test named here runs in the pre-release checklist of [releasing.md](releasing.md#3-pre-release-checklist),
+without a terminal, network access, API keys or interactive input. The only exceptions are the live tests named under
+[Gaps](#gaps).
+
+## How to read the tables
+
+* A test is written `file::name`, with the file relative to the repository root. For the TypeScript
+  binding, the name is the quoted string of its `test(...)`.
+* A **conformance row** is a scenario of [`conformance/scenarios/`](../conformance/scenarios). Four runners
+  play it, each through its own package:
+  * `rust`: the `reins-runtime` binary, driven by a `reins-protocol` host;
+  * `go`: the Go binding;
+  * `python`: the Python binding;
+  * `typescript`: the TypeScript binding.
+
+  Each runner plays the scenario twice: over the scenario's own transport (`pipes`, or `attach` for a fake
+  runtime) and over HTTP (protocol section 11). The transports are given after the name, for example
+  `resolve-expired` (pipes, http). The verdicts are in `conformance/MATRIX.md`.
+* "Transport" tells where a test runs:
+  * in-process (a library call);
+  * pipes (JSON Lines on standard input and output);
+  * http.
+* "(new)" marks a test added in step 7 to fill a hole this audit found.
+* `n/a` means the release test cannot apply to the package, and says why. A gap is coverage that could
+  apply but is missing; the [Gaps](#gaps) section lists every one.
+
+## Packages
+
+| Short name | Package |
+|---|---|
+| protocol | `protocol/`: schemas, fixtures, `protocol/tools/validate.py`, the `reins-protocol` crate |
+| core | `core/`: the `reins-core` engine |
+| models | `adapters/models/`: `reins-models` |
+| tools | `adapters/tools/`: `reins-tools` |
+| sqlite | `adapters/sqlite/`: `reins-sqlite` |
+| mcp | `adapters/mcp/`: `reins-mcp` |
+| coding | `coding/`: `reins-coding` |
+| runtime | `runtime/`: `reins-runtime`, the binary and its HTTP transport |
+| go | `bindings/go/` |
+| python | `bindings/python/`: `reins` and `reins.worker` |
+| typescript | `bindings/typescript/`: `reins` and `reins/worker` |
+| conformance | `conformance/`: played by all four runners |
+| harness_demo | `examples/harness_demo/`: the plan's working example, an in-memory prototype in Python |
+| port | `examples/port/`: a Go host, a Python parity worker and Rust output |
+| raw | `examples/raw/`: Ruby workers and a POSIX shell host, written from the specification alone |
+
+## Overview
+
+`✓` means covered, with the tests in the section of that release test. `n/a` means the release test does not
+apply, with the reason in the section. `part` means covered except for a limit named under
+[Gaps](#gaps).
+
+| Release test | protocol | core | models | tools | sqlite | mcp | coding | runtime | go | python | typescript | conformance | harness_demo | port | raw |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| [Run without a terminal](#run-without-a-terminal) | n/a | ✓ | ✓ | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | ✓ | ✓ | ✓ |
+| [Hosts that authorize automatically](#hosts-that-authorize-automatically) | ✓ | ✓ | n/a | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a |
+| [Hosts that defer](#hosts-that-defer) | ✓ | ✓ | n/a | ✓ | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [Hosts that deny every write](#hosts-that-deny-every-write) | n/a | ✓ | n/a | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [Interruption at each persistence boundary](#interruption-at-each-persistence-boundary) | n/a | ✓ | n/a | ✓ | ✓ | n/a | ✓ | part | part | part | part | part | n/a | part | n/a |
+| [Duplicate approvals](#duplicate-approvals) | ✓ | ✓ | n/a | n/a | ✓ | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a |
+| [Modified files](#modified-files) | ✓ | ✓ | n/a | ✓ | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [Expired requests](#expired-requests) | ✓ | ✓ | n/a | n/a | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | n/a |
+| [Unavailable isolation](#unavailable-isolation) | ✓ | ✓ | n/a | ✓ | n/a | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | n/a | n/a |
+| [Unknown command outcomes](#unknown-command-outcomes) | ✓ | ✓ | n/a | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | n/a | n/a |
+| [Cancelled model streams](#cancelled-model-streams) | n/a | ✓ | ✓ | n/a | n/a | n/a | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | ✓ | ✓ |
+| [Malformed messages](#malformed-messages) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [Mixed-language implementations](#mixed-language-implementations) | ✓ | n/a | n/a | n/a | n/a | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | ✓ | ✓ |
+| [Unicode](#unicode) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| [Large outputs](#large-outputs) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | ✓ | ✓ |
+| [Version mismatch](#version-mismatch) | ✓ | n/a | n/a | n/a | ✓ | ✓ | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | n/a | ✓ |
+
+## Run without a terminal
+
+The release test covers three things: no terminal, no presentation dependency and no interactive input.
+
+**Presentation dependencies.** The Rust crates depend on no terminal or presentation crate. Both checks below
+print nothing:
+
+```sh
+cargo tree --workspace -e normal --prefix none | sort -u \
+  | grep -iE '^(crossterm|termion|termcolor|console|indicatif|atty|is-terminal|anstream|colored|ratatui|dialoguer|rustyline|clap|env_logger) '
+```
+
+The Python package has `dependencies = []`. The TypeScript package has no `dependencies`. The Go module
+requires nothing.
+
+| Package | Tests | Transport |
+|---|---|---|
+| core | `core/tests/week1.rs::a_host_starts_a_task_and_receives_a_structured_result`: the week-1 exit test, with no interactive I/O | in-process |
+| models | `adapters/models/tests/anthropic.rs::missing_credentials_name_the_variable`, `adapters/models/tests/openai.rs::configuration_and_credential_errors`: a missing key is an error that names the variable, never a prompt | in-process |
+| tools | `adapters/tools/tests/exec.rs::runs_argv_and_reports_how_it_ended` and `::timeouts_kill_the_whole_process_group`: commands run with standard input from `/dev/null`, in their own process group | in-process |
+| mcp | `adapters/mcp/tests/client.rs::the_program_gets_its_arguments_verbatim_and_only_the_baseline_environment`: a server gets pipes and the baseline environment only | pipes |
+| coding | `coding/tests/exit.rs::the_loop_fixes_a_failing_test_after_one_repair`: the loop needs only its events and reads nothing else | in-process |
+| runtime | `runtime/tests/binary.rs::the_binary_needs_no_terminal_and_no_environment` (new). In a new session (`setsid`, no controlling terminal, `tty_nr` 0) and with an empty environment, the binary serves a host on its pipes and writes nothing else. Also `::the_binary_serves_one_host_on_standard_input_and_output` | pipes |
+| go | `bindings/go/headless_test.go::TestAHostProgramRunsWithoutATerminalOrInput` (new). A host program in a new session, with standard input at end of file and an environment holding only the runtime's path, answers an approval through the API and prints the structured result | pipes |
+| python | `bindings/python/tests/test_client.py::test_a_host_program_runs_without_a_terminal_or_input` (new): the same host program; `/dev/tty` cannot be opened. Workers: `bindings/python/tests/test_worker.py::test_a_worker_exits_at_end_of_input_once_its_threads_stop` | pipes |
+| typescript | `bindings/typescript/test/client.test.ts::"a host program runs without a terminal or input"` (new): the same host program. Workers: `bindings/typescript/test/worker.test.ts::"the worker process protects standard output and exits at the end of its input"` | pipes |
+| harness_demo | `examples/harness_demo/tests/test_example.py::test_the_example_runs_in_a_process_without_a_terminal`, `::test_nothing_is_read_from_a_terminal_and_nothing_is_printed` | in-process |
+| port | `examples/port/exit_test.go::TestResumeInAnotherProcess`: two host processes, with approvals answered by the program | pipes |
+| raw | `examples/raw/test_raw.py::test_http_run_with_remote_ruby_workers_and_host_sh`: `examples/raw/sh/host.sh` is a non-interactive shell script; `::test_host_sh_refuses_tokens_on_the_command_line_and_reports_transport_failures` | http |
+| protocol, sqlite | n/a: libraries with no process I/O | |
+| conformance | n/a: the scenarios start the runtime on pipes or HTTP; no scenario has a terminal to remove | |
+
+## Hosts that authorize automatically
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | Policy messages: `protocol/fixtures/valid/adapter/PolicyQuery/*` and `valid/adapter/PolicyDecision/*`, checked by `protocol/tests/fixtures.rs::every_valid_fixture_validates_deserializes_and_round_trips` | — |
+| core | `core/tests/permissions.rs::a_host_that_authorizes_automatically_runs_every_call_without_a_request` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_failing_test_is_fixed_in_a_disposable_workspace_and_verified` | in-process |
+| mcp | `runtime/tests/mcp_adversarial.rs::a_tool_of_undeclared_effects_runs_only_when_the_host_allows_it_explicitly`, `adapters/mcp/tests/engine.rs::configured_effects_are_what_policy_reasons_about` | pipes |
+| coding | `coding/tests/adversarial.rs::a_host_that_authorizes_everything_gets_a_verified_fix` | in-process |
+| runtime | `runtime/tests/served.rs::host_tools_and_policies_round_trip`; the `rust` runner's conformance rows below | pipes, http |
+| go | `bindings/go/run_test.go::TestAScriptControllerWithHostToolsModelsAndPolicy`; conformance rows | pipes, http |
+| python | `bindings/python/tests/test_run.py::test_a_script_controller_with_host_tools_models_and_policy`; conformance rows | pipes, http |
+| typescript | `bindings/typescript/test/served.test.ts::"a script controller with host tools, models and a policy"`; conformance rows | pipes, http |
+| conformance | `permissions-host-allows` (pipes; host policy). `permissions-static-allows` (pipes, http; new) | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_the_policy_lets_model_calls_through_and_defers_check_patch` | in-process |
+| port | `examples/port/harness/adversarial_test.go::TestApproveCrateEditsOnlyAllowsTheCrate`, `examples/port/harness/harness_test.go::TestPortsThePackage` | pipes |
+| models, sqlite | n/a: neither takes part in authorization | |
+| raw | n/a: the raw host defers writes and answers them (next row), so no call is authorized automatically | |
+
+## Hosts that defer
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/tests/plan_examples.rs::the_approval_event_is_a_valid_typed_event`, fixtures `valid/events/ApprovalRequested/*` | — |
+| core | `core/tests/permissions.rs::a_host_that_defers_writes_gets_a_bound_request_with_its_deadline`, `core/tests/approvals.rs::an_approval_is_resolved_by_a_new_engine_and_the_tool_runs_once` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_deferred_patch_is_bound_to_base_hashes_and_a_host_denial_changes_nothing` | in-process |
+| coding | `coding/tests/adversarial.rs::a_host_that_defers_then_denies_changes_nothing`, `coding/tests/exit.rs::an_approval_answered_after_a_restart_applies_the_patch_once` | in-process |
+| runtime | `runtime/tests/remote_workers.rs::path_args_give_a_remote_tool_the_paths_policy_and_approvals_are_bound_to`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted` | pipes, http |
+| go | `bindings/go/run_test.go::TestPathArgsBindAServedToolsPaths`, `bindings/go/headless_test.go::TestAHostProgramRunsWithoutATerminalOrInput`; conformance rows | pipes, http |
+| python | `bindings/python/tests/test_run.py::test_path_args_bind_a_served_tools_paths`; conformance rows | pipes, http |
+| typescript | `bindings/typescript/test/served.test.ts::"path_args bind a served tool's paths"`; conformance rows | pipes, http |
+| conformance | `permissions-host-defers` (pipes). `permissions-static-defers` (pipes, http; new; rules by effect class and path). `resolve-allow`, `resolve-deny`, `resolve-deny-reason`, `resolve-input-value` (pipes, http) | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_only_the_exact_path_of_the_rule_is_deferred`, `::test_the_pending_request_says_exactly_what_would_run` | in-process |
+| port | `examples/port/exit_test.go::TestResumeInAnotherProcess` | pipes |
+| raw | `examples/raw/test_raw.py::test_http_run_with_remote_ruby_workers_and_host_sh` and `::test_stdio_run_with_ruby_workers`: a `paths` rule defers `file.write` of `*.rb`; the approvals carry `["greet.rb"]` | pipes, http |
+| models, sqlite, mcp | n/a: they never ask a host. An MCP tool is deferred like any tool (core) | |
+
+## Hosts that deny every write
+
+| Package | Tests | Transport |
+|---|---|---|
+| core | `core/tests/permissions.rs::a_host_that_denies_every_write_leaves_the_workspace_untouched`, `core/tests/permissions.rs::grants_are_checked_before_the_host_is_asked`, `core/tests/approvals.rs::a_denied_call_never_runs_and_its_identical_repetition_is_denied_without_asking` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_denied_patch_changes_nothing` | in-process |
+| mcp | `adapters/mcp/tests/engine.rs::a_tool_without_configured_effects_needs_every_grant_and_an_explicit_policy` | in-process |
+| coding | `coding/tests/exit.rs::a_host_that_denies_every_patch_changes_nothing`, `coding/tests/adversarial.rs::a_policy_that_denies_every_write_blocks_the_loop_and_changes_nothing`, `coding/tests/review.rs::a_reviewer_allowed_to_write_is_still_stopped_by_the_grants` | in-process |
+| runtime | `runtime/tests/replay.rs::repair_denied`; conformance rows | pipes, http |
+| go, python, typescript | conformance rows; `TestPathArgsBindAServedToolsPaths` and its Python and TypeScript twins also deny | pipes, http |
+| conformance | `permissions-host-denies-writes` (pipes). `permissions-static-denies-writes` (pipes, http; new): reads run, a patch and a new file are denied, the repetition is denied as `previous`, and no file changes. `permissions-grants` (pipes), `permissions-static-grants` (pipes, http; new) | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_a_host_that_denies_everything_gets_a_typed_failure_and_nothing_ran`, `::test_a_denial_is_final_for_the_same_action_in_the_same_run` | in-process |
+| port | `examples/port/harness/harness_test.go::TestBlocksWhenThePatchIsDenied` | pipes |
+| protocol | n/a: a denial is an ordinary `PolicyDecision` (fixtures of the row above) | |
+| models, sqlite | n/a: neither takes part in authorization | |
+| raw | `examples/raw/test_raw.py::test_stdio_run_with_ruby_workers` (a run whose write the host denies fails `blocked` with the denial as its cause) and `::test_http_run_with_remote_ruby_workers_and_host_sh` (`host.sh deny`, the same over HTTP) | pipes, http |
+
+## Interruption at each persistence boundary
+
+The engine and the SQLite store are injected with a fault at **every** store write, as an error and as a
+crash, and recovery is checked after each one. The runtime, the bindings and the examples kill or close
+real processes at chosen points. See [Gaps](#gaps).
+
+| Package | Tests | Transport |
+|---|---|---|
+| core | `core/tests/crash_matrix.rs::a_fault_at_every_single_write_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `core/tests/recovery.rs::a_fresh_engine_finishes_the_run_after_a_fault_at_every_persistence_boundary`, `core/tests/races.rs::two_engines_resuming_a_waiting_run_at_once_still_apply_the_approval_once` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice`, `adapters/tools/tests/workspace.rs::workspaces_reopen_after_a_restart` | in-process |
+| sqlite | `adapters/sqlite/tests/crash_matrix.rs::a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `adapters/sqlite/tests/adversarial.rs::a_process_killed_while_committing_leaves_every_commit_whole_or_absent`, `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once` | in-process, processes |
+| coding | `coding/tests/crash.rs::a_failure_or_crash_at_any_write_gives_the_same_verified_fix` | in-process |
+| runtime | `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted`, `runtime/tests/lifecycle.rs::the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run`, `runtime/tests/remote_workers.rs::leases_do_not_survive_a_restart_of_the_runtime` | pipes, http |
+| go | `bindings/go/recovery_test.go::TestResumeAfterTheOwnerWasKilled`, `::TestResumeOnAnotherProcessAfterClose`, `bindings/go/http_test.go::TestHTTPSubscriptionResumesAcrossARestart`; conformance rows | pipes, http |
+| python | `bindings/python/tests/test_adversarial.py::test_the_runtime_killed_under_a_subscription_a_stream_and_the_sync_client`, `bindings/python/tests/test_http.py::test_a_subscription_resumes_across_a_restart`; conformance rows | pipes, http |
+| typescript | `bindings/typescript/test/process.test.ts::"another process resumes a run after its owner was killed"`, `::"another process resumes a run after a clean close"`, `bindings/typescript/test/http.test.ts::"a subscription resumes across a restart"`; conformance rows | pipes, http |
+| conformance | `recovery-kill-awaiting-approval`, `recovery-kill-during-tool`, `recovery-close-awaiting-input` (pipes, http), `http-subscribe-resume` (http) | pipes, http |
+| port | `examples/port/exit_test.go::TestResumeInAnotherProcess`, `examples/port/exit_kill_test.go::TestKillTheHostAtOtherPoints` | pipes |
+| protocol, models, mcp | n/a: they persist nothing (an MCP server is restarted, see `adapters/mcp/tests/adversarial.rs::the_tool_list_can_change_from_one_process_to_the_next`) | |
+| harness_demo | n/a: an in-memory prototype with no store | |
+| raw | n/a: the raw example uses the memory store; recovery is the runtime's (rows above) | |
+
+## Duplicate approvals
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/fixtures/valid/common/ErrorReply/*` and the `already_resolved` and `request_not_pending` rows of section 4.3, checked by `protocol/src/error.rs::registry_has_twenty_eight_codes_that_round_trip` | — |
+| core | `core/tests/approvals.rs::duplicate_and_stale_answers_while_the_run_is_live`, `core/tests/races.rs::while_another_engine_executes_the_run_a_repeated_resolve_is_a_duplicate_and_a_signal_a_conflict`, `::resolve_in_one_engine_racing_with_cancel_in_another` | in-process |
+| sqlite | `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once` | processes |
+| runtime | `runtime/tests/http.rs::resolve_records_the_principal_and_refuses_another_identity_unless_trusted`, `runtime/tests/adversarial_served.rs::a_tool_reply_sent_twice_is_mismatched_and_the_tool_counts_once`; conformance rows | pipes, http |
+| go, python, typescript | conformance rows | pipes, http |
+| conformance | `resolve-duplicate-stale` (pipes, http): the same response again gives `already_resolved`, a different one `request_not_pending`. `http-status-codes` (pipes, http) | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_a_duplicate_response_is_rejected_and_runs_nothing_twice`, `::test_a_stale_response_is_rejected_after_the_run_has_ended` | in-process |
+| port | `examples/port/exit_test.go::TestResumeInAnotherProcess`: a second resolve gets `already_resolved` | pipes |
+| models, tools, mcp, coding | n/a: they never resolve a request (the engine does; the coding loop only sees the outcome) | |
+| raw | n/a: `examples/raw/sh/host.sh` answers each request once; duplicates over HTTP are in `resolve-duplicate-stale` | |
+
+## Modified files
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/fixtures/valid/events/ApprovalInvalidated/*`, `protocol/src/common.rs::base_hashes_keep_null` | — |
+| core | `core/tests/approvals.rs::a_file_that_changed_before_the_allow_arrives_invalidates_the_approval`, `::a_file_that_changed_after_the_allow_stops_the_execution`, `core/tests/permissions.rs::a_file_changed_and_changed_back_keeps_the_approval`, `::an_approved_patch_is_bound_to_its_files_not_to_the_rest_of_the_workspace`, `::an_approval_without_base_hashes_is_bound_to_the_workspace_revision` | in-process |
+| tools | `adapters/tools/tests/exit.rs::an_approval_is_invalidated_when_the_file_changed_meanwhile`, `adapters/tools/tests/workspace.rs::changes_check_base_hashes_and_change_nothing_when_stale`, `adapters/tools/tests/tools.rs::write_checks_the_base_hash_and_reconciles` | in-process |
+| coding | `coding/tests/adversarial.rs::an_invalidated_approval_reaches_the_model_as_a_tool_error`, `::a_stale_revision_from_a_write_reaches_the_model_and_the_loop_recovers` | in-process |
+| runtime, go, python, typescript | conformance rows | pipes, http |
+| conformance | `resolve-modified-file` (pipes, http; new). Another run writes the file a pending patch is bound to. The late allow gets `request_not_pending` with `data.state` `invalidated`, `approval.invalidated` names the path, and the patch never runs | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_an_approval_is_void_when_the_files_it_was_bound_to_changed` | in-process |
+| port | `examples/port/harness/apply_test.go::TestApplyRefusesAStaleBase` | in-process |
+| models, sqlite, mcp | n/a: they hold no files | |
+| raw | `examples/raw/test_raw.py::test_tool_worker_on_its_pipe`: a write against a stale base hash gets `stale_revision` and changes nothing | pipes |
+
+## Expired requests
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/fixtures/valid/events/ApprovalExpired/*`, `valid/events/InputExpired/*`, `protocol/fixtures/valid/controller/DecideRequest/input-error-expired.json` | — |
+| core | `core/tests/approvals.rs::an_unanswered_approval_expires_at_its_deadline`, `::a_deadline_that_passed_while_no_engine_ran_is_applied_on_recovery`, `core/tests/permissions.rs::an_input_request_that_expires_while_no_engine_runs_expires_on_recovery`, `::a_host_policy_that_does_not_answer_denies_at_the_deadline` | in-process |
+| coding | `coding/tests/adversarial.rs::an_expired_approval_reaches_the_model_as_a_tool_error` | in-process |
+| runtime | `runtime/tests/served.rs::the_decide_deadline_closes_the_request_and_late_replies_change_nothing`, `runtime/tests/remote_workers.rs::an_expired_lease_goes_back_to_the_front_and_its_late_reply_changes_nothing`; conformance rows | pipes, http |
+| go, python, typescript | conformance rows | pipes, http |
+| conformance | `resolve-expired` (pipes, http): the deferred tool never runs, the controller receives `request_expired`, and a late resolve gets `request_not_pending` with `data.state` `expired` | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_host.py::test_an_unanswered_request_expires_and_the_tool_never_runs` | in-process |
+| models, tools, sqlite, mcp | n/a: requests and their deadlines belong to the engine | |
+| port, raw | n/a: their hosts answer at once; expiry is covered by the conformance row for every binding | |
+
+## Unavailable isolation
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/fixtures/invalid/common/ToolSpec/unknown-isolation.json`, `protocol/src/common.rs::workspace_kinds` | — |
+| core | `core/tests/permissions.rs::a_tool_that_needs_isolation_this_engine_lacks_never_runs`, `::an_approval_resolved_on_an_engine_without_the_isolation_does_not_run_the_tool` | in-process |
+| tools | `adapters/tools/tests/exec.rs::an_unavailable_sandbox_runs_nothing`, `adapters/tools/tests/workspace.rs::other_kinds_and_bad_specs_are_refused` | in-process |
+| runtime, go, python, typescript | conformance rows | pipes, http |
+| conformance | `permissions-isolation-unavailable` (pipes, http): `start` with a workspace kind the runtime lacks fails with `isolation_unavailable`, and nothing is created | pipes, http |
+| models, sqlite, mcp, coding | n/a: isolation is checked by the engine and the executor before their code runs | |
+| harness_demo | n/a: the prototype has no executor | |
+| port, raw | n/a: they use local and disposable workspaces, which are always available | |
+
+## Unknown command outcomes
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/fixtures/valid/events/ToolFailed/unknown-outcome.json` | — |
+| core | `core/tests/recovery.rs::an_effect_whose_outcome_cannot_be_determined_reaches_the_controller_as_unknown_outcome`, `::an_idempotent_tool_is_executed_again`, `::an_effect_that_happened_before_the_crash_is_reconciled_as_applied`, `core/tests/adversarial.rs::a_reconciliation_that_panics_leaves_the_outcome_unknown` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice` (reconciled, never repeated); `adapters/tools/tests/exec.rs::runs_argv_and_reports_how_it_ended` | in-process |
+| mcp | `adapters/mcp/tests/adversarial.rs::calls_in_flight_when_the_server_crashes_all_end`, `adapters/mcp/tests/client.rs::a_server_that_dies_during_a_call`, `runtime/tests/mcp_adversarial.rs::servers_that_crash_while_starting_or_in_a_call` | pipes |
+| coding | `coding/tests/loop.rs::every_kind_of_tool_error_becomes_an_error_result` | in-process |
+| runtime | `runtime/tests/remote_workers.rs::a_worker_that_crashes_mid_lease_gets_idempotent_calls_again_and_others_fail_unknown`, `runtime/tests/workers.rs::an_exited_worker_is_restarted_and_calls_that_may_be_repeated_are_sent_again`, `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over` | pipes, http |
+| go, python, typescript | conformance rows | pipes, http |
+| conformance | `recovery-kill-during-tool` (pipes, http): the idempotent call runs again; the other is never repeated and the controller receives `unknown_outcome` | pipes, http |
+| models, sqlite | n/a: a model call has no side effect to reconcile, and a store commit is whole or absent (sqlite row of the persistence test) | |
+| harness_demo, port, raw | n/a: none of them crash a host with a call in flight (port kills hosts, but its calls are idempotent or reconciled) | |
+
+## Cancelled model streams
+
+| Package | Tests | Transport |
+|---|---|---|
+| core | `core/tests/control.rs::cancel_during_a_model_stream_closes_the_call_and_discards_what_comes_later`, `core/tests/streams.rs::an_elapsed_budget_that_runs_out_mid_stream_closes_the_call` | in-process |
+| models | `adapters/models/tests/anthropic.rs::cancellation_mid_stream_closes_the_connection`, `::the_deadline_ends_a_hanging_stream`, `adapters/models/tests/openai.rs::cancellation_and_deadline` (local fake servers) | http (to a fake provider) |
+| runtime | `runtime/src/peer.rs::a_dropped_call_is_closed_and_its_late_reply_discarded`, `runtime/tests/remote_workers.rs::renewals_keep_a_lease_and_tell_the_worker_of_a_cancellation`, `runtime/tests/workers.rs::deadlines_cancel_malformed_output_and_deltas_on_a_worker_connection` | pipes, http |
+| go | `bindings/go/fake_test.go::TestDeltasStopWhenTheRequestIsCancelled`; conformance rows | attach, pipes, http |
+| python | `bindings/python/tests/test_fake.py::test_deltas_stop_when_the_request_is_cancelled`; conformance rows | attach, pipes, http |
+| typescript | `bindings/typescript/test/adversarial.test.ts::"killed under a subscription, a streamed model and a wait"`, `bindings/typescript/test/worker.test.ts::"cancel aborts the handler and nothing is sent; a deadline ends it with deadline_exceeded"`; conformance rows | pipes, http |
+| conformance | `cancel-model-call` (pipes, http): the call in flight receives a cancel notification, no further decide request is sent, and `run.cancelled` is the last event | pipes, http |
+| port | `examples/port/harness/worker_test.go::TestParityWorkerCancelAndDeadline` | pipes |
+| raw | `examples/raw/test_raw.py::test_a_cancelled_model_stream_stops_on_its_pipe` (new): a cancel in the middle of the Ruby model worker's stream stops its deltas, the call is never answered, and the worker serves the next call | pipes |
+| protocol | n/a: the `cancel` notification is a fixture like any other (Malformed and Unicode rows) | |
+| tools, sqlite, mcp | n/a: they stream no model output | |
+| coding | n/a: the loop is a controller and never holds a model stream; the engine cancels it (core row) | |
+| harness_demo | n/a: its scripted provider does not stream | |
+
+## Malformed messages
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/tests/fixtures.rs::every_invalid_fixture_is_rejected_by_the_validator`, `::decode_reports_invalid_fixtures_with_the_right_code`, `::unknown_members_are_refused`, `protocol/src/codec.rs::duplicate_members_are_found_at_any_depth`, `::the_disposition_follows_the_class`, `::a_text_nests_128_levels_and_no_more` (new); `python3 protocol/tools/validate.py` (393 invalid fixtures, 12 malformed lines) | — |
+| core | `core/src/wire.rs::invalid_messages_are_recorded`, `core/tests/adversarial.rs::arguments_that_fail_a_schema_too_costly_to_explain_are_refused_at_once`, `core/tests/control.rs::actions_and_members_beyond_the_negotiated_capabilities_are_rejected` | in-process |
+| models | `adapters/models/tests/anthropic.rs::malformed_streams_fail`, `adapters/models/tests/openai.rs::stream_endings`, `adapters/models/tests/sse.rs::an_event_cut_off_mid_line_is_dropped`, `adapters/models/src/sse.rs::byte_order_mark_and_invalid_utf8` | http (to a fake provider) |
+| tools | `adapters/tools/tests/exec.rs::malformed_commands_and_missing_programs`, `adapters/tools/tests/vdiff.rs::the_host_helper_refuses_what_it_cannot_verify` | in-process |
+| sqlite | `adapters/sqlite/tests/store.rs::an_unreadable_row_is_reported_not_trusted`, `adapters/sqlite/tests/adversarial.rs::truncated_files_are_refused_as_damaged`, `::overwritten_pages_never_pass_for_data` | in-process |
+| mcp | `adapters/mcp/tests/adversarial.rs::lines_too_long_too_deep_or_not_utf8_end_the_connection`, `::answers_with_wrong_or_repeated_ids_reach_no_other_call`, `adapters/mcp/src/jsonrpc.rs::what_is_not_json_rpc_is_a_fault` | pipes |
+| coding | `coding/tests/loop.rs::a_model_output_that_is_not_canonical_fails_validation`, `coding/tests/adversarial.rs::arguments_that_are_not_objects_fail_the_run_without_dispatching`, `coding/tests/adversarial_review.rs::every_way_to_break_the_submission_schema_is_corrected_then_fails` | in-process |
+| runtime | `runtime/tests/host.rs::malformed_requests_are_answered_in_the_order_of_section_2_7`, `runtime/tests/adversarial_host.rs::lines_that_are_not_messages_are_answered_ignored_or_close_the_connection`, `::a_string_with_an_unpaired_surrogate_fails_its_request_and_the_connection_stays`, `runtime/tests/http.rs::bodies_are_limited_typed_and_parsed`, `runtime/tests/remote_workers.rs::mismatched_and_malformed_steps_have_no_effect_and_a_rejected_reply_answers_the_lease`, `::a_step_whose_body_is_a_request_has_no_effect` (new), `::remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_after` (new), `runtime/tests/adversarial_host.rs::a_message_nests_128_levels_and_a_deeper_request_fails_alone` (new), `runtime/tests/http_hardening.rs::a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value` (new) | pipes, http |
+| go | `bindings/go/fake_test.go::TestHostSideValidationOfRuntimeRequests`, `bindings/go/handlers_test.go::TestServedHandlersThatMisbehave`, `bindings/go/http_test.go::TestHTTPAnswersOutsideTheProtocolAreTransportFailures`, `bindings/go/http_faults_test.go::TestHTTPFaultsBodiesThatBreakOrNeverEnd`, `::TestHTTPFaultsEventStreamsLoseAndRepeatNothing` (new); conformance rows | attach, http |
+| python | `bindings/python/tests/test_fake.py::test_host_side_validation_of_runtime_requests`, `bindings/python/tests/test_json.py::test_strict_parsing_rejects`, `bindings/python/tests/test_adversarial.py::test_a_worker_survives_malformed_input_and_keeps_text_exact`, `bindings/python/tests/test_http.py::test_answers_outside_the_protocol_are_transport_failures`, `bindings/python/tests/test_http_faults.py::test_bodies_that_break_or_never_end_are_transport_failures`, `::test_event_streams_lose_and_repeat_nothing` (new); conformance rows | attach, http |
+| typescript | `bindings/typescript/test/wire.test.ts::"tolerated and fatal lines"`, `bindings/typescript/test/adversarial.test.ts::"malformed lines are described and the worker goes on; text comes back exactly"`, `bindings/typescript/test/http.test.ts::"answers outside the protocol are transport failures"`, `bindings/typescript/test/http-faults.test.ts::"bodies that break or never end are transport failures"`, `::"event streams lose and repeat nothing"` (new); conformance rows | attach, http |
+| conformance | `malformed-requests`, `malformed-connection-faults` (raw: the runner writes the lines); `malformed-runtime-no-id`, `-not-json`, `-not-object`, `-oversized-line`, `-replies` (attach: a fake runtime sends them to the binding); `host-handler-errors` (pipes, http) | raw, attach, pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_wire_contract.py::test_no_malformed_line_of_the_protocol_fixtures_is_accepted`, `::test_other_lines_that_are_not_messages_are_refused` | in-process |
+| port | `examples/port/harness/worker_adversarial_test.go::TestParityWorkerOnTrickyCorpora`, `examples/port/harness/controller_internal_test.go::TestProposalRefusesUntrustedFiles` | pipes |
+| raw | `examples/raw/test_raw.py::test_validator_agrees_with_every_fixture`, `::test_tool_worker_on_its_pipe` (malformed and hostile messages to a Ruby worker); `examples/raw/test_raw_http_faults.py::test_ruby_worker_cuts_off_answers_that_break_or_never_end`, `::test_host_sh_refuses_pages_that_skip_or_repeat_events_and_waits_that_never_end` (new: a hostile HTTP server) | pipes, http |
+
+## Mixed-language implementations
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | Shared argument digests: `protocol/tests/fixtures.rs` with `core/tests/digests.rs::args_hash_matches_the_hashed_fixtures`, `bindings/go/internal/jsonx/jsonx_test.go::TestArgsHashOfTheHashedFixtures`, `bindings/python/tests/test_json.py::test_args_hash_of_the_hashed_fixtures`, `bindings/typescript/test/json.test.ts::"every *-hashed.json fixture"` | — |
+| mcp | `adapters/mcp/tests/client.rs::a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered`: a Python MCP server under the Rust client | pipes |
+| runtime | `runtime/tests/workers.rs::the_example_controller_workers_drive_runs_in_every_language`, `runtime/tests/remote_workers.rs::a_run_mixes_a_process_worker_of_a_pipe_host_and_a_remote_worker` | pipes, http |
+| go | `bindings/go/mixed_test.go::TestAGoHostControllerUsesAPythonToolWorker`, `bindings/go/script_journal_test.go::TestScriptJournalsAreSharedWithRust` | pipes |
+| python | `bindings/python/tests/test_mixed.py::test_a_python_controller_worker_uses_a_typescript_tool_worker_and_the_builtin_tools`, `bindings/python/tests/test_script_journal.py::test_the_typescript_script_runner_takes_part` | pipes |
+| typescript | `bindings/typescript/test/mixed.test.ts::"a TypeScript controller worker uses a Python tool worker and the built-in tools"`, `bindings/typescript/test/journal.test.ts::"the Python script runner takes part"` | pipes |
+| conformance | `workers-controller-worker`, `workers-tool-workers` (pipes, http), `workers-remote-tools` (http): Python and TypeScript workers under every runner | pipes, http |
+| port | `examples/port/exit_test.go::TestResumeInAnotherProcess`: a Go host, a Python parity worker and the Rust runtime | pipes |
+| raw | `examples/raw/test_raw.py::test_stdio_run_with_ruby_workers`, `::test_http_run_with_remote_ruby_workers_and_host_sh`: Ruby workers and a shell host, with no binding | pipes, http |
+| core, models, tools, sqlite, coding | n/a: single-language libraries; their interoperation is the runtime's | |
+| harness_demo | n/a: one Python process; it agrees with the Rust runtime through the recorded exchanges (`examples/harness_demo/tests/test_wire_contract.py::test_the_recorded_exchanges_are_what_the_runtime_sends_and_accepts`) | |
+
+## Unicode
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | Fixtures `valid/*/*/unicode*.json` (15 files), `protocol/src/codec.rs::an_unpaired_surrogate_fails_its_message_at_step_7_not_the_connection`, `protocol/tests/fixtures.rs::valid_messages_survive_the_line_codec` | — |
+| core | `core/src/engine/mod.rs::chunks_do_not_split_characters`, `core/src/hash.rs::canonical_form_sorts_members_and_escapes_minimally`, `core/tests/store_suite.rs::memory_store_conforms` (exact round trips of non-ASCII text) | in-process |
+| models | `adapters/models/tests/anthropic.rs::the_stream_decodes_the_same_however_it_is_split` (multi-byte text split at every byte), `adapters/models/tests/sse.rs::every_split_gives_the_same_events` | http (to a fake provider) |
+| tools | `adapters/tools/tests/workspace.rs::unicode_binary_and_large_files`, `adapters/tools/src/vdiff/mod.rs::bytes_that_are_not_utf8_survive_a_text_patch` | in-process |
+| sqlite | `adapters/sqlite/tests/store.rs::sqlite_store_conforms` (the same round trips) | in-process |
+| mcp | `adapters/mcp/src/content.rs::cut_keeps_whole_characters`, `adapters/mcp/tests/client.rs::content_blocks_become_the_value` | pipes |
+| coding | `coding/tests/adversarial.rs::unicode_survives_every_cut`, `::unicode_and_binary_files_flow_through_tool_results` | in-process |
+| runtime | `runtime/tests/adversarial_host.rs::a_string_with_an_unpaired_surrogate_fails_its_request_and_the_connection_stays`, `runtime/tests/adversarial_workers.rs::a_reply_with_an_unpaired_surrogate_fails_its_call_and_the_worker_stays`; conformance rows | pipes, http |
+| go | `bindings/go/artifacts_test.go::TestLogsThatAreNotUTF8AreReadAsTheirBytes`, `bindings/go/internal/jsonx/jsonx_test.go::TestCanonicalFormSortsMembersAndEscapesMinimally`, `bindings/go/http_faults_test.go::TestHTTPFaultsLeases` (new); conformance rows | pipes, http |
+| python | `bindings/python/tests/test_json.py::test_unpaired_surrogates_are_found_by_path`, `bindings/python/tests/test_script_journal.py::test_unicode_numbers_and_nesting`, `bindings/python/tests/test_http_faults.py::test_leases_under_slow_late_stuck_unicode_and_huge_handlers` (new); conformance rows | pipes, http |
+| typescript | `bindings/typescript/test/wire.test.ts::"unpaired surrogate escapes fail their own message"`, `bindings/typescript/test/journal.test.ts::"unicode, numbers and nesting"`, `bindings/typescript/test/http-faults.test.ts::"leases under slow, late, stuck, Unicode and huge handlers"` (new); conformance rows | pipes, http |
+| conformance | `payloads-unicode` (pipes, http) | pipes, http |
+| harness_demo | `examples/harness_demo/tests/test_wire_contract.py::test_what_is_sent_is_one_line_whatever_the_content` | in-process |
+| port | `examples/port/harness/worker_adversarial_test.go::TestLoneSurrogate`, `::TestParityWorkerOnTrickyCorpora` | pipes |
+| raw | `examples/raw/test_raw.py::test_tool_worker_on_its_pipe`: the Ruby tool worker writes non-ASCII text byte for byte (its digest and size are checked); `examples/raw/test_raw_http_faults.py::test_ruby_worker_leases_under_slow_late_trickling_stuck_unicode_and_huge_handlers` (new: Unicode arguments come back unchanged over HTTP) | pipes, http |
+
+## Large outputs
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | Fixtures `protocol/fixtures/valid/controller/DecideRequest/tool-value-large-output-by-reference.json`, `protocol/fixtures/valid/adapter/InvokeRequest/large-args-by-reference.json`, `protocol/fixtures/valid/host/ArtifactReply/middle-of-large-log.json` | — |
+| core | `core/tests/control.rs::values_larger_than_64_kib_travel_in_events_as_artifact_references` | in-process |
+| models | `adapters/models/tests/sse.rs::oversized_events_are_refused`, `adapters/models/src/sse.rs::the_limit_applies_to_lines_and_events` | http (to a fake provider) |
+| tools | `adapters/tools/tests/exec.rs::output_is_capped_with_a_marker`, `adapters/tools/tests/tools.rs::large_files_are_read_in_part` | in-process |
+| sqlite | `adapters/sqlite/tests/adversarial.rs::very_large_artifacts_round_trip_and_stay_content_addressed`, `::very_many_events_stay_ordered_and_pageable` | in-process |
+| mcp | `adapters/mcp/tests/client.rs::large_content_goes_behind_artifacts`, `adapters/mcp/tests/adversarial.rs::huge_errors_and_progress_are_cut` | pipes |
+| coding | `coding/tests/adversarial.rs::enormous_tool_outputs_errors_and_evidence_are_cut_and_marked`, `coding/tests/adversarial_context.rs::a_huge_repository_costs_bounded_reads_and_bytes` | in-process |
+| runtime | `runtime/tests/adversarial_host.rs::a_line_of_the_largest_size_is_served_and_a_longer_one_closes_the_connection`, `::a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision` (new), `runtime/tests/http.rs::bodies_are_limited_typed_and_parsed`, `runtime/tests/http_hardening.rs::no_response_body_is_larger_than_the_largest_message` (new), `runtime/tests/lease_hardening.rs::a_request_too_large_for_a_lease_fails_and_is_never_leased` (new); conformance rows | pipes, http |
+| go | `bindings/go/recovery_test.go::TestArtifactsOfLargeValues`, `bindings/go/subscriptions_test.go::TestASlowConsumerOfDurableEventsIsBounded`, `bindings/go/http_faults_test.go::TestHTTPFaultsOversizedEventStreams`, `::TestHTTPFaultsLeases` (new: event streams and replies beyond 16 MiB); conformance rows | pipes, http |
+| python | `bindings/python/tests/test_adversarial.py::test_large_events_are_bounded_by_bytes`, `bindings/python/tests/test_fake.py::test_a_line_longer_than_16_mib_is_a_connection_fault`, `bindings/python/tests/test_http_faults.py::test_oversized_event_streams_are_refused` (new); conformance rows | pipes, http |
+| typescript | `bindings/typescript/test/adversarial.test.ts::"large events are bounded by bytes, durable and ephemeral alike"`, `bindings/typescript/test/wire.test.ts::"a message too long to send fails its call, not the connection"`, `bindings/typescript/test/http-faults.test.ts::"oversized event streams are refused"` (new); conformance rows | pipes, http |
+| conformance | `payloads-large-output` (pipes, http): 1.1 MB of multi-byte text, carried by artifact reference and read back in chunks | pipes, http |
+| port | `examples/port/harness/adversarial_test.go::TestACorpusWithLargeOutputs`, `examples/port/harness/worker_adversarial_test.go::TestParityReportsStayBounded` | pipes |
+| raw | `examples/raw/test_raw.py::test_stdio_run_with_ruby_workers`: a file over the worker's limit fails with `x_file_too_large`; `examples/raw/test_raw_http_faults.py::test_ruby_worker_leases_under_slow_late_trickling_stuck_unicode_and_huge_handlers` (an 18 MiB reply becomes an `internal` error), `::test_host_sh_bounds_bodies_follows_no_redirect_and_never_shows_its_token` (64 MiB answers are cut off at 16 MiB) (new) | pipes, http |
+| harness_demo | n/a: fixed small responses | |
+
+## Version mismatch
+
+| Package | Tests | Transport |
+|---|---|---|
+| protocol | `protocol/src/capability.rs::version_selection`, `protocol/src/schema.rs::the_version_is_checked_before_the_schema`, fixtures `protocol/fixtures/invalid/config/RunConfig/version-2.json`, `protocol/fixtures/valid/common/ErrorReply/unsupported-version.json` | — |
+| sqlite | `adapters/sqlite/tests/store.rs::a_newer_schema_is_refused` (the store's own schema version) | in-process |
+| mcp | `adapters/mcp/tests/client.rs::every_legacy_revision_is_accepted_and_others_are_refused`, `::a_modern_server_without_this_revision_is_not_asked_for_initialize` | pipes |
+| runtime | `runtime/tests/host.rs::hello_negotiates_version_and_capabilities`, `runtime/tests/http.rs::paths_queries_and_versions_are_examined_in_order` (`/v2/...` answers `unsupported_version`) | pipes, http |
+| go | `bindings/go/fake_test.go::TestAHelloReplyOutsideTheOfferedVersionsIsRefused`; `bindings/go/http_test.go::TestHTTPAnswersOutsideTheProtocolAreTransportFailures` (extended: a 400 `unsupported_version` is a protocol error with its data); conformance rows | attach, http |
+| python | `bindings/python/tests/test_worker.py::test_a_worker_refuses_a_protocol_range_without_version_1`; `bindings/python/tests/test_http.py::test_answers_outside_the_protocol_are_transport_failures` (extended likewise); conformance rows | pipes, attach, http |
+| typescript | `bindings/typescript/test/worker.test.ts::"hello lists what the worker serves, with the capabilities its controllers handle"` (a range without version 1), `bindings/typescript/test/wire.test.ts::"tolerated and fatal lines"`; `bindings/typescript/test/http.test.ts::"answers outside the protocol are transport failures"` (extended likewise); conformance rows | pipes, attach, http |
+| conformance | `version-mismatch` (raw), `version-hello-out-of-range`, `version-hello-reply`, `version-binding-requests` (attach) | raw, attach |
+| harness_demo | `examples/harness_demo/tests/test_wire_contract.py::test_what_the_base_profile_excludes_is_rejected_with_the_code_of_the_specification` | in-process |
+| raw | `examples/raw/test_raw.py::test_tool_worker_on_its_pipe`: a message with another `v` gets `unsupported_version` | pipes |
+| core, models, tools, coding | n/a: they speak no versioned wire (`protocol` checks versions before they see a message) | |
+| port | n/a: it negotiates through the Go binding (go row) | |
+
+## Gaps
+
+These are the limits of the coverage above, and the reasons for them.
+
+1. **Platforms.** Everything ran on Linux (x86_64) only. macOS and Windows are not tested. These Linux
+   specifics apply:
+   * `PR_SET_PDEATHSIG` cleans up workers on Linux only;
+   * the runtime's no-terminal test reads `/proc` and uses `setsid(1)`, so it is Linux-only;
+   * the Go headless test needs `Setsid` (Linux and macOS).
+2. **Interruption at each persistence boundary, for processes** (the `part` cells). Faults are injected at
+   *every* store write for the engine (`core/tests/crash_matrix.rs`, with `MemoryStore`) and for SQLite
+   (`adapters/sqlite/tests/crash_matrix.rs`, through the same driver). The runtime binary, the bindings and
+   the examples kill or close real processes only at chosen points:
+   * awaiting approval;
+   * awaiting input;
+   * during a tool call;
+   * in the middle of a resume.
+
+   To kill a process at every write, the binary would need a fault-injection hook, which it does not have.
+   The writes between those points are the same store writes the crash matrices cover.
+3. **Host-served policies over HTTP.** A remote worker cannot provide a policy (protocol section 11.6), so
+   `permissions-host-*` and `permissions-grants` are not applicable over HTTP by design. Over HTTP, the
+   same three decisions and the grants check are proven with static policies by `permissions-static-allows`,
+   `-defers`, `-denies-writes` and `-grants`.
+4. **Fake-runtime and raw scenarios over HTTP.** `malformed-runtime-*`, `unknown-event-types` and
+   `version-hello-*` play a fake runtime over in-process pipes. `malformed-requests`,
+   `malformed-connection-faults` and `version-mismatch` write raw lines. None of them is played over HTTP.
+   Their HTTP counterparts are tests of each package instead:
+   * malformed and unexpected answers: `TestHTTPAnswersOutsideTheProtocolAreTransportFailures` and its
+     Python and TypeScript twins;
+   * `unsupported_version` over HTTP: the same tests;
+   * malformed requests to the runtime: `runtime/tests/http.rs::bodies_are_limited_typed_and_parsed` and
+     `::paths_queries_and_versions_are_examined_in_order`.
+5. **Live model providers.** Model streams are cancelled against local fake servers only. These live tests
+   are opt-in and were not run:
+   * `adapters/models/tests/anthropic.rs::live_smoke_test`;
+   * `adapters/models/tests/openai.rs::live_smoke_test`;
+   * `coding/tests/live.rs::a_live_model_fixes_the_failing_test`.
+
+   They need API keys and network access.
+6. **Go workers.** The Go binding has no worker SDK, so Go takes part in mixed-language runs as a host only:
+   * `bindings/go/mixed_test.go`;
+   * `examples/port`;
+   * the conformance `workers-*` rows.
+
+   Python and TypeScript are the worker languages, as are Ruby in `examples/raw` and Python in the port.
+
+## The exit test of weeks 9–12
+
+> A language with no official binding implements a controller and tool from the specification alone. All
+> bindings pass recovery and permission tests.
+
+**A language with no official binding.** This is proven by `examples/raw` (`cd examples && python3 -m
+pytest raw -q`). Ruby workers and a POSIX shell host (`curl`, `jq`) were written from
+[`protocol/README.md`](../protocol/README.md) alone. They run a controller, a tool and a model:
+* over pipes (`test_stdio_run_with_ruby_workers`);
+* as remote workers over HTTP, with `examples/raw/sh/host.sh` answering the approvals (`test_http_run_with_remote_ruby_workers_and_host_sh`).
+
+Every message they exchange is checked against the schemas. The questions this raised about the
+specification are resolved in [`examples/raw/README.md`](../examples/raw/README.md), in the table of
+findings F1–F9 and D1.
+
+**All bindings pass recovery and permission tests.** This is proven by the `recovery` and `permissions`
+rows of [`conformance/MATRIX.md`](../conformance/MATRIX.md). Every binding plays each row on pipes and on
+HTTP: the Go, Python and TypeScript bindings, with the `rust` runner for the runtime itself.
+
+* Recovery, every runner on pipes and HTTP:
+  * `recovery-close-awaiting-input`;
+  * `recovery-kill-awaiting-approval`;
+  * `recovery-kill-during-tool`.
+* Permissions, every runner on pipes and HTTP:
+  * `permissions-isolation-unavailable`;
+  * `permissions-static-allows`;
+  * `permissions-static-defers`;
+  * `permissions-static-denies-writes`;
+  * `permissions-static-grants`.
+* Permissions, every runner on pipes; over HTTP they are not applicable (gap 3):
+  * `permissions-grants`;
+  * `permissions-host-allows`;
+  * `permissions-host-defers`;
+  * `permissions-host-denies-writes`.
+
+`python3 conformance/tools/matrix.py --check` fails if a committed result is missing, stale or failed.

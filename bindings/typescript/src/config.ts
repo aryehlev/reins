@@ -119,17 +119,31 @@ export interface WorkerProvides {
 
 /**
  * A process the runtime starts and supervises for a run (section 9). No shell is involved; the
- * worker does not inherit the runtime's environment beyond a fixed baseline.
+ * worker does not inherit the runtime's environment beyond a fixed baseline. A remote worker
+ * (kind "remote", see remoteWorker) is no process: it connects to the runtime's HTTP endpoint and
+ * leases the run's requests (section 11.6).
  */
 export interface Worker {
-  /** The program and its arguments. */
-  command: string[];
+  /** The program and its arguments; absent for a remote worker. */
+  command?: string[];
+  /** "remote" for a remote worker; absent for a process. */
+  kind?: "remote";
   /** false means the runtime sends no hello; provides then says what it serves. */
   handshake?: boolean;
   /** Variables added to the worker's environment. */
   env?: Record<string, EnvValue>;
   /** Required without a handshake and forbidden with one. */
   provides?: WorkerProvides;
+}
+
+/**
+ * A remote worker (protocol section 11.6): a program that connects to the runtime's HTTP endpoint
+ * with the token of a principal allowed to serve this worker name, announces what it serves and
+ * leases the run's requests (serveHTTP of "reins/worker", Client.connectHTTP with worker). Name it
+ * in a run's workers; the runtime starts nothing.
+ */
+export function remoteWorker(): Worker {
+  return { kind: "remote" };
 }
 
 /** One rule of a static policy (section 10.4). */

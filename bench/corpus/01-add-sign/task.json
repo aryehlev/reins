@@ -1,0 +1,51 @@
+{
+  "goal": "Make add() in calc.py add its arguments; the tests in test_calc.py must pass.",
+  "max_repairs": 2,
+  "expect": "completed",
+  "note": "Fixed on the first attempt: read, patch, end.",
+  "outputs": [
+    {
+      "text": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01",
+          "name": "workspace.read",
+          "args": {
+            "path": "calc.py"
+          }
+        }
+      ],
+      "stop": "tool_calls",
+      "usage": {
+        "input_tokens": 900,
+        "output_tokens": 40
+      }
+    },
+    {
+      "text": "",
+      "tool_calls": [
+        {
+          "id": "toolu_02",
+          "name": "workspace.apply_patch",
+          "args": {
+            "patch": "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n"
+          }
+        }
+      ],
+      "stop": "tool_calls",
+      "usage": {
+        "input_tokens": 900,
+        "output_tokens": 40
+      }
+    },
+    {
+      "text": "add() now returns a + b.",
+      "tool_calls": [],
+      "stop": "end",
+      "usage": {
+        "input_tokens": 900,
+        "output_tokens": 60
+      }
+    }
+  ]
+}
