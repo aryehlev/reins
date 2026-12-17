@@ -227,6 +227,12 @@ definitions! {
     CONTROLLER_EVENT = Controller / "ControllerEvent",
     /// Action a controller proposes.
     ACTION = Controller / "Action",
+    /// The `state` of a script controller (section 6.8.2). Revision 1.4.
+    SCRIPT_STATE = Controller / "ScriptState",
+    /// One entry of a script journal (section 6.8.3). Revision 1.4.
+    JOURNAL_ENTRY = Controller / "JournalEntry",
+    /// The action a script controller's reply proposes (section 6.8.3). Revision 1.4.
+    JOURNAL_PENDING = Controller / "JournalPending",
 
     /// Handshake sent to a worker.
     WORKER_HELLO_REQUEST = Adapter / "WorkerHelloRequest",

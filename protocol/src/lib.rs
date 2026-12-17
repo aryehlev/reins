@@ -90,12 +90,14 @@ pub mod codec;
 pub mod common;
 pub mod config;
 pub mod controller;
+pub mod depth;
 pub mod envelope;
 pub mod error;
 pub mod events;
 pub mod host;
 pub mod http;
 pub mod ident;
+pub mod journal;
 pub mod model;
 pub mod schema;
 mod schema_cost;
@@ -108,7 +110,9 @@ pub use crate::adapter::{
     CancelNotification, InvokeDelta, InvokeReply, InvokeRequest, Lease, LeaseRenewal,
     LeasedRequest, WorkerAnnouncement, WorkerHelloReply, WorkerHelloRequest,
 };
-pub use crate::capability::{select_version, Capability, CapabilitySet, HostCapability};
+pub use crate::capability::{
+    select_version, Capability, CapabilitySet, HostCapability, WorkerCapability,
+};
 pub use crate::codec::{
     Disposition, Frame, LineBuffer, LineError, MessageClass, Receiver, Rejection, MAX_LINE_BYTES,
 };

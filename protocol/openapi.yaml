@@ -2,7 +2,7 @@
   "openapi": "3.1.1",
   "info": {
     "title": "Reins protocol, version 1: HTTP binding",
-    "version": "1.3",
+    "version": "1.4",
     "summary": "Host operations and remote-worker steps of the Reins protocol over HTTP.",
     "description": "The HTTP binding of protocol/README.md, section 11, which is normative and authoritative where this document says less. Bodies are the JSON Schemas in schema/, referred to by relative $ref. Every request carries `Authorization: Bearer <token>` (section 11.2). Every response carries `Cache-Control: no-store`; a response with a body is `application/json`, except the event stream of `subscribe`. A request that matches no operation answers 400 with `unsupported_op`, or `unsupported_version` for another version prefix (section 11.3). The status of every error code is `x-reins-status` (section 11.1); a client branches on `error.code`, not on the status. An empty `POST` body means `{}`."
   },
@@ -34,7 +34,7 @@
           "host"
         ],
         "summary": "Create a run (section 8.3).",
-        "description": "The body is the params of `start`. A configuration that names a controller or policy of kind `host` fails with `validation_failed` (`data.stage` `config`), because an HTTP host serves nothing (section 11.4). Worker entries of kind `remote` are allowed: the host capability `remote_workers` is in effect over HTTP. `denied` reports a configuration the runtime's settings do not allow.",
+        "description": "The body is the params of `start`. A configuration that names a controller or policy of kind `host` fails with `validation_failed` (`data.stage` `config`), because an HTTP host serves nothing (section 11.4). Worker entries of kind `remote` are allowed: the host capability `remote_workers` is in effect over HTTP. `denied` with `data.source` `settings` reports a configuration the runtime's settings do not allow: `data.reason` is `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed` or `remote_worker_not_allowed`, and `data.path` points into the body (README.md sections 4.3 and 8.3; revision 1.4).",
         "x-reins-operation": "start",
         "requestBody": {
           "required": true,

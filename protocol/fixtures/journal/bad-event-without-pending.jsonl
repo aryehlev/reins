@@ -1,0 +1,2 @@
+{"request":{"v":1,"op":"decide","id":"bad-no-pending/0","run":"bad-no-pending","input":{"steps":[{"do":"success","output":{"ok":true}}]},"state":{},"event":{"type":"start"}},"reply":{"v":1,"id":"bad-no-pending/0","state":{"journal":[]},"action":{"type":"finish","output":{"ok":true}}}}
+{"request":{"v":1,"op":"decide","id":"bad-no-pending/1","run":"bad-no-pending","input":{"steps":[{"do":"success","output":{"ok":true}}]},"state":{"journal":[]},"event":{"type":"model","name":"plan","value":"late"}},"error":{"code":"internal","data":{"reason":"unexpected_event"}}}

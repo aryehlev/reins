@@ -1,0 +1,20 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-go-workers",
+  "category": "workers",
+  "title": "A Go controller worker drives a run whose tools are a Go tool worker, a TypeScript tool worker and a built-in tool",
+  "description": "The run's controller is go-words, a reins.Script served by a controller worker written with the Go worker package (bindings/go/worker/internal/testworkers/controller). It reads a file with the built-in workspace.read, upper-cases it with text.upper from the TypeScript tool worker, counts the words of the result with text.words from the Go tool worker (bindings/go/worker/internal/testworkers/texttool), emits the custom event x_go.counted and finishes. The runner substitutes {gobin} (the Go test workers, built once), {repo} and {node}.",
+  "spec": ["9", "6.1", "6.4", "7.1", "7.2", "7.3"],
+  "capabilities": ["tool", "finish", "emit"],
+  "worker_packages": ["go", "typescript"],
+  "transport": "runtime",
+  "not_applicable": {"http": "process workers named in config.workers are exercised over pipes; workers-remote-go covers the HTTP worker"},
+  "files": {"src/notes.txt": "remember the milk\nand the bread\n"},
+  "steps": [
+    {"op": "start", "run": "go", "task": {"input": {"path": "notes.txt"}, "workspace": {"kind": "local", "root": "{tmp}/src", "grants": ["fs.read"]}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "goc", "name": "go-words"}, "tools": ["workspace.read", "text.upper", "text.words"], "grants": ["fs.read"], "policy": {"default": "allow"}, "workers": {"goc": {"command": ["{gobin}/controller"]}, "gotool": {"command": ["{gobin}/texttool"]}, "tsw": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/text-tool-worker.ts"]}}}},
+    {"op": "await", "run": "go", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"path": "notes.txt", "upper": "REMEMBER THE MILK\nAND THE BREAD\n", "words": 6, "served_by": ["typescript", "go"]}}}},
+    {"op": "await", "run": "go", "event": {"type": "custom", "name": "x_go.counted", "data": {"$exact": {"path": "notes.txt", "words": 6}}}},
+    {"op": "await", "run": "go", "event": {"type": "evidence.recorded", "evidence": {"name": "words", "passed": true, "summary": "6 words"}}}
+  ]
+}

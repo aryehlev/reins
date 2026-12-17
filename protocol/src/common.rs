@@ -747,7 +747,8 @@ pub struct DiffRef {
     /// Digest of the diff text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
-    /// The files the diff touches, when the runtime has listed them.
+    /// The files the diff touches. Absent when the runtime did not list them or the list exceeds
+    /// its limit (section 5.4); the diff artifact always lists the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<FileChange>>,
 }

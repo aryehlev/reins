@@ -210,7 +210,7 @@ impl Objects {
             if let Some(parent) = parent {
                 fsutil::create_dirs(parent)?;
             }
-            fs::rename(&temp, &final_path)?;
+            fsutil::rename_retrying(&temp, &final_path)?;
             if let Some(parent) = parent {
                 fsutil::sync_dir(parent)?;
             }

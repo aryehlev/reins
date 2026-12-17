@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use tokio::sync::MutexGuard;
 
 use super::{binding_broken, handle, ActiveRun, Cell, Inner};
-use crate::call::{CancelToken, DeltaSink};
+use crate::call::{CancelToken, DeltaSink, StopReason};
 use crate::context::ContextRequest;
 use crate::controller::Decision;
 use crate::error::{errors, WithDataObject};
@@ -178,18 +178,30 @@ impl Inner {
         }
     }
 
+    /// Race a call against its deadline and the cancellation of its run. `token` is the call's
+    /// own token, a child of the run's: when the deadline passes it is cancelled with
+    /// [`StopReason::DeadlineExceeded`] *before* the call's future is dropped, so that whoever
+    /// reports the stop (a lease registry, a `cancel` on a pipe) reads the reason from the token
+    /// instead of guessing it from timing. A cancelled run gives the token the reason
+    /// [`StopReason::Cancelled`] through its parent.
     async fn race<T>(
         &self,
         future: impl Future<Output = T>,
         deadline_ms: u64,
-        cancel: &CancelToken,
+        token: &CancelToken,
     ) -> Raced<T> {
-        tokio::select! {
+        let mut future = std::pin::pin!(future);
+        let outcome = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Raced::Cancelled,
-            value = future => Raced::Done(value),
+            _ = token.cancelled() => Raced::Cancelled,
+            value = &mut future => Raced::Done(value),
             _ = self.clock.sleep_until(deadline_ms) => Raced::Deadline,
+        };
+        if let Raced::Deadline = outcome {
+            token.cancel_because(StopReason::DeadlineExceeded);
         }
+        // `future` is dropped here, after the reason is set.
+        outcome
     }
 
     /// `isolation_unavailable` when this engine cannot provide the isolation the tool requires.
@@ -380,7 +392,13 @@ impl Inner {
         let deadline = self.deadline(&cell, cell.record.decide_ms());
         drop(cell);
 
-        let request = call.to_request();
+        // The remaining wait travels with the request when the run negotiated `deadline`
+        // (section 6.1, revision 1.4); it is the only member a request sent again may change.
+        let deadline_ms = active
+            .capabilities
+            .contains(reins_protocol::capability::Capability::Deadline)
+            .then_some(deadline.ms);
+        let request = call.to_request_within(deadline_ms);
         if let Err(error) = active.capabilities.check_decide_request(&request) {
             let mut cell = active.cell.lock().await;
             if !Self::current(&cell, &phase) {
@@ -394,12 +412,20 @@ impl Inner {
         self.tap_value(MessageKind::DecideRequest, &request);
         let id = request.id.clone();
         let controller = active.controller.clone();
-        let deciding = isolated(async move { controller.decide(call).await }, |message| {
-            Err(errors::internal(format!(
-                "the controller panicked: {message}"
-            )))
-        });
-        let outcome = self.race(deciding, deadline.at_ms, &active.cancel).await;
+        let token = active.cancel.child();
+        let deciding = {
+            let stop = token.clone();
+            stoppable(
+                async move { controller.decide_within(call, deadline_ms, stop).await },
+                token.clone(),
+                |message| {
+                    Err(errors::internal(format!(
+                        "the controller panicked: {message}"
+                    )))
+                },
+            )
+        };
+        let outcome = self.race(deciding, deadline.at_ms, &token).await;
 
         let mut cell = active.cell.lock().await;
         if !Self::current(&cell, &phase) {
@@ -604,7 +630,10 @@ impl Inner {
                     ))
                 },
             );
-            match self.race(assembling, deadline.at_ms, &active.cancel).await {
+            match self
+                .race(assembling, deadline.at_ms, &active.cancel.child())
+                .await
+            {
                 Raced::Done(Ok(context)) => {
                     assembled = Some(Assembled {
                         builder: builder_name,
@@ -704,7 +733,7 @@ impl Inner {
                 },
             )
         };
-        let outcome = self.race(calling, deadline.at_ms, &active.cancel).await;
+        let outcome = self.race(calling, deadline.at_ms, &token).await;
         sink.close();
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
@@ -999,6 +1028,9 @@ impl Inner {
                             .map(|artifact| artifact.descriptor.reference.clone()),
                     };
                     let policy = active.ext.policies.get(host.name.as_str()).cloned();
+                    // The query's own token: told why when the engine stops waiting (section
+                    // 7.8, revision 1.4).
+                    let token = active.cancel.child();
                     match policy {
                         None => (
                             PolicyDecisionKind::Deny,
@@ -1008,17 +1040,23 @@ impl Inner {
                         ),
                         Some(policy) => match self
                             .race(
-                                isolated(async move { policy.decide(query).await }, |message| {
-                                    PolicyDecision {
+                                stoppable(
+                                    {
+                                        let stop = token.clone();
+                                        let wait = deadline.ms;
+                                        async move { policy.decide_within(query, wait, stop).await }
+                                    },
+                                    token.clone(),
+                                    |message| PolicyDecision {
                                         decision: PolicyDecisionKind::Deny,
                                         reason: Some(format!(
                                             "the host policy panicked: {message}"
                                         )),
                                         deadline_ms: None,
-                                    }
-                                }),
+                                    },
+                                ),
                                 deadline.at_ms,
-                                &active.cancel,
+                                &token,
                             )
                             .await
                         {
@@ -1207,7 +1245,7 @@ impl Inner {
                 },
             )
         };
-        let outcome = self.race(invoking, deadline.at_ms, &active.cancel).await;
+        let outcome = self.race(invoking, deadline.at_ms, &token).await;
         sink.close();
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
@@ -1340,7 +1378,10 @@ impl Inner {
         let reconciling = isolated(async move { tool.reconcile(call).await }, |_| {
             Reconciliation::Unknown
         });
-        let outcome = match self.race(reconciling, deadline.at_ms, &active.cancel).await {
+        let outcome = match self
+            .race(reconciling, deadline.at_ms, &active.cancel.child())
+            .await
+        {
             Raced::Done(outcome) => outcome,
             Raced::Deadline => Reconciliation::Unknown,
             Raced::Cancelled => return Flow::Continue,

@@ -13,23 +13,54 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::watch;
 
-/// A cancellation flag that can be awaited.
+/// Why a call was told to stop (specification section 10.7).
+///
+/// The engine always says why it stops a call, so that a party that has to report the stop (a
+/// lease registry closing a leased request, a pipe sending `cancel`) reads the reason from the
+/// token instead of guessing it from timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StopReason {
+    /// The run, or the call, was cancelled; also when the engine stops the run's work here (a
+    /// shutdown, or another engine took the run over).
+    Cancelled,
+    /// The call's deadline passed.
+    DeadlineExceeded,
+}
+
+impl StopReason {
+    /// The error code a stopped call reports: `cancelled` or `deadline_exceeded`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::Cancelled => "cancelled",
+            StopReason::DeadlineExceeded => "deadline_exceeded",
+        }
+    }
+}
+
+impl fmt::Display for StopReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A cancellation flag that can be awaited, with the reason it was set.
 ///
 /// A token made with [`child`](CancelToken::child) is also cancelled when its parent is: the
 /// engine hands every call a child of its run's token, so cancelling the run reaches each call
-/// at once, while a call closed by its deadline is cancelled alone. A model or tool call whose
+/// at once, while a call closed by its deadline is cancelled alone, with
+/// [`StopReason::DeadlineExceeded`], before its future is dropped. A model or tool call whose
 /// token is cancelled has one second (real time) to wind down before its task is aborted;
 /// whatever it returns is discarded.
 #[derive(Clone)]
 pub struct CancelToken {
-    sender: Arc<watch::Sender<bool>>,
+    sender: Arc<watch::Sender<Option<StopReason>>>,
     parent: Option<Arc<CancelToken>>,
 }
 
 impl CancelToken {
     /// A token that is not cancelled.
     pub fn new() -> Self {
-        let (sender, _) = watch::channel(false);
+        let (sender, _) = watch::channel(None);
         Self {
             sender: Arc::new(sender),
             parent: None,
@@ -38,32 +69,47 @@ impl CancelToken {
 
     /// A new token that is cancelled when this one is, and can also be cancelled on its own.
     pub fn child(&self) -> Self {
-        let (sender, _) = watch::channel(false);
+        let (sender, _) = watch::channel(None);
         Self {
             sender: Arc::new(sender),
             parent: Some(Arc::new(self.clone())),
         }
     }
 
-    /// Cancel. Idempotent. A parent is not affected.
+    /// Cancel with [`StopReason::Cancelled`]. Idempotent. A parent is not affected.
     pub fn cancel(&self) {
-        self.sender.send_replace(true);
+        self.cancel_because(StopReason::Cancelled);
+    }
+
+    /// Cancel, saying why. The first reason given to this token wins: a later call changes
+    /// nothing. A parent is not affected.
+    pub fn cancel_because(&self, reason: StopReason) {
+        self.sender.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(reason);
+            true
+        });
+    }
+
+    /// Why the token is cancelled: its own reason, or else its nearest cancelled ancestor's.
+    /// `None` while it is not cancelled.
+    pub fn reason(&self) -> Option<StopReason> {
+        let own = *self.sender.borrow();
+        own.or_else(|| self.parent.as_ref().and_then(|parent| parent.reason()))
     }
 
     /// Whether this token or one of its ancestors was cancelled.
     pub fn is_cancelled(&self) -> bool {
-        *self.sender.borrow()
-            || self
-                .parent
-                .as_ref()
-                .is_some_and(|parent| parent.is_cancelled())
+        self.reason().is_some()
     }
 
     /// Completes when the token is cancelled.
     pub async fn cancelled(&self) {
         let own = async {
             let mut receiver = self.sender.subscribe();
-            if receiver.wait_for(|cancelled| *cancelled).await.is_err() {
+            if receiver.wait_for(Option::is_some).await.is_err() {
                 std::future::pending::<()>().await;
             }
         };
@@ -90,7 +136,7 @@ impl fmt::Debug for CancelToken {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("CancelToken")
-            .field("cancelled", &self.is_cancelled())
+            .field("reason", &self.reason())
             .finish()
     }
 }
@@ -203,6 +249,35 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_token_keeps_the_first_reason_and_a_child_inherits_its_parents() {
+        let token = CancelToken::new();
+        assert_eq!(token.reason(), None);
+        token.cancel_because(StopReason::DeadlineExceeded);
+        token.cancel();
+        assert_eq!(
+            token.reason(),
+            Some(StopReason::DeadlineExceeded),
+            "the first reason wins"
+        );
+        token.cancelled().await;
+
+        let run = CancelToken::new();
+        let call = run.child();
+        run.cancel();
+        assert_eq!(call.reason(), Some(StopReason::Cancelled));
+        call.cancelled().await;
+
+        // A call closed by its deadline before its run was cancelled keeps its own reason.
+        let run = CancelToken::new();
+        let call = run.child();
+        call.cancel_because(StopReason::DeadlineExceeded);
+        run.cancel();
+        assert_eq!(call.reason(), Some(StopReason::DeadlineExceeded));
+        assert_eq!(StopReason::DeadlineExceeded.to_string(), "deadline_exceeded");
+        assert_eq!(StopReason::Cancelled.as_str(), "cancelled");
+    }
 
     #[tokio::test]
     async fn cancel_tokens_wake_waiters() {

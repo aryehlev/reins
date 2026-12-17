@@ -48,7 +48,7 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "CapabilityName": {
-      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, and the host capability remote_workers. Receivers MUST ignore names they do not know.",
+      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, deadline (revision 1.4), the host capability remote_workers, and the worker capability durable_leases (revision 1.4). Receivers MUST ignore names they do not know.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },
@@ -308,7 +308,7 @@
         "bytes": {"description": "Size of the diff text in bytes.", "type": "integer", "minimum": 0},
         "digest": {"$ref": "#/$defs/Digest"},
         "files": {
-          "description": "The files the diff touches, when the runtime has listed them.",
+          "description": "The files the diff touches. Absent when the runtime did not list them or the list exceeds its limit; the diff artifact always lists the files.",
           "type": "array",
           "items": {"$ref": "#/$defs/FileChange"}
         }

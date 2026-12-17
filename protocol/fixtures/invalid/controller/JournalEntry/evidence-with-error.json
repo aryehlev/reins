@@ -1,0 +1,27 @@
+{
+  "type": "tool",
+  "name": "fs.read",
+  "args": "sha256:2a7b713785edb4f5ee706613d5494193732efb04b924833483b0a9d3585881d3",
+  "error": {
+    "code": "tool_failed",
+    "message": "no such file",
+    "data": {
+      "path": "missing.txt"
+    }
+  },
+  "evidence": [
+    {
+      "name": "tests",
+      "passed": true,
+      "summary": "12 passed",
+      "data": {
+        "passed": 12
+      },
+      "call": "run_42/3/call",
+      "effect": "run_42/3",
+      "tool": "check",
+      "workspace": "ws_1",
+      "revision": "rev_7"
+    }
+  ]
+}

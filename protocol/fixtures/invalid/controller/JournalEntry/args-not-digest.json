@@ -1,0 +1,13 @@
+{
+  "type": "model",
+  "name": "plan",
+  "args": {
+    "task": "Rename parse to read."
+  },
+  "value": {
+    "steps": [
+      "read",
+      "edit"
+    ]
+  }
+}

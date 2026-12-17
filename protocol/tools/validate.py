@@ -55,6 +55,15 @@ What it checks, in order:
     Content-Type, Retry-After only where declared), success bodies against the operation's
     schemas, and event streams (ids, types, order, the final event). Every operation has a fixture
     of a success and one of a failure, and every status of the table appears in some fixture.
+15. Every script journal fixture under fixtures/journal (README.md, section 6.8) is listed in
+    MANIFEST.json with its sha256 and, for a conversation, its pair count and journal limit. Every
+    line is a request with a reply or an error; requests are DecideRequests, replies DecideReplies
+    with the request's id, and every state is a ScriptState (a `start` request's `{}` apart); in a
+    file that does not start with `bad-`, a request that is not a `start` carries the state of the
+    previous reply; a reply that proposes an action records it as `pending`, with the digest of
+    section 6.8.4; a reply that ends the run has no `pending`; an error is `internal` with a
+    `data.reason` of section 6.8.7 and the members that go with it. Every case of
+    args-digests.json carries the digest of section 6.8.4.
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
 MANIFEST.json from the files on disk (keeping existing `sha256` pins of schema fixtures; the
@@ -91,6 +100,7 @@ SPEC = PROTOCOL / "README.md"
 VERSIONING = PROTOCOL / "VERSIONING.md"
 OPENAPI = PROTOCOL / "openapi.yaml"
 HTTP_DIR = FIXTURE_DIR / "http"
+JOURNAL_DIR = FIXTURE_DIR / "journal"
 
 DIALECT = "https://json-schema.org/draft/2020-12/schema"
 ID_BASE = "https://github.com/aryehlev/reins/protocol/v1/schema/"
@@ -348,6 +358,24 @@ def disk_exchanges(previous: dict) -> dict[str, dict]:
     return entries
 
 
+def disk_journal(previous: dict) -> dict[str, dict]:
+    """The MANIFEST entries of fixtures/journal. `journal_limit` is kept from the previous manifest."""
+    entries: dict[str, dict] = {}
+    for path in sorted(JOURNAL_DIR.glob("*")) if JOURNAL_DIR.is_dir() else []:
+        key = rel(path)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if path.name == ARGS_DIGESTS:
+            entries[key] = {"kind": "args-digests", "sha256": digest}
+            continue
+        entry = {"schema": "schema/controller.schema.json", "script": JOURNAL_SCRIPT,
+                 "pairs": path.read_bytes().count(b"\n")}
+        if "journal_limit" in previous.get(key, {}):
+            entry["journal_limit"] = previous[key]["journal_limit"]
+        entry["sha256"] = digest
+        entries[key] = entry
+    return entries
+
+
 def write_manifest(schemas: dict[str, dict], pins: list[str]) -> None:
     previous = json.loads(MANIFEST.read_text(encoding="utf-8")) if MANIFEST.exists() else {}
     fixtures = disk_fixtures()
@@ -386,6 +414,7 @@ def write_manifest(schemas: dict[str, dict], pins: list[str]) -> None:
         "malformed": disk_malformed(),
         "exchanges": disk_exchanges(previous.get("exchanges", {})),
         "http": disk_http(),
+        "journal": disk_journal(previous.get("journal", {})),
     }
     MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -679,6 +708,209 @@ def check_digests(manifest: dict, problems: Problems) -> int:
                 if node["args_hash"] != want:
                     problems.add(where, f"args_hash at {pointer or '/'} is not the digest of its args ({want})")
     return checked
+
+
+# --------------------------------------------------------------------------- script journal (section 6.8)
+
+ARGS_DIGESTS = "args-digests.json"
+JOURNAL_SCRIPT = "journal-echo"
+JOURNAL_LIMIT_DEFAULT = 1_048_576
+JOURNAL_LIMIT_BOUNDS = (1_024, 8_388_608)
+JOURNAL_ENTRY_TYPES = ("model", "tool", "input", "checkpoint")
+JOURNAL_STEPS = ("model", "tool", "input", "checkpoint", "emit", "success", "blocked", "fail")
+# data.reason of a script controller's errors, and the members that go with each (section 6.8.7).
+JOURNAL_REASONS = {
+    "not_deterministic": {"step"},
+    "unexpected_event": set(),
+    "bad_journal": set(),
+    "bad_arguments": set(),
+    "awaited_outside": set(),
+    "journal_limit": {"limit", "size"},
+}
+
+
+def journal_args(kind: str, *, args=None, workspace=None, prompt=None, schema=None, label=None):
+    """The object whose digest is the `args` of a journal entry (section 6.8.4)."""
+    if kind in ("model", "tool"):
+        keyed = dict(args or {})
+        if kind == "tool" and workspace is not None:
+            keyed["\u0000workspace"] = workspace
+        return keyed
+    if kind == "input":
+        keyed = {"prompt": prompt}
+        if schema is not None:
+            keyed["schema"] = schema
+        return keyed
+    return {"label": label}
+
+
+def action_digest(action: dict) -> str:
+    kind = action.get("type")
+    return args_digest(journal_args(kind, args=action.get("args"), workspace=action.get("workspace"),
+                                    prompt=action.get("prompt"), schema=action.get("schema"), label=action.get("label")))
+
+
+def journal_size(state) -> int:
+    return len(canonical_json(state).encode("utf-8"))
+
+
+def check_args_digests(key: str, raw: bytes, problems: Problems) -> int:
+    try:
+        cases = strict_loads(raw)
+    except StrictJsonError as exc:
+        problems.add(key, str(exc))
+        return 0
+    if not isinstance(cases, list) or len(cases) < 12:
+        problems.add(key, "must be an array of at least 12 cases")
+        return 0
+    kinds = set()
+    for index, case in enumerate(cases):
+        where = f"{key}#/{index}"
+        allowed = {"type", "name", "args", "workspace", "prompt", "schema", "label", "digest"}
+        if not isinstance(case, dict) or set(case) - allowed or case.get("type") not in JOURNAL_ENTRY_TYPES \
+                or not isinstance(case.get("digest"), str):
+            problems.add(where, f"a case has type (one of {', '.join(JOURNAL_ENTRY_TYPES)}), digest and only {sorted(allowed)}")
+            continue
+        kinds.add(case["type"])
+        want = args_digest(journal_args(case["type"], args=case.get("args"), workspace=case.get("workspace"),
+                                        prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label")))
+        if case["digest"] != want:
+            problems.add(where, f"digest is not the digest of section 6.8.4 ({want})")
+    if kinds != set(JOURNAL_ENTRY_TYPES):
+        problems.add(key, "needs cases of every entry type")
+    return len(cases)
+
+
+def check_journal_line(key: str, number: int, line: dict, validators: dict, limit: int, problems: Problems) -> bool:
+    """One line of a conversation. Returns whether the line is shaped well enough to chain."""
+    where = f"{key}:{number}"
+    if not isinstance(line, dict) or "request" not in line or len(set(line) & {"reply", "error"}) != 1 \
+            or set(line) - {"request", "reply", "error"}:
+        problems.add(where, "a line is an object with request and exactly one of reply and error")
+        return False
+    request = line["request"]
+    for error in validators["DecideRequest"].iter_errors(request):
+        problems.add(where, f"request: {describe(error)}")
+    if not isinstance(request, dict):
+        return False
+    program = request.get("input")
+    steps = program.get("steps") if isinstance(program, dict) else None
+    if not isinstance(steps, list) or not all(isinstance(step, dict) and step.get("do") in JOURNAL_STEPS for step in steps):
+        problems.add(where, f"request input is not a {JOURNAL_SCRIPT} program (section 6.8.8)")
+    state = request.get("state")
+    tampered = Path(key).name.startswith("bad-")
+    if not tampered and not (state == {} and request.get("event") == {"type": "start"}):
+        for error in validators["ScriptState"].iter_errors(state):
+            problems.add(where, f"request state: {describe(error)}")
+    if "error" in line:
+        error = line["error"]
+        data = error.get("data") if isinstance(error, dict) else None
+        reason = data.get("reason") if isinstance(data, dict) else None
+        if not isinstance(error, dict) or set(error) != {"code", "data"} or error.get("code") != "internal" \
+                or reason not in JOURNAL_REASONS:
+            problems.add(where, f"error is {{\"code\": \"internal\", \"data\": {{\"reason\": ...}}}} with a reason of section 6.8.7")
+            return False
+        if set(data) != {"reason"} | JOURNAL_REASONS[reason]:
+            problems.add(where, f"data of {reason} has exactly the members {sorted({'reason'} | JOURNAL_REASONS[reason])}")
+        elif reason == "journal_limit" and (data["limit"] != limit or not isinstance(data["size"], int) or data["size"] <= limit):
+            problems.add(where, f"journal_limit names the limit {limit} and a size above it")
+        elif reason == "not_deterministic" and (not isinstance(data["step"], int) or isinstance(data["step"], bool) or data["step"] < 0):
+            problems.add(where, "step is a journal index")
+        return True
+    reply = line["reply"]
+    for error in validators["DecideReply"].iter_errors(reply):
+        problems.add(where, f"reply: {describe(error)}")
+    if not isinstance(reply, dict):
+        return False
+    if reply.get("id") != request.get("id"):
+        problems.add(where, "reply id differs from the request id")
+    state = reply.get("state")
+    for error in validators["ScriptState"].iter_errors(state):
+        problems.add(where, f"reply state: {describe(error)}")
+    if not isinstance(state, dict):
+        return False
+    if journal_size(state) > limit:
+        problems.add(where, f"reply state is {journal_size(state)} bytes long, more than the journal limit {limit}")
+    action = reply.get("action") if isinstance(reply.get("action"), dict) else {}
+    pending = state.get("pending")
+    if action.get("type") in JOURNAL_ENTRY_TYPES:
+        want = {"type": action["type"], "args": action_digest(action)}
+        if action["type"] in ("model", "tool"):
+            want["name"] = action.get("name")
+        if pending != want:
+            problems.add(where, f"pending must record the proposed action: {json.dumps(want)}")
+    elif pending is not None:
+        problems.add(where, "a reply that ends the run has no pending")
+    return True
+
+
+def check_journal(manifest: dict, registry: Registry, problems: Problems) -> tuple[int, int]:
+    """Section 6.8: the journal fixtures. Returns (conversations, argument digest cases)."""
+    listed = manifest.get("journal", {})
+    on_disk = {rel(path) for path in sorted(JOURNAL_DIR.glob("*"))} if JOURNAL_DIR.is_dir() else set()
+    for key in sorted(on_disk - set(listed)):
+        problems.add(key, "journal fixture on disk is not in MANIFEST.json (run with --write-manifest)")
+    for key in sorted(set(listed) - on_disk):
+        problems.add(key, "MANIFEST.json lists a journal fixture that is not on disk")
+    validators = {name: validator_for(registry, "schema/controller.schema.json", name)
+                  for name in ("DecideRequest", "DecideReply", "ScriptState")}
+    conversations = cases = 0
+    for key in sorted(on_disk & set(listed)):
+        entry, path = listed[key], PROTOCOL / key
+        raw = path.read_bytes()
+        if entry.get("sha256") != hashlib.sha256(raw).hexdigest():
+            problems.add(key, "sha256 in MANIFEST.json does not match the file (run with --write-manifest)")
+        if path.name == ARGS_DIGESTS:
+            if entry != {"kind": "args-digests", "sha256": entry.get("sha256")}:
+                problems.add(key, "manifest entry is {\"kind\": \"args-digests\", \"sha256\": ...}")
+            cases += check_args_digests(key, raw, problems)
+            continue
+        if path.suffix != ".jsonl" or not FIXTURE_NAME.match(path.stem):
+            problems.add(key, "a journal fixture is <kebab-case-name>.jsonl or args-digests.json")
+            continue
+        conversations += 1
+        limit = entry.get("journal_limit", JOURNAL_LIMIT_DEFAULT)
+        if set(entry) - {"schema", "script", "pairs", "journal_limit", "sha256"} \
+                or (entry.get("schema"), entry.get("script")) != ("schema/controller.schema.json", JOURNAL_SCRIPT) \
+                or not isinstance(limit, int) or not JOURNAL_LIMIT_BOUNDS[0] <= limit <= JOURNAL_LIMIT_BOUNDS[1]:
+            problems.add(key, f"manifest entry has schema, script {JOURNAL_SCRIPT}, pairs, sha256 and a journal_limit within "
+                              f"{JOURNAL_LIMIT_BOUNDS[0]}..={JOURNAL_LIMIT_BOUNDS[1]}")
+            continue
+        if not raw.endswith(b"\n") or b"\r" in raw:
+            problems.add(key, "every line must end with a single line feed")
+        lines = raw.split(b"\n")[:-1]
+        if entry.get("pairs") != len(lines) or not lines:
+            problems.add(key, "pair count in MANIFEST.json is out of date")
+        tampered = path.name.startswith("bad-")
+        previous = None  # the previous line, when it was a reply
+        first = None  # the first request of the current run
+        for number, text in enumerate(lines, 1):
+            try:
+                line = strict_loads(text)
+            except StrictJsonError as exc:
+                problems.add(f"{key}:{number}", str(exc))
+                break
+            if not check_journal_line(key, number, line, validators, limit, problems):
+                previous = None
+                continue
+            request = line["request"]
+            if request.get("event") == {"type": "start"} and request.get("state") == {}:
+                first = request
+            elif first is None:
+                problems.add(f"{key}:{number}", "a conversation starts with a start request and state {}")
+            elif (request.get("run"), request.get("input")) != (first.get("run"), first.get("input")):
+                problems.add(f"{key}:{number}", "run and input must be those of the run's first request")
+            elif not tampered and request.get("event", {}).get("type") != "start":
+                if previous is None or request.get("state") != previous["reply"].get("state"):
+                    problems.add(f"{key}:{number}", "state must be the state of the previous reply")
+                else:
+                    action = previous["reply"].get("action", {})
+                    event = request.get("event", {})
+                    expected = "finish" if action.get("type") == "finish" else action.get("type")
+                    if event.get("type") != expected or event.get("name") != action.get("name"):
+                        problems.add(f"{key}:{number}", "event must answer the previous action")
+            previous = line if "reply" in line else None
+    return conversations, cases
 
 
 def check_spec_tables(schemas: dict[str, dict], problems: Problems) -> int:
@@ -1791,6 +2023,7 @@ def main(argv=None) -> int:
     tables = check_spec_tables(schemas, problems)
     digests = check_digests(manifest, problems)
     operations, http_fixtures = check_http_binding(manifest, schemas, registry, binding, problems)
+    journal, journal_digests = check_journal(manifest, registry, problems)
 
     if not args.quiet:
         width = max((len(f"{f.split('.', 1)[0]}/{d}") for f, d, *_ in rows), default=10)
@@ -1805,7 +2038,8 @@ def main(argv=None) -> int:
         f"{sum(1 for row in rows if row[2] == 'message')} message definitions, "
         f"{total_valid} valid and {total_invalid} invalid fixtures, {malformed} malformed lines, "
         f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests, "
-        f"{operations} operations in openapi.yaml, {http_fixtures} HTTP fixtures"
+        f"{operations} operations in openapi.yaml, {http_fixtures} HTTP fixtures, "
+        f"{journal} journal conversations and {journal_digests} journal digest cases"
     )
     if problems:
         return report(problems, summary)

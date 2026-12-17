@@ -46,6 +46,8 @@ string_enum! {
         Workspaces = "workspaces",
         /// Member `budget` of the decide request.
         Budget = "budget",
+        /// Member `deadline_ms` of the decide request. Revision 1.4.
+        Deadline = "deadline",
     }
 }
 
@@ -276,7 +278,7 @@ impl CapabilitySet {
     }
 
     /// Check that a decide request stays inside this set: the event type, then the members
-    /// `signals` and `budget`. The runtime runs it before it sends a request; a controller can
+    /// `signals`, `budget` and `deadline_ms`. The runtime runs it before it sends a request; a controller can
     /// run it on what it receives.
     pub fn check_decide_request(self, request: &DecideRequest) -> Result<(), ErrorObject> {
         self.check_event(&request.event)?;
@@ -290,6 +292,12 @@ impl CapabilitySet {
             self.require(
                 Capability::Budget,
                 "the member `budget` of a decide request",
+            )?;
+        }
+        if request.deadline_ms.is_some() {
+            self.require(
+                Capability::Deadline,
+                "the member `deadline_ms` of a decide request",
             )?;
         }
         Ok(())
@@ -316,6 +324,12 @@ impl CapabilitySet {
             self.require(
                 Capability::Budget,
                 "the member `budget` of a decide request",
+            )?;
+        }
+        if request.get("deadline_ms").is_some() {
+            self.require(
+                Capability::Deadline,
+                "the member `deadline_ms` of a decide request",
             )?;
         }
         Ok(())
@@ -409,6 +423,47 @@ impl From<HostCapability> for CapabilityName {
     }
 }
 
+string_enum! {
+    /// A worker capability (specification section 3.3, revision 1.4): negotiated between the
+    /// runtime and a worker only, in the worker's `hello` (its request and reply) or in a remote
+    /// worker's announcement and the runtime's response to it.
+    ///
+    /// A worker capability permits something the worker sends, or a promise the runtime keeps
+    /// towards that worker. It is not a [`Capability`]: it is never part of the set that governs
+    /// a run, the runtime never offers it to a host, and [`CapabilitySet`] ignores it.
+    WorkerCapability, kind = "worker capability" {
+        /// A lease of a call of a tool that is not idempotent survives a restart of the runtime
+        /// (section 11.6).
+        DurableLeases = "durable_leases",
+    }
+}
+
+impl WorkerCapability {
+    /// The capability as the name a peer lists.
+    pub fn name(self) -> CapabilityName {
+        CapabilityName::new(self.as_str())
+            .expect("the names of worker capabilities are valid capability names")
+    }
+
+    /// Whether a worker negotiated the capability: whether both the worker's list (its `hello`
+    /// reply or its announcement) and the runtime's list (its `hello` request or its response
+    /// to the announcement) name it.
+    pub fn negotiated<A, B>(self, worker: &[A], runtime: &[B]) -> bool
+    where
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
+        worker.iter().any(|name| name.as_ref() == self.as_str())
+            && runtime.iter().any(|name| name.as_ref() == self.as_str())
+    }
+}
+
+impl From<WorkerCapability> for CapabilityName {
+    fn from(capability: WorkerCapability) -> CapabilityName {
+        capability.name()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -438,6 +493,55 @@ mod tests {
             json!("remote_workers")
         );
         assert!(serde_json::from_value::<HostCapability>(json!("workers")).is_err());
+    }
+
+    #[test]
+    fn worker_capabilities_are_negotiated_with_workers_only() {
+        let both = ["model", "durable_leases"];
+        let without = ["model", "tool"];
+        assert!(WorkerCapability::DurableLeases.negotiated(&both, &both));
+        assert!(!WorkerCapability::DurableLeases.negotiated(&both, &without));
+        assert!(!WorkerCapability::DurableLeases.negotiated(&without, &both));
+        // Not part of a run's set, and no name is shared with the other kinds.
+        assert_eq!(
+            CapabilitySet::from_names(both),
+            CapabilitySet::from_names(["model"])
+        );
+        for worker in WorkerCapability::ALL {
+            assert_eq!(Capability::from_wire(worker.as_str()), None);
+            assert_eq!(HostCapability::from_wire(worker.as_str()), None);
+            assert_eq!(worker.name().as_str(), worker.as_str());
+        }
+        assert_eq!(
+            serde_json::to_value(WorkerCapability::DurableLeases).unwrap(),
+            json!("durable_leases")
+        );
+    }
+
+    #[test]
+    fn deadline_ms_needs_the_capability_deadline() {
+        let request = json!({
+            "v": 1, "id": "r/0", "run": "r", "input": {}, "state": {},
+            "event": {"type": "start"}, "deadline_ms": 30000
+        });
+        let typed: DecideRequest = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(typed.deadline_ms, Some(30000));
+        for error in [
+            CapabilitySet::base()
+                .check_decide_request_value(&request)
+                .unwrap_err(),
+            CapabilitySet::base()
+                .check_decide_request(&typed)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+            assert_eq!(error.data_member("capability"), Some(&json!("deadline")));
+        }
+        let with = CapabilitySet::base().with(Capability::Deadline);
+        assert!(with.check_decide_request_value(&request).is_ok());
+        assert!(with.check_decide_request(&typed).is_ok());
+        assert!(CapabilitySet::all().contains(Capability::Deadline));
+        assert!(!Capability::Deadline.is_base());
     }
 
     #[test]

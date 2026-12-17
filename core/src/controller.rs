@@ -22,6 +22,8 @@ use reins_protocol::ident::{MessageId, Name, RunId};
 use reins_protocol::ErrorObject;
 use serde_json::{Map, Value};
 
+use crate::call::CancelToken;
+
 /// One decide request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecideCall {
@@ -62,6 +64,15 @@ impl DecideCall {
         request.controller = self.controller.clone();
         request.signals = self.signals.clone();
         request.budget = self.budget;
+        request
+    }
+
+    /// The wire request with the member `deadline_ms` (capability `deadline`, revision 1.4)
+    /// when `deadline_ms` is `Some`: the milliseconds the runtime waits for the reply. A request
+    /// sent again differs from the first only in this member.
+    pub fn to_request_within(&self, deadline_ms: Option<u64>) -> DecideRequest {
+        let mut request = self.to_request();
+        request.deadline_ms = deadline_ms;
         request
     }
 
@@ -134,6 +145,29 @@ pub trait Controller: Send + Sync {
     /// Decide. An error is the equivalent of an error reply: the run fails with
     /// `controller_failed` and the error in `data.cause`.
     async fn decide(&self, call: DecideCall) -> Result<Decision, ErrorObject>;
+
+    /// Decide, knowing how long the engine waits and when it stops waiting. The engine calls
+    /// this method, never [`decide`](Controller::decide) directly.
+    ///
+    /// `deadline_ms` is the remaining wait of the decide request: the milliseconds the engine
+    /// waits for this decision, which can be shorter than `config.deadlines.decide_ms` when the
+    /// run's `max_elapsed_ms` leaves less. It is `Some` exactly when the run negotiated the
+    /// capability `deadline` (revision 1.4), and it is then the member `deadline_ms` of the
+    /// wire request ([`DecideCall::to_request_within`]). `cancel` is the request's own token,
+    /// cancelled with its [reason](crate::call::StopReason) when the engine stops waiting.
+    /// A controller served by another process forwards both.
+    ///
+    /// The default calls [`decide`](Controller::decide): built-in and script controllers
+    /// ignore the deadline.
+    async fn decide_within(
+        &self,
+        call: DecideCall,
+        deadline_ms: Option<u64>,
+        cancel: CancelToken,
+    ) -> Result<Decision, ErrorObject> {
+        let _ = (deadline_ms, cancel);
+        self.decide(call).await
+    }
 
     /// The protocol capabilities this controller uses. The engine offers every capability it
     /// implements; the run's negotiated set is the intersection. The default is the base set

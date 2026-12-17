@@ -676,7 +676,7 @@
       "additionalProperties": false
     },
     "EffectReconciled": {
-      "description": "After a restart the engine determined what happened to an effect that had started without a recorded result.",
+      "description": "The engine determined what happened to an interrupted effect, one that had started without a recorded result: after a restart, or when the process serving the call was lost during it.",
       "type": "object",
       "properties": {
         "type": {"const": "effect.reconciled"},

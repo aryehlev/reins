@@ -9,7 +9,10 @@
 //!   `*_KEY`, ...) are refused in both, so a credential of the host process never reaches a
 //!   command;
 //! * a working directory the caller confined to a workspace; a program named with a relative
-//!   path (`./gradlew`) is found relative to that directory;
+//!   path (`./gradlew`) is found relative to that directory. On Windows `\\` separates too, a
+//!   name without an extension is tried with `.exe` then `.com` (never `PATHEXT`'s `.bat`, `.cmd`
+//!   or `.js`), and a batch file (`.bat`, `.cmd`) is refused: it runs through `cmd.exe`, a
+//!   shell;
 //! * no standard input;
 //! * a **timeout**, after which the command's whole process group is killed (`SIGKILL`); the
 //!   group is also killed when the command exits, so that background children cannot keep
@@ -50,7 +53,40 @@ use tokio::sync::OnceCell;
 use crate::error;
 
 /// The variables inherited by default: the baseline of specification section 9.
-pub const BASELINE: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+#[cfg(not(windows))]
+pub const BASELINE: [&str; 6] = UNIX_BASELINE;
+
+/// The variables inherited by default: the baseline of specification section 9, plus what
+/// Windows programs need to start at all (`SystemRoot`: without it Winsock fails in the child)
+/// and to find their temporary and profile directories.
+#[cfg(windows)]
+pub const BASELINE: [&str; 11] = WINDOWS_BASELINE;
+
+const UNIX_BASELINE: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
+
+const WINDOWS_BASELINE: [&str; 11] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "SystemRoot",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+];
+
+/// The [`BASELINE`] of Windows (`windows`) or of every other platform, whatever this platform
+/// is.
+pub const fn baseline_for(windows: bool) -> &'static [&'static str] {
+    if windows {
+        &WINDOWS_BASELINE
+    } else {
+        &UNIX_BASELINE
+    }
+}
 
 /// Whether a variable name looks like it holds a credential. Such variables are never passed to
 /// a command.
@@ -104,7 +140,7 @@ impl Default for ExecConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
     /// Program and arguments. The program is looked up on the scrubbed environment's `PATH`
-    /// unless it contains a `/`.
+    /// unless it contains a `/` (or on Windows a `\\`).
     pub argv: Vec<String>,
     /// Absolute working directory.
     pub cwd: PathBuf,
@@ -375,10 +411,10 @@ impl Executor {
             return false;
         }
         let env = self.environment(&BTreeMap::new());
-        let Some(unshare) = find_program(&self.config.unshare.to_string_lossy(), &env) else {
+        let Ok(unshare) = find_program(&self.config.unshare.to_string_lossy(), &env) else {
             return false;
         };
-        let Some(truth) = find_program("true", &env) else {
+        let Ok(truth) = find_program("true", &env) else {
             return false;
         };
         let mut command = tokio::process::Command::new(unshare);
@@ -441,11 +477,10 @@ impl Executor {
             return Err(ExecError::Cancelled);
         }
         let env = self.environment(&command.env);
-        let resolved = find_program_from(program, &command.cwd, &env)
-            .ok_or_else(|| ExecError::NotFound(program.clone()))?;
+        let resolved = find_program_from(program, &command.cwd, &env)?;
         let mut process = if sandbox {
             let unshare = find_program(&self.config.unshare.to_string_lossy(), &env)
-                .ok_or(ExecError::IsolationUnavailable(IsolationLevel::Sandbox))?;
+                .map_err(|_| ExecError::IsolationUnavailable(IsolationLevel::Sandbox))?;
             let mut process = tokio::process::Command::new(unshare);
             process.args(SANDBOX_ARGS).arg("--").arg(&resolved);
             process
@@ -612,26 +647,117 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
 
 /// Find `program` the way the command will: a name with a `/` is taken as is, otherwise the
 /// directories of `PATH` in `env` are searched for an executable file.
-pub(crate) fn find_program(program: &str, env: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+pub(crate) fn find_program(
+    program: &str,
+    env: &BTreeMap<OsString, OsString>,
+) -> Result<PathBuf, ExecError> {
     find_program_from(program, Path::new("/"), env)
 }
 
 /// [`find_program`] for a command that runs in `cwd`: a relative name with a `/`
 /// (`./gradlew`, `bin/test`) is found relative to `cwd`, as the command's own process would,
-/// and the result is absolute so that exactly the checked file is started.
+/// and the result is absolute so that exactly the checked file is started. On Windows the rules
+/// of [`resolve_windows`] apply.
 pub(crate) fn find_program_from(
     program: &str,
     cwd: &Path,
     env: &BTreeMap<OsString, OsString>,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, ExecError> {
+    let not_found = || ExecError::NotFound(program.to_owned());
+    let dirs: Vec<PathBuf> = env
+        .get(&OsString::from("PATH"))
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
+    if cfg!(windows) {
+        return resolve_windows(program, cwd, &dirs, &|path| is_executable_file(path))?
+            .ok_or_else(not_found);
+    }
     if program.contains('/') {
         let path = cwd.join(program);
-        return is_executable_file(&path).then_some(path);
+        return is_executable_file(&path)
+            .then_some(path)
+            .ok_or_else(not_found);
     }
-    let path = env.get(&OsString::from("PATH"))?;
-    std::env::split_paths(path)
+    dirs.iter()
         .map(|dir| dir.join(program))
         .find(|candidate| is_executable_file(candidate))
+        .ok_or_else(not_found)
+}
+
+/// The extensions a Windows program name without one is tried with, in order: what
+/// `CreateProcess` starts directly. `PATHEXT`'s other entries (`.bat`, `.cmd`, `.js`, ...) run
+/// through an interpreter and are never added.
+pub const WINDOWS_EXTENSIONS: [&str; 2] = [".exe", ".com"];
+
+/// The names to try for the Windows program file `name` (the last component of a program):
+/// `name` itself when it has an extension, otherwise `name` with each of
+/// [`WINDOWS_EXTENSIONS`]. A batch file (`.bat`, `.cmd`, any letter case) is refused: it runs
+/// through `cmd.exe`, a shell, and the executor runs argument vectors, never shell lines.
+pub fn windows_candidates(name: &str) -> Result<Vec<String>, String> {
+    let extension = name
+        .rfind('.')
+        .filter(|dot| *dot > 0)
+        .map(|dot| name[dot..].to_ascii_lowercase());
+    match extension.as_deref() {
+        Some(".bat" | ".cmd") => Err(format!(
+            "{name} is a batch file, which runs through cmd.exe, a shell; name cmd.exe and its \
+             arguments explicitly"
+        )),
+        Some(_) => Ok(vec![name.to_owned()]),
+        None => Ok(WINDOWS_EXTENSIONS
+            .iter()
+            .map(|extension| format!("{name}{extension}"))
+            .collect()),
+    }
+}
+
+/// Whether `program` is an absolute Windows path: `C:\x`, `C:/x`, `\\server\share\x`, or
+/// rooted on the current drive (`\x`). A drive-relative `C:x` counts as absolute too: it is
+/// never looked up on `PATH`.
+fn windows_absolute(program: &str) -> bool {
+    let bytes = program.as_bytes();
+    program.starts_with(['/', '\\']) || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// How a Windows command's program is found, as a pure function (`exists` is the only access
+/// to the file system), so the rules are tested on every platform:
+///
+/// * `/` and `\\` both separate; a program with a separator is not looked up on `PATH`: an
+///   absolute one is taken as it is, a relative one (`.\gradlew`, `tools\x`) relative to `cwd`;
+/// * a bare name is looked up in each directory of `path_dirs` in order;
+/// * a name without an extension is tried with `.exe`, then `.com` ([`windows_candidates`]);
+/// * a batch file is refused with [`ExecError::Invalid`].
+///
+/// `Ok(None)` when nothing exists.
+pub fn resolve_windows(
+    program: &str,
+    cwd: &Path,
+    path_dirs: &[PathBuf],
+    exists: &dyn Fn(&Path) -> bool,
+) -> Result<Option<PathBuf>, ExecError> {
+    let (dir, name) = match program.rfind(['/', '\\']) {
+        Some(at) => (Some(&program[..=at]), &program[at + 1..]),
+        None => (None, program),
+    };
+    let names = windows_candidates(name).map_err(ExecError::Invalid)?;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let bases: Vec<PathBuf> = match dir {
+        Some(dir) if windows_absolute(program) => vec![PathBuf::from(dir)],
+        Some(dir) => {
+            let mut base = cwd.to_path_buf();
+            for part in dir.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".") {
+                base.push(part);
+            }
+            vec![base]
+        }
+        None => path_dirs.to_vec(),
+    };
+    Ok(bases
+        .iter()
+        .flat_map(|base| names.iter().map(move |name| base.join(name)))
+        .find(|candidate| exists(candidate)))
 }
 
 fn is_executable_file(path: &Path) -> bool {

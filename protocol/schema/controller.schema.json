@@ -369,7 +369,12 @@
           "items": {"$ref": "#/$defs/Signal"},
           "minItems": 1
         },
-        "budget": {"description": "Capability `budget`.", "$ref": "common.schema.json#/$defs/BudgetRemaining"}
+        "budget": {"description": "Capability `budget`.", "$ref": "common.schema.json#/$defs/BudgetRemaining"},
+        "deadline_ms": {
+          "description": "Milliseconds the runtime waits for the reply, measured from the moment it writes the request; on a lease, what is left when the lease is granted. Capability `deadline`: present in every request once it is negotiated. Revision 1.4.",
+          "type": "integer",
+          "minimum": 1
+        }
       },
       "required": ["v", "id", "run", "input", "state", "event"],
       "patternProperties": {"^x_": {}},
@@ -432,6 +437,65 @@
       "required": ["v", "id", "state", "action"],
       "patternProperties": {"^x_": {}},
       "additionalProperties": false
+    },
+    "ScriptState": {
+      "description": "The `state` of a script controller (section 6.8.2): its journal, and the action its last reply proposed. A convention for the free-form `state`; no message refers to this definition. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "journal": {
+          "description": "The outcomes of the script's actions, in the order the script performed them.",
+          "type": "array",
+          "items": {"$ref": "#/$defs/JournalEntry"}
+        },
+        "pending": {"description": "The action the reply that wrote this state proposed. Absent after a reply that ends the run.", "$ref": "#/$defs/JournalPending"}
+      },
+      "required": ["journal"],
+      "additionalProperties": false
+    },
+    "JournalEntry": {
+      "description": "One entry of a script journal (section 6.8.3): the controller event that answered an action of the script, without `null` members, plus the digest of the action's arguments.",
+      "type": "object",
+      "properties": {
+        "type": {"description": "The action, and the event that answered it.", "enum": ["model", "tool", "input", "checkpoint"]},
+        "name": {"description": "The model role or the tool. Present in `model` and `tool` entries only.", "$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Digest of the action's arguments (section 6.8.4).", "$ref": "common.schema.json#/$defs/Digest"},
+        "value": {"description": "The value of the event: model output, tool output, the host's response, or `{}` for a checkpoint."},
+        "error": {"description": "The error of the event.", "$ref": "common.schema.json#/$defs/Error"},
+        "evidence": {
+          "description": "Evidence of a `tool` entry with a `value`, when the event carried evidence.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/BoundEvidence"}
+        }
+      },
+      "required": ["type", "args"],
+      "additionalProperties": false,
+      "oneOf": [{"required": ["value"]}, {"required": ["error"]}],
+      "dependentRequired": {"evidence": ["value"]},
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"enum": ["model", "tool"]}}, "required": ["type"]},
+          "then": {"required": ["name"]},
+          "else": {"not": {"required": ["name"]}}
+        },
+        {
+          "if": {"properties": {"type": {"const": "tool"}}, "required": ["type"]},
+          "else": {"not": {"required": ["evidence"]}}
+        }
+      ]
+    },
+    "JournalPending": {
+      "description": "The action a script controller's reply proposes, recorded in its state until the event that answers it arrives (section 6.8.3).",
+      "type": "object",
+      "properties": {
+        "type": {"description": "The action type.", "enum": ["model", "tool", "input", "checkpoint"]},
+        "name": {"description": "The model role or the tool. Present for `model` and `tool` only.", "$ref": "common.schema.json#/$defs/Name"},
+        "args": {"description": "Digest of the action's arguments (section 6.8.4).", "$ref": "common.schema.json#/$defs/Digest"}
+      },
+      "required": ["type", "args"],
+      "additionalProperties": false,
+      "if": {"properties": {"type": {"enum": ["model", "tool"]}}, "required": ["type"]},
+      "then": {"required": ["name"]},
+      "else": {"not": {"required": ["name"]}}
     }
   }
 }

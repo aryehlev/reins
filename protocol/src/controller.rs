@@ -590,6 +590,16 @@ pub struct DecideRequest {
     /// What is left of the configured limits. Capability `budget`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<BudgetRemaining>,
+    /// Milliseconds the runtime waits for the reply, measured from the moment it writes the
+    /// request; on a lease, what is left when the lease is granted. Capability `deadline`
+    /// (revision 1.4): present in every request once it is negotiated. A request sent again is
+    /// identical apart from this member.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub deadline_ms: Option<u64>,
     /// Extension members.
     #[serde(flatten)]
     pub extensions: Extensions,
@@ -615,6 +625,7 @@ impl DecideRequest {
             event,
             signals: None,
             budget: None,
+            deadline_ms: None,
             extensions: Extensions::new(),
         }
     }

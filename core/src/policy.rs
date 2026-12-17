@@ -8,6 +8,8 @@
 
 use async_trait::async_trait;
 use reins_protocol::adapter::{PolicyDecision, PolicyQuery};
+
+use crate::call::CancelToken;
 use reins_protocol::common::{EffectClass, PolicyDecisionKind};
 use reins_protocol::config::{PolicyRule, StaticPolicy};
 
@@ -20,6 +22,27 @@ pub trait Policy: Send + Sync {
     /// Decide about one tool action. The query carries the exact arguments, their hash, the
     /// declared effects, the workspace and its revision, and the paths and patch when known.
     async fn decide(&self, query: PolicyQuery) -> PolicyDecision;
+
+    /// Decide, knowing how long the engine waits and when it stops waiting (section 7.8,
+    /// revision 1.4). The engine calls this method, never [`decide`](Policy::decide) directly:
+    /// `deadline_ms` is the time it waits for the decision, which can be shorter than
+    /// `config.deadlines.decide_ms` when the run's `max_elapsed_ms` leaves less, and `cancel` is
+    /// the query's own token, cancelled with its [reason](crate::call::StopReason) when the
+    /// engine stops waiting (the deadline, or a cancellation of the run). A policy served by
+    /// another process forwards both: the deadline as the query's `deadline_ms`, the
+    /// cancellation as a `cancel`.
+    ///
+    /// The default calls [`decide`](Policy::decide), so a policy that answers at once needs
+    /// nothing else.
+    async fn decide_within(
+        &self,
+        query: PolicyQuery,
+        deadline_ms: u64,
+        cancel: CancelToken,
+    ) -> PolicyDecision {
+        let _ = (deadline_ms, cancel);
+        self.decide(query).await
+    }
 }
 
 /// A host policy made of a function.

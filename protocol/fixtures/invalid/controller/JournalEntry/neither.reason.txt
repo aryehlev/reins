@@ -1,0 +1,1 @@
+an entry has exactly one of value and error, not neither.

@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "req_7",
+  "error": {
+    "code": "denied",
+    "message": "the runtime's settings do not allow process workers for this principal",
+    "data": {
+      "source": "settings",
+      "reason": "process_workers_not_allowed",
+      "path": "/config/workers/checks"
+    }
+  }
+}

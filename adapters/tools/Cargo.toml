@@ -31,6 +31,10 @@ globset = "0.4.15"
 regex = "1.10"
 # Git blob ids for the `index` lines git requires before it applies a binary patch.
 sha1 = "0.10.6"
+# NFC for comparing names on file systems that fold them (APFS and HFS+ ignore the difference
+# between composed and decomposed characters): `path::fold_name`. Already in the lock through
+# `url` (reins-models); only the compiled normalization data, no other feature.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [target.'cfg(unix)'.dependencies]
 # Killing a command's whole process group on timeout or cancellation (safe wrapper over kill(2);

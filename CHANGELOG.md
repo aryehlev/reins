@@ -14,7 +14,72 @@ release tests and the benchmarks. Nothing below is released. The protocol moves 
 (`min` 1, `max` 1 are unchanged); [`protocol/VERSIONING.md`](protocol/VERSIONING.md) says why 1.3 is not
 breaking.
 
+Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over four phases; the entries marked
+"1.4" below are its first phase, the specification. Revision 1.4 is unreleased, and the packages implement it
+as the later packages of each phase land. **Two readings of 1.4 are borderline** and are shipped as written:
+the nesting floor of free-form values (a runtime accepts at least 100 levels, controller `state` 112, and may
+refuse a deeper value where it enters, so a deployment where a 101 to 124-level value used to get through now
+sees it refused), and, in phase 3, the containment of process workers that declare the isolation level
+`sandbox` by the runtime. `protocol/VERSIONING.md` says why 1.4 is not breaking.
+
 ### Added
+
+#### Protocol, revision 1.4, phase 1 (`protocol/`)
+
+- **Script controllers and the journal** (section 6.8, new): the layout of a script controller's `state`
+  (`journal`, `pending`), the `args` digest (RFC 8785, with `"\u0000workspace"` for a tool on a named
+  workspace; an `input` hashes `{"prompt"}` and its `"schema"` when it has one), replay from the start,
+  custom events of the last step only, errors with code `internal` and `data.reason` (`not_deterministic`
+  with `step`, `unexpected_event`, `bad_journal`, `bad_arguments`, `awaited_outside`, `journal_limit` with
+  `limit` and `size`), a bound on the RFC 8785 length of the state (1 MiB by default, clamped into 1 KiB to
+  8 MiB), the reference script `journal-echo`, and 6.8.9 reserved for `spawn` and `join`. New schema
+  definitions `ScriptState`, `JournalEntry` and `JournalPending` with fixtures; 20 conversations and 14
+  digest cases under `protocol/fixtures/journal/` (manifest member `journal`), written by
+  `tools/journal_fixtures.py` and checked by `tools/validate.py` (check 15).
+- **Capabilities** (section 3.3): the kind *worker*, negotiated with workers only; the optional capability
+  `deadline` and the member `deadline_ms` of the decide request (section 6.1), so a resent decide request is
+  identical apart from it (6.5, 10.3, 11.6); the worker capability `durable_leases`, with which the lease of a
+  call of a tool that is not idempotent survives a restart of the runtime (11.6), with the HTTP fixtures
+  `http/renew/after-restart-durable.json` and `after-restart-not-durable.json`.
+- **Policy queries** (7.8): `deadline_ms` is the real wait, and the runtime sends `cancel` when it stops
+  waiting.
+- **Refusals by settings** (4.3, 8.3): `denied` at `start` carries `data.source` `settings`, `data.reason`
+  and `data.path`; fixture `valid/common/ErrorReply/denied-settings.json`; the `start` description of
+  `openapi.yaml`.
+- **Nesting** (2.5, 4.3, section 12 rule 8): the floor of 100 levels (`state` 112), at most 16 levels added
+  by the messages of the protocol, and the refusal reason `too_deep` (borderline, see above).
+- **Reconciliation** (8.14, 10.3, 4.3): a call to a tool that is not idempotent that fails with
+  `unknown_outcome` during the call is reconciled at once, and `not_applied` ends it with a retryable
+  `tool_failed`; `unknown_outcome` carries `data.effect` and `data.cause`; a paragraph on auditing
+  exactly-once execution from the event log.
+- **Result bounds** (5.3, 5.4, 8.4, 8.10, 8.14): evidence bounds (`evidence_limit`), `DiffRef.files`
+  omitted beyond the runtime's limit, shorter `events` pages, a result and `run.completed` within one message
+  (`controller_failed` with `data.reason` `result_too_large`), and a host applies `diffs`, never a diff found
+  in `output`. One convention for limits in `data` (4.3): `limit` is a number for every code but
+  `budget_exceeded`, `bound` names the bound, `size` is the measured value.
+- `VERSIONING.md` records 1.4 (current revision) and the kind *worker*; `openapi.yaml` `info.version` is
+  `1.4`.
+
+#### Rust crates, 1.4 phase 1
+
+- `reins-protocol`: the module `depth` (`MAX_VALUE_DEPTH` 100, `MAX_STATE_DEPTH` 112, `MAX_WRAPPER_DEPTH`
+  16, `depth`, `too_deep`, iterative); the module `journal` (`ScriptState`, `JournalEntry`,
+  `JournalPending`, `JournalEntryType`); `Capability::Deadline`; `WorkerCapability` with `DurableLeases`;
+  the member `DecideRequest::deadline_ms`. **Struct literals:** code that builds a `DecideRequest` with a
+  struct literal must add `deadline_ms: None` (or use `DecideRequest::new`).
+- `reins-core`: `script` follows section 6.8: `ScriptErrorReason`, `action_digest`, `journal_size`,
+  `ScriptContext::input_with_schema`, `ScriptController::with_journal_limit` (clamped) and
+  `journal_limit`; `core/tests/script_fixtures.rs` replays `protocol/fixtures/journal`.
+
+#### Conformance, 1.4 phase 1
+
+- Scenarios `controller-decide-deadline`, `controller-decide-no-deadline`, `http-start-denied-settings`,
+  `payloads-nesting`, `workers-remote-durable-lease`, `workers-go-workers` and `workers-remote-go`; a run
+  that calls the crashing tool `text.crash` in `workers-tool-workers` and `workers-remote-tools`.
+- The scenario format gains `worker_packages` `go`, the placeholder `{gobin}`, the capability `deadline`, the
+  reply member `hold` and the step `release`. Results and `MATRIX.md` are regenerated when the runners have
+  caught up.
+
 
 #### Protocol, revision 1.3 (`protocol/`)
 
@@ -102,6 +167,17 @@ breaking.
   fixtures only; `bench/run.sh` runs them all.
 
 ### Changed
+
+- Protocol 1.4, phase 1: the invalid fixture `invalid/controller/DecideRequest/extra-member.json`, whose extra
+  member was `deadline_ms`, is replaced by `unknown-member.json` (`priority`), as `VERSIONING.md` section 4
+  requires when a new capability gives meaning to exactly what made a fixture invalid. The descriptions of
+  `EffectReconciled`, `DiffRef.files` and `CapabilityName` change.
+- `reins-core` `script`: every decide error has `data.reason`; arguments that cannot be described (not an
+  object or `null`, a name or workspace that is not valid, an emit name that is not a name) fail the decide
+  call with `bad_arguments` instead of reaching the script as an action error; a state that is not a script's
+  state, or an unreadable entry, is `bad_journal`; `not_deterministic` names the journal index in
+  `data.step`; the journal bound measures the RFC 8785 form of the state (before: its serde form) and applies
+  to the state written for a rejected `finish` too.
 
 - Licence: every package is licensed under the Apache License, Version 2.0 (SPDX `Apache-2.0`). The manifests
   declared `MIT OR Apache-2.0` without any licence text; the text is now `LICENSE` at the root, with a copy in

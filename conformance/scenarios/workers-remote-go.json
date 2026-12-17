@@ -1,0 +1,21 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-remote-go",
+  "category": "workers",
+  "title": "A remote tool worker written in Go leases the tool calls of a host controller's run over HTTP",
+  "description": "A remote worker (protocol section 11.6) built with the Go worker package's HTTP transport (bindings/go/worker/internal/testworkers/remote, worker.ServeHTTP) connects to the runtime's endpoint before the run starts and serves text.words, the same tool code that serves it as a process worker in workers-go-workers. The run's configuration names it with an entry of kind remote; the host's controller calls it and finishes with its value.",
+  "spec": ["11.6", "9", "7.3"],
+  "capabilities": ["tool", "finish"],
+  "worker_packages": ["go"],
+  "remote_workers": {"go-text": {"command": ["{gobin}/remote"]}},
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-go-workers)."},
+  "host": {"controllers": {"words": {"decisions": [{"action": {"type": "tool", "name": "text.words", "args": {"text": "hello remote go world"}}}, {"expect": {"event": {"type": "tool", "name": "text.words", "value": {"$exact": {"words": 4, "served_by": "go"}}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}},
+  "steps": [
+    {"op": "start", "run": "remote-go", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "words"}, "tools": ["text.words"], "policy": {"default": "allow"}, "workers": {"go-text": {"kind": "remote"}}}},
+    {"op": "await", "run": "remote-go", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"words": 4, "served_by": "go"}}}},
+    {"op": "await", "run": "remote-go", "event": {"type": "evidence.recorded", "evidence": {"name": "words", "passed": true, "summary": "4 words"}}},
+    {"op": "calls", "kind": "controller", "name": "words", "expect": {"invoked": 2}}
+  ]
+}

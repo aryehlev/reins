@@ -1,0 +1,64 @@
+{
+  "journal": [
+    {
+      "type": "model",
+      "name": "plan",
+      "args": "sha256:b4194e0b900312be17e92710b912afdf9c2441af638c32de9ca3ec47320de568",
+      "value": {
+        "steps": [
+          "read",
+          "edit"
+        ]
+      }
+    },
+    {
+      "type": "tool",
+      "name": "fs.read",
+      "args": "sha256:2a7b713785edb4f5ee706613d5494193732efb04b924833483b0a9d3585881d3",
+      "error": {
+        "code": "tool_failed",
+        "message": "no such file",
+        "data": {
+          "path": "missing.txt"
+        }
+      }
+    },
+    {
+      "type": "tool",
+      "name": "check",
+      "args": "sha256:d35e052cb1bb5e091f11a4cbe58da8b5acac2e041e53f3a62766f69d83ad226b",
+      "value": {
+        "passed": true
+      },
+      "evidence": [
+        {
+          "name": "tests",
+          "passed": true,
+          "summary": "12 passed",
+          "data": {
+            "passed": 12
+          },
+          "call": "run_42/3/call",
+          "effect": "run_42/3",
+          "tool": "check",
+          "workspace": "ws_1",
+          "revision": "rev_7"
+        }
+      ]
+    },
+    {
+      "type": "input",
+      "args": "sha256:81c386b81616364db6a7e326f27401fa49371c0de5ea16290c3e7868b8397710",
+      "value": "happy"
+    },
+    {
+      "type": "checkpoint",
+      "args": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677",
+      "value": {}
+    }
+  ],
+  "pending": {
+    "type": "checkpoint",
+    "args": "sha256:ae6b96d540eba40cc4ca270403d0199c544e3e08c88ba355bdf5537c35384da1"
+  }
+}

@@ -9,7 +9,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use reins_protocol::schema::{Definition, SchemaFile};
-use reins_protocol::{adapter, common, config, controller, envelope, error, events, host, model};
+use reins_protocol::{
+    adapter, common, config, controller, envelope, error, events, host, journal, model,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -148,6 +150,9 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Controller, "DecideReply" | "DecideReplyBase") => {
             through::<controller::DecideReply>(value)
         }
+        (Controller, "ScriptState") => through::<journal::ScriptState>(value),
+        (Controller, "JournalEntry") => through::<journal::JournalEntry>(value),
+        (Controller, "JournalPending") => through::<journal::JournalPending>(value),
 
         (Adapter, "WorkerHelloRequest") => through::<adapter::WorkerHelloRequest>(value),
         (Adapter, "WorkerHelloReply") => through::<adapter::WorkerHelloReply>(value),

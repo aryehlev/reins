@@ -523,8 +523,9 @@ fn typed_enumerations_match_the_schemas() {
     use reins_protocol::config::{ControllerKind, WorkerKind};
     use reins_protocol::events::{ActiveStatus, BudgetLimit, Event, ReconcileOutcome};
     use reins_protocol::host::{ArtifactEncoding, HostRequest};
+    use reins_protocol::journal::JournalEntryType;
     use reins_protocol::model::{Role, StopReason};
-    use reins_protocol::HostCapability;
+    use reins_protocol::{HostCapability, WorkerCapability};
 
     fn names<T: ToString>(values: &[T]) -> Value {
         Value::Array(
@@ -611,6 +612,21 @@ fn typed_enumerations_match_the_schemas() {
         assert!(
             described.contains(&format!("host capability {capability}")),
             "{capability}"
+        );
+    }
+    for capability in WorkerCapability::ALL {
+        assert!(
+            described.contains(&format!("worker capability {capability}")),
+            "{capability}"
+        );
+    }
+    for definition in ["JournalEntry", "JournalPending"] {
+        assert_eq!(
+            &names(JournalEntryType::ALL),
+            schema(
+                SchemaFile::Controller,
+                &format!("/$defs/{definition}/properties/type/enum")
+            )
         );
     }
     assert_eq!(

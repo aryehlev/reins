@@ -132,7 +132,7 @@ call, and the tool is never invoked.
 | `steps` | yes | The steps, run in order. |
 | `optional` | no | `{"reason": "..."}`: a binding that cannot express the scenario may report it as `unsupported` instead of `failed`. |
 | `expected_failure` | no | `{"reason": "...", "runners": ["go"]}`: a known defect makes the scenario fail for these runners, or for every runner when `runners` is absent. See [Verdicts](#verdicts). |
-| `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime, or `remote_workers`): some of `python` (`reins.worker`) and `typescript` (`reins/worker`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
+| `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime, or `remote_workers`): some of `python` (`reins.worker`), `typescript` (`reins/worker`) and `go` (the package `worker` of `bindings/go`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
 | `not_applicable` | no | `{"http": "why"}` or `{"pipes": "why"}`: the one transport the scenario cannot be played over, with the reason (at least 10 characters). `pipes` stands for the scenario's own transport. Required with `http` for transports `raw` and `fake` and for a `host` that serves policies; required with `pipes` with `remote_workers`. See [The HTTP transport](#the-http-transport). |
 | `remote_workers` | no | Over HTTP only: worker processes that the runner starts and that connect to the runtime's endpoint as remote workers (protocol section 11.6). See [Remote workers](#remote-workers). Only with transport `runtime` and `not_applicable.pipes`. |
 
@@ -149,6 +149,7 @@ value of the scenario (member names are not changed):
 | `{repo}` | The root of the repository, canonical: worker scenarios name the workers' source files with it. |
 | `{python}` | The absolute path of a Python 3.10 or later interpreter: the one running the runner (Python runner), or `python3` on `PATH`. |
 | `{node}` | The absolute path of a Node.js 22.18 or later (it runs `.ts` files): the one running the runner (TypeScript runner), or `node` on `PATH`. |
+| `{gobin}` | A directory holding the Go test workers, built once per runner process with `go -C {repo}/bindings/go build -o <dir>/ ./worker/internal/testworkers/...`, the first time a scenario names `{gobin}`. `go` is the toolchain running the runner (Go runner) or `go` on `PATH`; without one the scenario fails and says so. The directory holds `controller`, `texttool` and `remote` (with `.exe` on Windows). |
 
 A runner looks for an interpreter only when the scenario names its placeholder; when there is none,
 the scenario fails and says which interpreter it needs. Then the runner writes `files`, and it
@@ -241,9 +242,14 @@ The scenarios of category `http` check the transport itself:
 * `http-subscribe-resume`: an event stream opened before the runtime is killed and started again on
   the same SQLite file delivers every durable event once and in order, then ends (`subscribe` with
   `background`, then `collect`).
+* `http-start-denied-settings`: a `start` by `conformance-limited`, which may not start process
+  workers, that names one is refused with `denied`, `data.source` `settings`, `data.reason`
+  `process_workers_not_allowed` and `data.path` the worker's entry, and creates nothing (protocol
+  sections 4.3 and 8.3, revision 1.4).
 
-`workers-remote-tools` (category `workers`) runs tools served by remote workers of two other
-languages; see [Remote workers](#remote-workers).
+`workers-remote-tools` and `workers-remote-go` (category `workers`) run tools served by remote
+workers of other languages, and `workers-remote-durable-lease` a lease that survives a restart; see
+[Remote workers](#remote-workers) and [Restarting the runtime](#restarting-the-runtime).
 
 ### Templates
 
@@ -330,6 +336,7 @@ them.
 | `await` | `run`, `status` or `event`, `timeout_ms?` | With `status`: calls `result` with `wait_ms` of at most 1000 until the run has that status. It fails at once when the run reaches a different final status (`completed`, `failed`, `cancelled`). With `event`: reads `events` from cursor 0 (`wait_ms` at most 1000) until a durable event matches the pattern. It fails when the page says `done` first. | With `status`: the `result` result. With `event`: the first matching event. |
 | `calls` | `kind`, `name`, `expect`, `timeout_ms?` | Waits until what the host's handler `kind` (`controller`, `tool`, `model`, `policy`) `name` has seen matches `expect`. | `{invoked, cancelled, requests}`. See [Records](#records). |
 | `restart` | `mode` | `kill`: kills the runtime process at once, as a crash would. `close`: closes its standard input and waits for it to exit. Then it connects a new runtime process with the same arguments, the same scenario directory and the same host. See [Restarting the runtime](#restarting-the-runtime). | None. |
+| `release` | `hold` | Lets every reply of a host-served tool or model that waits on `hold` go, and every later one at once (see [The host](#the-host)). | None. |
 | `files` | `expect` | Reads every path named in `expect`, relative to the scenario directory. | An object that maps each path to its content as text, or to `null` when the file does not exist. `expect` is the only member, and it must match. |
 | `transcript` | `timeout_ms?` | (`fake` only) Waits until the fake runtime has played its whole transcript. Fails with the fake's own failure when it has one. | None. |
 
@@ -391,7 +398,7 @@ tools, models and policies.
 
 | Member | Meaning |
 |---|---|
-| `capabilities` | The capabilities offered in hello. Absent means all twelve of version 1: `model`, `tool`, `finish`, `fail`, `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget`. |
+| `capabilities` | The capabilities offered in hello. Absent means all of version 1: `model`, `tool`, `finish`, `fail`, `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget` and, since protocol revision 1.4, `deadline`. |
 | `controllers` | Name to `{decisions: [...]}`. |
 | `tools` | Name to a tool specification (`description`, `input_schema`, `output_schema?`, `effects`, `idempotent`, `isolation?`, protocol section 5.2) plus `replies`. |
 | `models` | Name to `{replies: [...]}`. |
@@ -425,6 +432,10 @@ last item. A reply:
     for the invocation, then count a cancellation (`calls` `cancelled`) and reply with error
     `cancelled`. If no cancel arrives within the invocation's `deadline_ms` (at most 60 s), reply
     with `deadline_exceeded`.
+* `hold` (a name), with `value` or `error`: after the progress items, wait until a `release` step
+  names this hold (at once when one already has), then reply. Meanwhile a `cancel` ends the
+  invocation as with `block`. Over HTTP the invocation is a lease of the host's remote worker,
+  which keeps it alive while it waits, across a `restart` too (see below).
 
 **Policies.** The first rule whose `when` pattern matches the policy query (the invocation's `args`,
 a PolicyQuery, protocol section 8.12) decides: the reply is `{decision, reason?, deadline_ms?}`
@@ -462,7 +473,12 @@ Recovery scenarios restart the runtime in the middle of a run (protocol section 
    the process to exit (the Rust runner also requires status 0). Either way, every call the binding still has in flight fails,
    and every served invocation in flight is abandoned. Over HTTP the runner stops and starts the
    runtime behind the same address instead, and the connections stay (see
-   [The HTTP transport](#the-http-transport)).
+   [The HTTP transport](#the-http-transport)). There the host's remote worker lists the worker
+   capability `durable_leases` (protocol section 11.6, revision 1.4) and keeps it: a leased tool or
+   model invocation that is still running (a `hold` reply) is not abandoned; the worker keeps
+   renewing its lease and sending its steps again, with a growing delay, until they are answered or
+   the lease would have expired, so the runtime restores the lease and takes the reply
+   (`workers-remote-durable-lease`).
 2. The runner connects again exactly as at the start: same binary, same `runtime.args` (which name
    the SQLite store and the state directory under `{tmp}`), same working directory, same host
    (capabilities, `provides`, handlers). The new connection's handshake is not a step.
@@ -487,19 +503,36 @@ starts and stops itself (protocol section 8.12):
   Python tool worker and the built-in `workspace.read` and `workspace.write`, in a local workspace
   under `{tmp}`.
 
+* `workers-go-workers`: a Go controller worker (`{gobin}/controller`, a `reins.Script` named
+  `go-words` served with the package `worker` of `bindings/go`) reads a file with the built-in
+  `workspace.read`, upper-cases it with `text.upper` from the TypeScript tool worker, counts its
+  words with `text.words` from the Go tool worker (`{gobin}/texttool`), emits `x_go.counted` and
+  finishes. Its workers are processes the runtime starts, so it is played over pipes only.
+
+`workers-tool-workers` has a second run, and `workers-remote-tools` a last one, that call
+`text.crash`: a tool of the Python test worker that is not idempotent and whose worker exits with
+status 3 during the call. The runtime reconciles the interrupted effect at once (protocol section
+10.3, revision 1.4): `effect.reconciled` with outcome `unknown` comes before `tool.failed` with
+`unknown_outcome`. A runner does not treat a worker that exited on its own as a failure.
+
 Every runner plays them through its own binding, so each worker SDK is checked with a Rust, Go,
 Python and TypeScript host. `worker_packages` names the SDKs a scenario runs, and MATRIX.md has a
-"Worker packages" table of them. The Go binding has no worker SDK, so no scenario has a Go worker.
-These scenarios need Python 3.10 or later and Node.js 22.18 or later wherever they run (see
-[placeholders](#the-scenario-directory-and-placeholders)).
+"Worker packages" table of them. The Go test workers live in
+`bindings/go/worker/internal/testworkers/{controller,texttool,remote}`: `texttool` serves
+`text.words` (`{"text"}` to `{"words", "served_by": "go"}` with the evidence `words`, summary
+`<n> words`), `remote` serves the same tool as a remote worker, and `controller` serves `go-words`.
+These scenarios need Python 3.10 or later, Node.js 22.18 or later and, for `{gobin}`, a Go toolchain
+wherever they run (see [placeholders](#the-scenario-directory-and-placeholders)).
 
 #### Remote workers
 
 `workers-remote-tools` runs the same tool code as `workers-tool-workers`, served over HTTP instead:
 the TypeScript worker SDK's HTTP transport (`serveHTTP`) serves `text.upper` and the Python worker
 SDK's (`serve_http`) serves `text.stats`, and the run's `config.workers` names them with entries of
-kind `remote`. A scenario's `remote_workers` maps each worker name to `{"command": [...], "env"?:
-{...}}` (with the placeholders `{repo}`, `{python}` and `{node}`). Over HTTP, after the runtime is
+kind `remote`. `workers-remote-go` does the same with the Go worker package's HTTP transport
+(`worker.ServeHTTP`, `{gobin}/remote`) serving `text.words`. A scenario's `remote_workers` maps each
+worker name to `{"command": [...], "env"?: {...}}` (with the placeholders `{repo}`, `{python}`,
+`{node}` and `{gobin}`). Over HTTP, after the runtime is
 listening, the runner writes the token of `conformance-workers` to `{tmp}/.http/worker-<name>.token`
 and starts each command with these environment variables, plus `env`:
 
@@ -510,7 +543,9 @@ and starts each command with these environment variables, plus `env`:
 | `REINS_WORKER` | The worker's name: the key in `remote_workers`. |
 
 The worker announces itself and prints a line `ready`; a worker that does not within 30 s fails the
-scenario, with what it wrote on standard error. After the steps, the runner stops it by process ID.
+scenario, with what it wrote on standard error. After the steps, the runner stops it by process ID;
+one that has already exited (as the Python worker does in the last run of `workers-remote-tools`)
+is only reaped.
 
 ### Verdicts
 

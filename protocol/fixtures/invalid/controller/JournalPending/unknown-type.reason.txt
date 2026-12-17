@@ -1,0 +1,1 @@
+finish is not an action a journal records.

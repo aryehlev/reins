@@ -46,9 +46,10 @@ RUNTIME_ONLY = "raw"
 WORKER_PACKAGES = {
     "python": "`reins.worker` of bindings/python",
     "typescript": "`reins/worker` of bindings/typescript",
+    "go": "the package `worker` of bindings/go",
 }
 CAPABILITIES = ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit",
-                "children", "verify", "workspaces", "budget"]
+                "children", "verify", "workspaces", "budget", "deadline"]
 HOST_OPS = ["hello", "start", "events", "subscribe", "unsubscribe", "signal", "resolve", "cancel",
             "resume", "result", "artifact"]
 SERVED = ["controllers", "tools", "models", "policies"]

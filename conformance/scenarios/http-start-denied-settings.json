@@ -1,0 +1,19 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "http-start-denied-settings",
+  "category": "http",
+  "title": "A start the runtime's settings do not allow is denied with source settings, and nothing is created",
+  "description": "The principal conformance-limited may act as a host but may not start process workers (protocol section 11.2). A start whose configuration names a process worker is refused with denied, data.source settings, data.reason process_workers_not_allowed and data.path the worker's entry (sections 4.3 and 8.3, revision 1.4); the run does not exist afterwards. The same principal can start a run without process workers. Both starts name the remote worker conformance-host, which serves the host's controller, themselves: the rewrite of a controller of kind host (conformance/README.md, The HTTP transport) is the host's, and these steps are another principal's.",
+  "spec": ["8.3", "4.3", "11.2"],
+  "capabilities": ["finish"],
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Principals and their settings exist only over HTTP: a pipe's host may start whatever the runtime's command line allows."},
+  "host": {"controllers": {"done": {"decisions": [{"action": {"type": "finish", "output": {"done": true}}}]}}},
+  "steps": [
+    {"op": "start", "principal": "limited", "run": "with-worker", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "conformance-host", "name": "done"}, "workers": {"conformance-host": {"kind": "remote"}, "never": {"command": ["conformance-worker-that-is-never-started"]}}}, "error": {"code": "denied", "data": {"source": "settings", "reason": "process_workers_not_allowed", "path": "/config/workers/never"}}},
+    {"op": "result", "principal": "limited", "run": "with-worker", "error": {"code": "not_found"}},
+    {"op": "start", "principal": "limited", "run": "without-worker", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "conformance-host", "name": "done"}, "workers": {"conformance-host": {"kind": "remote"}}}},
+    {"op": "await", "run": "without-worker", "status": "completed", "expect": {"output": {"$exact": {"done": true}}}}
+  ]
+}

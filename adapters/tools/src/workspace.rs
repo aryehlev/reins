@@ -169,7 +169,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a file's metadata must still say for its cached digest to be trusted.
+/// What a file's metadata must still say for its cached digest to be trusted: size and
+/// modification time everywhere; on Unix also the change time, the inode and the mode; on
+/// Windows the creation time and the file attributes (the file index, Windows' inode, needs an
+/// unstable API). What the key misses, the racy-time rehash and the reconciliation by content
+/// catch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StatKey {
     size: u64,
@@ -180,12 +184,18 @@ struct StatKey {
     inode: (u64, u64),
     #[cfg(unix)]
     mode: u32,
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(windows)]
+    attributes: u32,
 }
 
 impl StatKey {
     fn of(meta: &fs::Metadata) -> Self {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
         Self {
             size: meta.len(),
             modified: meta.modified().ok(),
@@ -195,6 +205,10 @@ impl StatKey {
             inode: (meta.dev(), meta.ino()),
             #[cfg(unix)]
             mode: meta.mode(),
+            #[cfg(windows)]
+            created: meta.creation_time(),
+            #[cfg(windows)]
+            attributes: meta.file_attributes(),
         }
     }
 }
@@ -220,6 +234,68 @@ struct Core {
     skipped: Mutex<Vec<String>>,
     /// Serializes scans and changes.
     op: Mutex<()>,
+    /// The platform's rules.
+    platform: PlatformRules,
+    /// Whether the root's file system folds names (probed at open, or set by `platform`).
+    folding: bool,
+    /// With [`PlatformRules::manifest_modes`]: the paths whose last known kind is executable
+    /// (from the manifest the workspace started from, every scan and every change).
+    exec: Mutex<BTreeSet<String>>,
+}
+
+/// How a workspace treats what differs between platforms. [`PlatformRules::native`] (the
+/// default) is this platform's; tests run the Windows rules on any platform with
+/// [`PlatformRules::windows`] ([`DirWorkspacesBuilder::platform`]).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlatformRules {
+    /// Refuse paths with names Windows cannot hold (`validation_failed`, `data.reason`
+    /// `windows_name`).
+    pub windows_names: bool,
+    /// Whether the file system folds names; `None` probes it when a workspace is opened.
+    pub name_folding: Option<bool>,
+    /// File modes come from the manifests, not from the file system (which has no mode bits): a
+    /// file keeps the kind it last had in the workspace, a new file is not executable.
+    pub manifest_modes: bool,
+    /// Changes may create symbolic links (otherwise `validation_failed`, `data.reason`
+    /// `links_unsupported`).
+    pub links: bool,
+}
+
+impl PlatformRules {
+    /// The rules of the platform this is compiled for: on Windows names are checked, modes come
+    /// from the manifests and links are not created; folding is probed everywhere.
+    pub fn native() -> Self {
+        Self {
+            windows_names: cfg!(windows),
+            name_folding: None,
+            manifest_modes: !cfg!(unix),
+            links: cfg!(unix),
+        }
+    }
+
+    /// The rules of Windows on NTFS (folding names), whatever the platform.
+    pub fn windows() -> Self {
+        Self {
+            windows_names: true,
+            name_folding: Some(true),
+            manifest_modes: true,
+            links: false,
+        }
+    }
+}
+
+impl Default for PlatformRules {
+    fn default() -> Self {
+        Self::native()
+    }
+}
+
+/// Whether `error` is the refusal of a path that names an entry spelled differently on a file
+/// system that folds names.
+fn collided(error: &ErrorObject) -> bool {
+    error.code == ErrorCode::ValidationFailed
+        && error.data_member("reason").and_then(Value::as_str) == Some(error::NAME_COLLISION_REASON)
 }
 
 fn io_error(what: &str) -> impl Fn(io::Error) -> ErrorObject + '_ {
@@ -251,21 +327,59 @@ impl Core {
     }
 
     fn resolve(&self, rel: &str, access: Access) -> Result<PathBuf, ErrorObject> {
+        self.platform_check(rel)?;
         path::resolve(&self.root, rel, access).map_err(|reason| error::bad_path(rel, reason))
     }
 
     /// The location of `rel` itself: parents are resolved (links followed inside the root),
     /// the last component is not followed.
     fn locate(&self, rel: &str) -> Result<PathBuf, ErrorObject> {
+        self.platform_check(rel)?;
         let (parent, name) = match rel.rsplit_once('/') {
             Some((parent, name)) => (Some(parent), name),
             None => (None, rel),
         };
         let dir = match parent {
-            Some(parent) => self.resolve(parent, Access::Read)?,
+            Some(parent) => path::resolve(&self.root, parent, Access::Read)
+                .map_err(|reason| error::bad_path(parent, reason))?,
             None => self.root.clone(),
         };
         Ok(dir.join(name))
+    }
+
+    /// The checks of the platform's rules on a normalized path: names Windows cannot hold, and on
+    /// a file system that folds names, the exact on-disk spelling of every existing component.
+    fn platform_check(&self, rel: &str) -> Result<(), ErrorObject> {
+        if self.platform.windows_names {
+            path::windows_names(rel).map_err(|reason| error::bad_path(rel, reason))?;
+        }
+        if self.folding {
+            path::spelling(&self.root, rel, &mut path::Listings::new())
+                .map_err(|collision| error::name_collision(&collision))?;
+        }
+        Ok(())
+    }
+
+    /// The kind of the regular file `rel` with metadata `meta`: from the mode bits, or with
+    /// [`PlatformRules::manifest_modes`] the kind the workspace last recorded for the path.
+    fn file_kind(&self, rel: &str, meta: &fs::Metadata) -> Kind {
+        let executable = if self.platform.manifest_modes {
+            lock(&self.exec).contains(rel)
+        } else {
+            fsutil::is_executable(meta)
+        };
+        if executable {
+            Kind::Exec
+        } else {
+            Kind::File
+        }
+    }
+
+    /// Record the kinds of a manifest (with [`PlatformRules::manifest_modes`]).
+    fn record_kinds<'a>(&self, executable: impl Iterator<Item = &'a String>) {
+        if self.platform.manifest_modes {
+            *lock(&self.exec) = executable.cloned().collect();
+        }
     }
 
     fn scan(&self) -> Result<(RevisionId, Manifest), ErrorObject> {
@@ -314,11 +428,7 @@ impl Core {
                         lock(&self.skipped).push(entry.path.clone());
                         continue;
                     }
-                    let kind = if fsutil::is_executable(&meta) {
-                        Kind::Exec
-                    } else {
-                        Kind::File
-                    };
+                    let kind = self.file_kind(&entry.path, &meta);
                     let key = StatKey::of(&meta);
                     let known = cache
                         .get(&entry.path)
@@ -369,6 +479,12 @@ impl Core {
         }
         cache.retain(|path, _| manifest.contains_key(path));
         drop(cache);
+        self.record_kinds(
+            manifest
+                .iter()
+                .filter(|(_, item)| item.kind == Kind::Exec)
+                .map(|(path, _)| path),
+        );
         let revision = self
             .objects
             .save(&manifest)
@@ -376,9 +492,20 @@ impl Core {
         Ok((revision, manifest))
     }
 
+    /// [`Core::resolve`] for a read: a path that names an entry spelled differently on a file
+    /// system that folds names reads as absent (`None`), as it is absent from the manifest.
+    fn resolve_read(&self, rel: &str) -> Result<Option<PathBuf>, ErrorObject> {
+        match self.resolve(rel, Access::Read) {
+            Err(error) if collided(&error) => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject> {
         let rel = self.rel(path)?;
-        let full = self.resolve(&rel, Access::Read)?;
+        let Some(full) = self.resolve_read(&rel)? else {
+            return Ok(None);
+        };
         match fs::metadata(&full) {
             Ok(meta) if meta.is_dir() => return Ok(None),
             Ok(_) => {}
@@ -394,7 +521,9 @@ impl Core {
     fn read_limited(&self, path: &str, limit: u64) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
         use std::io::Read as _;
         let rel = self.rel(path)?;
-        let full = self.resolve(&rel, Access::Read)?;
+        let Some(full) = self.resolve_read(&rel)? else {
+            return Ok(None);
+        };
         match fs::metadata(&full) {
             Ok(meta) if meta.is_dir() => return Ok(None),
             Ok(_) => {}
@@ -417,7 +546,10 @@ impl Core {
     /// base and result digests of a change to a link are those of the link.
     fn hash(&self, path: &str) -> Result<Option<Digest>, ErrorObject> {
         let rel = self.rel(path)?;
-        let full = self.locate(&rel)?;
+        let full = match self.locate(&rel) {
+            Err(error) if collided(&error) => return Ok(None),
+            other => other?,
+        };
         match fs::symlink_metadata(&full) {
             Ok(meta) if meta.is_dir() => return Ok(None),
             Ok(meta) if meta.file_type().is_symlink() => {
@@ -468,11 +600,7 @@ impl Core {
             Err(error) => return read_failure(rel, &error).map(|()| None),
         };
         Ok(Some(Node {
-            kind: if fsutil::is_executable(&meta) {
-                Kind::Exec
-            } else {
-                Kind::File
-            },
+            kind: self.file_kind(rel, &meta),
             content,
         }))
     }
@@ -632,7 +760,15 @@ fn commit(core: &Core, before: &Tree, after: &Tree) -> Result<(), ErrorObject> {
             .collect())
     };
     let counted = listed(core)?;
-    apply_tree(&core.root, before, after, |rel| core.locate(rel))?;
+    write_tree(
+        &core.root,
+        before,
+        after,
+        |rel| core.locate(rel),
+        Links::Checked {
+            create: core.platform.links,
+        },
+    )?;
     let counts = listed(core)?;
     let mut hidden: Vec<String> = Vec::new();
     for (rel, next) in after {
@@ -648,9 +784,18 @@ fn commit(core: &Core, before: &Tree, after: &Tree) -> Result<(), ErrorObject> {
         }
     }
     if hidden.is_empty() {
+        if core.platform.manifest_modes {
+            let mut exec = lock(&core.exec);
+            for (rel, next) in after {
+                match next {
+                    Some(node) if node.kind == Kind::Exec => exec.insert(rel.clone()),
+                    _ => exec.remove(rel),
+                };
+            }
+        }
         return Ok(());
     }
-    write_tree(&core.root, after, before, |rel| core.locate(rel), false).map_err(|error| {
+    write_tree(&core.root, after, before, |rel| core.locate(rel), Links::AsBefore).map_err(|error| {
         errors::internal(format!(
             "a change that hides files from the workspace's content could not be undone: {}",
             error.message
@@ -684,24 +829,45 @@ struct Change<'a> {
 /// as it will be afterwards ([`path::resolve_link`] with the change as its plan), so that links
 /// created together cannot combine into a way out. While staging, each directory a file is
 /// written into is checked again after it was created.
+///
+/// Where the platform's workspaces do not create symbolic links (Windows), a change that would
+/// create one is refused with `links_unsupported` before anything is written.
 pub(crate) fn apply_tree(
     root: &Path,
     before: &Tree,
     after: &Tree,
     locate: impl Fn(&str) -> Result<PathBuf, ErrorObject>,
 ) -> Result<(), ErrorObject> {
-    write_tree(root, before, after, locate, true)
+    write_tree(
+        root,
+        before,
+        after,
+        locate,
+        Links::Checked {
+            create: PlatformRules::native().links,
+        },
+    )
 }
 
-/// [`apply_tree`]; with `check_links` false the targets of links are not checked (used to put
-/// back exactly what was there before, links of the repository included).
+/// How [`write_tree`] treats the symbolic links a change creates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Links {
+    /// Their targets must lead inside the root; with `create` false a change that creates one is
+    /// refused (`links_unsupported`).
+    Checked { create: bool },
+    /// Put back exactly what was there before, links of the repository included, unchecked.
+    AsBefore,
+}
+
+/// [`apply_tree`] with the treatment of links given.
 fn write_tree(
     root: &Path,
     before: &Tree,
     after: &Tree,
     locate: impl Fn(&str) -> Result<PathBuf, ErrorObject>,
-    check_links: bool,
+    links: Links,
 ) -> Result<(), ErrorObject> {
+    let check_links = links != Links::AsBefore;
     let mut changes: Vec<Change<'_>> = Vec::new();
     for (rel, next) in after {
         let previous = before.get(rel).cloned().flatten();
@@ -760,6 +926,9 @@ fn write_tree(
                     "lies beneath a file or link the same change creates",
                 ));
             }
+        }
+        if node.kind == Kind::Link && links == (Links::Checked { create: false }) {
+            return Err(error::links_unsupported(change.rel));
         }
         if node.kind == Kind::Link && check_links {
             let target = fsutil::link_target(&node.content);
@@ -844,7 +1013,7 @@ fn write_tree(
                 )));
             }
         }
-        if let Err(error) = fs::rename(temp, location) {
+        if let Err(error) = fsutil::rename_retrying(temp, location) {
             cleanup(&staged[index..]);
             return Err(errors::internal(format!(
                 "the change was only partly written ({} of {} files): {error}",
@@ -917,6 +1086,7 @@ struct Shared {
     open: Mutex<HashMap<(String, String), Arc<DirWorkspace>>>,
     fallback: Option<Arc<dyn WorkspaceProvider>>,
     git_timeout: Duration,
+    platform: PlatformRules,
 }
 
 impl Shared {
@@ -1166,6 +1336,7 @@ pub struct DirWorkspacesBuilder {
     defaults: WorkspaceOptions,
     fallback: Option<Arc<dyn WorkspaceProvider>>,
     git_timeout: Duration,
+    platform: PlatformRules,
 }
 
 impl DirWorkspacesBuilder {
@@ -1198,6 +1369,15 @@ impl DirWorkspacesBuilder {
         self
     }
 
+    /// The platform rules of every workspace (default [`PlatformRules::native`]); a test seam
+    /// that runs another platform's rules here.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn platform(mut self, rules: PlatformRules) -> Self {
+        self.platform = rules;
+        self
+    }
+
     /// The provider. Creates the state directory.
     pub fn build(self) -> io::Result<DirWorkspaces> {
         fsutil::create_dirs(&self.state)?;
@@ -1210,6 +1390,7 @@ impl DirWorkspacesBuilder {
                 open: Mutex::new(HashMap::new()),
                 fallback: self.fallback,
                 git_timeout: self.git_timeout,
+                platform: self.platform,
             }),
         })
     }
@@ -1224,6 +1405,7 @@ impl DirWorkspaces {
             defaults: WorkspaceOptions::default(),
             fallback: None,
             git_timeout: Duration::from_secs(600),
+            platform: PlatformRules::native(),
         }
     }
 
@@ -1417,27 +1599,58 @@ fn kind_json(kind: &WorkspaceKind) -> &str {
 }
 
 impl DirWorkspace {
+    /// The core of workspace `id` of `run` over `root`; `kinds` names the manifest whose kinds
+    /// the files start with when modes come from the manifests (the base revision when reopened,
+    /// the parent's revision for a fork).
     fn core(
         shared: &Arc<Shared>,
-        run: &RunId,
+        (run, id): (&RunId, &WorkspaceId),
         root: PathBuf,
         options: &WorkspaceOptions,
-    ) -> Arc<Core> {
-        Arc::new(Core {
+        kinds: Option<&RevisionId>,
+    ) -> Result<Arc<Core>, ErrorObject> {
+        let platform = shared.platform;
+        let folding = platform.name_folding.unwrap_or_else(|| {
+            fsutil::name_folding(&root, &shared.workspace_dir(run, id))
+        });
+        let objects = Objects::new(shared.run_dir(run));
+        let mut exec = BTreeSet::new();
+        if let (true, Some(revision)) = (platform.manifest_modes, kinds) {
+            if let Some(manifest) = objects
+                .load(revision)
+                .map_err(io_error("reading a revision"))?
+            {
+                exec = manifest
+                    .into_iter()
+                    .filter(|(_, item)| item.kind == Kind::Exec)
+                    .map(|(path, _)| path)
+                    .collect();
+            }
+        }
+        Ok(Arc::new(Core {
             root,
             rules: shared.rules(options),
-            objects: Objects::new(shared.run_dir(run)),
+            objects,
             cache: Mutex::new(HashMap::new()),
             skipped: Mutex::new(Vec::new()),
             op: Mutex::new(()),
-        })
+            platform,
+            folding,
+            exec: Mutex::new(exec),
+        }))
     }
 
     async fn create(
         shared: &Arc<Shared>,
         created: Created,
     ) -> Result<Arc<DirWorkspace>, ErrorObject> {
-        let core = Self::core(shared, &created.run, created.root.clone(), &created.options);
+        let core = Self::core(
+            shared,
+            (&created.run, &created.id),
+            created.root.clone(),
+            &created.options,
+            created.expected.as_ref(),
+        )?;
         let (base_revision, _) = blocking(core.clone(), |core| core.scan()).await?;
         if let Some(expected) = &created.expected {
             if *expected != base_revision {
@@ -1516,7 +1729,7 @@ impl DirWorkspace {
             .as_str()
             .and_then(|parent| WorkspaceId::new(parent).ok());
         let origin = meta["origin"].as_str().map(PathBuf::from);
-        let core = Self::core(shared, run, root, &options);
+        let core = Self::core(shared, (run, id), root, &options, Some(&base_revision))?;
         Ok(Arc::new(DirWorkspace {
             id: id.clone(),
             run: run.clone(),
@@ -1561,6 +1774,14 @@ impl DirWorkspace {
     /// a disposable copy).
     pub fn has_git(&self) -> bool {
         self.git
+    }
+
+    /// Whether the working directory's file system folds names (case-insensitive, as NTFS and
+    /// APFS are by default). Then a path must name an existing entry with its exact on-disk
+    /// spelling: a change to `A.txt` where `a.txt` exists fails with `validation_failed`,
+    /// `data.reason` `name_collision` and `data.existing`, and a read of `A.txt` finds nothing.
+    pub fn name_folding(&self) -> bool {
+        self.core.folding
     }
 
     /// What the last scan left out of the content although it is under the root and not

@@ -17,9 +17,18 @@
 //! crate forbids `unsafe` and the standard library has no `openat`. Tools of one run execute one
 //! at a time, so only a process outside the run can race, and such a process is outside what a
 //! workspace can contain anyway.
+//!
+//! Names that are aliases of `.git` on NTFS or HFS+ ([`is_git_alias`]: `.git.`, `git~1`,
+//! `.git::$INDEX_ALLOCATION`, `.g\u{200c}it`) count as `.git` on every platform, because a
+//! repository written on Linux may be checked out on Windows or macOS. Names Windows cannot hold
+//! ([`windows_name_problem`]: device names such as `aux.c`, `<>:"|?*`, a trailing dot or space) are
+//! refused on Windows only: they are legal elsewhere, and real repositories use them. On a file
+//! system that folds names (case-insensitive, or normalization-insensitive like APFS), a path must
+//! name an entry with its exact on-disk spelling ([`spelling`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -35,8 +44,16 @@ pub fn representable(path: &str) -> bool {
         && !path.ends_with(char::is_whitespace)
 }
 
-/// The canonical workspace-relative form of `path`, or why it is refused.
+/// The canonical workspace-relative form of `path`, or why it is refused. On Windows a component
+/// that cannot be a Windows file name ([`windows_name_problem`]) is refused too.
 pub fn normalize(path: &str) -> Result<String, String> {
+    normalize_for(path, cfg!(windows))
+}
+
+/// [`normalize`] with the Windows name rules on (`windows`) or off, whatever the platform: the
+/// rules are tested on every platform through this function.
+#[doc(hidden)]
+pub fn normalize_for(path: &str, windows: bool) -> Result<String, String> {
     if path.is_empty() {
         return Err("is empty".to_owned());
     }
@@ -74,14 +91,155 @@ pub fn normalize(path: &str) -> Result<String, String> {
                 .to_owned(),
         );
     }
+    if windows {
+        windows_names(&normal)?;
+    }
     Ok(normal)
 }
 
-/// Whether a normalized path lies inside a `.git` directory (any letter case), which workspace
-/// tools never read or write: git's own data is reached through the git tools only.
+/// The start of the reason [`normalize`] gives for a name Windows cannot hold; the crate's errors
+/// recognise it to add `data.reason` `windows_name`.
+pub const WINDOWS_NAME: &str = "is not a valid file name on Windows";
+
+/// `Ok` when every component of the normalized `rel` can be a Windows file name.
+pub fn windows_names(rel: &str) -> Result<(), String> {
+    for part in rel.split('/') {
+        if let Some(problem) = windows_name_problem(part) {
+            return Err(format!("{WINDOWS_NAME}: {part:?} {problem}"));
+        }
+    }
+    Ok(())
+}
+
+/// The device names of Windows: a file name whose part before the first `.` is one of them (any
+/// letter case, trailing spaces ignored) opens the device instead of a file.
+const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+/// Why a name (one component) cannot be a file name on Windows, if it cannot: a reserved device
+/// name with any extension (`CON`, `nul.txt`, `COM1`, `LPT9.log`, `COM¹`, `CONIN$`), a character
+/// Windows does not allow (`<>:"/\|?*` and control characters; `:` also opens an alternate data
+/// stream), or a trailing dot or space (Win32 removes them, so `.git.` is `.git`).
+pub fn windows_name_problem(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("is empty");
+    }
+    if name
+        .chars()
+        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    {
+        return Some("contains a character Windows does not allow in file names (<>:\"/\\|?* or a control character)");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Some("ends with a dot or a space, which Windows removes");
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_uppercase();
+    let numbered = |prefix: &str| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            let mut chars = rest.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    if DEVICE_NAMES.contains(&upper.as_str()) || numbered("COM") || numbered("LPT") {
+        return Some("is a reserved device name");
+    }
+    None
+}
+
+/// Whether a code point is one HFS+ ignores in names (git's `is_hfs_dotgit` list).
+fn hfs_ignorable(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Whether a component is an alias of `.git` on NTFS or HFS+ (git's `is_ntfs_dotgit` and
+/// `is_hfs_dotgit`): `.git` in any letter case after removing the code points HFS+ ignores
+/// (U+200C–U+200F, U+202A–U+202E, U+206A–U+206F, U+FEFF), everything from the first `:` (an
+/// alternate data stream) and trailing dots and spaces; or the short name `git~` followed by
+/// digits. Workspace tools treat every such name as `.git`, on every platform.
+pub fn is_git_alias(name: &str) -> bool {
+    let visible: String = name.chars().filter(|c| !hfs_ignorable(*c)).collect();
+    let stream = visible.split(':').next().unwrap_or("");
+    let trimmed = stream.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    trimmed.len() > 4
+        && trimmed.is_char_boundary(4)
+        && trimmed[..4].eq_ignore_ascii_case("git~")
+        && trimmed[4..].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// A Windows path without its verbatim prefix where Win32 can express it: `\\?\C:\x` becomes
+/// `C:\x` and `\\?\UNC\server\share\x` becomes `\\server\share\x`. A path that Win32 would
+/// read differently without the prefix (a component it rewrites, such as `x.` or `aux`, or `.`
+/// and `..` components) and every other path are returned unchanged. String level only.
+pub fn simplify_verbatim(path: &str) -> Cow<'_, str> {
+    let (prefix, rest) = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        (r"\\", rest)
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let drive = rest.as_bytes();
+        // Only `X:\…`: `\\?\X:` without a separator would become drive-relative.
+        if drive.len() < 3 || !drive[0].is_ascii_alphabetic() || drive[1] != b':' || drive[2] != b'\\'
+        {
+            return Cow::Borrowed(path);
+        }
+        ("", rest)
+    } else {
+        return Cow::Borrowed(path);
+    };
+    let names = if prefix.is_empty() {
+        rest.get(3..).unwrap_or("")
+    } else {
+        rest
+    };
+    let expressible = names.is_empty()
+        || names.split('\\').all(|part| {
+            !part.is_empty() && part != "." && part != ".." && windows_name_problem(part).is_none()
+        });
+    if expressible {
+        Cow::Owned(format!("{prefix}{rest}"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
+/// The part of the Windows path `location` below `root`, both simplified
+/// ([`simplify_verbatim`]); the drive letter compares in any case. `None` when `location` is not
+/// below `root`, or when either still needs its verbatim prefix.
+pub(crate) fn windows_inside(root: &str, location: &str) -> Option<String> {
+    let (root, location) = (simplify_verbatim(root), simplify_verbatim(location));
+    if root.starts_with(r"\\?\") || location.starts_with(r"\\?\") {
+        return None;
+    }
+    let root = root.trim_end_matches('\\');
+    if location.len() < root.len() || !location.is_char_boundary(root.len()) {
+        return None;
+    }
+    let (head, rest) = location.split_at(root.len());
+    let drive = root.len() >= 2 && root.as_bytes()[1] == b':';
+    let same = if drive {
+        head[..2].eq_ignore_ascii_case(&root[..2]) && head[2..] == root[2..]
+    } else {
+        head == root
+    };
+    if !same {
+        return None;
+    }
+    match rest.strip_prefix('\\') {
+        Some(rest) => Some(rest.to_owned()),
+        None if rest.is_empty() => Some(String::new()),
+        None => None,
+    }
+}
+
+/// Whether a normalized path lies inside a `.git` directory (any letter case, or any alias of
+/// `.git` on NTFS or HFS+: [`is_git_alias`]), which workspace tools never read or write: git's own
+/// data is reached through the git tools only.
 pub fn in_git_dir(path: &str) -> bool {
-    path.split('/')
-        .any(|part| part.eq_ignore_ascii_case(".git"))
+    path.split('/').any(is_git_alias)
 }
 
 /// What a resolution is for.
@@ -256,17 +414,108 @@ fn walk(
     Ok(current)
 }
 
-/// `Ok` when the absolute `location` lies inside `root` and outside `.git`.
+/// `Ok` when the absolute `location` lies inside `root` and outside `.git` (and its aliases,
+/// [`is_git_alias`]). On Windows both go through [`simplify_verbatim`] first, so a canonical
+/// (verbatim) root and a link target written without the prefix compare; a location that still
+/// needs the prefix is refused.
 pub fn confined(root: &Path, location: &Path) -> Result<(), String> {
-    let Ok(inside) = location.strip_prefix(root) else {
-        return Err("leaves the workspace".to_owned());
+    let outside = || "leaves the workspace".to_owned();
+    let names: Vec<String> = if cfg!(windows) {
+        let inside = windows_inside(&root.to_string_lossy(), &location.to_string_lossy())
+            .ok_or_else(outside)?;
+        inside
+            .split('\\')
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        let inside = location.strip_prefix(root).map_err(|_| outside())?;
+        inside
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect()
     };
-    if inside.components().any(|part| {
-        part.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(".git")
-    }) {
+    if names.iter().any(|part| is_git_alias(part)) {
         return Err("lies inside .git; use the git tools for repository data".to_owned());
+    }
+    Ok(())
+}
+
+/// What [`spelling`] found: on a file system that folds names, the path reaches an entry that is
+/// spelled differently on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collision {
+    /// The path as requested.
+    pub path: String,
+    /// The path with the on-disk spelling of the entry it reaches, when it could be told.
+    pub existing: Option<String>,
+}
+
+/// How names compare on a file system that folds them: Unicode lower case of the NFC form, so
+/// that `A.txt` and `a.txt`, and `é` composed and decomposed, are one name (NTFS folds case, APFS
+/// and HFS+ case and normalization).
+pub fn fold_name(name: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+        .normalize(name)
+        .to_lowercase()
+}
+
+/// Directory listings read during one call of [`spelling`]: each directory is read once.
+pub type Listings = HashMap<PathBuf, Option<Vec<OsString>>>;
+
+/// On a file system that folds names: `Ok` when every component of the normalized `rel` that
+/// exists under `root` is spelled exactly as on disk. A component that exists only under another
+/// spelling (`A.txt` where `a.txt` is, or that the file system resolves to an entry no listing
+/// spells the same way) is a [`Collision`]: writing it would write the other entry while the
+/// manifest recorded a new path. Missing components end the check.
+pub fn spelling(root: &Path, rel: &str, listings: &mut Listings) -> Result<(), Collision> {
+    let mut dir = root.to_path_buf();
+    let mut done: Vec<&str> = Vec::new();
+    for name in rel.split('/') {
+        let entries = listings
+            .entry(dir.clone())
+            .or_insert_with(|| {
+                fs::read_dir(&dir).ok().map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+                        .collect()
+                })
+            })
+            .as_ref();
+        let Some(entries) = entries else {
+            return Ok(());
+        };
+        let requested = OsStr::new(name);
+        let joined = |spelled: &str| {
+            let mut path = done.join("/");
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(spelled);
+            path
+        };
+        if !entries.iter().any(|entry| entry == requested) {
+            let folded = fold_name(name);
+            let existing = entries
+                .iter()
+                .filter_map(|entry| entry.to_str())
+                .find(|entry| fold_name(entry) == folded);
+            if let Some(existing) = existing {
+                return Err(Collision {
+                    path: joined(name),
+                    existing: Some(joined(existing)),
+                });
+            }
+            if fs::symlink_metadata(dir.join(name)).is_ok() {
+                return Err(Collision {
+                    path: joined(name),
+                    existing: None,
+                });
+            }
+            return Ok(());
+        }
+        done.push(name);
+        dir.push(name);
     }
     Ok(())
 }

@@ -1,0 +1,1 @@
+journal must be an array of entries.

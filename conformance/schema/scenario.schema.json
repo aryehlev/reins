@@ -45,19 +45,20 @@
       "uniqueItems": true
     },
     "worker_packages": {
-      "description": "The worker SDKs whose workers the scenario's runs start from `config.workers` (their sources are named with `{repo}`, their interpreters with `{python}` and `{node}`), for the worker table of the matrix.",
+      "description": "The worker SDKs whose workers the scenario's runs start from `config.workers` or as `remote_workers` (their sources are named with `{repo}`, their interpreters with `{python}` and `{node}`, the Go test workers with `{gobin}`), for the worker table of the matrix.",
       "type": "array",
       "items": {
         "enum": [
           "python",
-          "typescript"
+          "typescript",
+          "go"
         ]
       },
       "minItems": 1,
       "uniqueItems": true
     },
     "remote_workers": {
-      "description": "Remote workers (protocol section 11.6) the runner starts before the steps, over HTTP only: each is a program, named by `command` with the placeholders `{repo}`, `{python}` and `{node}`, that announces itself as the worker named by its key and serves its leases. The runner gives it the environment variables REINS_URL (the endpoint), REINS_TOKEN_FILE (a file holding the token of a principal that may serve the name) and REINS_WORKER (the name), plus `env`; it prints a line `ready` once announced. The runner stops it, by its process ID, after the steps.",
+      "description": "Remote workers (protocol section 11.6) the runner starts before the steps, over HTTP only: each is a program, named by `command` with the placeholders `{repo}`, `{python}`, `{node}` and `{gobin}`, that announces itself as the worker named by its key and serves its leases. The runner gives it the environment variables REINS_URL (the endpoint), REINS_TOKEN_FILE (a file holding the token of a principal that may serve the name) and REINS_WORKER (the name), plus `env`; it prints a line `ready` once announced. The runner stops it, by its process ID, after the steps.",
       "type": "object",
       "propertyNames": {
         "$ref": "#/$defs/Name"
@@ -387,7 +388,7 @@
       ]
     },
     "Capability": {
-      "description": "A protocol capability of version 1 (protocol section 3.3).",
+      "description": "A protocol capability of version 1 (protocol section 3.3); `deadline` was added in revision 1.4.",
       "enum": [
         "model",
         "tool",
@@ -400,7 +401,8 @@
         "children",
         "verify",
         "workspaces",
-        "budget"
+        "budget",
+        "deadline"
       ]
     },
     "Template": {
@@ -467,7 +469,7 @@
       "additionalProperties": false
     },
     "Reply": {
-      "description": "What a host-served tool or model does for one invocation: reply with a value (and evidence), reply with an error, or block until the runtime cancels the call. `progress` items are sent as stream items (`delta`) first.",
+      "description": "What a host-served tool or model does for one invocation: reply with a value (and evidence), reply with an error, or block until the runtime cancels the call; a reply may be held until a `release` step. `progress` items are sent as stream items (`delta`) first.",
       "type": "object",
       "properties": {
         "value": {
@@ -511,6 +513,10 @@
         "block": {
           "description": "Never reply: wait until the call is cancelled (the runner then counts it as cancelled), at most until its deadline.",
           "const": true
+        },
+        "hold": {
+          "$ref": "#/$defs/Name",
+          "description": "With `value` or `error`: after the progress items, wait until a `release` step names this hold before replying (at once if one already has). Meanwhile the call can be cancelled as with `block`. Over HTTP the runner's remote worker keeps the lease alive, across a `restart` too (it lists the worker capability `durable_leases`)."
         }
       },
       "oneOf": [
@@ -530,7 +536,13 @@
           ]
         }
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "not": {
+        "required": [
+          "block",
+          "hold"
+        ]
+      }
     },
     "Replies": {
       "description": "Replies in invocation order: the n-th invocation of this handler (counted over the whole scenario, across restarts of the runtime) gets item n; once the list is exhausted, every further invocation gets the last item.",
@@ -712,7 +724,7 @@
       "type": "object",
       "properties": {
         "capabilities": {
-          "description": "The capabilities the host offers in hello. Absent means all twelve of version 1.",
+          "description": "The capabilities the host offers in hello. Absent means all of version 1: the twelve of revision 1.0 and `deadline` (revision 1.4).",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Capability"
@@ -1490,6 +1502,27 @@
       ],
       "additionalProperties": false
     },
+    "ReleaseStep": {
+      "description": "Let the replies of host-served tools and models that wait on `hold` go, now and when they reach it later. The outcome is none.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "release"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "hold": {
+          "$ref": "#/$defs/Name"
+        }
+      },
+      "required": [
+        "op",
+        "hold"
+      ],
+      "additionalProperties": false
+    },
     "FilesStep": {
       "description": "Read files under the scenario's directory. The outcome maps every path named in `expect` to its content as text, or to null when it does not exist.",
       "type": "object",
@@ -1724,6 +1757,9 @@
         },
         {
           "$ref": "#/$defs/RestartStep"
+        },
+        {
+          "$ref": "#/$defs/ReleaseStep"
         },
         {
           "$ref": "#/$defs/FilesStep"

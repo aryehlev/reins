@@ -1,0 +1,18 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "controller-decide-no-deadline",
+  "category": "host-extensions",
+  "title": "Without the capability deadline, no decide request carries deadline_ms",
+  "description": "The host offers the base capabilities only. The runtime must not send a member whose capability was not negotiated (protocol section 3.3), so no decide request carries deadline_ms, and a request the runtime sends again is identical (section 6.5).",
+  "spec": ["3.3", "6.1"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "host": {"capabilities": ["model", "tool", "finish", "fail"], "controllers": {"untimed": {"decisions": [{"expect": {"event": {"type": "start"}, "deadline_ms": {"$absent": true}}, "action": {"type": "tool", "name": "echo", "args": {"text": "whenever"}}}, {"expect": {"event": {"type": "tool", "name": "echo"}, "deadline_ms": {"$absent": true}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}, "tools": {"echo": {"description": "Return the arguments.", "input_schema": {"type": "object"}, "effects": [], "idempotent": true, "replies": [{"value": {"$from": "/args"}}]}}},
+  "steps": [
+    {"op": "hello", "expect": {"negotiated": {"$exact": ["model", "tool", "finish", "fail"]}}},
+    {"op": "start", "run": "untimed", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "untimed"}, "tools": ["echo"], "policy": {"default": "allow"}, "deadlines": {"decide_ms": 20000}}},
+    {"op": "await", "run": "untimed", "status": "completed", "expect": {"output": {"$exact": {"text": "whenever"}}}},
+    {"op": "calls", "kind": "controller", "name": "untimed", "expect": {"invoked": 2}}
+  ]
+}

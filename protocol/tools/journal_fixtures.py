@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""Write the script journal fixtures of protocol/fixtures/journal (README.md, sections 6.8 and 14).
+
+    python3 protocol/tools/journal_fixtures.py          # rewrite the files
+    python3 protocol/tools/journal_fixtures.py --check  # exit 1 when a file would change
+
+The fixtures are conversations with a script controller that runs the reference script
+`journal-echo` (section 6.8.8). This file plays both sides: a runtime that answers each proposed
+action with a chosen event, and a script controller that follows section 6.8. It is a third
+reading of that section, next to the Rust reference (`core/src/script.rs`) and the bindings, which
+replay the files in their own tests; `validate.py` checks the files independently of this one.
+After the files change, run `validate.py --write-manifest` to record their digests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from validate import canonical_json  # noqa: E402
+
+JOURNAL = Path(__file__).resolve().parent.parent / "fixtures" / "journal"
+DEFAULT_LIMIT = 1_048_576
+NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+ID = re.compile(r"^[!-~]{1,200}$")
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+ENTRY_TYPES = ("model", "tool", "input", "checkpoint")
+
+
+def digest(value) -> str:
+    return "sha256:" + hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def size(value) -> int:
+    return len(canonical_json(value).encode("utf-8"))
+
+
+class Failure(Exception):
+    """A decide error: code internal with data.reason."""
+
+    def __init__(self, reason: str, **data):
+        super().__init__(reason)
+        self.data = {"reason": reason, **data}
+
+
+class Suspend(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- args digest (6.8.4)
+
+
+def action_args(kind: str, *, name=None, args=None, workspace=None, prompt=None, schema=None, label=None):
+    """The object whose digest is `args` of an entry, or Failure(bad_arguments)."""
+    if kind in ("model", "tool"):
+        if name is None or not isinstance(name, str) or not NAME.match(name):
+            raise Failure("bad_arguments")
+        if args is None:
+            args = {}
+        if not isinstance(args, dict):
+            raise Failure("bad_arguments")
+        keyed = dict(args)
+        if kind == "tool" and workspace is not None:
+            if not isinstance(workspace, str) or not ID.match(workspace):
+                raise Failure("bad_arguments")
+            keyed["\u0000workspace"] = workspace
+        return args, keyed
+    if kind == "input":
+        if not isinstance(prompt, str):
+            raise Failure("bad_arguments")
+        keyed = {"prompt": prompt}
+        if schema is not None:
+            if not isinstance(schema, (dict, bool)):
+                raise Failure("bad_arguments")
+            keyed["schema"] = schema
+        return None, keyed
+    if kind == "checkpoint":
+        if label is not None and not isinstance(label, str):
+            raise Failure("bad_arguments")
+        return None, {"label": label}
+    raise ValueError(kind)
+
+
+# --------------------------------------------------------------------------- the script controller (6.8)
+
+
+def absent_if_null(value: dict, *names) -> dict:
+    return {k: v for k, v in value.items() if not (k in names and v is None)}
+
+
+def entry_from_event(event: dict, args: str) -> dict:
+    entry = {k: v for k, v in event.items() if v is not None or k == "value"}
+    entry["args"] = args
+    return entry
+
+
+def check_state(state: dict):
+    if set(state) - {"journal", "pending"}:
+        raise Failure("bad_journal")
+    journal = state.get("journal", [])
+    if not isinstance(journal, list):
+        raise Failure("bad_journal")
+    for entry in journal:
+        if not isinstance(entry, dict) or entry.get("type") not in ENTRY_TYPES or not isinstance(entry.get("args"), str) \
+                or not DIGEST.match(entry["args"]):
+            raise Failure("bad_journal")
+    if "pending" in state:
+        pending = state["pending"]
+        if not isinstance(pending, dict) or pending.get("type") not in ENTRY_TYPES or not isinstance(pending.get("args"), str) \
+                or not DIGEST.match(pending["args"]):
+            raise Failure("bad_journal")
+    return list(journal), state.get("pending")
+
+
+class Context:
+    """What `journal-echo` calls: the replay of section 6.8.1."""
+
+    def __init__(self, journal: list):
+        self.journal = journal
+        self.cursor = 0
+        self.emits: list[dict] = []
+        self.requested = None
+
+    def perform(self, kind: str, name, keyed: dict, action: dict):
+        args = digest(keyed)
+        if self.cursor < len(self.journal):
+            entry = self.journal[self.cursor]
+            if entry.get("type") != kind or entry.get("name") != name or entry.get("args") != args:
+                raise Failure("not_deterministic", step=self.cursor)
+            self.cursor += 1
+            return entry
+        pending = {"type": kind, "args": args}
+        if name is not None:
+            pending["name"] = name
+        self.requested = (action, pending)
+        raise Suspend()
+
+    def emit(self, name, value, has_value: bool):
+        if not isinstance(name, str) or not NAME.match(name):
+            raise Failure("bad_arguments")
+        if self.cursor == len(self.journal):
+            item = {"name": name}
+            if has_value:
+                item["data"] = value
+            self.emits.append(item)
+
+
+class ActionError(Exception):
+    def __init__(self, error: dict):
+        super().__init__(error.get("message"))
+        self.error = error
+
+
+def journal_echo(ctx: Context, task):
+    """The reference script of section 6.8.8. Returns the ending action."""
+    results = []
+    for step in task["steps"]:
+        do = step["do"]
+        if do in ENTRY_TYPES:
+            if do in ("model", "tool"):
+                args, keyed = action_args(do, name=step.get("name"), args=step.get("args"), workspace=step.get("workspace"))
+                action = {"type": do, "name": step["name"], "args": args}
+                if do == "tool" and step.get("workspace") is not None:
+                    action["workspace"] = step["workspace"]
+                name = step["name"]
+            elif do == "input":
+                _, keyed = action_args(do, prompt=step.get("prompt"), schema=step.get("schema"))
+                action = {"type": "input", "prompt": step["prompt"]}
+                if step.get("schema") is not None:
+                    action["schema"] = step["schema"]
+                name = None
+            else:
+                _, keyed = action_args(do, label=step.get("label"))
+                action = {"type": "checkpoint"}
+                if step.get("label") is not None:
+                    action["label"] = step["label"]
+                name = None
+            entry = ctx.perform(do, name, keyed, action)
+            if "error" in entry:
+                error = absent_if_null(entry["error"], "retryable", "data")
+                if step.get("on_error", "record") == "raise":
+                    raise ActionError(error)
+                results.append({"error": error})
+            else:
+                result = {"value": entry.get("value")}
+                evidence = entry.get("evidence")
+                if do == "tool" and evidence is not None:
+                    result["evidence"] = [absent_if_null(item, "summary", "workspace", "revision") for item in evidence]
+                results.append(result)
+        elif do == "emit":
+            ctx.emit(step.get("name"), step.get("value"), "value" in step)
+        elif do == "success":
+            action = {"type": "finish", "output": step["output"]}
+            if step.get("workspace") is not None:
+                if not ID.match(step["workspace"]):
+                    raise Failure("bad_arguments")
+                action["workspace"] = step["workspace"]
+            return action
+        elif do == "blocked":
+            error = {"code": "blocked", "message": step["reason"]}
+            data = step.get("data")
+            if isinstance(data, dict):
+                error["data"] = data
+            elif data is not None:
+                error["data"] = {"detail": data}
+            return {"type": "fail", "error": error}
+        elif do == "fail":
+            return {"type": "fail", "error": step["error"]}
+        else:
+            raise ValueError(do)
+    return {"type": "finish", "output": {"results": results}}
+
+
+def decide(request: dict, limit: int):
+    """A reply, or raises Failure."""
+    state, event = request["state"], request["event"]
+    journal, pending = check_state(state)
+    if event["type"] == "start":
+        if pending is not None:
+            raise Failure("unexpected_event")
+    elif pending is not None:
+        if event["type"] != pending["type"] or event.get("name") != pending.get("name"):
+            raise Failure("unexpected_event")
+        journal.append(entry_from_event(event, pending["args"]))
+    elif event["type"] == "finish" and "error" in event:
+        return reply(request, {"journal": journal}, {"type": "fail", "error": event["error"]}, [], limit)
+    else:
+        raise Failure("unexpected_event")
+
+    ctx = Context(journal)
+    try:
+        action = journal_echo(ctx, request["input"])
+    except Suspend:
+        action, new_pending = ctx.requested
+        return reply(request, {"journal": journal, "pending": new_pending}, action, ctx.emits, limit)
+    except ActionError as raised:
+        action = {"type": "fail", "error": {"code": "blocked", "message": f"a script action failed: {raised.error['message']}",
+                                            "data": {"cause": raised.error}}}
+    if ctx.cursor < len(journal):
+        raise Failure("not_deterministic", step=ctx.cursor)
+    return reply(request, {"journal": journal}, action, ctx.emits, limit)
+
+
+def reply(request: dict, state: dict, action: dict, emits: list, limit: int) -> dict:
+    measured = size(state)
+    if measured > limit:
+        raise Failure("journal_limit", limit=limit, size=measured)
+    out = {"v": 1, "id": request["id"], "state": state, "action": action}
+    if emits:
+        out["emit"] = emits
+    return out
+
+
+# --------------------------------------------------------------------------- conversations
+
+
+class Run:
+    """One run: requests built from the previous reply, events chosen by the caller."""
+
+    def __init__(self, name: str, steps: list, limit: int = DEFAULT_LIMIT):
+        self.name, self.input, self.limit = name, {"steps": steps}, limit
+        self.revision = 0
+        self.state: dict = {}
+        self.lines: list[dict] = []
+
+    def send(self, event: dict, state: dict | None = None):
+        request = {"v": 1, "op": "decide", "id": f"{self.name}/{self.revision}", "run": self.name, "input": self.input,
+                   "state": copy.deepcopy(self.state if state is None else state), "event": event}
+        try:
+            answer = decide(copy.deepcopy(request), self.limit)
+        except Failure as failure:
+            self.lines.append({"request": request, "error": {"code": "internal", "data": failure.data}})
+            return None
+        self.lines.append({"request": request, "reply": answer})
+        self.revision += 1
+        self.state = answer["state"]
+        return answer
+
+
+START = {"type": "start"}
+
+
+def model(name, value=None, error=None):
+    event = {"type": "model", "name": name}
+    event.update({"error": error} if error is not None else {"value": value})
+    return event
+
+
+def tool(name, value=None, error=None, evidence=None):
+    event = {"type": "tool", "name": name}
+    event.update({"error": error} if error is not None else {"value": value})
+    if evidence is not None:
+        event["evidence"] = evidence
+    return event
+
+
+def entry(kind, name, keyed, **outcome):
+    made = {"type": kind}
+    if name is not None:
+        made["name"] = name
+    made["args"] = digest(keyed)
+    made.update(outcome)
+    return made
+
+
+def fixtures() -> dict[str, tuple[list[dict], dict]]:
+    """name -> (lines, extra manifest members)."""
+    files: dict[str, tuple[list[dict], dict]] = {}
+
+    run = Run("echo-model-tool", [
+        {"do": "model", "name": "plan", "args": {"task": "Rename the function parse to read."}},
+        {"do": "tool", "name": "fs.read", "args": {"path": "src/lib.rs"}},
+        {"do": "success", "output": {"done": True}},
+    ])
+    run.send(START)
+    run.send(model("plan", {"steps": ["read", "edit"]}))
+    run.send(tool("fs.read", {"text": "pub fn parse() {}\n"}))
+    files["echo-model-tool-success"] = (run.lines, {})
+
+    run = Run("echo-emits", [
+        {"do": "emit", "name": "echo.before", "value": 1},
+        {"do": "model", "name": "plan", "args": {}},
+        {"do": "emit", "name": "echo.between", "value": {"k": "v"}},
+        {"do": "emit", "name": "echo.between-again", "value": [1, 2]},
+        {"do": "tool", "name": "check", "args": {}},
+        {"do": "emit", "name": "echo.after"},
+    ])
+    run.send(START)
+    run.send(model("plan", "a plan"))
+    run.send(tool("check", {"passed": True}))
+    files["echo-emits"] = (run.lines, {})
+
+    run = Run("echo-workspace", [
+        {"do": "tool", "name": "fs.write", "args": {"path": "a.txt", "text": "hi\n"}, "workspace": "ws_2"},
+        {"do": "tool", "name": "fs.list", "workspace": "ws_2"},
+        {"do": "success", "output": {"ok": True}, "workspace": "ws_2"},
+    ])
+    run.send(START)
+    run.send(tool("fs.write", {"written": True}))
+    run.send(tool("fs.list", {"files": ["a.txt"]}))
+    files["echo-named-workspace"] = (run.lines, {})
+
+    run = Run("echo-input", [
+        {"do": "checkpoint", "label": "before-question"},
+        {"do": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}},
+        {"do": "checkpoint"},
+        {"do": "input", "prompt": "Anything else?"},
+    ])
+    run.send(START)
+    run.send({"type": "checkpoint", "value": {}})
+    run.send({"type": "input", "value": "happy"})
+    run.send({"type": "checkpoint", "value": {}})
+    run.send({"type": "input", "value": None})
+    files["echo-input-checkpoint"] = (run.lines, {})
+
+    run = Run("echo-null-args", [
+        {"do": "model", "name": "plan"},
+        {"do": "tool", "name": "fs.list", "args": None},
+        {"do": "model", "name": "plan", "args": {}},
+    ])
+    run.send(START)
+    run.send(model("plan", None))
+    run.send(tool("fs.list", []))
+    run.send(model("plan", {"again": True}))
+    files["echo-null-args"] = (run.lines, {})
+
+    evidence = [{
+        "name": "tests", "passed": True, "summary": "12 passed", "data": {"passed": 12},
+        "call": "echo-errors/1/call", "effect": "echo-errors/1", "tool": "check", "workspace": "ws_1", "revision": "rev_3",
+    }]
+    run = Run("echo-errors", [
+        {"do": "tool", "name": "fs.read", "args": {"path": "missing.txt"}},
+        {"do": "tool", "name": "check", "args": {"suite": "unit"}, "on_error": "record"},
+        {"do": "input", "prompt": "Continue?"},
+    ])
+    run.send(START)
+    run.send(tool("fs.read", error={"code": "tool_failed", "message": "no such file", "retryable": False,
+                                    "data": {"path": "missing.txt"}}))
+    run.send(tool("check", {"passed": True}, evidence=evidence))
+    run.send({"type": "input", "error": {"code": "request_expired", "message": "nobody answered"}})
+    files["echo-error-recorded"] = (run.lines, {})
+
+    run = Run("echo-raised", [
+        {"do": "model", "name": "plan", "args": {}, "on_error": "raise"},
+        {"do": "success", "output": "unreachable"},
+    ])
+    run.send(START)
+    run.send(model("plan", error={"code": "model_failed", "message": "provider unavailable", "retryable": True}))
+    files["echo-error-raised"] = (run.lines, {})
+
+    run = Run("echo-gate", [
+        {"do": "tool", "name": "check", "args": {}},
+        {"do": "success", "output": {"ok": True}},
+    ])
+    run.send(START)
+    run.send(tool("check", {"passed": False}))
+    run.send({"type": "finish", "error": {"code": "verification_failed", "message": "required evidence is missing",
+                                          "data": {"missing": ["tests"]}}})
+    files["echo-gate-rejected"] = (run.lines, {})
+
+    lines = []
+    for name, steps in [
+        ("echo-blocked-detail", [{"do": "blocked", "reason": "no tests to run", "data": "the suite is empty"}]),
+        ("echo-blocked-object", [{"do": "blocked", "reason": "no tests to run", "data": {"suite": "unit"}}]),
+        ("echo-blocked-bare", [{"do": "blocked", "reason": "no tests to run"}]),
+        ("echo-fail", [{"do": "fail", "error": {"code": "x_echo_gave_up", "message": "gave up", "data": {"tries": 3}}}]),
+        ("echo-success-in", [{"do": "emit", "name": "echo.done"}, {"do": "success", "output": [1, "two"], "workspace": "ws_2"}]),
+    ]:
+        run = Run(name, steps)
+        run.send(START)
+        lines += run.lines
+    files["echo-endings"] = (lines, {})
+
+    run = Run("echo-numbers", [
+        {"do": "tool", "name": "echo", "args": {"half": 0.5, "big": 1e21, "small": 1e-7, "zero": -0.0, "one": 1.0,
+                                                "text": "\u00e9\u2028<&>\U0001F600", "\ue000": 1, "\U0001F600": 2, "a": [3, 2, 1]}},
+        {"do": "model", "name": "plan", "args": {"control": "\u0000\u001f\t\n\"\\/\u007f"}},
+    ])
+    run.send(START)
+    run.send(tool("echo", {"x": 1e-7, "y": 100.0}))
+    run.send(model("plan", "\U0001F600"))
+    files["echo-numbers-unicode"] = (run.lines, {})
+
+    # The JCS length of the state is exactly the limit (accepted) or one more (refused). The value
+    # holds 1.0, which RFC 8785 writes as 1 and serde_json as 1.0, so the serde_json length differs.
+    limit = 2048
+    for name, extra in (("echo-limit-exact", 0), ("echo-limit-over", 1)):
+        steps = [{"do": "model", "name": "plan", "args": {}}, {"do": "checkpoint", "label": "measured"}]
+        probe = Run(name, steps, limit=10**9)
+        probe.send(START)
+        probe.send(model("plan", {"one": 1.0, "pad": ""}))
+        base = size(probe.state)
+        run = Run(name, steps, limit=limit)
+        run.send(START)
+        run.send(model("plan", {"one": 1.0, "pad": "x" * (limit - base + extra)}))
+        files[name] = (run.lines, {"journal_limit": limit})
+
+    # Tampered conversations: the state of the last request is not what the previous reply wrote.
+    steps = [{"do": "model", "name": "plan", "args": {"v": 1}}, {"do": "tool", "name": "check", "args": {}}]
+    run = Run("bad-drift", steps)
+    run.send(START)
+    run.send(model("plan", "p"))
+    state = copy.deepcopy(run.state)
+    state["journal"][0]["args"] = digest({"v": 2})
+    run.send(tool("check", {"passed": True}), state=state)
+    files["bad-not-deterministic"] = (run.lines, {})
+
+    run = Run("bad-shorter", [{"do": "model", "name": "plan", "args": {}}])
+    run.send(START)
+    state = {"journal": [entry("model", "plan", {}, value="p")],
+             "pending": {"type": "tool", "name": "check", "args": digest({})}}
+    run.send(tool("check", {"passed": True}), state=state)
+    files["bad-script-shorter"] = (run.lines, {})
+
+    run = Run("bad-start", [{"do": "model", "name": "plan", "args": {}}])
+    run.send(START)
+    run.send(START)
+    files["bad-start-with-pending"] = (run.lines, {})
+
+    run = Run("bad-no-pending", [{"do": "success", "output": {"ok": True}}])
+    run.send(START)
+    run.send(model("plan", "late"))
+    files["bad-event-without-pending"] = (run.lines, {})
+
+    run = Run("bad-mismatch", [{"do": "model", "name": "plan", "args": {}}])
+    run.send(START)
+    run.send(tool("plan", {"passed": True}))
+    run.send(model("coder", "p"))
+    files["bad-event-mismatch"] = (run.lines, {})
+
+    run = Run("bad-shape", [{"do": "model", "name": "plan", "args": {}}])
+    run.send(START)
+    run.send(model("plan", "p"), state={"journal": {"0": entry("model", "plan", {}, value="p")}})
+    run.send(model("plan", "p"), state={"journal": ["not an entry"], "pending": run.state["pending"]})
+    run.send(model("plan", "p"), state={"journal": [], "pending": {"type": "model", "name": "plan", "args": "sha256:00"}})
+    run.send(model("plan", "p"), state={"journal": [], "pending": {"type": "finish", "args": digest({})}})
+    files["bad-journal-shape"] = (run.lines, {})
+
+    run = Run("bad-extra", [{"do": "model", "name": "plan", "args": {}}])
+    run.send(START)
+    state = copy.deepcopy(run.state)
+    state["notes"] = "kept by mistake"
+    run.send(model("plan", "p"), state=state)
+    files["bad-extra-member"] = (run.lines, {})
+
+    lines = []
+    for name, steps in [
+        ("echo-args-string", [{"do": "tool", "name": "fs.read", "args": "src/lib.rs"}]),
+        ("echo-args-array", [{"do": "model", "name": "plan", "args": [1]}]),
+        ("echo-bad-name", [{"do": "model", "name": "not a name", "args": {}}]),
+        ("echo-bad-workspace", [{"do": "tool", "name": "fs.read", "args": {}, "workspace": "not a workspace"}]),
+        ("echo-bad-emit", [{"do": "emit", "name": ".hidden"}]),
+    ]:
+        run = Run(name, steps)
+        run.send(START)
+        lines += run.lines
+    files["echo-bad-arguments"] = (lines, {})
+    return files
+
+
+def args_digests() -> list[dict]:
+    cases = [
+        {"type": "model", "name": "plan", "args": None},
+        {"type": "model", "name": "plan", "args": {}},
+        {"type": "tool", "name": "fs.read", "args": {"path": "src/lib.rs"}},
+        {"type": "tool", "name": "edit", "args": {"z": True, "a": {"b": [1, 2, {"c": None}], "": "empty"}}},
+        {"type": "tool", "name": "echo", "args": {"half": 0.5, "big": 1e21, "small": 1e-7, "zero": -0.0, "one": 1.0, "n": -12}},
+        {"type": "tool", "name": "echo", "args": {"text": "\u00e9\u2028<&>\U0001F600", "\ue000": 1, "\U0001F600": 2}},
+        {"type": "model", "name": "plan", "args": {"control": "\u0000\u001f\b\f\t\n\r\"\\/\u007f"}},
+        {"type": "tool", "name": "fs.write", "args": {"path": "a.txt"}, "workspace": "ws_2"},
+        {"type": "tool", "name": "fs.list", "args": None, "workspace": "ws_1"},
+        {"type": "input", "prompt": "Which ending?"},
+        {"type": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}},
+        {"type": "input", "prompt": "", "schema": True},
+        {"type": "checkpoint", "label": "after-plan"},
+        {"type": "checkpoint"},
+    ]
+    for case in cases:
+        kind = case["type"]
+        _, keyed = action_args(kind, name=case.get("name"), args=case.get("args"), workspace=case.get("workspace"),
+                               prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label"))
+        case["digest"] = digest(keyed)
+    return cases
+
+
+def render_lines(lines: list[dict]) -> str:
+    return "".join(json.dumps(line, separators=(",", ":")) + "\n" for line in lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true", help="report files that would change; write nothing")
+    options = parser.parse_args()
+    wanted = {f"{name}.jsonl": render_lines(lines) for name, (lines, _) in fixtures().items()}
+    wanted["args-digests.json"] = "[\n" + ",\n".join("  " + json.dumps(case) for case in args_digests()) + "\n]\n"
+    stale = sorted(name for name, text in wanted.items()
+                   if not (JOURNAL / name).exists() or (JOURNAL / name).read_text(encoding="utf-8") != text)
+    extra = sorted(path.name for path in JOURNAL.glob("*") if path.name not in wanted) if JOURNAL.exists() else []
+    if options.check:
+        for name in stale:
+            print(f"fixtures/journal/{name} is out of date")
+        for name in extra:
+            print(f"fixtures/journal/{name} is not written by this tool")
+        return 1 if stale or extra else 0
+    JOURNAL.mkdir(parents=True, exist_ok=True)
+    for name in stale:
+        (JOURNAL / name).write_text(wanted[name], encoding="utf-8")
+        print(f"wrote fixtures/journal/{name}")
+    return 0
+
+
+def manifest_entries() -> dict[str, dict]:
+    """The extra members of each file's MANIFEST entry (`journal_limit`)."""
+    return {f"{name}.jsonl": extra for name, (_, extra) in fixtures().items()}
+
+
+if __name__ == "__main__":
+    sys.exit(main())

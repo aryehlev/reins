@@ -1,0 +1,15 @@
+{
+  "type": "model",
+  "name": "plan",
+  "args": "sha256:b4194e0b900312be17e92710b912afdf9c2441af638c32de9ca3ec47320de568",
+  "value": {
+    "steps": [
+      "read",
+      "edit"
+    ]
+  },
+  "error": {
+    "code": "model_failed",
+    "message": "down"
+  }
+}

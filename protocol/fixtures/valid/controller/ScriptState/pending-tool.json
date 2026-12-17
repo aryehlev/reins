@@ -1,0 +1,20 @@
+{
+  "journal": [
+    {
+      "type": "model",
+      "name": "plan",
+      "args": "sha256:b4194e0b900312be17e92710b912afdf9c2441af638c32de9ca3ec47320de568",
+      "value": {
+        "steps": [
+          "read",
+          "edit"
+        ]
+      }
+    }
+  ],
+  "pending": {
+    "type": "tool",
+    "name": "fs.read",
+    "args": "sha256:54047b442992a19c4f9c11c7c70f2fe9a8344276b07cdbe6b65c218cffa37ecd"
+  }
+}

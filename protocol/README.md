@@ -235,6 +235,9 @@ Free-form JSON is permitted only in designated payload slots:
 The protocol never interprets the content of a free-form slot, with the exceptions stated explicitly in this
 document (`args` are validated against a tool's `input_schema`, for example).
 
+How deeply a free-form value may nest is set by section 12, rule 8: a runtime accepts at least 100 levels
+(controller `state` 112) and MAY refuse a deeper value where it enters (revision 1.4).
+
 ### 2.6 Strings and numbers
 
 Strings are sequences of Unicode scalar values. Every scalar value is legal in a free-form slot, in any Unicode
@@ -356,7 +359,9 @@ connection carries the selected version. With only version 1 in existence all of
 | `verify` | optional | Event `finish`, which reports a `finish` that the verification gate rejected. Without it such a run fails. |
 | `workspaces` | optional | Member `workspace` of the `tool` and `finish` actions. |
 | `budget` | optional | Member `budget` of the decide request. |
+| `deadline` | optional | Member `deadline_ms` of the decide request. Added in revision 1.4. |
 | `remote_workers` | host | Worker entries of kind `remote` in the run configuration of `start` (sections 9 and 11.6). Added in revision 1.3. |
+| `durable_leases` | worker | A lease of a call of a tool that is not idempotent survives a restart of the runtime (section 11.6). Added in revision 1.4. |
 
 The capability set that governs a run is the one negotiated with whoever serves the run's controller: the
 worker's connection, or the host's connection for a host-provided controller. A controller built into the
@@ -368,6 +373,11 @@ is not part of the set that governs a run, and a peer that does not know it igno
 Over HTTP, where a host sends no `hello`, every host capability is in effect (section 11.4). A `start` on a
 pipe whose configuration needs a host capability that was not negotiated fails with `unsupported_capability`
 and `data.capability` its name.
+
+A capability of kind *worker* (revision 1.4) is negotiated only between the runtime and a worker, by the same
+rule: in the worker's `hello` (section 7.2), or in the announcement of a remote worker and its response
+(section 11.6). It only permits something the worker sends. The runtime never offers it to a host, it is not
+part of the set that governs a run, and a peer that does not know it ignores it like any unknown name.
 
 Rules for the runtime:
 
@@ -450,7 +460,7 @@ provides them at all, and SHOULD provide whenever it has the information.
 
 | Code | Member | Content |
 |---|---|---|
-| `invalid_message` | `path`, `reason`, `limit` | JSON Pointer to the offending member. Over HTTP (section 11.3) `reason` is `content_type`, `not_json` or `too_large`, and `limit` is the size limit in bytes for `too_large`. |
+| `invalid_message` | `path`, `reason`, `limit`, `bound`, `size` | JSON Pointer to the offending member. Over HTTP (section 11.3) `reason` is `content_type`, `not_json` or `too_large`, and `limit` is the size limit in bytes for `too_large`. `reason` `too_deep` (revision 1.4): a free-form value nests deeper than the runtime accepts (section 12, rule 8); `limit` is the number of levels and `path` points to the first array or object nested too deeply. |
 | `unsupported_version` | `received`, `supported` | The `v` that was received; `{min, max}` of the emitter. |
 | `unsupported_op` | `op` | The unknown `op`. Over HTTP, the method and path that match no operation (section 11.3). |
 | `unsupported_action` | `type` | The action type. |
@@ -459,15 +469,24 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `conflict` | `reason`, `run`, `status` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. |
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
-| `denied` | `source`, `request`, `rule`, `reason` | `policy`, `host`, `grants` or `previous`; the request ID for `host`; the rule index for `policy`. |
-| `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. |
+| `denied` | `source`, `request`, `rule`, `reason`, `path` | `policy`, `host`, `grants`, `previous` or `settings`; the request ID for `host`; the rule index for `policy`; for `settings`, `reason` is one of `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed`, `remote_worker_not_allowed`, and `path` points into the params of `start` (section 8.3; revision 1.4). |
+| `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
-| `validation_failed` | `stage`, `path`, `reason` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). |
+| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime). |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
+| `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish` would not fit in one message (section 8.10). |
+| `unknown_outcome` | `effect`, `cause` | The effect whose outcome is unknown; the error that interrupted the call, when there is one (section 10.3; revision 1.4). |
 | `tool_failed` | `missing` | What a call lacked (section 7.6, obligation 3): the effect classes its workspace handle does not grant, or `["workspace"]` when it has no usable workspace handle. |
 | `lease_expired` | `reason`, `lease` | `unknown`, `answered` or `expired` (section 11.6); the lease. |
 | `unauthorized` | `reason` | `token_missing`, `token_invalid`, `not_permitted` or `identity_not_allowed` (section 11.2). |
+
+**Limits** (revision 1.4). For `invalid_message`, `validation_failed`, `controller_failed`, `model_failed` and
+`tool_failed`, `data.limit` is always a number: bytes, a count or levels, as the `reason` says. `data.bound`
+names the bound when more than one bound can produce the same `reason`: the path of a runtime setting (for
+example `results.result_bytes`, section 8.10) or the member of `Budget` for a budget. `data.size` is the
+measured value, when there is one. `budget_exceeded` keeps the shape of revision 1.0, in which `limit` names the
+budget and `max` and `used` are the numbers.
 
 ### 4.4 Application-defined codes
 
@@ -659,6 +678,13 @@ was given (section 10.9). Bound evidence is what controllers, hosts and results 
 
 `workspace` and `revision` are present together, or both absent when the call had no workspace handle.
 
+A runtime MAY bound the size of one evidence item and of the evidence bound to one revision; a tool whose
+evidence exceeds a bound fails with `validation_failed` (`data.reason` `evidence_limit`, `data.limit`). The
+reference runtime's bounds are 256 KiB and 4 MiB. The size of an item is the length in bytes of its serialized
+form; `data.bound` is `results.evidence_item_bytes` or `results.revision_evidence_bytes`, `data.path` points to
+the item (`/evidence/<index>`), and `data.size` is the measured size (section 4.3; revision 1.4). Evidence is
+never dropped to make it fit: dropping a failing item could let the verification gate pass.
+
 ### 5.4 Artifacts and diffs
 
 Large logs and patches never travel inline. The runtime stores them as *artifacts* and passes references.
@@ -688,7 +714,7 @@ A diff reference describes a unified diff that turns one workspace revision into
 | `revision` | RevisionId | yes | Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content. |
 | `bytes` | integer ≥ 0 | no | Size of the diff text in bytes. |
 | `digest` | Digest | no | SHA-256 digest written as `sha256:` followed by 64 lowercase hexadecimal digits. |
-| `files` | array of FileChange | no | The files the diff touches, when the runtime has listed them. |
+| `files` | array of FileChange | no | The files the diff touches. It is omitted when the list is longer than the runtime's limit; the diff artifact always lists the files (revision 1.4). |
 
 Where an event has a member for a payload (`args`, `value`) it also has a sibling `args_ref` or `value_ref`.
 The runtime MUST NOT inline a payload whose serialized form exceeds 65 536 bytes in an event; it stores the JSON
@@ -782,6 +808,7 @@ messages are the same in the last two cases.
 | `event` | ControllerEvent | yes | Event delivered to a controller. After `start`, each event mirrors the `type` (and `name`) of the action that produced it and carries exactly one of `value` or `error`. |
 | `signals` | array of Signal | no | Signals accepted since the previous decision, oldest first. Capability `signal`. |
 | `budget` | BudgetRemaining | no | Capability `budget`. |
+| `deadline_ms` | integer ≥ 1 | no | Milliseconds the runtime waits for the reply. Capability `deadline`. |
 
 Rules:
 
@@ -792,6 +819,9 @@ Rules:
 * `event` is `{"type":"start"}` in the first request. Section 6.2 defines the others.
 * `signals` is present only when at least one signal was accepted since the previous decision (section 10.6).
 * `budget` is present in every request once the capability is negotiated and at least one limit is configured.
+* `deadline_ms` is present in every request once the capability is negotiated. It is measured from the moment
+  the runtime writes the request; a leased request carries what is left when the lease is granted (section
+  11.6). A controller that cannot answer in time can fail fast instead of answering late (revision 1.4).
 
 This is the first request of a run, exactly as the plan of the project gives it. Note that it omits `op`.
 
@@ -1064,8 +1094,8 @@ In every one of these cases **the run fails with `controller_failed`**, the reje
 `error.data.cause`, the state revision does not advance and nothing is dispatched.
 
 Because `decide` has no effects, a request whose worker died can be sent again: the runtime MAY restart the
-worker and send the identical request, with the same `id`, before it gives up. The decide deadline covers all
-attempts together.
+worker and send the same request, with the same `id`, identical apart from `deadline_ms`, before it gives up.
+The decide deadline covers all attempts together.
 
 A reply whose `id` matches no request in flight cannot be attributed to a run. The runtime therefore rejects
 every `decide` request that is in flight on that connection with `mismatched_reply`: a worker that answers
@@ -1144,6 +1174,225 @@ attempts run out. `input` is `{"task": string, "max_attempts": integer}`.
 The exchanges `repair.jsonl` (the first patch fails, the second passes), `repair-blocked.jsonl` (one attempt,
 which fails) and `repair-denied.jsonl` (the host denies the check) record this controller. `one-pass.jsonl`
 uses the request form without `op`; the `repair` exchanges use the form with `"op":"decide"`.
+
+### 6.8 Script controllers and the journal
+
+A *script controller* lets a controller be written as straight-line code ("ask the model, run the tool, ask
+again") instead of a function from state to action. It is an ordinary controller: it receives decide requests
+and returns replies, and it negotiates its capabilities like any other. What makes it portable is a convention
+for its `state`, the *journal*, that this section defines (revision 1.4), so that a journal written by a
+script controller in one language is read by one in another, and so that a host can read what a script did.
+A runtime does not interpret the journal; nothing here changes what a runtime sends or accepts.
+
+A script controller keeps rule 2 of section 6.6 by keeping its journal in `state`. It holds no live execution
+between requests and is not the controller with an in-memory call stack that section 6.6 describes.
+
+The Rust reference implementation is `core/src/script.rs`; the Go, Python and TypeScript bindings implement
+the same section. Each replays the fixtures of [`fixtures/journal/`](fixtures/journal) (section 6.8.8).
+
+#### 6.8.1 Replay
+
+A *script* is a function of the task input that performs actions through a context: `model`, `tool`, `input`
+and `checkpoint` return the outcome of the action, `emit` publishes a custom event, and the script ends with
+`finish` or `fail`. Every decide request runs the script **from the beginning** against the journal:
+
+1. The n-th action the script asks for (counting from 0) is compared with journal entry n. When the entry
+   records the same action, the context returns the recorded outcome at once: the `value` (and, for `tool`,
+   the `evidence`), or the `error`.
+2. The first action beyond the end of the journal becomes the reply's action, and the script stops there. The
+   reply's state is the journal and `pending`, the action just proposed.
+3. When the script ends, its ending becomes the reply's action (section 6.8.6) and the state has no `pending`.
+
+Two actions are the same when they have the same `type`, the same `name` (both absent for `input` and
+`checkpoint`) and the same `args` digest (section 6.8.4). A script MUST be deterministic: given the same task
+input and the same outcomes it asks for the same actions in the same order. It MUST NOT branch on anything the
+journal does not record (the clock, random numbers, the environment, files, the network). A replay that asks
+for something other than what the journal records is detected, not continued (section 6.8.7).
+
+#### 6.8.2 The state
+
+The `state` of a script controller is a `ScriptState`. Its schema is in `controller.schema.json`; no message
+refers to it, because `state` is free-form.
+
+<!-- members: schema/controller.schema.json#/$defs/ScriptState -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `journal` | array of JournalEntry | yes | The outcomes of the script's actions, in the order the script performed them. |
+| `pending` | JournalPending | no | The action the reply that wrote this state proposed. Absent after a reply that ends the run. |
+
+The first request of a run has the state `{}`, which a script controller reads as an empty journal. Every reply
+it writes has `journal`. A script controller MUST fail the decide request with `bad_journal` (section 6.8.7)
+when:
+
+* the state has a member other than `journal` and `pending`;
+* `journal` is present and is not an array, or an item of it is not an object whose `type` is one of `model`,
+  `tool`, `input` and `checkpoint` and whose `args` is a Digest;
+* `pending` is present and is not an object with such a `type` and `args`.
+
+A `null` `journal` or `pending` is such a case. A script controller MAY fail with `bad_journal` on any other
+deviation from section 6.8.3 that it finds, for example when replay reaches an entry whose `error` is not an
+error object.
+
+#### 6.8.3 Entries and the pending action
+
+An entry is the controller event that answered the action (section 6.2), with `args` added and without the
+members whose value is `null`, except `value`:
+
+<!-- members: schema/controller.schema.json#/$defs/JournalEntry -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` | yes | The action, and the event that answered it. |
+| `name` | Name | no | The model role or the tool. Present in `model` and `tool` entries only. |
+| `args` | Digest | yes | Digest of the action's arguments (section 6.8.4). |
+| `value` | any JSON | no | The value of the event: model output, tool output, the host's response, or `{}` for a checkpoint. |
+| `error` | Error | no | The error of the event. |
+| `evidence` | array of BoundEvidence | no | Evidence of a `tool` entry with a `value`, when the event carried evidence. |
+
+Exactly one of `value` and `error` is present. `value: null` is a value. A reader treats a `null` `name`,
+`error` or `evidence`, a `null` `retryable` or `data` in an error, and a `null` `summary`, `workspace` or
+`revision` in an evidence item as absent.
+
+<!-- members: schema/controller.schema.json#/$defs/JournalPending -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` | yes | The action type. |
+| `name` | Name | no | The model role or the tool. Present for `model` and `tool` only. |
+| `args` | Digest | yes | Digest of the action's arguments (section 6.8.4). |
+
+The journal records only actions that have an outcome. `finish` and `fail` end the run; `spawn` and `join` are
+reserved (section 6.8.9).
+
+#### 6.8.4 The arguments digest
+
+`args` is `sha256:` followed by the lowercase hexadecimal SHA-256 of the UTF-8 bytes of the RFC 8785 canonical
+form of an object, the same digest as `args_hash` (section 10.4):
+
+| Action | The object |
+|---|---|
+| `model` | the action's `args`; a script that passes no arguments (`null`) asks with `{}` |
+| `tool` | the action's `args` (`null` is `{}`), plus the member `"\u0000workspace"` with the workspace ID when the action names a `workspace` |
+| `input` | `{"prompt": <prompt>}`, plus `"schema"` with the action's `schema` when it has one |
+| `checkpoint` | `{"label": <label>}`, with `null` when the action has no label |
+
+The member name `"\u0000workspace"` starts with U+0000, so no argument of a tool can collide with it. The cases
+of [`fixtures/journal/args-digests.json`](fixtures/journal/args-digests.json) pin the digest, numbers and
+strings included:
+
+<!-- fixture: fixtures/journal/args-digests.json -->
+```json
+[
+  {"type": "model", "name": "plan", "args": null, "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "model", "name": "plan", "args": {}, "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "tool", "name": "fs.read", "args": {"path": "src/lib.rs"}, "digest": "sha256:54047b442992a19c4f9c11c7c70f2fe9a8344276b07cdbe6b65c218cffa37ecd"},
+  {"type": "tool", "name": "edit", "args": {"z": true, "a": {"b": [1, 2, {"c": null}], "": "empty"}}, "digest": "sha256:6e16a2a9997f6c80b0fcfdb4bc5f0a5adb86e6f3e33c0c1946616033ea10ea7d"},
+  {"type": "tool", "name": "echo", "args": {"half": 0.5, "big": 1e+21, "small": 1e-07, "zero": -0.0, "one": 1.0, "n": -12}, "digest": "sha256:d369df0507aeda5a5e93a7be8ebf01aef3fba409be057a90798eee5983a4d5e4"},
+  {"type": "tool", "name": "echo", "args": {"text": "\u00e9\u2028<&>\ud83d\ude00", "\ue000": 1, "\ud83d\ude00": 2}, "digest": "sha256:45aaa3e41a70d5e37f8adaf52fe9bd912aa41aa3d29939f49d259e8e8d27b4a9"},
+  {"type": "model", "name": "plan", "args": {"control": "\u0000\u001f\b\f\t\n\r\"\\/\u007f"}, "digest": "sha256:f2699fcf7f660e44f6b1513b62c05c583635bdf1433d5965ac4b29241204aec4"},
+  {"type": "tool", "name": "fs.write", "args": {"path": "a.txt"}, "workspace": "ws_2", "digest": "sha256:801b94ef45b808a2fe73a5d2bc3d2e75989a7014b47c1624744c2c9f1988692c"},
+  {"type": "tool", "name": "fs.list", "args": null, "workspace": "ws_1", "digest": "sha256:605e150b06e5392f8108fec34815d141574bc66596068a6157993696d1b63dbb"},
+  {"type": "input", "prompt": "Which ending?", "digest": "sha256:81c386b81616364db6a7e326f27401fa49371c0de5ea16290c3e7868b8397710"},
+  {"type": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}, "digest": "sha256:523b947e02f0025e2ec34306283f91c82f46c0df384614592e2d9e3b9ab240fa"},
+  {"type": "input", "prompt": "", "schema": true, "digest": "sha256:63426022d32753292f6ddaf44fc44475f3efd32a1dd923ac5e6ed37f129e0070"},
+  {"type": "checkpoint", "label": "after-plan", "digest": "sha256:2b56c761ba95b8be977e0f23bbd0dd1e346a4376753ec7184cb927ab438d6e28"},
+  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"}
+]
+```
+
+#### 6.8.5 Handling a decide request
+
+A script controller handles a decide request in this order:
+
+1. It reads the state (section 6.8.2).
+2. If the event is `start`: with a `pending` action, the request fails with `unexpected_event`; otherwise the
+   journal is as read.
+3. If the event is another one and there is a `pending` action: the event's `type` and `name` MUST equal those
+   of `pending`, or the request fails with `unexpected_event`. The entry made from the event and the `args` of
+   `pending` (section 6.8.3) is appended to the journal.
+4. If there is no `pending` action: a `finish` event with an `error` (a `finish` the verification gate
+   rejected, capability `verify`) is answered with `fail` with that error and the state `{"journal": …}`,
+   without running the script; any other event fails the request with `unexpected_event`.
+5. It replays the script (section 6.8.1) and replies. When the script asks for an action whose description is
+   not valid, the request fails with `bad_arguments` (section 6.8.7). When the script ends having performed
+   fewer actions than the journal records, the request fails with `not_deterministic`.
+
+The script sees the outcome of every action, an error included, and may handle it. An error it does not handle
+ends the run as section 6.8.6 says.
+
+#### 6.8.6 Endings and custom events
+
+| The script | Action of the reply |
+|---|---|
+| succeeds with an output, and a workspace when it names one | `finish` with that `output` (and `workspace`, capability `workspaces`) |
+| gives up with a reason and data | `fail` with `{"code": "blocked", "message": <reason>}`; `data` is the data when it is an object, `{"detail": <data>}` for any other value, absent for `null` |
+| fails with an error | `fail` with that error |
+| ends because of an action error it did not handle | `fail` with `{"code": "blocked", "message": "a script action failed: <the error's message>", "data": {"cause": <the error>}}` |
+
+A custom event the script emits (capability `emit`) is published with the reply that is decided when the script
+emits it: an event emitted while replaying journal entries was published with an earlier reply and is not
+repeated. In terms of section 6.8.1, the events emitted after the last journal entry was replayed and before
+the script stops go into the reply's `emit`, in order. `data` is present when the script gave one, `null`
+included.
+
+#### 6.8.7 Errors and the journal bound
+
+A script controller fails a decide request with an error reply (section 6.5), so the run fails with
+`controller_failed` and this error in `data.cause`. The error has code `internal` and `data.reason`:
+
+| `data.reason` | Other members | When |
+|---|---|---|
+| `not_deterministic` | `step` | A replayed action differs from journal entry `step` (counting from 0), or the script ended after `step` actions while the journal records more. |
+| `unexpected_event` | | The event does not answer the pending action (section 6.8.5). |
+| `bad_journal` | | The state is not a script's state (section 6.8.2). |
+| `bad_arguments` | | The script asked for an action it cannot describe: arguments that are neither an object nor `null`, a name that is not a Name, a workspace that is not a WorkspaceId, an input schema that is neither an object nor a boolean, or a custom event whose name is not a Name. The script does not see this as an error it could handle. |
+| `awaited_outside` | | The script suspended on something other than an action of its context (in a language where that is possible). |
+| `journal_limit` | `limit`, `size` | The state of the reply would be longer than the bound. |
+
+`message` is for people. Programs branch on `code` and `data.reason` (section 4.1).
+
+**The journal bound.** The journal travels in every decide request, so a script controller bounds it. The size
+of a state is the length in bytes of the UTF-8 form of its RFC 8785 canonical form, which any language can
+compute the same way. The bound is 1 048 576 bytes by default; an implementation that lets it be configured
+clamps the value into 1 024 to 8 388 608. A reply whose state would be larger is not sent: the request fails
+with `journal_limit`, `data.limit` the bound and `data.size` the size. The state written for a `finish` that the
+gate rejected (section 6.8.5, step 4) is measured too. Large model outputs and tool values count in full.
+
+#### 6.8.8 The reference script `journal-echo` and the fixtures
+
+`journal-echo` is a script that does what its task input says, so that recorded conversations can test a
+script controller in any language. Its input is `{"steps": [...]}`; it performs the steps in order:
+
+| Step | It does | It adds to the results |
+|---|---|---|
+| `{"do": "model", "name", "args"?}` | the action `model` | `{"value": v}`, or `{"error": e}` |
+| `{"do": "tool", "name", "args"?, "workspace"?}` | the action `tool` | `{"value": v}` plus `"evidence"` when the event carried evidence, or `{"error": e}` |
+| `{"do": "input", "prompt", "schema"?}` | the action `input` | `{"value": v}`, or `{"error": e}` |
+| `{"do": "checkpoint", "label"?}` | the action `checkpoint` | `{"value": {}}`, or `{"error": e}` |
+| `{"do": "emit", "name", "value"?}` | emits the custom event `name`, with `data` the `value` when the step has one | nothing |
+| `{"do": "success", "output", "workspace"?}` | ends with `finish` | |
+| `{"do": "blocked", "reason", "data"?}` | gives up (section 6.8.6) | |
+| `{"do": "fail", "error"}` | ends with `fail` and that error | |
+
+An action step may carry `"on_error": "raise"`: an error outcome is then not added to the results but ends the
+script as an action error it did not handle (section 6.8.6). Without it (`"record"`, the default) the error is
+added to the results. When the steps run out, the script succeeds with the output `{"results": [...]}`.
+
+Each file `fixtures/journal/<name>.jsonl` is a conversation: one line per decide request, `{"request": …,
+"reply": …}`, or `{"request": …, "error": {"code": "internal", "data": {…}}}` for a request that fails. A
+script controller running `journal-echo` passes a file when, fed every request in order, it returns each reply
+(compared as JSON values) and fails each erroring request with `internal` and exactly the recorded `data`
+(the message is not compared). Files named `echo-*` follow the replies of one or more runs; files named
+`bad-*` feed states and events no runtime would send. `MANIFEST.json` lists every file with its number of
+request lines and, where a conversation needs another bound, its `journal_limit`. `tools/journal_fixtures.py`
+writes the files from a third implementation of this section, and `tools/validate.py` checks them
+independently: the schemas of every request and reply, that each reply's state is the next request's, that
+each `pending` records the action proposed with its digest, that every state is within the bound, and the error
+lines.
+
+#### 6.8.9 Reserved: `spawn` and `join`
+
+Journal entries for the actions `spawn` and `join` (capability `children`) are reserved for a later revision.
+A script controller of revision 1.4 does not journal them, and a `pending` or entry with such a `type` is a
+`bad_journal`.
 
 ## 7. Contract 3: runtime and adapter
 
@@ -1632,6 +1881,10 @@ The reply's `value` is a `PolicyDecision`:
 If the reply is an error, is invalid or does not arrive within its deadline, the decision is `deny`. A policy
 decides; it cannot widen the grants of the run.
 
+The `deadline_ms` of a policy query is the time the runtime waits for the decision; it can be shorter than
+`config.deadlines.decide_ms` when the run's `max_elapsed_ms` leaves less. When the runtime stops waiting (the
+deadline, or a cancellation of the run) it sends `cancel` for the query (section 7.5). Revision 1.4.
+
 <!-- fixture: fixtures/valid/adapter/InvokeRequest/policy-query-hashed.json -->
 ```json
 {
@@ -1855,7 +2108,10 @@ Result:
 Errors: `conflict` when `run` names an existing run (`data.reason` `run_exists`); `validation_failed` with
 `data.stage` `config` when the configuration refers to something that does not exist (an unknown controller,
 worker, tool or provider, a tool name provided twice) or when the workspace cannot be opened;
-`isolation_unavailable` when the workspace kind is not available.
+`isolation_unavailable` when the workspace kind is not available; `denied` with `data.source` `settings` when
+the runtime's settings do not allow the configuration (a model endpoint, a credential variable, a copied
+environment variable, process workers or a remote worker; section 11.2); nothing is created. `data.reason`
+says which (section 4.3) and `data.path` points to the member of the params (revision 1.4).
 
 `start` returns as soon as the run is created and durable. It does not wait for the first decision. The run
 status in the reply is `running`.
@@ -1902,7 +2158,9 @@ status in the reply is `running`.
 | `done` | boolean | yes | True when the run is in a final state and no durable event follows `next`. |
 
 `events` returns durable events only, in `seq` order, starting after the cursor. `next` is the `seq` of the
-last returned event, or `after` when none was returned; the host passes it as `after` in the next read. With
+last returned event, or `after` when none was returned; the host passes it as `after` in the next read. The
+runtime returns fewer than `limit` events when more would not fit in one message, and at least one when one is
+available (revision 1.4). With
 `wait_ms`, a read that would return no event waits up to that long for one. The runtime MAY cap `wait_ms`; a
 cap MUST NOT be lower than 30 000. The runtime SHOULD answer a read of a run in a final state at once, without
 waiting, since no event can follow the last one. `done` is true when the run is in a final state and no durable event exists
@@ -2122,6 +2380,14 @@ process owns the run.
 * `pending` lists every request that awaits `resolve`. Each item repeats the members of the
   `approval.requested` or `input.requested` event that announced it, plus `kind` (`approval` or `input`) and
   the `seq` of that event, so that a host can act on a result without reading events.
+* The change a run made is `diffs`; a controller's `output` does not carry it, and a host applies `diffs`
+  (section 5.4), never a diff found in `output`.
+
+The runtime MUST keep a result, and the `run.completed` event, within one message (section 2.1). A `finish`
+whose result would not fit fails the run with `controller_failed` (`data.reason` `result_too_large`,
+`data.limit`, `data.size`). The reference runtime measures the serialized `run.completed` event with an
+allowance for the envelope against `results.result_bytes` (16 711 680 bytes by default), and bounds evidence
+(section 5.3) and `DiffRef.files` (section 5.4) where they enter (revision 1.4).
 
 With `wait_ms` the runtime replies as soon as the status is anything but `running`, or when the wait is over,
 whichever comes first. This lets a host loop "wait, resolve what is pending, wait again" without polling.
@@ -2320,7 +2586,7 @@ section 8.13; a member in *italics* is optional. Full definitions are in
 | `run.started` | D | `controller`, *`workspace`*, *`workspace_revision`*, *`parent`* | The run was created. Always `seq` 1. |
 | `run.status` | D | `status`, *`previous`* | The run moved between `running`, `awaiting_approval` and `awaiting_input`. |
 | `run.resumed` | D | `revision`, `status`, `pending` | The run was recovered from the store. |
-| `run.completed` | D | *`output`*, `diffs`, `evidence`, `usage` | A `finish` was accepted. |
+| `run.completed` | D | *`output`*, `diffs`, `evidence`, `usage` | A `finish` was accepted. The event fits in one message (section 8.10). |
 | `run.failed` | D | `error`, `usage` | The run ended with an error. |
 | `run.cancelled` | D | *`reason`*, `usage` | The run was cancelled. |
 | `step.decided` | D | `revision`, `effect`, `action` `{type, name?}` | A decision was accepted and recorded with the intent to run its action. |
@@ -2345,7 +2611,7 @@ section 8.13; a member in *italics* is optional. Full definitions are in
 | `checkpoint.saved` | D | `revision`, *`label`*, *`effect`* | A `checkpoint` action was recorded. |
 | `evidence.recorded` | D | `evidence` | The engine added an item to the evidence ledger. |
 | `context.assembled` | D | `effect`, `name`, *`builder`*, `items`, `bytes`, *`tokens`* | A context builder assembled the input of a model call. |
-| `effect.reconciled` | D | `effect`, `tool`, `outcome` | After a restart the engine determined what happened to an interrupted effect. |
+| `effect.reconciled` | D | `effect`, `tool`, `outcome` | The engine determined what happened to an interrupted effect: after a restart, or when the process serving the call was lost during it. |
 | `budget.exceeded` | D | `limit`, `max`, `used` | A limit was reached. `run.failed` follows. |
 | `child.started` | D | `child`, `key`, *`effect`* | A child run was created. |
 | `child.finished` | D | `child`, `key`, `status` | A child run ended. |
@@ -2754,7 +3020,7 @@ When a run is recovered, the runtime looks at what is recorded for its current r
 
 | Recorded | The runtime |
 |---|---|
-| a controller event, no decision for it | sends the decide request again, with the same content |
+| a controller event, no decision for it | sends the decide request again, with the same content (apart from `deadline_ms`) |
 | an intent, no started mark | continues the permission check where the record ends, then executes; a recorded policy decision or approval response is used, not asked for again |
 | a pending approval or input request | keeps waiting; deadlines are evaluated against the wall clock, so a request may have expired meanwhile |
 | a started mark without a result, for a model call or an idempotent tool | executes again, with a new call ID and the same effect ID |
@@ -2766,7 +3032,21 @@ is reconstructed and used), `not_applied` (it did not; the runtime executes it) 
 the runtime MUST NOT execute the tool again. The controller receives the error `unknown_outcome` and decides
 what to do. Version 1 has no reconcile message for tools served by workers: an interrupted call to a worker
 tool that is not idempotent is always `unknown`. A worker tool avoids this by being idempotent, for instance by
-remembering the `effect` IDs it has completed.
+remembering the `effect` IDs it has completed. A remote worker that lists the worker capability
+`durable_leases` avoids it too: the reply to a lease that survived the restart decides the reconciliation
+(section 11.6).
+
+When a call to a tool that is not idempotent fails during the call with `unknown_outcome` (the process serving
+it was lost), the runtime reconciles at once, as after a restart, except that `not_applied` ends the call with
+`tool_failed` (retryable) instead of executing again. `effect.reconciled` reports the outcome; for `unknown`
+the controller receives `unknown_outcome` with `data.effect` and `data.cause`, the error that interrupted the
+call (revision 1.4).
+
+**Auditing exactly-once execution** (revision 1.4). For each `effect`, the durable event log holds at most one
+result: one `model.completed` or `tool.completed`, or one `tool.failed` or `model.failed` without `fallback`,
+and at most one `effect.reconciled` with outcome `applied` or `unknown`. Every `tool.started` of a tool that is
+not idempotent after the first for the same effect is preceded by an `effect.reconciled` with outcome
+`not_applied` for that effect. A host can check this from the event log alone, without access to the store.
 
 Recovery is triggered by `resume`. `resolve` and `signal` for a run that is stored but not active in this
 process MUST recover it first, as if `resume` had been called. `events`, `result`, `artifact` and `cancel`
@@ -3458,8 +3738,8 @@ requests of runs active in that process are offered there only.
 * **Leasing is writing.** Granting a lease is the equivalent of writing the request to a worker's pipe.
   Everything the runtime records before it writes an `invoke` to a pipe (for a tool that is not idempotent,
   the started mark of section 10.3) it records before it sends the `Lease` response, and the request's
-  deadline began when the request was queued. `deadline_ms` of a leased `invoke` is the time that is left of
-  that deadline when the lease is granted.
+  deadline began when the request was queued. `deadline_ms` of a leased `invoke`, and of a leased `decide`
+  with capability `deadline`, is the time that is left of that deadline when the lease is granted.
 * A request that is leased again keeps its `id`: it is the same request, offered again. The `decide` deadline
   covers every lease of the request together, as it covers resending to a restarted worker (section 6.5).
 * The `id` of a leased `invoke` is its call ID, the `call` of the run's events, as on a pipe (section 7.3); a
@@ -3557,6 +3837,13 @@ its next `renew`, `delta` or `reply`.
   is formed again and queued with its `id`; a model call or a call to an idempotent tool with a started mark
   and no result runs again with a new call ID; a call to a tool that is not idempotent whose `Lease` was sent
   has a started mark and reconciles as `unknown`, while one that was only queued has none and is queued again.
+* With the worker capability `durable_leases` in the announcement under which a call of a tool that is not
+  idempotent was leased, the runtime records the lease before it sends it and restores it when it starts
+  again: `renew`, `delta` and `reply` with that lease are answered as before the restart, until it expires
+  (`expires_in_ms` is renewed from the restart), and a reply decides the reconciliation of the call (section
+  10.3): a value means `applied`; an error or expiry means `unknown`. A worker that lists the capability keeps
+  a lease's work when a step fails with a transport failure, and keeps trying until the lease would have
+  expired. Revision 1.4.
 
 **Answers to a worker** (protocol 1.3). How a worker treats what it receives, besides the successes above:
 
@@ -3635,9 +3922,13 @@ status this section does not use.
    128 levels of arrays and objects, the message object included (`{"a":[[1]]}` nests three). A deeper message
    is still a JSON text, not a malformed line: when its `id` can be read it fails at step 7 of section 2.7, as
    a string with an unpaired surrogate escape does (section 2.6), with `invalid_message` and `data.path` the
-   first array or object nested too deeply (protocol 1.3). A free-form slot filled to the limit can make a
-   message that carries it deeper than 128 levels (an `event` notification wraps an event, a `Lease` wraps a
-   request); a sender cannot rely on such a message being accepted.
+   first array or object nested too deeply (protocol 1.3). A runtime MUST accept free-form values (section
+   2.5) of at least 100 levels of nesting, and controller `state` of at least 112, and MUST deliver them in
+   every message it derives from them; the messages this document defines wrap a free-form value in at most 16
+   further levels, so every such message stays within 128. A runtime MAY refuse a deeper value where it
+   enters: a host operation with `invalid_message` (`data.path`, `data.reason` `too_deep`, `data.limit`), a
+   decide reply with `controller_failed`, a tool or model reply with `validation_failed` (stage `output`,
+   `data.reason` `too_deep`). Revision 1.4.
 9. **Display.** Events carry untrusted strings (tool names from model output, file paths, prompts). A host
    MUST treat them as untrusted when rendering them.
 10. **Transport.** Pipes to child processes are private to the two processes. The HTTP endpoint requires
@@ -3739,7 +4030,9 @@ Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{leas
 | [`fixtures/MANIFEST.json`](fixtures/MANIFEST.json) | what every fixture is and what is expected of it |
 | [`openapi.yaml`](openapi.yaml) | the HTTP binding of section 11 as an OpenAPI 3.1.1 document |
 | [`fixtures/http/`](fixtures/http) | HTTP request and response pairs for every operation of section 11 |
-| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures and the examples in this document |
+| [`fixtures/journal/`](fixtures/journal) | conversations with a script controller running `journal-echo`, and the journal's argument digests (section 6.8) |
+| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures, the journal fixtures and the examples in this document |
+| [`tools/journal_fixtures.py`](tools/journal_fixtures.py) | writes `fixtures/journal/` (section 6.8.8); `--check` reports files that would change |
 
 The schemas are JSON Schema draft 2020-12. Each has an `$id` under
 `https://github.com/aryehlev/reins/protocol/v1/schema/` and refers to the others by relative `$ref`. The `$id`
@@ -3755,6 +4048,8 @@ Fixtures are single JSON documents, one per file:
     fixtures/malformed/<name>.raw                            a line that MUST NOT be accepted as a message
     fixtures/malformed/<name>.reason.txt                     one line: why
     fixtures/exchanges/<controller>.jsonl                    request line, reply line, request line, …
+    fixtures/journal/<name>.jsonl                            one decide request per line with its reply or error (section 6.8.8)
+    fixtures/journal/args-digests.json                       actions and the digests a journal records for them (section 6.8.4)
 
 Every invalid fixture differs from a valid message in exactly one deliberate way. Three fixtures are the
 literal examples of the project plan, byte for byte followed by one line feed, and are pinned by digest in the
@@ -3781,6 +4076,7 @@ a sibling named `<name>-hashed.json` that differs from it in the digest alone.
 | `malformed` | path → `{reason}` |
 | `exchanges` | path → `{schema, request, reply, controller, pairs}` |
 | `http` | HTTP fixture path → `{operation, status, sha256}`; added in revision 1.3 |
+| `journal` | journal fixture path → `{schema, script, pairs, sha256}` with `journal_limit` when the conversation needs a bound other than the default, and `{kind: "args-digests", sha256}` for the digest cases; added in revision 1.4 |
 
 Paths in the manifest are relative to this directory. A binding or worker claims conformance to the message
 shapes by passing every entry: accepting each `valid` fixture, rejecting each `invalid` fixture and each
@@ -3874,3 +4170,12 @@ follows. Each is normative where it is stated above; the list is an index.
 | Limits of the HTTP endpoint and `Retry-After` instead of a rate-limit code. | 11.7 |
 | Schema `$id`s are under `https://github.com/aryehlev/reins/protocol/v1/schema/`; they are identifiers and are never fetched. | 14 |
 | `fixtures/malformed/` for lines that no schema can describe, and the format of `fixtures/MANIFEST.json`. | 14 |
+| Capability kind *worker*: negotiated with workers only, never part of a run's set (revision 1.4). | 3.3 |
+| `data.limit` is a number for every code but `budget_exceeded`; `data.bound` names the bound by its settings path or `Budget` member; `data.size` is the measured value (revision 1.4). | 4.3 |
+| Results are bounded where their parts enter (evidence, `DiffRef.files`, the whole result), and `events` pages are cut by size, instead of adding references such as `output_ref`; a host applies `diffs`, never a diff in `output` (revision 1.4). | 5.3, 5.4, 8.4, 8.10 |
+| `deadline_ms` of a decide request is the time left; a request sent again differs from the first only in it (revision 1.4). | 6.1, 6.5, 10.3 |
+| Script controllers keep a journal in `state`: its layout, the `args` digest, replay from the start, emits of the last step only, `data.reason` values, a bound on the RFC 8785 length of the state, and the reference script `journal-echo` (revision 1.4). | 6.8 |
+| A policy query waits only as long as the run can, and is cancelled when the runtime stops waiting (revision 1.4). | 7.8 |
+| An in-call `unknown_outcome` is reconciled at once and `not_applied` does not execute again; exactly-once execution can be audited from the event log alone (revision 1.4). | 10.3 |
+| With the worker capability `durable_leases`, a lease of a call of a tool that is not idempotent survives a restart of the runtime, and its reply decides the reconciliation (revision 1.4). | 11.6 |
+| Free-form values have a floor of 100 levels of nesting (`state` 112), messages add at most 16, and a deeper value is refused where it enters (revision 1.4). | 2.5, 12 |

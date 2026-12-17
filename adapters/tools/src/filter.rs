@@ -250,7 +250,7 @@ fn walk_inner(
             return true;
         }
         let name = entry.file_name();
-        if name.eq_ignore_ascii_case(".git") {
+        if crate::path::is_git_alias(&name.to_string_lossy()) {
             return false;
         }
         let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
@@ -307,6 +307,9 @@ fn walk_inner(
         let path = relative
             .to_str()
             .map(|text| text.replace(std::path::MAIN_SEPARATOR, "/"));
+        // On Windows a name Windows cannot hold (created through a verbatim path) is left out
+        // like any other name the workspace cannot carry.
+        let path = path.filter(|path| !cfg!(windows) || crate::path::windows_names(path).is_ok());
         match (path, kind) {
             (Some(path), Some(kind)) if representable(&path) => {
                 if kind == EntryKind::Dir && !dirs {

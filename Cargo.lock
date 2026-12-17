@@ -1256,6 +1256,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "globset",
+ "icu_normalizer",
  "ignore",
  "regex",
  "reins-core",

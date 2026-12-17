@@ -114,7 +114,7 @@
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "kind": "message",
-      "valid": 5,
+      "valid": 6,
       "invalid": 7
     },
     {
@@ -191,8 +191,8 @@
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
       "kind": "message",
-      "valid": 18,
-      "invalid": 24
+      "valid": 19,
+      "invalid": 26
     },
     {
       "schema": "schema/controller.schema.json",
@@ -206,7 +206,7 @@
       "definition": "DecideRequestBase",
       "kind": "type",
       "valid": 4,
-      "invalid": 5
+      "invalid": 6
     },
     {
       "schema": "schema/controller.schema.json",
@@ -214,6 +214,27 @@
       "kind": "type",
       "valid": 4,
       "invalid": 7
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "kind": "type",
+      "valid": 4,
+      "invalid": 7
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 3
     },
     {
       "schema": "schema/events.schema.json",
@@ -940,6 +961,11 @@
       "definition": "ErrorReply",
       "expected": "valid"
     },
+    "fixtures/valid/common/ErrorReply/denied-settings.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
     "fixtures/valid/common/ErrorReply/invalid-message.json": {
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
@@ -1176,6 +1202,11 @@
       "definition": "DecideRequest",
       "expected": "valid"
     },
+    "fixtures/valid/controller/DecideRequest/deadline.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/controller/DecideRequest/extension-member.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -1280,6 +1311,56 @@
     "fixtures/valid/controller/DecideRequestBase/tool-value-with-evidence.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequestBase",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalEntry/checkpoint.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalEntry/error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalEntry/tool-with-evidence.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalEntry/value-null.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalPending/checkpoint.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalPending/input-with-schema.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/JournalPending/model.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/ScriptState/empty.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/ScriptState/full.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/ScriptState/pending-tool.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
       "expected": "valid"
     },
     "fixtures/valid/events/ApprovalExpired/minimal.json": {
@@ -3047,6 +3128,18 @@
       "expected": "invalid",
       "reason": "The value of a checkpoint event is not the empty object."
     },
+    "fixtures/invalid/controller/DecideRequest/deadline-string.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "deadline_ms must be an integer, not a string."
+    },
+    "fixtures/invalid/controller/DecideRequest/deadline-zero.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "deadline_ms must be at least 1."
+    },
     "fixtures/invalid/controller/DecideRequest/event-value-and-error.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -3064,12 +3157,6 @@
       "definition": "DecideRequest",
       "expected": "invalid",
       "reason": "A tool event carries evidence together with an error."
-    },
-    "fixtures/invalid/controller/DecideRequest/extra-member.json": {
-      "schema": "schema/controller.schema.json",
-      "definition": "DecideRequest",
-      "expected": "invalid",
-      "reason": "deadline_ms is not a member of a decide request."
     },
     "fixtures/invalid/controller/DecideRequest/id-empty.json": {
       "schema": "schema/controller.schema.json",
@@ -3167,6 +3254,12 @@
       "expected": "invalid",
       "reason": "timer is not an event type of version 1."
     },
+    "fixtures/invalid/controller/DecideRequest/unknown-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "priority is not a member of a decide request."
+    },
     "fixtures/invalid/controller/DecideRequest/version-2.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -3184,6 +3277,12 @@
       "definition": "DecideRequestBase",
       "expected": "invalid",
       "reason": "budget requires the capability budget, which is not part of the base set."
+    },
+    "fixtures/invalid/controller/DecideRequestBase/deadline.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "deadline_ms requires the capability deadline, which is not part of the base set."
     },
     "fixtures/invalid/controller/DecideRequestBase/finish-event-not-negotiated.json": {
       "schema": "schema/controller.schema.json",
@@ -3208,6 +3307,84 @@
       "definition": "DecideRequestBase",
       "expected": "invalid",
       "reason": "v is 2; these schemas describe protocol version 1."
+    },
+    "fixtures/invalid/controller/JournalEntry/args-not-digest.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "args is the digest of the arguments, not the arguments."
+    },
+    "fixtures/invalid/controller/JournalEntry/evidence-on-model.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "only a tool entry carries evidence."
+    },
+    "fixtures/invalid/controller/JournalEntry/evidence-with-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "evidence goes with a value, not with an error."
+    },
+    "fixtures/invalid/controller/JournalEntry/model-without-name.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "a model entry needs the name of its role."
+    },
+    "fixtures/invalid/controller/JournalEntry/name-on-input.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "an input entry has no name."
+    },
+    "fixtures/invalid/controller/JournalEntry/neither.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "an entry has exactly one of value and error, not neither."
+    },
+    "fixtures/invalid/controller/JournalEntry/value-and-error.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalEntry",
+      "expected": "invalid",
+      "reason": "an entry has exactly one of value and error, not both."
+    },
+    "fixtures/invalid/controller/JournalPending/tool-without-name.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "invalid",
+      "reason": "a pending tool action needs the name of its tool."
+    },
+    "fixtures/invalid/controller/JournalPending/unknown-type.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "invalid",
+      "reason": "finish is not an action a journal records."
+    },
+    "fixtures/invalid/controller/JournalPending/with-value.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "JournalPending",
+      "expected": "invalid",
+      "reason": "value is not a member of a pending action."
+    },
+    "fixtures/invalid/controller/ScriptState/extra-member.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "expected": "invalid",
+      "reason": "notes is not a member of a script state."
+    },
+    "fixtures/invalid/controller/ScriptState/journal-not-array.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "expected": "invalid",
+      "reason": "journal must be an array of entries."
+    },
+    "fixtures/invalid/controller/ScriptState/missing-journal.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "ScriptState",
+      "expected": "invalid",
+      "reason": "journal is required."
     },
     "fixtures/invalid/events/ApprovalExpired/missing-id.json": {
       "schema": "schema/events.schema.json",
@@ -4681,6 +4858,16 @@
       "status": 400,
       "sha256": "de152bbb598e25abdfe8c50791c3488c0a1c1e86969d3e6e52927b74e8f0d06b"
     },
+    "fixtures/http/renew/after-restart-durable.json": {
+      "operation": "renew",
+      "status": 200,
+      "sha256": "f3fadb4c24ef1530024a003713b6a09785b8e807efb67ac9dbb9e3966cb3f583"
+    },
+    "fixtures/http/renew/after-restart-not-durable.json": {
+      "operation": "renew",
+      "status": 410,
+      "sha256": "cd104a4ea3409336df9e32e0afb2f5990ed955f8fe7b45f2785d8e6fc517fb4e"
+    },
     "fixtures/http/renew/cancelled.json": {
       "operation": "renew",
       "status": 409,
@@ -4950,6 +5137,134 @@
       "operation": null,
       "status": 400,
       "sha256": "20635cc2fd933848291a7615214a071583f21dc483f55032367fc66ed22b5097"
+    }
+  },
+  "journal": {
+    "fixtures/journal/args-digests.json": {
+      "kind": "args-digests",
+      "sha256": "d32bffe973d25b52f74a6a74fca58bffe82cf9aa5b27bf07f2f84695f41f8f02"
+    },
+    "fixtures/journal/bad-event-mismatch.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "5f483d49a3c01235957b1e57237df1f5d7c7d790fcf4c56387fe72c9f7aee59a"
+    },
+    "fixtures/journal/bad-event-without-pending.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "sha256": "a98c8cff00b0f50cc65ef73fc21746069a90054a053eeabd3cd68e05f7986657"
+    },
+    "fixtures/journal/bad-extra-member.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "sha256": "a21127cafab077bb287a7b5257cafb33e39c9dfbf3a5930a5ea3ff981ae67533"
+    },
+    "fixtures/journal/bad-journal-shape.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 5,
+      "sha256": "87c656c6e93a1fb1b8d3146c4373dce2f00eebe012a8ba69b838bf19bd4ab752"
+    },
+    "fixtures/journal/bad-not-deterministic.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "1557446f7319cf28555db9d30e6091c3543e3554ad898303ba4588ebebdb2e02"
+    },
+    "fixtures/journal/bad-script-shorter.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "sha256": "5f697309a61ef0f048708ab67c12c946b93a8e2fc549a1365e1bd7c75b983462"
+    },
+    "fixtures/journal/bad-start-with-pending.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "sha256": "17ebdb7cbdbfe4f5093daf0ecbad7b4c2e3a79c379c83264b71866cddfd080e5"
+    },
+    "fixtures/journal/echo-bad-arguments.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 5,
+      "sha256": "712398d40021c1fc0938967995fc4dd355398dd300c6bcd11798c73b7e6e5874"
+    },
+    "fixtures/journal/echo-emits.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "b13de808e8864202f8bcde0264e2d16de186f8575df4af91a4fea9588547882e"
+    },
+    "fixtures/journal/echo-endings.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 5,
+      "sha256": "27c12439789795ebb9eaef9d62438ec71fc8546c338dda639f4c0a0616a8a145"
+    },
+    "fixtures/journal/echo-error-raised.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "sha256": "f4aa18e2555d5fb1091ced7e2095f6fa754b9955ce8f9d421b477e878198f648"
+    },
+    "fixtures/journal/echo-error-recorded.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 4,
+      "sha256": "32bc7b48f9cea2288ff52da9cc7f177b0edf979cfcc1e278de93800652de2a0f"
+    },
+    "fixtures/journal/echo-gate-rejected.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "db5cf22ee242bbdc4250df270f041d4971b619023e3ce1c7406e7998ec1e6818"
+    },
+    "fixtures/journal/echo-input-checkpoint.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 5,
+      "sha256": "db950882d098c43857a49dad825d76f36ad8e32aae5f08f3af503151d4f7a448"
+    },
+    "fixtures/journal/echo-limit-exact.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "journal_limit": 2048,
+      "sha256": "6f538d7577bace7729679369fac0ed979be8ac1e57c3c294621267c789d0c427"
+    },
+    "fixtures/journal/echo-limit-over.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 2,
+      "journal_limit": 2048,
+      "sha256": "02448cd2670412ba024f7fdae28b174e3ab9441cb39acfce76a0e82d41b60dc4"
+    },
+    "fixtures/journal/echo-model-tool-success.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "d2de61ba5921f51d460bb8a5a374be1a441821dc9f5d879e7371043f2025608d"
+    },
+    "fixtures/journal/echo-named-workspace.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "78a684858ba8bbf14f24fb4e21692505011bf1053a689e3f98a8ac3064ccee3b"
+    },
+    "fixtures/journal/echo-null-args.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 4,
+      "sha256": "74cee35d41081f119b1e4ebb495393aa899d00b22c28755817ae5fd5729defcd"
+    },
+    "fixtures/journal/echo-numbers-unicode.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "9a61225a4541b8ebda449fa503488ebb893693a5903b113e7eea4ba790534b6c"
     }
   }
 }

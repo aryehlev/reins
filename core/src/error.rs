@@ -150,6 +150,19 @@ pub mod errors {
         .with_data("deadline_ms", deadline_ms)
     }
 
+    /// `invalid_message` for a free-form value that nests deeper than `limit` levels (section
+    /// 12, rule 8; revision 1.4): `data.path` the JSON Pointer of the first array or object past
+    /// the limit (within the params of the operation, or within a decide reply), `data.reason`
+    /// `too_deep` and `data.limit` the number of levels.
+    pub fn too_deep(path: &str, limit: usize) -> ErrorObject {
+        ErrorObject::invalid_message(
+            format!("a value nests deeper than {limit} levels at {path:?}"),
+            Some(path),
+        )
+        .with_data("reason", "too_deep")
+        .with_data("limit", limit as u64)
+    }
+
     /// `cancelled`.
     pub fn cancelled(what: &str) -> ErrorObject {
         ErrorObject::new(ErrorCode::Cancelled, format!("{what} was cancelled"))
@@ -219,6 +232,7 @@ mod tests {
             errors::deadline_exceeded("the call", 10),
             errors::cancelled("the call"),
             errors::budget_exceeded("max_cost_usd", 0.5, 0.75),
+            errors::too_deep("/task/input/0", 100),
         ] {
             Definition::ERROR
                 .validate(&error.to_value())
@@ -229,5 +243,13 @@ mod tests {
         assert_eq!(error.data_member("state").unwrap(), "resolved");
         assert_eq!(errors::number(3.0), Value::from(3));
         assert_eq!(errors::number(0.5), serde_json::json!(0.5));
+        let deep = errors::too_deep("/input/0", 100);
+        assert_eq!(deep.code, ErrorCode::InvalidMessage);
+        assert_eq!(
+            deep.data,
+            serde_json::json!({"path": "/input/0", "reason": "too_deep", "limit": 100})
+                .as_object()
+                .cloned()
+        );
     }
 }

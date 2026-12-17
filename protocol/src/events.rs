@@ -866,8 +866,9 @@ events! {
         }
     }
 
-    /// `effect.reconciled`: after a restart the engine determined what happened to an effect that
-    /// had started without a recorded result.
+    /// `effect.reconciled`: the engine determined what happened to an interrupted effect, one that
+    /// had started without a recorded result: after a restart, or when the process serving the
+    /// call was lost during it (revision 1.4).
     EffectReconciled = "effect.reconciled" {
         required {
             /// The effect.

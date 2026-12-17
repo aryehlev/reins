@@ -1,0 +1,20 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "payloads-nesting",
+  "category": "payloads",
+  "title": "Free-form values: 100 levels of nesting reach every message, 101 are refused where they enter",
+  "description": "Protocol section 12, rule 8 (revision 1.4): a runtime accepts free-form values of at least 100 levels of nesting and delivers them in every message it derives from them, and it may refuse a deeper value where it enters. A start whose task input nests 101 arrays is refused with invalid_message and data.reason too_deep; a host tool whose value nests 101 arrays fails with validation_failed (stage output, reason too_deep); a value of exactly 100 levels travels from a host tool through the controller's event and the finish output to the result.",
+  "spec": ["12", "2.5", "4.3"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "host": {"controllers": {"nest": {"decisions": [{"action": {"type": "tool", "name": "too_deep", "args": {}}}, {"expect": {"event": {"type": "tool", "name": "too_deep", "error": {"code": "validation_failed", "data": {"stage": "output", "reason": "too_deep", "limit": 100}}}}, "action": {"type": "tool", "name": "deep_enough", "args": {}}}, {"expect": {"event": {"type": "tool", "name": "deep_enough", "value": {"$exact": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}, "tools": {"too_deep": {"description": "Return a value 101 levels deep.", "input_schema": {"type": "object"}, "effects": [], "idempotent": true, "replies": [{"value": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}]}, "deep_enough": {"description": "Return a value 100 levels deep.", "input_schema": {"type": "object"}, "effects": [], "idempotent": true, "replies": [{"value": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}]}}},
+  "steps": [
+    {"op": "start", "run": "refused", "task": {"input": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}, "config": {"version": 1, "controller": {"kind": "host", "name": "nest"}}, "error": {"code": "invalid_message", "data": {"reason": "too_deep", "limit": 100, "path": {"$prefix": "/task/input/0"}}}},
+    {"op": "result", "run": "refused", "error": {"code": "not_found"}},
+    {"op": "start", "run": "nest", "task": {"input": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}, "config": {"version": 1, "controller": {"kind": "host", "name": "nest"}, "tools": ["too_deep", "deep_enough"], "policy": {"default": "allow"}}},
+    {"op": "await", "run": "nest", "status": "completed", "expect": {"output": {"$exact": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}},
+    {"op": "await", "run": "nest", "event": {"type": "tool.failed", "tool": "too_deep", "error": {"code": "validation_failed", "data": {"stage": "output", "reason": "too_deep", "limit": 100}}}},
+    {"op": "calls", "kind": "controller", "name": "nest", "expect": {"invoked": 3, "requests": [{"input": {"$exact": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}}, {}, {}]}}
+  ]
+}

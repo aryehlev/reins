@@ -1,0 +1,25 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-remote-durable-lease",
+  "category": "workers",
+  "title": "A durable lease of a call that is not idempotent survives a restart of the runtime, and its reply is applied",
+  "description": "Over HTTP the host's tool charge, which is not idempotent, is served by the runner's remote worker, which lists the worker capability durable_leases (protocol section 11.6, revision 1.4). Its reply is held until the release step. The runtime is killed while the lease is held and started again on the same SQLite file; the worker keeps the work and renews the restored lease, the run is resumed, and once released the worker's reply decides the reconciliation: effect.reconciled with outcome applied, then tool.completed, and the controller receives the value. The tool ran exactly once.",
+  "spec": ["11.6", "10.3", "3.3"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"]},
+  "not_applicable": {"pipes": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that."},
+  "host": {"controllers": {"pay": {"decisions": [{"action": {"type": "tool", "name": "charge", "args": {"cents": 100}}}, {"expect": {"event": {"type": "tool", "name": "charge", "value": {"$exact": {"charged": 100}}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}, "tools": {"charge": {"description": "Charge an amount; must not be repeated.", "input_schema": {"type": "object"}, "effects": [], "idempotent": false, "replies": [{"value": {"charged": {"$from": "/args/cents"}}, "hold": "charge"}]}}},
+  "steps": [
+    {"op": "start", "run": "pay", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "pay"}, "tools": ["charge"], "policy": {"default": "allow"}, "deadlines": {"tool_ms": 30000}}},
+    {"op": "await", "run": "pay", "event": {"type": "tool.started", "tool": "charge"}},
+    {"op": "calls", "kind": "tool", "name": "charge", "expect": {"invoked": 1}},
+    {"op": "restart", "mode": "kill"},
+    {"op": "resume", "run": "pay", "retry_ms": 10000, "expect": {"run": "pay"}},
+    {"op": "release", "hold": "charge"},
+    {"op": "await", "run": "pay", "status": "completed", "timeout_ms": 30000, "expect": {"output": {"$exact": {"charged": 100}}}},
+    {"op": "calls", "kind": "tool", "name": "charge", "expect": {"invoked": 1}},
+    {"op": "events", "run": "pay", "after": 0, "types": ["run.started", "step.decided", "policy.decided", "tool.started", "run.resumed", "effect.reconciled", "tool.completed", "step.decided", "run.completed"], "expect": {"events": [{}, {}, {}, {"tool": "charge"}, {}, {"tool": "charge", "outcome": "applied"}, {"tool": "charge"}, {}, {}]}}
+  ]
+}

@@ -1,0 +1,16 @@
+[
+  {"type": "model", "name": "plan", "args": null, "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "model", "name": "plan", "args": {}, "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "tool", "name": "fs.read", "args": {"path": "src/lib.rs"}, "digest": "sha256:54047b442992a19c4f9c11c7c70f2fe9a8344276b07cdbe6b65c218cffa37ecd"},
+  {"type": "tool", "name": "edit", "args": {"z": true, "a": {"b": [1, 2, {"c": null}], "": "empty"}}, "digest": "sha256:6e16a2a9997f6c80b0fcfdb4bc5f0a5adb86e6f3e33c0c1946616033ea10ea7d"},
+  {"type": "tool", "name": "echo", "args": {"half": 0.5, "big": 1e+21, "small": 1e-07, "zero": -0.0, "one": 1.0, "n": -12}, "digest": "sha256:d369df0507aeda5a5e93a7be8ebf01aef3fba409be057a90798eee5983a4d5e4"},
+  {"type": "tool", "name": "echo", "args": {"text": "\u00e9\u2028<&>\ud83d\ude00", "\ue000": 1, "\ud83d\ude00": 2}, "digest": "sha256:45aaa3e41a70d5e37f8adaf52fe9bd912aa41aa3d29939f49d259e8e8d27b4a9"},
+  {"type": "model", "name": "plan", "args": {"control": "\u0000\u001f\b\f\t\n\r\"\\/\u007f"}, "digest": "sha256:f2699fcf7f660e44f6b1513b62c05c583635bdf1433d5965ac4b29241204aec4"},
+  {"type": "tool", "name": "fs.write", "args": {"path": "a.txt"}, "workspace": "ws_2", "digest": "sha256:801b94ef45b808a2fe73a5d2bc3d2e75989a7014b47c1624744c2c9f1988692c"},
+  {"type": "tool", "name": "fs.list", "args": null, "workspace": "ws_1", "digest": "sha256:605e150b06e5392f8108fec34815d141574bc66596068a6157993696d1b63dbb"},
+  {"type": "input", "prompt": "Which ending?", "digest": "sha256:81c386b81616364db6a7e326f27401fa49371c0de5ea16290c3e7868b8397710"},
+  {"type": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}, "digest": "sha256:523b947e02f0025e2ec34306283f91c82f46c0df384614592e2d9e3b9ab240fa"},
+  {"type": "input", "prompt": "", "schema": true, "digest": "sha256:63426022d32753292f6ddaf44fc44475f3efd32a1dd923ac5e6ed37f129e0070"},
+  {"type": "checkpoint", "label": "after-plan", "digest": "sha256:2b56c761ba95b8be977e0f23bbd0dd1e346a4376753ec7184cb927ab438d6e28"},
+  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"}
+]

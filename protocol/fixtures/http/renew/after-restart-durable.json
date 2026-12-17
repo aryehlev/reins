@@ -1,0 +1,23 @@
+{
+  "operation": "renew",
+  "description": "A lease announced with the worker capability durable_leases, renewed after a restart of the runtime: the runtime restored it.",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/renew",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {}
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "expires_in_ms": 30000
+    }
+  }
+}

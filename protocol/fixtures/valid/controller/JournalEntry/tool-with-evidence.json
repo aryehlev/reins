@@ -1,0 +1,23 @@
+{
+  "type": "tool",
+  "name": "check",
+  "args": "sha256:d35e052cb1bb5e091f11a4cbe58da8b5acac2e041e53f3a62766f69d83ad226b",
+  "value": {
+    "passed": true
+  },
+  "evidence": [
+    {
+      "name": "tests",
+      "passed": true,
+      "summary": "12 passed",
+      "data": {
+        "passed": 12
+      },
+      "call": "run_42/3/call",
+      "effect": "run_42/3",
+      "tool": "check",
+      "workspace": "ws_1",
+      "revision": "rev_7"
+    }
+  ]
+}

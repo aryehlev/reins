@@ -27,11 +27,75 @@ pub(crate) fn invalid_at(argument: &str, reason: impl Into<String>) -> ErrorObje
     )
 }
 
-/// `validation_failed` at stage `input` about one workspace path (`data.file`).
+/// `validation_failed` at stage `input` about one workspace path (`data.file`). A refusal of a
+/// name Windows cannot hold ([`crate::path::WINDOWS_NAME`]) also gets `data.reason`
+/// `windows_name`.
 pub(crate) fn bad_path(path: &str, reason: impl Into<String>) -> ErrorObject {
     let reason = reason.into();
-    errors::validation_failed("input", format!("the path {path:?} {reason}"))
-        .with_data("file", path)
+    let windows = reason.starts_with(crate::path::WINDOWS_NAME);
+    let error = errors::validation_failed("input", format!("the path {path:?} {reason}"))
+        .with_data("file", path);
+    if windows {
+        error.with_data("reason", WINDOWS_NAME_REASON)
+    } else {
+        error
+    }
+}
+
+/// `data.reason` of a path that names a file Windows cannot hold.
+pub(crate) const WINDOWS_NAME_REASON: &str = "windows_name";
+
+/// `data.reason` of a path that reaches an entry spelled differently on a file system that folds
+/// names.
+pub(crate) const NAME_COLLISION_REASON: &str = "name_collision";
+
+/// `data.reason` of a change that would create a symbolic link where links are not supported.
+pub(crate) const LINKS_UNSUPPORTED_REASON: &str = "links_unsupported";
+
+/// `validation_failed` at stage `input` for a path that, on a file system that folds names
+/// (case-insensitive, or normalization-insensitive), reaches an entry spelled differently:
+/// `data.reason` `name_collision`, `data.file` the path, `data.existing` the on-disk spelling
+/// when it is known.
+pub(crate) fn name_collision(collision: &crate::path::Collision) -> ErrorObject {
+    let message = match &collision.existing {
+        Some(existing) => format!(
+            "the path {:?} names {existing:?} on this file system, which does not tell names \
+             apart by letter case or Unicode normalization; use the existing spelling",
+            collision.path
+        ),
+        None => format!(
+            "the path {:?} names an entry spelled differently on this file system, which does \
+             not tell names apart by letter case or Unicode normalization",
+            collision.path
+        ),
+    };
+    let mut error = ErrorObject::new(
+        ErrorCode::ValidationFailed,
+        format!("input validation failed: {message}"),
+    )
+    .with_data("stage", "input")
+    .with_data("reason", NAME_COLLISION_REASON)
+    .with_data("file", collision.path.as_str());
+    if let Some(existing) = &collision.existing {
+        error = error.with_data("existing", existing.as_str());
+    }
+    error
+}
+
+/// `validation_failed` at stage `input` for a change that would create a symbolic link on a
+/// platform where the workspace does not create links (Windows): `data.reason`
+/// `links_unsupported`, `data.file` the path.
+pub(crate) fn links_unsupported(path: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ValidationFailed,
+        format!(
+            "input validation failed: the path {path:?} would become a symbolic link, which this \
+             platform's workspaces do not create"
+        ),
+    )
+    .with_data("stage", "input")
+    .with_data("reason", LINKS_UNSUPPORTED_REASON)
+    .with_data("file", path)
 }
 
 /// `validation_failed` at stage `input` for a workspace path that leads to something other than

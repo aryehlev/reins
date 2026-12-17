@@ -188,28 +188,113 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<(String, u64)> {
 }
 
 /// Flush the entries of the directory `dir` to disk, so that a rename, creation or removal in it
-/// survives a crash of the operating system or a power cut, not only a crash of the process
-/// (Unix; elsewhere a no-op). A file system that cannot flush a directory is accepted as it is.
-#[cfg(unix)]
+/// survives a crash of the operating system or a power cut, not only a crash of the process. A
+/// file system that cannot flush a directory is accepted as it is.
+///
+/// On Unix the directory is opened and `fsync`ed (`F_FULLFSYNC` on Apple targets, which
+/// `sync_all` uses there). On Windows it is opened with `FILE_FLAG_BACKUP_SEMANTICS` (the only way
+/// to open a directory) and flushed with `FlushFileBuffers` (`sync_all`); `ERROR_ACCESS_DENIED`
+/// and `ERROR_INVALID_FUNCTION` mean the file system does not flush directories. Elsewhere it is
+/// a no-op.
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     synced::record(dir);
-    match File::open(dir)?.sync_all() {
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
-        result => result,
+    match open_dir_for_sync(dir)?.map(|file| file.sync_all()) {
+        Some(Err(error)) if cannot_flush_dirs(&error) => Ok(()),
+        Some(result) => result,
+        None => Ok(()),
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(unix)]
+fn open_dir_for_sync(dir: &Path) -> io::Result<Option<File>> {
+    File::open(dir).map(Some)
+}
+
+#[cfg(windows)]
+fn open_dir_for_sync(dir: &Path) -> io::Result<Option<File>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_FLAG_BACKUP_SEMANTICS`: required to open a directory.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    match fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(dir)
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if cannot_flush_dirs(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_dir_for_sync(_dir: &Path) -> io::Result<Option<File>> {
+    Ok(None)
+}
+
+/// Whether `error` from opening or flushing a directory means the file system does not flush
+/// directories: `EINVAL` or `ENOTSUP` on Unix, `ERROR_ACCESS_DENIED` (5) or
+/// `ERROR_INVALID_FUNCTION` (1) on Windows.
+fn cannot_flush_dirs(error: &io::Error) -> bool {
+    if cfg!(windows) {
+        matches!(error.raw_os_error(), Some(1 | 5))
+    } else {
+        matches!(
+            error.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+        )
+    }
+}
+
+/// How long [`rename_retrying`] waits before each retry: 10 ms doubling up to 250 ms, ten
+/// retries, 1.56 s in all.
+pub(crate) const RENAME_RETRY_DELAYS_MS: [u64; 10] = [10, 20, 40, 80, 160, 250, 250, 250, 250, 250];
+
+/// Whether a failed rename may succeed when retried: on Windows another process (an indexer, a
+/// virus scanner, an editor) can hold the file for a moment without `FILE_SHARE_DELETE`, which
+/// fails the rename with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32).
+pub(crate) fn rename_may_succeed_later(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Run `rename` and retry it after each delay of `delays` (through `sleep`) while it fails with
+/// an error `retryable` accepts; the last error is returned when the delays run out. Returns the
+/// number of attempts with the result, for the tests.
+pub(crate) fn retry_rename(
+    mut rename: impl FnMut() -> io::Result<()>,
+    retryable: impl Fn(&io::Error) -> bool,
+    delays: &[u64],
+    mut sleep: impl FnMut(std::time::Duration),
+) -> (usize, io::Result<()>) {
+    let mut attempts = 0;
+    let mut delays = delays.iter();
+    loop {
+        attempts += 1;
+        match rename() {
+            Err(error) if retryable(&error) => match delays.next() {
+                Some(delay) => sleep(std::time::Duration::from_millis(*delay)),
+                None => return (attempts, Err(error)),
+            },
+            result => return (attempts, result),
+        }
+    }
+}
+
+/// `fs::rename`; on Windows a rename that fails because another process holds the file for a
+/// moment is retried ([`RENAME_RETRY_DELAYS_MS`]). A temporary file left beside the target by a
+/// crash during the retries is removed like any other temporary file.
+pub(crate) fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        retry_rename(
+            || fs::rename(from, to),
+            rename_may_succeed_later,
+            &RENAME_RETRY_DELAYS_MS,
+            std::thread::sleep,
+        )
+        .1
+    } else {
+        fs::rename(from, to)
+    }
 }
 
 /// The directories [`sync_dir`] flushed, for the crate's tests.
@@ -271,7 +356,7 @@ pub(crate) fn atomic_write(path: &Path, content: &[u8], mode: Option<u32>) -> io
         if let Some(mode) = mode {
             set_mode(&temp, mode)?;
         }
-        fs::rename(&temp, path)
+        rename_retrying(&temp, path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -389,12 +474,119 @@ pub(crate) fn remove_empty_parents(root: &Path, mut dir: PathBuf) {
     }
 }
 
-/// Remove a directory tree if it exists.
+/// Remove a directory tree if it exists. On Windows a removal refused because of read-only
+/// entries (git marks its object files read-only there) clears their read-only attribute and is
+/// tried once more.
 pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
+    remove_tree_with(path, cfg!(windows)).0
+}
+
+/// [`remove_tree`]; `clear_read_only` turns the retry on. Also returns whether the retry ran.
+pub(crate) fn remove_tree_with(path: &Path, clear_read_only: bool) -> (io::Result<()>, bool) {
     match fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Ok(()), false),
+        Err(error) if clear_read_only && error.kind() == io::ErrorKind::PermissionDenied => {
+            clear_read_only_below(path);
+            match fs::remove_dir_all(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (Ok(()), true),
+                other => (other, true),
+            }
+        }
+        other => (other, false),
     }
+}
+
+/// Clear the read-only attribute of every file and directory under `path` (links are not
+/// followed). Failures are left to the removal that follows.
+fn clear_read_only_below(path: &Path) {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.permissions().readonly() {
+            let _ = make_writable(&current, meta.permissions());
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(&current) {
+                pending.extend(entries.filter_map(|entry| entry.ok().map(|entry| entry.path())));
+            }
+        }
+    }
+}
+
+/// Clear the read-only attribute (Windows: `FILE_ATTRIBUTE_READONLY`; on Unix, the owner's write
+/// bit only).
+fn make_writable(path: &Path, permissions: fs::Permissions) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = permissions;
+        let mode = fs::symlink_metadata(path)?.permissions().mode();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o200))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut permissions = permissions;
+        // On Windows this clears exactly the read-only attribute, which is what is wanted.
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)
+    }
+}
+
+/// At most this many names of a root are read to probe it without writing ([`name_folding`]).
+const PROBE_LISTING: usize = 4096;
+
+/// Whether the file system holding `root` folds names (looks them up ignoring letter case, as
+/// NTFS and APFS do by default).
+///
+/// Without writing anything into `root`: a name of `root` with an ASCII letter is looked up with
+/// the case of its letters swapped, a spelling no entry of `root` has; finding it means the file
+/// system folds. When `root` has no such name (or more than 4096 entries), a probe file is
+/// created in `scratch` (a directory of the provider's state, normally on the same file system)
+/// in lower case, looked up in upper case and removed; `false` when even that is not possible.
+pub(crate) fn name_folding(root: &Path, scratch: &Path) -> bool {
+    if let Some(folds) = probe_without_writing(root) {
+        return folds;
+    }
+    let name = format!("{TEMP_PREFIX}probe.{}", unique());
+    let lower = scratch.join(&name);
+    if File::create_new(&lower).is_err() {
+        return false;
+    }
+    let folds = fs::symlink_metadata(scratch.join(name.to_uppercase())).is_ok();
+    let _ = fs::remove_file(&lower);
+    folds
+}
+
+fn probe_without_writing(root: &Path) -> Option<bool> {
+    let mut names = std::collections::HashSet::new();
+    for entry in fs::read_dir(root).ok()? {
+        names.insert(entry.ok()?.file_name());
+        if names.len() > PROBE_LISTING {
+            return None;
+        }
+    }
+    let swap = |name: &str| -> String {
+        name.chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    };
+    let name = names.iter().filter_map(|name| name.to_str()).find(|name| {
+        let swapped = swap(name);
+        swapped != *name && !names.contains(std::ffi::OsStr::new(&swapped))
+    })?;
+    Some(fs::symlink_metadata(root.join(swap(name))).is_ok())
 }
 
 /// Encode an identifier for use as one file name (specification section 12, rule 7): letters,
@@ -484,8 +676,7 @@ mod tests {
 
     /// Review finding: a rename or a new directory reached the disk only when the operating
     /// system got round to it, so a power cut could lose a manifest or an object the durable run
-    /// journal already names. The directories are now flushed.
-    #[cfg(unix)]
+    /// journal already names. The directories are now flushed (on Windows too).
     #[test]
     fn writes_reach_the_disk_with_their_directories() {
         let dir = tempfile::tempdir().unwrap();
