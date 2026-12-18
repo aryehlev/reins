@@ -167,7 +167,10 @@ pub trait Tool: Send + Sync {
     }
 
     /// Determine whether an interrupted call took effect. Asked only for tools that are not
-    /// idempotent. The default cannot tell.
+    /// idempotent: after a restart, and also when [`invoke`](Tool::invoke) reports
+    /// `unknown_outcome` (revision 1.4), at once and within what is left of the call's deadline.
+    /// During the call, `not_applied` ends the call retryably instead of executing it again, and
+    /// `unknown` keeps the error of `invoke` as the cause (section 10.3). The default cannot tell.
     async fn reconcile(&self, _call: ToolCall) -> Reconciliation {
         Reconciliation::Unknown
     }

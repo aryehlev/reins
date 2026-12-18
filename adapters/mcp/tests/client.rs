@@ -21,6 +21,7 @@ fn text_of(value: &Value) -> &str {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered() {
     if !python() {
         return;
@@ -105,6 +106,7 @@ async fn a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_legacy_server_gets_initialize_once_the_probe_fails() {
     if !python() {
         return;
@@ -146,6 +148,7 @@ async fn a_legacy_server_gets_initialize_once_the_probe_fails() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_legacy_server_that_ignores_the_probe_is_detected_by_the_timeout() {
     if !python() {
         return;
@@ -164,6 +167,7 @@ async fn a_legacy_server_that_ignores_the_probe_is_detected_by_the_timeout() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_legacy_server_that_exits_on_the_probe_is_started_again_for_initialize() {
     if !python() {
         return;
@@ -183,6 +187,7 @@ async fn a_legacy_server_that_exits_on_the_probe_is_started_again_for_initialize
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn every_legacy_revision_is_accepted_and_others_are_refused() {
     if !python() {
         return;
@@ -198,6 +203,7 @@ async fn every_legacy_revision_is_accepted_and_others_are_refused() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_modern_server_without_this_revision_is_not_asked_for_initialize() {
     if !python() {
         return;
@@ -226,6 +232,7 @@ async fn a_modern_server_without_this_revision_is_not_asked_for_initialize() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_tool_listing_is_read_page_by_page() {
     if !python() {
         return;
@@ -252,6 +259,7 @@ async fn the_tool_listing_is_read_page_by_page() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn content_blocks_become_the_value() {
     if !python() {
         return;
@@ -302,6 +310,7 @@ async fn content_blocks_become_the_value() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn large_content_goes_behind_artifacts() {
     if !python() {
         return;
@@ -386,6 +395,7 @@ async fn large_content_goes_behind_artifacts() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn tool_errors_carry_the_servers_words() {
     if !python() {
         return;
@@ -461,6 +471,7 @@ async fn tool_errors_carry_the_servers_words() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_cancelled_call_is_cancelled_at_the_server() {
     if !python() {
         return;
@@ -517,6 +528,7 @@ async fn a_cancelled_call_is_cancelled_at_the_server() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_call_past_its_deadline_is_cancelled_and_fails() {
     if !python() {
         return;
@@ -546,6 +558,7 @@ async fn a_call_past_its_deadline_is_cancelled_and_fails() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn progress_notifications_reach_the_progress_sink() {
     if !python() {
         return;
@@ -575,6 +588,7 @@ async fn progress_notifications_reach_the_progress_sink() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn requests_from_the_server_are_answered_and_notifications_logged() {
     if !python() {
         return;
@@ -602,6 +616,7 @@ async fn requests_from_the_server_are_answered_and_notifications_logged() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn batches_are_accepted_from_2025_03_26_servers_only() {
     if !python() {
         return;
@@ -640,6 +655,7 @@ async fn batches_are_accepted_from_2025_03_26_servers_only() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn garbage_on_stdout_ends_the_connection() {
     if !python() {
         return;
@@ -686,6 +702,7 @@ async fn garbage_on_stdout_ends_the_connection() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_dies_during_a_call() {
     if !python() {
         return;
@@ -724,6 +741,7 @@ async fn a_server_that_dies_during_a_call() {
 
     // A server that closes its output in the middle of a call.
     let fx = started(&[]).await;
+    #[cfg(target_os = "linux")]
     let first = fx.server.pid().await.unwrap();
     let error = invoke(&fx.tool("exit_stdout"), json!({}))
         .await
@@ -735,6 +753,7 @@ async fn a_server_that_dies_during_a_call() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_cannot_start() {
     if !python() {
         return;
@@ -770,6 +789,7 @@ async fn a_server_that_cannot_start() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn calls_run_concurrently_on_one_process() {
     if !python() {
         return;
@@ -802,6 +822,7 @@ async fn calls_run_concurrently_on_one_process() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_stopped_server_takes_no_calls() {
     if !python() {
         return;
@@ -831,6 +852,7 @@ async fn a_stopped_server_takes_no_calls() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_program_gets_its_arguments_verbatim_and_only_the_baseline_environment() {
     if !python() {
         return;
@@ -923,6 +945,7 @@ async fn stopping_a_server_ends_its_whole_process_group() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn dropping_the_server_kills_its_process() {
     if !python() {
         return;

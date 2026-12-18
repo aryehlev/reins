@@ -667,39 +667,63 @@ async fn a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decisio
 
 #[tokio::test]
 async fn a_message_nests_128_levels_and_a_deeper_request_fails_alone() {
-    // Section 12, rule 8: 128 levels, the message itself included. A `start` nests three levels
-    // (the message, `params`, `task`) around its input.
+    // Section 12, rule 8: a free-form value may nest 100 levels, the value itself included, and
+    // a message 128, the message itself included. A `start` nests three levels (the message,
+    // `params`, `task`) around its input, so an input of 125 levels makes a message of 128.
     let mut wire = Wire::open(RuntimeOptions::new(Settings::default()), 1 << 20);
     wire.hello_ctl().await;
-    for (levels, accepted) in [(127, true), (128, true), (129, false), (130, false)] {
-        let arrays = levels - 3;
+    for (levels, outcome) in [
+        (99, "accepted"),
+        (100, "accepted"),
+        (101, "too_deep"),
+        (125, "too_deep"),
+        (126, "not_read"),
+        (127, "not_read"),
+    ] {
         let mut params = hosted(&format!("deep{levels}"), json!({}));
         params["task"]["input"] = json!("INPUT");
         let line = json!({"v": 1, "id": format!("s{levels}"), "op": "start", "params": params})
             .to_string()
             .replace(
                 "\"INPUT\"",
-                &format!("{}{}", "[".repeat(arrays), "]".repeat(arrays)),
+                &format!("{}{}", "[".repeat(levels), "]".repeat(levels)),
             );
         wire.write(format!("{line}\n").as_bytes()).await;
         let reply = wire.reply(&format!("s{levels}")).await;
-        if accepted {
-            assert!(reply.get("result").is_some(), "{levels}: {reply}");
-        } else {
-            let (code, path) = code_and(&reply["error"], "path");
-            assert_eq!(code, "invalid_message", "{levels}: {reply}");
-            // The first array of level 129: the input is level 4.
-            assert_eq!(
-                path,
-                json!(format!("/params/task/input{}", "/0".repeat(125))),
-                "{levels}"
-            );
+        match outcome {
+            "accepted" => assert!(reply.get("result").is_some(), "{levels}: {reply}"),
+            "too_deep" => {
+                // Refused where the value enters: the path is within the params, at the first
+                // array of level 101.
+                let error = &reply["error"];
+                assert_eq!(error["code"], "invalid_message", "{levels}: {reply}");
+                assert_eq!(error["data"]["reason"], "too_deep", "{levels}: {reply}");
+                assert_eq!(error["data"]["limit"], 100, "{levels}: {reply}");
+                assert_eq!(
+                    error["data"]["path"],
+                    json!(format!("/task/input{}", "/0".repeat(100))),
+                    "{levels}"
+                );
+            }
+            _ => {
+                // A message deeper than 128 levels is not read: the path is within the message,
+                // at the first array of level 129 (the input is level 4).
+                let (code, path) = code_and(&reply["error"], "path");
+                assert_eq!(code, "invalid_message", "{levels}: {reply}");
+                assert_eq!(
+                    path,
+                    json!(format!("/params/task/input{}", "/0".repeat(125))),
+                    "{levels}"
+                );
+            }
         }
     }
     // The connection goes on.
-    let error = wire.err("result", json!({"run": "deep129"})).await;
-    assert_eq!(error["code"], "not_found", "{error}");
-    let result = wire.ok("result", json!({"run": "deep128"})).await;
+    for refused in ["deep101", "deep126"] {
+        let error = wire.err("result", json!({"run": refused})).await;
+        assert_eq!(error["code"], "not_found", "{error}");
+    }
+    let result = wire.ok("result", json!({"run": "deep100"})).await;
     assert_eq!(result["status"], "running", "{result}");
 }
 

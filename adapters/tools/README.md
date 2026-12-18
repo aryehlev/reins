@@ -392,10 +392,67 @@ with `validation_failed`.
   the operating system or a power cut during or shortly after the copy, a reopened copy can lack
   files or hold truncated ones. Its base revision's manifest is durable, so such damage shows in
   the copy's diff as changed or deleted files.
-* Tested on Linux. The code builds on other Unix systems (process groups via `rustix`); `sandbox` is
-  Linux-only. Windows is not supported: file modes and symbolic links are treated as on Unix.
 * `workspace.*` tools that change files expect a directory workspace (they send verified diffs to
   `apply_diff`); `workspace.write` falls back to `Workspace::write` for other kinds.
+* Platforms other than Linux: see below.
+
+## Platforms
+
+The tests run on Linux. The crate also builds for other Unix systems (process groups via `rustix`) and for
+Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
+with clippy, but runs nothing there. Running `cargo test` on a Windows and on a macOS machine is a release step.
+The rules below are tested on Linux: as pure functions (names, program lookup, retries), or through a test seam
+that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder::platform`, hidden). Their
+`#[cfg(windows)]` twins compile here and run on a Windows machine.
+
+**On every platform:**
+
+* **Aliases of `.git`** are refused and skipped like `.git` itself, because a repository written on Linux may be
+  checked out on Windows or macOS, where the file system resolves them to `.git` (git's `is_ntfs_dotgit` and
+  `is_hfs_dotgit`): `.git` in any letter case after removing the code points HFS+ ignores (U+200C–U+200F,
+  U+202A–U+202E, U+206A–U+206F, U+FEFF), everything from the first `:` and trailing dots and spaces; and the short
+  name `git~` followed by digits (`path::is_git_alias`).
+* **Name folding.** When a workspace is opened, a probe finds out whether its file system looks names up ignoring
+  letter case (NTFS and APFS do by default): a name of the root is looked up with the case of its letters swapped,
+  or, when the root offers none, a probe file in the state directory is created in lower case, looked up in upper
+  case and removed (`DirWorkspace::name_folding()`). On such a file system every path a read or a change names is
+  compared with the directory listings, after NFC normalization and lower-casing (`path::fold_name`): a path whose
+  component exists on disk only under another spelling (`A.txt` where `a.txt` is; an NFD name where the NFC one
+  is) is refused with `validation_failed`, `data.reason` `name_collision`, `data.file` and `data.existing` (the
+  spelling on disk), and reads it as missing (`not_found`). Otherwise the manifest would record a new path while
+  the file system wrote the old one.
+
+**On Windows:**
+
+* **Names Windows cannot hold** are refused with `validation_failed`, `data.stage` `input`, `data.reason`
+  `windows_name` and `data.file`, and left out of walks: reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`,
+  `COM0`–`COM9` and `LPT0`–`LPT9`, superscript digits included) with any extension, the characters `<>:"|?*` and
+  control characters (so no alternate data streams), and a trailing dot or space. On other systems these are
+  legal names and stay allowed (`aux.c` exists in real projects); `path::windows_name_problem` is the rule.
+  Verbatim paths (`\\?\C:\x`, `\\?\UNC\server\share\x`) are simplified before confinement compares them,
+  drive letters ignoring case; one that still needs the prefix is refused.
+* **Programs.** `/` and `\` both separate. A program without a separator is looked up in `PATH`, a relative
+  one with a separator in the command's directory; a name without an extension is tried with `.exe`, then
+  `.com`, never `PATHEXT`'s other extensions (`exec::resolve_windows`). A batch file (`.bat`, `.cmd`) is refused: it runs through `cmd.exe`, a shell, and
+  the executor runs argument vectors; name `cmd.exe` and its arguments explicitly to run one. The inherited
+  baseline adds `SystemRoot`, `PATHEXT`, `TEMP`, `TMP` and `USERPROFILE` to the Unix one. The exit code is the
+  full code; there are no signals. `sandbox` is never available (`Executor::available()` does not list it), so a
+  tool that requires it fails with `isolation_unavailable`. A timeout or cancellation kills the command itself;
+  its children are not yet killed with it (job objects are a later change).
+* **Durable writes.** Directories are flushed after a rename or creation as on Unix (`FlushFileBuffers` on a
+  handle opened with `FILE_FLAG_BACKUP_SEMANTICS`). A rename that fails because another process holds the file
+  (an antivirus or an indexer: access denied or a sharing violation) is tried again up to 10 times, after 10, 20,
+  40, 80, 160 and then 250 ms (about 1.6 s in all). Removing a tree clears the read-only attribute of what it
+  cannot remove and tries once more.
+* **Modes.** Windows has no executable bit, so a directory workspace takes modes from its manifests instead of
+  the disk: a file keeps the mode its base revision recorded (so an untouched script keeps `+x` in a diff), a new
+  file is a plain file, and a change's own modes are recorded as written. The set of executable paths is kept in
+  the workspace's state (`modes.json`), so a reopened workspace keeps it.
+* **Symbolic links.** Links that exist are read as links. A change that creates one is refused with
+  `validation_failed`, `data.reason` `links_unsupported` and `data.file`, before anything is written (creating
+  links needs a privilege on Windows, and a diff that silently wrote a file instead would lie).
+* **The stat cache** keys files by size, last write time, creation time and attributes (the file index is not
+  available on stable Rust); hashing catches what the key misses, as on Unix.
 
 ## Tests
 
@@ -406,9 +463,9 @@ outcomes of the sandbox are tested.
 
 | Test file | What it covers |
 |---|---|
-| `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files. |
+| `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
-| `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files. |
+| `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`. |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |

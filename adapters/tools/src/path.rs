@@ -123,10 +123,9 @@ pub fn windows_name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("is empty");
     }
-    if name
-        .chars()
-        .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-    {
+    if name.chars().any(|c| {
+        (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
         return Some("contains a character Windows does not allow in file names (<>:\"/\\|?* or a control character)");
     }
     if name.ends_with('.') || name.ends_with(' ') {
@@ -182,7 +181,10 @@ pub fn simplify_verbatim(path: &str) -> Cow<'_, str> {
     } else if let Some(rest) = path.strip_prefix(r"\\?\") {
         let drive = rest.as_bytes();
         // Only `X:\…`: `\\?\X:` without a separator would become drive-relative.
-        if drive.len() < 3 || !drive[0].is_ascii_alphabetic() || drive[1] != b':' || drive[2] != b'\\'
+        if drive.len() < 3
+            || !drive[0].is_ascii_alphabetic()
+            || drive[1] != b':'
+            || drive[2] != b'\\'
         {
             return Cow::Borrowed(path);
         }
@@ -221,7 +223,14 @@ pub(crate) fn windows_inside(root: &str, location: &str) -> Option<String> {
     let (head, rest) = location.split_at(root.len());
     let drive = root.len() >= 2 && root.as_bytes()[1] == b':';
     let same = if drive {
-        head[..2].eq_ignore_ascii_case(&root[..2]) && head[2..] == root[2..]
+        // `root` starts with two ASCII bytes; `head` may not (`get` keeps a multi-byte first
+        // character from panicking).
+        match (head.get(..2), head.get(2..)) {
+            (Some(letter), Some(names)) => {
+                letter.eq_ignore_ascii_case(&root[..2]) && names == &root[2..]
+            }
+            _ => false,
+        }
     } else {
         head == root
     };
@@ -614,6 +623,199 @@ mod tests {
         assert!(in_git_dir(".git/config"));
         assert!(in_git_dir("sub/.GIT/hooks/pre-commit"));
         assert!(!in_git_dir(".github/workflows/ci.yml"));
+    }
+
+    /// WIN-TOOLS: names Win32 rewrites or opens as devices are refused by the Windows rules, and
+    /// only by them (`aux.c` is a legal name elsewhere, and real repositories have one).
+    #[test]
+    fn windows_reserved_names_are_refused() {
+        for name in [
+            "CON",
+            "con.txt",
+            "Prn",
+            "aux.c",
+            "NUL.tar.gz",
+            "COM1",
+            "com0",
+            "COM¹",
+            "lpt³.x",
+            "LPT9.log",
+            "CONIN$",
+            "conout$.txt",
+            "CON .txt",
+            "nul ",
+            "a.",
+            "a ",
+            "x..",
+        ] {
+            assert!(windows_name_problem(name).is_some(), "{name:?}");
+        }
+        for name in [
+            "console",
+            "com",
+            "COM10",
+            "LPT",
+            "auxiliary.c",
+            "nul_",
+            "a.b",
+            ".a",
+            "CONIN",
+            "a$",
+            "é.txt",
+            "COMx",
+        ] {
+            assert_eq!(windows_name_problem(name), None, "{name:?}");
+        }
+        // Through `normalize`: refused with the Windows rules only, with a reason the crate's
+        // errors recognise.
+        assert_eq!(normalize_for("src/aux.c", false).unwrap(), "src/aux.c");
+        let reason = normalize_for("src/aux.c", true).unwrap_err();
+        assert!(reason.starts_with(WINDOWS_NAME), "{reason}");
+        assert!(normalize_for("lpt9.log/x", true).is_err());
+        assert_eq!(normalize_for("src/main.rs", true).unwrap(), "src/main.rs");
+        assert_eq!(normalize("src/aux.c").is_ok(), !cfg!(windows));
+    }
+
+    /// WIN-TOOLS: `:` (alternate data streams) and the other characters Windows forbids.
+    #[test]
+    fn ads_and_forbidden_characters() {
+        for name in [
+            "a:b",
+            "file.txt::$DATA",
+            ".git::$INDEX_ALLOCATION",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "a\\b",
+            "a\u{1}b",
+            "tab\there",
+        ] {
+            assert!(windows_name_problem(name).is_some(), "{name:?}");
+        }
+        assert!(windows_names("ok/also ok/fine.txt").is_ok());
+        let error = windows_names("ok/a:b/c").unwrap_err();
+        assert!(error.contains("\"a:b\""), "{error}");
+    }
+
+    /// WIN-TOOLS: every NTFS and HFS+ alias of `.git` is `.git`, on every platform. Revert check:
+    /// `eq_ignore_ascii_case(".git")` misses `.git.`, `.git::$INDEX_ALLOCATION`, `git~1`,
+    /// `GIT~12`, `.g\u{200c}it` and `.\u{feff}git`.
+    #[test]
+    fn git_aliases() {
+        for name in [
+            ".git",
+            ".GIT",
+            ".git.",
+            ".git ",
+            ".git. . ",
+            ".git::$INDEX_ALLOCATION",
+            ".GIT:stream",
+            "git~1",
+            "GIT~12",
+            ".g\u{200c}it",
+            ".\u{feff}git",
+            "\u{206a}.GiT\u{202e}",
+        ] {
+            assert!(is_git_alias(name), "{name:?}");
+        }
+        for name in [
+            ".github",
+            "git~a",
+            "git~",
+            "git",
+            ".gitignore",
+            ".gitattributes",
+            "x.git",
+            "git~1x",
+            "a:.git",
+            "",
+        ] {
+            assert!(!is_git_alias(name), "{name:?}");
+        }
+        assert!(in_git_dir("sub/git~1/config"));
+        assert!(in_git_dir(".g\u{200d}it/HEAD"));
+        assert!(!in_git_dir("src/git~x/a"));
+    }
+
+    /// WIN-TOOLS: verbatim prefixes come off where Win32 reads the rest the same way.
+    #[test]
+    fn verbatim_prefixes_simplify() {
+        for (path, simple) in [
+            (r"\\?\C:\work\repo", r"C:\work\repo"),
+            (r"\\?\c:\", r"c:\"),
+            (r"\\?\UNC\server\share\x", r"\\server\share\x"),
+            (r"C:\already", r"C:\already"),
+            (r"\\server\share", r"\\server\share"),
+            // Kept: Win32 would rewrite these without the prefix.
+            (r"\\?\C:\work\name.", r"\\?\C:\work\name."),
+            (r"\\?\C:\work\aux", r"\\?\C:\work\aux"),
+            (r"\\?\C:\a\..\b", r"\\?\C:\a\..\b"),
+            (r"\\?\C:\a\\b", r"\\?\C:\a\\b"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"\\?\GLOBALROOT\Device\x", r"\\?\GLOBALROOT\Device\x"),
+            (r"\\?\Volume{1}\x", r"\\?\Volume{1}\x"),
+        ] {
+            assert_eq!(simplify_verbatim(path), simple, "{path:?}");
+        }
+        // Confinement compares the simplified forms, the drive letter in any case.
+        let root = r"\\?\C:\work\repo";
+        assert_eq!(
+            windows_inside(root, r"c:\work\repo\src\a.rs").as_deref(),
+            Some(r"src\a.rs")
+        );
+        assert_eq!(
+            windows_inside(root, r"\\?\C:\work\repo").as_deref(),
+            Some("")
+        );
+        assert_eq!(windows_inside(root, r"C:\work\repo2\a"), None);
+        assert_eq!(windows_inside(root, r"C:\work"), None);
+        assert_eq!(windows_inside(root, r"D:\work\repo\a"), None);
+        assert_eq!(windows_inside(root, r"\\?\C:\work\repo\x."), None);
+        assert_eq!(windows_inside(r"C:\", r"C:\x").as_deref(), Some("x"));
+        // A location that starts with a multi-byte character is outside, without a panic.
+        assert_eq!(windows_inside(root, "\\€abcdefghijklmnop"), None);
+        assert_eq!(windows_inside(r"C:\a", "é\\aa"), None);
+    }
+
+    /// WIN-TOOLS: on a file system that folds names, only the exact on-disk spelling of an
+    /// existing entry is accepted. Tested on any file system: the listing decides.
+    #[test]
+    fn spelling_finds_case_and_normalization_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("Src")).unwrap();
+        fs::write(root.join("Src/a.txt"), "a").unwrap();
+        fs::write(root.join("\u{e9}.txt"), "nfc").unwrap();
+        let mut listings = Listings::new();
+        assert_eq!(spelling(root, "Src/a.txt", &mut listings), Ok(()));
+        assert_eq!(spelling(root, "Src/new/b.txt", &mut listings), Ok(()));
+        assert_eq!(spelling(root, "new.txt", &mut listings), Ok(()));
+        assert_eq!(
+            spelling(root, "src/a.txt", &mut listings),
+            Err(Collision {
+                path: "src".to_owned(),
+                existing: Some("Src".to_owned()),
+            })
+        );
+        assert_eq!(
+            spelling(root, "Src/A.TXT", &mut listings),
+            Err(Collision {
+                path: "Src/A.TXT".to_owned(),
+                existing: Some("Src/a.txt".to_owned()),
+            })
+        );
+        assert_eq!(
+            spelling(root, "e\u{301}.txt", &mut listings),
+            Err(Collision {
+                path: "e\u{301}.txt".to_owned(),
+                existing: Some("\u{e9}.txt".to_owned()),
+            })
+        );
+        assert_eq!(fold_name("A\u{301}.TXT"), fold_name("\u{e1}.txt"));
+        assert_ne!(fold_name("a.txt"), fold_name("b.txt"));
     }
 
     #[test]

@@ -241,6 +241,22 @@ struct Core {
     /// With [`PlatformRules::manifest_modes`]: the paths whose last known kind is executable
     /// (from the manifest the workspace started from, every scan and every change).
     exec: Mutex<BTreeSet<String>>,
+    /// With [`PlatformRules::manifest_modes`]: where `exec` is kept for a reopened workspace
+    /// ([`MODES_FILE`] in the workspace's state directory), written after every change that
+    /// changes it.
+    modes: Option<PathBuf>,
+}
+
+/// The file in a workspace's state directory that keeps, where modes come from the manifests,
+/// the paths that are executable (a JSON array), so that a workspace reopened after a restart
+/// computes the same revisions.
+const MODES_FILE: &str = "modes.json";
+
+/// The executable paths kept in `file`: `None` when there is no such file (or it is not a JSON
+/// array of strings).
+fn load_modes(file: &Path) -> Option<BTreeSet<String>> {
+    let text = fs::read_to_string(file).ok()?;
+    serde_json::from_str::<BTreeSet<String>>(&text).ok()
 }
 
 /// How a workspace treats what differs between platforms. [`PlatformRules::native`] (the
@@ -786,16 +802,31 @@ fn commit(core: &Core, before: &Tree, after: &Tree) -> Result<(), ErrorObject> {
     if hidden.is_empty() {
         if core.platform.manifest_modes {
             let mut exec = lock(&core.exec);
+            let mut changed = false;
             for (rel, next) in after {
-                match next {
+                changed |= match next {
                     Some(node) if node.kind == Kind::Exec => exec.insert(rel.clone()),
                     _ => exec.remove(rel),
                 };
             }
+            if let (true, Some(file)) = (changed, &core.modes) {
+                let text = serde_json::to_vec(&*exec).map_err(|error| {
+                    errors::internal(format!("encoding the workspace's file modes: {error}"))
+                })?;
+                fsutil::atomic_write(file, &text, None)
+                    .map_err(io_error("storing the workspace's file modes"))?;
+            }
         }
         return Ok(());
     }
-    write_tree(&core.root, after, before, |rel| core.locate(rel), Links::AsBefore).map_err(|error| {
+    write_tree(
+        &core.root,
+        after,
+        before,
+        |rel| core.locate(rel),
+        Links::AsBefore,
+    )
+    .map_err(|error| {
         errors::internal(format!(
             "a change that hides files from the workspace's content could not be undone: {}",
             error.message
@@ -1599,9 +1630,10 @@ fn kind_json(kind: &WorkspaceKind) -> &str {
 }
 
 impl DirWorkspace {
-    /// The core of workspace `id` of `run` over `root`; `kinds` names the manifest whose kinds
-    /// the files start with when modes come from the manifests (the base revision when reopened,
-    /// the parent's revision for a fork).
+    /// The core of workspace `id` of `run` over `root`. When modes come from the manifests, the
+    /// files start with the kinds kept for the workspace ([`MODES_FILE`], when reopened after a
+    /// change), else with those of the manifest `kinds` (the base revision when reopened, the
+    /// parent's revision for a fork), else as plain files.
     fn core(
         shared: &Arc<Shared>,
         (run, id): (&RunId, &WorkspaceId),
@@ -1610,12 +1642,16 @@ impl DirWorkspace {
         kinds: Option<&RevisionId>,
     ) -> Result<Arc<Core>, ErrorObject> {
         let platform = shared.platform;
-        let folding = platform.name_folding.unwrap_or_else(|| {
-            fsutil::name_folding(&root, &shared.workspace_dir(run, id))
-        });
+        let dir = shared.workspace_dir(run, id);
+        let folding = platform
+            .name_folding
+            .unwrap_or_else(|| fsutil::name_folding(&root, &dir));
         let objects = Objects::new(shared.run_dir(run));
+        let modes = platform.manifest_modes.then(|| dir.join(MODES_FILE));
         let mut exec = BTreeSet::new();
-        if let (true, Some(revision)) = (platform.manifest_modes, kinds) {
+        if let Some(kept) = modes.as_deref().and_then(load_modes) {
+            exec = kept;
+        } else if let (true, Some(revision)) = (platform.manifest_modes, kinds) {
             if let Some(manifest) = objects
                 .load(revision)
                 .map_err(io_error("reading a revision"))?
@@ -1637,6 +1673,7 @@ impl DirWorkspace {
             platform,
             folding,
             exec: Mutex::new(exec),
+            modes,
         }))
     }
 

@@ -627,8 +627,9 @@ impl Extensions for Resolver {
         &self,
         info: RunInfo<'_>,
     ) -> Result<Option<Arc<dyn Controller>>, ErrorObject> {
-        let controller = self.find_controller(info).await?;
-        Ok(controller.map(|inner| Arc::new(Bounded(inner)) as Arc<dyn Controller>))
+        // The result of a run is bounded by the engine (`results.*`, section 8.10), so a
+        // controller is used as it is: its `decide_within` gets the deadline and the token.
+        self.find_controller(info).await
     }
 
     async fn tool(&self, info: RunInfo<'_>, name: &Name) -> Option<Arc<dyn Tool>> {
@@ -837,65 +838,5 @@ impl Resolver {
                 }
             }
         }
-    }
-}
-
-/// The largest output of `finish` the runtime accepts, in bytes of JSON: 1 MiB less than a line
-/// (section 2.1). The `result` of a run and its final event carry the output inline, next to the
-/// run's ID, diffs, evidence and usage, in one message of at most 16 MiB (section 11.7 over HTTP),
-/// so a larger output would complete a run whose result could never be read.
-pub(crate) const MAX_FINISH_OUTPUT_BYTES: usize =
-    reins_protocol::codec::MAX_LINE_BYTES - 1024 * 1024;
-
-/// A controller whose `finish` the runtime can return: a decision to finish with an output
-/// larger than [`MAX_FINISH_OUTPUT_BYTES`] fails the run (`controller_failed`, with the cause
-/// `internal`) at the decision, instead of completing it.
-struct Bounded(Arc<dyn Controller>);
-
-/// Counts the bytes written to it.
-struct Counted(usize);
-
-impl std::io::Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl Controller for Bounded {
-    async fn decide(
-        &self,
-        call: reins_core::controller::DecideCall,
-    ) -> Result<reins_core::controller::Decision, ErrorObject> {
-        let decision = self.0.decide(call).await?;
-        if let reins_protocol::controller::Action::Finish {
-            output: Some(output),
-            ..
-        } = &decision.action
-        {
-            let mut counted = Counted(0);
-            let size = match serde_json::to_writer(&mut counted, output) {
-                Ok(()) => counted.0,
-                Err(_) => usize::MAX,
-            };
-            if size > MAX_FINISH_OUTPUT_BYTES {
-                return Err(ErrorObject::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "the output of finish is {size} bytes of JSON; the runtime returns an output of at most {MAX_FINISH_OUTPUT_BYTES}, so that the result of the run fits in a message"
-                    ),
-                ));
-            }
-        }
-        Ok(decision)
-    }
-
-    fn capabilities(&self) -> CapabilitySet {
-        self.0.capabilities()
     }
 }

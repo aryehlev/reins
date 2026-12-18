@@ -2,9 +2,13 @@
 //! (section 8.12) or by a worker process (section 7). Each implements the core trait by sending
 //! `decide` or `invoke` requests and checking the replies as sections 6.5 and 7.4 require.
 //!
-//! Deadlines and cancellation are the engine's: it drops a call at its deadline and cancels it
-//! with the run. Dropping a call closes its request and sends the receiver a `cancel`
-//! notification (see [`peer`](crate::peer)).
+//! Deadlines and cancellation are the engine's: it gives every call a token of its own, which it
+//! cancels with a [`StopReason`](reins_core::call::StopReason) when it stops waiting (the
+//! deadline, or a cancellation of the run). Each of these extensions stops waiting as soon as the
+//! token fires and drops its request, which closes it: a pipe sends the receiver a `cancel`
+//! notification (see [`peer`](crate::peer)), and a lease is closed with the token's reason (see
+//! [`lease`](crate::lease)). A `decide` request carries the time the engine waits when the run
+//! negotiated `deadline` (section 6.1), and a policy query always carries it (section 7.8).
 
 use std::sync::Arc;
 
@@ -52,6 +56,9 @@ pub(crate) struct Request {
     pub deltas: Option<DeltaSink>,
     /// What to do when the connection ends while it is in flight.
     pub resend: Resend,
+    /// The call's token: cancelled, with the reason, when the engine stops waiting. A lease
+    /// registry reads the reason from it when it closes the request (section 11.6).
+    pub cancel: Option<CancelToken>,
 }
 
 /// A connection that serves extensions: the host's or a worker's.
@@ -179,20 +186,35 @@ impl RemoteController {
 #[async_trait]
 impl Controller for RemoteController {
     async fn decide(&self, call: DecideCall) -> Result<Decision, ErrorObject> {
-        let mut request = call.to_request();
+        self.decide_within(call, None, CancelToken::new()).await
+    }
+
+    /// The request carries `deadline_ms` when the engine gives one, which it does when the run
+    /// negotiated `deadline` (section 6.1, revision 1.4); the request is closed as soon as
+    /// `cancel` fires.
+    async fn decide_within(
+        &self,
+        call: DecideCall,
+        deadline_ms: Option<u64>,
+        cancel: CancelToken,
+    ) -> Result<Decision, ErrorObject> {
+        let mut request = call.to_request_within(deadline_ms);
         request.controller = self.name.clone();
         let message = serde_json::to_value(&request)
             .map_err(|error| internal(format!("the decide request cannot be written: {error}")))?;
-        let reply = self
-            .channel
-            .call(Request {
+        let reply = cancellable(
+            self.channel.call(Request {
                 id: call.id.as_str().to_owned(),
                 decide: true,
                 message,
                 deltas: None,
                 resend: Resend::Yes,
-            })
-            .await?;
+                cancel: Some(cancel.clone()),
+            }),
+            &cancel,
+            "the decide request",
+        )
+        .await?;
         // Section 6.5, in the order of section 2.7: an error reply is the controller's own
         // error; then the action and the capabilities; then the schema.
         if reply.get("error").is_some() {
@@ -282,6 +304,7 @@ impl Tool for RemoteTool {
                 message,
                 deltas: Some(progress),
                 resend,
+                cancel: Some(cancel.clone()),
             }),
             &cancel,
             "the tool call",
@@ -404,6 +427,7 @@ impl ModelProvider for RemoteModel {
                 } else {
                     Resend::No
                 },
+                cancel: Some(cancel.clone()),
             }),
             &cancel,
             "the model call",
@@ -425,8 +449,8 @@ pub(crate) struct RemotePolicy {
 }
 
 impl RemotePolicy {
-    /// `deadline_ms` is the `deadline_ms` of the queries; the engine waits for the policy
-    /// within the run's decide deadline.
+    /// `deadline_ms` is the `deadline_ms` of a query asked through [`Policy::decide`]; the engine
+    /// asks through [`Policy::decide_within`], with the time it actually waits (section 7.8).
     pub(crate) fn new(channel: Arc<dyn Channel>, name: Name, run: RunId, deadline_ms: u64) -> Self {
         Self {
             channel,
@@ -436,7 +460,12 @@ impl RemotePolicy {
         }
     }
 
-    async fn ask(&self, query: PolicyQuery) -> Result<PolicyDecision, ErrorObject> {
+    async fn ask(
+        &self,
+        query: PolicyQuery,
+        deadline_ms: u64,
+        cancel: &CancelToken,
+    ) -> Result<PolicyDecision, ErrorObject> {
         let id = self.channel.policy_id(&query.effect);
         let args =
             object(serde_json::to_value(&query).map_err(|error| {
@@ -448,20 +477,23 @@ impl RemotePolicy {
             AdapterCapability::policy(self.name.clone()),
             self.run.clone(),
             args,
-            self.deadline_ms.max(1),
+            deadline_ms.max(1),
         );
         let message = serde_json::to_value(&request)
             .map_err(|error| internal(format!("the policy query cannot be written: {error}")))?;
-        let reply = self
-            .channel
-            .call(Request {
+        let reply = cancellable(
+            self.channel.call(Request {
                 id,
                 decide: false,
                 message,
                 deltas: None,
                 resend: Resend::No,
-            })
-            .await?;
+                cancel: Some(cancel.clone()),
+            }),
+            cancel,
+            "the policy query",
+        )
+        .await?;
         let reply = payload(reply, Definition::INVOKE_REPLY)?;
         let value = &reply["value"];
         Definition::POLICY_DECISION
@@ -475,7 +507,19 @@ impl RemotePolicy {
 #[async_trait]
 impl Policy for RemotePolicy {
     async fn decide(&self, query: PolicyQuery) -> PolicyDecision {
-        match self.ask(query).await {
+        self.decide_within(query, self.deadline_ms, CancelToken::new())
+            .await
+    }
+
+    /// The query carries the time the engine waits, and is closed (a `cancel` on a pipe) as soon
+    /// as the engine stops waiting (section 7.8, revision 1.4).
+    async fn decide_within(
+        &self,
+        query: PolicyQuery,
+        deadline_ms: u64,
+        cancel: CancelToken,
+    ) -> PolicyDecision {
+        match self.ask(query, deadline_ms, &cancel).await {
             Ok(decision) => decision,
             Err(error) => PolicyDecision {
                 decision: PolicyDecisionKind::Deny,

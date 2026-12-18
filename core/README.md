@@ -95,10 +95,10 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 
 | Trait | Role | In this crate |
 |---|---|---|
-| `Controller` | `decide(DecideCall) -> Decision`; `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`); when it refuses them, `start` fails with `validation_failed` (stage `config`) carrying the factory's error as `data.cause` and its JSON pointer, made relative to the params of `start`, as `data.path` (`/max_repairs` becomes `/config/controller/options/max_repairs`) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
+| `Controller` | `decide(DecideCall) -> Decision`; `decide_within(DecideCall, deadline_ms, CancelToken)`, which the engine calls with the time it waits for the reply when the run negotiated `deadline` (default: `decide`; `DecideCall::to_request_within` gives the wire request with `deadline_ms`); `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`); when it refuses them, `start` fails with `validation_failed` (stage `config`) carrying the factory's error as `data.cause` and its JSON pointer, made relative to the params of `start`, as `data.path` (`/max_repairs` becomes `/config/controller/options/max_repairs`) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
 | `ModelProvider` | `call(ModelCall, DeltaSink, CancelToken) -> ModelOutput { value, usage }` | `ScriptedProvider` |
-| `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
-| `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
+| `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`. `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
+| `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; `decide_within(PolicyQuery, deadline_ms, CancelToken)` is what the engine calls, with the time it waits and a token cancelled with the run (default: `decide`); static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run. `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context` | `WorkspaceFiles` |
 | `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork | `MemoryWorkspace`, `MemoryWorkspaces` |
 | `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load` | `MemoryStore`, `testing::FaultyStore`; `testing::store_suite` checks any implementation against every behaviour `MemoryStore` guarantees |
@@ -167,7 +167,11 @@ record, reopens the workspaces, appends `run.resumed` and continues from the rec
 a result is asked again with the same request; a model call without a result is called again; a tool call
 without a started mark is executed; an idempotent tool with a started mark is executed again under the same
 effect ID; a non-idempotent one is **reconciled** (`applied` records its result without executing,
-`not_applied` executes it, `unknown` reports `unknown_outcome` to the controller). The lease is held while a
+`not_applied` executes it, `unknown` reports `unknown_outcome` to the controller). A call of a non-idempotent
+tool that itself reports `unknown_outcome` (the process serving it exited, its lease expired) is reconciled at
+once, within what is left of its deadline: `applied` records the result, `not_applied` fails the call with a
+retryable `tool_failed` and does not execute it again, `unknown` fails it with `unknown_outcome` whose message
+and `data.cause` are the tool's (revision 1.4). The lease is held while a
 run is `running` and released when it waits or ends, so at most one live engine executes a run; another engine
 gets `conflict` until the lease expires.
 
@@ -185,7 +189,31 @@ An engine executing a run also checks the store's `head` every `watch_ms`: a ver
 unexpired lease of another owner, means another engine has changed the run (a cancellation, a takeover), so
 it drops its cache and cancels the call in flight instead of finishing it. A model or tool call that is
 cancelled, or whose deadline passes, is told to stop through its `CancelToken` and has one second of real time
-to wind down before its task is aborted; whatever it returns is discarded (section 10.7).
+to wind down before its task is aborted; whatever it returns is discarded (section 10.7). The token tells the
+call why: `CancelToken::reason()` is `StopReason::Cancelled` or `StopReason::DeadlineExceeded`, set before the
+call is dropped; the first reason wins and a child token sees its parent's.
+
+## Limits on values and results (revision 1.4)
+
+Free-form values nest at most 100 levels (`reins_protocol::depth::MAX_VALUE_DEPTH`), controller `state` 112, so
+every message derived from them stays within the codec's 128. Deeper values are refused where they enter:
+`start`, `signal` and `resolve` with `invalid_message` (`data.reason` `too_deep`, `data.limit`, `data.path` into
+the params); a decision with `controller_failed` whose `data.cause` is that `invalid_message`; a tool or model
+value or evidence `data` with `validation_failed` (stage `output`); error `data` of a tool or model with its own
+code, the error without its `data` as `data.cause`.
+
+`EngineBuilder::result_limits(ResultLimits)` sets the bounds that keep a result, the `run.completed` event and
+every page of `events` within one message; values are clamped into their bounds (`Engine::result_limits`
+returns what applies):
+
+| Setting | Default | Bounds | Effect |
+|---|---|---|---|
+| `evidence_item_bytes` | 262 144 | 1 024 ..= 1 048 576 | a larger evidence item fails the call: `validation_failed`, `data.reason` `evidence_limit` |
+| `revision_evidence_bytes` | 4 194 304 | 65 536 ..= 8 388 608 | the same when the evidence bound to one revision would exceed it |
+| `diff_files_bytes` | 262 144 | 0 ..= 1 048 576 | a longer `DiffRef.files` is omitted; the diff artifact lists the files |
+| `result_bytes` | 16 711 680 | 1 048 576 ..= 16 711 680 | an accepted `finish` whose `run.completed` (plus 4 096 bytes) would be larger fails the run with `controller_failed`, `data.reason` `result_too_large`; a page of `events` holds fewer events than `limit` rather than exceed it, and at least one |
+
+Each refusal carries `data.limit`, `data.bound` (the setting) and `data.size` where it applies.
 
 Panics in extensions are contained. A controller, model, tool, policy, context builder or workspace that
 panics fails the run with `internal` (a tool call is reported to the controller as a failed call, as section
@@ -228,12 +256,15 @@ time.
 | `tests/week1.rs` | A host starts a task and receives a structured result through the host API alone. |
 | `tests/conformance.rs` | The engine reproduces the recorded exchanges of `protocol/fixtures/exchanges/` request for request and reply for reply, and every message it produces validates against the schemas. |
 | `tests/approvals.rs` | Durable approvals resolved by a new engine, denials and repeated denials, duplicate and stale answers, invalidation when bound files change, expiry. |
-| `tests/recovery.rs` | Failure and crash at every persistence boundary; reconciliation `applied`, `not_applied`, `unknown`; re-execution of idempotent tools; leases. |
+| `tests/recovery.rs` | Failure and crash at every persistence boundary; reconciliation `applied`, `not_applied`, `unknown`, after a restart and during a call that reports `unknown_outcome`; re-execution of idempotent tools; leases. |
+| `tests/deadlines.rs` | Stop reasons on call tokens (a deadline, a run cancel), the time a host policy is given, `deadline_ms` in decide requests with and without the capability. |
+| `tests/nesting.rs` | Values 101 levels deep (state 113) refused where they enter, with their path, 100 accepted, and every message derived from a run full of 100-level values within the codec's 128 levels. |
+| `tests/results.rs` | Evidence bounds per item and per revision, a long file list left out of the diff reference, a `finish` too large for one message, the gate before the size check, pages of `events` cut by size, the limits clamped. |
 | `tests/control.rs` | Cancellation during a model stream and a tool call, late results, every budget limit, signals, the verification gate, capability gating, model fallback, values over 64 KiB as artifact references. |
 | `tests/script.rs` | A script controller decides exactly like the hand-written `repair` controller, and survives a new engine. |
 | `tests/agent.rs` | The `Agent` layer through `Run` handles only; `Agent::shutdown` with handles held gives a `running` run's lease up at once (a second agent resumes it without the clock moving) and refuses to start or take back runs afterwards; a `start` in progress at the shutdown leaves its run in the store without a lease (the host is told) for another agent to resume. |
 | `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases. |
-| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result. |
+| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result; the cases `unknown_in_call` and `result_too_large`; for every case and fault, the effect records equal what the events show and the events pass the audit rule of section 10.3. |
 | `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call. |
 | `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, arguments that fail a tool schema whose error report would be exponential (refused at once), scripts that break the replay rule. |
 | `tests/streams.rs` | A cursor carried across an engine restart, a slow subscriber, a subscription on an engine that does not execute the run, an elapsed budget that runs out mid-stream. |

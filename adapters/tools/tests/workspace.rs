@@ -9,6 +9,7 @@ use reins_core::workspace::{OpenWorkspace, Workspace, WorkspaceProvider};
 use reins_protocol::common::{EffectClass, WorkspaceKind};
 use reins_protocol::ident::{RunId, WorkspaceId};
 use reins_protocol::ErrorCode;
+use reins_tools::workspace::PlatformRules;
 use reins_tools::{DirWorkspace, DirWorkspaces};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1104,4 +1105,279 @@ async fn disposable_copies_keep_tracked_files_and_odd_names() {
         fs::read(fixture.root.join("dist/index.js")).unwrap(),
         b"built\n"
     );
+}
+
+// ----------------------------------------------------------------------------------------
+// WIN-TOOLS: the Windows rules and name folding, run here through the platform seam
+// ----------------------------------------------------------------------------------------
+
+/// A provider over `fixture`'s state directory with the platform rules `rules`.
+fn with_rules(fixture: &Fixture, rules: PlatformRules) -> DirWorkspaces {
+    DirWorkspaces::builder(&fixture.state)
+        .platform(rules)
+        .build()
+        .unwrap()
+}
+
+async fn open_with(
+    provider: &DirWorkspaces,
+    fixture: &Fixture,
+    kind: WorkspaceKind,
+) -> Arc<DirWorkspace> {
+    provider
+        .open_dir(request(kind, &fixture.root, None))
+        .await
+        .unwrap()
+}
+
+fn reason(error: &reins_protocol::ErrorObject) -> Option<&str> {
+    error.data_member("reason").and_then(Value::as_str)
+}
+
+/// Folding on, nothing else: the rules of a case-insensitive volume (APFS, NTFS).
+fn folding() -> PlatformRules {
+    PlatformRules {
+        name_folding: Some(true),
+        ..PlatformRules::native()
+    }
+}
+
+/// On a file system that folds names, writing `A.txt` where `a.txt` exists would write into
+/// `a.txt` while the manifest recorded a new `A.txt`. Revert check: without the spelling check
+/// the write succeeds.
+#[tokio::test]
+async fn a_case_collision_is_refused_when_folding() {
+    let fixture = make(&[("a.txt", "a\n"), ("Docs/readme.md", "r\n")]);
+    let provider = with_rules(&fixture, folding());
+    let workspace = open_with(&provider, &fixture, WorkspaceKind::Disposable).await;
+    assert!(workspace.name_folding());
+    let revision = workspace.revision().await.unwrap();
+    let error = workspace
+        .write("A.txt", Some(b"b\n".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+    assert_eq!(error.data_member("existing"), Some(&json!("a.txt")));
+    assert_eq!(error.data_member("file"), Some(&json!("A.txt")));
+    // A directory spelled differently collides too, and through a diff as well.
+    let error = workspace
+        .write("docs/new.md", Some(b"n\n".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+    assert_eq!(error.data_member("existing"), Some(&json!("Docs")));
+    let patch = "--- /dev/null\n+++ b/A.txt\n@@ -0,0 +1 @@\n+new\n";
+    let error = workspace
+        .apply_diff(patch, &BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+    // Reads of another spelling find nothing, as the manifest has nothing there.
+    assert_eq!(workspace.read("A.txt").await.unwrap(), None);
+    assert_eq!(workspace.hash("A.txt").await.unwrap(), None);
+    assert_eq!(
+        workspace.read("a.txt").await.unwrap(),
+        Some(b"a\n".to_vec())
+    );
+    assert_eq!(workspace.revision().await.unwrap(), revision);
+    // The exact spelling and new names are fine.
+    workspace
+        .write("Docs/readme.md", Some(b"R\n".to_vec()))
+        .await
+        .unwrap();
+    workspace
+        .write("b.txt", Some(b"b\n".to_vec()))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(workspace.path())
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["Docs/readme.md", "a.txt", "b.txt"]
+    );
+    // Without folding (this platform's file system) the two names are two files.
+    let native = open(&fixture, WorkspaceKind::Disposable).await;
+    assert!(!native.name_folding());
+    native.write("A.txt", Some(b"b\n".to_vec())).await.unwrap();
+}
+
+/// APFS and HFS+ also ignore the difference between composed and decomposed characters.
+#[tokio::test]
+async fn nfd_and_nfc_collide_when_folding() {
+    let fixture = make(&[("caf\u{e9}.txt", "nfc\n")]);
+    let provider = with_rules(&fixture, folding());
+    let workspace = open_with(&provider, &fixture, WorkspaceKind::Disposable).await;
+    let error = workspace
+        .write("cafe\u{301}.txt", Some(b"nfd\n".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+    assert_eq!(error.data_member("existing"), Some(&json!("caf\u{e9}.txt")));
+    let error = workspace
+        .write("CAF\u{c9}.TXT", Some(b"upper\n".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+    assert_eq!(
+        fs::read(workspace.path().join("caf\u{e9}.txt")).unwrap(),
+        b"nfc\n"
+    );
+}
+
+/// Names Windows cannot hold are refused with the Windows rules (`windows_name`), and only
+/// with them: `aux.c` is a legal name elsewhere.
+#[tokio::test]
+async fn windows_names_are_refused_with_the_windows_rules() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let provider = with_rules(&fixture, PlatformRules::windows());
+    let workspace = open_with(&provider, &fixture, WorkspaceKind::Disposable).await;
+    for path in [
+        "src/aux.c",
+        "CON",
+        "nul.txt",
+        "lpt1/x",
+        "dir/file.txt:stream",
+        "name.",
+        "x?y",
+    ] {
+        let error = workspace
+            .write(path, Some(b"x\n".to_vec()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{path}: {error:?}");
+        assert_eq!(reason(&error), Some("windows_name"), "{path}: {error:?}");
+        assert_eq!(error.data_member("file"), Some(&json!(path)), "{path}");
+        assert!(workspace.read(path).await.is_err(), "{path}");
+    }
+    let native = open(&fixture, WorkspaceKind::Disposable).await;
+    if !cfg!(windows) {
+        native
+            .write("src/aux.c", Some(b"int x;\n".to_vec()))
+            .await
+            .unwrap();
+    }
+}
+
+/// Where workspaces do not create symbolic links (Windows), a change that would create one is
+/// refused before anything is written, with the reason the appliers use.
+#[tokio::test]
+async fn link_creation_is_refused_without_links() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let provider = with_rules(&fixture, PlatformRules::windows());
+    let workspace = open_with(&provider, &fixture, WorkspaceKind::Disposable).await;
+    let before = snapshot(workspace.path());
+    let patch = "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+b\ndiff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a.txt\n\\ No newline at end of file\n";
+    let error = workspace
+        .apply_diff(patch, &BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(reason(&error), Some("links_unsupported"), "{error:?}");
+    assert_eq!(error.data_member("file"), Some(&json!("link")));
+    assert_eq!(snapshot(workspace.path()), before);
+}
+
+/// Where the file system has no mode bits (Windows), a file's mode comes from the manifests: it
+/// keeps the kind it last had in the workspace (through writes, forks and a reopen after a
+/// restart), and a new file is not executable. Revert check: without the kept modes the
+/// reopened workspace computes another revision (the file lost `+x`).
+#[tokio::test]
+async fn modes_come_from_the_manifest_without_mode_bits() {
+    let fixture = make(&[("tool.sh", "echo\n"), ("plain.txt", "p\n")]);
+    let rules = PlatformRules {
+        manifest_modes: true,
+        ..PlatformRules::native()
+    };
+    let provider = with_rules(&fixture, rules);
+    let workspace = open_with(&provider, &fixture, WorkspaceKind::Disposable).await;
+    let kinds = |manifest: &BTreeMap<String, (reins_tools::objects::Kind, _)>| {
+        manifest
+            .iter()
+            .map(|(path, (kind, _))| (path.clone(), *kind))
+            .collect::<BTreeMap<_, _>>()
+    };
+    use reins_tools::objects::Kind;
+    let (_, manifest) = workspace.manifest().await.unwrap();
+    assert_eq!(kinds(&manifest)["tool.sh"], Kind::File);
+    let chmod = "diff --git a/tool.sh b/tool.sh\nold mode 100644\nnew mode 100755\n";
+    workspace.apply_diff(chmod, &BTreeMap::new()).await.unwrap();
+    let (_, manifest) = workspace.manifest().await.unwrap();
+    assert_eq!(kinds(&manifest)["tool.sh"], Kind::Exec);
+    // A write keeps the kind, a new file is a plain file.
+    workspace
+        .write("tool.sh", Some(b"echo 2\n".to_vec()))
+        .await
+        .unwrap();
+    workspace
+        .write("new.sh", Some(b"echo\n".to_vec()))
+        .await
+        .unwrap();
+    let (changed, manifest) = workspace.manifest().await.unwrap();
+    assert_eq!(kinds(&manifest)["tool.sh"], Kind::Exec);
+    assert_eq!(kinds(&manifest)["new.sh"], Kind::File);
+    let diff = workspace.diff(&workspace.base_revision()).await.unwrap();
+    assert!(diff.text.contains("new mode 100755"), "{}", diff.text);
+    // A fork starts from the parent's kinds.
+    let fork = workspace
+        .fork(WorkspaceId::new("ws_fork").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fork.revision().await.unwrap(), changed);
+    drop((fork, workspace, provider));
+    // After a restart the kinds are those the workspace had, not those of its base.
+    let provider = with_rules(&fixture, rules);
+    let reopened = provider
+        .open(OpenWorkspace {
+            reopen: true,
+            ..request(WorkspaceKind::Disposable, &fixture.root, None)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.revision().await.unwrap(), changed);
+    // Turning a file back into a plain one is kept too.
+    let unchmod = "diff --git a/tool.sh b/tool.sh\nold mode 100755\nnew mode 100644\n";
+    reopened
+        .apply_diff(unchmod, &BTreeMap::new())
+        .await
+        .unwrap();
+    let plain = reopened.revision().await.unwrap();
+    drop((reopened, provider));
+    let provider = with_rules(&fixture, rules);
+    let reopened = provider
+        .open(OpenWorkspace {
+            reopen: true,
+            ..request(WorkspaceKind::Disposable, &fixture.root, None)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.revision().await.unwrap(), plain);
+}
+
+/// Windows twins: compiled everywhere, run on a Windows host (the native rules there).
+#[cfg(windows)]
+#[tokio::test]
+async fn a_case_collision_is_refused_on_ntfs() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let workspace = open(&fixture, WorkspaceKind::Disposable).await;
+    assert!(workspace.name_folding());
+    let error = workspace
+        .write("A.txt", Some(b"b\n".to_vec()))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("name_collision"), "{error:?}");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn link_creation_is_refused() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let workspace = open(&fixture, WorkspaceKind::Disposable).await;
+    let patch = "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+a.txt\n\\ No newline at end of file\n";
+    let error = workspace
+        .apply_diff(patch, &BTreeMap::new())
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&error), Some("links_unsupported"), "{error:?}");
 }

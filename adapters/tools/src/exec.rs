@@ -716,7 +716,8 @@ pub fn windows_candidates(name: &str) -> Result<Vec<String>, String> {
 /// never looked up on `PATH`.
 fn windows_absolute(program: &str) -> bool {
     let bytes = program.as_bytes();
-    program.starts_with(['/', '\\']) || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    program.starts_with(['/', '\\'])
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 /// How a Windows command's program is found, as a pure function (`exists` is the only access
@@ -747,7 +748,10 @@ pub fn resolve_windows(
         Some(dir) if windows_absolute(program) => vec![PathBuf::from(dir)],
         Some(dir) => {
             let mut base = cwd.to_path_buf();
-            for part in dir.split(['/', '\\']).filter(|part| !part.is_empty() && *part != ".") {
+            for part in dir
+                .split(['/', '\\'])
+                .filter(|part| !part.is_empty() && *part != ".")
+            {
                 base.push(part);
             }
             vec![base]
@@ -791,6 +795,96 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(refused.code, reins_protocol::ErrorCode::ValidationFailed);
+    }
+
+    /// WIN-TOOLS: how a Windows command's program is found, run on every platform through the
+    /// pure resolver. Revert check: without the batch refusal `.\gradlew.bat` resolves.
+    #[test]
+    fn windows_program_lookup() {
+        let existing: std::collections::BTreeSet<PathBuf> = [
+            "/path/b/cargo.exe",
+            "/path/b/cargo.com",
+            "/path/a/edit.com",
+            "/path/a/gradlew.bat",
+            "/path/a/node.js",
+            "/repo/tools/x.exe",
+            "/repo/gradlew.bat",
+            "/repo/run.exe",
+            "/opt/tool.exe",
+            "/path/a/python3.13.exe",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let exists = |path: &Path| existing.contains(path);
+        let dirs = [PathBuf::from("/path/a"), PathBuf::from("/path/b")];
+        let cwd = Path::new("/repo");
+        let resolve = |program: &str| resolve_windows(program, cwd, &dirs, &exists);
+        let found = |program: &str| resolve(program).unwrap().map(PathBuf::into_os_string);
+        // `.exe` first, then `.com`, along `PATH` in order.
+        assert_eq!(found("cargo"), Some("/path/b/cargo.exe".into()));
+        assert_eq!(found("edit"), Some("/path/a/edit.com".into()));
+        assert_eq!(found("cargo.com"), Some("/path/b/cargo.com".into()));
+        // A name with an extension is taken as it is, as Windows does (`.13` is one).
+        assert_eq!(found("python3.13"), None);
+        assert_eq!(
+            found("python3.13.exe"),
+            Some("/path/a/python3.13.exe".into())
+        );
+        // Never `PATHEXT`'s interpreters.
+        assert_eq!(found("gradlew"), None);
+        assert_eq!(found("node"), None);
+        // Separators: `\` and `/`, relative to the working directory, never on `PATH`.
+        assert_eq!(found(r"tools\x"), Some("/repo/tools/x.exe".into()));
+        assert_eq!(found("tools/x"), Some("/repo/tools/x.exe".into()));
+        assert_eq!(found(r".\run"), Some("/repo/run.exe".into()));
+        assert_eq!(found(r".\cargo"), None);
+        assert_eq!(found("/opt/tool"), Some("/opt/tool.exe".into()));
+        assert_eq!(found("missing"), None);
+        assert_eq!(found(r"tools\"), None);
+        // Batch files run through cmd.exe, a shell: refused, in any letter case.
+        for batch in [r".\gradlew.bat", "gradlew.bat", "BUILD.CMD", r"C:\x\y.Bat"] {
+            match resolve(batch) {
+                Err(ExecError::Invalid(message)) => {
+                    assert!(message.contains("batch file"), "{message}");
+                    assert!(message.contains("cmd.exe"), "{message}");
+                }
+                other => panic!("{batch}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            windows_candidates("cargo").unwrap(),
+            ["cargo.exe", "cargo.com"]
+        );
+        assert_eq!(
+            windows_candidates(".hidden").unwrap(),
+            [".hidden.exe", ".hidden.com"]
+        );
+    }
+
+    /// WIN-TOOLS: the Windows baseline adds what Windows programs need to start (Winsock fails
+    /// without `SystemRoot`); the Unix baseline is unchanged.
+    #[test]
+    fn windows_baseline_has_systemroot() {
+        let windows = baseline_for(true);
+        for name in [
+            "SystemRoot",
+            "PATHEXT",
+            "TEMP",
+            "TMP",
+            "USERPROFILE",
+            "PATH",
+        ] {
+            assert!(windows.contains(&name), "{name}");
+        }
+        assert_eq!(
+            baseline_for(false),
+            ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"]
+        );
+        assert_eq!(BASELINE.as_slice(), baseline_for(cfg!(windows)));
+        for name in windows {
+            assert!(!looks_like_credential(name), "{name}");
+        }
     }
 
     #[test]

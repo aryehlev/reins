@@ -275,7 +275,10 @@ mod tests {
         call.cancel_because(StopReason::DeadlineExceeded);
         run.cancel();
         assert_eq!(call.reason(), Some(StopReason::DeadlineExceeded));
-        assert_eq!(StopReason::DeadlineExceeded.to_string(), "deadline_exceeded");
+        assert_eq!(
+            StopReason::DeadlineExceeded.to_string(),
+            "deadline_exceeded"
+        );
         assert_eq!(StopReason::Cancelled.as_str(), "cancelled");
     }
 

@@ -10,8 +10,10 @@ use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::store::ArtifactRecord;
 use reins_core::tool::{Forks, Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_core::workspace::{OpenWorkspace, Workspace};
+#[cfg(unix)]
+use reins_protocol::common::IsolationLevel;
 use reins_protocol::common::{
-    ArtifactRef, BaseHashes, EffectClass, IsolationLevel, WorkspaceHandle, WorkspaceKind,
+    ArtifactRef, BaseHashes, EffectClass, WorkspaceHandle, WorkspaceKind,
 };
 use reins_protocol::ident::{Id, RunId, WorkspaceId};
 use reins_protocol::{CompiledSchema, ErrorCode, ErrorObject};
@@ -21,8 +23,10 @@ use reins_tools::tools::{
 };
 use reins_tools::{
     ArtifactSink, CheckProfile, CheckTool, Counts, DirWorkspace, DirWorkspaces, ExecConfig,
-    ExecRule, ExecTool, Executor, PassRule, Toolbox,
+    ExecRule, Executor, Toolbox,
 };
+#[cfg(unix)]
+use reins_tools::{ExecTool, PassRule};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -1182,6 +1186,7 @@ async fn check_reports_evidence_and_full_logs() {
     assert_eq!(ws.revision().await.unwrap(), ws.base_revision());
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn check_parses_unittest_counts() {
     if !has("python3") {
@@ -1459,4 +1464,37 @@ async fn links_are_hashed_as_links() {
         ws.read("docs/readme").await.unwrap(),
         Some(b"other\n".to_vec())
     );
+}
+
+/// WIN-TOOLS: the NTFS and HFS+ aliases of `.git` are `.git` on every platform, so no tool reads
+/// or writes git's data through them (a repository written here may be checked out on Windows or
+/// macOS). Revert check: with the old `eq_ignore_ascii_case(".git")` both writes succeed.
+#[tokio::test]
+async fn git_aliases_are_refused_end_to_end() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("a.txt", b"a\n")]).await;
+    let ws = &fixture.workspace;
+    let before = ws.revision().await.unwrap();
+    for path in [
+        ".g\u{200c}it/config",
+        "git~1/config",
+        "sub/GIT~2/HEAD",
+        ".git./config",
+        ".\u{feff}GIT/hooks/pre-commit",
+    ] {
+        let error = invoke(
+            &WriteTool,
+            ws,
+            json!({"path": path, "content": "x", "base_hash": null}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{path}: {error:?}");
+        assert!(error.to_string().contains(".git"), "{path}: {error:?}");
+        let error = invoke(&ReadTool, ws, json!({"path": path}))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{path}: {error:?}");
+        assert!(!ws.path().join(path).exists(), "{path}");
+    }
+    assert_eq!(ws.revision().await.unwrap(), before);
 }

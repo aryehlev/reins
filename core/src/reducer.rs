@@ -243,14 +243,21 @@ pub enum Input {
         /// How long the call took.
         duration_ms: Option<u64>,
     },
-    /// Recovery determined what happened to an interrupted call of a tool that is not idempotent.
+    /// The engine determined what happened to an interrupted call of a tool that is not
+    /// idempotent: after a restart, or at once when the call failed with `unknown_outcome`
+    /// (section 10.3; revision 1.4).
     Reconciled {
         /// The outcome.
         outcome: ReconcileOutcome,
-        /// For `applied`: the reconstructed result.
-        output: Option<(Value, Vec<Evidence>)>,
+        /// For `applied`: the reconstructed result, or the error it was refused with where it
+        /// entered (its nesting, output schema or evidence bounds); the call then fails with it.
+        output: Option<Result<(Value, Vec<Evidence>), ErrorObject>>,
         /// The revision of the workspace now.
         revision_after: Option<RevisionId>,
+        /// For a reconciliation during the call: the error the call failed with. `not_applied`
+        /// then ends the call with a retryable `tool_failed` instead of executing it again, and
+        /// `unknown` reports it as `data.cause` of `unknown_outcome`.
+        cause: Option<ErrorObject>,
     },
 }
 
@@ -385,7 +392,8 @@ pub fn reduce(record: &RunRecord, input: Input, now_ms: u64) -> Result<Reduced, 
             outcome,
             output,
             revision_after,
-        } => tx.reconciled(outcome, output, revision_after)?,
+            cause,
+        } => tx.reconciled(outcome, output, revision_after, cause)?,
     }
     Ok(Reduced {
         record: tx.record,
@@ -1524,8 +1532,9 @@ impl Tx {
     fn reconciled(
         &mut self,
         outcome: ReconcileOutcome,
-        output: Option<(Value, Vec<Evidence>)>,
+        output: Option<Result<(Value, Vec<Evidence>), ErrorObject>>,
         revision_after: Option<RevisionId>,
+        cause: Option<ErrorObject>,
     ) -> Result<(), ErrorObject> {
         let (effect, tool) = self.tool_action()?;
         let started = self
@@ -1540,19 +1549,41 @@ impl Tx {
         ));
         match outcome {
             ReconcileOutcome::Applied => {
-                let (value, evidence) =
-                    output.ok_or_else(|| invalid("an applied effect needs its result"))?;
-                self.tool_completed(value, evidence, revision_after, None)?;
+                match output.ok_or_else(|| invalid("an applied effect needs its result"))? {
+                    Ok((value, evidence)) => {
+                        self.tool_completed(value, evidence, revision_after, None)?
+                    }
+                    Err(error) => self.tool_failed(&effect, &tool, Some(started.call), error, None),
+                }
             }
-            ReconcileOutcome::NotApplied => {
-                self.progress_mut()?.started = None;
-            }
+            // After a restart the call is executed again; during the call it ends retryably and
+            // the controller decides, which also rules out a loop of executions (revision 1.4).
+            ReconcileOutcome::NotApplied => match cause {
+                None => self.progress_mut()?.started = None,
+                Some(cause) => {
+                    let mut error = ErrorObject::new(
+                        ErrorCode::ToolFailed,
+                        format!(
+                            "{tool} did not take effect before the call was interrupted: {}",
+                            cause.message
+                        ),
+                    )
+                    .with_cause(&cause);
+                    error.retryable = Some(true);
+                    self.tool_failed(&effect, &tool, Some(started.call), error, None);
+                }
+            },
             ReconcileOutcome::Unknown => {
-                let error = ErrorObject::new(
-                    ErrorCode::UnknownOutcome,
-                    format!("{tool} may or may not have taken effect before the interruption; inspect the workspace"),
-                )
-                .with_data_object(json!({"effect": effect}));
+                let error = match cause {
+                    None => ErrorObject::new(
+                        ErrorCode::UnknownOutcome,
+                        format!("{tool} may or may not have taken effect before the interruption; inspect the workspace"),
+                    )
+                    .with_data_object(json!({"effect": effect})),
+                    // The tool's own message, and its error as the cause.
+                    Some(cause) => ErrorObject::new(ErrorCode::UnknownOutcome, cause.message.clone())
+                        .with_data_object(json!({"effect": effect, "cause": cause.to_value()})),
+                };
                 self.tool_failed(&effect, &tool, Some(started.call), error, None);
             }
         }

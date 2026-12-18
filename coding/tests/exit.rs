@@ -45,6 +45,7 @@ fn builder(model: Arc<dyn ModelProvider>, repo: &Repo) -> CodingAgentBuilder {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_loop_fixes_a_failing_test_after_one_repair() {
     if !python() {
         return;
@@ -124,6 +125,7 @@ async fn the_loop_fixes_a_failing_test_after_one_repair() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_host_that_denies_every_patch_changes_nothing() {
     if !python() {
         return;
@@ -217,6 +219,7 @@ async fn a_host_that_denies_every_patch_changes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn an_approval_answered_after_a_restart_applies_the_patch_once() {
     if !python() {
         return;

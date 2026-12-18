@@ -38,9 +38,12 @@
 //! 10.3. The ownership lease enforces at most one executing engine per run: it is held while a
 //! run is `running`, renewed by the timer, and released when the run waits or ends.
 
+mod bounds;
 mod driver;
 mod guard;
 mod hub;
+
+pub use self::bounds::ResultLimits;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -179,6 +182,7 @@ pub struct EngineBuilder {
     isolation: Vec<IsolationLevel>,
     lease_ms: u64,
     watch_ms: u64,
+    results: ResultLimits,
     tap: Option<Arc<dyn Tap>>,
     extensions: Option<Arc<dyn Extensions>>,
 }
@@ -199,6 +203,7 @@ impl Default for EngineBuilder {
             isolation: vec![IsolationLevel::None],
             lease_ms: DEFAULT_LEASE_MS,
             watch_ms: DEFAULT_WATCH_MS,
+            results: ResultLimits::default(),
             tap: None,
             extensions: None,
         }
@@ -331,6 +336,15 @@ impl EngineBuilder {
         self
     }
 
+    /// The bounds on what the result of a run may hold (revision 1.4; specification sections
+    /// 5.3, 5.4, 8.4 and 8.10). Default: [`ResultLimits::default`]. Each limit is clamped into its
+    /// bounds, as [`lease_ms`](Self::lease_ms) is.
+    #[must_use]
+    pub fn result_limits(mut self, limits: ResultLimits) -> Self {
+        self.results = limits.clamped();
+        self
+    }
+
     /// A tap that receives the wire form of every message (see [`crate::wire`]).
     #[must_use]
     pub fn tap(mut self, tap: Arc<dyn Tap>) -> Self {
@@ -373,6 +387,7 @@ impl EngineBuilder {
             isolation: self.isolation,
             lease_ms: self.lease_ms,
             watch_ms: self.watch_ms,
+            results: self.results,
             tap: self.tap,
             extensions: self.extensions.unwrap_or_else(|| Arc::new(StaticOnly)),
             owner: format!("engine_{:016x}", crate::ids::random_u64(0x6f776e6572)),
@@ -403,6 +418,8 @@ pub(crate) struct Inner {
     pub(crate) isolation: Vec<IsolationLevel>,
     pub(crate) lease_ms: u64,
     pub(crate) watch_ms: u64,
+    /// The bounds of results, already clamped.
+    pub(crate) results: ResultLimits,
     pub(crate) tap: Option<Arc<dyn Tap>>,
     pub(crate) extensions: Arc<dyn Extensions>,
     pub(crate) owner: String,
@@ -648,6 +665,11 @@ impl Engine {
         &self.inner.owner
     }
 
+    /// The bounds on results this engine applies (after clamping).
+    pub fn result_limits(&self) -> ResultLimits {
+        self.inner.results
+    }
+
     fn reply<T: Serialize>(&self, op: &'static str, result: &T) {
         if self.inner.tap.is_some() {
             let reply = Reply::new(crate::ids::id("h1"), result);
@@ -667,7 +689,10 @@ impl Engine {
 
     /// `events` (section 8.4): durable events after `after`, at most `limit` (default 100, at
     /// most 1000), waiting up to `wait_ms` (real time, capped at [`MAX_WAIT_MS`]) for a first one.
-    /// A run in a final state is answered at once: no event can follow its last one.
+    /// A run in a final state is answered at once: no event can follow its last one. A page holds
+    /// fewer than `limit` events when more would not fit in
+    /// [`result_bytes`](ResultLimits::result_bytes), and at least one when one is available
+    /// (revision 1.4).
     pub async fn events(
         &self,
         run: &RunId,
@@ -696,6 +721,7 @@ impl Engine {
                 .map_err(|error| error.to_error(run))?;
             let now = tokio::time::Instant::now();
             if !found.is_empty() || now >= deadline || status.is_final() {
+                let found = bounds::page_within(&self.inner.results, found);
                 let next = found
                     .last()
                     .and_then(|event| event["seq"].as_u64())
@@ -1598,7 +1624,7 @@ impl Inner {
                 ..Facts::default()
             };
         };
-        workspace_facts(handle.as_ref(), stored).await
+        workspace_facts(handle.as_ref(), stored, &self.results).await
     }
 
     /// Resolve the extensions of a run that becomes active here (see [`crate::extensions`]),
@@ -1725,6 +1751,10 @@ impl Inner {
             return Err(shut_down().into());
         }
         let StartParams { task, config, run } = params;
+        // Free-form values nest at most 100 levels where they enter (section 12, rule 8).
+        if let Some(error) = bounds::start_too_deep(&task, &config) {
+            return Err(error.into());
+        }
         let controller_name = task
             .controller
             .clone()
@@ -2075,6 +2105,9 @@ impl Inner {
     }
 
     async fn signal(self: &Arc<Self>, run: &RunId, input: Value) -> Result<SignalResult> {
+        if let Some(error) = bounds::signal_too_deep(&input) {
+            return Err(error.into());
+        }
         let record = self.record(run).await?;
         if !record.capability_set().contains(Capability::Signal) {
             return Err(ErrorObject::unsupported_capability(
@@ -2114,6 +2147,9 @@ impl Inner {
         request: &RequestId,
         response: ResolveResponse,
     ) -> Result<ResolveResult> {
+        if let Some(error) = bounds::response_too_deep(&response) {
+            return Err(error.into());
+        }
         // The response must have the form the schema defines (for example a non-empty identity).
         let probe = serde_json::json!({"v": 1, "id": "h1", "op": "resolve", "params": {"run": run, "request": request, "response": response}});
         if let Err(issues) = reins_protocol::schema::Definition::RESOLVE_REQUEST.validate(&probe) {
@@ -2330,7 +2366,7 @@ impl Inner {
             reopen: true,
         };
         match self.workspaces.open(request).await {
-            Ok(workspace) => workspace_facts(workspace.as_ref(), stored).await,
+            Ok(workspace) => workspace_facts(workspace.as_ref(), stored, &self.results).await,
             Err(_) => Facts {
                 workspace: Some(id.clone()),
                 revision: Some(stored.base_revision.clone()),
@@ -2433,7 +2469,13 @@ fn workspace_spec(
 }
 
 /// The revision of a workspace and the diff from its base, with the diff stored as an artifact.
-async fn workspace_facts(workspace: &dyn Workspace, stored: &WorkspaceRecord) -> Facts {
+/// The file list of the diff reference is omitted when it is longer than
+/// [`diff_files_bytes`](ResultLimits::diff_files_bytes) (section 5.4, revision 1.4).
+async fn workspace_facts(
+    workspace: &dyn Workspace,
+    stored: &WorkspaceRecord,
+    limits: &ResultLimits,
+) -> Facts {
     let id = stored.id.clone();
     let revision = match workspace.revision().await {
         Ok(revision) => revision,
@@ -2471,7 +2513,7 @@ async fn workspace_facts(workspace: &dyn Workspace, stored: &WorkspaceRecord) ->
         revision: revision.clone(),
         bytes: Some(artifact.descriptor.bytes),
         digest: artifact.descriptor.digest.clone(),
-        files: Some(diff.files),
+        files: bounds::files_within(limits, diff.files),
     };
     Facts {
         workspace: Some(id),

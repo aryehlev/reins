@@ -12,6 +12,12 @@
 //! In every case: the final result is identical (except call IDs, sequence numbers and time), the
 //! patch and the changelog entry happen exactly once, the log is contiguous, every decide request
 //! sent again after a recovery has the same content, and every message validates.
+//!
+//! Two more cases run the same matrix: `unknown_in_call`, a tool that is not idempotent whose call
+//! reports `unknown_outcome` and is reconciled during the call or in recovery (revision 1.4), and
+//! `result_too_large`, a `finish` whose result would not fit in one message. For every case and
+//! fault, the effect records in the store equal what the durable events show, and the events pass
+//! the audit rule of section 10.3.
 
 mod support;
 
@@ -21,11 +27,13 @@ use std::sync::{Arc, Mutex};
 
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::controller::{DecideCall, Decision, FnController};
-use reins_core::engine::Engine;
+use reins_core::engine::{Engine, ResultLimits};
 use reins_core::model::ScriptedProvider;
-use reins_core::store::Store;
+use reins_core::store::{EffectRecord, Store};
 use reins_core::testing::{Fault, FaultyStore};
-use reins_core::tool::{FnTool, Reconciliation, ScriptedTool, Tool, ToolCall, ToolOutput};
+use reins_core::tool::{
+    FnTool, Reconciliation, ScriptedOutcome, ScriptedTool, Tool, ToolCall, ToolOutput,
+};
 use reins_core::wire::{MessageKind, SchemaCheck, Tap};
 use reins_protocol::capability::{Capability, CapabilitySet};
 use reins_protocol::common::{EffectClass, RunStatus, ToolSpec};
@@ -284,6 +292,20 @@ impl Deployment {
             requests: Arc::default(),
         }
     }
+}
+
+/// What the matrix runs: the engines of one deployment and the run they carry on.
+trait Case {
+    /// An engine of the deployment over `store`.
+    fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine;
+    /// The `start` of the run.
+    fn params(&self) -> StartParams;
+}
+
+impl Case for Deployment {
+    fn params(&self) -> StartParams {
+        params()
+    }
 
     fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine {
         let capabilities = CapabilitySet::base()
@@ -404,13 +426,15 @@ fn essence(result: &ResultResult) -> Value {
 struct Outcome {
     result: ResultResult,
     events: Vec<Value>,
+    /// The effect records in the store at the end.
+    effects: Vec<EffectRecord>,
     /// Writes of the first engine (for the baseline: of the whole run).
     writes: usize,
 }
 
 /// Run the case: one engine per entry of `faults` (each breaks at its write, counted from 1),
 /// then a last engine without a fault that finishes the run.
-async fn run_case(faults: &[(usize, Fault)], deployment: &Deployment) -> Outcome {
+async fn run_case(faults: &[(usize, Fault)], deployment: &dyn Case) -> Outcome {
     let harness = Harness::new();
     let run = run_id("matrix");
     let mut first_writes = None;
@@ -425,7 +449,7 @@ async fn run_case(faults: &[(usize, Fault)], deployment: &Deployment) -> Outcome
         let case = format!("{faults:?}, engine {}", stage + 1);
         let alive = match harness.store.load(&run).await.unwrap() {
             None => {
-                let started = engine.start(params()).await;
+                let started = engine.start(deployment.params()).await;
                 assert_eq!(
                     started.is_err(),
                     matches!(fault, Some((1, _))),
@@ -459,6 +483,7 @@ async fn run_case(faults: &[(usize, Fault)], deployment: &Deployment) -> Outcome
             return Outcome {
                 result,
                 events,
+                effects: harness.store.effects(&run),
                 writes: first_writes.unwrap(),
             };
         }
@@ -664,6 +689,454 @@ async fn a_recovery_that_is_itself_interrupted_changes_nothing_either() {
                     "{case}"
                 );
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The case `unknown_in_call` (section 10.3, revision 1.4): a tool that is not idempotent loses the
+// process serving its call, which reports `unknown_outcome`, and cannot tell what happened when
+// it is reconciled. Whether the engine reconciles during the call or, after a fault, in recovery,
+// the controller learns `unknown_outcome` once, and the tool never runs twice.
+
+/// Deploy, then finish with the code of what came back.
+fn deploy(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => {
+            json!({"type": "tool", "name": "deploy", "args": {"target": "staging"}})
+        }
+        ControllerEvent::Tool {
+            result: Err(error), ..
+        } => json!({"type": "finish", "output": {"deploy": error.code.as_str()}}),
+        ControllerEvent::Tool { result: Ok(_), .. } => {
+            json!({"type": "finish", "output": {"deploy": "done"}})
+        }
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+struct UnknownInCall {
+    deploy: Arc<ScriptedTool>,
+    requests: Arc<Requests>,
+}
+
+impl UnknownInCall {
+    fn new() -> Self {
+        let lost = ErrorObject::new(
+            reins_protocol::ErrorCode::UnknownOutcome,
+            "the worker serving the call exited",
+        );
+        let deploy = ScriptedTool::new("deploy", vec![EffectClass::Net], false)
+            .then(ScriptedOutcome::Error(lost))
+            .reconcile_unknown();
+        Self {
+            deploy: Arc::new(deploy),
+            requests: Arc::default(),
+        }
+    }
+}
+
+impl Case for UnknownInCall {
+    fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine {
+        harness
+            .builder()
+            .store(store)
+            .tap(self.requests.clone())
+            .controller("deployer", controller(FnController::new(deploy)))
+            .tool(self.deploy.clone())
+            .build()
+            .unwrap()
+    }
+
+    fn params(&self) -> StartParams {
+        let config = config(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "deployer"},
+            "tools": ["deploy"],
+            "policy": {"default": "allow"},
+            "grants": ["net"]
+        }));
+        start_params("matrix", json!({"task": TASK}), None, config)
+    }
+}
+
+/// Everything that must hold after every fault of `unknown_in_call`.
+fn check_unknown_case(
+    case: &str,
+    outcome: &Outcome,
+    baseline: &ResultResult,
+    deployment: &UnknownInCall,
+) -> bool {
+    assert_eq!(essence(&outcome.result), essence(baseline), "{case}");
+    assert!(
+        deployment.deploy.total_executions() <= 1,
+        "{case}: the deployment ran twice"
+    );
+    let events = &outcome.events;
+    contiguous(events, case);
+    for (kind, expected) in [
+        ("run.started", 1),
+        ("tool.started", 1),
+        ("effect.reconciled", 1),
+        ("tool.failed", 1),
+        ("tool.completed", 0),
+        ("run.completed", 1),
+    ] {
+        assert_eq!(
+            count(events, kind),
+            expected,
+            "{case}: {kind}: {:?}",
+            types(events)
+        );
+    }
+    let reconciled = events
+        .iter()
+        .find(|event| event["type"] == "effect.reconciled")
+        .unwrap();
+    assert_eq!(reconciled["outcome"], "unknown", "{case}");
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "tool.failed")
+        .unwrap();
+    assert_eq!(failed["error"]["code"], "unknown_outcome", "{case}");
+    assert_eq!(
+        failed["error"]["data"]["effect"], failed["effect"],
+        "{case}"
+    );
+    assert_eq!(events.last().unwrap()["type"], "run.completed", "{case}");
+    deployment.requests.resent_unchanged(case);
+    deployment.requests.check.assert_clean();
+    // Reconciled during the call: the tool's error is the cause; in recovery there is none.
+    failed["error"]["data"]["cause"].is_object()
+}
+
+#[tokio::test]
+async fn the_case_unknown_in_call_survives_a_fault_at_every_write_and_in_recovery() {
+    let deployment = UnknownInCall::new();
+    let base = run_case(&[], &deployment).await;
+    assert_eq!(
+        base.result.status,
+        RunStatus::Completed,
+        "{:?}",
+        base.result
+    );
+    assert_eq!(
+        base.result.output,
+        Some(json!({"deploy": "unknown_outcome"}))
+    );
+    check_unknown_case("baseline", &base, &base.result, &deployment);
+    assert_eq!(deployment.deploy.total_executions(), 1);
+    assert_eq!(
+        deployment.deploy.reconciled().len(),
+        1,
+        "reconciled during the call"
+    );
+    // During the call, the tool's own message and error are kept.
+    let failed = base
+        .events
+        .iter()
+        .find(|event| event["type"] == "tool.failed")
+        .unwrap();
+    assert_eq!(
+        failed["error"]["message"],
+        "the worker serving the call exited"
+    );
+    assert_eq!(failed["error"]["data"]["cause"]["code"], "unknown_outcome");
+
+    let boundaries = base.writes;
+    let mut paths = BTreeMap::new();
+    for boundary in 1..=boundaries {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("unknown_in_call: {fault:?} at write {boundary} of {boundaries}");
+            let deployment = UnknownInCall::new();
+            let outcome = run_case(&[(boundary, fault)], &deployment).await;
+            let in_call = check_unknown_case(&case, &outcome, &base.result, &deployment);
+            *paths.entry(in_call).or_insert(0) += 1;
+            for second in [1, 2] {
+                let case = format!(
+                    "unknown_in_call: Crash at write {boundary}, then {fault:?} at write {second} of the recovery"
+                );
+                let deployment = UnknownInCall::new();
+                let outcome =
+                    run_case(&[(boundary, Fault::Crash), (second, fault)], &deployment).await;
+                *paths
+                    .entry(check_unknown_case(
+                        &case,
+                        &outcome,
+                        &base.result,
+                        &deployment,
+                    ))
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+    // Both paths were taken: reconciled during the call, and in recovery after a fault between
+    // the started mark and the reconciliation.
+    assert!(
+        paths.contains_key(&true) && paths.contains_key(&false),
+        "{paths:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The case `result_too_large` (section 8.10, revision 1.4): a `finish` whose result would not fit
+// in one message fails the run, decided from the record and the facts alone, so a recovery
+// reaches the same failure.
+
+fn oversized(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => json!({"type": "tool", "name": "probe", "args": {}}),
+        ControllerEvent::Tool { result: Ok(_), .. } => {
+            json!({"type": "finish", "output": "z".repeat(1_100_000)})
+        }
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+struct ResultTooLarge {
+    probe: Arc<ScriptedTool>,
+    requests: Arc<Requests>,
+}
+
+impl ResultTooLarge {
+    fn new() -> Self {
+        let probe = ScriptedTool::new("probe", vec![EffectClass::Net], true)
+            .then(ToolOutput::new(json!({"up": true})));
+        Self {
+            probe: Arc::new(probe),
+            requests: Arc::default(),
+        }
+    }
+}
+
+impl Case for ResultTooLarge {
+    fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine {
+        harness
+            .builder()
+            .store(store)
+            .tap(self.requests.clone())
+            .result_limits(ResultLimits::default().with_result_bytes(1_048_576))
+            .controller("oversized", controller(FnController::new(oversized)))
+            .tool(self.probe.clone())
+            .build()
+            .unwrap()
+    }
+
+    fn params(&self) -> StartParams {
+        let config = config(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "oversized"},
+            "tools": ["probe"],
+            "policy": {"default": "allow"},
+            "grants": ["net"]
+        }));
+        start_params("matrix", json!({"task": TASK}), None, config)
+    }
+}
+
+#[tokio::test]
+async fn the_case_result_too_large_fails_the_same_way_at_every_fault() {
+    let base = run_case(&[], &ResultTooLarge::new()).await;
+    let error = base.result.error.clone().expect("the run failed");
+    assert_eq!(base.result.status, RunStatus::Failed);
+    assert_eq!(error.data.as_ref().unwrap()["reason"], "result_too_large");
+    for boundary in 1..=base.writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("result_too_large: {fault:?} at write {boundary}");
+            let deployment = ResultTooLarge::new();
+            let outcome = run_case(&[(boundary, fault)], &deployment).await;
+            assert_eq!(essence(&outcome.result), essence(&base.result), "{case}");
+            contiguous(&outcome.events, &case);
+            assert_eq!(count(&outcome.events, "run.failed"), 1, "{case}");
+            assert_eq!(count(&outcome.events, "run.completed"), 0, "{case}");
+            deployment.requests.resent_unchanged(&case);
+            deployment.requests.check.assert_clean();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Auditing exactly-once execution from the event log (section 10.3, revision 1.4)
+
+/// One effect record as a host can rebuild it from events: action, name, started call, result.
+type Rebuilt = (String, Option<String>, Option<String>, Option<Value>);
+
+/// The effect records rebuilt from the durable events alone, as the reducer writes them: a
+/// decision for a model or a tool creates the record; `*.started` sets the started call (the
+/// attempt in progress); `*.completed` and `*.failed` set the result and keep the started call of
+/// the attempt (`model.failed` with a `fallback` only ends the attempt); an `effect.reconciled`
+/// `not_applied` after a restart only ends the attempt, so the next `tool.started` replaces the
+/// call. A started mark the store holds without its `*.started` event makes the records differ.
+fn rebuild(events: &[Value]) -> BTreeMap<String, Rebuilt> {
+    let mut records: BTreeMap<String, Rebuilt> = BTreeMap::new();
+    let mut attempt: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let result = |event: &Value| match event.get("value_ref") {
+        Some(reference) => json!({"value_ref": reference}),
+        None => json!({"value": event["value"]}),
+    };
+    for event in events {
+        let effect = event["effect"].as_str().unwrap_or_default().to_owned();
+        match event["type"].as_str().unwrap() {
+            "step.decided"
+                if matches!(event["action"]["type"].as_str(), Some("model" | "tool")) =>
+            {
+                records.insert(
+                    effect.clone(),
+                    (
+                        event["action"]["type"].as_str().unwrap().to_owned(),
+                        text(&event["action"]["name"]),
+                        None,
+                        None,
+                    ),
+                );
+                attempt.insert(effect, None);
+            }
+            "model.started" | "tool.started" => {
+                let record = records
+                    .get_mut(&effect)
+                    .expect("started without a decision");
+                record.2 = text(&event["call"]);
+                attempt.insert(effect, text(&event["call"]));
+            }
+            // The started call is the one the last `*.started` event showed: a host learns
+            // the started mark from that event, not from the result.
+            "model.completed" | "tool.completed" => {
+                let started = attempt.get(&effect).cloned().flatten();
+                let record = records
+                    .get_mut(&effect)
+                    .expect("completed without a decision");
+                record.2 = started;
+                record.3 = Some(result(event));
+            }
+            "model.failed" if event.get("fallback").is_some() => {
+                attempt.insert(effect, None);
+            }
+            "model.failed" => {
+                let started = attempt.get(&effect).cloned().flatten();
+                let record = records.get_mut(&effect).expect("failed without a decision");
+                record.2 = started;
+                record.3 = Some(json!({"error": event["error"]}));
+            }
+            // A call that was refused before it started has no call.
+            "tool.failed" => {
+                let started = match event.get("call") {
+                    Some(_) => attempt.get(&effect).cloned().flatten(),
+                    None => None,
+                };
+                let record = records.get_mut(&effect).expect("failed without a decision");
+                record.2 = started;
+                record.3 = Some(json!({"error": event["error"]}));
+            }
+            "effect.reconciled" if event["outcome"] == "not_applied" => {
+                attempt.insert(effect, None);
+            }
+            _ => {}
+        }
+    }
+    records
+}
+
+/// The audit rule of section 10.3 on the event log: at most one result and at most one
+/// `effect.reconciled` `applied` or `unknown` per effect, and every further `tool.started` of a
+/// tool that is not idempotent preceded by `effect.reconciled` `not_applied`.
+fn audit(case: &str, events: &[Value], not_idempotent: &[&str]) {
+    let mut results: BTreeMap<String, usize> = BTreeMap::new();
+    let mut settled: BTreeMap<String, usize> = BTreeMap::new();
+    // Per effect of a tool that is not idempotent: started, and cleared for a new start.
+    let mut open: BTreeMap<String, bool> = BTreeMap::new();
+    for event in events {
+        let effect = event["effect"].as_str().unwrap_or_default().to_owned();
+        match event["type"].as_str().unwrap() {
+            "model.completed" | "tool.completed" | "tool.failed" => {
+                *results.entry(effect).or_default() += 1;
+            }
+            "model.failed" if event.get("fallback").is_none() => {
+                *results.entry(effect).or_default() += 1;
+            }
+            "effect.reconciled" if event["outcome"] == "not_applied" => {
+                open.insert(effect, false);
+            }
+            "effect.reconciled" => *settled.entry(effect).or_default() += 1,
+            "tool.started" if not_idempotent.contains(&event["tool"].as_str().unwrap()) => {
+                let again = open.insert(effect.clone(), true).unwrap_or(false);
+                assert!(
+                    !again,
+                    "{case}: {effect} started again without effect.reconciled not_applied"
+                );
+            }
+            _ => {}
+        }
+    }
+    for (effect, times) in results.iter().chain(settled.iter()) {
+        assert!(*times <= 1, "{case}: {effect} has {times} results");
+    }
+}
+
+fn stored(effects: &[EffectRecord]) -> BTreeMap<String, Rebuilt> {
+    effects
+        .iter()
+        .filter(|record| record.action != "input")
+        .map(|record| {
+            (
+                record.effect.to_string(),
+                (
+                    record.action.clone(),
+                    record.name.clone(),
+                    record.started.as_ref().map(ToString::to_string),
+                    record.result.clone(),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn effects_match(case: &str, outcome: &Outcome, not_idempotent: &[&str]) {
+    assert_eq!(
+        rebuild(&outcome.events),
+        stored(&outcome.effects),
+        "{case}: the effect records differ from what the events show"
+    );
+    assert!(!outcome.effects.is_empty(), "{case}");
+    audit(case, &outcome.events, not_idempotent);
+}
+
+#[tokio::test]
+async fn effect_records_can_be_rebuilt_from_events() {
+    let pipeline = ["apply_patch", "changelog"];
+    let (base, _) = baseline().await;
+    effects_match("baseline", &base, &pipeline);
+    for boundary in 1..=base.writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("{fault:?} at write {boundary}");
+            let outcome = run_case(&[(boundary, fault)], &Deployment::new()).await;
+            effects_match(&case, &outcome, &pipeline);
+        }
+    }
+
+    let unknown = run_case(&[], &UnknownInCall::new()).await;
+    effects_match("unknown_in_call", &unknown, &["deploy"]);
+    for boundary in 1..=unknown.writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("unknown_in_call: {fault:?} at write {boundary}");
+            let outcome = run_case(&[(boundary, fault)], &UnknownInCall::new()).await;
+            effects_match(&case, &outcome, &["deploy"]);
+        }
+    }
+
+    let oversized = run_case(&[], &ResultTooLarge::new()).await;
+    effects_match("result_too_large", &oversized, &[]);
+    for boundary in 1..=oversized.writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("result_too_large: {fault:?} at write {boundary}");
+            let outcome = run_case(&[(boundary, fault)], &ResultTooLarge::new()).await;
+            effects_match(&case, &outcome, &[]);
         }
     }
 }

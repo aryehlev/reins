@@ -231,6 +231,7 @@ fn client() -> reins_models::reqwest::Client {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_model_and_a_tool_can_be_replaced_without_changing_the_result() {
     if !python() {
         return;

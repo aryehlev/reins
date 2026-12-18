@@ -9,6 +9,7 @@ use std::sync::Arc;
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
 use reins_core::store::{MemoryStore, Store};
+use reins_core::tool::Tool;
 use reins_core::wire::SchemaCheck;
 use reins_core::workspace::{MemoryWorkspaces, WorkspaceProvider};
 use reins_protocol::common::{EffectClass, RunStatus};
@@ -139,6 +140,7 @@ const ALL: &[&str] = &["fs.read", "fs.write", "exec", "net", "model"];
 const WORKSPACE: &[EffectClass] = &[EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec];
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_tool_without_configured_effects_needs_every_grant_and_an_explicit_policy() {
     if !python() {
         return;
@@ -219,6 +221,7 @@ async fn a_tool_without_configured_effects_needs_every_grant_and_an_explicit_pol
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn configured_effects_are_what_policy_reasons_about() {
     if !python() {
         return;
@@ -250,6 +253,7 @@ async fn configured_effects_are_what_policy_reasons_about() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn errors_and_artifacts_reach_the_controller_and_the_host() {
     if !python() {
         return;
@@ -303,5 +307,86 @@ async fn errors_and_artifacts_reach_the_controller_and_the_host() {
         .requests("tools/call")
         .iter()
         .all(|request| request["params"]["name"] != "echo"));
+    setup.fx.server.stop().await;
+}
+
+/// Every durable event of `run`, as JSON.
+async fn events(engine: &Engine, run: &RunId) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = engine.events(run, after, Some(1000), None).await.unwrap();
+        if page.events.is_empty() {
+            return events;
+        }
+        after = page.next;
+        events.extend(
+            page.events
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap()),
+        );
+    }
+}
+
+/// R3 (revision 1.4): a server that dies during a call of a tool that is not idempotent leaves
+/// the outcome unknown, and the engine reconciles at once, as after a restart. An MCP tool cannot
+/// tell what happened (`reconcile` answers unknown), so the run sees `effect.reconciled` with
+/// `outcome: unknown`, then `tool.failed` with `unknown_outcome`: `data.effect` names the effect,
+/// `data.cause` keeps the adapter's own error. The call is not sent again.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_server_that_dies_during_a_call_is_reconciled_as_unknown() {
+    if !python() {
+        return;
+    }
+    let setup = setup(
+        json!({"effects": ["net"]}),
+        vec![tool("mcp.fx.crash", json!({}))],
+    )
+    .await;
+    assert!(!setup.fx.tool("crash").spec().idempotent);
+    let results = outcomes(
+        &setup,
+        "run_crash",
+        &["mcp.fx.crash"],
+        &["net"],
+        None,
+        json!({"default": "allow"}),
+    )
+    .await;
+    assert_eq!(results[0]["code"], "unknown_outcome", "{results:?}");
+
+    let events = events(&setup.engine, &RunId::new("run_crash").unwrap()).await;
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    let at = |kind: &str| {
+        types
+            .iter()
+            .position(|seen| *seen == kind)
+            .unwrap_or_else(|| panic!("no {kind} in {types:?}"))
+    };
+    assert!(at("tool.started") < at("effect.reconciled"), "{types:?}");
+    assert!(at("effect.reconciled") < at("tool.failed"), "{types:?}");
+    let effect = &events[at("tool.started")]["effect"];
+    let reconciled = &events[at("effect.reconciled")];
+    assert_eq!(reconciled["outcome"], "unknown");
+    assert_eq!(&reconciled["effect"], effect);
+
+    let error: ErrorObject =
+        serde_json::from_value(events[at("tool.failed")]["error"].clone()).unwrap();
+    assert_eq!(error.code.as_str(), "unknown_outcome");
+    assert_eq!(error.data_member("effect"), Some(effect));
+    let cause = error.cause().expect("the adapter's error is data.cause");
+    assert_eq!(cause.code.as_str(), "unknown_outcome");
+    assert!(cause.message.contains("exited"), "{}", cause.message);
+    // Executed once: neither the adapter nor the engine sent the call again.
+    let calls = setup.fx.requests("tools/call");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        types.iter().filter(|kind| **kind == "tool.started").count(),
+        1
+    );
     setup.fx.server.stop().await;
 }

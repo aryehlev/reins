@@ -44,6 +44,8 @@ schema, `schema/2026-07-28/schema.ts` of the specification repository
 (<https://github.com/modelcontextprotocol/modelcontextprotocol>). For the fallback, the 2025-11-25 pages on the
 lifecycle, the stdio transport, cancellation, progress and tools were read as well.
 
+Revision checked against the specification index on 2026-12-16; `draft` is not targeted until it is released.
+
 * **Modern servers (2026-07-28).** The protocol is stateless: there is no `initialize`. Every request carries
   `_meta` with `io.modelcontextprotocol/protocolVersion` (`2026-07-28`), `io.modelcontextprotocol/clientCapabilities`
   (`{}`) and `io.modelcontextprotocol/clientInfo` (`{"name": "reins", "version": <crate version>}`). The client

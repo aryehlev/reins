@@ -339,6 +339,7 @@ fn ws_1() -> WorkspaceId {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_failing_test_is_fixed_in_a_disposable_workspace_and_verified() {
     if !python() {
         return;
@@ -462,6 +463,7 @@ async fn a_failing_test_is_fixed_in_a_disposable_workspace_and_verified() {
 /// the original, `.git` included, is byte-identical afterwards, and the copy's own clone shows
 /// the change.
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_failing_test_is_fixed_in_a_copy_of_a_git_repository() {
     if !python() {
         return;
@@ -520,6 +522,7 @@ async fn a_failing_test_is_fixed_in_a_copy_of_a_git_repository() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_denied_patch_changes_nothing() {
     if !python() {
         return;
@@ -563,6 +566,7 @@ async fn a_denied_patch_changes_nothing() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_deferred_patch_is_bound_to_base_hashes_and_a_host_denial_changes_nothing() {
     if !python() {
         return;
@@ -622,6 +626,7 @@ async fn a_deferred_patch_is_bound_to_base_hashes_and_a_host_denial_changes_noth
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn an_approval_is_invalidated_when_the_file_changed_meanwhile() {
     if !python() {
         return;
@@ -780,6 +785,7 @@ async fn crash_case(fault: Option<(usize, Fault)>) -> Case {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_crash_at_any_write_never_applies_the_patch_twice() {
     if !python() {
         return;

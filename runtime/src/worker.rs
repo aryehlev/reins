@@ -846,11 +846,12 @@ impl Channel for WorkerHandle {
     }
 
     /// A request in flight when the worker exits is sent again to the restarted worker when
-    /// [`Resend::Yes`] allows it. A `decide` request is sent again as it was, with the same `id`
-    /// (section 6.5). An `invoke` sent again is a new attempt: it gets an `id` of its own (section
-    /// 7.3: "every attempt has its own"), and its `deadline_ms` is what is left of the first
-    /// attempt's, since the engine's deadline covers all attempts and `deadline_ms` is measured
-    /// from the moment the request is written.
+    /// [`Resend::Yes`] allows it. A `decide` request is sent again with the same `id`, identical
+    /// apart from `deadline_ms` (section 6.5). An `invoke` sent again is a new attempt: it gets an
+    /// `id` of its own (section 7.3: "every attempt has its own"). The `deadline_ms` of either
+    /// (an `invoke` always has one, a `decide` when the run negotiated `deadline`) is what is left
+    /// of the first attempt's, since the engine's deadline covers all attempts and `deadline_ms`
+    /// is measured from the moment the request is written.
     async fn call(&self, mut request: Request) -> Result<Value, ErrorObject> {
         let first_id = request.id.clone();
         let deadline_ms = request.message.get("deadline_ms").and_then(Value::as_u64);
@@ -858,8 +859,10 @@ impl Channel for WorkerHandle {
         let mut attempt = 1u32;
         loop {
             let connection = self.connection().await?;
-            if attempt > 1 && !request.decide {
-                request.id = attempt_id(&first_id, attempt);
+            if attempt > 1 {
+                if !request.decide {
+                    request.id = attempt_id(&first_id, attempt);
+                }
                 if let Some(message) = request.message.as_object_mut() {
                     message.insert("id".to_owned(), Value::String(request.id.clone()));
                     if let (Some(deadline_ms), Some(written)) = (deadline_ms, first_written) {

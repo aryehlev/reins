@@ -52,6 +52,13 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Development builds keep line tables only: backtraces still name files and lines, and the
+# workspace's many test binaries (the runtime alone has about thirty) stay a fraction of their
+# size with full debug information. Applies to this workspace's own builds only, never to
+# dependents of the published crates.
+[profile.dev]
+debug = "line-tables-only"
+
 [package]
 name = "reins"
 description = "Headless SDK for building coding harnesses: build your own coding agent, in any language."

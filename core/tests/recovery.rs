@@ -540,3 +540,291 @@ async fn recover_all_resumes_the_runs_nobody_owns() {
     assert_eq!(result.status, RunStatus::Completed);
     assert_eq!(deploy.total_executions(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Reconciliation during the call (section 10.3, revision 1.4): a tool that is not idempotent and
+// reports `unknown_outcome` (its process exited, its lease expired) is reconciled at once.
+
+/// A tool whose call always loses its process: `invoke` reports `unknown_outcome`, `reconcile`
+/// answers what the test chose.
+struct LostProcess {
+    idempotent: bool,
+    answer: fn() -> Reconciliation,
+    executions: Arc<AtomicUsize>,
+    reconciled: Arc<AtomicUsize>,
+}
+
+impl LostProcess {
+    fn new(idempotent: bool, answer: fn() -> Reconciliation) -> Self {
+        Self {
+            idempotent,
+            answer,
+            executions: Arc::default(),
+            reconciled: Arc::default(),
+        }
+    }
+}
+
+const LOST: &str = "the worker serving the call exited";
+
+#[async_trait::async_trait]
+impl Tool for LostProcess {
+    fn spec(&self) -> reins_protocol::common::ToolSpec {
+        spec(json!({
+            "name": "deploy",
+            "description": "Deploys; its worker exits during the call.",
+            "input_schema": {"type": "object"},
+            "effects": ["net"],
+            "idempotent": self.idempotent
+        }))
+    }
+
+    async fn invoke(
+        &self,
+        _call: ToolCall,
+        _progress: reins_core::call::ProgressSink,
+        _cancel: reins_core::call::CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Err(
+            ErrorObject::new(reins_protocol::ErrorCode::UnknownOutcome, LOST)
+                .with_data("exit_code", 137),
+        )
+    }
+
+    async fn reconcile(&self, _call: ToolCall) -> Reconciliation {
+        self.reconciled.fetch_add(1, Ordering::SeqCst);
+        (self.answer)()
+    }
+}
+
+/// Deploy once, then finish with what came back: `{"value": …}` or `{"error": …}`.
+fn deploy_once(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => json!({"type": "tool", "name": "deploy", "args": {}}),
+        ControllerEvent::Tool {
+            result: Ok(output), ..
+        } => json!({"type": "finish", "output": {"value": output.value}}),
+        ControllerEvent::Tool {
+            result: Err(error), ..
+        } => json!({"type": "finish", "output": {"error": error.to_value()}}),
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+/// Run `deploy_once` with `tool`; the result and the events.
+async fn lose_process(
+    harness: &Harness,
+    tool: LostProcess,
+    run: &str,
+) -> (ResultResult, Vec<Value>) {
+    let engine = harness
+        .builder()
+        .controller("deploy", controller(FnController::new(deploy_once)))
+        .tool(Arc::new(tool))
+        .build()
+        .unwrap();
+    let config = config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "deploy"},
+        "tools": ["deploy"],
+        "policy": {"default": "allow"},
+        "grants": ["net"]
+    }));
+    let run = engine
+        .start(start_params(run, json!({}), None, config))
+        .await
+        .unwrap()
+        .run;
+    let result = ended(&engine, &run).await;
+    let events = all_events(&engine, &run).await;
+    contiguous(&events);
+    (result, events)
+}
+
+fn reconciled_outcomes(events: &[Value]) -> Vec<Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "effect.reconciled")
+        .map(|event| event["outcome"].clone())
+        .collect()
+}
+
+fn failure(result: &ResultResult) -> ErrorObject {
+    serde_json::from_value(result.output.as_ref().unwrap()["error"].clone()).unwrap()
+}
+
+#[tokio::test]
+async fn a_tool_that_loses_its_process_is_reconciled_at_once() {
+    let harness = Harness::new();
+    let tool = LostProcess::new(false, || {
+        Reconciliation::Applied(ToolOutput::new(json!({"deployed": true})))
+    });
+    let (executions, reconciled) = (tool.executions.clone(), tool.reconciled.clone());
+    let (result, events) = lose_process(&harness, tool, "lost-applied").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(
+        result.output,
+        Some(json!({"value": {"deployed": true}})),
+        "{:?}",
+        types(&events)
+    );
+    assert_eq!(reconciled_outcomes(&events), [json!("applied")]);
+    let at = |kind: &str| types(&events).iter().position(|seen| seen == kind);
+    assert!(at("effect.reconciled") < at("tool.completed"));
+    assert_eq!(count(&events, "tool.failed"), 0);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(reconciled.load(Ordering::SeqCst), 1);
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn unknown_during_the_call_keeps_the_tools_message_as_cause() {
+    let harness = Harness::new();
+    let tool = LostProcess::new(false, || Reconciliation::Unknown);
+    let reconciled = tool.reconciled.clone();
+    let (result, events) = lose_process(&harness, tool, "lost-unknown").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(reconciled_outcomes(&events), [json!("unknown")]);
+    assert_eq!(reconciled.load(Ordering::SeqCst), 1);
+    let error = failure(&result);
+    assert_eq!(error.code, reins_protocol::ErrorCode::UnknownOutcome);
+    assert_eq!(error.message, LOST);
+    let started = events
+        .iter()
+        .find(|event| event["type"] == "tool.started")
+        .unwrap();
+    assert_eq!(error.data_member("effect"), Some(&started["effect"]));
+    let cause = error.cause().expect("the tool's error is the cause");
+    assert_eq!(cause.code, reins_protocol::ErrorCode::UnknownOutcome);
+    assert_eq!(cause.message, LOST);
+    assert_eq!(cause.data_member("exit_code"), Some(&json!(137)));
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn not_applied_during_the_call_fails_retryably_without_executing_again() {
+    let harness = Harness::new();
+    let tool = LostProcess::new(false, || Reconciliation::NotApplied);
+    let (executions, reconciled) = (tool.executions.clone(), tool.reconciled.clone());
+    let (result, events) = lose_process(&harness, tool, "lost-not-applied").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(reconciled_outcomes(&events), [json!("not_applied")]);
+    let error = failure(&result);
+    assert_eq!(error.code, reins_protocol::ErrorCode::ToolFailed);
+    assert_eq!(error.retryable, Some(true));
+    assert_eq!(error.cause().unwrap().message, LOST);
+    assert_eq!(count(&events, "tool.started"), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(reconciled.load(Ordering::SeqCst), 1);
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn an_idempotent_tool_reporting_unknown_is_not_reconciled() {
+    let harness = Harness::new();
+    let tool = LostProcess::new(true, || Reconciliation::NotApplied);
+    let (executions, reconciled) = (tool.executions.clone(), tool.reconciled.clone());
+    let (result, events) = lose_process(&harness, tool, "lost-idempotent").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert!(reconciled_outcomes(&events).is_empty());
+    assert_eq!(count(&events, "tool.failed"), 1);
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    assert_eq!(reconciled.load(Ordering::SeqCst), 0);
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
+async fn an_output_found_by_reconciliation_is_checked_like_a_returned_one() {
+    let harness = Harness::new();
+    let tool = LostProcess::new(false, || {
+        let mut value = json!(1);
+        for _ in 0..=reins_protocol::depth::MAX_VALUE_DEPTH {
+            value = json!([value]);
+        }
+        Reconciliation::Applied(ToolOutput::new(value))
+    });
+    let (result, events) = lose_process(&harness, tool, "lost-deep").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(reconciled_outcomes(&events), [json!("applied")]);
+    let error = failure(&result);
+    assert_eq!(error.code, reins_protocol::ErrorCode::ValidationFailed);
+    assert_eq!(error.data_member("reason"), Some(&json!("too_deep")));
+    harness.check.assert_clean();
+}
+
+/// A tool whose call takes `spends` milliseconds of the engine's clock before its process is
+/// lost; it records the `deadline_ms` of the call and of the reconciliation.
+struct SlowLoss {
+    clock: Arc<reins_core::time::ManualClock>,
+    spends: u64,
+    deadlines: Arc<Mutex<Vec<u64>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SlowLoss {
+    fn spec(&self) -> reins_protocol::common::ToolSpec {
+        spec(json!({
+            "name": "deploy",
+            "description": "Deploys slowly; its worker exits during the call.",
+            "input_schema": {"type": "object"},
+            "effects": ["net"],
+            "idempotent": false
+        }))
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        _progress: reins_core::call::ProgressSink,
+        _cancel: reins_core::call::CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.deadlines.lock().unwrap().push(call.deadline_ms);
+        self.clock.advance(self.spends);
+        Err(ErrorObject::new(
+            reins_protocol::ErrorCode::UnknownOutcome,
+            LOST,
+        ))
+    }
+
+    async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+        self.deadlines.lock().unwrap().push(call.deadline_ms);
+        Reconciliation::Unknown
+    }
+}
+
+#[tokio::test]
+async fn a_reconciliation_during_the_call_gets_what_is_left_of_its_deadline() {
+    let harness = Harness::new();
+    let deadlines = Arc::new(Mutex::new(Vec::new()));
+    let engine = harness
+        .builder()
+        .controller("deploy", controller(FnController::new(deploy_once)))
+        .tool(Arc::new(SlowLoss {
+            clock: harness.clock.clone(),
+            spends: 20_000,
+            deadlines: deadlines.clone(),
+        }))
+        .build()
+        .unwrap();
+    let config = config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "deploy"},
+        "tools": ["deploy"],
+        "policy": {"default": "allow"},
+        "grants": ["net"],
+        "deadlines": {"tool_ms": 60_000}
+    }));
+    let run = engine
+        .start(start_params("lost-slowly", json!({}), None, config))
+        .await
+        .unwrap()
+        .run;
+    let result = ended(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(*deadlines.lock().unwrap(), [60_000, 40_000]);
+    harness.check.assert_clean();
+}

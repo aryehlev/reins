@@ -679,18 +679,24 @@ fn nested(depth: usize) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value() {
-    // Section 12, rule 8: 128 levels, the body itself included; the input of a `start` is level 3.
-    // A deeper body is a JSON text: it fails at step 7 as on a pipe, not as `not_json`.
+    // Section 12, rule 8: a free-form value may nest 100 levels, the value itself included, and
+    // a body 128, the body itself included; the input of a `start` is level 3. A body deeper than
+    // 128 is a JSON text: it fails at step 7 as on a pipe, not as `not_json`.
     let server = Server::start().await;
     server.announce(worker_provides()).await;
     let auth = server.host_auth();
-    for (levels, accepted) in [(127, true), (128, true), (129, false), (130, false)] {
-        let arrays = levels - 2;
+    for (levels, outcome) in [
+        (100, "accepted"),
+        (101, "too_deep"),
+        (126, "too_deep"),
+        (127, "not_read"),
+        (128, "not_read"),
+    ] {
         let mut params = remote_run(&format!("deep{levels}"), true);
         params["task"]["input"] = json!("INPUT");
         let text = params.to_string().replace(
             "\"INPUT\"",
-            &format!("{}{}", "[".repeat(arrays), "]".repeat(arrays)),
+            &format!("{}{}", "[".repeat(levels), "]".repeat(levels)),
         );
         let reply = send(
             server.address,
@@ -704,15 +710,27 @@ async fn a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value() {
         )
         .await;
         reply.assert_protocol();
-        if accepted {
+        if outcome == "accepted" {
             assert_eq!(reply.status, 200, "{levels}: {:?}", reply.json());
-        } else {
+            continue;
+        }
+        assert_eq!(
+            (reply.status, reply.code()),
+            (400, "invalid_message".to_owned()),
+            "{levels}"
+        );
+        let data = reply.data();
+        if outcome == "too_deep" {
+            // Refused where the value enters, at the first array of level 101.
+            assert_eq!(data["reason"], "too_deep", "{levels}: {data}");
+            assert_eq!(data["limit"], 100, "{levels}: {data}");
             assert_eq!(
-                (reply.status, reply.code()),
-                (400, "invalid_message".to_owned()),
+                data["path"],
+                json!(format!("/task/input{}", "/0".repeat(100))),
                 "{levels}"
             );
-            let data = reply.data();
+        } else {
+            // Not read: the first array of level 129.
             assert_eq!(data.get("reason"), None, "{levels}: {data}");
             assert_eq!(
                 data["path"],

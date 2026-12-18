@@ -111,7 +111,9 @@ impl Controller for Recorder {
             ControllerEvent::Tool {
                 result: Err(error), ..
             } => json!({"type": "finish", "output": {"code": error.code.as_str()}}),
-            other => json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}}),
+            other => {
+                json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+            }
         };
         Ok(Decision::new(Map::new(), action(next)))
     }
@@ -494,7 +496,12 @@ async fn a_resent_request_differs_only_in_deadline_ms() {
     // The first process sends the request of revision 1 and dies before the decision.
     let first = build(Some(1));
     let run = first
-        .start(start_params("resent", json!({}), None, run_config(json!({}))))
+        .start(start_params(
+            "resent",
+            json!({}),
+            None,
+            run_config(json!({})),
+        ))
         .await
         .unwrap()
         .run;

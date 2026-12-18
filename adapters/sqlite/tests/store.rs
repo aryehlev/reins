@@ -80,6 +80,27 @@ async fn sqlite_store_conforms_with_normal_durability_and_no_idle_readers() {
     .await;
 }
 
+/// `Durability::Full` asks SQLite for `F_FULLFSYNC`, macOS's flush to stable storage, on every
+/// connection; `Normal` keeps SQLite's defaults. SQLite keeps the flags on every platform, so this
+/// runs anywhere.
+#[tokio::test]
+async fn durability_full_sets_fullfsync() {
+    let dir = TempDir::new().unwrap();
+    for (durability, synchronous, full) in [(Durability::Full, 2, 1), (Durability::Normal, 1, 0)] {
+        let store = SqliteStore::open_with(
+            dir.path().join(format!("{durability:?}.db")),
+            SqliteOptions::default().with_durability(durability),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.durability_pragmas().await.unwrap(),
+            [[synchronous, full, full]; 2],
+            "{durability:?}: [synchronous, fullfsync, checkpoint_fullfsync] of the writer and a reader"
+        );
+    }
+}
+
 fn run_id(text: &str) -> RunId {
     RunId::new(text).unwrap()
 }

@@ -41,6 +41,7 @@ async fn still_works(fx: &Fx) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn servers_that_crash_while_starting() {
     if !python() {
         return;
@@ -88,6 +89,7 @@ async fn servers_that_crash_while_starting() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn answers_with_wrong_or_repeated_ids_reach_no_other_call() {
     if !python() {
         return;
@@ -149,6 +151,7 @@ async fn answers_with_wrong_or_repeated_ids_reach_no_other_call() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn requests_and_notifications_nobody_asked_for() {
     if !python() {
         return;
@@ -223,6 +226,7 @@ async fn unasked_for(fx: &Fx, legacy: bool) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_sends_requests_but_never_reads_the_answers_is_stopped() {
     if !python() {
         return;
@@ -230,6 +234,7 @@ async fn a_server_that_sends_requests_but_never_reads_the_answers_is_stopped() {
     // Only a legacy session answers requests from the server.
     let fx = hostile(&["--legacy"]);
     fx.server.start().await.unwrap();
+    #[cfg(target_os = "linux")]
     let first = fx.server.pid().await.unwrap();
     let began = Instant::now();
     let error = invoke_within(
@@ -253,6 +258,7 @@ async fn a_server_that_sends_requests_but_never_reads_the_answers_is_stopped() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn lines_too_long_too_deep_or_not_utf8_end_the_connection() {
     if !python() {
         return;
@@ -295,6 +301,7 @@ fn size(value: &Value) -> usize {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_inline_value_stays_bounded_whatever_the_server_returns() {
     if !python() {
         return;
@@ -355,6 +362,7 @@ async fn the_inline_value_stays_bounded_whatever_the_server_returns() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn huge_errors_and_progress_are_cut() {
     if !python() {
         return;
@@ -423,6 +431,7 @@ async fn huge_errors_and_progress_are_cut() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn deadlines_and_cancellation_hold_against_a_server_that_ignores_them() {
     if !python() {
         return;
@@ -490,6 +499,7 @@ async fn deadlines_and_cancellation_hold_against_a_server_that_ignores_them() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_exits_while_a_child_holds_its_pipes() {
     if !python() {
         return;
@@ -516,6 +526,7 @@ async fn a_server_that_exits_while_a_child_holds_its_pipes() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_closes_its_input_fails_its_calls_at_once() {
     if !python() {
         return;
@@ -526,6 +537,7 @@ async fn a_server_that_closes_its_input_fails_its_calls_at_once() {
         !recorded(&fx, "closed_stdin").is_empty()
     })
     .await;
+    #[cfg(target_os = "linux")]
     let first = fx.server.pid().await.unwrap();
     let began = Instant::now();
     let error = invoke_within(&fx.tool("echo"), json!({"text": "x"}), 60_000)
@@ -547,6 +559,7 @@ async fn a_server_that_closes_its_input_fails_its_calls_at_once() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_tool_list_can_change_from_one_process_to_the_next() {
     if !python() {
         return;
@@ -622,6 +635,7 @@ fn doubling(levels: usize) -> Value {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn hostile_schemas_are_not_offered() {
     if !python() {
         return;
@@ -740,6 +754,7 @@ async fn hostile_schemas_are_not_offered() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn floods_of_standard_error_never_block_the_server() {
     if !python() {
         return;
@@ -780,6 +795,7 @@ async fn floods_of_standard_error_never_block_the_server() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn calls_in_flight_when_the_server_crashes_all_end() {
     if !python() {
         return;
@@ -809,6 +825,7 @@ async fn calls_in_flight_when_the_server_crashes_all_end() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn names_with_dots_cases_and_lengths() {
     if !python() {
         return;
@@ -892,6 +909,7 @@ async fn names_with_dots_cases_and_lengths() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn stopping_a_server_while_it_starts_is_prompt() {
     if !python() {
         return;
@@ -923,6 +941,7 @@ async fn stopping_a_server_while_it_starts_is_prompt() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_modern_server_that_floods_requests_gets_no_answers() {
     if !python() {
         return;
@@ -966,6 +985,7 @@ fn many_tools(count: usize, description: usize) -> Value {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn listings_with_too_many_tools_or_bytes_do_not_start() {
     if !python() {
         return;
@@ -1011,6 +1031,7 @@ async fn listings_with_too_many_tools_or_bytes_do_not_start() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn defining_the_tools_of_a_listing_is_bounded_by_init_ms() {
     if !python() {
         return;
@@ -1053,6 +1074,7 @@ async fn defining_the_tools_of_a_listing_is_bounded_by_init_ms() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn stopping_never_waits_for_a_start_that_holds_on() {
     if !python() {
         return;

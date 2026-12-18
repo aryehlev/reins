@@ -254,7 +254,8 @@ pub(crate) const RENAME_RETRY_DELAYS_MS: [u64; 10] = [10, 20, 40, 80, 160, 250, 
 /// virus scanner, an editor) can hold the file for a moment without `FILE_SHARE_DELETE`, which
 /// fails the rename with `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32).
 pub(crate) fn rename_may_succeed_later(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(5 | 32))
+    error.kind() == io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32)))
 }
 
 /// Run `rename` and retry it after each delay of `delays` (through `sleep`) while it fails with
@@ -746,5 +747,148 @@ mod tests {
     fn names_are_encoded() {
         assert_eq!(encode_name("run_1"), "run_1");
         assert_eq!(encode_name("../x"), "%2E%2E%2Fx");
+    }
+
+    /// WIN-TOOLS: a rename another process blocks for a moment is retried with a backoff, and
+    /// gives up within its bound. Revert check: without the retry the first failure is final.
+    #[test]
+    fn rename_retrying_gives_up_after_its_bound() {
+        let held = || io::Error::from(io::ErrorKind::PermissionDenied);
+        for failures in [0, 1, 3, RENAME_RETRY_DELAYS_MS.len()] {
+            let mut left = failures;
+            let mut slept = Vec::new();
+            let (attempts, result) = retry_rename(
+                || {
+                    if left == 0 {
+                        return Ok(());
+                    }
+                    left -= 1;
+                    Err(held())
+                },
+                rename_may_succeed_later,
+                &RENAME_RETRY_DELAYS_MS,
+                |delay| slept.push(delay.as_millis()),
+            );
+            assert!(result.is_ok(), "{failures}: {result:?}");
+            assert_eq!(attempts, failures + 1);
+            assert_eq!(slept.len(), failures);
+        }
+        // Held for good: ten retries, then the last error, after at most two seconds.
+        let mut slept = std::time::Duration::ZERO;
+        let (attempts, result) = retry_rename(
+            || Err(held()),
+            rename_may_succeed_later,
+            &RENAME_RETRY_DELAYS_MS,
+            |delay| slept += delay,
+        );
+        assert_eq!(attempts, RENAME_RETRY_DELAYS_MS.len() + 1);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(slept <= std::time::Duration::from_secs(2), "{slept:?}");
+        assert_eq!(slept, std::time::Duration::from_millis(1560));
+        // Other errors are final at once.
+        let (attempts, result) = retry_rename(
+            || Err(io::Error::from(io::ErrorKind::NotFound)),
+            rename_may_succeed_later,
+            &RENAME_RETRY_DELAYS_MS,
+            |_| panic!("no retry"),
+        );
+        assert_eq!(
+            (attempts, result.unwrap_err().kind()),
+            (1, io::ErrorKind::NotFound)
+        );
+        // The Windows codes: access denied (5) and sharing violation (32).
+        assert!(rename_may_succeed_later(&io::Error::from_raw_os_error(32)) || !cfg!(windows));
+        assert!(rename_may_succeed_later(&held()));
+        assert!(!rename_may_succeed_later(&io::Error::from(
+            io::ErrorKind::AlreadyExists
+        )));
+    }
+
+    /// WIN-TOOLS: a tree with read-only entries is removed. On Unix a read-only file never
+    /// stops the removal, so the retry is not taken; a read-only directory does (unless the
+    /// process may ignore permissions), and clearing it lets the retry succeed.
+    #[cfg(unix)]
+    #[test]
+    fn remove_tree_clears_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("objects/ab")).unwrap();
+        let object = tree.join("objects/ab/cdef");
+        fs::write(&object, "blob").unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+        let (result, retried) = remove_tree_with(&tree, true);
+        result.unwrap();
+        assert!(!retried, "a read-only file does not stop a removal on Unix");
+        assert!(!tree.exists());
+
+        fs::create_dir_all(tree.join("objects/ab")).unwrap();
+        fs::write(&object, "blob").unwrap();
+        let locked = tree.join("objects/ab");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        // A process that may ignore permissions (root) removes it at once.
+        let privileged = fs::write(locked.join("probe"), "x").is_ok();
+        let (result, retried) = remove_tree_with(&tree, false);
+        if privileged {
+            result.unwrap();
+            assert!(!retried);
+            return;
+        }
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(!retried);
+        let (result, retried) = remove_tree_with(&tree, true);
+        result.unwrap();
+        assert!(retried);
+        assert!(!tree.exists());
+    }
+
+    /// The Windows twin: git marks its object files read-only there, which stops a removal.
+    #[cfg(windows)]
+    #[test]
+    fn remove_tree_clears_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        fs::create_dir_all(tree.join("objects/ab")).unwrap();
+        let object = tree.join("objects/ab/cdef");
+        fs::write(&object, "blob").unwrap();
+        let mut permissions = fs::metadata(&object).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&object, permissions).unwrap();
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+    }
+
+    /// WIN-TOOLS (Windows only; compiled everywhere else): a directory is opened with
+    /// `FILE_FLAG_BACKUP_SEMANTICS` and flushed.
+    #[cfg(windows)]
+    #[test]
+    fn sync_dir_flushes_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("f"), "x").unwrap();
+        sync_dir(dir.path()).unwrap();
+        assert!(synced::contains(dir.path()));
+    }
+
+    /// The name-folding probe answers for this file system and leaves nothing behind, with
+    /// names in the root to probe without writing and without them (a probe file in `scratch`).
+    #[test]
+    fn name_folding_probe_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, scratch) = (dir.path().join("root"), dir.path().join("scratch"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        let empty = name_folding(&root, &scratch);
+        fs::write(root.join("Readme.md"), "x").unwrap();
+        let named = name_folding(&root, &scratch);
+        assert_eq!(empty, named);
+        // Linux file systems used for tests tell letter case apart.
+        if cfg!(target_os = "linux") {
+            assert!(!named);
+        }
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        // No scratch directory: the probe fails closed (no folding assumed).
+        fs::remove_file(root.join("Readme.md")).unwrap();
+        assert!(!name_folding(&root, &dir.path().join("missing")));
     }
 }

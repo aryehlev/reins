@@ -12,7 +12,8 @@ use std::sync::Arc;
 use reins_protocol::adapter::{InvokeReply, InvokeRequest, PolicyDecision, PolicyQuery};
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{
-    AdapterCapability, ArtifactKind, EffectClass, Handles, PolicyDecisionKind, RunStatus,
+    AdapterCapability, ArtifactKind, BoundEvidence, EffectClass, Handles, PolicyDecisionKind,
+    RunStatus,
 };
 use reins_protocol::config::{Policy as ConfigPolicy, StaticPolicy};
 use reins_protocol::controller::Action;
@@ -343,14 +344,22 @@ impl Inner {
     // ------------------------------------------------------------------ decisions
 
     /// Check a native decision exactly as a wire reply is checked (section 6.5): action type and
-    /// capability members first, then the schema.
+    /// capability members first, then the schema, then the nesting of its free-form values
+    /// (section 12, rule 8). An error reply whose `data` nests too deeply is replaced by the
+    /// `invalid_message` that says so.
     fn check_decision(
         &self,
         capabilities: CapabilitySet,
         id: &MessageId,
         result: Result<Decision, ErrorObject>,
     ) -> Result<Decision, ErrorObject> {
-        let decision = result?;
+        let decision = match result {
+            Ok(decision) => decision,
+            Err(error) => return Err(super::bounds::decide_error_too_deep(&error).unwrap_or(error)),
+        };
+        if let Some(error) = super::bounds::decision_too_deep(&decision) {
+            return Err(error);
+        }
         let reply = decision.to_reply(id.clone());
         let value = serde_json::to_value(&reply)
             .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
@@ -360,6 +369,28 @@ impl Inner {
             .map_err(|issues| reins_protocol::schema::invalid_message(&issues))?;
         self.tap(MessageKind::DecideReply, &value);
         Ok(decision)
+    }
+
+    /// An accepted `finish` whose result would not fit in one message (section 8.10, revision
+    /// 1.4): the failure the run ends with instead. The result is what the reducer would record,
+    /// so the check runs after the verification gate (a rejected `finish` ends nothing) and is
+    /// decided from the record and the facts alone, as a recovery decides it again.
+    fn result_too_large(
+        &self,
+        cell: &Cell,
+        decision: &Decision,
+        facts: &reducer::Facts,
+    ) -> Option<ErrorObject> {
+        let input = Input::Decided {
+            decision: decision.clone(),
+            facts: Some(facts.clone()),
+        };
+        let reduced = reducer::reduce(&cell.record, input, self.clock.now_ms()).ok()?;
+        let completed = reduced
+            .events
+            .iter()
+            .find(|event| event["type"] == "run.completed")?;
+        super::bounds::result_too_large(&self.results, completed)
     }
 
     async fn decide(
@@ -450,6 +481,14 @@ impl Inner {
                         Action::Fail { .. } => Some(self.facts(active, &cell.record, None).await),
                         _ => None,
                     };
+                    if let (Action::Finish { .. }, Some(facts)) = (&decision.action, &facts) {
+                        if let Some(error) = self.result_too_large(&cell, &decision, facts) {
+                            let facts = facts.clone();
+                            return self
+                                .commit(active, &mut cell, Input::Failed { error, facts })
+                                .await;
+                        }
+                    }
                     self.commit(active, &mut cell, Input::Decided { decision, facts })
                         .await
                 }
@@ -761,6 +800,9 @@ impl Inner {
                 .await
             }
             Raced::Done(Err(error)) => {
+                // Error `data` nests at most 100 levels (section 12, rule 8).
+                let error =
+                    super::bounds::error_too_deep(&error, ErrorCode::ModelFailed).unwrap_or(error);
                 self.commit(
                     active,
                     &mut cell,
@@ -773,6 +815,23 @@ impl Inner {
                 .await
             }
             Raced::Done(Ok(output)) => {
+                if let Some(error) = super::bounds::output_too_deep(
+                    &format!("the value of the model role {role}"),
+                    &output.value,
+                    &[],
+                ) {
+                    return self
+                        .commit(
+                            active,
+                            &mut cell,
+                            Input::ModelFailed {
+                                error,
+                                provider: Some(provider_name),
+                                model,
+                            },
+                        )
+                        .await;
+                }
                 self.tap_value(
                     MessageKind::InvokeReply,
                     &InvokeReply::new(call_id, output.value.clone()),
@@ -842,6 +901,7 @@ impl Inner {
                     outcome: reins_protocol::events::ReconcileOutcome::Unknown,
                     output: None,
                     revision_after: None,
+                    cause: None,
                 };
                 return self.commit(active, &mut cell, input).await;
             };
@@ -849,7 +909,16 @@ impl Inner {
                 let base_hashes = progress.base_hashes.clone();
                 drop(cell);
                 return self
-                    .reconcile(active, &phase, effect, name, args, started, base_hashes)
+                    .reconcile(
+                        active,
+                        &phase,
+                        effect,
+                        name,
+                        args,
+                        started,
+                        base_hashes,
+                        None,
+                    )
                     .await;
             }
             // An idempotent tool is executed again, with a new call ID.
@@ -1269,6 +1338,42 @@ impl Inner {
                     .await
             }
             Raced::Done(Err(error)) => {
+                // A tool that is not idempotent and lost the process serving the call is
+                // reconciled at once, as after a restart (section 10.3, revision 1.4). The
+                // started mark exists: it was committed before the call.
+                if error.code == ErrorCode::UnknownOutcome && !registered.spec.idempotent {
+                    if let Phase::Act {
+                        progress:
+                            Progress {
+                                started: Some(started),
+                                base_hashes,
+                                ..
+                            },
+                        ..
+                    } = cell.record.phase.clone()
+                    {
+                        drop(cell);
+                        let in_call = InCall {
+                            cause: super::bounds::shallow(error),
+                            deadline,
+                        };
+                        return self
+                            .reconcile(
+                                active,
+                                &phase,
+                                effect,
+                                name,
+                                args,
+                                started,
+                                base_hashes,
+                                Some(in_call),
+                            )
+                            .await;
+                    }
+                }
+                // Error `data` nests at most 100 levels (section 12, rule 8).
+                let error =
+                    super::bounds::error_too_deep(&error, ErrorCode::ToolFailed).unwrap_or(error);
                 self.commit(
                     active,
                     &mut cell,
@@ -1280,20 +1385,8 @@ impl Inner {
                 .await
             }
             Raced::Done(Ok(output)) => {
-                if let Some(problem) = registered
-                    .output
-                    .as_ref()
-                    .and_then(|schema| schema.validate(&output.value).err())
+                if let Some(error) = self.refused_output(&cell.record, &registered, &name, &output)
                 {
-                    let issue = &problem[0];
-                    let error = errors::validation_failed_at(
-                        "output",
-                        &issue.path,
-                        format!(
-                            "the value of {name} does not satisfy its output schema: {}",
-                            issue.message
-                        ),
-                    );
                     return self
                         .commit(active, &mut cell, Input::ToolFailed { error, duration_ms })
                         .await;
@@ -1326,7 +1419,87 @@ impl Inner {
         }
     }
 
-    /// Determine what happened to an interrupted call of a tool that is not idempotent.
+    /// Check what a tool returned where it enters, in this order: the nesting of its value and
+    /// of its evidence `data` (section 12, rule 8), its output schema (section 10.4), and the
+    /// evidence bounds (section 5.3): each item, and the evidence of the revision the call's
+    /// handle carried, as it would be bound. The error the call fails with, if any.
+    fn refused_output(
+        &self,
+        record: &RunRecord,
+        registered: &super::RegisteredTool,
+        name: &Name,
+        output: &ToolOutput,
+    ) -> Option<ErrorObject> {
+        if let Some(error) = super::bounds::output_too_deep(
+            &format!("the value of {name}"),
+            &output.value,
+            &output.evidence,
+        ) {
+            return Some(error);
+        }
+        if let Some(problem) = registered
+            .output
+            .as_ref()
+            .and_then(|schema| schema.validate(&output.value).err())
+        {
+            let issue = &problem[0];
+            return Some(errors::validation_failed_at(
+                "output",
+                &issue.path,
+                format!(
+                    "the value of {name} does not satisfy its output schema: {}",
+                    issue.message
+                ),
+            ));
+        }
+        if output.evidence.is_empty() {
+            return None;
+        }
+        let Phase::Act {
+            effect,
+            progress:
+                Progress {
+                    started: Some(started),
+                    ..
+                },
+            ..
+        } = &record.phase
+        else {
+            return None;
+        };
+        let bound: Vec<BoundEvidence> = output
+            .evidence
+            .iter()
+            .map(|item| BoundEvidence {
+                name: item.name.clone(),
+                passed: item.passed,
+                summary: item.summary.clone(),
+                data: item.data.clone(),
+                call: started.call.clone(),
+                effect: effect.clone(),
+                tool: name.clone(),
+                workspace: started.workspace.clone(),
+                revision: started.revision.clone(),
+            })
+            .collect();
+        let ledger_bytes = record
+            .ledger
+            .iter()
+            .filter(|item| item.revision == started.revision)
+            .map(super::bounds::json_size)
+            .fold(0u64, u64::saturating_add);
+        super::bounds::evidence_over(
+            &self.results,
+            name.as_str(),
+            &output.evidence,
+            &bound,
+            ledger_bytes,
+        )
+    }
+
+    /// Determine what happened to an interrupted call of a tool that is not idempotent: after a
+    /// restart (`in_call` is `None`), or at once when the call itself failed with
+    /// `unknown_outcome` (section 10.3, revision 1.4).
     #[allow(clippy::too_many_arguments)]
     async fn reconcile(
         self: &Arc<Self>,
@@ -1337,6 +1510,7 @@ impl Inner {
         args: serde_json::Map<String, Value>,
         started: Started,
         base_hashes: Option<reins_protocol::common::BaseHashes>,
+        in_call: Option<InCall>,
     ) -> Flow {
         let Some(registered) = active.ext.tools.get(name.as_str()).cloned() else {
             return Flow::Continue;
@@ -1349,7 +1523,14 @@ impl Inner {
             let cell = active.cell.lock().await;
             (
                 cell.record.config.grants.clone().unwrap_or_default(),
-                self.deadline(&cell, cell.record.tool_ms()),
+                // In the call, what is left of the call's deadline; after a restart, a new one.
+                match &in_call {
+                    Some(in_call) => Deadline {
+                        ms: in_call.deadline.at_ms.saturating_sub(self.clock.now_ms()),
+                        ..in_call.deadline
+                    },
+                    None => self.deadline(&cell, cell.record.tool_ms()),
+                },
                 cell.record.run.clone(),
             )
         };
@@ -1395,25 +1576,45 @@ impl Inner {
             return Flow::Continue;
         }
         use reins_protocol::events::ReconcileOutcome;
+        let cause = in_call.map(|in_call| in_call.cause);
         let input = match outcome {
-            Reconciliation::Applied(ToolOutput { value, evidence }) => Input::Reconciled {
-                outcome: ReconcileOutcome::Applied,
-                output: Some((value, evidence)),
-                revision_after,
-            },
+            // The reconstructed result enters the run like a returned one, with the same checks.
+            Reconciliation::Applied(output) => {
+                let output = match self.refused_output(&cell.record, &registered, &name, &output) {
+                    Some(error) => Err(error),
+                    None => Ok((output.value, output.evidence)),
+                };
+                Input::Reconciled {
+                    outcome: ReconcileOutcome::Applied,
+                    output: Some(output),
+                    revision_after,
+                    cause: None,
+                }
+            }
             Reconciliation::NotApplied => Input::Reconciled {
                 outcome: ReconcileOutcome::NotApplied,
                 output: None,
                 revision_after,
+                cause,
             },
             Reconciliation::Unknown => Input::Reconciled {
                 outcome: ReconcileOutcome::Unknown,
                 output: None,
                 revision_after,
+                cause,
             },
         };
         self.commit(active, &mut cell, input).await
     }
+}
+
+/// What a reconciliation during the call adds to one after a restart (section 10.3, revision
+/// 1.4).
+struct InCall {
+    /// The error the call failed with (`unknown_outcome`), without `data` that nests too deeply.
+    cause: ErrorObject,
+    /// The call's deadline: the reconciliation gets what is left of it.
+    deadline: Deadline,
 }
 
 #[cfg(test)]

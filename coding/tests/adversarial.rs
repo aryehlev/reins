@@ -1638,6 +1638,7 @@ async fn parity_from_a_resolver(resolver_builds: bool) -> (ResultResult, usize, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_check_whose_tool_comes_from_a_resolver_fails_loudly_through_register() {
     // The factories of register() know only the engine's static tools, so the evidence name
     // parity maps to the check tool, which has no such profile: the loop stops at the baseline
@@ -1667,6 +1668,7 @@ async fn a_check_whose_tool_comes_from_a_resolver_fails_loudly_through_register(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_resolver_that_builds_the_loop_with_the_runs_tools_runs_the_right_check() {
     let (result, parity_runs, model_calls) = parity_from_a_resolver(true).await;
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");

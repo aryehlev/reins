@@ -73,7 +73,9 @@ pub const MAX_JSON_DEPTH: usize = reins_protocol::codec::MAX_NESTING_DEPTH + 32;
 pub enum Durability {
     /// `PRAGMA synchronous = FULL`: the write-ahead log is flushed to stable storage (`fsync`)
     /// before a commit returns. A commit that returned survives a crash of the process, of the
-    /// operating system and a power cut, as far as the disk honours flushes.
+    /// operating system and a power cut, as far as the disk honours flushes. On macOS, where
+    /// `fsync` leaves data in the drive's cache, `PRAGMA fullfsync` and `checkpoint_fullfsync`
+    /// make the flushes `F_FULLFSYNC`.
     #[default]
     Full,
     /// `PRAGMA synchronous = NORMAL`: a commit that returned survives a crash of the process; a
@@ -243,6 +245,31 @@ impl SqliteStore {
         .await
     }
 
+    /// `PRAGMA synchronous`, `fullfsync` and `checkpoint_fullfsync` of the writer connection and
+    /// of a reader connection, in that order. For tests: the values follow
+    /// [`SqliteOptions::durability`].
+    #[doc(hidden)]
+    pub async fn durability_pragmas(&self) -> Result<[[i64; 3]; 2], StoreError> {
+        fn pragmas(connection: &Connection) -> Result<[i64; 3], StoreError> {
+            let mut values = [0; 3];
+            for (value, name) in
+                values
+                    .iter_mut()
+                    .zip(["synchronous", "fullfsync", "checkpoint_fullfsync"])
+            {
+                *value = connection
+                    .query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
+                    .map_err(database)?;
+            }
+            Ok(values)
+        }
+        self.blocking(|inner| {
+            let writer = pragmas(&inner.writer.lock().unwrap_or_else(PoisonError::into_inner))?;
+            Ok([writer, inner.read(pragmas)?])
+        })
+        .await
+    }
+
     /// Run `work` on the blocking pool.
     async fn blocking<T, F>(&self, work: F) -> Result<T, StoreError>
     where
@@ -287,7 +314,12 @@ fn connect(path: &Path, options: &SqliteOptions, role: Role) -> rusqlite::Result
     connection.busy_timeout(options.busy_timeout)?;
     connection.set_prepared_statement_cache_capacity(32);
     connection.execute_batch(match options.durability {
-        Durability::Full => "PRAGMA synchronous = FULL;",
+        // On macOS `fsync` leaves the data in the drive's cache; `fullfsync` makes SQLite flush
+        // with `F_FULLFSYNC` instead, for commits and checkpoints. Other platforms keep the flags
+        // and ignore them.
+        Durability::Full => {
+            "PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;"
+        }
         Durability::Normal => "PRAGMA synchronous = NORMAL;",
     })?;
     if matches!(role, Role::Reader) {

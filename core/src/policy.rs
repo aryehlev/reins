@@ -8,10 +8,10 @@
 
 use async_trait::async_trait;
 use reins_protocol::adapter::{PolicyDecision, PolicyQuery};
-
-use crate::call::CancelToken;
 use reins_protocol::common::{EffectClass, PolicyDecisionKind};
 use reins_protocol::config::{PolicyRule, StaticPolicy};
+
+use crate::call::CancelToken;
 
 /// A policy served by the host.
 ///
