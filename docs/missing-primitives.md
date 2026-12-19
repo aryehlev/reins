@@ -17,7 +17,10 @@ Step 6 is the Python and TypeScript bindings, workers in several languages, the 
 more languages (see "Step 6" below). Step 7 is the HTTP binding and remote workers, the clients of the three
 bindings over HTTP, a controller and tools written in Ruby from the specification alone (`examples/raw/`), the
 release tests and the benchmarks (see "Step 7" below). None of the open entries blocks an exit test of the plan
-through week 12.
+through week 12. Step 8 closes the roadmap in four phases, which together make protocol revision 1.4; its first
+phase (contracts, deadlines and the lease plane) resolved R1, R3, R4, G4, G8, H2, H4, H5, H6 and H7, and recorded
+P5, S2 and S3 as by design (see "Step 8, phase 1" at the end). Every other open entry is planned for a later
+phase of step 8 and is still open.
 
 ## Step 4: `reins-coding`
 
@@ -177,7 +180,7 @@ through week 12.
 Found while building the runtime process on the public API of `reins-core` and `reins-protocol`. None of them
 blocks the runtime; each is worked around as described, and `runtime/README.md` documents the behaviour.
 
-### R1. No error for "the runtime's settings forbid this configuration" at `start`
+### R1. No error for "the runtime's settings forbid this configuration" at `start` (resolved in step 8)
 
 * **Needed:** refusing a run configuration whose model binding sets `base_url` to an endpoint the runtime's
   settings do not list (`models.allow_endpoints`), with an error a host can act on.
@@ -191,6 +194,15 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   `{"from": NAME}` that `workers.allow_env_from` does not list).
 * **Proposed fix:** list `denied` among the errors of `start` with a new `data.source` value `settings` (additive
   in the specification and the error data table), or a dedicated code.
+* **Resolved in step 8** (protocol revision 1.4, sections 4.3 and 8.3): `denied` at `start` carries
+  `data.source` `settings`, `data.reason` and `data.path`, a pointer into the params of `start`, and no run is
+  created; the description of `start` in `openapi.yaml` says so. The runtime produces the reasons
+  `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed` and `process_workers_not_allowed`; the fifth
+  that the specification lists, `remote_worker_not_allowed`, comes with the per-principal worker scopes of H3
+  (phase 2) and is not produced yet. Tested by
+  `runtime/tests/http.rs::a_start_the_settings_do_not_allow_is_denied_naming_the_settings_as_its_source`,
+  `runtime/tests/allowlist.rs`, the fixture `valid/common/ErrorReply/denied-settings.json` and the conformance
+  scenario `http-start-denied-settings` (all four runners).
 
 ### R2. Call IDs are unique per run, but a host connection serves many runs (resolved in step 7)
 
@@ -207,7 +219,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   unique within a run only, that the host connection's `invoke` ids are not call IDs and are not parsed, and that
   a leased `invoke` carries the bare call ID, the lease telling runs apart (see "Step 7" below, D1).
 
-### R3. A tool cannot report `unknown_outcome` from `invoke` (partly resolved in step 5)
+### R3. A tool cannot report `unknown_outcome` from `invoke` (partly resolved in step 5, resolved in step 8)
 
 * **Needed:** when a worker exits while a call of a tool that is not idempotent is in flight, the controller
   should receive `unknown_outcome` (section 10.3).
@@ -221,8 +233,22 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   `effect.reconciled` event with outcome `unknown` is written, and `Tool::reconcile` is not asked.
 * **Proposed fix:** a dedicated result of `Tool::invoke` that the engine records as `effect.reconciled` with
   outcome `unknown`.
+* **Resolved in step 8** (protocol revision 1.4, sections 8.14 and 10.3), without a new result type: when a call
+  of a tool that is not idempotent fails during the call with `unknown_outcome`, the engine reconciles at once,
+  as after a restart, within what is left of the call's deadline (`Tool::reconcile_within`, whose token says
+  why the engine stopped waiting), and records `effect.reconciled`. `applied` completes the call with the
+  output reconciliation found, checked like a returned one; `not_applied` ends it with a retryable
+  `tool_failed` and does not execute it again; `unknown` gives `unknown_outcome` with `data.effect` and
+  `data.cause`, the error that interrupted the call. The reconcile commit replaces the `tool.failed` commit.
+  Idempotent tools and recovery after a restart are unchanged. Tested by `core/tests/recovery.rs`
+  (`a_tool_that_loses_its_process_is_reconciled_at_once` and five more), the crash-matrix case `unknown_in_call`
+  (`core/tests/crash_matrix.rs`), `runtime/tests/workers.rs::a_worker_that_exits_mid_call_reconciles_unknown_in_call`,
+  `runtime/tests/remote_workers.rs::an_expired_lease_reconciles_unknown_in_call`,
+  `adapters/mcp/tests/engine.rs::a_server_that_dies_during_a_call_is_reconciled_as_unknown`, and the tool
+  `text.crash` (a Python worker that exits during the call) in the conformance scenarios `workers-tool-workers`
+  and `workers-remote-tools`.
 
-### R4. `Policy::decide` has no deadline and no cancellation
+### R4. `Policy::decide` has no deadline and no cancellation (resolved in step 8)
 
 * **Needed:** the `deadline_ms` of a policy query sent to the host should be the time the engine actually waits.
 * **Who:** host-served policies (`config.policy` of kind `host`).
@@ -231,6 +257,13 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   turns into a `cancel` notification.
 * **Proposed fix:** pass the deadline (and a `CancelToken`) to `Policy::decide`, as `ToolCall` and `ModelCall`
   do.
+* **Resolved in step 8** (protocol revision 1.4, section 7.8): `Policy::decide_within(query, deadline_ms,
+  cancel)` in `core/src/policy.rs` (the default calls `decide`). The engine always calls it, with the time it
+  waits (the decide deadline, or less when `max_elapsed_ms` has less left) and a token cancelled with the run.
+  The runtime sends that time as the query's `deadline_ms` and sends `cancel` for the query when the engine
+  stops waiting; a late reply is discarded and the query denies. Tested by
+  `core/tests/deadlines.rs::a_policy_is_given_the_time_the_engine_waits`, `::a_policy_query_is_cancelled_with_its_run`
+  and `runtime/tests/served.rs::a_host_policy_is_told_the_time_the_engine_waits_and_a_query_given_up_is_cancelled`.
 
 ### R5. A run configuration can choose which environment variable is sent as a credential (resolved in step 5)
 
@@ -295,7 +328,7 @@ behaviour.
 * **Proposed fix:** an optional `capabilities` list per item of `provides.controllers` (a subset of the
   connection's set) that the runtime uses for that controller.
 
-### G4. A decide request does not carry its deadline
+### G4. A decide request does not carry its deadline (resolved in step 8)
 
 * **Needed:** a `context.Context` for `Controller.Decide` that ends when the runtime stops waiting, as the context
   of a tool, model or policy invoke does (section 7.3, `deadline_ms`).
@@ -305,6 +338,23 @@ behaviour.
   without a deadline and cancels it when the runtime's `cancel` notification arrives (sections 2.2 and 7.5), which the
   runtime sends when the deadline passes.
 * **Proposed fix:** an optional `deadline_ms` in the decide request, measured as in section 7.3.
+* **Resolved in step 8** (protocol revision 1.4, sections 3.3, 6.1, 6.5, 10.3 and 11.6): the optional capability
+  `deadline` permits `DecideRequest.deadline_ms`, the time the runtime waits for the reply; it is sent only when
+  `deadline` was negotiated, and a request sent again differs from the first only in it. The engine computes it
+  (`Controller::decide_within`, `DecideCall::to_request_within`); the runtime sends it to controllers served by
+  the host, by a worker process (a resent request carries what is left) and by a remote worker (rewritten when
+  the lease is granted). The three bindings offer `deadline` by default and end a served `decide` at it: Go
+  `CapDeadline`, `DecideCall.DeadlineMS` and `Deadline`, with the handler's context deadline; Python
+  `Capability.DEADLINE`, `DecideCall.deadline_ms`, `deadline` and `remaining()`; TypeScript
+  `Capability.Deadline`, `DecideCall.deadlineMs` and `deadline`, with the handler's abort signal. Tested by
+  `core/tests/deadlines.rs` (`decide_requests_carry_the_remaining_deadline`, `without_the_capability_no_deadline_is_sent`,
+  `a_resent_request_differs_only_in_deadline_ms`),
+  `runtime/tests/served.rs::a_host_controller_that_negotiated_deadline_is_told_the_time_the_engine_waits`,
+  `runtime/tests/workers.rs::a_decide_resent_to_a_restarted_worker_carries_less_time`,
+  `runtime/tests/remote_workers.rs::a_leased_decide_carries_the_time_left`, Go
+  `TestServedControllerContextHasTheDecideDeadline`, Python `test_served_controller_is_cancelled_at_its_deadline`,
+  TypeScript "served controller signal aborts at deadline", and the conformance scenarios
+  `controller-decide-deadline` and `controller-decide-no-deadline`.
 
 ### G5. The specification's example `args_hash` is not the digest of its arguments (resolved in step 6)
 
@@ -361,7 +411,7 @@ behaviour.
   documentation says that scripts must reach every outside value through their `ScriptContext`.
 * **Proposed fix:** none in the protocol.
 
-### G8. The script journal is a cross-language contract that only `core/src/script.rs` specifies
+### G8. The script journal is a cross-language contract that only `core/src/script.rs` specifies (resolved in step 8)
 
 * **Needed:** a script controller in Go that continues a run whose journal a Rust script wrote, and the other way
   round, which the Go package promises (`bindings/go/doc.go`, `bindings/go/README.md`) and
@@ -380,6 +430,20 @@ behaviour.
   the size measure) with fixtures, and make the error messages non-normative (compare the code and a structured
   `data.reason`, not `Debug`-formatted text); or declare journals private to the language that wrote them and drop
   the promise.
+* **Resolved in step 8** (protocol revision 1.4, section 6.8, new), the first of the two proposals: the
+  specification defines the layout of a script's `state` (`journal`, `pending`; schemas `ScriptState`,
+  `JournalEntry`, `JournalPending`), the `args` digest (RFC 8785 and SHA-256; an `input` hashes `{"prompt"}`
+  and its `"schema"` when it has one), replay from the start, custom events of the last step only, errors with
+  code `internal` and a structured `data.reason` (`not_deterministic` with `step`, `unexpected_event`,
+  `bad_journal`, `bad_arguments`, `awaited_outside`, `journal_limit` with `limit` and `size`), and a bound on
+  the RFC 8785 length of the state (1 MiB by default, clamped into 1 KiB to 8 MiB). Messages are for people;
+  programs compare the code and `data.reason`. `protocol/fixtures/journal/` holds 20 conversations of the
+  reference script `journal-echo` and 14 digest cases (manifest member `journal`), checked by
+  `protocol/tools/validate.py`. `core/src/script.rs` is the reference implementation, and every script
+  controller replays every conversation: `core/tests/script_fixtures.rs`, `bindings/go/script_fixtures_test.go`,
+  `bindings/python/tests/test_script_fixtures.py` and `bindings/typescript/test/script-fixtures.test.ts`. Each
+  binding gained `input` with a schema (Go `ScriptContext.InputWith`) and a configurable journal limit. The
+  journal entries of `spawn` and `join` (section 6.8.9) are reserved for phase 3.
 
 ## Step 5: `examples/port`
 
@@ -468,7 +532,7 @@ Each entry was checked against the code as it stands after step 5, and against w
   `TestAgentStartsARunWithTheHostsID`), and `harness.Start` uses it instead of repeating
   `Agent.Start` with `Agent.RunConfig`, `Agent.Connect` and `Client.Start`.
 
-### P5. Effect records are visible only in the store
+### P5. Effect records are visible only in the store (by design, documented in step 8)
 
 * **Needed:** the exit test's check that each patch was applied exactly once uses the effect
   records' started mark (section 10.3) as well as the events.
@@ -478,6 +542,14 @@ Each entry was checked against the code as it stands after step 5, and against w
   `SqliteStore::effects`.
 * **Proposed fix:** none in the protocol. The events carry the same facts (`tool.started`,
   `tool.completed`, `effect.reconciled`), and the store layout is documented.
+* **Step 8: by design, and the audit is now specified.** Section 10.3 (revision 1.4) says how to audit
+  exactly-once execution from the durable event log alone: for each `effect` at most one result, at most one
+  `effect.reconciled` with outcome `applied` or `unknown`, and every repeated `tool.started` of a tool that is not
+  idempotent preceded by an `effect.reconciled` `not_applied`. `core/tests/crash_matrix.rs::effect_records_can_be_rebuilt_from_events`
+  checks at every write of the crash matrix, with `Fail` and `Crash`, that the effect records can be rebuilt
+  from the events. The port's exit tests no longer open the store: they audit the event log
+  (`examples/port/audit_test.go`, `TestEffectAudit` with one good log and six broken ones), and the Python
+  `sqlite3` reader is gone.
 
 ### P6. A process cannot take over a run whose owner is known to be dead
 
@@ -565,7 +637,7 @@ bindings describe in their READMEs.
 * **Proposed fix:** none required. If more bindings adopt the convention, describe it in section 7.7 as the
   recommended form of a structured request, so that recordings are portable between languages.
 
-### S2. A controller cannot put a diff into its output
+### S2. A controller cannot put a diff into its output (by design, documented in step 8)
 
 * **Needed:** the plan's `ctx.success(diff=trial.diff, evidence=report)`: an output that holds the change.
 * **Who:** script controllers that finish in a trial workspace.
@@ -575,8 +647,11 @@ bindings describe in their READMEs.
   it that way.
 * **Proposed fix:** none: the result's `diffs` are the verified change, and an output copy would be a second,
   unverified one.
+* **Step 8: by design, now in the specification.** Section 8.10 (revision 1.4) says that the change a run made is
+  `diffs`, that a controller's `output` does not carry it, and that a host applies `diffs`, never a diff found in
+  `output`.
 
-### S3. A worker's environment is cleared
+### S3. A worker's environment is cleared (by design)
 
 * **Needed:** a Python worker that imports `reins` from a checkout (`PYTHONPATH`), or a worker that needs a
   toolchain variable.
@@ -585,6 +660,13 @@ bindings describe in their READMEs.
   plus its configured `env`. The tests set a literal `env={"PYTHONPATH": ...}`; a credential needs `env_from`
   and the runtime's `--allow-env-from`. An installed package needs nothing.
 * **Proposed fix:** none.
+* **Step 8: by design (R5), confirmed.** Inheriting the runtime's environment would reopen the credential leak
+  that R5 closed, and the allowlist covers every need of the entry by configuration: `PYTHONPATH` (or any other
+  path a worker needs) is a literal value of the worker's `env`; a toolchain variable is a literal, or
+  `{"from": NAME}` with the runtime's `--allow-env-from NAME`; an installed package needs nothing. An option to
+  inherit everything, or to inherit names that do not look like credentials, was rejected: the first is a
+  footgun, the second a heuristic, not an allowlist. Section 9 of the specification already states the baseline;
+  no specification change. Tested by `runtime/tests/workers.rs::a_worker_gets_the_baseline_environment_and_its_env_only`.
 
 ### S4. In-process tools have no artifact API in `reins-core`
 
@@ -756,7 +838,7 @@ defect and nine places where the specification said too little, all resolved in 
 * **Proposed fix:** let a remote worker provide policies (`provides.policies` in the announcement) and lease policy
   queries like the other requests, with the deadline rules of R4.
 
-### H2. Remote workers are not durable across a runtime restart
+### H2. Remote workers are not durable across a runtime restart (resolved in step 8)
 
 * **Needed:** a remote worker that keeps its leases when the runtime restarts.
 * **Who:** remote workers and the runs that use them.
@@ -767,6 +849,24 @@ defect and nine places where the specification said too little, all resolved in 
   idempotent is known after the restart from the mark stored before its lease was sent.
 * **Proposed fix:** store announcements with the runs that use them, so that a recovered run can be leased
   before its worker announces again.
+* **Resolved in step 8** (protocol revision 1.4, sections 3.3, 10.3 and 11.6), for the case that mattered, a
+  call that is not idempotent, rather than by storing announcements: a remote worker that lists the worker
+  capability `durable_leases` in its announcement gets durable leases for the calls of tools that are not
+  idempotent. Before the `Lease` response the runtime stores the mark `x-lease/<call>` (worker, principal, the
+  SHA-256 of the lease ID, `durable`); when it starts again on the same store it restores those leases before
+  its endpoint serves, bounded by `http.limits.leases_total`. The worker keeps the work through the restart and
+  renews and replies with the old lease ID; its reply decides the reconciliation (a value is `applied`, an error,
+  a reply that fails its checks or expiry is `unknown`). A restored lease closes when its run ends, its renewals
+  are capped by the call's tool deadline, and a worker without the capability is answered as in 1.3. The
+  three bindings' remote workers announce `durable_leases` and resend replies, renewals and deltas after a
+  transport failure with a pause of 50 ms doubling to 1 s, never past the lease's expiry, and bound the deltas
+  that wait. Announcements themselves still live in memory: a worker announces again after a restart
+  (`hello_required`), as before. Tested by `runtime/tests/lease_restart.rs` (two processes on one SQLite file,
+  including a crash at the mark and between an acknowledged reply and its commit), Go
+  `bindings/go/durable_leases_test.go`, Python `test_the_lease_loop_keeps_working_through_a_transport_failure_of_renew`,
+  TypeScript "the lease loop keeps working through a transport failure of renew", the HTTP fixtures
+  `http/renew/after-restart-durable.json` and `after-restart-not-durable.json`, and the conformance scenario
+  `workers-remote-durable-lease`.
 
 ### H3. Principals are not scoped to runs
 
@@ -779,7 +879,7 @@ defect and nine places where the specification said too little, all resolved in 
 * **Proposed fix:** an owner recorded with each run at `start` and checked by every host operation, and worker
   names scoped per principal.
 
-### H4. A closed lease tells `cancelled` from `deadline_exceeded` by timing
+### H4. A closed lease tells `cancelled` from `deadline_exceeded` by timing (resolved in step 8)
 
 * **Needed:** a definite reason when a renewal or reply finds its lease closed.
 * **Who:** remote workers that report why they stopped.
@@ -788,8 +888,18 @@ defect and nine places where the specification said too little, all resolved in 
   `runtime/src/lease.rs`), since the engine drops a call at its deadline measured from just before the request
   was queued. A worker treats both answers alike: it stops and sends nothing more.
 * **Proposed fix:** record the reason with the lease when it closes, and answer from the record.
+* **Resolved in step 8** (no protocol change): every stop has a reason. `reins_core::call::StopReason`
+  (`Cancelled`, `DeadlineExceeded`) is set on the call's `CancelToken` (`cancel_because`, `reason`) before the
+  engine drops a call, and the lease registry closes a lease by that reason: 504 `deadline_exceeded` only when the
+  engine stopped for the deadline, 409 `cancelled` otherwise. `DEADLINE_MARGIN` is gone. A reconciliation is told
+  the reason too (`Tool::reconcile_within`), so a restored lease closed at the reconciliation's deadline answers
+  `deadline_exceeded`. Tested by `core/tests/deadlines.rs::a_deadline_sets_the_reason_before_the_call_is_dropped`,
+  `::a_run_cancel_reaches_every_call_with_reason_cancelled`, the unit tests of `runtime/src/lease.rs`
+  (`a_cancel_just_before_the_deadline_closes_as_cancelled`,
+  `an_engine_deadline_shorter_than_the_request_closes_as_deadline_exceeded`) and
+  `runtime/tests/lease_restart.rs::a_restored_lease_closed_at_the_reconciliation_deadline_says_deadline_exceeded`.
 
-### H5. Go has no worker SDK
+### H5. Go has no worker SDK (resolved in step 8)
 
 * **Needed:** a Go program that serves only a worker, on a pipe or as a remote worker.
 * **Who:** worker authors in Go.
@@ -797,8 +907,17 @@ defect and nine places where the specification said too little, all resolved in 
   and no run); a Go process worker speaks the protocol itself (section 13). Python (`reins.worker.serve`,
   `serve_http`) and TypeScript (`serve`, `serveHTTP`) have one.
 * **Proposed fix:** a `worker` package in the Go binding with the same surface as the other two.
+* **Resolved in step 8:** the package `worker` of the Go binding (`github.com/aryehlev/reins/bindings/go/worker`):
+  `Serve` (a process worker on its pipe, with standard output protected from stray writes) and `ServeHTTP` (a
+  remote worker over leases, with `durable_leases`, the `deadline` capability and the same retry pauses as
+  Python and TypeScript). It serves controllers, tools and models; it refuses policies, which a worker cannot
+  provide in 1.4 (H1). Tested by `bindings/go/worker/runtime_test.go` against the real runtime over pipes and
+  HTTP (`TestGoToolWorkerServesARun`, `TestGoControllerWorkerDrivesARun`, `TestGoRemoteWorkerOverHTTP`),
+  `worker_test.go` and `http_test.go`, and by the conformance scenarios `workers-go-workers` and
+  `workers-remote-go`, whose Go test workers every runner builds. The Go script helpers for trial workspaces and
+  structured model calls are still missing (phase 4).
 
-### H6. A result whose diffs and evidence fill a message cannot be returned
+### H6. A result whose diffs and evidence fill a message cannot be returned (resolved in step 8)
 
 * **Needed:** a `result` (and a final event) that can always be written, whatever a run accumulated.
 * **Who:** hosts of runs with very large outputs, many diffs or much evidence.
@@ -808,8 +927,23 @@ defect and nine places where the specification said too little, all resolved in 
   artifacts, which are read in chunks (section 8.11); workers cannot create artifacts yet (P1).
 * **Proposed fix:** a result that refers to an artifact for what does not fit (an `output_ref`, as `value_ref`
   does for tool values), checked by the engine when the run completes.
+* **Resolved in step 8** (protocol revision 1.4, sections 4.3, 5.3, 5.4, 8.4 and 8.10), by bounding the parts of
+  a result where they enter instead of adding references. Evidence is bounded per item and per revision
+  (`validation_failed`, `data.reason` `evidence_limit`, `data.bound`, path `/evidence/<index>`); `DiffRef.files`
+  is left out when its list is longer than the limit; a `finish`, a `fail` or a controller's error reply whose
+  result or final event would not fit fails the run with `controller_failed`, `data.reason` `result_too_large`,
+  `data.limit`, `data.bound` `results.result_bytes` and `data.size`, checked after the gate; an `events` page
+  holds fewer events when more would not fit. The bounds are runtime settings (`results.evidence_item_bytes`
+  262 144, `results.revision_evidence_bytes` 4 194 304, `results.diff_files_bytes` 262 144,
+  `results.result_bytes` 16 711 680, each with bounds; out of bounds is refused when the settings are read) and
+  `reins_core::engine::ResultLimits`, which clamps into the same bounds. Error data follows one convention:
+  `limit` is a number, `bound` names the bound, `size` is the measured value. Tested by `core/tests/results.rs`,
+  `runtime/src/settings.rs::result_bounds_are_checked_naming_the_setting` and `runtime/tests/adversarial_host.rs`
+  (`a_result_always_fits_the_line_limit_on_both_transports`, `a_failure_always_fits_the_line_limit_on_both_transports`,
+  `the_result_bound_of_the_settings_reaches_the_engine`). Large outputs still belong in artifacts, which workers
+  cannot create yet (P1, phase 4).
 
-### H7. A value near the nesting limit can make a derived message too deep
+### H7. A value near the nesting limit can make a derived message too deep (resolved in step 8)
 
 * **Needed:** every message the runtime derives from an accepted one within the 128 levels of section 12.
 * **Who:** receivers that enforce the limit, such as `reins-protocol`'s codec in a Rust host.
@@ -820,3 +954,90 @@ defect and nine places where the specification said too little, all resolved in 
   TypeScript bindings parse deeper values. Keep free-form values a few levels below the limit.
 * **Proposed fix:** a limit on the nesting of free-form values, a few levels below that of messages, checked
   where they enter.
+* **Resolved in step 8** (protocol revision 1.4, sections 2.5, 4.3 and 12 rule 8), as proposed. A runtime accepts
+  free-form values of at least 100 levels (controller `state` 112) and delivers them in every message it derives,
+  which wraps a value in at most 16 further levels, so every message stays within 128. A deeper value is refused
+  where it enters: `start`, `signal` and `resolve` with `invalid_message` (`data.reason` `too_deep`, `data.limit`,
+  `data.path`); a decision, including the `schema` of an `input` action, with `controller_failed`; a tool's or
+  model's value or evidence with `validation_failed` (stage `output`); an adapter's error whose `data` is too deep
+  with `tool_failed` or `model_failed` and the error without its `data` as `data.cause`. A stream delta deeper than
+  100 levels is dropped. `reins_protocol::depth` holds the constants and the iterative measure. **Borderline:** a
+  value of 101 to 124 levels that used to get through is now refused; `protocol/VERSIONING.md` and `CHANGELOG.md`
+  say so, and the owner chose to ship it. Tested by `core/tests/nesting.rs` (among them
+  `a_100_level_value_survives_every_derived_message`), `protocol/src/depth.rs` and the conformance scenario
+  `payloads-nesting`.
+
+## Step 8, phase 1: contracts, deadlines and the lease plane
+
+Step 8 closes the roadmap ([`docs/roadmap.md`](roadmap.md)) in four phases, which together make protocol revision
+1.4 ([`protocol/VERSIONING.md`](../protocol/VERSIONING.md), unreleased). Phase 1 settled the contracts every later
+phase builds on: the script journal, the nesting floor, result bounds and the convention for limits in error
+`data`, a reason for every stop, a deadline for every decide request and policy query, a structured refusal by the
+runtime's settings, durable leases, the Go worker SDK, and the platform work that needs no new process model. All
+four conformance runners pass every scenario over pipes and over HTTP where it applies (90 passed and 24 not
+applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
+
+### Status of the entries
+
+| Entry | Status | Where |
+|---|---|---|
+| R1 | Resolved in step 8 | [R1](#r1-no-error-for-the-runtimes-settings-forbid-this-configuration-at-start-resolved-in-step-8); `remote_worker_not_allowed` comes with H3 (phase 2) |
+| R3 | Resolved in step 8 | [R3](#r3-a-tool-cannot-report-unknown_outcome-from-invoke-partly-resolved-in-step-5-resolved-in-step-8) |
+| R4 | Resolved in step 8 | [R4](#r4-policydecide-has-no-deadline-and-no-cancellation-resolved-in-step-8) |
+| G4 | Resolved in step 8 | [G4](#g4-a-decide-request-does-not-carry-its-deadline-resolved-in-step-8) |
+| G8 | Resolved in step 8 | [G8](#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies-resolved-in-step-8); the journal entries of `spawn` and `join` (6.8.9) come with child runs (phase 3) |
+| H2 | Resolved in step 8 | [H2](#h2-remote-workers-are-not-durable-across-a-runtime-restart-resolved-in-step-8) |
+| H4 | Resolved in step 8 | [H4](#h4-a-closed-lease-tells-cancelled-from-deadline_exceeded-by-timing-resolved-in-step-8) |
+| H5 | Resolved in step 8 | [H5](#h5-go-has-no-worker-sdk-resolved-in-step-8); the Go script helpers for trials and structured calls are phase 4 |
+| H6 | Resolved in step 8 | [H6](#h6-a-result-whose-diffs-and-evidence-fill-a-message-cannot-be-returned-resolved-in-step-8) |
+| H7 | Resolved in step 8 (borderline reading, shipped) | [H7](#h7-a-value-near-the-nesting-limit-can-make-a-derived-message-too-deep-resolved-in-step-8) |
+| P5 | By design; the audit is specified and tested | [P5](#p5-effect-records-are-visible-only-in-the-store-by-design-documented-in-step-8) |
+| S2 | By design; now in section 8.10 | [S2](#s2-a-controller-cannot-put-a-diff-into-its-output-by-design-documented-in-step-8) |
+| S3 | By design (R5) | [S3](#s3-a-workers-environment-is-cleared-by-design) |
+| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open, planned for phases 2 to 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+
+### Platforms and adapters in phase 1 (not entries of this file)
+
+* **Windows build (WIN-BUILD).** Every crate and every test target builds and links for `x86_64-pc-windows-gnu`
+  and passes clippy for it with `-D warnings`; tests that need `python3` or a POSIX shell are marked
+  `#[cfg_attr(windows, ignore = …)]` or `#[cfg(unix)]` (57 in the adapters and `coding/`, 30 in the runtime), and
+  `tests/platform_gates.rs` fails when such a test is not marked. `ci/cross-check.sh` runs the Windows and macOS
+  builds and the Go `GOOS=windows` and `GOOS=darwin` vets with a scratch target directory. **Windows tests cannot
+  run in this container**: Wine is installed but aborts at start for every program, so Windows support is verified
+  by cross-compiling and linking, plus the Windows rules that can be exercised on Linux. Running
+  `cargo test --workspace` on a Windows machine is a release step for the owner.
+* **macOS (MACOS, recipe and `fullfsync`).** `cargo check` and clippy for `x86_64-apple-darwin` with header shims
+  under `ci/macos-check/include` (there is no SDK here, so nothing links and no test runs: **macOS is type-checked
+  only**). `Durability::Full` of `reins-sqlite` also sets `PRAGMA fullfsync` and `checkpoint_fullfsync`, which make
+  SQLite flush with `F_FULLFSYNC` on macOS (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`).
+  Workers dying with the runtime on macOS is phase 3.
+* **`reins-tools`, the portable part of Windows support (WIN-TOOLS).** Aliases of `.git` are refused on every
+  platform; name folding is detected and a path that collides with another spelling on disk is refused
+  (`name_collision`); with the Windows rules, names Windows cannot hold are refused (`windows_name`), programs are
+  looked up with `.exe` and `.com`, batch files are refused, the environment baseline adds the Windows variables,
+  modes come from the manifests, links are refused (`links_unsupported`), renames are retried and read-only trees
+  removed. These rules are tested on Linux through a test seam; see the "Platforms" section of
+  [`adapters/tools/README.md`](../adapters/tools/README.md). The garbage-collection lock is phase 2, and killing a
+  command's children on Windows (job objects) is phase 3.
+* **MCP revision (MCP-REV).** The targeted MCP revision was checked against the specification index on
+  2026-12-16 ([`adapters/mcp/README.md`](../adapters/mcp/README.md)); `draft` is not targeted until it is
+  released.
+
+### Found and fixed during phase 1
+
+The review of phase 1 found gaps in the new contracts themselves; each was fixed with a test that fails without
+the fix:
+
+* a `fail` action or a controller's error reply whose failed result would not fit a message is bounded like a
+  `finish` (`core/tests/results.rs::a_failure_that_would_not_fit_fails_the_run_with_result_too_large`, and on both
+  transports `runtime/tests/adversarial_host.rs::a_failure_always_fits_the_line_limit_on_both_transports`);
+* the `schema` of an `input` action is depth-checked (`core/tests/nesting.rs::every_value_of_a_decision_is_checked_with_its_path`),
+  and a delta deeper than 100 levels is dropped
+  (`core/tests/nesting.rs::a_delta_too_deep_is_dropped_and_its_events_stay_within_the_limit`);
+* a restored lease follows its run: it closes when the run ended, its renewals are capped, ended entries are
+  forgotten, and at the reconciliation's deadline it answers `deadline_exceeded`; a crash at the `x-lease` mark or
+  between an acknowledged reply and its commit leaves the call `unknown` or applied once, never executed again
+  (`runtime/tests/lease_restart.rs`);
+* the remote workers of the three bindings bound the deltas that wait during a transport failure, and count a
+  lease's time from its answer, not from after reading the request (Go `TestHTTPLeaseDeltaBacklogIsBounded`,
+  `TestHTTPLeaseTimeCountsFromItsAnswer`, and their Python and TypeScript twins).

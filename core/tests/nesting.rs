@@ -598,10 +598,14 @@ async fn a_delta_too_deep_is_dropped_and_its_events_stay_within_the_limit() {
             ControllerEvent::Tool { result: Ok(_), .. } => {
                 json!({"type": "model", "name": "coder", "args": {}})
             }
-            ControllerEvent::Model { result: Ok(value), .. } => {
+            ControllerEvent::Model {
+                result: Ok(value), ..
+            } => {
                 json!({"type": "finish", "output": value})
             }
-            other => json!({"type": "fail", "error": {"code": "internal", "message": other.event_type()}}),
+            other => {
+                json!({"type": "fail", "error": {"code": "internal", "message": other.event_type()}})
+            }
         };
         Ok(Decision::new(Map::new(), action(next)))
     });

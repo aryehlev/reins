@@ -236,7 +236,8 @@ The protocol never interprets the content of a free-form slot, with the exceptio
 document (`args` are validated against a tool's `input_schema`, for example).
 
 How deeply a free-form value may nest is set by section 12, rule 8: a runtime accepts at least 100 levels
-(controller `state` 112) and MAY refuse a deeper value where it enters (revision 1.4).
+(controller `state` 112) and MAY refuse a deeper value where it enters (revision 1.4). The `schema` of an
+`input` action is bounded the same way, and a `delta` deeper than 100 levels MAY be dropped.
 
 ### 2.6 Strings and numbers
 
@@ -475,7 +476,8 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime). |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
-| `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish` would not fit in one message (section 8.10). |
+| `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
+| `tool_failed`, `model_failed` | `reason`, `limit`, `path` | `reason` `too_deep` (revision 1.4): the `data` of a tool's or model adapter's error reply nests deeper than `limit` levels (section 12, rule 8); `path` points into that error (`/data/…`) and `cause` is the error without its `data`. |
 | `unknown_outcome` | `effect`, `cause` | The effect whose outcome is unknown; the error that interrupted the call, when there is one (section 10.3; revision 1.4). |
 | `tool_failed` | `missing` | What a call lacked (section 7.6, obligation 3): the effect classes its workspace handle does not grant, or `["workspace"]` when it has no usable workspace handle. |
 | `lease_expired` | `reason`, `lease` | `unknown`, `answered` or `expired` (section 11.6); the lease. |
@@ -2385,9 +2387,13 @@ process owns the run.
 
 The runtime MUST keep a result, and the `run.completed` event, within one message (section 2.1). A `finish`
 whose result would not fit fails the run with `controller_failed` (`data.reason` `result_too_large`,
-`data.limit`, `data.size`). The reference runtime measures the serialized `run.completed` event with an
+`data.limit`, `data.bound`, `data.size`). The reference runtime measures the serialized `run.completed` event with an
 allowance for the envelope against `results.result_bytes` (16 711 680 bytes by default), and bounds evidence
-(section 5.3) and `DiffRef.files` (section 5.4) where they enter (revision 1.4).
+(section 5.3) and `DiffRef.files` (section 5.4) where they enter (revision 1.4). A `fail` action, or an error
+reply to `decide`, whose `run.failed` event or failed result would not fit is bounded the same way: the run
+fails with `controller_failed` (`data.reason` `result_too_large`, `data.limit`, `data.bound`, `data.size`), and
+`data.cause` is the controller's error without its `data` (the reference runtime keeps at most 4 096 bytes of
+its message).
 
 With `wait_ms` the runtime replies as soon as the status is anything but `running`, or when the wait is over,
 whichever comes first. This lets a host loop "wait, resolve what is pending, wait again" without polling.
@@ -3926,9 +3932,15 @@ status this section does not use.
    2.5) of at least 100 levels of nesting, and controller `state` of at least 112, and MUST deliver them in
    every message it derives from them; the messages this document defines wrap a free-form value in at most 16
    further levels, so every such message stays within 128. A runtime MAY refuse a deeper value where it
-   enters: a host operation with `invalid_message` (`data.path`, `data.reason` `too_deep`, `data.limit`), a
-   decide reply with `controller_failed`, a tool or model reply with `validation_failed` (stage `output`,
-   `data.reason` `too_deep`). Revision 1.4.
+   enters: a host operation with `invalid_message` (`data.path`, `data.reason` `too_deep`, `data.limit`); a
+   decide reply with `controller_failed`, whose `data.cause` is that `invalid_message`; a tool's or model's
+   value or evidence with `validation_failed` (stage `output`, `data.reason` `too_deep`); and an error reply of
+   a tool or model adapter whose `data` is too deep with `tool_failed` or `model_failed` (`data.reason`
+   `too_deep`, `data.limit`, `data.path` into the error, `data.cause` the error without its `data`). The
+   `schema` of an `input` action is bounded like a free-form value, because `input.requested` and the
+   `pending` of a result carry it. A runtime MAY drop a stream item whose `delta` nests deeper than 100 levels
+   instead of delivering it in `tool.progress` or `model.delta` (deltas may be dropped anyway, section 7.4),
+   so that every message it derives stays within 128. Revision 1.4.
 9. **Display.** Events carry untrusted strings (tool names from model output, file paths, prompts). A host
    MUST treat them as untrusted when rendering them.
 10. **Transport.** Pipes to child processes are private to the two processes. The HTTP endpoint requires
@@ -4178,4 +4190,4 @@ follows. Each is normative where it is stated above; the list is an index.
 | A policy query waits only as long as the run can, and is cancelled when the runtime stops waiting (revision 1.4). | 7.8 |
 | An in-call `unknown_outcome` is reconciled at once and `not_applied` does not execute again; exactly-once execution can be audited from the event log alone (revision 1.4). | 10.3 |
 | With the worker capability `durable_leases`, a lease of a call of a tool that is not idempotent survives a restart of the runtime, and its reply decides the reconciliation (revision 1.4). | 11.6 |
-| Free-form values have a floor of 100 levels of nesting (`state` 112), messages add at most 16, and a deeper value is refused where it enters (revision 1.4). | 2.5, 12 |
+| Free-form values have a floor of 100 levels of nesting (`state` 112), messages add at most 16, and a deeper value is refused where it enters; an adapter's error whose `data` is too deep keeps the adapter's failure code, and a `delta` too deep may be dropped (revision 1.4). | 2.5, 4.3, 12 |

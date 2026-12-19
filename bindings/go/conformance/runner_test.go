@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1175,14 +1176,16 @@ func (f *fakeRuntime) join() {
 
 // rawConn is a runtime process the runner writes lines to itself.
 type rawConn struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	lines   chan rawLine
-	buffer  []any
-	eof     bool
-	stderr  *lockedWriter
-	exited  chan struct{}
-	exitErr error
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+	// inputBroken is set once a write found the runtime no longer reading (see rawStep "send").
+	inputBroken bool
+	lines       chan rawLine
+	buffer      []any
+	eof         bool
+	stderr      *lockedWriter
+	exited      chan struct{}
+	exitErr     error
 }
 
 type rawLine struct {
@@ -1284,6 +1287,28 @@ func (c *rawConn) close() error {
 	return err
 }
 
+// inputGone reports whether a write to the runtime failed because the runtime no longer reads
+// its input: a broken pipe or a reset, or a pipe already closed on this side.
+func inputGone(err error) bool {
+	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+}
+
+func TestInputGoneOnABrokenPipe(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	_ = reader.Close()
+	if _, err := writer.Write([]byte("x\n")); !inputGone(err) {
+		t.Fatalf("a write to a pipe nobody reads: %v is not taken as the input gone", err)
+	}
+	if inputGone(errors.New("disk full")) || inputGone(nil) {
+		t.Fatal("an unrelated error is taken as the input gone")
+	}
+}
+
 func (r *runner) rawStep(op string, step map[string]any) (outcome, error) {
 	if op == "restart" {
 		return outcome{none: true}, r.restart("close")
@@ -1306,8 +1331,19 @@ func (r *runner) rawStep(op string, step map[string]any) (outcome, error) {
 		if newline, ok := step["newline"].(bool); !ok || newline {
 			data = append(data, '\n')
 		}
+		if c.inputBroken {
+			return outcome{none: true}, nil
+		}
 		if _, err := c.stdin.Write(data); err != nil {
-			return outcome{}, fmt.Errorf("writing to the runtime: %v", err)
+			if !inputGone(err) {
+				return outcome{}, fmt.Errorf("writing to the runtime: %v", err)
+			}
+			// The runtime stopped reading, as it does after a connection fault
+			// (conformance/README.md: "the runtime stops reading and exits 0"), before it read
+			// all of this (a line of 16 MiB and one byte, say). What it did not read is dropped;
+			// the next step (closed, receive) says whether that was right. The Python and
+			// TypeScript runners do the same.
+			c.inputBroken = true
 		}
 		return outcome{none: true}, nil
 	case "close_input":

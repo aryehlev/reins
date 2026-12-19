@@ -283,6 +283,12 @@ export interface Answer {
   status: number;
   headers: http.IncomingHttpHeaders;
   body: Buffer;
+  /**
+   * When the status line and the headers arrived (Date.now()). A lease's expires_in_ms counts from
+   * the response (section 11.6), so its time runs from then, not from when its body has been read
+   * and checked.
+   */
+  received: number;
 }
 
 /** An open event stream. */
@@ -427,6 +433,7 @@ export class Endpoint {
       const failed = (error: Error) => finish({ error: this.failure(what, error) });
       request.on("error", failed);
       request.on("response", (response) => {
+        const received = Date.now();
         const chunks: Buffer[] = [];
         let size = 0;
         let ended = false;
@@ -440,7 +447,7 @@ export class Endpoint {
         });
         response.on("end", () => {
           ended = true;
-          finish({ answer: { status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) } });
+          finish({ answer: { status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks), received } });
         });
         response.on("error", failed);
         response.on("close", () => {
@@ -585,6 +592,7 @@ export class Endpoint {
       const failed = (error: Error) => finish({ error: this.failure(what, error) });
       request.on("error", failed);
       request.on("response", (response) => {
+        const received = Date.now();
         if (response.statusCode === 200 && mediaType(response.headers).type === "text/event-stream") {
           response.on("error", () => undefined);
           finish({ stream: { request, response } });
@@ -603,7 +611,7 @@ export class Endpoint {
         });
         response.on("end", () => {
           ended = true;
-          const answer = { status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks) };
+          const answer = { status: response.statusCode ?? 0, headers: response.headers, body: Buffer.concat(chunks), received };
           try {
             this.classify(what, answer);
           } catch (error) {
@@ -1274,7 +1282,8 @@ export class Leaser {
       lease: lease["lease"] as string,
       request: id,
       run,
-      expires: Date.now() + expiresMs,
+      // The lease's time counts from its answer, not from when the answer had been read and checked.
+      expires: answer.received + expiresMs,
       replied: false,
       ended: false,
       queue: [],
@@ -1289,7 +1298,7 @@ export class Leaser {
     this.requests.set(key, held);
     // The request was leased again (its earlier lease expired here unnoticed): the earlier handler stops.
     if (previous !== undefined) this.end(previous, false);
-    void this.renew(held, expiresMs);
+    void this.renew(held, expiresMs, answer.received);
     const inner = surrogate !== undefined && surrogate.startsWith("/request") ? surrogate.slice("/request".length) : undefined;
     const op = typeof request["op"] === "string" ? request["op"] : "";
     this.responder.request(request, held.lease, op, Object.hasOwn(request, "op"), inner);
@@ -1424,9 +1433,13 @@ export class Leaser {
    * failure. After a transport failure the handler keeps working and the renewal is sent again,
    * after a pause that grows from RESEND_FIRST_MS to RESEND_MOST_MS, until the lease would have
    * expired by its last renewal (durable_leases): a runtime that restarted has restored it.
+   *
+   * The lease's time counts from the answer that granted it (received) or renewed it last: the
+   * first renewal is due half a lease after the lease's answer arrived, and at once if reading a
+   * large request took longer than that.
    */
-  private async renew(held: Held, expiresMs: number): Promise<void> {
-    let wait = Math.max(expiresMs / 2, MIN_RENEW_WAIT_MS);
+  private async renew(held: Held, expiresMs: number, received: number): Promise<void> {
+    let wait = Math.max(Math.max(expiresMs / 2, MIN_RENEW_WAIT_MS) - (Date.now() - received), 0);
     let pause = RESEND_FIRST_MS;
     const path = `${this.path}/leases/${segment(held.lease)}/renew`;
     for (;;) {
@@ -1440,7 +1453,7 @@ export class Leaser {
         const answer = await this.endpoint.send("POST", path, { body: {}, signal: held.abort.signal, timeoutMs });
         const renewal = this.endpoint.result(`POST ${path}`, answer, def("adapter.schema.json", "LeaseRenewal"), false) as TreeObject;
         const next = Number((renewal["expires_in_ms"] as JsonNumber).text);
-        held.expires = Date.now() + next;
+        held.expires = answer.received + next;
         wait = Math.max(next / 2, MIN_RENEW_WAIT_MS);
         pause = RESEND_FIRST_MS;
       } catch (error) {

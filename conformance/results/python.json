@@ -53,13 +53,13 @@
       "transport": "pipes"
     },
     {
-      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "digest": "3beca9f617a747c872d655fcfc0e07330207f61a0fce1148add7b10e3ad2297f",
       "name": "controller-decide-no-deadline",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "digest": "3beca9f617a747c872d655fcfc0e07330207f61a0fce1148add7b10e3ad2297f",
       "name": "controller-decide-no-deadline",
       "outcome": "passed",
       "transport": "pipes"
@@ -662,14 +662,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
       "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
-      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
       "name": "workers-remote-durable-lease",
       "outcome": "not_applicable",
       "transport": "pipes"

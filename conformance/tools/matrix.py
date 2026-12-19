@@ -400,7 +400,7 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         "Worker packages",
         "Worker SDKs that scenarios run as worker processes of the runtime (`config.workers`) or as remote workers "
         "over HTTP (`remote_workers`), next to a host in the runner's language: passed of the scenarios whose "
-        "`worker_packages` name the SDK. The Go binding has no worker SDK.",
+        "`worker_packages` name the SDK.",
         "Worker SDK", list(WORKER_PACKAGES), lambda scenario, key: key in scenario.get("worker_packages", []),
         lambda key: f"`{key}`: {WORKER_PACKAGES[key]}")
 

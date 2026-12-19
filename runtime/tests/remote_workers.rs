@@ -812,6 +812,24 @@ async fn deltas_reach_subscribers_tool_errors_fail_calls_and_models_are_served_t
     server.stop().await;
 }
 
+/// The deltas of the `model.delta` events `events` carries up to the next `model.completed`, each
+/// with the number of deltas it stands for (`coalesced`, 1 when absent).
+async fn deltas_until_completed(events: &mut EventStream) -> Vec<(Value, u64)> {
+    let mut deltas = Vec::new();
+    loop {
+        let message = events.next(EXCHANGE).await.expect("a message");
+        match message.event.as_deref() {
+            Some("model.delta") => {
+                let data = message.data.unwrap();
+                let stands_for = data["coalesced"].as_u64().unwrap_or(1);
+                deltas.push((data["delta"].clone(), stands_for));
+            }
+            Some("model.completed") => return deltas,
+            _ => {}
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_free() {
     // A model call whose args are a ChatRequest uses the canonical shapes: a delta that is not a
@@ -865,36 +883,39 @@ async fn the_deltas_of_a_canonical_model_call_are_chat_deltas_and_others_are_fre
             assert_eq!(reply.status, 200, "{:?}", reply.json());
         }
     };
+    // A stream that falls behind may get consecutive deltas of one call merged into one event
+    // whose `coalesced` says how many it stands for; canonical deltas are merged by concatenating
+    // their `text` (section 8.13). So the deltas are counted, not listed.
     deltas_of(json!({"messages": [{"role": "user", "content": "Hi"}]})).await;
-    let mut canonical = Vec::new();
-    loop {
-        let message = events.next(EXCHANGE).await.expect("a message");
-        match message.event.as_deref() {
-            Some("model.delta") => canonical.push(message.data.unwrap()["delta"].clone()),
-            Some("model.completed") => break,
-            _ => {}
-        }
-    }
+    let canonical = deltas_until_completed(&mut events).await;
+    assert!(
+        canonical
+            .iter()
+            .all(|(delta, _)| delta.as_object().is_some_and(|delta| delta.len() == 1)),
+        "only ChatDelta items reach the host: {canonical:?}"
+    );
+    let text: String = canonical
+        .iter()
+        .map(|(delta, _)| delta["text"].as_str().expect("text"))
+        .collect();
+    let count: u64 = canonical.iter().map(|(_, count)| count).sum();
     assert_eq!(
-        canonical,
-        [json!({"text": "ok"}), json!({"text": "end"})],
-        "only ChatDelta items reach the host"
+        (text.as_str(), count),
+        ("okend", 2),
+        "only ChatDelta items reach the host: {canonical:?}"
     );
 
     deltas_of(json!({"script": "free"})).await;
-    let mut free = Vec::new();
-    loop {
-        let message = events.next(EXCHANGE).await.expect("a message");
-        match message.event.as_deref() {
-            Some("model.delta") => free.push(message.data.unwrap()["delta"].clone()),
-            Some("model.completed") => break,
-            _ => {}
-        }
-    }
+    let free = deltas_until_completed(&mut events).await;
+    let count: u64 = free.iter().map(|(_, count)| count).sum();
     assert_eq!(
-        free.len(),
-        4,
+        count, 4,
         "a call with other args streams anything: {free:?}"
+    );
+    assert_eq!(
+        free.last().map(|(delta, _)| delta.clone()),
+        Some(json!({"text": "end"})),
+        "{free:?}"
     );
     let next = server.leased().await;
     answer(&server, &next, json!({"type": "finish", "output": "ok"})).await;
@@ -1248,6 +1269,10 @@ async fn a_step_whose_body_is_a_request_has_no_effect() {
         )
         .await;
     assert_eq!(reply.status, 200, "{:?}", reply.json());
+    // The 200 says the reply was taken, not that the call's outcome is committed yet: the run
+    // decides again only once it is, so the next decide is leased first.
+    let next = server.leased().await;
+    assert_eq!(next["request"]["op"], "decide", "{next}");
     let events = server.events("r1").await;
     assert!(
         events
@@ -1415,7 +1440,9 @@ async fn a_leased_decide_carries_the_time_left() {
     let first_ms = first["request"]["deadline_ms"]
         .as_u64()
         .expect("deadline_ms");
-    assert!(first_ms <= 9_600, "{first}");
+    // The request is queued a little after `start` answers, so it waited somewhat less than the
+    // 400 ms slept (9 601 ms was seen under load); 300 ms is a margin no scheduler eats.
+    assert!(first_ms <= 9_700, "{first}");
     // Not renewed: the lease expires and the request is leased again, with less time.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let again = server.leased().await;

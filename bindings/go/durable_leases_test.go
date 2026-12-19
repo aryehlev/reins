@@ -401,3 +401,94 @@ func TestHTTPLeaseDeltaBacklogIsBounded(t *testing.T) {
 		t.Fatalf("the dropping was logged %d times: %q", dropped, logs)
 	}
 }
+
+// TestHTTPLeaseTimeCountsFromItsAnswer: a lease's expires_in_ms counts from the response
+// (section 11.6), so the first renewal is due half a lease after the head of the lease's answer
+// arrived, however long the rest of the answer takes to arrive and be read. Here the body of a
+// 2 s lease arrives 1.5 s after its head, as a large request does on a slow link or a loaded
+// machine: the renewal still comes before the lease expires, and the handler, which takes as
+// long again, keeps its lease and replies. Counted from when the answer had been read, the
+// renewal would come 2.5 s into the lease, after it expired.
+func TestHTTPLeaseTimeCountsFromItsAnswer(t *testing.T) {
+	const lease, slow = 2 * time.Second, 1500 * time.Millisecond
+	var mu sync.Mutex
+	var leased bool
+	var granted time.Time        // when the lease was granted or last renewed, by the server's clock
+	var renewals []time.Duration // the time since then, at each renewal
+	replied, late := make(chan string, 1), make(chan string, 4)
+	server := newRawServer(t, func(r *rawRequest, conn *rawConn) {
+		switch {
+		case strings.HasSuffix(r.Target, "/hello"):
+			conn.write(jsonAnswer(200, `{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail","durable_leases"]}`))
+		case strings.HasSuffix(r.Target, "/lease"):
+			mu.Lock()
+			if leased {
+				mu.Unlock()
+				time.Sleep(50 * time.Millisecond)
+				conn.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+				return
+			}
+			leased, granted = true, time.Now()
+			mu.Unlock()
+			answer := jsonAnswer(200, `{"lease":"l-slow","expires_in_ms":`+itoa(int(lease/time.Millisecond))+`,"request":`+invokeRequest("c1", "steady", "{}")+`}`)
+			head := strings.Index(answer, "\r\n\r\n") + 4
+			conn.write(answer[:head+10])
+			time.Sleep(slow)
+			conn.write(answer[head+10:])
+		case strings.HasSuffix(r.Target, "/renew"):
+			mu.Lock()
+			since := time.Since(granted)
+			renewals = append(renewals, since)
+			if since >= lease {
+				mu.Unlock()
+				late <- "renewal"
+				conn.write(jsonAnswer(410, `{"error":{"code":"lease_expired","message":"the lease expired","data":{"reason":"expired","lease":"l-slow"}}}`))
+				return
+			}
+			granted = time.Now()
+			mu.Unlock()
+			conn.write(jsonAnswer(200, `{"expires_in_ms":`+itoa(int(lease/time.Millisecond))+`}`))
+		case strings.HasSuffix(r.Target, "/reply"):
+			mu.Lock()
+			since := time.Since(granted)
+			mu.Unlock()
+			if since >= lease {
+				late <- "reply"
+				conn.write(jsonAnswer(410, `{"error":{"code":"lease_expired","message":"the lease expired","data":{"reason":"expired","lease":"l-slow"}}}`))
+				return
+			}
+			conn.write(jsonAnswer(200, `{}`))
+			replied <- string(r.Body)
+		default:
+			conn.write(jsonAnswer(200, `{}`))
+		}
+	})
+	tool := reins.NewTool(reins.ToolSpec{Name: "steady", Description: "Takes a while."},
+		func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+			select {
+			case <-time.After(slow):
+				return reins.ToolResult{Value: "kept"}, nil
+			case <-ctx.Done():
+				return reins.ToolResult{}, ctx.Err()
+			}
+		})
+	client, err := reins.ConnectHTTP(timeout(t), server.URL, httpruntime.NewToken(), reins.HTTPOptions{
+		Worker: "w", Tools: []reins.Tool{tool}, Leases: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	select {
+	case body := <-replied:
+		if !strings.Contains(body, `"kept"`) || !strings.Contains(body, `"id":"c1"`) {
+			t.Fatalf("the reply: %s", body)
+		}
+	case what := <-late:
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("the %s came after the lease expired; the renewals came %v after the grant or the renewal before", what, renewals)
+	case <-time.After(20 * time.Second):
+		t.Fatal("no reply")
+	}
+}

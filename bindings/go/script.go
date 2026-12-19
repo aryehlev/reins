@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"runtime"
+	"sort"
 	"sync"
 
 	"github.com/aryehlev/reins/bindings/go/internal/jsonx"
@@ -676,10 +677,17 @@ func readState(stateData json.RawMessage) (journal []any, pending any, hasPendin
 	if err != nil || !isObject {
 		return nil, nil, false, badJournal("the script state is not an object")
 	}
+	// With several stray members, the first in code point order is named, as the other
+	// bindings do: Go's map order would otherwise name a different one on each call.
+	stray := make([]string, 0, len(state))
 	for key := range state {
 		if key != "journal" && key != "pending" {
-			return nil, nil, false, badJournal("the script state has the member %s; it holds journal and pending only", jsonx.RustDebug(key))
+			stray = append(stray, key)
 		}
+	}
+	if len(stray) > 0 {
+		sort.Strings(stray)
+		return nil, nil, false, badJournal("the script state has the member %s; it holds journal and pending only", jsonx.RustDebug(stray[0]))
 	}
 	journal = []any{}
 	if recorded, present := state["journal"]; present {

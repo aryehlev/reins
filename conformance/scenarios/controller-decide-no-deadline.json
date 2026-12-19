@@ -4,7 +4,7 @@
   "name": "controller-decide-no-deadline",
   "category": "host-extensions",
   "title": "Without the capability deadline, no decide request carries deadline_ms",
-  "description": "The host offers the base capabilities only. The runtime must not send a member whose capability was not negotiated (protocol section 3.3), so no decide request carries deadline_ms, and a request the runtime sends again is identical (section 6.5).",
+  "description": "The host offers the base capabilities only. The runtime must not send a member whose capability was not negotiated (protocol section 3.3), so no decide request carries deadline_ms. No step makes the runtime send a request again, so the rule that such a request is identical (section 6.5) is not exercised here.",
   "spec": ["3.3", "6.1"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",

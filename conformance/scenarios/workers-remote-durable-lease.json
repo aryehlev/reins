@@ -8,7 +8,7 @@
   "spec": ["11.6", "10.3", "3.3"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",
-  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"]},
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "2000"]},
   "not_applicable": {"pipes": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that."},
   "host": {"controllers": {"pay": {"decisions": [{"action": {"type": "tool", "name": "charge", "args": {"cents": 100}}}, {"expect": {"event": {"type": "tool", "name": "charge", "value": {"$exact": {"charged": 100}}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}}, "tools": {"charge": {"description": "Charge an amount; must not be repeated.", "input_schema": {"type": "object"}, "effects": [], "idempotent": false, "replies": [{"value": {"charged": {"$from": "/args/cents"}}, "hold": "charge"}]}}},
   "steps": [

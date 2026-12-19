@@ -3,7 +3,13 @@
 What Reins does not do yet, and in what order the known gaps should close. Section 1 is the design of the
 first item of the plan's "Later" row, parallel workers, which is specified but not implemented. Section 2 covers
 the rest of that row. Section 3 is a prioritized list of the other open items, each with a link to where it is
-described in full. Nothing here is a commitment to a date.
+described in full, and section 4 lists what step 8 has closed so far. Nothing here is a commitment to a date.
+
+Step 8 closes this roadmap in four phases, which together make protocol revision 1.4 (unreleased): phase 1,
+contracts, deadlines and the lease plane (done, section 4); phase 2, workspaces across runs, verified diffs,
+retention and ownership; phase 3, child runs (section 1) and contained processes; phase 4, what peers see and
+serve. The "Planned in" column of section 3 names the phase of each open item. Package names and publishing stay
+with the owner, and container or remote-sandbox workspaces, language servers and learning stay in section 2.
 
 The plan's row:
 
@@ -144,9 +150,10 @@ them, and the parent does that explicitly, through a tool, never the runtime on 
 **Runtime and bindings.** The runtime resolves a child's extensions from the parent's (host-served controllers
 and tools on the same connection, the same built-ins and MCP servers); worker processes are per run today, so a
 child either starts its own (bounded by `max_concurrency`) or shares its parent's, an open question. The script
-controllers of Rust, Go, Python and TypeScript get `spawn` and `join` calls whose outcomes are journal entries,
-which first needs the journal format in the protocol
-([G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies)).
+controllers of Rust, Go, Python and TypeScript get `spawn` and `join` calls whose outcomes are journal entries.
+The journal format is in the protocol since revision 1.4 (section 6.8, step 8 phase 1,
+[G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies-resolved-in-step-8)),
+with section 6.8.9 reserved for these entries.
 
 **What would prove it** (all of it before `children` is offered): the crash matrix of `core/tests/crash_matrix.rs`
 extended to every store write of a `spawn` and a `join` (no duplicate or lost child, the same result after
@@ -191,7 +198,9 @@ resolved by the controller; conformance scenarios for each, run by every binding
 ## 2. The rest of the "Later" row
 
 * **Remote execution.** Step 7 added remote workers that lease decides, tool calls and model calls over HTTP
-  (protocol section 11.6; [`CHANGELOG.md`](../CHANGELOG.md), "Unreleased"); what they still lack is in
+  (protocol section 11.6; [`CHANGELOG.md`](../CHANGELOG.md), "Unreleased"), and step 8 made the lease of a call that
+  is not idempotent survive a restart of the runtime for workers that list `durable_leases` (H2); what they still
+  lack is in
   [missing-primitives.md, step 7](missing-primitives.md#step-7-http-binding-remote-workers-raw-integrations-release-tests). Workspaces are `local` and `disposable` directories on the
   runtime's machine; container or remote-sandbox workspaces (the plan's "container or remote sandbox") would be
   further workspace kinds (`x_…` today, section 10.10) behind the same `WorkspaceProvider` trait, and are not
@@ -212,23 +221,50 @@ resolved by the controller; conformance scenarios for each, run by every binding
 Each item links to its full description. "High" items affect correctness, recovery or what a peer in another
 language can do at all; "Medium" items have a documented workaround; "Low" items are conveniences.
 
-| Priority | Item | Where |
+| Priority | Item | Where | Planned in |
+|---|---|---|---|
+| High | Release prerequisites: the registry names `reins` taken on crates.io and PyPI. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet) | The owner (out of scope of step 8) |
+| High | Recovery after a crash waits for the dead owner's lease to expire (60 s by default): a forced `resume` or a heartbeat lease. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead) | Phase 2 |
+| High | A worker or host controller cannot learn the run's tool specifications or its `verify.require`; Rust's built-ins can. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications), [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement) | Phase 4 |
+| High | The verified-diff format is specified only by Rust code: only Rust can apply a verified diff. (The script journal, the other such contract, is specified since step 8.) | [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff) | Phase 2 |
+| High | A worker tool's isolation is its own claim; the runtime does not contain worker processes. | [P2](missing-primitives.md#p2-a-worker-tools-isolation-is-the-workers-own-claim) | Phase 3 |
+| High | Principals over HTTP are not scoped to runs: a host token acts on every run of the store, a worker token receives every request of every run that names its worker. | [H3](missing-primitives.md#h3-principals-are-not-scoped-to-runs) | Phase 2 |
+| Medium | Artifacts: workers cannot read or create them, in-process tools have no sink on the call. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts), [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core) | Phase 4 |
+| Medium | Workspaces: trials cannot be discarded, finished runs are never reclaimed, revisions belong to one run. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed), [8](missing-primitives.md#8-revisions-belong-to-one-run) | Phase 2 (trials in Python and TypeScript: phase 4) |
+| Medium | Hosts: what a host serves is fixed by its `hello`; capabilities are negotiated per connection, not per controller; context builders, verifiers and observers cannot be served. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello), [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller), [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker) | Phase 4 |
+| Medium | The Go binding has no script helpers for trial workspaces or structured model calls. (Its worker SDK came in step 8.) | [`bindings/go/README.md`](../bindings/go/README.md#gaps) | Phase 4 |
+| Medium | Over HTTP, host-served policies are unavailable: a remote worker cannot provide one. | [H1](missing-primitives.md#h1-host-served-policies-are-not-available-over-http) | Phase 2 |
+| Medium | Platforms: tests run on Linux only. For Windows, every crate and test binary cross-compiles and links, and `reins-tools` applies the Windows path rules, but no test runs on Windows here (Wine does not start in this container); macOS is type-checked only. Workers and a command's children die with the runtime (`PR_SET_PDEATHSIG`, process groups) on Linux only; Windows job objects and macOS parent-death are not built. Running the test suite on a Windows and a macOS machine is a release step for the owner. | [`runtime/README.md`](../runtime/README.md#workers-sections-7-and-9), [`adapters/tools/README.md`](../adapters/tools/README.md#platforms), [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file) | Phase 3 (supervision), phase 4 (bindings on Windows) |
+| Medium | Live model APIs are covered by opt-in smoke tests that were not run for 0.1.0; the canonical chat request has text and tool calls only. | [`adapters/models/README.md`](../adapters/models/README.md) | Phase 4 (recorded wire cases, images and documents); running live tests stays opt-in |
+| Low | MCP over stdio only, without sampling, elicitation or roots; SQLite on one machine and local file systems, with no retention. | [`adapters/mcp/README.md`](../adapters/mcp/README.md), [`adapters/sqlite/README.md`](../adapters/sqlite/README.md) | Phase 3 (MCP), phase 2 (SQLite) |
+| Low | Rust API conveniences: per-run controller options in `Agent`, reads and listings at a revision, a read-only tool set, listings with metadata. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options), [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision), [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing) | Phase 2 (5, 7, 9), phase 4 (3) |
+| Low | A Go script that awaits something other than its context cannot be detected. | [G7](missing-primitives.md#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context) | Phase 3 |
+
+## 4. Closed in step 8
+
+### Phase 1: contracts, deadlines and the lease plane
+
+Protocol revision 1.4 (unreleased) gained its first phase; [`protocol/VERSIONING.md`](../protocol/VERSIONING.md)
+says why it is not breaking and flags its two borderline readings. Every item has tests that fail without it, and
+all four conformance runners pass every scenario over pipes and over HTTP where it applies
+([`conformance/MATRIX.md`](../conformance/MATRIX.md)).
+
+| Item | What was closed | Where |
 |---|---|---|
-| High | Release prerequisites: the registry names `reins` taken on crates.io and PyPI. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet) |
-| High | Recovery after a crash waits for the dead owner's lease to expire (60 s by default): a forced `resume` or a heartbeat lease. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead) |
-| High | A worker or host controller cannot learn the run's tool specifications or its `verify.require`; Rust's built-ins can. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications), [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement) |
-| High | Cross-language contracts specified only by Rust code: the script journal and the verified-diff format (only Rust can apply a verified diff). | [G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies), [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff) |
-| High | A worker tool's isolation is its own claim; the runtime does not contain worker processes. | [P2](missing-primitives.md#p2-a-worker-tools-isolation-is-the-workers-own-claim) |
-| High | Principals over HTTP are not scoped to runs: a host token acts on every run of the store, a worker token receives every request of every run that names its worker. | [H3](missing-primitives.md#h3-principals-are-not-scoped-to-runs) |
-| Medium | Deadlines: a decide request does not carry its deadline, and `Policy::decide` has none. | [G4](missing-primitives.md#g4-a-decide-request-does-not-carry-its-deadline), [R4](missing-primitives.md#r4-policydecide-has-no-deadline-and-no-cancellation) |
-| Medium | Artifacts: workers cannot read or create them, in-process tools have no sink on the call. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts), [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core) |
-| Medium | Workspaces: trials cannot be discarded, finished runs are never reclaimed, revisions belong to one run. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed), [8](missing-primitives.md#8-revisions-belong-to-one-run) |
-| Medium | Hosts: what a host serves is fixed by its `hello`; capabilities are negotiated per connection, not per controller; context builders, verifiers and observers cannot be served. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello), [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller), [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker) |
-| Medium | The Go binding has no worker SDK and no script helpers for trial workspaces or structured model calls. | [`bindings/go/README.md`](../bindings/go/README.md#gaps), [H5](missing-primitives.md#h5-go-has-no-worker-sdk) |
-| Medium | Over HTTP: host-served policies are unavailable (a remote worker cannot provide one), and remote workers must announce again after a runtime restart. | [H1](missing-primitives.md#h1-host-served-policies-are-not-available-over-http), [H2](missing-primitives.md#h2-remote-workers-are-not-durable-across-a-runtime-restart) |
-| Medium | Platforms: tested on Linux only; `reins-tools` does not support Windows; workers die with the runtime (`PR_SET_PDEATHSIG`) on Linux only. | [`runtime/README.md`](../runtime/README.md#workers-sections-7-and-9), [`adapters/tools/README.md`](../adapters/tools/README.md) |
-| Medium | Live model APIs are covered by opt-in smoke tests that were not run for 0.1.0; the canonical chat request has text and tool calls only. | [`adapters/models/README.md`](../adapters/models/README.md) |
-| Low | `start` has no distinct error for "the runtime's settings forbid this configuration"; a closed lease tells `cancelled` from `deadline_exceeded` by timing. | [R1](missing-primitives.md#r1-no-error-for-the-runtimes-settings-forbid-this-configuration-at-start), [H4](missing-primitives.md#h4-a-closed-lease-tells-cancelled-from-deadline_exceeded-by-timing) |
-| Low | MCP over stdio only, without sampling, elicitation or roots; SQLite on one machine and local file systems, with no retention. | [`adapters/mcp/README.md`](../adapters/mcp/README.md), [`adapters/sqlite/README.md`](../adapters/sqlite/README.md) |
-| Low | Rust API conveniences: per-run controller options in `Agent`, reads and listings at a revision, a read-only tool set, listings with metadata. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options), [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision), [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing) |
-| Low | A Go script that awaits something other than its context cannot be detected. | [G7](missing-primitives.md#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context) |
+| G8 | The script journal is in the protocol (section 6.8), with fixtures that the script controllers of Rust, Go, Python and TypeScript all replay. | [G8](missing-primitives.md#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies-resolved-in-step-8) |
+| H7 | Free-form values have a floor of 100 levels of nesting (`state` 112), and a deeper value is refused where it enters. Borderline reading, shipped as written. | [H7](missing-primitives.md#h7-a-value-near-the-nesting-limit-can-make-a-derived-message-too-deep-resolved-in-step-8) |
+| R3 | An in-call `unknown_outcome` of a tool that is not idempotent is reconciled at once. | [R3](missing-primitives.md#r3-a-tool-cannot-report-unknown_outcome-from-invoke-partly-resolved-in-step-5-resolved-in-step-8) |
+| P5 | By design: exactly-once execution is audited from the event log alone (section 10.3), in the engine's crash matrix and in the port's exit tests. | [P5](missing-primitives.md#p5-effect-records-are-visible-only-in-the-store-by-design-documented-in-step-8) |
+| S2 | By design: a host applies `diffs`, never a diff in `output` (section 8.10). | [S2](missing-primitives.md#s2-a-controller-cannot-put-a-diff-into-its-output-by-design-documented-in-step-8) |
+| S3 | By design (R5): a worker's environment is the baseline plus its configured `env`. | [S3](missing-primitives.md#s3-a-workers-environment-is-cleared-by-design) |
+| H4 | Every stop has a reason (`StopReason`); a closed lease answers from it. | [H4](missing-primitives.md#h4-a-closed-lease-tells-cancelled-from-deadline_exceeded-by-timing-resolved-in-step-8) |
+| R4 | A policy query carries the time the engine waits and is cancelled when it stops waiting. | [R4](missing-primitives.md#r4-policydecide-has-no-deadline-and-no-cancellation-resolved-in-step-8) |
+| G4 | A decide request carries `deadline_ms` when the capability `deadline` is negotiated; the bindings end a served `decide` at it. | [G4](missing-primitives.md#g4-a-decide-request-does-not-carry-its-deadline-resolved-in-step-8) |
+| R1 | `denied` at `start` names the settings as its source, with a reason and a path. | [R1](missing-primitives.md#r1-no-error-for-the-runtimes-settings-forbid-this-configuration-at-start-resolved-in-step-8) |
+| H2 | Leases of calls that are not idempotent survive a restart of the runtime for workers that list `durable_leases`. | [H2](missing-primitives.md#h2-remote-workers-are-not-durable-across-a-runtime-restart-resolved-in-step-8) |
+| H6 | Results are bounded where their parts enter (evidence, `DiffRef.files`, the whole result), with `results.*` settings. | [H6](missing-primitives.md#h6-a-result-whose-diffs-and-evidence-fill-a-message-cannot-be-returned-resolved-in-step-8) |
+| H5 | The Go binding has a worker SDK (`worker.Serve`, `worker.ServeHTTP`). | [H5](missing-primitives.md#h5-go-has-no-worker-sdk-resolved-in-step-8) |
+| WIN-BUILD | Every crate and test target cross-compiles, links and passes clippy for Windows; POSIX-only tests are marked and checked by `tests/platform_gates.rs`; `ci/cross-check.sh`. No test runs on Windows here: Wine does not start in this container. | [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file) |
+| MACOS (recipe and `fullfsync`) | `cargo check` and clippy for macOS with header shims (type-checking only: no SDK, no linking, no tests); `Durability::Full` sets `fullfsync`. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#durability) |
+| WIN-TOOLS (portable part) | `reins-tools` applies the Windows path, program and file-system rules, tested on Linux through a test seam. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |
+| MCP-REV | The targeted MCP revision was re-checked on 2026-12-16. | [`adapters/mcp/README.md`](../adapters/mcp/README.md) |

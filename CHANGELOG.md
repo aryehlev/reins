@@ -14,9 +14,14 @@ release tests and the benchmarks. Nothing below is released. The protocol moves 
 (`min` 1, `max` 1 are unchanged); [`protocol/VERSIONING.md`](protocol/VERSIONING.md) says why 1.3 is not
 breaking.
 
-Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over four phases; the entries marked
-"1.4" below are its first phase, the specification. Revision 1.4 is unreleased, and the packages implement it
-as the later packages of each phase land. **Two readings of 1.4 are borderline** and are shipped as written:
+Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over four phases
+([`docs/roadmap.md`](docs/roadmap.md), section 4). The entries marked "1.4" below are its first phase, which is
+complete: the specification and the packages that implement it (the engine, the runtime, the Go, Python and
+TypeScript bindings, the platforms and the conformance results). Revision 1.4 is unreleased.
+**Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
+no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
+type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
+**Two readings of 1.4 are borderline** and are shipped as written:
 the nesting floor of free-form values (a runtime accepts at least 100 levels, controller `state` 112, and may
 refuse a deeper value where it enters, so a deployment where a 101 to 124-level value used to get through now
 sees it refused), and, in phase 3, the containment of process workers that declare the isolation level
@@ -47,15 +52,22 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   and `data.path`; fixture `valid/common/ErrorReply/denied-settings.json`; the `start` description of
   `openapi.yaml`.
 - **Nesting** (2.5, 4.3, section 12 rule 8): the floor of 100 levels (`state` 112), at most 16 levels added
-  by the messages of the protocol, and the refusal reason `too_deep` (borderline, see above).
+  by the messages of the protocol, and the refusal reason `too_deep` (borderline, see above). Where each refusal
+  lands: a host operation fails with `invalid_message`; a decision with `controller_failed` whose `data.cause`
+  is that error; a tool's or model's value or evidence with `validation_failed` (stage `output`); an adapter's
+  error reply whose `data` is too deep keeps the adapter's code (`tool_failed` or `model_failed`, `data.reason`
+  `too_deep`, `limit`, `path` into the error, and the error without its `data` as `cause`). The `schema` of an
+  `input` action is bounded like a free-form value, and a runtime may drop a `delta` deeper than 100 levels
+  (7.4).
 - **Reconciliation** (8.14, 10.3, 4.3): a call to a tool that is not idempotent that fails with
   `unknown_outcome` during the call is reconciled at once, and `not_applied` ends it with a retryable
   `tool_failed`; `unknown_outcome` carries `data.effect` and `data.cause`; a paragraph on auditing
   exactly-once execution from the event log.
 - **Result bounds** (5.3, 5.4, 8.4, 8.10, 8.14): evidence bounds (`evidence_limit`), `DiffRef.files`
   omitted beyond the runtime's limit, shorter `events` pages, a result and `run.completed` within one message
-  (`controller_failed` with `data.reason` `result_too_large`), and a host applies `diffs`, never a diff found
-  in `output`. One convention for limits in `data` (4.3): `limit` is a number for every code but
+  (`controller_failed` with `data.reason` `result_too_large`), and so is the failure a controller gives (a
+  `fail` action or an error reply to `decide`, its error without `data` as `data.cause`); a host applies
+  `diffs`, never a diff found in `output`. One convention for limits in `data` (4.3): `limit` is a number for every code but
   `budget_exceeded`, `bound` names the bound, `size` is the measured value.
 - `VERSIONING.md` records 1.4 (current revision) and the kind *worker*; `openapi.yaml` `info.version` is
   `1.4`.
@@ -70,6 +82,81 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - `reins-core`: `script` follows section 6.8: `ScriptErrorReason`, `action_digest`, `journal_size`,
   `ScriptContext::input_with_schema`, `ScriptController::with_journal_limit` (clamped) and
   `journal_limit`; `core/tests/script_fixtures.rs` replays `protocol/fixtures/journal`.
+- `reins-core`, stop reasons (H4): `call::StopReason` (`Cancelled`, `DeadlineExceeded`),
+  `CancelToken::cancel_because` (the first reason wins) and `CancelToken::reason` (falls back to the nearest
+  cancelled ancestor); the engine sets `DeadlineExceeded` before it gives up on a call at its deadline.
+- `reins-core`, deadlines (G4, R4): `Controller::decide_within(call, deadline_ms, cancel)` and
+  `DecideCall::to_request_within`, with `deadline_ms` the time left when the run negotiated `deadline`;
+  `Policy::decide_within(query, deadline_ms, cancel)` with the time the engine really waits and a token
+  cancelled when it stops waiting. The defaults call `decide`; the engine always calls the `_within` methods.
+- `reins-core`, nesting (H7): free-form values are checked where they enter (`start`, `signal`, `resolve`,
+  decisions and controller error replies, the `schema` of an `input` action, tool and model values, evidence
+  and error replies); `errors::too_deep`; a delta deeper than 100 levels is dropped before it becomes an event.
+- `reins-core`, reconciliation during the call (R3): a tool that is not idempotent whose `invoke` reports
+  `unknown_outcome` is reconciled at once within what is left of its deadline (`effect.reconciled`, then the
+  call completes, fails with a retryable `tool_failed`, or fails with `unknown_outcome` and `data.effect`,
+  `data.cause`); `Tool::reconcile_within(call, cancel)` (default: `reconcile`). `core/tests/crash_matrix.rs`
+  gains the case `unknown_in_call` and the audit of section 10.3 rebuilt from the events alone
+  (`effect_records_can_be_rebuilt_from_events`, P5).
+- `reins-core`, result bounds (H6): `engine::ResultLimits` (`evidence_item_bytes`, `revision_evidence_bytes`,
+  `diff_files_bytes`, `result_bytes`, with defaults and bounds, clamped), `EngineBuilder::result_limits` and
+  `Engine::result_limits`; evidence over its bound fails the call (`validation_failed`, `evidence_limit`);
+  `DiffRef.files` is left out beyond its bound; a `finish` result, and the failure a controller gives, that
+  would not fit fail the run with `result_too_large` (a failure's message is kept to 4 096 bytes in
+  `data.cause`); an `events` page holds fewer events when they would not fit, at least one.
+- `reins-runtime`, settings: `results.result_bytes`, `results.evidence_item_bytes`,
+  `results.revision_evidence_bytes`, `results.diff_files_bytes` (refused outside their bounds, naming the
+  setting); a `start` that the settings do not allow is `denied` with `data.source` `settings`, `data.reason`
+  and `data.path` (R1).
+- `reins-runtime`, deadlines: `deadline_ms` reaches a host-served controller that negotiated `deadline`, a
+  decide sent again to a restarted worker carries the time left, and a leased decide carries the time left when
+  it is leased (G4); a host-served policy query carries the engine's real wait and is cancelled when the engine
+  stops waiting (R4); a lease closes as `deadline_exceeded` or `cancelled` from the call's stop reason
+  (`DEADLINE_MARGIN` removed, H4).
+- `reins-runtime`, durable leases (H2): with a remote worker that announced `durable_leases`, the lease of a
+  call of a tool that is not idempotent is marked in the store (`x-lease/<call>`) before it is granted and
+  restored before the runtime serves again, so the worker's renewal, deltas and reply after a restart reach the
+  run. A restored lease closes when its run ends, its renewals are capped at the call's deadline, ended entries
+  are forgotten, and one closed at the reconciliation deadline answers 504 `deadline_exceeded`. Tests:
+  `runtime/tests/lease_restart.rs` (two runtime processes on SQLite), crash cases around the mark.
+- `reins-tools` (WIN-TOOLS, the part that can be tested on Linux): aliases of `.git` refused on every platform;
+  name folding detected per workspace (`name_collision`); the Windows rules for names
+  (`windows_name`), verbatim paths, program lookup (`.exe`, `.com`; batch files refused), the environment
+  baseline, directory flushes, rename retries, read-only removal, modes from the manifests (`modes.json`) and
+  links refused (`links_unsupported`), tested on Linux as pure functions or through a hidden test seam. A
+  command's children are not yet killed with it on Windows.
+- `reins-sqlite`: `Durability::Full` also sets `fullfsync` and `checkpoint_fullfsync`, so commits and
+  checkpoints flush with `F_FULLFSYNC` on macOS (MACOS); test `durability_full_sets_fullfsync`.
+- Platforms (WIN-BUILD, MACOS): `ci/cross-check.sh` builds and links every crate and test binary for
+  `x86_64-pc-windows-gnu` and runs clippy for it, type-checks `x86_64-apple-darwin` (with the shim headers in
+  `ci/macos-check/include`) and runs `go vet` with `GOOS=windows` and `GOOS=darwin`. Tests that need `python3`
+  or POSIX are ignored on Windows (87 of them), and `tests/platform_gates.rs` fails when a new one is not.
+
+#### Bindings, 1.4 phase 1
+
+- Go: the worker SDK, package `github.com/aryehlev/reins/bindings/go/worker` (H5): `Serve` (a worker on a
+  pipe, with standard output protected from handlers, a grace period and `ErrHandlersRunning`) and `ServeHTTP`
+  (a remote worker; its token from `Token`, `TokenFile`, `REINS_TOKEN_FILE` or `REINS_TOKEN`, which is removed
+  from the environment). Test workers under `worker/internal/testworkers` (`{gobin}` of the conformance
+  scenarios).
+- Go: `CapDeadline`, `DecideCall.DeadlineMS` and `DecideCall.Deadline` (a served controller's context ends at
+  the deadline); `CapDurableLeases`, announced by the remote worker, which resends a reply and retries a renewal
+  or a delta after a transport failure (50 ms doubling to 1 s) until the lease would expire; the script journal
+  of section 6.8 (`WithJournalLimit`, `JournalLimit`, `DefaultJournalLimit`, `MinJournalLimit`,
+  `MaxJournalLimit`, `ScriptErrorReason` and the reasons) and `ScriptContext.InputWith(prompt, schema)`, checked
+  by `script_fixtures_test.go`.
+- Python: `Capability.DEADLINE` (offered by default) and `DecideCall.deadline_ms`, `deadline`, `remaining()`;
+  `durable_leases` announced by `serve_http` and `connect_http(worker=)`, with the same resends; the script
+  journal of section 6.8 (`MIN_JOURNAL_LIMIT`, `MAX_JOURNAL_LIMIT`, `ScriptErrorReason`, `action_digest`,
+  `journal_size`) and `ScriptContext.input(prompt, schema)`, checked by `tests/test_script_fixtures.py`.
+- TypeScript: `Capability.Deadline` (offered by default) and `DecideCall.deadlineMs`, `deadline`;
+  `durable_leases` announced by the remote worker of `serveHTTP` and of `Client.connectHTTP`, with the same
+  resends; the script journal of section 6.8 (`MIN_JOURNAL_LIMIT`, `MAX_JOURNAL_LIMIT`, `ScriptErrorReason`, `scriptErrorReason`,
+  `actionDigest`, `journalSize`) and `ctx.input(prompt, schema)`, checked by `test/script-fixtures.test.ts`.
+- Go, Python, TypeScript: a remote worker keeps at most 64 deltas of at most 1 MiB together waiting per lease
+  while the runtime does not take them (the oldest are dropped and logged; a reply is never dropped).
+- `examples/port`: `audit_test.go` checks the audit of protocol section 10.3 on the event log alone (P5); the
+  exit tests no longer open the store.
 
 #### Conformance, 1.4 phase 1
 
@@ -77,8 +164,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `payloads-nesting`, `workers-remote-durable-lease`, `workers-go-workers` and `workers-remote-go`; a run
   that calls the crashing tool `text.crash` in `workers-tool-workers` and `workers-remote-tools`.
 - The scenario format gains `worker_packages` `go`, the placeholder `{gobin}`, the capability `deadline`, the
-  reply member `hold` and the step `release`. Results and `MATRIX.md` are regenerated when the runners have
-  caught up.
+  reply member `hold` and the step `release`. All four runners play them; the results and `MATRIX.md` are
+  regenerated: 57 scenarios, and every runner passes every one that applies to its transports (90 plays passed
+  and 24 not applicable of 114 each).
+- `workers-remote-durable-lease` uses a lease of 2 s (was 0.5 s), so a slow restart cannot outlast it; the
+  description of `controller-decide-no-deadline` no longer claims to exercise a resent request.
 
 
 #### Protocol, revision 1.3 (`protocol/`)
@@ -139,7 +229,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 - Go: `ConnectHTTP` (a `*Client` over HTTP with every host operation, event streams over server-sent events or
   long polls, typed errors), and handlers served over HTTP as a remote worker through `HTTPOptions.Worker`;
-  `ToolSpec.PathArgs`. Go still has no worker SDK.
+  `ToolSpec.PathArgs`. (Go had no worker SDK in step 7; step 8 adds the package `worker`, above.)
 - Python: `reins.aio.connect_http` and `reins.Client.connect_http`, `reins.worker.serve_http` (a remote worker
   over leases), and `path_args` of `reins.ToolSpec` and `@reins.tool`.
 - TypeScript: `Client.connectHTTP`, `serveHTTP` of `reins/worker` (a remote worker over leases), and
@@ -168,6 +258,19 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Protocol 1.4, phase 1, `reins-core`: the call of a tool that is not idempotent and that fails with
+  `unknown_outcome` is now reconciled during the call. For a tool linked into the engine that does not restrict
+  its own errors, the call used to fail with `tool_failed` and `data.cause`; now `applied` completes it,
+  `not_applied` gives a retryable `tool_failed`, and `unknown` (the default) gives `unknown_outcome` with
+  `data.effect` and `data.cause`. For a tool of a worker, a remote worker, the host or an MCP server the code is
+  still `unknown_outcome`, now after an `effect.reconciled` event (`protocol/VERSIONING.md` says why this is not
+  breaking).
+- `reins-runtime`: the fixed 15 MiB bound on a `finish` output is replaced by the engine's
+  `results.result_bytes` (16 MiB less 64 KiB by default), measured on the run's result, and failures are
+  bounded too; the run fails with `controller_failed`, `data.reason` `result_too_large`, `limit`, `bound` and
+  `size` (before: `data.cause` `internal` and no reason).
+- Go, Python, TypeScript: the capabilities offered by default include `deadline`, and a remote worker
+  announces `durable_leases`.
 - Protocol 1.4, phase 1: the invalid fixture `invalid/controller/DecideRequest/extra-member.json`, whose extra
   member was `deadline_ms`, is replaced by `unknown-member.json` (`priority`), as `VERSIONING.md` section 4
   requires when a new capability gives meaning to exactly what made a fixture invalid. The descriptions of
@@ -223,6 +326,22 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
+- Go, Python, TypeScript: a remote worker counted a lease's time from when it had read and checked the lease
+  answer, not from the answer itself, so a large request (1 MB under `go test -race`) could make every renewal
+  come after the lease had expired, and the request was leased again for ever. The time now counts from the
+  answer's head. Tests: Go `TestHTTPLeaseTimeCountsFromItsAnswer`, Python
+  `test_a_lease_counts_its_time_from_its_answer`, TypeScript "a lease counts its time from its answer"; the
+  conformance scenario `payloads-large-output` over HTTP now passes under `go test -race`.
+- Go, Python, TypeScript: the deltas a remote worker could not post yet were kept without a bound; Go dropped a
+  delta whose post failed, where Python and TypeScript retried it. Tests: Go
+  `TestLeaseRouteBoundsWaitingDeltas`, `TestHTTPLeaseDeltaBacklogIsBounded`,
+  `TestHTTPLeaseDeltasSurviveTransportFailures`; Python
+  `test_a_lease_keeps_a_bounded_backlog_of_deltas_while_the_runtime_does_not_take_them`; TypeScript "a lease
+  keeps a bounded backlog of deltas while the runtime does not take them".
+- Conformance runners (Python, TypeScript): a raw send that the runtime had stopped reading (EPIPE after a
+  connection fault) failed `malformed-connection-faults` about once in six runs. Tests:
+  `test_a_send_the_runtime_stopped_reading_is_not_a_failure`, "a send the runtime stopped reading is not a
+  failure".
 - A leased `invoke` carried `<run>/<call>` instead of the call ID of the run's events, so a remote tool could
   not match a call to its events (runtime defect D1, finding F6). Tests:
   `runtime/tests/remote_workers.rs::a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_runs_apart`,
@@ -396,8 +515,11 @@ version 1 (`min` 1, `max` 1), at revision 1.2.
   JSON Lines over standard input and output. (Step 7 work under Unreleased addresses this; the release
   procedure reconciles this entry with it.)
 - The Go binding has no worker SDK and no script helpers for trial workspaces or structured model calls.
+  (Step 8 work under Unreleased adds the worker SDK; the script helpers are planned for phase 4.)
 - Tested on Linux only. `reins-tools` does not support Windows; workers are tied to the runtime's lifetime
-  (`PR_SET_PDEATHSIG`) on Linux only; macOS and Windows are not tested.
+  (`PR_SET_PDEATHSIG`) on Linux only; macOS and Windows are not tested. (Step 8 work under Unreleased gives
+  `reins-tools` its Windows rules, tested on Linux, and builds and links every crate for Windows and
+  type-checks macOS; no test has been run on either yet.)
 - The live smoke tests against model APIs are opt-in and were not run for this version; every other test is
   offline and deterministic.
 - The gaps in the public API that are still open are listed in

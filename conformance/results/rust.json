@@ -53,13 +53,13 @@
       "transport": "pipes"
     },
     {
-      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "digest": "3beca9f617a747c872d655fcfc0e07330207f61a0fce1148add7b10e3ad2297f",
       "name": "controller-decide-no-deadline",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "digest": "3beca9f617a747c872d655fcfc0e07330207f61a0fce1148add7b10e3ad2297f",
       "name": "controller-decide-no-deadline",
       "outcome": "passed",
       "transport": "pipes"
@@ -656,30 +656,28 @@
       "transport": "http"
     },
     {
-      "detail": "{gobin}: go build of the Go test workers failed (exit status: 1): pattern ./worker/internal/testworkers/...: lstat ./worker/internal/testworkers/: no such file or directory",
       "digest": "d492dc4bfc6e1ca64a474e089be6db3b36090a382400721a452244466fb8f638",
       "name": "workers-go-workers",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
       "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
-      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
       "name": "workers-remote-durable-lease",
       "outcome": "not_applicable",
       "transport": "pipes"
     },
     {
-      "detail": "{gobin}: go build of the Go test workers failed (exit status: 1): pattern ./worker/internal/testworkers/...: lstat ./worker/internal/testworkers/: no such file or directory",
       "digest": "8292a739d4d44a2a514d793aac37776d476e3c8ac949b982a256a7b246101fae",
       "name": "workers-remote-go",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
@@ -690,10 +688,9 @@
       "transport": "pipes"
     },
     {
-      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
       "digest": "351a232adf1a4cae61eef8dfc5ff2a396274d6be4d9b9eaa19c0bc2dbfe047f8",
       "name": "workers-remote-tools",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
@@ -704,17 +701,15 @@
       "transport": "pipes"
     },
     {
-      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
       "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
-      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
       "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     }
   ],

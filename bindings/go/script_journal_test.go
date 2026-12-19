@@ -535,6 +535,17 @@ func TestScriptJournalsAreSharedWithRust(t *testing.T) {
 		}
 	}
 
+	// With several stray state members, each language names the same one (the first in code
+	// point order), whatever order Go's map iteration takes.
+	stray := probe(`{"journal":[],"zeta":1,"é":2,"alpha":3,"mu":4,"Zed":5}`, `{"type":"start"}`)
+	strayFromRust := rust.decide(t, "probe", stray)
+	for i := 0; i < 32; i++ {
+		fromGo := goDecide(t, "probe", stray)
+		if !sameDecision(strayFromRust, fromGo) || strayFromRust.Error == nil || fromGo.Error.Message != strayFromRust.Error.Message {
+			t.Fatalf("several stray members: the languages disagree\nRust: %s\nGo:   %s", strayFromRust, fromGo)
+		}
+	}
+
 	// The journal bound is measured identically (the RFC 8785 length): a model output that puts
 	// the state just over 1 MiB fails both with the same data.size, and one just under passes
 	// both.

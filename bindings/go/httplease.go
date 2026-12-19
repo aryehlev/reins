@@ -246,29 +246,33 @@ func (l *leaser) leaseOne() (bool, error) {
 		}
 		return false, nil
 	}
-	body, err := l.h.result("POST "+request.path, schema.Def("adapter.schema.json", "Lease"), answer)
+	lease, err := l.h.resultMessage("POST "+request.path, schema.Def("adapter.schema.json", "Lease"), answer)
 	if err != nil {
 		l.h.logf("reins: %v", err)
 		return false, err
 	}
-	var lease struct {
-		Lease       string          `json:"lease"`
-		ExpiresInMS int64           `json:"expires_in_ms"`
-		Request     json.RawMessage `json:"request"`
-	}
-	if err := json.Unmarshal(body, &lease); err != nil {
+	// The lease's time counts from its answer (section 11.6), and a request can be large: its
+	// members are taken from the answer parsed once, and the lease is held and renewed before
+	// anything else reads the request, so that reading it never delays the first renewal past
+	// half of the lease (see renew).
+	leaseID, _ := lease["lease"].(string)
+	expires, _ := lease["expires_in_ms"].(json.Number)
+	expiresMS, err := expires.Int64()
+	if err != nil {
 		return false, invalid(err)
 	}
-	message, parseErr := jsonx.ParseMessage(lease.Request)
+	expiresIn := time.Duration(expiresMS) * time.Millisecond
+	message, _ := lease["request"].(map[string]any)
 	id, _ := message["id"].(string)
 	run, _ := message["run"].(string)
-	if parseErr == nil && id == "" {
+	var parseErr error
+	if id == "" {
 		parseErr = fmt.Errorf("the leased request has no id")
 	}
 	ctx, cancel := context.WithCancel(l.ctx)
 	held := &heldLease{
-		l: l, lease: lease.Lease, request: id, key: requestKey{run, id}, ctx: ctx, cancel: cancel,
-		wake: make(chan struct{}, 1), expires: time.Now().Add(time.Duration(lease.ExpiresInMS) * time.Millisecond),
+		l: l, lease: leaseID, request: id, key: requestKey{run, id}, ctx: ctx, cancel: cancel,
+		wake: make(chan struct{}, 1), expires: answer.received.Add(expiresIn),
 	}
 	l.mu.Lock()
 	previous := l.requests[held.key]
@@ -282,7 +286,14 @@ func (l *leaser) leaseOne() (bool, error) {
 	}
 	l.posts.Add(2)
 	go held.post()
-	go held.renew(time.Duration(lease.ExpiresInMS) * time.Millisecond)
+	go held.renew(expiresIn, answer.received)
+	// The handlers decode the request as the runtime sent it.
+	var raw struct {
+		Request json.RawMessage `json:"request"`
+	}
+	if parseErr == nil {
+		parseErr = json.Unmarshal(answer.body, &raw)
+	}
 	if parseErr != nil {
 		// The lease carries a request this client cannot read: it is answered with the error.
 		line, err := encodeLine(errorReplyMessage{V: ProtocolVersion, ID: held.lease, Error: invalid(parseErr)})
@@ -295,7 +306,7 @@ func (l *leaser) leaseOne() (bool, error) {
 	op, _ := opValue.(string)
 	// Handled under the lease ID, so that two runs' requests with the same id stay apart; the
 	// handlers see the request's own id.
-	l.served.request(message, lease.Request, held.lease, op, hasOp)
+	l.served.request(message, raw.Request, held.lease, op, hasOp)
 	return true, nil
 }
 
@@ -549,13 +560,16 @@ func renewWait(expiresIn time.Duration) time.Duration {
 	return max(expiresIn/2, minRenewWait)
 }
 
-// renew renews the lease when half of its time is left, until the lease is over. A renewal
-// that fails because the request was closed stops the handler; one that has no answer by the
-// time the lease expires (or within minRenewTimeout) is a transport failure.
-func (held *heldLease) renew(expiresIn time.Duration) {
+// renew renews the lease when half of its time is left, until the lease is over. Its time
+// counts from the answer that granted it (received) or renewed it last: the first renewal is
+// due half a lease after the lease's answer arrived, and at once if reading a large request
+// took longer than that. A renewal that fails because the request was closed stops the
+// handler; one that has no answer by the time the lease expires (or within minRenewTimeout)
+// is a transport failure.
+func (held *heldLease) renew(expiresIn time.Duration, received time.Time) {
 	l := held.l
 	defer l.posts.Done()
-	wait := renewWait(expiresIn)
+	wait := max(renewWait(expiresIn)-time.Since(received), 0)
 	var retry retryDelay
 	for {
 		if sleepCtx(held.ctx, wait) != nil {
@@ -577,7 +591,7 @@ func (held *heldLease) renew(expiresIn time.Duration) {
 				if json.Unmarshal(body, &renewal) == nil && renewal.ExpiresInMS > 0 {
 					expiresIn = time.Duration(renewal.ExpiresInMS) * time.Millisecond
 					held.mu.Lock()
-					held.expires = time.Now().Add(expiresIn)
+					held.expires = answer.received.Add(expiresIn)
 					held.mu.Unlock()
 					wait = renewWait(expiresIn)
 					retry = retryDelay{}

@@ -414,9 +414,7 @@ fn ending(actions: Vec<Value>, last: Result<Value, ErrorObject>) -> FnController
         state.insert("done".into(), json!(done + 1));
         match actions.get(done) {
             Some(next) => Ok(Decision::new(state, action(next.clone()))),
-            None => last
-                .clone()
-                .map(|next| Decision::new(state, action(next))),
+            None => last.clone().map(|next| Decision::new(state, action(next))),
         }
     };
     FnController::new(decide)
@@ -446,7 +444,8 @@ async fn ended_with(
 /// holds at least one event when one is available).
 fn every_event_fits_a_page(events: &[Value], limits: &ResultLimits) {
     for event in events {
-        let page = json!({"v": 1, "id": "h_1", "result": {"events": [event], "next": 1, "done": true}});
+        let page =
+            json!({"v": 1, "id": "h_1", "result": {"events": [event], "next": 1, "done": true}});
         assert!(
             size(&page) <= limits.result_bytes,
             "a {} event takes {} bytes",
@@ -478,7 +477,10 @@ async fn a_failure_that_would_not_fit_fails_the_run_with_result_too_large() {
     assert_eq!(result.status, RunStatus::Failed);
     let error = result.error.as_ref().unwrap();
     assert_eq!(error.code.as_str(), "x_blocked", "{error:?}");
-    assert_eq!(error.data_member("blob").unwrap().as_str().unwrap().len(), 1_000);
+    assert_eq!(
+        error.data_member("blob").unwrap().as_str().unwrap().len(),
+        1_000
+    );
 
     // 1.5 MiB of error data and 600 kB of evidence do not fit in 2 MiB.
     let cases = [
@@ -510,7 +512,10 @@ async fn a_failure_that_would_not_fit_fails_the_run_with_result_too_large() {
         assert!(cause.message.len() <= 4_096, "{name}");
         if name == "fail-too-large" {
             assert_eq!(cause.code.as_str(), "x_blocked");
-            assert_eq!((cause.message.as_str(), cause.retryable), ("blocked", Some(true)));
+            assert_eq!(
+                (cause.message.as_str(), cause.retryable),
+                ("blocked", Some(true))
+            );
         } else {
             assert_eq!(cause.code, ErrorCode::Internal);
         }

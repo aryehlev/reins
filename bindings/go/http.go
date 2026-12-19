@@ -270,6 +270,10 @@ type httpAnswer struct {
 	status int
 	header http.Header
 	body   []byte
+	// received is when the status line and the headers arrived. A lease's expires_in_ms counts
+	// from the response (section 11.6), so its time runs from then, not from when its body has
+	// been read and checked.
+	received time.Time
 }
 
 // statusOf is the HTTP status of an error code (section 11.1).
@@ -443,12 +447,13 @@ func (h *httpConn) sendOnce(ctx context.Context, request httpRequest) (httpAnswe
 	if err != nil {
 		return httpAnswer{}, h.requestFailure(ctx, what, err)
 	}
+	received := time.Now()
 	defer response.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(response.Body, jsonx.MaxLine+1))
 	if err != nil {
 		return httpAnswer{}, h.requestFailure(ctx, what, err)
 	}
-	answer := httpAnswer{status: response.StatusCode, header: response.Header, body: body}
+	answer := httpAnswer{status: response.StatusCode, header: response.Header, body: body, received: received}
 	if len(body) > jsonx.MaxLine {
 		return answer, transportError(what, "the answer is longer than %d bytes", jsonx.MaxLine)
 	}
@@ -586,6 +591,14 @@ func jsonType(contentType string) bool {
 // the reply definition of the operation (the result in a reply envelope, as on a pipe), anything
 // else against its own definition ("adapter.schema.json#/$defs/Lease", ...).
 func (h *httpConn) result(what, definition string, answer httpAnswer) (json.RawMessage, error) {
+	if _, err := h.resultMessage(what, definition, answer); err != nil {
+		return nil, err
+	}
+	return answer.body, nil
+}
+
+// resultMessage checks a 200 answer as result does, and returns it parsed.
+func (h *httpConn) resultMessage(what, definition string, answer httpAnswer) (map[string]any, error) {
 	if !jsonType(answer.header.Get("Content-Type")) {
 		return nil, transportError(what, "a 200 answer of type %q", answer.header.Get("Content-Type"))
 	}
@@ -601,7 +614,7 @@ func (h *httpConn) result(what, definition string, answer httpAnswer) (json.RawM
 	if err := h.validator.Validate(definition, value); err != nil {
 		return nil, invalid(fmt.Errorf("the answer to %s does not validate: %w", what, err))
 	}
-	return answer.body, nil
+	return result, nil
 }
 
 // do maps a host operation onto its HTTP request (section 11.4) and decodes its result into out.

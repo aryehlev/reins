@@ -310,10 +310,10 @@ real processes at chosen points. See [Gaps](#gaps).
 | protocol | Shared argument digests: `protocol/tests/fixtures.rs` with `core/tests/digests.rs::args_hash_matches_the_hashed_fixtures`, `bindings/go/internal/jsonx/jsonx_test.go::TestArgsHashOfTheHashedFixtures`, `bindings/python/tests/test_json.py::test_args_hash_of_the_hashed_fixtures`, `bindings/typescript/test/json.test.ts::"every *-hashed.json fixture"` | — |
 | mcp | `adapters/mcp/tests/client.rs::a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered`: a Python MCP server under the Rust client | pipes |
 | runtime | `runtime/tests/workers.rs::the_example_controller_workers_drive_runs_in_every_language`, `runtime/tests/remote_workers.rs::a_run_mixes_a_process_worker_of_a_pipe_host_and_a_remote_worker` | pipes, http |
-| go | `bindings/go/mixed_test.go::TestAGoHostControllerUsesAPythonToolWorker`, `bindings/go/script_journal_test.go::TestScriptJournalsAreSharedWithRust` | pipes |
+| go | `bindings/go/mixed_test.go::TestAGoHostControllerUsesAPythonToolWorker`, `bindings/go/script_journal_test.go::TestScriptJournalsAreSharedWithRust`, `bindings/go/worker/runtime_test.go::TestGoToolWorkerServesARun`, `::TestGoControllerWorkerDrivesARun`, `::TestGoRemoteWorkerOverHTTP` (Go workers under the Rust runtime, step 8) | pipes, http |
 | python | `bindings/python/tests/test_mixed.py::test_a_python_controller_worker_uses_a_typescript_tool_worker_and_the_builtin_tools`, `bindings/python/tests/test_script_journal.py::test_the_typescript_script_runner_takes_part` | pipes |
 | typescript | `bindings/typescript/test/mixed.test.ts::"a TypeScript controller worker uses a Python tool worker and the built-in tools"`, `bindings/typescript/test/journal.test.ts::"the Python script runner takes part"` | pipes |
-| conformance | `workers-controller-worker`, `workers-tool-workers` (pipes, http), `workers-remote-tools` (http): Python and TypeScript workers under every runner | pipes, http |
+| conformance | `workers-controller-worker`, `workers-tool-workers` (pipes, http), `workers-remote-tools` (http): Python and TypeScript workers under every runner; `workers-go-workers` (pipes), `workers-remote-go` (http): Go workers under every runner (step 8) | pipes, http |
 | port | `examples/port/exit_test.go::TestResumeInAnotherProcess`: a Go host, a Python parity worker and the Rust runtime | pipes |
 | raw | `examples/raw/test_raw.py::test_stdio_run_with_ruby_workers`, `::test_http_run_with_remote_ruby_workers_and_host_sh`: Ruby workers and a shell host, with no binding | pipes, http |
 | core, models, tools, sqlite, coding | n/a: single-language libraries; their interoperation is the runtime's | |
@@ -380,8 +380,16 @@ real processes at chosen points. See [Gaps](#gaps).
 
 These are the limits of the coverage above, and the reasons for them.
 
-1. **Platforms.** Everything ran on Linux (x86_64) only. macOS and Windows are not tested. These Linux
-   specifics apply:
+1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. What step 8,
+   phase 1 verifies instead:
+
+   | Platform | Verified | Not verified |
+   |---|---|---|
+   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it; `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that the 87 tests that need `python3` or POSIX are ignored on Windows. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. A command's children are not killed with it on Windows (no job objects yet). |
+   | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). | Linking and running: there is no macOS SDK, so nothing is linked or run. |
+
+   Running `cargo test --workspace` on a Windows machine and on a Mac is a release step
+   ([`releasing.md`](releasing.md), section 3). These Linux specifics also apply:
    * `PR_SET_PDEATHSIG` cleans up workers on Linux only;
    * the runtime's no-terminal test reads `/proc` and uses `setsid(1)`, so it is Linux-only;
    * the Go headless test needs `Setsid` (Linux and macOS).
@@ -416,12 +424,16 @@ These are the limits of the coverage above, and the reasons for them.
    * `coding/tests/live.rs::a_live_model_fixes_the_failing_test`.
 
    They need API keys and network access.
-6. **Go workers.** The Go binding has no worker SDK, so Go takes part in mixed-language runs as a host only:
-   * `bindings/go/mixed_test.go`;
-   * `examples/port`;
-   * the conformance `workers-*` rows.
+6. **Go workers.** Until step 8 the Go binding had no worker SDK, and Go took part in mixed-language runs as a
+   host only (`bindings/go/mixed_test.go`, `examples/port`). Since phase 1 of step 8 Go is a worker language
+   too (the package `worker`):
+   * `bindings/go/worker/runtime_test.go::TestGoToolWorkerServesARun`, `::TestGoControllerWorkerDrivesARun`
+     and `::TestGoRemoteWorkerOverHTTP`, against the real runtime;
+   * the conformance scenarios `workers-go-workers` (a Go controller worker with Go and TypeScript tool workers,
+     pipes) and `workers-remote-go` (a Go remote worker, http), played by every runner; in
+     `workers-remote-durable-lease` the Go runner's remote worker is the Go binding's.
 
-   Python and TypeScript are the worker languages, as are Ruby in `examples/raw` and Python in the port.
+   Ruby in `examples/raw` and Python in the port remain the other worker languages of the examples.
 
 ## The exit test of weeks 9–12
 

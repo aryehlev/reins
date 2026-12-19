@@ -118,10 +118,13 @@ def _encode_body(value: Any) -> bytes:
 
 
 class _Answer:
-    def __init__(self, status: int, headers: dict[str, str], body: bytes):
+    def __init__(self, status: int, headers: dict[str, str], body: bytes, received: float):
         self.status = status
         self.headers = headers
         self.body = body
+        #: When the status line and the headers arrived (time.monotonic()). A lease's expires_in_ms counts from the
+        #: response (section 11.6), so its time runs from then, not from when its body has been read and checked.
+        self.received = received
 
     def retry_after(self) -> float | None:
         return _retry_after(self.headers)
@@ -357,6 +360,7 @@ class Endpoint:
 
         async def exchange() -> _Answer:
             status, headers, reader, writer = await self._open(method, path, query, body, "application/json", None)
+            received = time.monotonic()
             try:
                 data = bytearray()
                 while True:
@@ -366,7 +370,7 @@ class Endpoint:
                     data += part
                     if len(data) > MAX_BODY:
                         raise TransportError(f"{what}: the answer is longer than {MAX_BODY} bytes")
-                return _Answer(status, headers, bytes(data))
+                return _Answer(status, headers, bytes(data), received)
             finally:
                 self._done(writer)
 
@@ -461,6 +465,7 @@ class Endpoint:
             status, headers, body, writer = await asyncio.wait_for(
                 self._open("GET", path, query, None, "text/event-stream", extra), self.request_timeout
             )
+            received = time.monotonic()
         except (asyncio.TimeoutError, TimeoutError):
             raise TransportError(f"{what}: no answer within {self.request_timeout:.0f}s") from None
         except (OSError, ConnectionError, ValueError, asyncio.IncompleteReadError) as exc:
@@ -480,7 +485,7 @@ class Endpoint:
             raise TransportError(f"{what}: {exc or type(exc).__name__}") from None
         finally:
             self._done(writer)
-        answer = _Answer(status, headers, bytes(data))
+        answer = _Answer(status, headers, bytes(data), received)
         self.classify(what, answer)
         raise TransportError(f"{what}: HTTP {status} of type {headers.get('content-type')!r} is not an event stream")
 
@@ -892,11 +897,12 @@ class _Held:
     request IDs are not (call IDs are unique within a run only); what is posted to the lease carries the
     request's own id."""
 
-    def __init__(self, lease: str, request: str, run: str, expires_in: float):
+    def __init__(self, lease: str, request: str, run: str, expires_in: float, received: float):
         self.lease = lease
         self.request = request
         self.run = run
-        self.expires = time.monotonic() + expires_in
+        #: The lease's time counts from its answer (received), not from when the answer had been read and checked.
+        self.expires = received + expires_in
         #: What waits to be posted, in the order the handler wrote it: (line, whether it is a delta). Deltas only,
         #: and the reply last; bounded by _WAITING_DELTAS and _WAITING_DELTA_BYTES (see Leaser.route).
         self.queue: collections.deque[tuple[bytes, bool]] = collections.deque()
@@ -989,7 +995,7 @@ class Leaser:
             return False
         lease = self.endpoint.result(f"POST {self.path}/lease", answer, ("adapter.schema.json", "Lease"), False)
         request = lease["request"]
-        held = _Held(lease["lease"], request["id"], request.get("run", ""), lease["expires_in_ms"] / 1000)
+        held = _Held(lease["lease"], request["id"], request.get("run", ""), lease["expires_in_ms"] / 1000, answer.received)
         previous = self._requests.get((held.run, held.request))
         self._held[held.lease] = held
         self._requests[(held.run, held.request)] = held
@@ -998,7 +1004,7 @@ class Leaser:
             self._end(previous, answered=False)
         loop = asyncio.get_running_loop()
         held.tasks.append(loop.create_task(self._post(held)))
-        held.tasks.append(loop.create_task(self._renew(held, lease["expires_in_ms"] / 1000)))
+        held.tasks.append(loop.create_task(self._renew(held, lease["expires_in_ms"] / 1000, answer.received)))
         self.served.serve_request(request, held.lease)
         return True
 
@@ -1098,13 +1104,17 @@ class Leaser:
                 held.dropping = False
                 break
 
-    async def _renew(self, held: _Held, expires_in: float) -> None:
+    async def _renew(self, held: _Held, expires_in: float, received: float) -> None:
         """Renew the lease when half of its time is left, but at most every :data:`_MIN_RENEW_WAIT` seconds;
         a renewal that has no answer once the lease expired (or within :data:`_MIN_RENEW_TIMEOUT`) is a
         transport failure. After a transport failure the handler keeps working and the renewal is sent again,
         after a pause that grows from :data:`_RESEND_FIRST` to :data:`_RESEND_MOST`, until the lease would have
-        expired by its last renewal (``durable_leases``): a runtime that restarted has restored it."""
-        wait = max(expires_in / 2, _MIN_RENEW_WAIT)
+        expired by its last renewal (``durable_leases``): a runtime that restarted has restored it.
+
+        The lease's time counts from the answer that granted it (``received``) or renewed it last: the first
+        renewal is due half a lease after the lease's answer arrived, and at once if reading a large request took
+        longer than that."""
+        wait = max(max(expires_in / 2, _MIN_RENEW_WAIT) - (time.monotonic() - received), 0.0)
         pause = _RESEND_FIRST
         path = f"{self.path}/leases/{segment(held.lease)}/renew"
         while True:
@@ -1114,7 +1124,7 @@ class Leaser:
                 answer = await self.endpoint.send("POST", path, body={}, timeout=bound)
                 renewal = self.endpoint.result(f"POST {path}", answer, ("adapter.schema.json", "LeaseRenewal"), False)
                 expires_in = renewal["expires_in_ms"] / 1000
-                held.expires = time.monotonic() + expires_in
+                held.expires = answer.received + expires_in
                 wait = max(expires_in / 2, _MIN_RENEW_WAIT)
                 pause = _RESEND_FIRST
                 continue

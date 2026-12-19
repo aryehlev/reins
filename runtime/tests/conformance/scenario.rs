@@ -284,6 +284,8 @@ enum FakeState {
 struct Raw {
     child: Child,
     stdin: Option<ChildStdin>,
+    /// Set once a write found the runtime no longer reading (see the step `send`).
+    input_broken: bool,
     lines: mpsc::Receiver<RawItem>,
     buffer: VecDeque<Value>,
     eof: bool,
@@ -1032,6 +1034,7 @@ impl Runner {
         Ok(Raw {
             child,
             stdin,
+            input_broken: false,
             lines,
             buffer: VecDeque::new(),
             eof: false,
@@ -1058,11 +1061,20 @@ impl Runner {
                 if step.get("newline") != Some(&Value::Bool(false)) {
                     bytes.push(b'\n');
                 }
+                if raw.input_broken {
+                    return Ok(None);
+                }
                 let stdin = raw.stdin.as_mut().ok_or("the runtime's input is closed")?;
-                stdin
-                    .write_all(&bytes)
-                    .and_then(|()| stdin.flush())
-                    .map_err(|error| format!("writing to the runtime: {error}"))?;
+                match stdin.write_all(&bytes).and_then(|()| stdin.flush()) {
+                    Ok(()) => {}
+                    // The runtime stopped reading, as it does after a connection fault
+                    // (conformance/README.md: "the runtime stops reading and exits 0"), before it
+                    // read all of this (a line of 16 MiB and one byte, say). What it did not read
+                    // is dropped; the next step (closed, receive) says whether that was right. The
+                    // other runners do the same.
+                    Err(error) if input_gone(&error) => raw.input_broken = true,
+                    Err(error) => return Err(format!("writing to the runtime: {error}")),
+                }
                 Ok(None)
             }
             "close_input" => {
@@ -1161,6 +1173,14 @@ impl Runner {
             None => Ok(()),
         }
     }
+}
+
+/// Whether a write to the runtime failed because the runtime no longer reads its input.
+fn input_gone(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 impl Raw {
@@ -1507,6 +1527,26 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    /// A write to a runtime that has exited without reading its input is taken as the input gone,
+    /// not as a failed step; an unrelated error is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_nobody_reads_is_the_input_gone() {
+        use std::io::Write;
+        let mut child = std::process::Command::new("true")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        child.wait().unwrap();
+        let error = stdin
+            .write_all(&vec![b'x'; 1 << 20])
+            .and_then(|()| stdin.flush())
+            .expect_err("nobody reads the pipe");
+        assert!(super::input_gone(&error), "{error:?}");
+        assert!(!super::input_gone(&std::io::Error::other("disk full")));
+    }
+
     /// `{gobin}`: every main package of the pattern is built into the one directory, named after
     /// its own directory (without a Go toolchain on `PATH` there is nothing to check).
     #[test]

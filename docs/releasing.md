@@ -28,8 +28,10 @@ classifier `Private :: Do Not Upload`, which PyPI refuses, and the Go modules of
 `bindings/python/tests/gojournal` and `bindings/typescript/test/gojournal` are never tagged), and the protocol's
 fixtures and tools, which live in the repository.
 
-Every package is at **0.1.0** and speaks protocol version 1 at revision 1.3 (the HTTP binding, remote workers
-and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions are verified with the lock file of
+Every package is at **0.1.0** and speaks protocol version 1. The specification is at revision 1.4, which is
+unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phase 1 is
+written and implemented by every package, phases 2 to 4 are not done yet. The last completed revision is 1.3
+(the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions are verified with the lock file of
 the repository (section 6): 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for `reins-models`, `reins-tools`,
 `reins-coding` and the facade with its default features; 1.89 for `reins-sqlite`, `reins-runtime` and the
 facade's feature `sqlite`.
@@ -125,6 +127,23 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    cargo +1.89.0 check --locked --workspace --all-features
    rm -rf /tmp/reins-msrv; unset CARGO_TARGET_DIR
    ```
+
+   Platforms. The release machine runs Linux, so Windows and macOS are cross-checked there (needs the Rust
+   targets `x86_64-pc-windows-gnu` and `x86_64-apple-darwin`, mingw-w64, clang, llvm-ar and Go; see the header
+   of the script):
+
+   ```sh
+   CARGO_TARGET_DIR=/tmp/reins-cross ci/cross-check.sh
+   rm -rf /tmp/reins-cross
+   cargo test -p reins --test platform_gates
+   ```
+
+   `ci/cross-check.sh` builds and links every crate and test binary for Windows and runs clippy for it,
+   type-checks macOS (`cargo check` and clippy; there is no macOS SDK, so nothing is linked) and runs `go vet`
+   with `GOOS=windows` and `GOOS=darwin`. It runs no test: Wine does not start on the release machine. Before a
+   release, run `cargo test --workspace` on a Windows machine (the tests that need `python3` or POSIX are
+   ignored there; `platform_gates` checks that each one is marked) and on a Mac. Until that has been done, the
+   release notes say that Windows and macOS are built (Windows) or type-checked (macOS) but not tested.
 
 4. **Go** (Go 1.24 or later; the tests build `reins-runtime` themselves):
 

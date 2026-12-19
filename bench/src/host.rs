@@ -190,7 +190,8 @@ impl Host {
             .map_err(|error| format!("{op} failed: {error}").into())
     }
 
-    /// `hello` with every capability of version 1 and what this host serves.
+    /// `hello` with the capabilities the bench's controllers use and what this host serves (not
+    /// `deadline`: they ignore `deadline_ms`).
     pub async fn hello(&self, provides: Value) -> BenchResult<Value> {
         let mut params = json!({
             "protocol": {"min": 1, "max": 1},

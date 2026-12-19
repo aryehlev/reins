@@ -746,7 +746,7 @@ mod tests {
     #[test]
     fn a_failure_is_measured_with_its_result_and_replaced_by_a_brief_one() {
         let limits = ResultLimits::default().with_result_bytes(0).clamped();
-        let event = json!({"type": "run.failed", "error": {"code": "x", "message": "m"}});
+        let event = json!({"type": "run.failed", "error": {"code": "x_big", "message": "m"}});
         // The result of a failed run holds the evidence of its partial result too: the larger of
         // the two is measured.
         let result = FinalResult {

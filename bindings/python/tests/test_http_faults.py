@@ -681,3 +681,71 @@ def test_a_lease_keeps_a_bounded_backlog_of_deltas_while_the_runtime_does_not_ta
             await server.wait_open(0)
 
     run(main(), timeout=60)
+
+
+def test_a_lease_counts_its_time_from_its_answer() -> None:
+    """A lease's expires_in_ms counts from the response (protocol section 11.6), so the first renewal is due half a
+    lease after the head of the lease's answer arrived, however long the rest of the answer takes to arrive and be
+    read. Here the body of a 2 s lease arrives 1.5 s after its head, as a large request does on a slow link or a
+    loaded machine: the renewal still comes before the lease expires, and the handler, which takes as long again,
+    keeps its lease and replies. Counted from when the answer had been read, the renewal would come 2.5 s into the
+    lease, after it expired."""
+    lease_s, slow = 2.0, 1.5
+    expired = answer(410, '{"error":{"code":"lease_expired","message":"the lease expired","data":{"reason":"expired","lease":"l-slow"}}}')
+    state: dict[str, Any] = {"leased": False, "granted": 0.0, "renewals": [], "late": []}
+
+    @reins.tool("steady", input_schema={"type": "object"})
+    async def steady(call: reins.ToolCall, progress: Any) -> Any:
+        await asyncio.sleep(slow)
+        return "kept"
+
+    async def handle(request: dict[str, Any], conn: Conn) -> None:
+        path = request["target"]
+        if path.endswith("/hello"):
+            await conn.write(answer(200, '{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail","durable_leases"]}'))
+        elif path.endswith("/lease"):
+            if state["leased"]:
+                await asyncio.sleep(0.05)
+                await conn.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                return
+            state["leased"], state["granted"] = True, time.monotonic()
+            whole = answer(200, json.dumps({"lease": "l-slow", "expires_in_ms": int(lease_s * 1000), "request": invoke("c1", "steady", {})}))
+            head = whole.index(b"\r\n\r\n") + 4
+            await conn.write(whole[: head + 10])
+            await asyncio.sleep(slow)
+            await conn.write(whole[head + 10:])
+        elif path.endswith("/renew"):
+            since = time.monotonic() - state["granted"]
+            state["renewals"].append(since)
+            if since >= lease_s:
+                state["late"].append("renewal")
+                await conn.write(expired)
+                return
+            state["granted"] = time.monotonic()
+            await conn.write(answer(200, json.dumps({"expires_in_ms": int(lease_s * 1000)})))
+        elif path.endswith("/reply"):
+            if time.monotonic() - state["granted"] >= lease_s:
+                state["late"].append("reply")
+                await conn.write(expired)
+                return
+            state["reply"] = json.loads(request["body"])
+            await conn.write(answer(200, "{}"))
+        else:
+            await conn.write(answer(200, "{}"))
+
+    async def main() -> None:
+        async with RawServer(handle) as server:
+            client = await aio.connect_http(server.url, new_token(), worker="w", tools=[steady], leases=1,
+                                           shutdown_timeout=0.5, logger=lambda text: None)
+            try:
+                async with asyncio.timeout(20):
+                    while "reply" not in state and not state["late"]:
+                        await asyncio.sleep(0.01)
+                assert not state["late"], (f"the {state['late'][0]} came after the lease expired; the renewals came "
+                                           f"{state['renewals']} s after the grant or the renewal before")
+                assert state["reply"] == {"v": 1, "id": "c1", "value": "kept"}, state["reply"]
+            finally:
+                await client.close()
+            await server.wait_open(0)
+
+    run(main(), timeout=60)

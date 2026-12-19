@@ -754,4 +754,89 @@ describe("HTTP faults", () => {
     await server.waitOpen(0);
     await server.close();
   });
+
+  test("a lease counts its time from its answer", async () => {
+    // A lease's expires_in_ms counts from the response (section 11.6), so the first renewal is due
+    // half a lease after the head of the lease's answer arrived, however long the rest of the
+    // answer takes to arrive and be read. Here the body of a 2 s lease arrives 1.5 s after its
+    // head, as a large request does on a slow link or a loaded machine: the renewal still comes
+    // before the lease expires, and the handler, which takes as long again, keeps its lease and
+    // replies. Counted from when the answer had been read, the renewal would come 2.5 s into the
+    // lease, after it expired.
+    const leaseMs = 2000;
+    const slowMs = 1500;
+    const expired = answer(410, '{"error":{"code":"lease_expired","message":"the lease expired","data":{"reason":"expired","lease":"l-slow"}}}');
+    let leased = false;
+    let granted = 0; // when the lease was granted or last renewed, by the server's clock
+    const renewals: number[] = []; // the time since then, at each renewal
+    const late: string[] = [];
+    let reply: string | undefined;
+    const server = await new RawServer(async (request, conn) => {
+      const path = request.target;
+      if (path.endsWith("/hello")) {
+        await conn.write(answer(200, '{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail","durable_leases"]}'));
+      } else if (path.endsWith("/lease")) {
+        if (leased) {
+          await sleep(50);
+          await conn.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        leased = true;
+        granted = performance.now();
+        const whole = answer(
+          200,
+          JSON.stringify({
+            lease: "l-slow",
+            expires_in_ms: leaseMs,
+            request: { v: 1, op: "invoke", id: "c1", capability: "tool:steady", run: "r", args: {}, deadline_ms: 600000, effect: "r/c1" },
+          }),
+        );
+        const head = whole.indexOf("\r\n\r\n") + 4;
+        await conn.write(whole.slice(0, head + 10));
+        await sleep(slowMs);
+        await conn.write(whole.slice(head + 10));
+      } else if (path.endsWith("/renew")) {
+        const since = performance.now() - granted;
+        renewals.push(since);
+        if (since >= leaseMs) {
+          late.push("renewal");
+          await conn.write(expired);
+          return;
+        }
+        granted = performance.now();
+        await conn.write(answer(200, JSON.stringify({ expires_in_ms: leaseMs })));
+      } else if (path.endsWith("/reply")) {
+        if (performance.now() - granted >= leaseMs) {
+          late.push("reply");
+          await conn.write(expired);
+          return;
+        }
+        reply = request.body;
+        await conn.write(answer(200, "{}"));
+      } else {
+        await conn.write(answer(200, "{}"));
+      }
+    }).start();
+    const client = await Client.connectHTTP(server.url, newToken(), {
+      worker: "w",
+      leases: 1,
+      shutdownTimeoutMs: 500,
+      log: () => {},
+      tools: [
+        tool({ name: "steady", description: "Takes a while.", input_schema: { type: "object" } }, async () => {
+          await sleep(slowMs);
+          return { value: "kept" };
+        }),
+      ],
+    });
+    try {
+      await eventually(() => reply !== undefined || late.length > 0, 20_000, "the reply or a late step");
+      assert.deepEqual(late, [], `the ${late[0]} came after the lease expired; the renewals came ${renewals} ms after the grant or the renewal before`);
+      assert.deepEqual(JSON.parse(reply!), { v: 1, id: "c1", value: "kept" });
+    } finally {
+      await client.close();
+    }
+    await server.waitOpen(0);
+    await server.close();
+  });
 });
