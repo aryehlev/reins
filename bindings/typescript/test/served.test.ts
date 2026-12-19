@@ -8,6 +8,7 @@ import { describe, test } from "node:test";
 
 import {
   type ChatOutput,
+  type DecideCall,
   type Decision,
   type ModelCall,
   type PolicyQuery,
@@ -481,6 +482,45 @@ describe("served handlers that misbehave", () => {
     // that is still deadline_exceeded, not cancelled.
     const short = await fake.await((message) => message["id"] === "short" && ("error" in message || "value" in message));
     assert.equal((short["error"] as { code: string }).code, "deadline_exceeded", JSON.stringify(short));
+  });
+
+  test("served controller signal aborts at deadline", async (t) => {
+    // With capability deadline a decide request carries deadline_ms (section 6.1): the controller
+    // sees it, its signal aborts at the deadline with a TimeoutError, and the request is answered
+    // deadline_exceeded. Without it only a cancel aborts the signal. A host offers the capability.
+    const seen: { id: string; deadlineMs: number | undefined; deadline: number | undefined; aborted: unknown }[] = [];
+    const slow = (call: DecideCall) =>
+      new Promise<Decision>((_, reject) => {
+        const entry = { id: call.id, deadlineMs: call.deadlineMs, deadline: call.deadline, aborted: undefined as unknown };
+        seen.push(entry);
+        call.signal.addEventListener("abort", () => {
+          entry.aborted = call.signal.reason;
+          reject(call.signal.reason);
+        });
+      });
+    const { fake } = await attachFake(t, { controllers: { slow } });
+    assert.ok((fake.received[0]!["params"] as { capabilities: string[] }).capabilities.includes("deadline"));
+    const began = Date.now();
+    fake.send({ v: 1, op: "decide", id: "run_1/0", run: "run_1", input: null, state: {}, event: { type: "start" }, deadline_ms: 300 });
+    const reply = await fake.await((message) => message["id"] === "run_1/0");
+    const elapsed = Date.now() - began;
+    assert.equal((reply["error"] as { code: string }).code, "deadline_exceeded", JSON.stringify(reply));
+    assert.ok(elapsed >= 250 && elapsed < 3000, `answered after ${elapsed} ms`);
+    assert.equal(seen[0]!.deadlineMs, 300);
+    assert.ok(seen[0]!.deadline! >= began + 290 && seen[0]!.deadline! <= Date.now(), String(seen[0]!.deadline));
+    assert.equal((seen[0]!.aborted as DOMException).name, "TimeoutError");
+    // Without deadline_ms the decision runs until the runtime cancels it.
+    const at = fake.received.length;
+    fake.send({ v: 1, op: "decide", id: "run_1/1", run: "run_1", input: null, state: {}, event: { type: "start" } });
+    await sleep(600);
+    assert.deepEqual(
+      { deadlineMs: seen[1]!.deadlineMs, deadline: seen[1]!.deadline, aborted: seen[1]!.aborted },
+      { deadlineMs: undefined, deadline: undefined, aborted: undefined },
+    );
+    fake.send({ v: 1, op: "cancel", id: "run_1/1" });
+    await sleep(100);
+    assert.equal((seen[1]!.aborted as DOMException).name, "AbortError");
+    assert.deepEqual(fake.received.slice(at).filter((message) => message["id"] === "run_1/1"), []);
   });
 
   test("chained timers fire at their time, not at the limit of one timer", async () => {

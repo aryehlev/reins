@@ -565,4 +565,193 @@ describe("HTTP faults", () => {
     await server.waitOpen(0);
     await server.close();
   });
+
+  test("the lease loop keeps working through a transport failure of renew", async () => {
+    // The worker capability durable_leases (section 11.6, revision 1.4): the announcement lists it,
+    // and a renewal, delta or reply that fails with a transport failure (the runtime is restarting)
+    // leaves the handler running and is sent again after a growing pause (50 ms, doubled up to 1 s)
+    // until it is answered: the handler is not aborted, the delta is not dropped, and the reply
+    // arrives.
+    const queue: string[] = [];
+    const posts = new Map<string, string[]>();
+    // How many more times a step fails: the connection closes without an answer.
+    const fail = new Map<string, number>([
+      ["l-d/renew", 3],
+      ["l-d/delta", 2],
+      ["l-d/reply", 3],
+    ]);
+    const attempts = new Map<string, number[]>();
+    const renewed = deferred();
+    const broken = (key: string) => {
+      attempts.set(key, [...(attempts.get(key) ?? []), performance.now()]);
+      const left = fail.get(key) ?? 0;
+      if (left > 0) fail.set(key, left - 1);
+      return left > 0;
+    };
+    const server = await new RawServer(async (request, conn) => {
+      const path = request.target;
+      if (path.endsWith("/hello")) {
+        await conn.write(answer(200, '{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail"]}'));
+      } else if (path.endsWith("/lease")) {
+        const next = queue.shift();
+        if (next === undefined) {
+          await sleep(50);
+          await conn.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        await conn.write(answer(200, next));
+      } else {
+        const parts = path.split("/");
+        const key = parts[5] + "/" + parts[6];
+        if (broken(key)) return;
+        if (parts[6] === "renew") {
+          renewed.resolve();
+          await conn.write(answer(200, '{"expires_in_ms":2000}'));
+          return;
+        }
+        posts.set(key, [...(posts.get(key) ?? []), request.body]);
+        await conn.write(answer(200, "{}"));
+      }
+    }).start();
+    let aborted = false;
+    const client = await Client.connectHTTP(server.url, newToken(), {
+      worker: "w",
+      leases: 1,
+      shutdownTimeoutMs: 500,
+      log: () => {},
+      tools: [
+        tool({ name: "durable", description: "Works through a restart.", input_schema: { type: "object" } }, async (call, progress) => {
+          progress({ step: 1 });
+          call.signal.addEventListener("abort", () => (aborted = true), { once: true });
+          await renewed.promise;
+          return { value: "kept" };
+        }),
+      ],
+    });
+    const gaps = (times: number[]) => times.slice(1).map((time, i) => time - times[i]!);
+    try {
+      const hello = server.requests.find((request) => request.target.endsWith("/hello"))!;
+      assert.ok(JSON.parse(hello.body).capabilities.includes("durable_leases"), hello.body);
+      // The lease expires in 2 s, so the first renewal is sent after 1 s; it and the next two fail.
+      queue.push(
+        JSON.stringify({
+          lease: "l-d",
+          expires_in_ms: 2000,
+          request: { v: 1, op: "invoke", id: "c1", capability: "tool:durable", run: "r", args: {}, deadline_ms: 600000, effect: "r/c1" },
+        }),
+      );
+      await eventually(() => posts.has("l-d/reply"), 30_000, "the reply of l-d");
+      assert.deepEqual(JSON.parse(posts.get("l-d/reply")![0]!), { v: 1, id: "c1", value: "kept" });
+      assert.equal(aborted, false);
+      assert.deepEqual(
+        posts.get("l-d/delta")!.map((body) => JSON.parse(body).delta),
+        [{ step: 1 }],
+      );
+      assert.equal(attempts.get("l-d/delta")!.length, 3);
+      assert.equal(attempts.get("l-d/renew")!.length, 4);
+      assert.equal(attempts.get("l-d/reply")!.length, 4);
+      // The pauses grow: 50, 100 and 200 ms (timers only fire late, so each is at least its pause).
+      for (const step of ["l-d/renew", "l-d/reply"]) {
+        const pauses = gaps(attempts.get(step)!);
+        assert.ok(pauses[0]! >= 45 && pauses[1]! >= 95 && pauses[2]! >= 195, `${step}: ${pauses}`);
+        assert.ok(pauses[2]! > pauses[0]! + 50, `${step}: ${pauses}`);
+      }
+    } finally {
+      await client.close();
+    }
+    await server.waitOpen(0);
+    await server.close();
+  });
+
+  test("a lease keeps a bounded backlog of deltas while the runtime does not take them", async () => {
+    // While the runtime does not take a lease's deltas (a transport failure: it is restarting), the
+    // deltas the handler writes wait behind the one being sent again, but at most 64 of them and at
+    // most 1 MiB together: the oldest are dropped to make room for a new one (a delta is progress),
+    // the dropping is logged once, the newest arrive in order once the runtime answers again, and
+    // the reply is never dropped.
+    const queue: string[] = [];
+    const posts = new Map<string, string[]>();
+    // Steps that fail with a transport failure (the connection closes without an answer).
+    const failing = new Set<string>();
+    const attempts = new Map<string, number>();
+    const server = await new RawServer(async (request, conn) => {
+      const path = request.target;
+      if (path.endsWith("/hello")) {
+        await conn.write(answer(200, '{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail"]}'));
+      } else if (path.endsWith("/lease")) {
+        const next = queue.shift();
+        if (next === undefined) {
+          await sleep(50);
+          await conn.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+          return;
+        }
+        await conn.write(answer(200, next));
+      } else {
+        const parts = path.split("/");
+        const key = parts[5] + "/" + parts[6];
+        attempts.set(key, (attempts.get(key) ?? 0) + 1);
+        if (failing.has(key)) return;
+        if (parts[6] === "renew") {
+          await conn.write(answer(200, '{"expires_in_ms":30000}'));
+          return;
+        }
+        posts.set(key, [...(posts.get(key) ?? []), request.body]);
+        await conn.write(answer(200, "{}"));
+      }
+    }).start();
+    let release = deferred();
+    const logs: string[] = [];
+    const client = await Client.connectHTTP(server.url, newToken(), {
+      worker: "w",
+      leases: 1,
+      shutdownTimeoutMs: 500,
+      log: (message) => logs.push(message),
+      tools: [
+        tool({ name: "chatty", description: "Reports often.", input_schema: { type: "object" } }, async (call, progress) => {
+          const args = call.args as { count: number; pad: number };
+          for (let step = 0; step < args.count; step++) progress({ step, pad: "x".repeat(args.pad) });
+          await release.promise;
+          return { value: "done" };
+        }),
+      ],
+    });
+    try {
+      // 500 small deltas keep the newest 64; 40 of about 100 kB keep the newest 10 (1 MiB). The one
+      // being sent again when the backlog filled may arrive too.
+      for (const [lease, count, pad, most] of [
+        ["l-n", 500, 0, 64],
+        ["l-b", 40, 100_000, 10],
+      ] as const) {
+        release = deferred();
+        failing.add(lease + "/delta");
+        const call = "c-" + lease;
+        queue.push(
+          JSON.stringify({
+            lease,
+            expires_in_ms: 30000,
+            request: { v: 1, op: "invoke", id: call, capability: "tool:chatty", run: "r", args: { count, pad }, deadline_ms: 600000, effect: "r/" + call },
+          }),
+        );
+        await eventually(() => (attempts.get(lease + "/delta") ?? 0) >= 3, 30_000, `three attempts of a delta of ${lease}`);
+        failing.delete(lease + "/delta");
+        release.resolve();
+        await eventually(() => posts.has(lease + "/reply"), 30_000, `the reply of ${lease}`);
+        assert.deepEqual(JSON.parse(posts.get(lease + "/reply")![0]!), { v: 1, id: call, value: "done" });
+        const steps = posts.get(lease + "/delta")!.map((body) => JSON.parse(body).delta.step as number);
+        assert.ok(steps.length >= most && steps.length <= most + 1, `${lease}: ${steps.length} deltas arrived`);
+        assert.deepEqual(steps, [...new Set(steps)].sort((a, b) => a - b), `${lease}: ${steps}`);
+        assert.deepEqual(
+          steps.slice(-most),
+          Array.from({ length: most }, (_, i) => count - most + i),
+          `${lease}: ${steps}`,
+        );
+      }
+      assert.equal(logs.filter((line) => line.includes("the oldest waiting deltas are dropped")).length, 2, logs.join("\n"));
+    } finally {
+      release.resolve();
+      await client.close();
+    }
+    await server.waitOpen(0);
+    await server.close();
+  });
 });

@@ -828,3 +828,107 @@ async fn a_reconciliation_during_the_call_gets_what_is_left_of_its_deadline() {
     assert_eq!(*deadlines.lock().unwrap(), [60_000, 40_000]);
     harness.check.assert_clean();
 }
+
+/// A tool that is not idempotent whose worker is lost during the call, and whose reconciliation
+/// waits until the engine stops waiting: it records why it was told to stop.
+struct WaitingReconcile {
+    entered: Arc<tokio::sync::Notify>,
+    reasons: Arc<Mutex<Vec<Option<reins_core::call::StopReason>>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for WaitingReconcile {
+    fn spec(&self) -> reins_protocol::common::ToolSpec {
+        spec(json!({
+            "name": "deploy",
+            "description": "Deploys; its worker exits during the call.",
+            "input_schema": {"type": "object"},
+            "effects": ["net"],
+            "idempotent": false
+        }))
+    }
+
+    async fn invoke(
+        &self,
+        _call: ToolCall,
+        _progress: reins_core::call::ProgressSink,
+        _cancel: reins_core::call::CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        Err(ErrorObject::new(
+            reins_protocol::ErrorCode::UnknownOutcome,
+            LOST,
+        ))
+    }
+
+    fn restricts_errors(&self) -> bool {
+        true
+    }
+
+    async fn reconcile_within(
+        &self,
+        _call: ToolCall,
+        cancel: reins_core::call::CancelToken,
+    ) -> Reconciliation {
+        self.entered.notify_one();
+        cancel.cancelled().await;
+        self.reasons.lock().unwrap().push(cancel.reason());
+        Reconciliation::Unknown
+    }
+}
+
+#[tokio::test]
+async fn a_reconciliation_is_told_why_the_engine_stopped_waiting() {
+    // A tool that hands a reconciliation to another party (a restored lease that a worker
+    // answers) must tell it whether its deadline passed or its run was cancelled (H4).
+    use reins_core::call::StopReason;
+    for (name, expected) in [
+        ("deadline", StopReason::DeadlineExceeded),
+        ("cancel", StopReason::Cancelled),
+    ] {
+        let harness = Harness::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let engine = harness
+            .builder()
+            .controller("deploy", controller(FnController::new(deploy_once)))
+            .tool(Arc::new(WaitingReconcile {
+                entered: entered.clone(),
+                reasons: reasons.clone(),
+            }))
+            .build()
+            .unwrap();
+        let config = config(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "deploy"},
+            "tools": ["deploy"],
+            "policy": {"default": "allow"},
+            "grants": ["net"],
+            "deadlines": {"tool_ms": 60_000}
+        }));
+        let run = engine
+            .start(start_params(name, json!({}), None, config))
+            .await
+            .unwrap()
+            .run;
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the engine asks the tool to reconcile with a token");
+        if name == "deadline" {
+            harness.clock.advance(60_000);
+        } else {
+            engine.cancel(&run, Some("enough".into())).await.unwrap();
+        }
+        let result = ended(&engine, &run).await;
+        assert!(result.status.is_final(), "{name}: {result:?}");
+        // The reconciliation's task observes its token once it is told to stop; it may also be
+        // aborted right after, so wait a little for the record.
+        for _ in 0..200 {
+            if !reasons.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(*reasons.lock().unwrap(), [Some(expected)], "{name}");
+        harness.check.assert_clean();
+    }
+}

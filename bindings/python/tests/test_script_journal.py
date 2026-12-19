@@ -154,44 +154,72 @@ def test_probe_without_models(languages: Languages, input: str) -> None:
 
 
 def test_what_each_language_rejects(languages: Languages) -> None:
-    first_model = digest({"i": 0, "ratio": 0.5, "text": "é <&>\U0001F600"})
+    """States and events no runtime would send fail every language the same way: code internal, the same
+    data (data.reason of section 6.8.7) and the same message."""
+    first_model = digest({"i": 0, "ratio": 0.5, "text": "é\u2028<&>\U0001F600"})
 
     def probe(state: str, event: str) -> str:
         return request_line("run/9", '{"n":1}', state, event)
 
     pending = '{"type":"model","name":"coder","args":"' + first_model + '"}'
-    other_pending = '{"type":"model","name":"coder","args":"sha256:0000"}'
+    other_pending = '{"type":"model","name":"coder","args":"sha256:' + "0" * 64 + '"}'
     model_event = '{"type":"model","name":"coder","value":{"note":"x"}}'
     repair_model = digest({"task": "t"})
     repair_tool = digest({"patch": "p"})
     cases = {
-        "no journal": ("probe", probe('{"journal":{"not":"an array"}}', '{"type":"start"}'), "the script state has no journal"),
-        "null journal": ("probe", probe('{"journal":null}', '{"type":"start"}'), "the script state has no journal"),
-        "start twice": ("probe", probe('{"journal":[],"pending":' + pending + "}", '{"type":"start"}'), "a start event for a script that already ran"),
-        "no pending": ("probe", probe('{"journal":[]}', model_event), "a model event without a pending script action"),
+        "no journal": ("probe", probe('{"journal":{"not":"an array"}}', '{"type":"start"}'), "bad_journal", "the script journal is not an array"),
+        "null journal": ("probe", probe('{"journal":null}', '{"type":"start"}'), "bad_journal", "the script journal is not an array"),
+        "extra member": (
+            "probe",
+            probe('{"journal":[],"x_more":1}', '{"type":"start"}'),
+            "bad_journal",
+            'the script state has the member "x_more"; it holds journal and pending only',
+        ),
+        "start twice": (
+            "probe",
+            probe('{"journal":[],"pending":' + pending + "}", '{"type":"start"}'),
+            "unexpected_event",
+            "a start event for a script that already ran",
+        ),
+        "no pending": ("probe", probe('{"journal":[]}', model_event), "unexpected_event", "a model event without a pending script action"),
         "wrong outcome": (
             "probe",
             probe('{"journal":[],"pending":' + pending + "}", '{"type":"checkpoint","value":{}}'),
-            "the script is not deterministic: the outcome of checkpoint arrived while the script waited for model",
+            "unexpected_event",
+            "the outcome of checkpoint - arrived while the script waited for model coder",
         ),
         "pending not an object": (
             "probe",
             probe('{"journal":[],"pending":7}', model_event),
-            "the script is not deterministic: the outcome of model arrived while the script waited for ?",
+            "bad_journal",
+            "the pending action of the script is not an action",
         ),
-        "other arguments": ("probe", probe('{"journal":[],"pending":' + other_pending + "}", model_event), "step 1 asked for model coder"),
+        "pending args not a digest": (
+            "probe",
+            probe('{"journal":[],"pending":{"type":"model","name":"coder","args":"sha256:0000"}}', model_event),
+            "bad_journal",
+            "the pending action of the script is not an action",
+        ),
+        "other arguments": (
+            "probe",
+            probe('{"journal":[],"pending":' + other_pending + "}", model_event),
+            "not_deterministic",
+            "step 1 asked for model coder",
+        ),
         "other name": (
             "probe",
             probe('{"journal":[{"type":"model","name":"writer","args":"' + first_model + '","value":1}]}', '{"type":"start"}'),
+            "not_deterministic",
             "but the journal records model writer",
         ),
-        "entry not an object": ("probe", probe('{"journal":[5]}', '{"type":"start"}'), "but the journal records ? - with arguments ?"),
+        "entry not an object": ("probe", probe('{"journal":[5]}', '{"type":"start"}'), "bad_journal", "an entry of the script journal is not an entry"),
         "error outcome": (
             "probe",
             probe(
                 '{"journal":[],"pending":' + pending + "}",
                 '{"type":"model","name":"coder","error":{"code":"x_fine","message":"m","data":{"big":12345678901234567890}}}',
             ),
+            None,
             None,
         ),
         "unreadable error": (
@@ -200,7 +228,8 @@ def test_what_each_language_rejects(languages: Languages) -> None:
                 '{"journal":[{"type":"model","name":"coder","args":"' + first_model + '","error":{"code":"bogus","message":"m"}}]}',
                 '{"type":"start"}',
             ),
-            None,
+            "bad_journal",
+            "journal entry 0 holds an unreadable error",
         ),
         "ended early": (
             "repair",
@@ -213,17 +242,26 @@ def test_what_each_language_rejects(languages: Languages) -> None:
                 '{"type":"tool","name":"check_patch","args":"' + repair_tool + '","value":{"passed":true}}]}',
                 '{"type":"start"}',
             ),
+            "not_deterministic",
             "the script is not deterministic: the script ended after 2 steps, but the journal records 3",
         ),
     }
-    for name, (script, request, message) in cases.items():
+    for name, (script, request, reason, message) in cases.items():
         decided = languages.decide_all(script, request)
         rust = decided[0][1]
-        if message is not None:
-            assert rust.error is not None and message in rust.error["message"], (name, rust)
-    # The unreadable error reaches the script as a failed model call: the run ends with blocked.
-    unreadable = languages.decide_all(*cases["unreadable error"][:2])[0][1]
-    assert unreadable.action()["error"]["message"] == "a script action failed: the journal holds an unreadable error"
+        if reason is None:
+            assert rust.error is None, (name, rust)
+            continue
+        assert rust.error is not None and rust.error["code"] == "internal", (name, rust)
+        assert rust.error["data"]["reason"] == reason and message in rust.error["message"], (name, rust)
+    steps = {
+        "other arguments": 0,
+        "other name": 0,
+        "ended early": 2,
+    }
+    for name, step in steps.items():
+        rust = languages.decide_all(*cases[name][:2])[0][1]
+        assert rust.error is not None and rust.error["data"] == {"reason": "not_deterministic", "step": step}, (name, rust)
 
 
 def test_the_journal_bound_is_measured_identically(languages: Languages) -> None:
@@ -346,6 +384,10 @@ def test_custom_events(languages: Languages) -> None:
 
 
 def test_rejected_arguments(languages: Languages) -> None:
+    """An action the script cannot describe (a name that is not a Name, a workspace that is not a
+    WorkspaceId, arguments that are neither an object nor null) fails the decision with bad_arguments in
+    every language; the script does not see it as an error it could catch (section 6.8.7). "_ok" as a model
+    and as a tool are the only valid calls."""
     calls: list[Any] = []
     names = [
         "", "a b", "é", "é", "\u0000", "a​b", "­", "aা", "ﾞ",
@@ -359,10 +401,18 @@ def test_rejected_arguments(languages: Languages) -> None:
     for args in ["5", "1.0", "1e21", "-0", json.dumps("é \u0001"), '[1,"x"]', "true", "false", '[{"a":{}}]']:
         calls.append('{"kind":"model","name":"coder","args":' + args + "}")
         calls.append('{"kind":"tool","name":"read","args":' + args + "}")
-    decisions = journal_scenario(languages, "echo", echo_input(*calls), echo_responder)
-    messages = result_messages(final_output(decisions))
-    # "_ok" as a model and as a tool are the only valid calls.
-    assert messages.count("") == 2 and len(decisions) == 3, messages
+    valid = 0
+    for call in calls:
+        # Each call after a checkpoint, so that the refusal comes when a journal is replayed too.
+        decisions = journal_scenario(languages, "echo", echo_input({"kind": "checkpoint"}, call), echo_responder)
+        last = decisions[-1]
+        if last.error is None:
+            valid += 1
+            assert len(decisions) == 3 and result_messages(final_output(decisions)) == ["", ""], (call, decisions)
+        else:
+            assert len(decisions) == 2, (call, decisions)
+            assert last.error["code"] == "internal" and last.error["data"] == {"reason": "bad_arguments"}, (call, last)
+    assert valid == 2
 
 
 @pytest.mark.parametrize("name", ["x é", "", "x́"])
@@ -371,6 +421,7 @@ def test_an_invalid_custom_event_name_fails_the_decision(languages: Languages, n
         languages, "echo", echo_input({"kind": "emit", "name": name, "data": 1}, {"kind": "checkpoint"}), echo_responder
     )
     assert decisions[-1].error is not None and decisions[-1].error["message"].endswith("is not a valid name")
+    assert decisions[-1].error["data"] == {"reason": "bad_arguments"}
 
 
 def test_hand_written_journals(languages: Languages) -> None:
@@ -466,6 +517,8 @@ def test_unstable_scripts_fail_the_same_way(mode: str) -> None:
         languages.close()
     last = decisions[-1]
     assert len(decisions) == 2 and last.error is not None and last.error["code"] == "internal" and last.error["message"] == want
+    # The first entry that differs, or (fewer) the first one the script did not reach.
+    assert last.error["data"] == {"reason": "not_deterministic", "step": 0}, last
 
 
 def test_an_outcome_for_another_action() -> None:
@@ -475,15 +528,16 @@ def test_an_outcome_for_another_action() -> None:
     try:
         journal.unstable_runs[0] = 0
         for event, want in {
-            '{"type":"model","name":"a","value":1}': "the outcome of model arrived while the script waited for tool",
-            '{"type":"tool","name":"b","value":1}': "the outcome of tool arrived while the script waited for tool",
-            '{"type":"input","value":1}': "the outcome of input arrived while the script waited for tool",
-            '{"type":"checkpoint","value":{}}': "the outcome of checkpoint arrived while the script waited for tool",
+            '{"type":"model","name":"a","value":1}': "the outcome of model a arrived while the script waited for tool a",
+            '{"type":"tool","name":"b","value":1}': "the outcome of tool b arrived while the script waited for tool a",
+            '{"type":"input","value":1}': "the outcome of input - arrived while the script waited for tool a",
+            '{"type":"checkpoint","value":{}}': "the outcome of checkpoint - arrived while the script waited for tool a",
             '{"type":"tool","name":"a","value":"é "}': "",
         }.items():
             rust = languages.decide_all("unstable", request_line("run/1", '{"mode":"order"}', state, event))[0][1]
             if want:
-                assert rust.error is not None and rust.error["message"].endswith(want), (event, rust)
+                assert rust.error is not None and rust.error["message"] == want, (event, rust)
+                assert rust.error["data"] == {"reason": "unexpected_event"}, (event, rust)
             else:
                 assert rust.error is None, rust
     finally:

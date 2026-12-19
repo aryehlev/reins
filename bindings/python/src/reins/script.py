@@ -1,7 +1,7 @@
 """Script controllers: a controller written as straight-line ``async`` code, run by deterministic journal
-replay over ``decide`` (section 6), with the journal format of the Rust reference implementation
-(``reins_core::script``) and the Go binding, so a state written by any of them can be continued by any
-other.
+replay over ``decide``, with the journal of protocol section 6.8 (revision 1.4). The Rust reference
+implementation (``reins_core::script``), the Go and the TypeScript bindings keep the same journal, so a
+state written by any of them can be continued by any other.
 
 ::
 
@@ -20,11 +20,14 @@ other.
 
     controller = reins.Script(port_package)
 
-**The journal.** The controller state holds ``journal``, one entry per completed action: the controller
-event as it arrived (``type``, ``name``, ``value`` or ``error``, ``evidence``) plus ``args``, the
-``sha256:...`` digest of the RFC 8785 form of the arguments the script asked with. While an action is
-outstanding the state also holds ``pending``: ``{"type", "name"?, "args"}``. On every decide request the
-controller appends the outcome of the pending action to the journal and runs the script from the beginning:
+**The journal** (section 6.8.2). The controller state is ``{"journal": [...], "pending"?: {...}}`` and
+nothing else. ``journal`` holds one entry per completed action: the controller event that answered it
+without its ``null`` members (``type``, ``name``, ``value`` or ``error``, ``evidence``) plus ``args``, the
+``sha256:...`` digest of the RFC 8785 form of what the script asked with (section 6.8.4: the arguments,
+with ``"\\u0000workspace"`` for a tool on a named workspace; ``{"prompt"}`` plus ``"schema"`` for
+``input``; ``{"label"}`` for ``checkpoint``). While an action is outstanding the state also holds
+``pending``: ``{"type", "name"?, "args"}``. On every decide request the controller appends the outcome of
+the pending action to the journal and runs the script from the beginning:
 an awaited ``ctx`` call that has a journal entry returns the recorded outcome at once; the first one
 without an entry becomes the decision's action, and the script is suspended there (its coroutine is closed,
 so its ``finally`` blocks run; actions they ask for are not recorded, and what they raise is discarded). When
@@ -32,14 +35,20 @@ the script returns, its outcome becomes ``finish`` or ``fail``.
 
 **The determinism rule.** Given the same task input and the same outcomes, a script must ask for the same
 actions in the same order with the same arguments: no clock, random numbers, environment, files or network,
-nothing that the engine does not record. A replay that asks for something the journal does not record
-fails the decision with ``internal`` ("the script is not deterministic ...") and the run with
-``controller_failed``. A script may await only ``ctx`` calls: awaiting anything else (a sleep, a task, a
-future) fails the decision ("the script awaited something other than its context").
+nothing that the engine does not record. A script may await only ``ctx`` calls.
 
-**Errors.** A failed action raises :class:`reins.Error` at its ``await``. A script that lets a
+**Errors** (section 6.8.7). A decide request the script controller cannot answer fails with ``internal``
+and ``data.reason`` (:class:`ScriptErrorReason`): ``not_deterministic`` (with ``data.step``, the journal
+index), ``unexpected_event``, ``bad_journal``, ``bad_arguments`` (an action the script cannot describe;
+the script does not see it as an error it could catch), ``awaited_outside`` (it awaited a sleep, a task or
+a future) and ``journal_limit`` (with ``data.limit`` and ``data.size``); the run then fails with
+``controller_failed``. A failed action raises :class:`reins.Error` at its ``await``. A script that lets a
 :class:`reins.Error` escape fails the run with ``blocked`` ("a script action failed: ...", the error in
-``data.cause``); any other exception fails the decision with ``internal``.
+``data.cause``). Any other exception the script raises, or a script that returns no outcome, fails the
+decision with ``internal`` without ``data.reason``.
+
+**The journal bound.** The state a decision writes is bounded by the length in bytes of its RFC 8785
+form: 1 MiB by default, ``journal_limit`` clamped into 1 KiB to 8 MiB (section 6.8.7).
 
 **Capabilities.** A script uses emit, input, checkpoint and workspaces besides the base capabilities. It
 ignores signals and the budget of a decide request; a connection that serves a script therefore offers
@@ -63,7 +72,12 @@ from .types import BoundEvidence, Capability
 
 __all__ = [
     "DEFAULT_JOURNAL_LIMIT",
+    "MIN_JOURNAL_LIMIT",
+    "MAX_JOURNAL_LIMIT",
     "SCRIPT_CAPABILITIES",
+    "ScriptErrorReason",
+    "action_digest",
+    "journal_size",
     "Script",
     "ScriptContext",
     "Outcome",
@@ -74,8 +88,15 @@ __all__ = [
     "TrialDiff",
 ]
 
-#: The default bound of a script's journal: 1 MiB of serialized state.
+#: The default bound of the state a script controller writes: 1 MiB, measured as the length in bytes of its
+#: RFC 8785 form (section 6.8.7).
 DEFAULT_JOURNAL_LIMIT = 1 << 20
+
+#: The smallest journal bound a script controller takes: 1 KiB. Smaller values are raised to it.
+MIN_JOURNAL_LIMIT = 1 << 10
+
+#: The largest journal bound a script controller takes: 8 MiB. Larger values are lowered to it.
+MAX_JOURNAL_LIMIT = 8 << 20
 
 #: The protocol capabilities a script controller uses, the same as the Rust script controller's: not
 #: signal (a signal is not part of the journal), verify, budget or children.
@@ -94,39 +115,185 @@ _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 _WORKSPACE = re.compile(r"[!-~]{1,200}\Z")
 
 
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_JOURNALED = ("model", "tool", "input", "checkpoint")
+
+
+class ScriptErrorReason:
+    """The ``data.reason`` of the ``internal`` error a script controller fails a decide request with
+    (section 6.8.7)."""
+
+    #: A replayed action differs from the journal entry ``data.step``, or the script ended before the end
+    #: of its journal (``data.step`` is then the first entry it did not reach).
+    NOT_DETERMINISTIC = "not_deterministic"
+    #: The event does not answer the pending action.
+    UNEXPECTED_EVENT = "unexpected_event"
+    #: The state is not a script's state, or a journal entry's outcome cannot be read.
+    BAD_JOURNAL = "bad_journal"
+    #: The script asked for an action it cannot describe.
+    BAD_ARGUMENTS = "bad_arguments"
+    #: The script awaited something other than its context.
+    AWAITED_OUTSIDE = "awaited_outside"
+    #: The state the decision would write is longer than the journal bound (``data.limit``, ``data.size``).
+    JOURNAL_LIMIT = "journal_limit"
+
+    #: Every reason, in the order of the specification.
+    ALL = (NOT_DETERMINISTIC, UNEXPECTED_EVENT, BAD_JOURNAL, BAD_ARGUMENTS, AWAITED_OUTSIDE, JOURNAL_LIMIT)
+
+    @staticmethod
+    def of(error: Any) -> str | None:
+        """The reason of an error a script controller returned (its code is ``internal`` and its
+        ``data.reason`` one of the reasons), else None."""
+        if not isinstance(error, Error) or error.code != Code.INTERNAL or not isinstance(error.data, dict):
+            return None
+        reason = error.data.get("reason")
+        return reason if reason in ScriptErrorReason.ALL else None
+
+
+def _script_error(reason: str, message: str, **data: Any) -> Error:
+    return Error(Code.INTERNAL, message, data={"reason": reason, **data})
+
+
 def _internal(message: str) -> Error:
+    """An internal error without a reason: the script itself failed (it raised, or returned no outcome)."""
     return Error(Code.INTERNAL, message)
 
 
-def _not_deterministic(message: str) -> Error:
-    return _internal("the script is not deterministic: " + message)
+def _not_deterministic(step: int, message: str) -> Error:
+    return _script_error(ScriptErrorReason.NOT_DETERMINISTIC, "the script is not deterministic: " + message, step=step)
 
 
-def _check_name(text: str) -> None:
+def _bad_arguments(message: str) -> Error:
+    return _script_error(ScriptErrorReason.BAD_ARGUMENTS, message)
+
+
+def _bad_journal(message: str) -> Error:
+    return _script_error(ScriptErrorReason.BAD_JOURNAL, message)
+
+
+def _unexpected_event(message: str) -> Error:
+    return _script_error(ScriptErrorReason.UNEXPECTED_EVENT, message)
+
+
+def _check_name(text: Any) -> str:
     if not isinstance(text, str) or not _NAME.match(text):
-        raise _internal(f"{_json.rust_debug(str(text))} is not a valid name")
+        raise _bad_arguments(f"{_json.rust_debug(str(text))} is not a valid name")
+    return text
 
 
-def _check_workspace(workspace: str) -> None:
+def _check_workspace(workspace: Any) -> str:
     if not isinstance(workspace, str) or not _WORKSPACE.match(workspace):
-        raise _internal(f"{_json.rust_debug(str(workspace))} is not a workspace ID")
+        raise _bad_arguments(f"{_json.rust_debug(str(workspace))} is not a workspace ID")
+    return workspace
+
+
+def _tree(value: Any, what: str) -> Any:
+    """value as a JSON tree, or bad_arguments when it cannot be encoded."""
+    try:
+        return _json.to_tree(encode(value))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _bad_arguments(f"{what} cannot be encoded: {exc}") from None
 
 
 def _script_args(args: Any, what: str) -> dict[str, Any]:
-    """args as a JSON object: null is {}, anything else that is not an object is an error."""
-    try:
-        value = _json.to_tree(encode(args))
-    except (TypeError, ValueError) as exc:
-        raise _internal(f"the arguments of {what} cannot be encoded: {exc}") from None
+    """args as a JSON object: null is {}, anything else that is not an object is bad_arguments."""
+    value = _tree(args, f"the arguments of {what}")
     if value is None:
         return {}
     if isinstance(value, dict):
         return value
-    raise _internal(f"the arguments of {what} must be a JSON object, not {_json.serde_text(value)}")
+    raise _bad_arguments(f"the arguments of {what} must be a JSON object, not {_json.serde_text(value)}")
 
 
 def _digest(args: Mapping[str, Any]) -> str:
     return _json.args_hash(args)
+
+
+def _keyed_args(action: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The object whose digest is the ``args`` of a journal entry for the action (section 6.8.4)."""
+    kind = action.get("type")
+    if kind in ("model", "tool"):
+        args = action.get("args")
+        keyed = dict(args) if isinstance(args, Mapping) else {}
+        workspace = action.get("workspace")
+        if kind == "tool" and workspace is not None:
+            keyed["\u0000workspace"] = workspace
+        return keyed
+    if kind == "input":
+        keyed = {"prompt": action.get("prompt")}
+        if action.get("schema") is not None:
+            keyed["schema"] = action["schema"]
+        return keyed
+    if kind == "checkpoint":
+        return {"label": action.get("label")}
+    return None
+
+
+def action_digest(action: Action | Mapping[str, Any]) -> str | None:
+    """The ``args`` digest a journal records for an action (section 6.8.4): the SHA-256 of the RFC 8785
+    form of the action's arguments, with ``"\\u0000workspace"`` added for a tool on a named workspace;
+    ``{"prompt"}``, plus ``"schema"`` when one is given, for ``input``; ``{"label"}`` (``null`` without a
+    label) for ``checkpoint``. None for an action a journal does not record (``finish``, ``fail``,
+    ``spawn``, ``join``)."""
+    keyed = _keyed_args(action.to_json() if isinstance(action, Action) else action)
+    return None if keyed is None else _digest(keyed)
+
+
+def journal_size(state: Mapping[str, Any]) -> int:
+    """The length in bytes of the RFC 8785 form of a state: what the journal bound measures."""
+    return _json.utf8_length(_json.canonical(dict(state)))
+
+
+def _recordable(value: Any) -> bool:
+    """Whether value is a journal entry or a pending action as section 6.8.2 requires of every reader: an
+    object with a ``type`` a journal records and an ``args`` digest."""
+    if not isinstance(value, dict):
+        return False
+    kind = value.get("type")
+    args = value.get("args")
+    return isinstance(kind, str) and kind in _JOURNALED and isinstance(args, str) and _DIGEST.match(args) is not None
+
+
+def _read_state(state: Any) -> tuple[list[Any], dict[str, Any] | None]:
+    """The journal and pending action of a state, or bad_journal (section 6.8.2)."""
+    if not isinstance(state, Mapping):
+        raise _bad_journal("the script state is not an object")
+    # With several stray members, the first in code point order is named, as Rust's sorted map lists them.
+    for key in sorted(state):
+        if key not in ("journal", "pending"):
+            raise _bad_journal(f"the script state has the member {_json.rust_debug(key)}; it holds journal and pending only")
+    if "journal" not in state:
+        journal: list[Any] = []
+    elif isinstance(state["journal"], list):
+        if not all(_recordable(entry) for entry in state["journal"]):
+            raise _bad_journal("an entry of the script journal is not an entry")
+        journal = list(state["journal"])
+    else:
+        raise _bad_journal("the script journal is not an array")
+    if "pending" not in state:
+        return journal, None
+    pending = state["pending"]
+    if not _recordable(pending):
+        raise _bad_journal("the pending action of the script is not an action")
+    return journal, pending
+
+
+def _entry_of(event: ControllerEvent) -> dict[str, Any]:
+    """The journal entry of an event, before its ``args``: the event without its ``null`` members (other
+    than ``value``), and without the ``null`` optional members of its error and evidence (section 6.8.3)."""
+    raw = event.to_json()
+    if not isinstance(raw, Mapping):
+        raise _unexpected_event("the event cannot be journaled")
+    entry: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None and key != "value":
+            continue
+        if key == "error":
+            value = _without_nulls(value, "retryable", "data")
+        elif key == "evidence" and isinstance(value, list):
+            value = [_without_nulls(item, "summary", "workspace", "revision") for item in value]
+        entry[key] = value
+    return entry
 
 
 class Fields(dict):  # type: ignore[type-arg]
@@ -218,7 +385,19 @@ class _Replay:
         self.cursor = 0
         self.requested: _Request | None = None
         self.emits: list[tuple[str, Any]] = []
+        #: Why the replay cannot continue. The first reason is kept.
         self.broken: Error | None = None
+
+    @property
+    def stopped(self) -> bool:
+        """Whether the script is suspended or the replay broken: later actions are not asked for."""
+        return self.broken is not None or self.requested is not None
+
+    def break_with(self, error: Error) -> Error:
+        """Stop the replay with error (the decide call fails with it) unless it already stopped."""
+        if not self.stopped:
+            self.broken = error
+        return error
 
 
 class _Step:
@@ -259,24 +438,59 @@ def _without_nulls(value: Any, *optional: str) -> Any:
     return copied
 
 
-def _journaled_error(failure: Any) -> Error:
+def _journaled_error(failure: Any, position: int) -> Error:
+    """The error journal entry position records, or bad_journal."""
     failure = _without_nulls(failure, "retryable", "data")
     if not _schema.default().valid(_schema.definition("common.schema.json", "Error"), failure):
-        return _internal("the journal holds an unreadable error")
+        raise _bad_journal(f"journal entry {position} holds an unreadable error")
     return Error.from_json(failure)
 
 
-def _journaled_evidence(evidence: Any) -> list[BoundEvidence] | None:
+def _journaled_evidence(evidence: Any, position: int) -> list[BoundEvidence]:
+    """The evidence journal entry position records, or bad_journal."""
     if not isinstance(evidence, list):
-        return None
+        raise _bad_journal(f"journal entry {position} holds unreadable evidence")
     items = []
     validator = _schema.default()
     for item in evidence:
         item = _without_nulls(item, "summary", "workspace", "revision")
         if not validator.valid(_schema.definition("common.schema.json", "BoundEvidence"), item):
-            return None
+            raise _bad_journal(f"journal entry {position} holds unreadable evidence")
         items.append(BoundEvidence.from_json(item))
     return items
+
+
+@dataclass
+class _Recorded:
+    """The outcome a journal entry records: its value, and the evidence of a tool entry."""
+
+    value: Any
+    evidence: list[BoundEvidence] | None
+
+
+def _read_entry(entry: dict[str, Any], position: int) -> _Recorded:
+    """What a journal entry records; raises the journaled error, or bad_journal (as a _Unreadable)."""
+    failure = entry.get("error")
+    if failure is not None:
+        try:
+            error = _journaled_error(failure, position)
+        except Error as unreadable:
+            raise _Unreadable(unreadable) from None
+        raise error
+    evidence = entry.get("evidence")
+    try:
+        bound = None if evidence is None else _journaled_evidence(evidence, position)
+    except Error as unreadable:
+        raise _Unreadable(unreadable) from None
+    return _Recorded(entry.get("value"), bound)
+
+
+class _Unreadable(Exception):
+    """A journal entry whose outcome cannot be read: the replay breaks with bad_journal."""
+
+    def __init__(self, error: Error):
+        super().__init__(error.message)
+        self.error = error
 
 
 class ModelRole:
@@ -293,7 +507,7 @@ class ModelRole:
         self._role = role
 
     def __await__(self) -> Generator[Any, None, Any]:
-        return self._ctx._model(self._role, {}).__await__()
+        return self._ctx._model(self._role, lambda: {}).__await__()
 
     def __getattr__(self, method: str) -> Callable[..., Awaitable[Any]]:
         if method.startswith("__"):
@@ -385,55 +599,69 @@ class ScriptContext:
     # -- the replay --
 
     def _perform(self, request: _Request) -> Any:
+        """The journaled outcome (a _Recorded) of the next action, its journaled error raised, or _SUSPEND."""
         replay = self._replay
-        if replay.broken is not None or replay.requested is not None:
+        if replay.stopped:
             return _SUSPEND
         if replay.cursor < len(replay.journal):
             entry = replay.journal[replay.cursor]
             position = replay.cursor
             replay.cursor += 1
-            entry_type, _ = _member(entry, "type")
-            entry_name, has_name = _member(entry, "name")
-            if not isinstance(entry_name, str):
-                has_name = False
-            entry_args, has_args = _member(entry, "args")
-            same_name = (request.name is None and not has_name) or (
-                request.name is not None and has_name and request.name == entry_name
-            )
-            if entry_type == request.kind and same_name and entry_args == request.args:
-                failure, failed = _member(entry, "error")
-                if failed:
-                    raise _journaled_error(failure)
-                return entry
-            recorded_type = entry_type if isinstance(entry_type, str) else "?"
-            recorded_args = entry_args if isinstance(entry_args, str) and has_args else "?"
-            replay.broken = _not_deterministic(
-                f"step {position + 1} asked for {request.kind} {request.name if request.name is not None else '-'} "
-                f"with arguments {request.args}, but the journal records {recorded_type} "
-                f"{entry_name if has_name else '-'} with arguments {recorded_args}"
+            # Every entry is an object with a recordable type and args (_read_state).
+            entry_type = entry.get("type")
+            entry_name = entry.get("name") if isinstance(entry.get("name"), str) else None
+            entry_args = entry.get("args")
+            if entry_type == request.kind and entry_name == request.name and entry_args == request.args:
+                try:
+                    return _read_entry(entry, position)
+                except _Unreadable as unreadable:
+                    replay.break_with(unreadable.error)
+                    return _SUSPEND
+            replay.break_with(
+                _not_deterministic(
+                    position,
+                    f"step {position + 1} asked for {request.kind} {request.name if request.name is not None else '-'} "
+                    f"with arguments {request.args}, but the journal records {entry_type} "
+                    f"{entry_name if entry_name is not None else '-'} with arguments {entry_args}",
+                )
             )
             return _SUSPEND
         replay.requested = request
         return _SUSPEND
 
-    def _step(self, request: Callable[[], _Request], finish: Callable[[Any], Any]) -> _Step:
+    def _step(self, build: Callable[[], _Request], finish: Callable[[_Recorded], Any]) -> _Step:
+        """An action, described by build when it is awaited. An action the script cannot describe
+        (bad_arguments) is not an error the script sees: the replay stops and the decide call fails."""
+
         def perform() -> Any:
-            outcome = self._perform(request())
+            replay = self._replay
+            if replay.stopped:
+                return _SUSPEND
+            try:
+                request = build()
+            except Error as error:
+                replay.break_with(error)
+                return _SUSPEND
+            outcome = self._perform(request)
             if outcome is _SUSPEND:
                 return outcome
             return finish(outcome)
 
         return _Step(perform)
 
+    def _refuse(self, error: Error) -> Error:
+        """Stop the replay with error (bad_arguments of an ending or an emit) and return it to raise."""
+        return self._replay.break_with(error)
+
     # -- actions --
 
-    def _model(self, role: str, args: Any) -> _Step:
+    def _model(self, role: str, args: Callable[[], Any]) -> _Step:
         def request() -> _Request:
-            arguments = _script_args(args, "a model call")
+            arguments = _script_args(args(), "a model call")
             _check_name(role)
             return _Request("model", role, _digest(arguments), Action(type="model", name=role, args=arguments))
 
-        return self._step(request, lambda entry: _member(entry, "value")[0])
+        return self._step(request, lambda recorded: recorded.value)
 
     def model(self, role: str, args: Any = MISSING, /, **kwargs: Any) -> Any:
         """Ask the model role for output; await the result for the complete output (the value of the
@@ -441,27 +669,11 @@ class ScriptContext:
         (:class:`ModelRole`)."""
         if args is MISSING and not kwargs:
             return ModelRole(self, role)
-        return self._model(role, _merge(args, kwargs, "a model call"))
+        return self._model(role, lambda: _merge(args, kwargs, "a model call"))
 
     def _structured(self, role: str, method: str, fields: Mapping[str, Any]) -> Awaitable[Any]:
-        try:
-            text = _json.canonical(encode(dict(fields)))
-        except (TypeError, ValueError) as exc:
-            raise _internal(f"the fields of {method} cannot be encoded: {exc}") from None
-        request = {
-            "messages": [{"role": "user", "content": text}],
-            "tools": [
-                {
-                    "name": method,
-                    "description": f"Answer the request by calling {method} with the result.",
-                    "input_schema": {"type": "object"},
-                }
-            ],
-        }
-
-        def answer(entry: Any) -> Any:
-            value, _ = _member(entry, "value")
-            calls, _ = _member(value, "tool_calls")
+        def answer(recorded: _Recorded) -> Any:
+            calls, _ = _member(recorded.value, "tool_calls")
             for proposed in calls if isinstance(calls, list) else []:
                 if isinstance(proposed, dict) and proposed.get("name") == method:
                     args = proposed.get("args")
@@ -474,6 +686,20 @@ class ScriptContext:
             raise Error(Code.VALIDATION_FAILED, f"the model role {role} did not call {method}")
 
         def build() -> _Request:
+            try:
+                text = _json.canonical(encode(dict(fields)))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise _bad_arguments(f"the fields of {method} cannot be encoded: {exc}") from None
+            request = {
+                "messages": [{"role": "user", "content": text}],
+                "tools": [
+                    {
+                        "name": method,
+                        "description": f"Answer the request by calling {method} with the result.",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
+            }
             _check_name(role)
             return _Request("model", role, _digest(request), Action(type="model", name=role, args=request))
 
@@ -481,21 +707,22 @@ class ScriptContext:
 
     def tool(self, name: str, args: Any = None, /, **kwargs: Any) -> Awaitable[ToolOutcome]:
         """Execute the tool on the run's default workspace; the result is a :class:`ToolOutcome`."""
-        return self._tool_on(None, name, _merge(args, kwargs, "a tool call"))
+        return self._tool_on(None, name, lambda: _merge(args, kwargs, "a tool call"))
 
     def tool_in(self, workspace: Any, name: str, args: Any = None, /, **kwargs: Any) -> Awaitable[ToolOutcome]:
         """Execute the tool on a workspace of the run (capability workspaces); workspace is its ID or a
         :class:`Trial`."""
         if isinstance(workspace, Trial):
             workspace = workspace.workspace
-        return self._tool_on(workspace, name, _merge(args, kwargs, "a tool call"), check_workspace=True)
+        return self._tool_on(workspace, name, lambda: _merge(args, kwargs, "a tool call"), check_workspace=True)
 
-    def _tool_on(self, workspace: str | None, name: str, args: Any, check_workspace: bool = False) -> _Step:
+    def _tool_on(self, workspace: Any, name: str, args: Callable[[], Any], check_workspace: bool = False) -> _Step:
         def request() -> _Request:
             if check_workspace:
-                _check_workspace(workspace)  # type: ignore[arg-type]
-            arguments = _script_args(args, "a tool call")
+                _check_workspace(workspace)
+            arguments = _script_args(args(), "a tool call")
             _check_name(name)
+            # The workspace is part of what is asked for: its ID is hashed with the arguments.
             keyed = arguments
             if workspace:
                 keyed = dict(arguments)
@@ -504,44 +731,57 @@ class ScriptContext:
                 "tool", name, _digest(keyed), Action(type="tool", name=name, args=arguments, workspace=workspace or None)
             )
 
-        def outcome(entry: Any) -> ToolOutcome:
-            evidence, has_evidence = _member(entry, "evidence")
-            return ToolOutcome(
-                value=_member(entry, "value")[0], evidence=_journaled_evidence(evidence) if has_evidence else None
-            )
+        return self._step(request, lambda recorded: ToolOutcome(value=recorded.value, evidence=recorded.evidence))
 
-        return self._step(request, outcome)
-
-    def input(self, prompt: str) -> Awaitable[Any]:
+    def input(self, prompt: str, schema: Any = None) -> Awaitable[Any]:
         """Ask the host for information and suspend the run until it answers (capability input); the
-        result is the host's value."""
+        result is the host's value. ``schema``, a JSON Schema (an object or a boolean), tells the host what
+        the answer must satisfy; it is part of what is asked for, hashed with the prompt (section 6.8.4).
+        ``None`` means no schema."""
 
         def request() -> _Request:
-            return _Request("input", None, _digest({"prompt": prompt}), Action(type="input", prompt=prompt))
+            if not isinstance(prompt, str):
+                raise _bad_arguments("the prompt of an input action is a string")
+            keyed: dict[str, Any] = {"prompt": prompt}
+            tree = None
+            if schema is not None:
+                tree = _tree(schema, "the schema of an input")
+                if not isinstance(tree, (dict, bool)):
+                    text = _json.serde_text(tree)
+                    shown = text[:80] + ("\u2026" if len(text) > 80 else "")
+                    raise _bad_arguments(
+                        f"the schema of an input: invalid JSON Schema {_json.rust_debug(shown)}: "
+                        "expected a JSON object or a boolean"
+                    )
+                keyed["schema"] = tree
+            return _Request("input", None, _digest(keyed), Action(type="input", prompt=prompt, schema=tree))
 
-        return self._step(request, lambda entry: _wrap(_member(entry, "value")[0]))
+        return self._step(request, lambda recorded: _wrap(recorded.value))
 
     def checkpoint(self, label: str | None = None) -> Awaitable[None]:
         """Record an explicit recovery point (capability checkpoint)."""
 
         def request() -> _Request:
+            if label is not None and not isinstance(label, str):
+                raise _bad_arguments("the label of a checkpoint is a string")
             return _Request("checkpoint", None, _digest({"label": label}), Action(type="checkpoint", label=label))
 
-        return self._step(request, lambda entry: None)
+        return self._step(request, lambda recorded: None)
 
     def emit(self, name: str, data: Any = MISSING) -> Awaitable[None]:
-        """Publish a custom event with the next decision (capability emit). Events emitted while recorded
-        steps are replayed were published when those steps were decided and are not repeated. The call
-        takes effect at once; awaiting it is optional."""
+        """Publish a custom event with the next decision (capability emit), with ``data`` when it is given
+        (``None`` is ``null``). Events emitted while recorded steps are replayed were published when those
+        steps were decided and are not repeated. A name that is not a valid name fails the decide call
+        (``bad_arguments``). The call takes effect at once; awaiting it is optional."""
         replay = self._replay
-        if replay.cursor == len(replay.journal) and replay.requested is None and replay.broken is None:
-            if data is MISSING:
-                replay.emits.append((name, MISSING))
-            else:
-                try:
-                    replay.emits.append((name, _json.to_tree(encode(data))))
-                except (TypeError, ValueError) as exc:
-                    replay.broken = _internal(f"the data of the custom event {name} cannot be encoded: {exc}")
+        if replay.stopped:
+            return _Done()
+        try:
+            _check_name(name)
+            if replay.cursor == len(replay.journal):
+                replay.emits.append((name, MISSING if data is MISSING else _tree(data, f"the data of the custom event {name}")))
+        except Error as error:
+            replay.break_with(error)
         return _Done()
 
     # -- outcomes --
@@ -549,25 +789,26 @@ class ScriptContext:
     def success(self, output: Any = MISSING, /, *, workspace: Any = None, **fields: Any) -> Outcome:
         """End the run with finish. The output is ``output``, or the keyword fields as an object. The run
         finishes with the candidate revision of ``workspace`` (an ID or a :class:`Trial`) when given, else
-        of the trial whose ``diff`` or which is among the fields, else of the default workspace."""
+        of the trial whose ``diff`` or which is among the fields, else of the default workspace. An ending
+        the script cannot describe fails the decide call (``bad_arguments``)."""
         if output is not MISSING and fields:
-            raise _internal("success takes an output or fields, not both")
+            raise self._refuse(_bad_arguments("success takes an output or fields, not both"))
         value = output if output is not MISSING else (dict(fields) if fields else None)
         if workspace is None:
             found = {item.workspace for item in fields.values() if isinstance(item, (Trial, TrialDiff))}
             if isinstance(output, (Trial, TrialDiff)):
                 found.add(output.workspace)
             if len(found) > 1:
-                raise _internal("the output names more than one trial workspace; pass workspace=")
+                raise self._refuse(_bad_arguments("the output names more than one trial workspace; pass workspace="))
             workspace = found.pop() if found else None
         if isinstance(workspace, (Trial, TrialDiff)):
             workspace = workspace.workspace
-        if workspace is not None:
-            _check_workspace(workspace)
         try:
-            encoded = _json.to_tree(encode(value))
-        except (TypeError, ValueError) as exc:
-            raise _internal(f"the output cannot be encoded: {exc}") from None
+            if workspace is not None:
+                _check_workspace(workspace)
+            encoded = _tree(value, "the output")
+        except Error as error:
+            raise self._refuse(error) from None
         return Outcome("finish", output=encoded, workspace=workspace)
 
     def success_in(self, workspace: Any, output: Any = MISSING, /, **fields: Any) -> Outcome:
@@ -579,10 +820,10 @@ class ScriptContext:
         means none, any other value becomes ``data.detail``; keyword fields join the data. Without a
         message, the message is the ``reason`` field."""
         try:
-            value = _json.to_tree(encode(data))
-            extra = _json.to_tree(encode(dict(fields)))
-        except (TypeError, ValueError) as exc:
-            raise _internal(f"the data cannot be encoded: {exc}") from None
+            value = _tree(data, "the data")
+            extra = _tree(dict(fields), "the data")
+        except Error as error:
+            raise self._refuse(error) from None
         if value is None:
             members = None
         elif isinstance(value, dict):
@@ -594,12 +835,14 @@ class ScriptContext:
         if message is None:
             reason = fields.get("reason")
             message = reason if isinstance(reason, str) else "the script is blocked"
+        if not isinstance(message, str):
+            raise self._refuse(_bad_arguments("the reason of blocked is a string"))
         return Outcome("fail", error=Error(Code.BLOCKED, message, data=members))
 
     def fail(self, error: Error) -> Outcome:
         """End the run with fail and the error."""
         if not isinstance(error, Error):
-            raise _internal("fail needs an Error")
+            raise self._refuse(_bad_arguments("fail needs an Error"))
         return Outcome("fail", error=error)
 
 
@@ -608,7 +851,7 @@ def _merge(args: Any, kwargs: Mapping[str, Any], what: str) -> Any:
         return None if args is MISSING else args
     if args is not MISSING and args is not None:
         if not isinstance(args, Mapping):
-            raise _internal(f"the arguments of {what} are a JSON object or keywords, not both")
+            raise _bad_arguments(f"the arguments of {what} are a JSON object or keywords, not both")
         return {**args, **kwargs}
     return dict(kwargs)
 
@@ -625,8 +868,12 @@ class Script:
     def __init__(self, script: ScriptFunction, *, journal_limit: int = DEFAULT_JOURNAL_LIMIT, description: str | None = None):
         if not inspect.iscoroutinefunction(script):
             raise TypeError("a script is an async function: async def script(ctx, ...)")
+        if isinstance(journal_limit, bool) or not isinstance(journal_limit, int):
+            raise TypeError("journal_limit is a number of bytes")
         self.script = script
-        self.journal_limit = journal_limit
+        #: The journal bound in effect, in bytes: the value given, clamped into MIN_JOURNAL_LIMIT to
+        #: MAX_JOURNAL_LIMIT (section 6.8.7).
+        self.journal_limit = min(max(journal_limit, MIN_JOURNAL_LIMIT), MAX_JOURNAL_LIMIT)
         self.description = description or (inspect.getdoc(script) or "").split("\n")[0] or None
         parameters = list(inspect.signature(script).parameters.values())[1:]
         self._parameters = [
@@ -636,55 +883,40 @@ class Script:
         ]
 
     def with_journal_limit(self, limit: int) -> "Script":
-        """The controller with the serialized state bounded to limit bytes."""
+        """The controller with the state it writes bounded to limit bytes of its RFC 8785 form, clamped into
+        :data:`MIN_JOURNAL_LIMIT` to :data:`MAX_JOURNAL_LIMIT`."""
         return Script(self.script, journal_limit=limit, description=self.description)
 
     async def decide(self, call: DecideCall) -> Decision:
         return self.decide_now(call)
 
     def decide_now(self, call: DecideCall) -> Decision:
-        """The decision for one call. Raises :class:`reins.Error` when the script cannot decide."""
-        state = call.state
-        if not isinstance(state, Mapping):
-            raise _internal("the controller state is not an object")
-        if "journal" not in state:
-            journal: list[Any] = []
-        elif isinstance(state["journal"], list):
-            journal = list(state["journal"])
-        else:
-            raise _internal("the script state has no journal")
+        """The decision for one call (section 6.8.5). Raises :class:`reins.Error` when the script cannot
+        decide: ``internal`` with a :class:`ScriptErrorReason` in ``data.reason``."""
+        journal, pending = _read_state(call.state)
         event = call.event
-        has_pending = "pending" in state
-        pending = state.get("pending")
-        if event.type == "start" and not has_pending:
-            pass
-        elif event.type == "start":
-            raise _internal("a start event for a script that already ran")
-        elif has_pending:
-            entry = event.to_json()
-            if not isinstance(entry, dict):
-                raise _internal("the event cannot be journaled")
-            entry = dict(entry)
-            entry_type, has_type = _member(entry, "type")
-            pending_type, has_pending_type = _member(pending, "type")
-            entry_name, has_name = _member(entry, "name")
-            pending_name, has_pending_name = _member(pending, "name")
-            if (
-                has_type != has_pending_type
-                or not _json.equal(entry_type, pending_type)
-                or has_name != has_pending_name
-                or not _json.equal(entry_name, pending_name)
-            ):
-                waited = pending_type if isinstance(pending_type, str) else "?"
-                raise _not_deterministic(f"the outcome of {event.type} arrived while the script waited for {waited}")
-            entry["args"] = _member(pending, "args")[0]
+        if event.type == "start":
+            if pending is not None:
+                raise _unexpected_event("a start event for a script that already ran")
+        elif pending is not None:
+            # The outcome of the previous action completes the pending journal entry.
+            waited = pending.get("type")
+            waited_name = pending.get("name") if isinstance(pending.get("name"), str) else None
+            name = event.name if isinstance(event.name, str) else None
+            if event.type != waited or name != waited_name:
+                raise _unexpected_event(
+                    f"the outcome of {event.type} {name if name is not None else '-'} arrived while the script "
+                    f"waited for {waited} {waited_name if waited_name is not None else '-'}"
+                )
+            entry = _entry_of(event)
+            entry["args"] = pending["args"]
             journal.append(entry)
         elif event.type == "finish" and event.error is not None:
             # A finish the verification gate rejected (capability verify): the run fails with the gate's
-            # error, as it does when verify is not negotiated.
-            return Decision(fail_with(event.error), state={"journal": journal})
+            # error, as it does when verify is not negotiated. Its state is measured too.
+            return self._decision({"journal": journal}, fail_with(event.error), [])
         else:
-            raise _internal(f"a {event.type} event without a pending script action")
+            raise _unexpected_event(f"a {event.type} event without a pending script action")
 
         replay = _Replay(journal)
         ctx = ScriptContext(call.input, call.run, replay)
@@ -728,7 +960,8 @@ class Script:
         if returned:
             if replay.cursor < len(replay.journal):
                 raise _not_deterministic(
-                    f"the script ended after {replay.cursor} steps, but the journal records {len(replay.journal)}"
+                    replay.cursor,
+                    f"the script ended after {replay.cursor} steps, but the journal records {len(replay.journal)}",
                 )
             if failure is not None:
                 from ._peer import error_for
@@ -747,21 +980,29 @@ class Script:
             if replay.requested.name is not None:
                 next_state["name"] = replay.requested.name
         else:
-            raise _internal("the script awaited something other than its context; scripts may only await ctx calls")
+            raise _script_error(
+                ScriptErrorReason.AWAITED_OUTSIDE,
+                "the script awaited something other than its context; scripts may only await ctx calls",
+            )
         new_state: dict[str, Any] = {"journal": replay.journal}
         if next_state is not None:
             new_state["pending"] = next_state
+        return self._decision(new_state, action, [EmitItem(name, data) for name, data in replay.emits])
+
+    def _decision(self, state: dict[str, Any], action: Action, emits: list[EmitItem]) -> Decision:
+        """The decision, once its state is known to fit the journal bound (section 6.8.7)."""
         try:
-            size = _json.utf8_length(_json.serde_text(new_state))
+            size = journal_size(state)
         except (TypeError, ValueError) as exc:
-            raise _internal(f"the script state cannot be encoded: {exc}") from None
+            raise _bad_journal(f"the script state cannot be encoded: {exc}") from None
         if size > self.journal_limit:
-            raise _internal(f"the script journal needs {size} bytes, more than its limit of {self.journal_limit} bytes")
-        emits = []
-        for name, data in replay.emits:
-            _check_name(name)
-            emits.append(EmitItem(name, data))
-        return Decision(action, state=new_state, emit=emits)
+            raise _script_error(
+                ScriptErrorReason.JOURNAL_LIMIT,
+                f"the script journal needs {size} bytes, more than its limit of {self.journal_limit} bytes",
+                limit=self.journal_limit,
+                size=size,
+            )
+        return Decision(action, state=state, emit=emits)
 
     def _arguments(self, task: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}

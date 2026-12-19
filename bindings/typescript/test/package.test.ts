@@ -184,7 +184,7 @@ await serve({ tools: [ping], name: "dist-worker" });
       result: {
         protocol: 1,
         worker: { name: "dist-worker", version: "0.1.0" },
-        capabilities: ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "children", "verify", "workspaces", "budget"],
+        capabilities: ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "children", "verify", "workspaces", "budget", "deadline"],
         provides: { tools: [{ name: "ping", description: "Pong.", input_schema: { type: "object" }, effects: [], idempotent: false }] },
       },
     });

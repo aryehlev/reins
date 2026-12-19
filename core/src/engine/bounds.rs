@@ -20,7 +20,7 @@
 
 use std::ops::RangeInclusive;
 
-use reins_protocol::common::{BoundEvidence, Evidence};
+use reins_protocol::common::{BoundEvidence, Evidence, Usage};
 use reins_protocol::config::RunConfig;
 use reins_protocol::controller::Action;
 use reins_protocol::depth::{too_deep, MAX_STATE_DEPTH, MAX_VALUE_DEPTH};
@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 
 use crate::controller::Decision;
 use crate::error::errors;
+use crate::record::FinalResult;
 
 /// Bounds on what the result of a run may hold (revision 1.4): each evidence item, the evidence
 /// bound to one revision, the file list of a diff reference and the whole result.
@@ -255,7 +256,8 @@ pub(crate) fn response_too_deep(response: &ResolveResponse) -> Option<ErrorObjec
 }
 
 /// A decision (section 6.5): `state` within [`MAX_STATE_DEPTH`], action arguments, `output`,
-/// the `data` of a `fail` error and of `emit` items within [`MAX_VALUE_DEPTH`]. The error is
+/// the `schema` of an `input` action, the `data` of a `fail` error and of `emit` items within
+/// [`MAX_VALUE_DEPTH`]. The error is
 /// the `invalid_message` that becomes `data.cause` of `controller_failed`, with `data.path` a
 /// pointer into the decide reply.
 pub(crate) fn decision_too_deep(decision: &Decision) -> Option<ErrorObject> {
@@ -275,6 +277,12 @@ pub(crate) fn decision_too_deep(decision: &Decision) -> Option<ErrorObject> {
             .data
             .as_ref()
             .and_then(|data| deep_map_at("/action/error/data", data, limit)),
+        // The schema of an `input` action travels in `input.requested` and in the `pending` of
+        // a result as a value does, so it is bounded as one.
+        Action::Input {
+            schema: Some(schema),
+            ..
+        } => deep_at("/action/schema", schema.as_value(), limit),
         _ => None,
     };
     let found = found.or_else(|| {
@@ -417,12 +425,66 @@ fn evidence_limit(tool: &str, index: usize, limit: u64, bound: &str, size: u64) 
     .with_data("size", size)
 }
 
+/// The most bytes of its message that the `data.cause` of a [`failure_too_large`] keeps.
+pub(crate) const CAUSE_MESSAGE_BYTES: usize = 4_096;
+
+/// The size the end of a run gives its result (section 8.10), from what the reducer would
+/// record: its final event (`run.completed` or `run.failed`), or the result a `result` reply
+/// carries with the usage (for a failed run, the error next to the diffs and evidence of the
+/// partial result), whichever is larger, plus [`ResultLimits::ENVELOPE_BYTES`].
+pub(crate) fn final_size(event: &Value, result: Option<(&FinalResult, &Usage)>) -> u64 {
+    let result = result.map_or(0, |(result, usage)| {
+        json_size(result).saturating_add(json_size(usage))
+    });
+    json_size(event)
+        .max(result)
+        .saturating_add(ResultLimits::ENVELOPE_BYTES)
+}
+
+/// The end of a run with `error`, which a controller gave (a `fail` action or an error reply),
+/// when its result would take `size` bytes (see [`final_size`]): `None` when that fits within
+/// `result_bytes`; otherwise the failure the run ends with instead, so that its result and
+/// `run.failed` still fit in one message (section 8.10, revision 1.4): `controller_failed` with
+/// `data.reason` `result_too_large`, `limit`, `bound` and `size`, and as `data.cause` the error
+/// without its `data` and with at most [`CAUSE_MESSAGE_BYTES`] of its message.
+pub(crate) fn failure_too_large(
+    limits: &ResultLimits,
+    size: u64,
+    error: &ErrorObject,
+) -> Option<ErrorObject> {
+    if size <= limits.result_bytes {
+        return None;
+    }
+    let limit = limits.result_bytes;
+    let mut cause = without_data(error);
+    if cause.message.len() > CAUSE_MESSAGE_BYTES {
+        let mut end = CAUSE_MESSAGE_BYTES;
+        while !cause.message.is_char_boundary(end) {
+            end -= 1;
+        }
+        cause.message.truncate(end);
+    }
+    Some(
+        ErrorObject::new(
+            ErrorCode::ControllerFailed,
+            format!(
+                "the failure the controller gave would make the result of the run take {size} \
+                 bytes, more than {limit}; data.cause holds it without its data"
+            ),
+        )
+        .with_cause(&cause)
+        .with_data("reason", "result_too_large")
+        .with_data("limit", limit)
+        .with_data("bound", ResultLimits::RESULT_BOUND)
+        .with_data("size", size),
+    )
+}
+
 /// The size a `finish` would give the result (section 8.10): the serialized `run.completed`
-/// event plus [`ResultLimits::ENVELOPE_BYTES`]. `None` when it fits within `result_bytes`;
-/// otherwise the failure the run ends with instead: `controller_failed` with `data.cause`
-/// `internal`, `data.reason` `result_too_large`, `limit`, `bound` and `size`.
-pub(crate) fn result_too_large(limits: &ResultLimits, completed: &Value) -> Option<ErrorObject> {
-    let size = json_size(completed).saturating_add(ResultLimits::ENVELOPE_BYTES);
+/// event plus [`ResultLimits::ENVELOPE_BYTES`] (see [`final_size`]). `None` when it fits within
+/// `result_bytes`; otherwise the failure the run ends with instead: `controller_failed` with
+/// `data.cause` `internal`, `data.reason` `result_too_large`, `limit`, `bound` and `size`.
+pub(crate) fn result_too_large(limits: &ResultLimits, size: u64) -> Option<ErrorObject> {
     if size <= limits.result_bytes {
         return None;
     }
@@ -656,9 +718,9 @@ mod tests {
     fn a_result_is_measured_with_its_envelope() {
         let limits = ResultLimits::default().with_result_bytes(0).clamped();
         let fits = json!({"output": "x".repeat(1_048_576 - 5_000)});
-        assert!(result_too_large(&limits, &fits).is_none());
+        assert!(result_too_large(&limits, final_size(&fits, None)).is_none());
         let over = json!({"output": "x".repeat(1_048_576 - 4_000)});
-        let error = result_too_large(&limits, &over).unwrap();
+        let error = result_too_large(&limits, final_size(&over, None)).unwrap();
         assert_eq!(error.code, ErrorCode::ControllerFailed);
         assert_eq!(error.cause().unwrap().code, ErrorCode::Internal);
         assert_eq!(
@@ -679,5 +741,57 @@ mod tests {
         assert_eq!(files_within(&none, files.clone()), None, "the bound is 0");
         let limits = ResultLimits::default();
         assert_eq!(files_within(&limits, files.clone()), Some(files));
+    }
+
+    #[test]
+    fn a_failure_is_measured_with_its_result_and_replaced_by_a_brief_one() {
+        let limits = ResultLimits::default().with_result_bytes(0).clamped();
+        let event = json!({"type": "run.failed", "error": {"code": "x", "message": "m"}});
+        // The result of a failed run holds the evidence of its partial result too: the larger of
+        // the two is measured.
+        let result = FinalResult {
+            output: None,
+            diffs: Vec::new(),
+            evidence: Vec::new(),
+            error: Some(
+                ErrorObject::new(ErrorCode::ControllerFailed, "m")
+                    .with_data("blob", "y".repeat(2_000_000)),
+            ),
+        };
+        let usage = Usage::default();
+        let size = final_size(&event, Some((&result, &usage)));
+        assert_eq!(
+            size,
+            json_size(&result) + json_size(&usage) + ResultLimits::ENVELOPE_BYTES
+        );
+        assert!(failure_too_large(&limits, 1_048_576, &event_error(&event)).is_none());
+
+        let long = "é".repeat(CAUSE_MESSAGE_BYTES);
+        let error = ErrorObject::new(ErrorCode::ToolFailed, long.clone())
+            .with_data("blob", "y".repeat(2_000_000));
+        let replaced = failure_too_large(&limits, size, &error).unwrap();
+        assert_eq!(replaced.code, ErrorCode::ControllerFailed);
+        assert_eq!(
+            replaced.data_member("reason"),
+            Some(&json!("result_too_large"))
+        );
+        assert_eq!(replaced.data_member("limit"), Some(&json!(1_048_576)));
+        assert_eq!(
+            replaced.data_member("bound"),
+            Some(&json!("results.result_bytes"))
+        );
+        assert_eq!(replaced.data_member("size"), Some(&json!(size)));
+        let cause = replaced.cause().unwrap();
+        assert_eq!(cause.code, ErrorCode::ToolFailed);
+        assert_eq!(cause.data, None);
+        // The message is cut at a character boundary within the bound.
+        assert!(cause.message.len() <= CAUSE_MESSAGE_BYTES);
+        assert!(cause.message.len() > CAUSE_MESSAGE_BYTES - 2);
+        assert!(long.starts_with(&cause.message));
+        assert!(json_size(&replaced) < 2 * CAUSE_MESSAGE_BYTES as u64);
+    }
+
+    fn event_error(event: &Value) -> ErrorObject {
+        serde_json::from_value(event["error"].clone()).unwrap()
     }
 }

@@ -21,6 +21,8 @@ type host struct {
 	changed  *sync.Cond
 	calls    map[[2]string]*record
 	problems []string
+	// released are the holds a release step named (protocol replies with "hold").
+	released map[string]chan struct{}
 }
 
 type record struct {
@@ -30,7 +32,7 @@ type record struct {
 }
 
 func newHost(spec map[string]any) *host {
-	h := &host{spec: spec, calls: map[[2]string]*record{}}
+	h := &host{spec: spec, calls: map[[2]string]*record{}, released: map[string]chan struct{}{}}
 	h.changed = sync.NewCond(&h.mu)
 	return h
 }
@@ -62,6 +64,29 @@ func (h *host) invoked(kind, name string, request any) int {
 	h.calls[key].requests = append(h.calls[key].requests, request)
 	h.changed.Broadcast()
 	return h.calls[key].invoked - 1
+}
+
+// hold is the channel that a release step naming the hold closes.
+func (h *host) hold(name string) chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.released[name] == nil {
+		h.released[name] = make(chan struct{})
+	}
+	return h.released[name]
+}
+
+// release releases the hold: the replies waiting for it, and those that wait for it later, go
+// ahead at once.
+func (h *host) release(name string) {
+	released := h.hold(name)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	select {
+	case <-released:
+	default:
+		close(released)
+	}
 }
 
 func (h *host) cancelled(kind, name string) {
@@ -217,6 +242,9 @@ func decideContext(call reins.DecideCall) (map[string]any, error) {
 			return nil, err
 		}
 	}
+	if call.DeadlineMS > 0 {
+		members["deadline_ms"] = json.Number(fmt.Sprint(call.DeadlineMS))
+	}
 	return members, nil
 }
 
@@ -289,7 +317,8 @@ func pickReply(spec map[string]any, index int) map[string]any {
 	return reply
 }
 
-// answer plays a reply: progress items, then a value, an error, or blocking until cancelled.
+// answer plays a reply: progress items, then a value, an error, or blocking until cancelled;
+// a reply with a hold waits for its release before its value or error.
 func (h *host) answer(ctx context.Context, kind, name string, reply map[string]any, request any, progress func(any)) (any, []reins.Evidence, error) {
 	deltas, _ := reply["progress"].([]any)
 	for _, delta := range deltas {
@@ -312,6 +341,17 @@ func (h *host) answer(ctx context.Context, kind, name string, reply map[string]a
 			return nil, nil, &reins.Error{Code: reins.CodeDeadlineExceeded, Message: kind + " " + name + " reached its deadline"}
 		case <-limit.C:
 			return nil, nil, &reins.Error{Code: reins.CodeDeadlineExceeded, Message: kind + " " + name + " was not cancelled"}
+		}
+	}
+	if hold, ok := reply["hold"].(string); ok {
+		select {
+		case <-h.hold(hold):
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				h.cancelled(kind, name)
+				return nil, nil, &reins.Error{Code: reins.CodeCancelled, Message: kind + " " + name + " was cancelled"}
+			}
+			return nil, nil, &reins.Error{Code: reins.CodeDeadlineExceeded, Message: kind + " " + name + " reached its deadline"}
 		}
 	}
 	if failure, ok := reply["error"]; ok {

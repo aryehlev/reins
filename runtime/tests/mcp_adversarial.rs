@@ -151,6 +151,7 @@ async fn eventually_gone(pid: u64) {
 const EVERY_GRANT: [&str; 5] = ["fs.read", "fs.write", "exec", "net", "model"];
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_tool_of_undeclared_effects_runs_only_when_the_host_allows_it_explicitly() {
     if !python() {
         return;
@@ -305,6 +306,7 @@ async fn a_tool_of_undeclared_effects_runs_only_when_the_host_allows_it_explicit
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn servers_with_the_same_tool_names_stay_apart() {
     if !python() {
         return;
@@ -354,6 +356,7 @@ async fn servers_with_the_same_tool_names_stay_apart() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn servers_that_crash_while_starting_or_in_a_call() {
     if !python() {
         return;
@@ -426,6 +429,7 @@ async fn servers_that_crash_while_starting_or_in_a_call() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_runtime_that_stops_with_a_call_in_flight_leaves_no_process_behind() {
     if !python() {
         return;
@@ -489,6 +493,7 @@ async fn a_runtime_that_stops_with_a_call_in_flight_leaves_no_process_behind() {
 const BASELINE: [&str; 6] = ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR"];
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_binary_gives_a_server_the_baseline_and_its_env_only() {
     if !python() {
         return;
@@ -617,6 +622,7 @@ fn started_pids(dir: &Path) -> Vec<u64> {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_servers_of_a_run_are_stopped_however_it_ends() {
     if !python() {
         return;
@@ -699,6 +705,7 @@ async fn the_servers_of_a_run_are_stopped_however_it_ends() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_runtime_that_stops_while_a_server_starts_stops_promptly() {
     if !python() {
         return;

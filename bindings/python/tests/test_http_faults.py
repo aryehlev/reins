@@ -410,6 +410,18 @@ class LeaseServer(RawServer):
         #: The answer to a renewal; None holds the renewal unanswered.
         self.renew: Callable[[str], bytes | None] = (
             lambda lease: answer(200, '{"expires_in_ms":400}' if lease == "l-slow" else '{"expires_in_ms":30000}'))
+        #: How many more times a step ("<lease>/renew", "<lease>/delta", "<lease>/reply") fails with a transport
+        #: failure (the connection closes without an answer), as while the runtime restarts.
+        self.fail: dict[str, int] = {}
+        #: When each step arrived, by step, failed or not.
+        self.attempts: dict[str, list[float]] = {}
+
+    def _broken(self, key: str) -> bool:
+        self.attempts.setdefault(key, []).append(time.monotonic())
+        if self.fail.get(key, 0) > 0:
+            self.fail[key] -= 1
+            return True
+        return False
 
     def offer(self, lease: str, expires_ms: int, request: dict[str, Any]) -> None:
         self.queue.append(json.dumps({"lease": lease, "expires_in_ms": expires_ms, "request": request}, ensure_ascii=False))
@@ -427,6 +439,8 @@ class LeaseServer(RawServer):
         elif path.endswith("/renew"):
             lease = path.split("/")[5]
             self.renewals[lease] = self.renewals.get(lease, 0) + 1
+            if self._broken(lease + "/renew"):
+                return
             renewal = self.renew(lease)
             if renewal is None:
                 await conn.hold()
@@ -434,6 +448,8 @@ class LeaseServer(RawServer):
             await conn.write(renewal)
         else:
             parts = path.split("/")
+            if self._broken(parts[5] + "/" + parts[6]):
+                return
             self.posts.setdefault(parts[5] + "/" + parts[6], []).append(request["body"])
             await conn.write(answer(200, "{}"))
             self.posted.set()
@@ -561,6 +577,105 @@ def test_renewals_are_bounded() -> None:
                 async with asyncio.timeout(15):
                     await stopped.wait()
                 assert "l-hung/reply" not in server.posts
+            finally:
+                await client.close()
+            await server.wait_open(0)
+
+    run(main(), timeout=60)
+
+
+def test_the_lease_loop_keeps_working_through_a_transport_failure_of_renew() -> None:
+    """The worker capability durable_leases (protocol section 11.6, revision 1.4): the announcement lists it, and
+    a renewal, delta or reply that fails with a transport failure (the runtime is restarting) leaves the handler
+    running and is sent again after a growing pause (50 ms, doubled up to 1 s) until it is answered: the handler
+    is not cancelled, the delta is not dropped, and the reply arrives."""
+    renewed = asyncio.Event()
+    cancelled: list[str] = []
+
+    @reins.tool("durable", input_schema={"type": "object"})
+    async def durable(call: reins.ToolCall, progress: Any) -> Any:
+        progress({"step": 1})
+        try:
+            await renewed.wait()
+        except asyncio.CancelledError:
+            cancelled.append(call.id)
+            raise
+        return "kept"
+
+    def gaps(times: list[float]) -> list[float]:
+        return [later - earlier for earlier, later in zip(times, times[1:])]
+
+    async def main() -> None:
+        async with LeaseServer() as server:
+            def renew(lease: str) -> bytes:
+                renewed.set()
+                return answer(200, '{"expires_in_ms":2000}')
+
+            server.renew = renew
+            server.fail = {"l-d/renew": 3, "l-d/delta": 2, "l-d/reply": 3}
+            client = await aio.connect_http(server.url, new_token(), worker="w", tools=[durable], leases=1,
+                                           shutdown_timeout=0.5, logger=lambda text: None)
+            try:
+                hello = next(request for request in server.requests if request["target"].endswith("/hello"))
+                assert "durable_leases" in json.loads(hello["body"])["capabilities"]
+                # The lease expires in 2 s, so the first renewal is sent after 1 s; it and the next two fail.
+                server.offer("l-d", 2000, invoke("c1", "durable", {}))
+                reply = json.loads((await server.wait_post("l-d/reply"))[0])
+                assert reply == {"v": 1, "id": "c1", "value": "kept"}, reply
+                assert cancelled == []
+                assert [json.loads(body)["delta"] for body in server.posts["l-d/delta"]] == [{"step": 1}]
+                assert len(server.attempts["l-d/delta"]) == 3, server.attempts
+                assert len(server.attempts["l-d/renew"]) == 4 and len(server.attempts["l-d/reply"]) == 4, server.attempts
+                # The pauses grow: 50, 100 and 200 ms (timers only run late, so each is at least its pause).
+                for step in ("l-d/renew", "l-d/reply"):
+                    pauses = gaps(server.attempts[step])
+                    assert pauses[0] >= 0.045 and pauses[1] >= 0.095 and pauses[2] >= 0.195, (step, pauses)
+                    assert pauses[2] > pauses[0] + 0.05, (step, pauses)
+            finally:
+                await client.close()
+            await server.wait_open(0)
+
+    run(main(), timeout=60)
+
+
+def test_a_lease_keeps_a_bounded_backlog_of_deltas_while_the_runtime_does_not_take_them() -> None:
+    """While the runtime does not take a lease's deltas (a transport failure: it is restarting), the deltas the
+    handler writes wait behind the one being sent again, but at most 64 of them and at most 1 MiB together: the
+    oldest are dropped to make room for a new one (a delta is progress), the dropping is logged once, the newest
+    arrive in order once the runtime answers again, and the reply is never dropped."""
+    release = asyncio.Event()
+    logs: list[str] = []
+
+    @reins.tool("chatty", input_schema={"type": "object"})
+    async def chatty(call: reins.ToolCall, progress: Any) -> Any:
+        for step in range(call.args["count"]):
+            progress({"step": step, "pad": "x" * call.args["pad"]})
+        await release.wait()
+        return "done"
+
+    async def main() -> None:
+        async with LeaseServer() as server:
+            client = await aio.connect_http(server.url, new_token(), worker="w", tools=[chatty], leases=1,
+                                           shutdown_timeout=0.5, logger=logs.append)
+            try:
+                # 500 small deltas keep the newest 64; 40 of about 100 kB keep the newest 10 (1 MiB). The one
+                # being sent again when the backlog filled may arrive too.
+                for lease, count, pad, most in (("l-n", 500, 0, 64), ("l-b", 40, 100_000, 10)):
+                    release.clear()
+                    server.fail[lease + "/delta"] = 1 << 30
+                    server.offer(lease, 30000, invoke("c-" + lease, "chatty", {"count": count, "pad": pad}))
+                    async with asyncio.timeout(30):
+                        while len(server.attempts.get(lease + "/delta", [])) < 3:
+                            await asyncio.sleep(0.01)
+                    server.fail[lease + "/delta"] = 0
+                    release.set()
+                    reply = json.loads((await server.wait_post(lease + "/reply"))[0])
+                    assert reply == {"v": 1, "id": "c-" + lease, "value": "done"}, reply
+                    steps = [json.loads(body)["delta"]["step"] for body in server.posts[lease + "/delta"]]
+                    assert most <= len(steps) <= most + 1, (lease, len(steps))
+                    assert steps == sorted(set(steps)) and steps[-most:] == list(range(count - most, count)), (lease, steps)
+                dropped = [line for line in logs if "the oldest waiting deltas are dropped" in line]
+                assert len(dropped) == 2, logs
             finally:
                 await client.close()
             await server.wait_open(0)

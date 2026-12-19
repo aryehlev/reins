@@ -39,6 +39,12 @@ fn deep_map(levels: usize) -> Map<String, Value> {
     map
 }
 
+/// An input schema of depth `levels` that accepts every array: `{"type": "array", "x_deep": …}`
+/// (a member a validator ignores).
+fn deep_schema(levels: usize) -> Value {
+    json!({"type": "array", "x_deep": nested(levels - 1)})
+}
+
 /// `prefix` followed by `zeros` reference tokens `0`.
 fn pointer(prefix: &str, zeros: usize) -> String {
     format!("{prefix}{}", "/0".repeat(zeros))
@@ -68,7 +74,7 @@ fn deep_tool() -> FnTool {
         "effects": [],
         "idempotent": true
     }));
-    FnTool::new(declaration, |call, _progress, _cancel| async move {
+    FnTool::new(declaration, |call, progress, _cancel| async move {
         let levels = call.args.get("levels").and_then(Value::as_u64).unwrap_or(1) as usize;
         match call.args.get("mode").and_then(Value::as_str) {
             Some("evidence") => {
@@ -82,6 +88,12 @@ fn deep_tool() -> FnTool {
                 let mut error = ErrorObject::new(ErrorCode::ToolFailed, "the tool broke");
                 error.data = Some(deep_map(levels));
                 Err(error)
+            }
+            Some("progress") => {
+                // A delta of `levels`, then one level deeper.
+                progress.send(nested(levels));
+                progress.send(nested(levels + 1));
+                Ok(ToolOutput::new(json!(1)))
             }
             _ => Ok(ToolOutput::new(nested(levels))),
         }
@@ -358,6 +370,19 @@ async fn every_value_of_a_decision_is_checked_with_its_path() {
             Some(nested(MAX_VALUE_DEPTH + 1)),
             pointer("/emit/0/data", 100),
         ),
+        // The schema of an `input` action travels in `input.requested` and in `pending`.
+        (
+            json!({"type": "input", "prompt": "?", "schema": deep_schema(MAX_VALUE_DEPTH + 1)}),
+            None,
+            pointer("/action/schema/x_deep", 99),
+        ),
+        // As deep as a decide reply may carry it (the reply then nests 127 levels): in an
+        // `events` page, `input.requested` would nest 129.
+        (
+            json!({"type": "input", "prompt": "?", "schema": deep_schema(125)}),
+            None,
+            pointer("/action/schema/x_deep", 99),
+        ),
     ];
     for (index, (next, emit, path)) in cases.into_iter().enumerate() {
         let mut decision = Decision::new(Map::new(), action(next));
@@ -557,6 +582,79 @@ fn carriers(kind: MessageKind, message: &Value) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn a_delta_too_deep_is_dropped_and_its_events_stay_within_the_limit() {
+    // A stream item may carry a delta as deep as its line allows; the ephemeral event derived
+    // from it wraps it in more levels. Deltas within the floor are forwarded, deeper ones are
+    // dropped (the call goes on).
+    let harness = Harness::new();
+    let recorder = Arc::new(Recorder {
+        check: harness.check.clone(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let decide = FnController::new(move |call: DecideCall| {
+        let next = match &call.event {
+            ControllerEvent::Start => json!({"type": "tool", "name": "deep",
+                "args": {"mode": "progress", "levels": MAX_VALUE_DEPTH}}),
+            ControllerEvent::Tool { result: Ok(_), .. } => {
+                json!({"type": "model", "name": "coder", "args": {}})
+            }
+            ControllerEvent::Model { result: Ok(value), .. } => {
+                json!({"type": "finish", "output": value})
+            }
+            other => json!({"type": "fail", "error": {"code": "internal", "message": other.event_type()}}),
+        };
+        Ok(Decision::new(Map::new(), action(next)))
+    });
+    let provider = ScriptedProvider::new().respond(
+        "coder",
+        ScriptedResponse::value(json!("done")).streaming(vec![
+            nested(MAX_VALUE_DEPTH),
+            nested(MAX_VALUE_DEPTH + 1),
+            // As deep as a stream item's line may carry it.
+            nested(MAX_NESTING_DEPTH - 1),
+        ]),
+    );
+    let engine = harness
+        .builder()
+        .tap(recorder.clone())
+        .controller("c", controller(decide))
+        .tool(tool(deep_tool()))
+        .model_provider("scripted", Arc::new(provider))
+        .build()
+        .unwrap();
+    let run = engine
+        .start(start_params("deltas", json!({}), None, run_config()))
+        .await
+        .unwrap()
+        .run;
+    let result = ended(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(result.output, Some(json!("done")));
+
+    let seen = recorder.seen.lock().unwrap().clone();
+    let deltas = |kind: &str| -> Vec<usize> {
+        seen.iter()
+            .filter(|(seen, message)| *seen == MessageKind::Event && message["type"] == kind)
+            .map(|(_, message)| depth(&message["delta"]))
+            .collect()
+    };
+    // The delta at the floor is forwarded; the deeper ones are dropped.
+    assert_eq!(deltas("tool.progress"), [MAX_VALUE_DEPTH]);
+    assert_eq!(deltas("model.delta"), [MAX_VALUE_DEPTH]);
+    for (kind, message) in &seen {
+        for carrier in carriers(*kind, message) {
+            let levels = depth(&carrier);
+            assert!(
+                levels <= MAX_NESTING_DEPTH,
+                "a {kind:?} {} carrier nests {levels} levels",
+                message["type"]
+            );
+        }
+    }
+    harness.check.assert_clean();
+}
+
+#[tokio::test]
 async fn a_100_level_value_survives_every_derived_message() {
     let harness = Harness::new();
     let recorder = Arc::new(Recorder {
@@ -576,7 +674,9 @@ async fn a_100_level_value_survives_every_derived_message() {
             ControllerEvent::Tool { result: Err(_), .. } => {
                 json!({"type": "model", "name": "coder", "args": {"v": nested(MAX_VALUE_DEPTH - 1)}})
             }
-            ControllerEvent::Model { .. } => json!({"type": "input", "prompt": "?"}),
+            ControllerEvent::Model { .. } => {
+                json!({"type": "input", "prompt": "?", "schema": deep_schema(MAX_VALUE_DEPTH)})
+            }
             ControllerEvent::Input { result: Ok(value) } => {
                 json!({"type": "finish", "output": value})
             }

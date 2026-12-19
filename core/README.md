@@ -97,7 +97,7 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 |---|---|---|
 | `Controller` | `decide(DecideCall) -> Decision`; `decide_within(DecideCall, deadline_ms, CancelToken)`, which the engine calls with the time it waits for the reply when the run negotiated `deadline` (default: `decide`; `DecideCall::to_request_within` gives the wire request with `deadline_ms`); `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`); when it refuses them, `start` fails with `validation_failed` (stage `config`) carrying the factory's error as `data.cause` and its JSON pointer, made relative to the params of `start`, as `data.path` (`/max_repairs` becomes `/config/controller/options/max_repairs`) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
 | `ModelProvider` | `call(ModelCall, DeltaSink, CancelToken) -> ModelOutput { value, usage }` | `ScriptedProvider` |
-| `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`. `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
+| `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`; `reconcile_within(ToolCall, CancelToken)` is what the engine calls, with a token cancelled when it stops waiting (its reason `DeadlineExceeded` at the tool deadline), for a tool that hands the reconciliation to another party and must tell it why (default: `reconcile`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
 | `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; `decide_within(PolicyQuery, deadline_ms, CancelToken)` is what the engine calls, with the time it waits and a token cancelled with the run (default: `decide`); static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run. `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context` | `WorkspaceFiles` |
 | `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork | `MemoryWorkspace`, `MemoryWorkspaces` |
@@ -198,9 +198,10 @@ call is dropped; the first reason wins and a child token sees its parent's.
 Free-form values nest at most 100 levels (`reins_protocol::depth::MAX_VALUE_DEPTH`), controller `state` 112, so
 every message derived from them stays within the codec's 128. Deeper values are refused where they enter:
 `start`, `signal` and `resolve` with `invalid_message` (`data.reason` `too_deep`, `data.limit`, `data.path` into
-the params); a decision with `controller_failed` whose `data.cause` is that `invalid_message`; a tool or model
+the params); a decision (its `state`, `args`, `output`, the `schema` of an `input` action, the `data` of a `fail` error and of `emit` items) with `controller_failed` whose `data.cause` is that `invalid_message`; a tool or model
 value or evidence `data` with `validation_failed` (stage `output`); error `data` of a tool or model with its own
-code, the error without its `data` as `data.cause`.
+code, the error without its `data` as `data.cause`. A stream delta deeper than 100 levels is dropped: deltas are progress
+for the host only, and the call goes on.
 
 `EngineBuilder::result_limits(ResultLimits)` sets the bounds that keep a result, the `run.completed` event and
 every page of `events` within one message; values are clamped into their bounds (`Engine::result_limits`
@@ -211,7 +212,7 @@ returns what applies):
 | `evidence_item_bytes` | 262 144 | 1 024 ..= 1 048 576 | a larger evidence item fails the call: `validation_failed`, `data.reason` `evidence_limit` |
 | `revision_evidence_bytes` | 4 194 304 | 65 536 ..= 8 388 608 | the same when the evidence bound to one revision would exceed it |
 | `diff_files_bytes` | 262 144 | 0 ..= 1 048 576 | a longer `DiffRef.files` is omitted; the diff artifact lists the files |
-| `result_bytes` | 16 711 680 | 1 048 576 ..= 16 711 680 | an accepted `finish` whose `run.completed` (plus 4 096 bytes) would be larger fails the run with `controller_failed`, `data.reason` `result_too_large`; a page of `events` holds fewer events than `limit` rather than exceed it, and at least one |
+| `result_bytes` | 16 711 680 | 1 048 576 ..= 16 711 680 | an accepted `finish` whose `run.completed` (plus 4 096 bytes) would be larger fails the run with `controller_failed`, `data.reason` `result_too_large`; so does a `fail` action or a controller's error reply whose `run.failed` or failed result would be larger, with the controller's error, without its `data` and with at most 4 096 bytes of its message, as `data.cause`; a page of `events` holds fewer events than `limit` rather than exceed it, and at least one |
 
 Each refusal carries `data.limit`, `data.bound` (the setting) and `data.size` where it applies.
 

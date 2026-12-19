@@ -86,12 +86,18 @@ class Capability:
     VERIFY = "verify"
     WORKSPACES = "workspaces"
     BUDGET = "budget"
+    #: Member ``deadline_ms`` of the decide request (revision 1.4).
+    DEADLINE = "deadline"
+    #: Worker capability: a lease of a call of a tool that is not idempotent survives a restart of the runtime
+    #: (section 11.6, revision 1.4). A remote worker lists it in its announcement; it is not offered in ``hello``.
+    DURABLE_LEASES = "durable_leases"
 
 
 #: The capabilities every connection has.
 BASE_CAPABILITIES: tuple[str, ...] = (Capability.MODEL, Capability.TOOL, Capability.FINISH, Capability.FAIL)
 
-#: Every capability of version 1, in the order of section 3.3.
+#: Every controller capability of version 1, in the order of section 3.3 (not the host capability
+#: ``remote_workers`` or the worker capability ``durable_leases``).
 ALL_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,
@@ -105,6 +111,7 @@ ALL_CAPABILITIES: tuple[str, ...] = (
     Capability.VERIFY,
     Capability.WORKSPACES,
     Capability.BUDGET,
+    Capability.DEADLINE,
 )
 
 

@@ -235,12 +235,15 @@ func sameJSON(a, b json.RawMessage) bool {
 	return jsonx.EqualJSON(a, b)
 }
 
+// sameDecision reports whether two decisions are the same: the same reply, or errors with the
+// same code and data (data.reason and its members, section 6.8.7), each with a message.
+// Messages are for people and differ between languages.
 func sameDecision(a, b decided) bool {
 	if (a.Error == nil) != (b.Error == nil) || (a.Reply == nil) != (b.Reply == nil) {
 		return false
 	}
 	if a.Error != nil {
-		return a.Error.Code == b.Error.Code && a.Error.Message == b.Error.Message &&
+		return a.Error.Code == b.Error.Code && a.Error.Message != "" && b.Error.Message != "" &&
 			sameJSON(mustJSONData(a.Error.Data), mustJSONData(b.Error.Data))
 	}
 	return sameJSON(a.Reply.State, b.Reply.State) && sameJSON(a.Reply.Action, b.Reply.Action) &&
@@ -488,7 +491,7 @@ func TestScriptJournalsAreSharedWithRust(t *testing.T) {
 	journalScenario(t, rust, "probe", `{"n":0}`, probeResponder("done"))
 	journalScenario(t, rust, "probe", `null`, probeResponder("done"))
 
-	// What each language rejects, with the same message.
+	// What each language rejects, with the same reason.
 	digest := func(args map[string]any) string { return jsonx.Digest([]byte(jsonx.CanonicalValue(args))) }
 	firstModel := digest(map[string]any{"i": 0, "ratio": 0.5, "text": "é\u2028<&>\U0001F600"})
 	request := func(input, state, event string) decideRequest {
@@ -532,8 +535,9 @@ func TestScriptJournalsAreSharedWithRust(t *testing.T) {
 		}
 	}
 
-	// The journal bound is measured identically: a model output that puts the state just over
-	// 1 MiB fails both with the same size in the message, and one just under passes both.
+	// The journal bound is measured identically (the RFC 8785 length): a model output that puts
+	// the state just over 1 MiB fails both with the same data.size, and one just under passes
+	// both.
 	first := rust.decide(t, "probe", probe(`{}`, `{"type":"start"}`))
 	for _, size := range []int{1<<20 - 520, 1<<20 - 260, 1 << 20} {
 		text := strings.Repeat("é\u2028\"x", size/8)

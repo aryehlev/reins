@@ -301,7 +301,7 @@ async fn examine(
         // Section 11.6: the lease is examined first, then the body.
         let worker = params["worker"].as_str().unwrap_or_default().to_owned();
         let lease = params["lease"].as_str().unwrap_or_default().to_owned();
-        if let Err(error) = shared.remote.check(&worker, &lease) {
+        if let Err(error) = shared.remote.check(&worker, &principal.name, &lease) {
             return Ok(error_response(error));
         }
     }
@@ -869,7 +869,9 @@ async fn worker(
             }
             let _: Map<String, Value> = read(Definition::EMPTY, Value::Object(body))?;
             let lease = params["lease"].as_str().unwrap_or_default();
-            let value = remote.step(&worker, lease, Step::Renew)?;
+            let value = remote
+                .step(&worker, &principal.name, lease, Step::Renew)
+                .await?;
             Ok(json_response(StatusCode::OK, &value))
         }
         "stream" | "reply" => {
@@ -879,7 +881,7 @@ async fn worker(
             } else {
                 Step::Reply(body, defect)
             };
-            let value = remote.step(&worker, lease, step)?;
+            let value = remote.step(&worker, &principal.name, lease, step).await?;
             Ok(json_response(StatusCode::OK, &value))
         }
         other => unreachable!("{other} is not a remote-worker step"),

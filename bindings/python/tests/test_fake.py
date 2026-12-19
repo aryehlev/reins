@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 import reins
-from reins import _json, aio
+from reins import _json, _schema, aio
 from reins.events import RunStarted, UnknownEvent
 
 from conftest import run, validate_outbound
@@ -60,7 +60,8 @@ class FakeRuntime:
         assert not self.invalid, "the host sent lines that do not validate:\n" + "\n".join(self.invalid)
 
 
-async def attach_fake(**options: Any) -> tuple[aio.Client, FakeRuntime]:
+async def attach_fake(hellos: list[dict[str, Any]] | None = None, **options: Any) -> tuple[aio.Client, FakeRuntime]:
+    """A client attached to a fake runtime; hellos, when given, receives the client's hello."""
     host_socket, fake_socket = socket.socketpair()
     host_reader, host_writer = await asyncio.open_connection(sock=host_socket)
     fake_reader, fake_writer = await asyncio.open_connection(sock=fake_socket)
@@ -69,6 +70,8 @@ async def attach_fake(**options: Any) -> tuple[aio.Client, FakeRuntime]:
     async def answer_hello() -> None:
         hello = await fake.next()
         assert hello["op"] == "hello"
+        if hellos is not None:
+            hellos.append(hello)
         fake.send({"v": 1, "id": hello["id"], "result": {"protocol": 1, "runtime": {"name": "fake", "version": "0"}, "capabilities": FAKE_CAPABILITIES}})
 
     answering = asyncio.create_task(answer_hello())
@@ -489,3 +492,57 @@ def test_every_registry_code_maps_to_an_error(code: str) -> None:
         await client.close()
 
     run(main())
+
+
+def test_served_controller_is_cancelled_at_its_deadline() -> None:
+    """With capability deadline a decide request carries deadline_ms (section 6.1): the served controller sees
+    it, its task is cancelled at the deadline, and the request is answered deadline_exceeded. Without it nothing
+    but a cancel ends the decision. A host offers the capability by default."""
+    seen: list[tuple[int | None, float | None]] = []
+    cancelled: list[str] = []
+
+    async def slow(call: reins.DecideCall) -> reins.Decision:
+        seen.append((call.deadline_ms, call.remaining()))
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            cancelled.append(call.id)
+            raise
+        raise AssertionError("not reached")
+
+    async def main() -> None:
+        hellos: list[dict[str, Any]] = []
+        client, fake = await attach_fake(hellos, controllers={"slow": slow})
+        assert "deadline" in hellos[0]["params"]["capabilities"], hellos
+        began = time.monotonic()
+        fake.send({"v": 1, "id": "run_1/0", "op": "decide", "run": "run_1", "input": None, "state": {},
+                   "event": {"type": "start"}, "deadline_ms": 300})
+        reply = await fake.next()
+        elapsed = time.monotonic() - began
+        assert reply["id"] == "run_1/0" and reply["error"]["code"] == "deadline_exceeded", reply
+        assert 0.25 < elapsed < 3, elapsed
+        assert cancelled == ["run_1/0"]
+        assert seen[0][0] == 300 and seen[0][1] is not None and 0 < seen[0][1] <= 0.3, seen
+        # Without deadline_ms the decision runs until the runtime cancels it.
+        fake.send({"v": 1, "id": "run_1/1", "op": "decide", "run": "run_1", "input": None, "state": {}, "event": {"type": "start"}})
+        await fake.silent(0.6)
+        assert cancelled == ["run_1/0"] and seen[1] == (None, None), seen
+        fake.send({"v": 1, "op": "cancel", "id": "run_1/1"})
+        await fake.silent(0.3)
+        assert cancelled == ["run_1/0", "run_1/1"]
+        await client.close()
+        fake.check()
+
+    run(main())
+
+
+def test_a_decide_call_reads_and_writes_its_deadline() -> None:
+    message = {"v": 1, "op": "decide", "id": "run_1/0", "run": "run_1", "input": None, "state": {}, "event": {"type": "start"},
+               "deadline_ms": 1500}
+    began = time.monotonic()
+    call = reins.DecideCall.from_json(message)
+    assert call.deadline_ms == 1500 and call.deadline is not None and began + 1.4 < call.deadline < time.monotonic() + 1.6
+    assert call.to_json()["deadline_ms"] == 1500
+    _schema.default().check(_schema.definition("controller.schema.json", "DecideRequest"), call.to_json())
+    without = reins.DecideCall.from_json({**message, "deadline_ms": None})
+    assert without.deadline_ms is None and without.remaining() is None and "deadline_ms" not in without.to_json()

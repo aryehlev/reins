@@ -171,6 +171,7 @@ func TestConformance(t *testing.T) {
 	scenarios := loadScenarios(t)
 	var mu sync.Mutex
 	var verdicts []verdict
+	t.Cleanup(removeGobin)
 	t.Cleanup(func() {
 		dir := os.Getenv("REINS_CONFORMANCE_RESULTS")
 		if dir == "" {
@@ -275,9 +276,76 @@ func writeResults(t testing.TB, dir string, verdicts []verdict) {
 	t.Logf("wrote %s", path)
 }
 
+// The Go test workers ({gobin}), built the first time a scenario names {gobin}, and removed
+// when TestConformance ends.
+var (
+	gobinMu    sync.Mutex
+	gobinDir   string
+	gobinError error
+)
+
+// goTool is the go command of the toolchain running the runner, else go on PATH.
+func goTool() (string, error) {
+	name := "go"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if root := runtime.GOROOT(); root != "" {
+		if path := filepath.Join(root, "bin", name); fileExists(path) {
+			return path, nil
+		}
+	}
+	return exec.LookPath("go")
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+// gobin builds the Go test workers (bindings/go/worker/internal/testworkers: controller,
+// texttool, remote) into a directory of their own: go -C {repo}/bindings/go build -o <dir>/
+// ./worker/internal/testworkers/...
+func gobin(repo string) (string, error) {
+	gobinMu.Lock()
+	defer gobinMu.Unlock()
+	if gobinDir != "" || gobinError != nil {
+		return gobinDir, gobinError
+	}
+	goCommand, err := goTool()
+	if err != nil {
+		gobinError = fmt.Errorf("the scenario needs a Go toolchain for {gobin}: %v", err)
+		return "", gobinError
+	}
+	dir, err := os.MkdirTemp("", "reins-conformance-gobin-")
+	if err != nil {
+		gobinError = err
+		return "", err
+	}
+	build := exec.Command(goCommand, "-C", filepath.Join(repo, "bindings", "go"), "build", "-o", dir+string(filepath.Separator), "./worker/internal/testworkers/...")
+	if output, err := build.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dir)
+		gobinError = fmt.Errorf("building the Go test workers for {gobin}: %v\n%s", err, output)
+		return "", gobinError
+	}
+	gobinDir = dir
+	return dir, nil
+}
+
+// removeGobin removes the Go test workers, if they were built; a later scenario builds them
+// again.
+func removeGobin() {
+	gobinMu.Lock()
+	defer gobinMu.Unlock()
+	if gobinDir != "" {
+		_ = os.RemoveAll(gobinDir)
+	}
+	gobinDir, gobinError = "", nil
+}
+
 // placeholders are the values of the placeholders a scenario uses: {tmp} (the scenario
-// directory), {repo} (the repository's root) and the interpreters {python} and {node}, looked
-// up on PATH only when the scenario names them.
+// directory), {repo} (the repository's root), the interpreters {python} and {node}, looked up
+// on PATH only when the scenario names them, and {gobin}, the Go test workers built once.
 func placeholders(doc map[string]any, tmp string) (*strings.Replacer, error) {
 	text := string(mustJSON(doc))
 	repo, err := filepath.Abs(filepath.Join("..", "..", ".."))
@@ -303,6 +371,13 @@ func placeholders(doc map[string]any, tmp string) (*strings.Replacer, error) {
 			return nil, err
 		}
 		pairs = append(pairs, interpreter.placeholder, found)
+	}
+	if strings.Contains(text, "{gobin}") {
+		dir, err := gobin(repo)
+		if err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, "{gobin}", dir)
 	}
 	return strings.NewReplacer(pairs...), nil
 }
@@ -600,7 +675,7 @@ func (r *runner) needClient() error {
 
 func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 	switch op {
-	case "restart", "transcript", "files", "calls":
+	case "restart", "transcript", "files", "calls", "release":
 	default:
 		if err := r.needClient(); err != nil {
 			return outcome{}, err
@@ -719,6 +794,9 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 		return outcome{value: view}, nil
 	case "restart":
 		return outcome{none: true}, r.restart(stringOf(step, "mode"))
+	case "release":
+		r.host.release(stringOf(step, "hold"))
+		return outcome{none: true}, nil
 	case "files":
 		files := map[string]any{}
 		expect, _ := step["expect"].(map[string]any)

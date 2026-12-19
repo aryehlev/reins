@@ -62,6 +62,13 @@ type DecideCall struct {
 	Signals []Signal
 	// Budget is what is left of each limit (capability budget).
 	Budget *BudgetRemaining
+	// DeadlineMS is the request's deadline_ms (capability deadline): the milliseconds the
+	// runtime waits for the reply, measured from when it wrote the request; 0 without it.
+	DeadlineMS int64
+	// Deadline is when the runtime stops waiting for the reply, from DeadlineMS and the moment
+	// the request arrived; zero without the capability. The context a served controller's
+	// Decide receives ends then.
+	Deadline time.Time
 }
 
 // DecodeInput decodes the task input into v.

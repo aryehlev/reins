@@ -102,6 +102,7 @@ fn scratch() -> (tempfile::TempDir, PathBuf) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn noise_floods_and_an_overlong_line_on_a_workers_output_harm_nothing_else() {
     let (_dir, log) = scratch();
     let host = Host::start();
@@ -150,6 +151,7 @@ async fn noise_floods_and_an_overlong_line_on_a_workers_output_harm_nothing_else
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_reply_with_an_unpaired_surrogate_fails_its_call_and_the_worker_stays() {
     let (_dir, log) = scratch();
     let host = Host::start();
@@ -194,6 +196,7 @@ async fn a_reply_with_an_unpaired_surrogate_fails_its_call_and_the_worker_stays(
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_worker_that_ignores_cancel_and_its_input_ending_is_killed_in_time() {
     let (_dir, log) = scratch();
     let mut settings = Settings::default();

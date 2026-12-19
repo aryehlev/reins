@@ -1,5 +1,7 @@
 """A tool worker for the mixed-language tests, served with reins.worker.serve: ``text.stats`` counts the lines
-and words of a text and reports evidence ``stats``.
+and words of a text and reports evidence ``stats``; ``text.crash``, which is not idempotent, makes the worker
+process exit with status 3 during the call, without an answer (conformance/README.md, "Worker scenarios": the
+runtime reconciles the interrupted effect as ``unknown``).
 
 The runtime starts it from a run's ``config.workers``. A TypeScript controller worker drives it in
 ``bindings/typescript/test/mixed.test.ts``, and a Go host's controller in ``bindings/go/mixed_test.go``; the
@@ -14,6 +16,7 @@ runtime took the announcement, and serves the same tool until SIGTERM. The confo
 from __future__ import annotations
 
 import os
+import sys
 from typing import Any
 
 import reins
@@ -46,8 +49,27 @@ def stats(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
     )
 
 
+#: The status the worker process exits with during a call of ``text.crash``.
+CRASH_STATUS = 3
+
+
+@reins.tool(
+    "text.crash",
+    description="Exits the worker process during the call, without an answer.",
+    input_schema={"type": "object"},
+    effects=[],
+    idempotent=False,
+)
+def crash(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+    sys.stderr.write(f"text-tool-worker: text.crash exits with status {CRASH_STATUS}\n")
+    sys.stderr.flush()
+    os._exit(CRASH_STATUS)
+
+
+TOOLS = [stats, crash]
+
 if __name__ == "__main__":
     if os.environ.get(worker.URL_ENV):
-        worker.serve_http(tools=[stats], name="text-tool-worker", ready=lambda _: print("ready", flush=True))
+        worker.serve_http(tools=TOOLS, name="text-tool-worker", ready=lambda _: print("ready", flush=True))
     else:
-        worker.serve(tools=[stats], name="text-tool-worker")
+        worker.serve(tools=TOOLS, name="text-tool-worker")

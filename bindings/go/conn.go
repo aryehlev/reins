@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aryehlev/reins/bindings/go/internal/jsonx"
@@ -130,6 +131,11 @@ type Client struct {
 
 	// http is set for a client of an HTTP endpoint (ConnectHTTP).
 	http *httpConn
+	// worker is set for the worker role (package worker): the client answers hello, decide
+	// and invoke, and asks for nothing.
+	worker *workerSide
+	// running counts the handlers of served requests that have not returned.
+	running atomic.Int64
 }
 
 // pending is a request this host sent that awaits its reply.
@@ -193,7 +199,13 @@ func attach(ctx context.Context, r io.Reader, w io.Writer, opts Options, proc *p
 }
 
 func newClient(r io.Reader, w io.Writer, opts Options, proc *process) (*Client, error) {
+	return newClientAs(r, w, opts, proc, nil)
+}
+
+// newClientAs is newClient in the worker role when worker is set.
+func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *workerSide) (*Client, error) {
 	c := &Client{
+		worker:      worker,
 		opts:        opts,
 		validator:   schema.Default(),
 		proc:        proc,
@@ -273,24 +285,7 @@ func (c *Client) handshake(ctx context.Context) error {
 		"host":         host,
 		"capabilities": offered,
 	}
-	provides := map[string]any{}
-	if items := namedItems(c.controllers); len(items) > 0 {
-		provides["controllers"] = items
-	}
-	if len(c.tools) > 0 {
-		specs := make([]ToolSpec, 0, len(c.tools))
-		for _, tool := range c.opts.Tools {
-			specs = append(specs, tool.Spec().normalized())
-		}
-		provides["tools"] = specs
-	}
-	if items := namedItems(c.models); len(items) > 0 {
-		provides["models"] = items
-	}
-	if items := namedItems(c.policies); len(items) > 0 {
-		provides["policies"] = items
-	}
-	if len(provides) > 0 {
+	if provides := c.provides(); len(provides) > 0 {
 		params["provides"] = provides
 	}
 	var result HelloResult
@@ -315,6 +310,30 @@ func (c *Client) handshake(ctx context.Context) error {
 	c.negotiated = negotiate(offered, result.Capabilities)
 	c.mu.Unlock()
 	return nil
+}
+
+// provides is what this client serves, as hello (section 8.1), a worker's hello (section 7)
+// and a remote worker's announcement (section 11.6) list it: the controllers, tools, models and
+// policies that are served, each list only when it is not empty.
+func (c *Client) provides() map[string]any {
+	provides := map[string]any{}
+	if items := namedItems(c.controllers); len(items) > 0 {
+		provides["controllers"] = items
+	}
+	if len(c.tools) > 0 {
+		specs := make([]ToolSpec, 0, len(c.tools))
+		for _, tool := range c.opts.Tools {
+			specs = append(specs, tool.Spec().normalized())
+		}
+		provides["tools"] = specs
+	}
+	if items := namedItems(c.models); len(items) > 0 {
+		provides["models"] = items
+	}
+	if items := namedItems(c.policies); len(items) > 0 {
+		provides["policies"] = items
+	}
+	return provides
 }
 
 // servedCapabilities is AllCapabilities narrowed to what every controller that declares its
@@ -754,7 +773,7 @@ func (c *Client) readLines() error {
 				continue
 			}
 			if errors.Is(err, io.EOF) {
-				return fmt.Errorf("%w: the runtime closed its output", ErrClosed)
+				return fmt.Errorf("%w: %w", ErrClosed, errPeerEnded)
 			}
 			return fmt.Errorf("%w: reading from the runtime failed: %w", ErrClosed, err)
 		}
@@ -762,6 +781,10 @@ func (c *Client) readLines() error {
 }
 
 var errLineTooLong = errors.New("line too long")
+
+// errPeerEnded is why a connection ended when the runtime closed its output: the end of a
+// worker's input rather than a fault.
+var errPeerEnded = errors.New("the runtime closed its output")
 
 // readLine reads one line without its line feed and a carriage return before it. A line
 // longer than the protocol allows is skipped and reported as errLineTooLong.
@@ -819,6 +842,11 @@ func (c *Client) handleLine(line []byte) error {
 		c.cancelInbound(id)
 		return nil
 	case hasOp || hasEvent:
+		if !idIsString && c.worker != nil {
+			// A worker cannot answer it, but the requests that follow may be fine (section 2.7).
+			c.logf("reins: the runtime sent a request without a string id (op %v); it is not answered", opValue)
+			return nil
+		}
 		if !idIsString {
 			return &Error{Code: CodeInvalidMessage, Message: "the runtime sent a request without a string id"}
 		}
@@ -1066,6 +1094,16 @@ func (c *Client) request(message map[string]any, line []byte, id, op string, has
 		op = "decide"
 	}
 	switch op {
+	case "hello":
+		if c.worker == nil {
+			c.sendError(id, &Error{
+				Code:    CodeUnsupportedOp,
+				Message: "a host does not answer the op hello",
+				Data:    map[string]any{"op": op},
+			})
+			return
+		}
+		c.workerHello(message, id)
 	case "decide":
 		if err := c.validator.Validate(schema.Def("controller.schema.json", "DecideRequest"), message); err != nil {
 			c.sendError(id, invalid(err))
@@ -1106,10 +1144,17 @@ func (c *Client) decide(line []byte, id string) {
 		Event      ControllerEvent  `json:"event"`
 		Signals    []Signal         `json:"signals"`
 		Budget     *BudgetRemaining `json:"budget"`
+		DeadlineMS int64            `json:"deadline_ms"`
 	}
 	if err := json.Unmarshal(line, &request); err != nil {
 		c.sendError(id, invalid(err))
 		return
+	}
+	// The runtime waits deadline_ms for the reply (capability deadline); the handler's
+	// context ends then.
+	var deadline time.Time
+	if request.DeadlineMS > 0 {
+		deadline = deadlineIn(request.DeadlineMS)
 	}
 	var controller Controller
 	switch {
@@ -1133,8 +1178,9 @@ func (c *Client) decide(line []byte, id string) {
 	call := DecideCall{
 		ID: request.ID, Run: request.Run, Controller: request.Controller, Input: request.Input,
 		State: request.State, Event: request.Event, Signals: request.Signals, Budget: request.Budget,
+		DeadlineMS: request.DeadlineMS, Deadline: deadline,
 	}
-	c.serve(id, time.Time{}, CodeInternal, "the controller", func(ctx context.Context, _ func(any)) (any, error) {
+	c.serve(id, deadline, CodeInternal, "the controller", func(ctx context.Context, _ func(any)) (any, error) {
 		decision, err := controller.Decide(ctx, call)
 		if err != nil {
 			return nil, err
@@ -1309,9 +1355,11 @@ func (c *Client) serve(id string, deadline time.Time, fallback Code, what string
 	}
 	c.inbound[id] = request
 	c.handlers.Add(1)
+	c.running.Add(1)
 	c.mu.Unlock()
 	go func() {
 		defer c.handlers.Done()
+		defer c.running.Add(-1)
 		defer cancel()
 		progress := func(delta any) {
 			data, err := raw(delta)

@@ -6,7 +6,6 @@
 mod support;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use reins_runtime::{RuntimeError, RuntimeOptions, Settings};
 use serde_json::{json, Value};
@@ -117,12 +116,13 @@ async fn eventually_gone(pid: u64) {
         if gone(pid) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("the process {pid} is still running");
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_run_uses_the_tools_of_an_mcp_server() {
     if !python() {
         return;
@@ -159,6 +159,7 @@ async fn a_run_uses_the_tools_of_an_mcp_server() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_tool_without_configured_effects_declares_every_class() {
     if !python() {
         return;
@@ -175,6 +176,7 @@ async fn a_tool_without_configured_effects_declares_every_class() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn one_process_serves_every_run_unless_the_scope_is_run() {
     if !python() {
         return;
@@ -247,6 +249,7 @@ async fn servers_are_started_through_the_worker_launcher() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_run_naming_a_tool_no_server_offers_is_refused() {
     if !python() {
         return;
@@ -303,6 +306,7 @@ async fn a_run_naming_a_tool_no_server_offers_is_refused() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_tool_the_host_provides_as_well_is_refused() {
     if !python() {
         return;

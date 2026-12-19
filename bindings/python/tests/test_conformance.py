@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import platform
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -23,8 +24,8 @@ import pytest
 
 from reins import aio
 
-from conftest import ROOT, runtime_path
-from conformance_runner import known_failure, run_scenario
+from conftest import ROOT, run, runtime_path
+from conformance_runner import RawConnection, known_failure, run_scenario
 
 RUNNER = "python"
 CONFORMANCE = ROOT / "conformance"
@@ -152,3 +153,23 @@ def test_scenario(verdicts: dict[tuple[str, str], dict[str, Any]], name: str, tr
     print(f"{name}/{transport}: {verdict['outcome']} in {verdict['seconds']}s")
     if verdict["outcome"] in ("failed", "unexpected_pass"):
         pytest.fail(f"{name}/{transport}: {verdict['outcome']}: {verdict.get('detail', '')}")
+
+
+def test_a_send_the_runtime_stopped_reading_is_not_a_failure(tmp_path: Path) -> None:
+    """After a connection fault the runtime stops reading and exits 0 (conformance/README.md), possibly before it
+    read the whole of the line that caused it, so the rest of a send step meets a closed pipe: that is not the
+    runner's failure, and the next step (closed) checks the exit. A process that closes its input, waits a moment
+    and exits stands in for the runtime: the first write fails while it runs, the second once it has exited."""
+
+    async def main() -> None:
+        raw = await RawConnection.start(sys.executable, ["-c", "import os, time; os.close(0); time.sleep(0.5)"], str(tmp_path))
+        try:
+            await raw.write(b"x" * (1 << 20) + b"\n")
+            assert raw.input_broken
+            assert await raw.exit_code(30) == 0
+            await raw.write(b"more\n")
+            assert await raw.closed(30) == 0 and raw.buffer == []
+        finally:
+            await raw.close()
+
+    run(main(), timeout=60)

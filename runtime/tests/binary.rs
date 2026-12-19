@@ -315,6 +315,7 @@ async fn a_settings_file_and_flags_configure_the_binary() {
 }
 
 /// The next decide request of `run`, skipping other lines.
+#[cfg(unix)]
 async fn decide_of(process: &mut Process, run: &str) -> Value {
     loop {
         let message = process.next().await;

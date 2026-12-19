@@ -260,12 +260,16 @@ impl Drop for Server {
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    // Readable by its owner only where modes exist; elsewhere the scratch directory of the test
+    // is the only protection, as for every other file of the scenario.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
         .open(path)
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .map_err(|error| format!("{}: {error}", path.display()))
@@ -381,8 +385,12 @@ impl RemoteWorker {
         }
     }
 
-    /// Kill the worker by its process ID.
+    /// Kill the worker by its process ID. One that has already exited, whatever its status (the
+    /// Python worker of `workers-remote-tools` exits during its last call), is only reaped.
     pub fn stop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -800,6 +808,30 @@ struct Held {
     run: String,
     replied: AtomicBool,
     ended: AtomicBool,
+    /// When the lease would expire, as the last lease or renewal said: until then a step that
+    /// fails with a transport failure is sent again (section 11.6, `durable_leases`).
+    expires: Mutex<Instant>,
+}
+
+/// The first and the longest pause before a step of a lease is sent again after a transport
+/// failure (the runtime is restarting, for instance).
+const RESEND_FIRST: Duration = Duration::from_millis(50);
+const RESEND_MOST: Duration = Duration::from_secs(1);
+
+/// The pauses before a step of a lease is sent again: [`RESEND_FIRST`], doubled each time up to
+/// [`RESEND_MOST`].
+struct Backoff(Duration);
+
+impl Backoff {
+    fn new() -> Backoff {
+        Backoff(RESEND_FIRST)
+    }
+
+    fn next(&mut self) -> Duration {
+        let pause = self.0;
+        self.0 = (pause * 2).min(RESEND_MOST);
+        pause
+    }
 }
 
 struct Shared {
@@ -1089,10 +1121,17 @@ fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, Ca
         ));
     }
     let serving = !provides.is_empty();
+    // The worker capability `durable_leases` (section 11.6, revision 1.4): this worker keeps a
+    // lease's work through a restart of the runtime, renewing it and sending its steps again.
+    let mut capabilities = params["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    capabilities.push(json!("durable_leases"));
     let announcement = json!({
         "protocol": params["protocol"],
         "worker": params["host"],
-        "capabilities": params["capabilities"],
+        "capabilities": capabilities,
         "provides": provides,
     });
     *lock(&shared.announcement) = Some(announcement);
@@ -1150,12 +1189,14 @@ fn lease_loop(shared: &Arc<Shared>, worker: &str) {
 
 fn leased(shared: &Arc<Shared>, worker: &str, lease: &Value) {
     let mut request = lease["request"].clone();
+    let expires = Duration::from_millis(lease["expires_in_ms"].as_u64().unwrap_or(10_000));
     let held = Arc::new(Held {
         lease: text_of(&lease["lease"]),
         request: text_of(&request["id"]),
         run: text_of(&request["run"]),
         replied: AtomicBool::new(false),
         ended: AtomicBool::new(false),
+        expires: Mutex::new(Instant::now() + expires),
     });
     let key = (held.run.clone(), held.request.clone());
     lock(&shared.held).insert(held.lease.clone(), held.clone());
@@ -1164,7 +1205,6 @@ fn leased(shared: &Arc<Shared>, worker: &str, lease: &Value) {
         previous.ended.store(true, Ordering::SeqCst);
         lock(&shared.held).remove(&previous.lease);
     }
-    let expires = Duration::from_millis(lease["expires_in_ms"].as_u64().unwrap_or(10_000));
     std::thread::spawn({
         let shared = shared.clone();
         let worker = worker.to_owned();
@@ -1176,15 +1216,18 @@ fn leased(shared: &Arc<Shared>, worker: &str, lease: &Value) {
 }
 
 /// Renew a lease at half its time until it is answered; a renewal the runtime refuses (the run
-/// was cancelled, the deadline passed) cancels the request as a `cancel` notification would.
+/// was cancelled, the deadline passed) cancels the request as a `cancel` notification would. A
+/// renewal that fails with a transport failure (the runtime is restarting) is sent again after a
+/// growing pause until the lease would have expired: the restarted runtime has restored it
+/// (`durable_leases`).
 fn renew(shared: &Arc<Shared>, worker: &str, held: &Held, mut expires: Duration) {
     let target = format!(
         "/v1/workers/{}/leases/{}/renew",
         segment(worker),
         segment(&held.lease)
     );
-    let mut deadline = Instant::now() + expires;
     let mut next = Instant::now() + expires / 2;
+    let mut backoff = Backoff::new();
     loop {
         while Instant::now() < next {
             if held.ended.load(Ordering::SeqCst) || shared.stopping.load(Ordering::SeqCst) {
@@ -1199,11 +1242,12 @@ fn renew(shared: &Arc<Shared>, worker: &str, held: &Held, mut expires: Duration)
                     .and_then(|renewal| renewal["expires_in_ms"].as_u64())
                     .map(Duration::from_millis);
                 expires = renewed.unwrap_or(expires);
-                deadline = Instant::now() + expires;
+                *lock(&held.expires) = Instant::now() + expires;
                 next = Instant::now() + expires / 2;
+                backoff = Backoff::new();
             }
-            Err(CallError::Broken(_)) if Instant::now() < deadline => {
-                next = Instant::now() + Duration::from_millis(50);
+            Err(CallError::Broken(_)) if Instant::now() < *lock(&held.expires) => {
+                next = Instant::now() + backoff.next();
             }
             Err(_) => {
                 if !held.replied.load(Ordering::SeqCst) && !held.ended.swap(true, Ordering::SeqCst)
@@ -1269,13 +1313,16 @@ fn served_output(shared: &Arc<Shared>, message: &Value) {
     held.replied.store(true, Ordering::SeqCst);
     let shared = shared.clone();
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // A reply that fails with a transport failure is sent again, after a growing pause,
+        // until the lease would have expired (section 11.6); a duplicate is answered `answered`.
+        let mut backoff = Backoff::new();
         loop {
             match shared.call(&shared.sockets, "POST", target.clone(), Some(&message), 0) {
                 Err(CallError::Broken(_))
-                    if Instant::now() < deadline && !shared.stopping.load(Ordering::SeqCst) =>
+                    if Instant::now() < *lock(&held.expires)
+                        && !shared.stopping.load(Ordering::SeqCst) =>
                 {
-                    std::thread::sleep(Duration::from_millis(100));
+                    std::thread::sleep(backoff.next());
                 }
                 _ => break,
             }
@@ -1565,6 +1612,15 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    /// A step of a lease that failed with a transport failure is sent again after a growing
+    /// pause (section 11.6, `durable_leases`).
+    #[test]
+    fn a_step_is_sent_again_after_a_growing_pause() {
+        let mut backoff = super::Backoff::new();
+        let pauses: Vec<u128> = (0..7).map(|_| backoff.next().as_millis()).collect();
+        assert_eq!(pauses, [50, 100, 200, 400, 800, 1000, 1000]);
+    }
+
     #[test]
     fn segments_and_requests() {
         assert_eq!(super::segment(".."), "%2E%2E");

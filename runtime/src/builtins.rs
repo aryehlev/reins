@@ -52,12 +52,15 @@ impl StateDir {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        let builder = std::fs::DirBuilder::new();
+        // Readable by the runtime's user only, where modes exist.
         #[cfg(unix)]
-        {
+        let builder = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
             builder.mode(0o700);
-        }
+            builder
+        };
         builder.create(&path).map_err(|error| {
             RuntimeError::Setup(format!(
                 "a temporary state directory cannot be created at {}: {error}",
@@ -142,6 +145,9 @@ pub(crate) async fn engine_builder(
     if let Some(lease_ms) = settings.lease_ms {
         builder = builder.lease_ms(lease_ms);
     }
+    // The bounds of a run's result (`results.*`): the settings were checked against the same
+    // bounds the engine clamps to.
+    builder = builder.result_limits(settings.results.limits());
     for tool in toolbox.tools() {
         let spec = tool.spec();
         builtin.tools.insert(spec.name.as_str().to_owned(), spec);

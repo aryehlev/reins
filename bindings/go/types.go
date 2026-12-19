@@ -37,6 +37,9 @@ const (
 	CapVerify     = "verify"
 	CapWorkspaces = "workspaces"
 	CapBudget     = "budget"
+	// CapDeadline is the member deadline_ms of the decide request (revision 1.4): a served
+	// controller's context ends when the runtime stops waiting for its reply.
+	CapDeadline = "deadline"
 )
 
 // BaseCapabilities are always negotiated.
@@ -46,7 +49,7 @@ var BaseCapabilities = []string{CapModel, CapTool, CapFinish, CapFail}
 // them unless Options.Capabilities says otherwise.
 var AllCapabilities = []string{
 	CapModel, CapTool, CapFinish, CapFail, CapInput, CapCheckpoint, CapSignal, CapEmit,
-	CapChildren, CapVerify, CapWorkspaces, CapBudget,
+	CapChildren, CapVerify, CapWorkspaces, CapBudget, CapDeadline,
 }
 
 // Side-effect classes that policy reasons about (section 5.2).

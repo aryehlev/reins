@@ -55,13 +55,33 @@ type heldLease struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 
-	mu      sync.Mutex
-	queue   [][]byte // deltas and the reply, in the order the handler wrote them
-	wake    chan struct{}
-	replied bool
-	ended   bool
-	expires time.Time
+	mu sync.Mutex
+	// queue holds what waits to be posted, in the order the handler wrote it: deltas only, and
+	// the reply last; bounded by maxWaitingDeltas and maxWaitingDeltaBytes (see leaser.route).
+	queue      []leaseStep
+	deltaBytes int  // of the deltas in queue
+	dropping   bool // deltas were dropped since the last one the runtime took (logged once)
+	wake       chan struct{}
+	replied    bool
+	ended      bool
+	expires    time.Time
 }
+
+// leaseStep is a message of the served half that waits to be posted to its lease.
+type leaseStep struct {
+	line  []byte
+	delta bool
+}
+
+// The deltas a lease keeps while the runtime does not take them (a transport failure: the
+// runtime is restarting): at most maxWaitingDeltas wait behind the one being sent, of at most
+// maxWaitingDeltaBytes together. The oldest are dropped to make room for a new one, since a delta
+// is progress that the reply supersedes; the reply is never dropped. A single delta larger than
+// the byte bound still waits, alone.
+const (
+	maxWaitingDeltas     = 64
+	maxWaitingDeltaBytes = 1 << 20
+)
 
 // serve announces the served handlers and starts the lease loop.
 func (h *httpConn) serve(ctx context.Context) error {
@@ -97,28 +117,20 @@ func (h *httpConn) serve(ctx context.Context) error {
 		return err
 	}
 	l.served = served
-	provides := map[string]any{}
-	if items := namedItems(served.controllers); len(items) > 0 {
-		provides["controllers"] = items
-	}
-	if len(opts.Tools) > 0 {
-		specs := make([]ToolSpec, 0, len(opts.Tools))
-		for _, tool := range opts.Tools {
-			specs = append(specs, tool.Spec().normalized())
-		}
-		provides["tools"] = specs
-	}
-	if items := namedItems(served.models); len(items) > 0 {
-		provides["models"] = items
-	}
 	if offered == nil {
 		offered = []string{}
 	}
+	// The worker capability durable_leases (section 3.3, revision 1.4) is negotiated with the
+	// runtime only and is never part of a run's capabilities: the lease loop keeps the work of a
+	// lease through transport failures until the lease would have expired (heldLease.send and
+	// heldLease.renew), so the runtime may restore the lease of a call that is not idempotent
+	// after it restarts.
+	announced := append(append([]string{}, offered...), CapDurableLeases)
 	l.body, err = encodeBody(map[string]any{
 		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
 		"worker":       host,
-		"capabilities": offered,
-		"provides":     provides,
+		"capabilities": announced,
+		"provides":     served.provides(),
 	})
 	if err != nil {
 		writer.Close()
@@ -335,11 +347,31 @@ func (l *leaser) route(line []byte) {
 		held.mu.Unlock()
 		return
 	}
-	held.queue = append(held.queue, append([]byte(nil), line...))
-	if !delta {
+	dropping := false
+	if delta {
+		// While the runtime does not take the deltas, the backlog stays bounded: the oldest
+		// waiting deltas make room for this one. Only deltas wait before the reply, which ends
+		// what is routed.
+		dropped := false
+		for len(held.queue) > 0 && (len(held.queue) >= maxWaitingDeltas || held.deltaBytes+len(line) > maxWaitingDeltaBytes) {
+			held.deltaBytes -= len(held.queue[0].line)
+			held.queue[0] = leaseStep{}
+			held.queue = held.queue[1:]
+			dropped = true
+		}
+		if dropped && !held.dropping {
+			held.dropping, dropping = true, true
+		}
+		held.deltaBytes += len(line)
+	} else {
 		held.replied = true
 	}
+	held.queue = append(held.queue, leaseStep{line: append([]byte(nil), line...), delta: delta})
 	held.mu.Unlock()
+	if dropping {
+		l.h.logf("reins: the runtime does not take the deltas of %s: the oldest waiting deltas are dropped (at most %d deltas or %d bytes wait)",
+			held.request, maxWaitingDeltas, maxWaitingDeltaBytes)
+	}
 	select {
 	case held.wake <- struct{}{}:
 	default:
@@ -356,6 +388,7 @@ func (held *heldLease) end(answered bool) {
 	}
 	held.ended = true
 	replied := held.replied
+	held.queue, held.deltaBytes = nil, 0
 	held.mu.Unlock()
 	held.cancel()
 	l := held.l
@@ -390,20 +423,22 @@ func (held *heldLease) post() {
 				return
 			}
 		}
-		message := held.queue[0]
+		next := held.queue[0]
+		held.queue[0] = leaseStep{}
 		held.queue = held.queue[1:]
+		if next.delta {
+			held.deltaBytes -= len(next.line)
+		}
 		held.mu.Unlock()
-		if held.send(message) {
+		if held.send(next.line, next.delta) {
 			return
 		}
 	}
 }
 
-// send posts one message and reports whether the lease is over.
-func (held *heldLease) send(message []byte) bool {
+// send posts one message, a delta or the reply, and reports whether the lease is over.
+func (held *heldLease) send(message []byte, isDelta bool) bool {
 	l := held.l
-	parsed, _ := jsonx.ParseMessage(message)
-	_, isDelta := parsed["delta"]
 	step := "/reply"
 	if isDelta {
 		step = "/delta"
@@ -418,6 +453,7 @@ func (held *heldLease) send(message []byte) bool {
 		return false
 	}
 	request := httpRequest{method: http.MethodPost, path: l.path + "/leases/" + segment(held.lease) + step, body: body}
+	var retry retryDelay
 	for {
 		answer, err := l.h.send(held.ctx, request)
 		if err == nil {
@@ -428,6 +464,9 @@ func (held *heldLease) send(message []byte) bool {
 				held.end(true)
 				return true
 			}
+			held.mu.Lock()
+			held.dropping = false
+			held.mu.Unlock()
 			return false
 		}
 		var failure *Error
@@ -447,24 +486,53 @@ func (held *heldLease) send(message []byte) bool {
 		if held.ctx.Err() != nil {
 			return true
 		}
-		if isDelta {
-			// A delta is progress; a lost one is not sent again.
-			l.h.logf("reins: a delta of %s was lost: %v", held.request, err)
-			return false
-		}
-		// A reply whose answer was lost is sent again until the lease expires (section 11.6).
+		// A delta or a reply whose answer was lost is sent again, with a growing delay, until
+		// the lease would have expired by its last renewal (section 11.6, durable_leases); the
+		// next step waits for this one, so deltas stay in order.
 		held.mu.Lock()
-		expires := held.expires
+		left := time.Until(held.expires)
 		held.mu.Unlock()
-		if time.Now().After(expires) {
+		if left <= 0 {
+			if isDelta {
+				l.h.logf("reins: a delta of %s was lost: %v", held.request, err)
+				return false
+			}
 			l.h.logf("reins: the reply to %s could not be delivered before its lease expired: %v", held.request, err)
 			held.end(true)
 			return true
 		}
-		if sleepCtx(held.ctx, 200*time.Millisecond) != nil {
+		if sleepCtx(held.ctx, retry.next(left)) != nil {
 			return true
 		}
 	}
+}
+
+// CapDurableLeases is the worker capability durable_leases (revision 1.4): a remote worker
+// that lists it in its announcement keeps the work of a lease when a renewal, a delta or the
+// reply fails with a transport error, and keeps trying with a growing delay until the lease
+// would have expired, so that a lease of a call of a tool that is not idempotent survives a
+// restart of the runtime (section 11.6). ConnectHTTP lists it whenever it serves; it is never
+// part of a connection's Capabilities.
+const CapDurableLeases = "durable_leases"
+
+// Delays between the attempts of a lease step that failed with a transport error: 50 ms,
+// doubling up to 1 s, and never beyond the time the lease has left.
+const (
+	firstRetryDelay = 50 * time.Millisecond
+	lastRetryDelay  = time.Second
+)
+
+// retryDelay is the growing delay of a lease step's attempts.
+type retryDelay struct{ delay time.Duration }
+
+// next is the delay before the next attempt, when left is what the lease has left.
+func (r *retryDelay) next(left time.Duration) time.Duration {
+	if r.delay == 0 {
+		r.delay = firstRetryDelay
+	} else {
+		r.delay = min(2*r.delay, lastRetryDelay)
+	}
+	return max(min(r.delay, left), time.Millisecond)
 }
 
 // minRenewWait is the shortest time between two renewals of a lease: a runtime that answers
@@ -488,6 +556,7 @@ func (held *heldLease) renew(expiresIn time.Duration) {
 	l := held.l
 	defer l.posts.Done()
 	wait := renewWait(expiresIn)
+	var retry retryDelay
 	for {
 		if sleepCtx(held.ctx, wait) != nil {
 			return
@@ -511,6 +580,7 @@ func (held *heldLease) renew(expiresIn time.Duration) {
 					held.expires = time.Now().Add(expiresIn)
 					held.mu.Unlock()
 					wait = renewWait(expiresIn)
+					retry = retryDelay{}
 					continue
 				}
 			}
@@ -542,10 +612,9 @@ func (held *heldLease) renew(expiresIn time.Duration) {
 			}
 			return
 		}
-		wait = left / 4
-		if wait < 50*time.Millisecond {
-			wait = 50 * time.Millisecond
-		}
+		// A transport failure (the runtime may be restarting): the work is kept, and the
+		// renewal tried again with a growing delay until the lease would have expired.
+		wait = retry.next(left)
 	}
 }
 

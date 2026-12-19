@@ -129,7 +129,7 @@ The key never appears in the config, the events or the result. Without the key, 
 ## Tests
 
 `go test ./...` in this directory runs everything offline. It needs **Go**, **Cargo with rustc**
-and **python3** on `PATH`. A test that needs a missing one fails and names it; tests do not skip. The exit test and the
+and **python3** (the parity worker) on `PATH`. A test that needs a missing one fails and names it; tests do not skip. The exit test and the
 worker tests use process groups and build only on Unix.
 The runtime is `REINS_RUNTIME` when set; otherwise the tests build it with
 `cargo build -p reins-runtime` in the repository (once per test binary).
@@ -141,7 +141,8 @@ The runtime is `REINS_RUNTIME` when set; otherwise the tests build it with
 | `TestBlocksWhenParityKeepsFailing` | The editor repeats the first proposal: `blocked` with `parity_failed`, the unresolved inputs and the smallest mismatch. |
 | `TestBlocksWhenThePatchIsDenied` | A denied patch: `blocked` with `patch_not_approved`; the patch never starts and no parity check runs. |
 | `TestParityWorker`, `TestParityWorkerCancelAndDeadline` | The worker over its pipes: hello, error codes, the baseline, parity of the skeleton and of both proposals, an effect answered from its record, tampered baselines and changed corpora refused, cancel killing the build's process group without a reply, a deadline. |
-| `TestKillTheHostAtOtherPoints` (`exit_kill_test.go`) | A host killed with its process group while the worker builds: before any approval (during the capture) and in the middle of a resume (during the first parity check, after the first patch). The next process waits for the lease and completes the run; each patch effect starts and completes once; no process of a killed host is left: not its group, and (Linux) not the parity worker in its own group or the stalled build in its own session. |
+| `TestKillTheHostAtOtherPoints` (`exit_kill_test.go`) | A host killed with its process group while the worker builds: before any approval (during the capture) and in the middle of a resume (during the first parity check, after the first patch). The next process waits for the lease and completes the run; each patch effect starts and completes once, and the events the killed host wrote (those before the next `run.resumed`) hold no patch effect (killed before the approval) or one, completed (killed in the resume), all checked with the event audit; no process of a killed host is left: not its group, and (Linux) not the parity worker in its own group or the stalled build in its own session. |
+| `TestEffectAudit` (`audit_test.go`) | The audit of section 10.3 that the exit tests apply to the event log: it accepts a patch started again after `effect.reconciled` `not_applied`, and refuses a second result, a second `applied` or `unknown` reconciliation, a second start without `not_applied`, a result without a start, and events of an effect no `step.decided` announced. |
 | `TestTheEditorsMistakesAreFedBack`, `TestApproveCrateEditsOnlyAllowsTheCrate` | Proposals outside the crate (refused before any patch), a crate that does not compile and a port that writes megabytes, each fed back, then the port; only crate paths reach (and pass) the host's approval. |
 | `TestAParityWorkerThatCrashes` | The worker killed in every capture (the runtime gives up after its restarts; `blocked`, `baseline_failed`) and once in a parity check (restarted, the call sent again, the run completes with each patch once). |
 | `TestACorpusWithLargeOutputs`, `TestParityWorkerOnTrickyCorpora`, `TestParityReportsStayBounded`, `TestParityWorkerBuildsDieWithTheWorker` | A corpus whose Go output exceeds a script's default journal; corpora with non-UTF-8 names, links, pipes, oversized and odd files; reports bounded for runaway output and large inputs; builds that die with a killed worker. |
@@ -160,23 +161,31 @@ binary re-executes itself as the command.
    kills it when its runtime dies (the runtime starts workers with `PR_SET_PDEATHSIG`). In the
    variant `closed` it closes the runtime and exits. Either way the test waits until no process of
    the group runs and, on Linux, until every process A started (found through `/proc` before the
-   kill, the parity worker included) has ended. The patch effect is recorded but not started.
+   kill, the parity worker included) has ended. The patch effect is decided but not started: the
+   events before B's `run.resumed`, which are what A wrote, hold its `step.decided` and its
+   `approval.requested` and no `tool.started`.
 2. **Process B**, a new host with a new runtime on the same file and state directory, calls
    `resume`, then `resolve(allow)` for each request (the flow asks twice, once per proposal). The
    run completes, and B applies the verified diff to a copy of the project.
-3. **The test** connects a third runtime to the same store and checks:
+3. **The test** connects a third runtime to the same store and checks, from the events alone
+   (the store is never opened):
    - the patches were applied exactly once:
+     - the audit of protocol section 10.3 ("Auditing exactly-once execution") holds for every
+       effect: at most one result (`tool.completed`, or a `tool.failed`), at most one
+       `effect.reconciled` with outcome `applied` or `unknown`, and a second `tool.started` of
+       `workspace.apply_patch`, which is not idempotent, only after `effect.reconciled`
+       `not_applied`. The audit rebuilds the effect records (action, started calls, result) the
+       store keeps, which is all the test needs from it;
      - per `workspace.apply_patch` effect, exactly one `tool.started` (after `run.resumed`, so in
-       B) and one `tool.completed`;
+       B) and one `tool.completed` with a value;
      - no `tool.failed` and no `effect.reconciled`;
      - one `run.resumed`, and two `approval.resolved` with `allow` and the host's identity;
-     - each effect record in the store (read with Python's `sqlite3`, read-only) has the call of
-       that `tool.started` as its started mark, and a value;
      - the files of the base and of both trials in the state directory hold the skeleton, the
        first proposal and the second proposal;
      - the delivered copy holds the second proposal;
    - a second `resolve` with the same decision gets `already_resolved`. A different decision gets
-     `request_not_pending` (state `resolved`). Neither adds an event or changes an effect record;
+     `request_not_pending` (state `resolved`). Neither adds an event or changes the effect records
+     rebuilt from the events;
    - the result, the events and B's summary are identical in both variants, apart from times
      (`ts`, `elapsed_ms`, `duration_ms`) and the temporary delivery directory.
 

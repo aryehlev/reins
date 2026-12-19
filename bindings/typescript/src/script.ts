@@ -1,6 +1,7 @@
 // Controllers written as straight-line async code, run by deterministic journal replay with the
-// journal format of the Rust reference implementation (reins_core::script) and the Go binding:
-// a state written by any of them can be continued by the others.
+// script journal of protocol section 6.8 (revision 1.4). The Rust reference implementation
+// (reins_core::script), the Go and the Python bindings keep the same journal: a state written by
+// any of them can be continued by the others.
 
 import { type ErrorObject, ReinsError, describeThrown, errorFor } from "./errors.ts";
 import {
@@ -11,7 +12,6 @@ import {
   canonical,
   digest,
   isTreeObject,
-  jsonEqual,
   parseTree,
   rustDebug,
   serdeText,
@@ -23,8 +23,17 @@ import { def, validator } from "./internal/schema.ts";
 import type { Action, Controller, DecideCall, Decision, EmitItem } from "./served.ts";
 import type { BoundEvidence } from "./types.ts";
 
-/** The default bound of a script's journal: 1 MiB of serialized JSON. */
+/**
+ * The default bound of the state a script controller writes: 1 MiB, measured as the length in
+ * bytes of its RFC 8785 form (section 6.8.7).
+ */
 export const DEFAULT_JOURNAL_LIMIT = 1 << 20;
+
+/** The smallest journal bound a script controller takes: 1 KiB. Smaller values are raised to it. */
+export const MIN_JOURNAL_LIMIT = 1 << 10;
+
+/** The largest journal bound a script controller takes: 8 MiB. Larger values are lowered to it. */
+export const MAX_JOURNAL_LIMIT = 8 << 20;
 
 /**
  * The protocol capabilities a script controller uses, the same as the Rust and Go script
@@ -43,10 +52,49 @@ export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
 ]);
 
 /**
+ * The data.reason of the internal error a script controller fails a decide request with
+ * (section 6.8.7).
+ */
+export const ScriptErrorReason = {
+  /**
+   * A replayed action differs from the journal entry data.step, or the script ended before the
+   * end of its journal (data.step is then the first entry it did not reach).
+   */
+  NotDeterministic: "not_deterministic",
+  /** The event does not answer the pending action. */
+  UnexpectedEvent: "unexpected_event",
+  /** The state is not a script's state, or a journal entry's outcome cannot be read. */
+  BadJournal: "bad_journal",
+  /** The script asked for an action, or ended in a way, it cannot describe. */
+  BadArguments: "bad_arguments",
+  /** The script awaited something other than its context. */
+  AwaitedOutside: "awaited_outside",
+  /** The state the decision would write is longer than the journal bound (data.limit, data.size). */
+  JournalLimit: "journal_limit",
+} as const;
+
+/** A data.reason of a script controller's error. */
+export type ScriptErrorReason = (typeof ScriptErrorReason)[keyof typeof ScriptErrorReason];
+
+/** Every script error reason, in the order of the specification. */
+export const SCRIPT_ERROR_REASONS: readonly ScriptErrorReason[] = Object.freeze(Object.values(ScriptErrorReason));
+
+/**
+ * The reason of an error a script controller returned (its code is internal and its data.reason
+ * one of the reasons), else undefined.
+ */
+export function scriptErrorReason(error: unknown): ScriptErrorReason | undefined {
+  if (!(error instanceof ReinsError) || error.code !== "internal" || error.data === undefined) return undefined;
+  const reason = error.data["reason"];
+  return SCRIPT_ERROR_REASONS.find((known) => known === reason);
+}
+
+/**
  * A controller written as straight-line code. It asks for actions through the ScriptContext and
  * ends the run by returning ctx.success, ctx.successIn, ctx.blocked or ctx.fail. A thrown
  * ReinsError (for example a failed action it does not catch) fails the run with blocked and the
- * error in data.cause; any other thrown value fails the decide call with internal.
+ * error in data.cause; any other thrown value, or a script that returns no outcome, fails the
+ * decide call with internal without data.reason.
  */
 export type ScriptFunction = (ctx: ScriptContext) => Outcome | Promise<Outcome>;
 
@@ -94,7 +142,7 @@ export class Outcome {
 export class ToolOutcome {
   /** The tool's value; null when it returned none. */
   readonly value: JsonValue;
-  /** The evidence the engine bound, or null when there is none or the journal's is unreadable. */
+  /** The evidence the engine bound, or null when there is none. */
   readonly evidence: BoundEvidence[] | null;
   /** The value as the journal holds it, numbers kept exactly. */
   readonly raw: Tree;
@@ -187,6 +235,7 @@ class Replay {
   cursor = 0;
   requested: Request | undefined;
   emits: EmitItem[] = [];
+  /** Why the replay cannot continue. The first reason is kept. */
   broken: ReinsError | undefined;
   /** Set when the decision is taken: later calls of a script that awaited something else do nothing. */
   sealed = false;
@@ -195,53 +244,80 @@ class Replay {
     this.journal = journal;
   }
 
+  /** Whether the script is suspended, the replay broken or the decision taken: later actions are not asked for. */
   get stopped(): boolean {
     return this.sealed || this.broken !== undefined || this.requested !== undefined;
   }
+
+  /** Stops the replay with error (the decide call fails with it) unless it already stopped. */
+  breakWith(error: ReinsError): ReinsError {
+    if (!this.stopped) this.broken = error;
+    return error;
+  }
 }
 
+function scriptError(reason: ScriptErrorReason, message: string, data: Record<string, unknown> = {}): ReinsError {
+  return new ReinsError("internal", message, { data: { reason, ...data } });
+}
+
+/** An internal error without a reason: the script itself failed (it threw, or returned no outcome). */
 function internal(message: string): ReinsError {
   return new ReinsError("internal", message);
 }
 
-function notDeterministic(message: string): ReinsError {
-  return internal(`the script is not deterministic: ${message}`);
+function notDeterministic(step: number, message: string): ReinsError {
+  return scriptError(ScriptErrorReason.NotDeterministic, `the script is not deterministic: ${message}`, { step });
+}
+
+function badArguments(message: string): ReinsError {
+  return scriptError(ScriptErrorReason.BadArguments, message);
+}
+
+function badJournal(message: string): ReinsError {
+  return scriptError(ScriptErrorReason.BadJournal, message);
+}
+
+function unexpectedEvent(message: string): ReinsError {
+  return scriptError(ScriptErrorReason.UnexpectedEvent, message);
 }
 
 const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const WORKSPACE = /^[!-~]{1,200}$/;
+const DIGEST = /^sha256:[0-9a-f]{64}$/;
+const JOURNALED: readonly string[] = ["model", "tool", "input", "checkpoint"];
 
 function checkName(text: unknown): string {
   if (typeof text !== "string" || !NAME.test(text)) {
-    throw internal(`${rustDebug(String(text))} is not a valid name`);
+    throw badArguments(`${rustDebug(String(text))} is not a valid name`);
   }
   return text;
 }
 
 function checkWorkspace(workspace: unknown): string {
   if (typeof workspace !== "string" || !WORKSPACE.test(workspace)) {
-    throw internal(`${rustDebug(String(workspace))} is not a workspace ID`);
+    throw badArguments(`${rustDebug(String(workspace))} is not a workspace ID`);
   }
   return workspace;
 }
 
+/** value as a JSON tree, or bad_arguments when it cannot be encoded. */
 function encode(value: unknown, what: string): Tree {
   try {
     return toTree(value);
   } catch (error) {
     if (error instanceof EncodeError || error instanceof TypeError || error instanceof RangeError) {
-      throw internal(`${what} cannot be encoded: ${error.message}`);
+      throw badArguments(`${what} cannot be encoded: ${error.message}`);
     }
     throw error;
   }
 }
 
-/** The arguments as a JSON object: null is {}, anything else that is not an object is an error. */
+/** The arguments as a JSON object: null is {}, anything else that is not an object is bad_arguments. */
 function scriptArgs(args: unknown, what: string): TreeObject {
   const tree = encode(args, `the arguments of ${what}`);
   if (tree === null) return Object.create(null) as TreeObject;
   if (isTreeObject(tree)) return tree;
-  throw internal(`the arguments of ${what} must be a JSON object, not ${serdeText(tree)}`);
+  throw badArguments(`the arguments of ${what} must be a JSON object, not ${serdeText(tree)}`);
 }
 
 function argsDigest(args: TreeObject): string {
@@ -251,6 +327,93 @@ function argsDigest(args: TreeObject): string {
 function member(value: Tree | undefined, key: string): [Tree | undefined, boolean] {
   if (!isTreeObject(value) || !Object.hasOwn(value, key)) return [undefined, false];
   return [value[key]!, true];
+}
+
+/** A member that is a string, else undefined (a name that is not a string counts as absent). */
+function text(value: Tree | undefined, key: string): string | undefined {
+  const [found] = member(value, key);
+  return typeof found === "string" ? found : undefined;
+}
+
+/** The object whose digest is the args of a journal entry for the action (section 6.8.4). */
+function keyedArgs(action: Record<string, unknown>): TreeObject | undefined {
+  const keyed = Object.create(null) as TreeObject;
+  switch (action["type"]) {
+    case "model":
+    case "tool": {
+      const args = toTree(action["args"] ?? null);
+      if (isTreeObject(args)) Object.assign(keyed, args);
+      const workspace = action["workspace"];
+      if (action["type"] === "tool" && workspace !== undefined && workspace !== null) keyed["\u0000workspace"] = toTree(workspace);
+      return keyed;
+    }
+    case "input":
+      keyed["prompt"] = toTree(action["prompt"] ?? null);
+      if (action["schema"] !== undefined && action["schema"] !== null) keyed["schema"] = toTree(action["schema"]);
+      return keyed;
+    case "checkpoint":
+      keyed["label"] = toTree(action["label"] ?? null);
+      return keyed;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * The args digest a journal records for an action (section 6.8.4): the SHA-256 of the RFC 8785
+ * form of the action's arguments, with "\u0000workspace" added for a tool on a named workspace;
+ * {"prompt"}, plus "schema" when one is given, for input; {"label"} (null without a label) for
+ * checkpoint. undefined for an action a journal does not record (finish, fail, spawn, join).
+ */
+export function actionDigest(action: Action | Record<string, unknown>): string | undefined {
+  const keyed = keyedArgs(action as Record<string, unknown>);
+  return keyed === undefined ? undefined : argsDigest(keyed);
+}
+
+/** The length in bytes of the RFC 8785 form of a state: what the journal bound measures. */
+export function journalSize(state: unknown): number {
+  return utf8Length(canonical(state));
+}
+
+/**
+ * Whether value is a journal entry or a pending action as section 6.8.2 requires of every reader:
+ * an object with a type a journal records and an args digest.
+ */
+function recordable(value: Tree | undefined): boolean {
+  const kind = text(value, "type");
+  const args = text(value, "args");
+  return kind !== undefined && JOURNALED.includes(kind) && args !== undefined && DIGEST.test(args);
+}
+
+/** Compares strings by code point, as Rust orders the members of a map. */
+function byCodePoint(a: string, b: string): number {
+  const left = Array.from(a, (character) => character.codePointAt(0)!);
+  const right = Array.from(b, (character) => character.codePointAt(0)!);
+  for (let index = 0; index < Math.min(left.length, right.length); index++) {
+    if (left[index] !== right[index]) return left[index]! - right[index]!;
+  }
+  return left.length - right.length;
+}
+
+/** The journal and pending action of a state, or bad_journal (section 6.8.2). */
+function readState(state: Tree | undefined): [Tree[], TreeObject | undefined] {
+  if (!isTreeObject(state)) throw badJournal("the script state is not an object");
+  const extra = Object.keys(state)
+    .filter((key) => key !== "journal" && key !== "pending")
+    .sort(byCodePoint);
+  if (extra.length > 0) {
+    throw badJournal(`the script state has the member ${rustDebug(extra[0]!)}; it holds journal and pending only`);
+  }
+  let journal: Tree[];
+  if (!Object.hasOwn(state, "journal")) journal = [];
+  else if (Array.isArray(state["journal"])) {
+    if (!state["journal"].every((entry) => recordable(entry))) throw badJournal("an entry of the script journal is not an entry");
+    journal = [...state["journal"]];
+  } else throw badJournal("the script journal is not an array");
+  if (!Object.hasOwn(state, "pending")) return [journal, undefined];
+  const pending = state["pending"];
+  if (!recordable(pending)) throw badJournal("the pending action of the script is not an action");
+  return [journal, pending as TreeObject];
 }
 
 /**
@@ -267,30 +430,67 @@ function withoutNulls(value: Tree | undefined, ...optional: string[]): Tree | un
   return copied;
 }
 
-/** The error a journal entry records. */
-function journaledError(failure: Tree | undefined): ReinsError {
-  const cleaned = withoutNulls(failure, "retryable", "data");
-  if (cleaned === undefined || validator().validate(def("common.schema.json", "Error"), cleaned) !== undefined) {
-    return internal("the journal holds an unreadable error");
+/**
+ * The journal entry of an event, before its args: the event without its null members (other than
+ * value), and without the null optional members of its error and evidence (section 6.8.3).
+ */
+function entryOf(event: TreeObject): TreeObject {
+  const entry: TreeObject = Object.create(null);
+  for (const key of Object.keys(event)) {
+    let value = event[key]!;
+    if (value === null && key !== "value") continue;
+    if (key === "error") value = withoutNulls(value, "retryable", "data")!;
+    else if (key === "evidence" && Array.isArray(value)) {
+      value = value.map((item) => withoutNulls(item, "summary", "workspace", "revision")!);
+    }
+    entry[key] = value;
   }
-  return ReinsError.fromObject(toPlain(cleaned) as unknown as ErrorObject);
+  return entry;
 }
 
-/** The evidence a journal entry records, or null when it is not a list of valid bound evidence. */
-function journaledEvidence(evidence: Tree | undefined): BoundEvidence[] | null {
-  if (!Array.isArray(evidence)) return null;
+/** The error journal entry position records, or bad_journal. */
+function journaledError(failure: Tree, position: number): ReinsError {
+  const cleaned = withoutNulls(failure, "retryable", "data");
+  if (validator().validate(def("common.schema.json", "Error"), cleaned) !== undefined) {
+    throw badJournal(`journal entry ${position} holds an unreadable error`);
+  }
+  return ReinsError.fromObject(toPlain(cleaned!) as unknown as ErrorObject);
+}
+
+/** The evidence journal entry position records, or bad_journal. */
+function journaledEvidence(evidence: Tree, position: number): BoundEvidence[] {
+  if (!Array.isArray(evidence)) throw badJournal(`journal entry ${position} holds unreadable evidence`);
   const items: BoundEvidence[] = [];
   for (const item of evidence) {
     const cleaned = withoutNulls(item, "summary", "workspace", "revision");
-    if (validator().validate(def("common.schema.json", "BoundEvidence"), cleaned) !== undefined) return null;
+    if (validator().validate(def("common.schema.json", "BoundEvidence"), cleaned) !== undefined) {
+      throw badJournal(`journal entry ${position} holds unreadable evidence`);
+    }
     items.push(toPlain(cleaned!) as unknown as BoundEvidence);
   }
   return items;
 }
 
-function entryValue(entry: Tree): Tree {
-  const [value, present] = member(entry, "value");
-  return present ? value! : null;
+/** What a journal entry records: its value and evidence, or its error. */
+interface Recorded {
+  value: Tree;
+  evidence: BoundEvidence[] | null;
+  error: ReinsError | undefined;
+}
+
+/** What journal entry position records; throws bad_journal when its outcome cannot be read. */
+function readEntry(entry: Tree, position: number): Recorded {
+  const [failure] = member(entry, "error");
+  if (failure !== undefined && failure !== null) {
+    return { value: null, evidence: null, error: journaledError(failure, position) };
+  }
+  const [evidence] = member(entry, "evidence");
+  const [value, hasValue] = member(entry, "value");
+  return {
+    value: hasValue ? value! : null,
+    evidence: evidence === undefined || evidence === null ? null : journaledEvidence(evidence, position),
+    error: undefined,
+  };
 }
 
 /**
@@ -368,62 +568,74 @@ export class ScriptContext {
   }
 
   /**
-   * The journaled outcome of the next action, or suspension at it. The cursor moves when the
-   * action's promise is first awaited, not when the call is made, as in the Rust and Python
-   * controllers (see LazyStep).
+   * An action, described by build and asked for when its promise is first awaited (or then,
+   * catch or finally is called on it), as in the Rust and Python controllers (see LazyStep): the
+   * cursor moves then, not when the call is made. An action the script cannot describe
+   * (bad_arguments) is not an error the script sees: the replay stops and the decide call fails.
    */
-  #perform<T>(request: Request, outcome: (entry: Tree) => T): Promise<T> {
-    return new LazyStep(() => this.#performNow(request, outcome));
+  #step<T>(build: () => Request, outcome: (recorded: Recorded) => T): Promise<T> {
+    return new LazyStep(() => {
+      const replay = this.#replay;
+      if (replay.stopped) return suspended<T>();
+      let request: Request;
+      try {
+        request = build();
+      } catch (error) {
+        if (!(error instanceof ReinsError)) return rejected<T>(error);
+        replay.breakWith(error);
+        return suspended<T>();
+      }
+      return this.#perform(request, outcome);
+    });
   }
 
-  #performNow<T>(request: Request, outcome: (entry: Tree) => T): Promise<T> {
+  /** The journaled outcome of the next action, its journaled error, or suspension at it. */
+  #perform<T>(request: Request, outcome: (recorded: Recorded) => T): Promise<T> {
     const replay = this.#replay;
-    if (replay.stopped) return suspended();
-    if (replay.cursor < replay.journal.length) {
-      const position = replay.cursor;
-      const entry = replay.journal[position]!;
-      replay.cursor++;
-      const [entryType] = member(entry, "type");
-      const [nameValue, nameMember] = member(entry, "name");
-      const hasName = nameMember && typeof nameValue === "string";
-      const [entryArgs, hasArgs] = member(entry, "args");
-      const sameName =
-        (request.name === undefined && !hasName) || (request.name !== undefined && hasName && nameValue === request.name);
-      if (entryType === request.kind && sameName && entryArgs === request.args) {
-        const [failure, failed] = member(entry, "error");
-        if (failed) return rejected(journaledError(failure));
-        try {
-          return Promise.resolve(outcome(entry));
-        } catch (error) {
-          return rejected(error);
-        }
-      }
-      replay.broken = notDeterministic(
-        `step ${position + 1} asked for ${request.kind} ${request.name ?? "-"} with arguments ${request.args}, ` +
-          `but the journal records ${typeof entryType === "string" ? entryType : "?"} ${hasName ? (nameValue as string) : "-"} ` +
-          `with arguments ${hasArgs && typeof entryArgs === "string" ? entryArgs : "?"}`,
+    if (replay.cursor >= replay.journal.length) {
+      replay.requested = request;
+      return suspended();
+    }
+    const position = replay.cursor;
+    const entry = replay.journal[position]!;
+    replay.cursor++;
+    // Every entry is an object with a recordable type and args (readState).
+    const entryType = text(entry, "type");
+    const entryName = text(entry, "name");
+    const entryArgs = text(entry, "args");
+    if (entryType !== request.kind || entryName !== request.name || entryArgs !== request.args) {
+      replay.breakWith(
+        notDeterministic(
+          position,
+          `step ${position + 1} asked for ${request.kind} ${request.name ?? "-"} with arguments ${request.args}, ` +
+            `but the journal records ${entryType ?? "?"} ${entryName ?? "-"} with arguments ${entryArgs ?? "?"}`,
+        ),
       );
       return suspended();
     }
-    replay.requested = request;
-    return suspended();
-  }
-
-  /** Runs build, which checks the arguments, and performs its request. */
-  #step<T>(build: () => Request, outcome: (entry: Tree) => T): Promise<T> {
-    let request: Request;
+    let recorded: Recorded;
     try {
-      request = build();
+      recorded = readEntry(entry, position);
     } catch (error) {
-      if (this.#replay.sealed) return suspended();
+      replay.breakWith(error as ReinsError);
+      return suspended();
+    }
+    if (recorded.error !== undefined) return rejected(recorded.error);
+    try {
+      return Promise.resolve(outcome(recorded));
+    } catch (error) {
       return rejected(error);
     }
-    return this.#perform(request, outcome);
+  }
+
+  /** Stops the replay with error (bad_arguments of an ending) and returns it to throw. */
+  #refuse(error: ReinsError): ReinsError {
+    return this.#replay.breakWith(error);
   }
 
   /**
-   * Asks the model role for output (a model action) and returns the complete output. args are
-   * the request, by convention a ChatRequest; omitted or null is {}.
+   * Asks the model role for output and returns the complete output (the value of the model's
+   * reply). args are the request, by convention a ChatRequest; omitted or null is {}.
    */
   model(role: string, args?: unknown): Promise<JsonValue> {
     return this.#step(
@@ -432,7 +644,7 @@ export class ScriptContext {
         checkName(role);
         return { kind: "model", name: role, args: argsDigest(object), action: { type: "model", name: role, args: object } };
       },
-      (entry) => toPlain(entryValue(entry)),
+      (recorded) => toPlain(recorded.value),
     );
   }
 
@@ -445,14 +657,14 @@ export class ScriptContext {
   ask(role: string, method: string, fields: Record<string, unknown> = {}): Promise<JsonValue> {
     return this.#step(
       () => {
-        let text: string;
+        let content: string;
         try {
-          text = canonical(fields ?? {});
+          content = canonical(fields ?? {});
         } catch (error) {
-          throw internal(`the fields of ${method} cannot be encoded: ${(error as Error).message}`);
+          throw badArguments(`the fields of ${method} cannot be encoded: ${(error as Error).message}`);
         }
         const request = toTree({
-          messages: [{ role: "user", content: text }],
+          messages: [{ role: "user", content }],
           tools: [
             {
               name: method,
@@ -464,8 +676,8 @@ export class ScriptContext {
         checkName(role);
         return { kind: "model", name: role, args: argsDigest(request), action: { type: "model", name: role, args: request } };
       },
-      (entry) => {
-        const [calls] = member(entryValue(entry), "tool_calls");
+      (recorded) => {
+        const [calls] = member(recorded.value, "tool_calls");
         for (const proposed of Array.isArray(calls) ? calls : []) {
           if (!isTreeObject(proposed) || proposed["name"] !== method) continue;
           let args = proposed["args"] ?? null;
@@ -499,7 +711,7 @@ export class ScriptContext {
         if (named) checkWorkspace(workspace);
         const object = scriptArgs(args, "a tool call");
         checkName(name);
-        // The workspace is part of what is asked for.
+        // The workspace is part of what is asked for: its ID is hashed with the arguments.
         let keyed = object;
         if (workspace !== undefined && workspace !== "") {
           keyed = Object.assign(Object.create(null) as TreeObject, object);
@@ -511,22 +723,36 @@ export class ScriptContext {
             : { type: "tool", name, args: object };
         return { kind: "tool", name, args: argsDigest(keyed), action };
       },
-      (entry) => {
-        const [evidence, hasEvidence] = member(entry, "evidence");
-        return new ToolOutcome(entryValue(entry), hasEvidence ? journaledEvidence(evidence) : null);
-      },
+      (recorded) => new ToolOutcome(recorded.value, recorded.evidence),
     );
   }
 
-  /** Asks the host for information and suspends the run until it answers (capability input). */
-  input(prompt: string): Promise<JsonValue> {
+  /**
+   * Asks the host for information and suspends the run until it answers (capability input); the
+   * result is the host's value. schema, a JSON Schema (an object or a boolean), tells the host
+   * what the answer must satisfy; it is part of what is asked for, hashed with the prompt
+   * (section 6.8.4). Omitted or null means no schema.
+   */
+  input(prompt: string, schema?: unknown): Promise<JsonValue> {
     return this.#step(
       () => {
-        if (typeof prompt !== "string") throw internal("the prompt of an input action is a string");
-        const args = Object.assign(Object.create(null) as TreeObject, { prompt });
-        return { kind: "input", name: undefined, args: argsDigest(args), action: { type: "input", prompt } };
+        if (typeof prompt !== "string") throw badArguments("the prompt of an input action is a string");
+        const keyed = Object.assign(Object.create(null) as TreeObject, { prompt });
+        if (schema === undefined || schema === null) {
+          return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt } };
+        }
+        const tree = encode(schema, "the schema of an input");
+        if (!isTreeObject(tree) && typeof tree !== "boolean") {
+          const written = Array.from(serdeText(tree));
+          const shown = written.slice(0, 80).join("") + (written.length > 80 ? "\u2026" : "");
+          throw badArguments(
+            `the schema of an input: invalid JSON Schema ${rustDebug(shown)}: expected a JSON object or a boolean`,
+          );
+        }
+        keyed["schema"] = tree;
+        return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt, schema: tree } };
       },
-      (entry) => toPlain(entryValue(entry)),
+      (recorded) => toPlain(recorded.value),
     );
   }
 
@@ -535,11 +761,11 @@ export class ScriptContext {
     return this.#step(
       () => {
         if (label !== undefined && label !== null && typeof label !== "string") {
-          throw internal("the label of a checkpoint is a string");
+          throw badArguments("the label of a checkpoint is a string");
         }
-        const text = label ?? null;
-        const args = Object.assign(Object.create(null) as TreeObject, { label: text });
-        const action: Action = text === null ? { type: "checkpoint" } : { type: "checkpoint", label: text };
+        const written = label ?? null;
+        const args = Object.assign(Object.create(null) as TreeObject, { label: written });
+        const action: Action = written === null ? { type: "checkpoint" } : { type: "checkpoint", label: written };
         return { kind: "checkpoint", name: undefined, args: argsDigest(args), action };
       },
       () => undefined,
@@ -549,19 +775,20 @@ export class ScriptContext {
   /**
    * Publishes a custom event with the next decision (capability emit), with data when it is not
    * undefined. Events emitted while recorded steps are replayed were published when those steps
-   * were decided and are not repeated. The call takes effect at once; awaiting it is optional.
+   * were decided and are not repeated. A name that is not a valid name fails the decide call
+   * (bad_arguments). The call takes effect at once; awaiting it is optional.
    */
   emit(name: string, data?: unknown): Promise<void> {
     const replay = this.#replay;
-    if (replay.cursor !== replay.journal.length || replay.stopped) return Promise.resolve();
-    if (data === undefined) {
-      replay.emits.push({ name });
-    } else {
-      try {
-        replay.emits.push({ name, data: toTree(data) });
-      } catch (error) {
-        replay.broken = internal(`the data of the custom event ${name} cannot be encoded: ${(error as Error).message}`);
+    if (replay.stopped) return Promise.resolve();
+    try {
+      checkName(name);
+      if (replay.cursor === replay.journal.length) {
+        replay.emits.push(data === undefined ? { name } : { name, data: encode(data, `the data of the custom event ${name}`) });
       }
+    } catch (error) {
+      if (!(error instanceof ReinsError)) throw error;
+      replay.breakWith(error);
     }
     return Promise.resolve();
   }
@@ -570,7 +797,8 @@ export class ScriptContext {
    * Ends the run with finish and the output (undefined is null). The run finishes with the
    * candidate revision of options.workspace (an ID, a Trial or a TrialDiff) when given, else of
    * the trial that the output is, or that is a member of the output (`{diff: trial.diff}`), else
-   * of the run's default workspace.
+   * of the run's default workspace. An ending the script cannot describe fails the decide call
+   * (bad_arguments).
    */
   success(output?: unknown, options: { workspace?: string | Trial | TrialDiff } = {}): Outcome {
     let workspace: unknown = options.workspace;
@@ -583,17 +811,30 @@ export class ScriptContext {
       if (typeof output === "object" && output !== null && !Array.isArray(output) && Object.getPrototypeOf(output) === Object.prototype) {
         for (const value of Object.values(output)) look(value);
       }
-      if (found.size > 1) throw internal("the output names more than one trial workspace; pass the workspace option");
+      if (found.size > 1) {
+        throw this.#refuse(badArguments("the output names more than one trial workspace; pass the workspace option"));
+      }
       workspace = found.size === 1 ? [...found][0] : undefined;
     }
     if (workspace instanceof Trial || workspace instanceof TrialDiff) workspace = workspace.workspace;
-    if (workspace !== undefined) checkWorkspace(workspace);
-    return Outcome.finish(encode(output, "the output"), workspace as string | undefined);
+    try {
+      if (workspace !== undefined) checkWorkspace(workspace);
+      return Outcome.finish(encode(output, "the output"), workspace as string | undefined);
+    } catch (error) {
+      if (error instanceof ReinsError) throw this.#refuse(error);
+      throw error;
+    }
   }
 
   /** Ends the run with finish for the candidate revision of a workspace (capability workspaces). */
   successIn(workspace: string | Trial | TrialDiff, output?: unknown): Outcome {
-    if (!(workspace instanceof Trial || workspace instanceof TrialDiff)) checkWorkspace(workspace);
+    if (!(workspace instanceof Trial || workspace instanceof TrialDiff)) {
+      try {
+        checkWorkspace(workspace);
+      } catch (error) {
+        throw this.#refuse(error as ReinsError);
+      }
+    }
     return this.success(output, { workspace });
   }
 
@@ -602,7 +843,14 @@ export class ScriptContext {
    * error's data; null or undefined means none; any other value becomes data.detail).
    */
   blocked(reason: string, data?: unknown): Outcome {
-    const tree = encode(data, "the data");
+    if (typeof reason !== "string") throw this.#refuse(badArguments("the reason of blocked is a string"));
+    let tree: Tree;
+    try {
+      tree = encode(data, "the data");
+    } catch (error) {
+      if (error instanceof ReinsError) throw this.#refuse(error);
+      throw error;
+    }
     let members: TreeObject | undefined;
     if (tree === null) members = undefined;
     else if (isTreeObject(tree)) members = tree;
@@ -616,7 +864,7 @@ export class ScriptContext {
     if (typeof error === "object" && error !== null && typeof error.code === "string" && typeof error.message === "string") {
       return Outcome.fail(ReinsError.fromObject(error));
     }
-    throw internal("ctx.fail needs an error");
+    throw this.#refuse(badArguments("ctx.fail needs an error"));
   }
 
   async #trial(patch?: string | { patch: string } | null): Promise<Trial> {
@@ -635,27 +883,45 @@ export class ScriptContext {
   }
 }
 
+/** The journal bound in effect for a requested one: clamped into MIN_JOURNAL_LIMIT to MAX_JOURNAL_LIMIT. */
+function clampJournalLimit(bytes: number): number {
+  if (typeof bytes !== "number" || Number.isNaN(bytes)) throw new TypeError("reins: journalLimit is a number of bytes");
+  return Math.min(Math.max(Math.trunc(bytes), MIN_JOURNAL_LIMIT), MAX_JOURNAL_LIMIT);
+}
+
 /**
- * A controller that runs a script by deterministic journal replay.
+ * A controller that runs a script by deterministic journal replay, with the journal of protocol
+ * section 6.8.
  *
- * The controller state holds a journal, one entry per completed action: the controller event as
- * it arrived (type, name, value or error, evidence) plus "args", the "sha256:..." digest of the
- * RFC 8785 form of the arguments the script asked with. While an action is outstanding the state
- * also holds "pending": {"type", "name"?, "args"}. On every decide request the controller appends
- * the outcome of the pending action to the journal and runs the script from the beginning: a
- * ctx call that has a journal entry returns the recorded outcome at once; the first one without
- * an entry becomes the decision's action, and the script is suspended there (its promise never
- * settles, so `finally` blocks after that call do not run). When the script returns, its outcome
- * becomes finish or fail.
+ * The controller state is {"journal": [...], "pending"?: {...}} and nothing else. The journal holds
+ * one entry per completed action: the controller event that answered it without its null members
+ * (type, name, value or error, evidence) plus "args", the "sha256:..." digest of the RFC 8785 form
+ * of what the script asked with (section 6.8.4; see actionDigest). While an action is outstanding
+ * the state also holds "pending": {"type", "name"?, "args"}. On every decide request the controller
+ * appends the outcome of the pending action to the journal and runs the script from the beginning:
+ * an awaited ctx call that has a journal entry returns the recorded outcome at once; the first one
+ * without an entry becomes the decision's action, and the script is suspended there (its promise
+ * never settles, so `finally` blocks after that call do not run). When the script returns, its
+ * outcome becomes finish or fail.
  *
  * The determinism rule: given the same task input and the same outcomes, a script must ask for
  * the same actions in the same order with the same arguments: no clock, random numbers,
- * environment, files or network, nothing that the engine does not record. When a replay asks
- * for something the journal does not record, the decision fails with internal ("the script is not
- * deterministic ...") and the run with controller_failed. A script must await nothing but ctx
- * calls: the controller takes its decision at the first macrotask after it starts the script
- * (all ctx calls of a replay complete within microtasks), so a script that awaits a timer or I/O
- * fails the decision with internal.
+ * environment, files or network, nothing that the engine does not record. A script must await
+ * nothing but ctx calls: the controller takes its decision at the first macrotask after it starts
+ * the script (all ctx calls of a replay complete within microtasks).
+ *
+ * Errors (section 6.8.7): a decide request the script controller cannot answer fails with internal
+ * and data.reason (ScriptErrorReason): not_deterministic (with data.step, the journal index),
+ * unexpected_event, bad_journal, bad_arguments (an action or ending the script cannot describe;
+ * the script does not see it as an error it could catch), awaited_outside (it awaited a timer or
+ * I/O) and journal_limit (with data.limit and data.size); the run then fails with
+ * controller_failed. A failed action rejects its promise with a ReinsError; a script that lets
+ * one escape fails the run with blocked ("a script action failed: ...", the error in data.cause).
+ * Any other thrown value, or a script that returns no outcome, fails the decide call with internal
+ * without data.reason.
+ *
+ * The state a decision writes is bounded by the length in bytes of its RFC 8785 form (journalSize):
+ * 1 MiB by default, journalLimit clamped into 1 KiB to 8 MiB.
  *
  * A script uses emit, input, checkpoint and workspaces besides the base capabilities. It ignores
  * signals and the budget of a decide request. A finish that the verification gate rejected
@@ -664,7 +930,7 @@ export class ScriptContext {
  */
 export class ScriptController implements Controller {
   readonly script: ScriptFunction;
-  /** The bound of the serialized state, in bytes. */
+  /** The journal bound in effect, in bytes: the value given, clamped into MIN_JOURNAL_LIMIT to MAX_JOURNAL_LIMIT. */
   readonly journalLimit: number;
   readonly description: string | undefined;
   readonly capabilities: readonly string[] = SCRIPT_CAPABILITIES;
@@ -672,11 +938,11 @@ export class ScriptController implements Controller {
   constructor(script: ScriptFunction, options: { journalLimit?: number; description?: string } = {}) {
     if (typeof script !== "function") throw new TypeError("reins: a script is a function (ctx) => Promise<Outcome>");
     this.script = script;
-    this.journalLimit = options.journalLimit ?? DEFAULT_JOURNAL_LIMIT;
+    this.journalLimit = clampJournalLimit(options.journalLimit ?? DEFAULT_JOURNAL_LIMIT);
     this.description = options.description;
   }
 
-  /** The controller with the serialized state bounded to bytes. */
+  /** The controller with the state it writes bounded to bytes of its RFC 8785 form, clamped into 1 KiB to 8 MiB. */
   withJournalLimit(bytes: number): ScriptController {
     return new ScriptController(this.script, {
       journalLimit: bytes,
@@ -684,53 +950,41 @@ export class ScriptController implements Controller {
     });
   }
 
-  /** Runs the script for one decide request. A thrown ReinsError fails the decide call. */
+  /**
+   * Runs the script for one decide request (section 6.8.5). A thrown ReinsError fails the decide
+   * call: internal with a ScriptErrorReason in data.reason when the script cannot decide.
+   */
   async decide(call: DecideCall): Promise<Decision> {
     const raw = call.raw ?? { input: toTree(call.input ?? null), state: toTree(call.state ?? {}), event: toTree(call.event) };
-    const state = raw.state ?? (Object.create(null) as TreeObject);
-    if (!isTreeObject(state)) throw internal("the controller state is not an object");
-    let journal: Tree[];
-    if (!Object.hasOwn(state, "journal")) journal = [];
-    else if (Array.isArray(state["journal"])) journal = [...state["journal"]];
-    else throw internal("the script state has no journal");
+    const [journal, pending] = readState(raw.state ?? (Object.create(null) as TreeObject));
 
     const event = raw.event;
-    if (!isTreeObject(event)) throw internal("the event cannot be journaled");
+    if (!isTreeObject(event)) throw unexpectedEvent("the event cannot be journaled");
     const eventType = typeof event["type"] === "string" ? event["type"] : "";
-    const hasPending = Object.hasOwn(state, "pending");
-    const pending = state["pending"];
-    if (eventType === "start" && !hasPending) {
-      // The first decision.
-    } else if (eventType === "start") {
-      throw internal("a start event for a script that already ran");
-    } else if (hasPending) {
+    if (eventType === "start") {
+      if (pending !== undefined) throw unexpectedEvent("a start event for a script that already ran");
+    } else if (pending !== undefined) {
       // The outcome of the previous action completes the pending journal entry.
-      const entry: TreeObject = Object.assign(Object.create(null) as TreeObject, event);
-      const [entryTypeValue, hasType] = member(entry, "type");
-      const [pendingType, hasPendingType] = member(pending, "type");
-      const [entryName, hasName] = member(entry, "name");
-      const [pendingName, hasPendingName] = member(pending, "name");
-      if (
-        hasType !== hasPendingType ||
-        !jsonEqual(entryTypeValue, pendingType) ||
-        hasName !== hasPendingName ||
-        !jsonEqual(entryName, pendingName)
-      ) {
-        throw notDeterministic(
-          `the outcome of ${eventType} arrived while the script waited for ${typeof pendingType === "string" ? pendingType : "?"}`,
+      const waited = text(pending, "type");
+      const waitedName = text(pending, "name");
+      const name = text(event, "name");
+      if (eventType !== waited || name !== waitedName) {
+        throw unexpectedEvent(
+          `the outcome of ${eventType} ${name ?? "-"} arrived while the script waited for ${waited ?? "?"} ${waitedName ?? "-"}`,
         );
       }
-      const [args, hasArgs] = member(pending, "args");
-      entry["args"] = hasArgs ? args! : null;
+      const entry = entryOf(event);
+      entry["args"] = pending["args"]!;
       journal.push(entry);
     } else if (eventType === "finish" && isTreeObject(event["error"])) {
       // A finish the verification gate rejected (capability verify): the run fails with the
-      // gate's error, as it does when verify is not negotiated.
-      const next: TreeObject = Object.create(null);
-      next["journal"] = journal;
-      return { state: next, action: { type: "fail", error: event["error"] as unknown as ErrorObject } };
+      // gate's error, as it does when verify is not negotiated. Its state is measured too.
+      const state: TreeObject = Object.create(null);
+      state["journal"] = journal;
+      const error = withoutNulls(event["error"], "retryable", "data") as unknown as ErrorObject;
+      return this.#decision(state, { type: "fail", error }, []);
     } else {
-      throw internal(`a ${eventType} event without a pending script action`);
+      throw unexpectedEvent(`a ${eventType} event without a pending script action`);
     }
 
     const replay = new Replay(journal);
@@ -757,14 +1011,17 @@ export class ScriptController implements Controller {
     const outcome = settled;
     if (outcome !== undefined && "error" in outcome && !(outcome.error instanceof ReinsError)) {
       const error = outcome.error;
-      const text = error instanceof Error ? `${error.name}: ${error.message}` : error === undefined || error === null ? String(error) : describeThrown(error);
-      throw internal(`the script threw ${text}`);
+      const shown = error instanceof Error ? `${error.name}: ${error.message}` : error === undefined || error === null ? String(error) : describeThrown(error);
+      throw internal(`the script threw ${shown}`);
     }
     let action: Action;
     let next: TreeObject | undefined;
     if (outcome !== undefined) {
       if (replay.cursor < replay.journal.length) {
-        throw notDeterministic(`the script ended after ${replay.cursor} steps, but the journal records ${replay.journal.length}`);
+        throw notDeterministic(
+          replay.cursor,
+          `the script ended after ${replay.cursor} steps, but the journal records ${replay.journal.length}`,
+        );
       }
       if ("error" in outcome) {
         const cause = errorFor(outcome.error, "internal");
@@ -785,18 +1042,34 @@ export class ScriptController implements Controller {
       next["args"] = requested.args;
       if (requested.name !== undefined) next["name"] = requested.name;
     } else {
-      throw internal("the script awaited something other than its context; scripts may only await ctx calls");
+      throw scriptError(
+        ScriptErrorReason.AwaitedOutside,
+        "the script awaited something other than its context; scripts may only await ctx calls",
+      );
     }
-    const newState: TreeObject = Object.create(null);
-    newState["journal"] = replay.journal;
-    if (next !== undefined) newState["pending"] = next;
-    const size = utf8Length(serdeText(newState));
+    const state: TreeObject = Object.create(null);
+    state["journal"] = replay.journal;
+    if (next !== undefined) state["pending"] = next;
+    return this.#decision(state, action, replay.emits);
+  }
+
+  /** The decision, once its state is known to fit the journal bound (section 6.8.7). */
+  #decision(state: TreeObject, action: Action, emits: EmitItem[]): Decision {
+    let size: number;
+    try {
+      size = journalSize(state);
+    } catch (error) {
+      throw badJournal(`the script state cannot be encoded: ${(error as Error).message}`);
+    }
     if (size > this.journalLimit) {
-      throw internal(`the script journal needs ${size} bytes, more than its limit of ${this.journalLimit} bytes`);
+      throw scriptError(
+        ScriptErrorReason.JournalLimit,
+        `the script journal needs ${size} bytes, more than its limit of ${this.journalLimit} bytes`,
+        { limit: this.journalLimit, size },
+      );
     }
-    for (const item of replay.emits) checkName(item.name);
-    const decision: Decision = { state: newState, action };
-    if (replay.emits.length > 0) decision.emit = replay.emits;
+    const decision: Decision = { state, action };
+    if (emits.length > 0) decision.emit = emits;
     return decision;
   }
 }

@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 
-import { JsonNumber, type Tree, type TreeObject, argsHash, isTreeObject, jsonEqual, parseTree, stringify, writeWire } from "../src/json.ts";
+import { JsonNumber, type Tree, type TreeObject, argsHash, isTreeObject, jsonEqual, parseTree, stringify, toPlain, writeWire } from "../src/json.ts";
 import { decideCall } from "../src/served.ts";
 import {
   type Decided,
@@ -394,11 +394,26 @@ describe("script edge cases match Rust and Go", { skip }, () => {
       calls.push({ kind: "model", name: "coder", args });
       calls.push({ kind: "tool", name: "read", args });
     }
-    const decisions = await journalScenario(helpers, "echo", echoInput(...calls), echoResponder());
-    const messages = resultMessages(finalOutput(decisions));
-    // "_ok" as a model and as a tool are the only valid calls.
-    assert.equal(messages.filter((message) => message === "").length, 2, messages.join("\n"));
-    assert.equal(decisions.length, 3);
+    // An action the script cannot describe fails the decision with bad_arguments in every
+    // language; the script does not see it as an error it could catch (section 6.8.7). Each call
+    // comes after a checkpoint, so that the refusal comes when a journal is replayed too. "_ok" as
+    // a model and as a tool are the only valid calls.
+    let valid = 0;
+    for (const call of calls) {
+      const decisions = await journalScenario(helpers, "echo", echoInput({ kind: "checkpoint" }, call), echoResponder());
+      const last = decisions.at(-1)!;
+      const error = last["error"];
+      if (error === undefined) {
+        valid++;
+        assert.equal(decisions.length, 3, stringify(call));
+        assert.deepEqual(resultMessages(finalOutput(decisions)), ["", ""], stringify(call));
+      } else {
+        assert.equal(decisions.length, 2, stringify(call));
+        assert.ok(isTreeObject(error) && error["code"] === "internal", show(last));
+        assert.deepEqual(toPlain(error["data"]!), { reason: "bad_arguments" }, show(last));
+      }
+    }
+    assert.equal(valid, 2);
   });
 
   test("an invalid custom event name fails the decision", async () => {
@@ -513,16 +528,19 @@ describe("unstable scripts fail the same way in every language", { skip }, () =>
       resetUnstable();
       const state = `{"journal":[],"pending":{"type":"tool","name":"a","args":"${a}"}}`;
       const events: [string, string][] = [
-        [`{"type":"model","name":"a","value":1}`, "the outcome of model arrived while the script waited for tool"],
-        [`{"type":"tool","name":"b","value":1}`, "the outcome of tool arrived while the script waited for tool"],
-        [`{"type":"input","value":1}`, "the outcome of input arrived while the script waited for tool"],
-        [`{"type":"checkpoint","value":{}}`, "the outcome of checkpoint arrived while the script waited for tool"],
+        [`{"type":"model","name":"a","value":1}`, "the outcome of model a arrived while the script waited for tool a"],
+        [`{"type":"tool","name":"b","value":1}`, "the outcome of tool b arrived while the script waited for tool a"],
+        [`{"type":"input","value":1}`, "the outcome of input - arrived while the script waited for tool a"],
+        [`{"type":"checkpoint","value":{}}`, "the outcome of checkpoint - arrived while the script waited for tool a"],
         [`{"type":"tool","name":"a","value":"\u{e9}\u{2028}"}`, ""],
       ];
       for (const [event, want] of events) {
         const decided = await decideAll(helpers, "unstable", requestText("run/1", `{"mode":"order"}`, state, event), event);
-        assert.ok(errorMessage(decided).endsWith(want), `${event}: ${show(decided)}`);
+        assert.equal(errorMessage(decided), want, `${event}: ${show(decided)}`);
         assert.equal(want === "", decided["error"] === undefined, `${event}: ${show(decided)}`);
+        if (want !== "") {
+          assert.deepEqual(toPlain((decided["error"] as TreeObject)["data"]!), { reason: "unexpected_event" }, show(decided));
+        }
       }
     } finally {
       await helpers.close();

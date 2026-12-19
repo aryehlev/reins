@@ -79,20 +79,23 @@
 //
 // Script turns a Go function into a controller that runs the function from the start at every
 // decision and replays the outcomes of its earlier actions from a journal kept in the
-// controller state. The journal is byte-compatible with core/src/script.rs: the state layout,
-// the argument digests (sha256 of the RFC 8785 form) and the determinism checks are the same,
+// controller state. The journal is the one of section 6.8 of the specification, shared with
+// core/src/script.rs and the other bindings: the state layout, the argument digests (sha256 of
+// the RFC 8785 form), the determinism checks and the data.reason of each error are the same,
 // so a run started by a Rust script can be continued by the equivalent Go script and the other
-// way round (script_journal_test.go replays journals between the two). A script must be
+// way round (script_journal_test.go replays journals between the two, script_fixtures_test.go
+// plays the specification's journal fixtures). A script must be
 // deterministic: the same task and the same outcomes must lead to the same calls. Unlike
 // Rust, Go cannot tell when a script waits on something other than its ScriptContext (a
 // channel, a lock, the network); such a script holds its decide request until the runtime's
 // decide deadline cancels it, so scripts must reach every outside value through the context.
 //
-// The Rust script controller negotiates ScriptCapabilities: not signal (a signal is not part
-// of the journal), verify, budget or children. Capabilities are negotiated per connection, not per
-// controller (see docs/missing-primitives.md, G3). A Go script declares ScriptCapabilities
-// (CapabilityDeclarer), and Connect with Options.Capabilities nil offers only what every served
-// controller that declares its capabilities handles, so a signal to a script's run fails with
+// ScriptCapabilities are what the Rust script controller negotiates, and deadline: not signal
+// (a signal is not part of the journal), verify, budget or children. Capabilities are
+// negotiated per connection, not per controller (see docs/missing-primitives.md, G3). A Go
+// script declares ScriptCapabilities (CapabilityDeclarer), and Connect with
+// Options.Capabilities nil offers only what every served controller that declares its
+// capabilities handles, so a signal to a script's run fails with
 // unsupported_capability as with Rust. On a connection that negotiates more (an explicit
 // Options.Capabilities), a Go script ignores the signals and the budget of its decide
 // requests, and a finish the verification gate rejects fails the run with the gate's error;

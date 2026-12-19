@@ -42,12 +42,24 @@ export const Capability = {
   Verify: "verify",
   Workspaces: "workspaces",
   Budget: "budget",
+  /** Member deadline_ms of the decide request (revision 1.4). */
+  Deadline: "deadline",
 } as const;
+
+/**
+ * The worker capability durable_leases (section 11.6, revision 1.4): a lease of a call of a tool
+ * that is not idempotent survives a restart of the runtime. A remote worker lists it in its
+ * announcement; it is not offered in hello.
+ */
+export const DURABLE_LEASES = "durable_leases";
 
 /** Capabilities that are always negotiated. */
 export const BASE_CAPABILITIES: readonly string[] = ["model", "tool", "finish", "fail"];
 
-/** The capabilities of version 1, which the binding supports; a host offers them by default. */
+/**
+ * The controller capabilities of version 1, which the binding supports; a host offers them by
+ * default (not the host capability remote_workers or the worker capability durable_leases).
+ */
 export const ALL_CAPABILITIES: readonly string[] = Object.values(Capability);
 
 /** Side-effect classes that policy reasons about (section 5.2). */

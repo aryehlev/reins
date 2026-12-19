@@ -14,6 +14,7 @@ an error or a log line.
 from __future__ import annotations
 
 import asyncio
+import collections
 import ipaddress
 import json
 import re
@@ -24,6 +25,7 @@ from urllib.parse import urlsplit
 
 from . import _json, _peer, _schema
 from .errors import Code, ConnectionClosed, Error, TransportError
+from .types import Capability
 
 MAX_BODY = 16 << 20
 _TOKEN = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
@@ -131,6 +133,17 @@ _MIN_RENEW_WAIT = 0.1
 #: The least time a renewal may take, in seconds; beyond it, a renewal is bounded by the lease's expiry rather
 #: than by the request timeout.
 _MIN_RENEW_TIMEOUT = 1.0
+#: The first and the longest pause, in seconds, before a renewal, delta or reply that failed with a transport
+#: failure is sent again (the worker capability ``durable_leases``, protocol section 11.6): the pause doubles
+#: from the first to the longest, and never reaches past the time the lease would expire.
+_RESEND_FIRST = 0.05
+_RESEND_MOST = 1.0
+#: The deltas a lease keeps while the runtime does not take them (a transport failure: the runtime is restarting):
+#: at most :data:`_WAITING_DELTAS` wait behind the one being sent, of at most :data:`_WAITING_DELTA_BYTES`
+#: together. The oldest are dropped to make room for a new one, since a delta is progress that the reply
+#: supersedes; the reply is never dropped. A single delta larger than the byte bound still waits, alone.
+_WAITING_DELTAS = 64
+_WAITING_DELTA_BYTES = 1 << 20
 
 #: The largest delay a Retry-After header or a retry field may set, as for the Go binding: 2^31 - 1 seconds or
 #: milliseconds. A larger value, or one that is not ASCII digits, is not one the protocol defines and is ignored.
@@ -884,7 +897,12 @@ class _Held:
         self.request = request
         self.run = run
         self.expires = time.monotonic() + expires_in
-        self.queue: asyncio.Queue[bytes] = asyncio.Queue()
+        #: What waits to be posted, in the order the handler wrote it: (line, whether it is a delta). Deltas only,
+        #: and the reply last; bounded by _WAITING_DELTAS and _WAITING_DELTA_BYTES (see Leaser.route).
+        self.queue: collections.deque[tuple[bytes, bool]] = collections.deque()
+        self.queued = asyncio.Event()
+        self.delta_bytes = 0  # of the deltas in queue
+        self.dropping = False  # deltas were dropped since the last one the runtime took (logged once)
         self.replied = False
         self.ended = False
         self.tasks: list[asyncio.Task[Any]] = []
@@ -993,9 +1011,25 @@ class Leaser:
         held = self._held.get(message.get("id"))  # the served half answers under the lease ID
         if held is None or held.ended or held.replied:
             return
-        if "delta" not in message:
+        delta = "delta" in message
+        if not delta:
             held.replied = True
-        held.queue.put_nowait(line)
+        else:
+            # While the runtime does not take the deltas, the backlog stays bounded: the oldest waiting deltas
+            # make room for this one. Only deltas wait before the reply, which ends what is routed.
+            dropped = False
+            while held.queue and (len(held.queue) >= _WAITING_DELTAS
+                                  or held.delta_bytes + len(line) > _WAITING_DELTA_BYTES):
+                oldest, _ = held.queue.popleft()
+                held.delta_bytes -= len(oldest)
+                dropped = True
+            if dropped and not held.dropping:
+                held.dropping = True
+                self._log(f"reins: the runtime does not take the deltas of {held.request}: the oldest waiting deltas "
+                          f"are dropped (at most {_WAITING_DELTAS} deltas or {_WAITING_DELTA_BYTES} bytes wait)")
+            held.delta_bytes += len(line)
+        held.queue.append((line, delta))
+        held.queued.set()
 
     def _end(self, held: _Held, *, answered: bool) -> None:
         if held.ended:
@@ -1007,6 +1041,8 @@ class Leaser:
             del self._requests[(held.run, held.request)]
         if not answered and not held.replied:
             self.served.cancel_inbound(held.lease)
+        held.queue.clear()
+        held.delta_bytes = 0
         current = asyncio.current_task()
         for task in held.tasks:
             if task is not current:
@@ -1015,25 +1051,35 @@ class Leaser:
 
     async def _post(self, held: _Held) -> None:
         while True:
-            line = await held.queue.get()
-            delta = b'"delta"' in line and "delta" in _json.parse_line(line)
+            while not held.queue:
+                held.queued.clear()
+                await held.queued.wait()
+            line, delta = held.queue.popleft()
+            if delta:
+                held.delta_bytes -= len(line)
             step = "/delta" if delta else "/reply"
             path = f"{self.path}/leases/{segment(held.lease)}{step}"
             body = _json.parse_line(line)
             body["id"] = held.request  # the runtime expects the leased request's own id
+            pause = _RESEND_FIRST
             while True:
                 try:
                     answer = await self.endpoint.send("POST", path, body=body)
                     self.endpoint.result(f"POST {path}", answer, ("common.schema.json", "Empty"), False)
                 except TransportError as exc:
-                    if delta:
-                        self._log(f"reins: a delta of {held.request} was lost: {exc.message}")
-                        break
-                    if time.monotonic() > held.expires:
+                    # The outcome is unknown (the runtime may be restarting): the step is sent again after a
+                    # growing pause until the lease would have expired (durable_leases); a duplicate reply is
+                    # answered "answered". Deltas stay in order: the next one waits for this one.
+                    left = held.expires - time.monotonic()
+                    if left <= 0:
+                        if delta:
+                            self._log(f"reins: a delta of {held.request} was lost: {exc.message}")
+                            break
                         self._log(f"reins: the reply to {held.request} could not be delivered before its lease expired: {exc.message}")
                         self._end(held, answered=True)
                         return
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(min(pause, left))
+                    pause = min(pause * 2, _RESEND_MOST)
                     continue
                 except ConnectionClosed:
                     return
@@ -1049,13 +1095,17 @@ class Leaser:
                 if not delta:
                     self._end(held, answered=True)
                     return
+                held.dropping = False
                 break
 
     async def _renew(self, held: _Held, expires_in: float) -> None:
         """Renew the lease when half of its time is left, but at most every :data:`_MIN_RENEW_WAIT` seconds;
         a renewal that has no answer once the lease expired (or within :data:`_MIN_RENEW_TIMEOUT`) is a
-        transport failure."""
+        transport failure. After a transport failure the handler keeps working and the renewal is sent again,
+        after a pause that grows from :data:`_RESEND_FIRST` to :data:`_RESEND_MOST`, until the lease would have
+        expired by its last renewal (``durable_leases``): a runtime that restarted has restored it."""
         wait = max(expires_in / 2, _MIN_RENEW_WAIT)
+        pause = _RESEND_FIRST
         path = f"{self.path}/leases/{segment(held.lease)}/renew"
         while True:
             await asyncio.sleep(wait)
@@ -1066,6 +1116,7 @@ class Leaser:
                 expires_in = renewal["expires_in_ms"] / 1000
                 held.expires = time.monotonic() + expires_in
                 wait = max(expires_in / 2, _MIN_RENEW_WAIT)
+                pause = _RESEND_FIRST
                 continue
             except TransportError:
                 left = held.expires - time.monotonic()
@@ -1073,7 +1124,8 @@ class Leaser:
                     if not held.replied:
                         self._end(held, answered=False)
                     return
-                wait = max(left / 4, 0.05)
+                wait = min(pause, left)
+                pause = min(pause * 2, _RESEND_MOST)
             except ConnectionClosed:
                 return
             except Error:
@@ -1103,11 +1155,18 @@ class Leaser:
 
 
 def announcement(handlers: _peer.Handlers, *, name: str, version: str, capabilities: list[str]) -> dict[str, Any]:
+    """The body of announce: ``capabilities`` and the worker capability ``durable_leases`` (protocol section
+    11.6, revision 1.4), which the :class:`Leaser` always honours: it keeps a lease's work through a transport
+    failure and sends the step again until the lease would have expired, so a runtime that restarts restores
+    the lease and takes the reply."""
     provides = handlers.provides()
     provides.pop("policies", None)
+    listed = list(capabilities)
+    if Capability.DURABLE_LEASES not in listed:
+        listed.append(Capability.DURABLE_LEASES)
     return {
         "protocol": {"min": 1, "max": 1},
         "worker": {"name": name, "version": version},
-        "capabilities": list(capabilities),
+        "capabilities": listed,
         "provides": provides,
     }

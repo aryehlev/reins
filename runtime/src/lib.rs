@@ -50,7 +50,7 @@ use reins_protocol::{ErrorCode, ErrorObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
-pub use crate::settings::{HttpSettings, Invocation, Settings, StoreSetting};
+pub use crate::settings::{HttpSettings, Invocation, ResultSettings, Settings, StoreSetting};
 #[cfg(target_os = "linux")]
 pub use crate::worker::launch_worker;
 pub use crate::worker::LAUNCH_WORKER;
@@ -429,6 +429,10 @@ impl Process {
             address_file: None,
         };
         if let (Some(http), Some(principals)) = (settings.http, principals) {
+            // Durable leases are restored before the endpoint serves, so that the first step of a
+            // worker that kept a lease's work through the restart finds its lease (section 11.6,
+            // revision 1.4), and before any run is recovered.
+            process.remote.restore().await;
             let listener = match options.http_listener.as_ref().and_then(HttpListener::take) {
                 Some(listener) => listener,
                 None => http::bind(&http).map_err(RuntimeError::Setup)?,

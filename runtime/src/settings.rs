@@ -26,6 +26,7 @@
 //!     "replay": {"recorded": {"file": "/var/lib/reins/model.jsonl", "sequential": false}}
 //!   },
 //!   "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]},
+//!   "results": {"evidence_item_bytes": 262144, "result_bytes": 16711680},
 //!   "http": {
 //!     "listen": "127.0.0.1:8411",
 //!     "principals": {
@@ -54,6 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use reins_core::engine::ResultLimits;
 use reins_mcp::{ServerConfig, ToolConfig};
 use reins_protocol::common::EffectClass;
 use reins_protocol::config::{EnvName, EnvValue};
@@ -176,6 +178,109 @@ pub struct Settings {
     /// host on standard input and output only.
     #[serde(default)]
     pub http: Option<HttpSettings>,
+    /// The bounds of a run's result (protocol sections 5.3, 5.4, 8.4 and 8.10, revision 1.4).
+    #[serde(default)]
+    pub results: ResultSettings,
+}
+
+/// The bounds of what a run's result holds, so that a `result` reply, the `run.completed` event
+/// and every `events` page fit in one message (protocol sections 5.3, 5.4, 8.4 and 8.10,
+/// revision 1.4). Each is a number of bytes of JSON with a default and bounds; a settings file
+/// with a value outside its bounds is refused, naming the setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultSettings {
+    /// The largest evidence item a tool may return: 262 144 by default, 1 024 to 1 048 576. A
+    /// larger one fails the call with `validation_failed`, `data.reason` `evidence_limit`.
+    #[serde(default = "default_evidence_item_bytes")]
+    pub evidence_item_bytes: u64,
+    /// The most evidence one revision of a workspace may collect: 4 194 304 by default, 65 536 to
+    /// 8 388 608.
+    #[serde(default = "default_revision_evidence_bytes")]
+    pub revision_evidence_bytes: u64,
+    /// The longest list of files a diff reference carries; a longer one is omitted and the host
+    /// reads the files from the diff artifact: 262 144 by default, 0 to 1 048 576.
+    #[serde(default = "default_diff_files_bytes")]
+    pub diff_files_bytes: u64,
+    /// The largest result of a run, which is also the largest `events` page: 16 711 680 (the
+    /// line limit less 64 KiB) by default, 1 048 576 to 16 711 680. A `finish` whose result would
+    /// be larger fails the run with `controller_failed`, `data.reason` `result_too_large`.
+    #[serde(default = "default_result_bytes")]
+    pub result_bytes: u64,
+}
+
+impl Default for ResultSettings {
+    fn default() -> Self {
+        Self {
+            evidence_item_bytes: default_evidence_item_bytes(),
+            revision_evidence_bytes: default_revision_evidence_bytes(),
+            diff_files_bytes: default_diff_files_bytes(),
+            result_bytes: default_result_bytes(),
+        }
+    }
+}
+
+fn default_evidence_item_bytes() -> u64 {
+    ResultLimits::DEFAULT_EVIDENCE_ITEM_BYTES
+}
+
+fn default_revision_evidence_bytes() -> u64 {
+    ResultLimits::DEFAULT_REVISION_EVIDENCE_BYTES
+}
+
+fn default_diff_files_bytes() -> u64 {
+    ResultLimits::DEFAULT_DIFF_FILES_BYTES
+}
+
+fn default_result_bytes() -> u64 {
+    ResultLimits::DEFAULT_RESULT_BYTES
+}
+
+impl ResultSettings {
+    /// The limits of the engine.
+    pub fn limits(&self) -> ResultLimits {
+        ResultLimits::default()
+            .with_evidence_item_bytes(self.evidence_item_bytes)
+            .with_revision_evidence_bytes(self.revision_evidence_bytes)
+            .with_diff_files_bytes(self.diff_files_bytes)
+            .with_result_bytes(self.result_bytes)
+    }
+
+    /// Refuse a value outside its bounds, naming the setting (the engine would clamp it).
+    fn check(&self) -> Result<(), String> {
+        let settings = [
+            (
+                ResultLimits::EVIDENCE_ITEM_BOUND,
+                self.evidence_item_bytes,
+                ResultLimits::EVIDENCE_ITEM_BYTES,
+            ),
+            (
+                ResultLimits::REVISION_EVIDENCE_BOUND,
+                self.revision_evidence_bytes,
+                ResultLimits::REVISION_EVIDENCE_BYTES,
+            ),
+            (
+                ResultLimits::DIFF_FILES_BOUND,
+                self.diff_files_bytes,
+                ResultLimits::DIFF_FILES_BYTES,
+            ),
+            (
+                ResultLimits::RESULT_BOUND,
+                self.result_bytes,
+                ResultLimits::RESULT_BYTES,
+            ),
+        ];
+        for (path, value, bounds) in settings {
+            if !bounds.contains(&value) {
+                return Err(format!(
+                    "{path} must be between {} and {} (bytes), not {value}",
+                    bounds.start(),
+                    bounds.end()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The HTTP endpoint: where it listens, who may use it, and its limits (protocol section 11).
@@ -998,6 +1103,7 @@ impl Settings {
         if self.workers.hello_ms == 0 || self.workers.stop_ms == 0 {
             return Err("workers.hello_ms and workers.stop_ms must be positive".to_owned());
         }
+        self.results.check()?;
         if let Some(checks) = &self.tools.checks {
             if !checks.is_object() {
                 return Err("tools.checks must be an object".to_owned());
@@ -1182,6 +1288,69 @@ mod tests {
         ] {
             assert!(Settings::from_json(text).is_err(), "{text}");
         }
+    }
+
+    /// `results.*` (revision 1.4): defaults and bounds of plan section 4.4; a value outside its
+    /// bounds refuses the settings file, naming the setting (the engine would clamp it).
+    #[test]
+    fn result_bounds_are_checked_naming_the_setting() {
+        let defaults = Settings::from_json("{}").unwrap().results;
+        assert_eq!(defaults, ResultSettings::default());
+        assert_eq!(defaults.limits(), ResultLimits::default());
+        assert_eq!(
+            (
+                defaults.evidence_item_bytes,
+                defaults.revision_evidence_bytes,
+                defaults.diff_files_bytes,
+                defaults.result_bytes
+            ),
+            (262_144, 4_194_304, 262_144, 16_711_680)
+        );
+        let edges = Settings::from_json(
+            r#"{"results": {"evidence_item_bytes": 1024, "revision_evidence_bytes": 8388608,
+                "diff_files_bytes": 0, "result_bytes": 1048576}}"#,
+        )
+        .unwrap()
+        .results;
+        assert_eq!(
+            edges.limits(),
+            ResultLimits::default()
+                .with_evidence_item_bytes(1024)
+                .with_revision_evidence_bytes(8_388_608)
+                .with_diff_files_bytes(0)
+                .with_result_bytes(1_048_576)
+        );
+        for (text, path) in [
+            (
+                r#"{"results": {"evidence_item_bytes": 1023}}"#,
+                "results.evidence_item_bytes",
+            ),
+            (
+                r#"{"results": {"evidence_item_bytes": 1048577}}"#,
+                "results.evidence_item_bytes",
+            ),
+            (
+                r#"{"results": {"revision_evidence_bytes": 65535}}"#,
+                "results.revision_evidence_bytes",
+            ),
+            (
+                r#"{"results": {"diff_files_bytes": 1048577}}"#,
+                "results.diff_files_bytes",
+            ),
+            (
+                r#"{"results": {"result_bytes": 16711681}}"#,
+                "results.result_bytes",
+            ),
+            (
+                r#"{"results": {"result_bytes": 1048575}}"#,
+                "results.result_bytes",
+            ),
+        ] {
+            let error = Settings::from_json(text).unwrap_err();
+            assert!(error.starts_with(path), "{text}: {error}");
+        }
+        assert!(Settings::from_json(r#"{"results": {"limit": 1}}"#).is_err());
+        assert!(Settings::from_json(r#"{"results": {"result_bytes": -1}}"#).is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
 
 import {
@@ -58,6 +58,7 @@ import {
   pointer,
   short,
 } from "./conformance-patterns.ts";
+import { fireAt } from "../src/internal/timer.ts";
 import { HttpRuntime, type Principal, newToken } from "./http-runtime.ts";
 import { repoRoot } from "./paths.ts";
 
@@ -71,6 +72,14 @@ const HOST_WORKER = "conformance-host";
 const PRINCIPALS: Readonly<Record<string, string>> = { restricted: "conformance-restricted", limited: "conformance-limited", unknown: "" };
 /** Bounds every host operation. */
 const CALL_TIMEOUT_MS = 30_000;
+/** The longest the build of the Go test workers may take. */
+const GO_BUILD_TIMEOUT_MS = 600_000;
+/**
+ * The longest a hold reply waits for its release (or a cancellation) before it gives up with
+ * deadline_exceeded: a bound, so that a scenario that never releases it leaves no handler behind
+ * for long.
+ */
+const HOLD_LIMIT_MS = 120_000;
 const FINAL = new Set(["completed", "failed", "cancelled"]);
 
 /** What the runner could not do (not a protocol error). */
@@ -106,22 +115,65 @@ function onPath(program: string): string | undefined {
   return undefined;
 }
 
+/** The build of the Go test workers: started by the first scenario that names {gobin}. */
+let goTestWorkersBuild: Promise<string> | undefined;
+
+/**
+ * The directory of the Go test workers (controller, texttool and remote), built once per runner
+ * process with `go -C {repo}/bindings/go build -o <dir>/ ./worker/internal/testworkers/...` by the
+ * go on PATH, into a temporary directory removed when the process exits. A build that fails fails
+ * every scenario that names {gobin}, with what go said.
+ */
+function goTestWorkers(): Promise<string> {
+  goTestWorkersBuild ??= new Promise<string>((resolvePromise, reject) => {
+    const go = onPath(process.platform === "win32" ? "go.exe" : "go");
+    if (go === undefined) {
+      reject(new Problem("the scenario needs a Go toolchain for {gobin}, and there is no go on PATH"));
+      return;
+    }
+    const dir = mkdtempSync(join(tmpdir(), "reins-conformance-gobin-"));
+    process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+    // A trailing separator makes -o a directory for every package of the pattern.
+    const child = spawn(go, ["-C", join(REPO, "bindings", "go"), "build", "-o", dir + sep, "./worker/internal/testworkers/..."], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let said = "";
+    child.stderr!.on("data", (chunk: Buffer) => {
+      said = (said + chunk.toString("utf8")).slice(-8192);
+    });
+    const cancel = fireAt(Date.now() + GO_BUILD_TIMEOUT_MS, () => child.kill("SIGKILL"));
+    child.once("error", (error) => {
+      cancel();
+      reject(new Problem(`{gobin}: running go: ${error.message}`));
+    });
+    child.once("close", (code, signal) => {
+      cancel();
+      if (code === 0) resolvePromise(dir);
+      else reject(new Problem(`{gobin}: go build of the Go test workers failed (${signal ?? `status ${code}`}): ${said.trim()}`));
+    });
+  });
+  return goTestWorkersBuild;
+}
+
 /**
  * The values of the placeholders a scenario uses: {tmp} (the scenario directory), {repo} (the
- * repository's root) and the interpreters {node} (the one running this runner) and {python} (python3
- * on PATH, looked up only when the scenario names it).
+ * repository's root), the interpreters {node} (the one running this runner) and {python} (python3
+ * on PATH, looked up only when the scenario names it), and {gobin} (the Go test workers,
+ * goTestWorkers).
  */
-function placeholders(doc: JsonMap, tmp: string): [string, string][] {
+async function placeholders(doc: JsonMap, tmp: string): Promise<[string, string][]> {
   const values: [string, string][] = [
     ["{tmp}", tmp],
     ["{repo}", REPO],
     ["{node}", process.execPath],
   ];
-  if (JSON.stringify(doc).includes("{python}")) {
+  const text = JSON.stringify(doc);
+  if (text.includes("{python}")) {
     const python = onPath("python3");
     if (python === undefined) throw new Problem("the scenario needs a Python 3.10 or later for {python}, and there is no python3 on PATH");
     values.push(["{python}", python]);
   }
+  if (text.includes("{gobin}")) values.push(["{gobin}", await goTestWorkers()]);
   return values;
 }
 
@@ -186,6 +238,8 @@ export class Host {
   private readonly records = new Map<string, Record_>();
   readonly problems: string[] = [];
   private waiters: (() => void)[] = [];
+  /** The holds a release step named, kept across restarts. */
+  private readonly released = new Set<string>();
 
   constructor(spec: Json | undefined) {
     this.spec = isObject(spec) ? spec : {};
@@ -224,6 +278,35 @@ export class Host {
   countCancel(kind: string, name: string): void {
     this.record(kind, name).cancelled++;
     this.notify();
+  }
+
+  /** The step release: every reply waiting on hold goes, and every later one at once. */
+  release(hold: string): void {
+    this.released.add(hold);
+    this.notify();
+  }
+
+  /**
+   * Waits until hold is released ("released"), signal aborts ("aborted") or HOLD_LIMIT_MS passes
+   * ("limit").
+   */
+  private async hold(hold: string, signal: AbortSignal): Promise<"released" | "aborted" | "limit"> {
+    const deadline = Date.now() + HOLD_LIMIT_MS;
+    for (;;) {
+      if (this.released.has(hold)) return "released";
+      if (signal.aborted) return "aborted";
+      if (Date.now() >= deadline) return "limit";
+      await new Promise<void>((resolvePromise) => {
+        const wake = () => {
+          cancel();
+          signal.removeEventListener("abort", wake);
+          resolvePromise();
+        };
+        const cancel = fireAt(deadline, wake);
+        signal.addEventListener("abort", wake, { once: true });
+        this.waiters.push(wake);
+      });
+    }
   }
 
   view(kind: string, name: string): Json {
@@ -315,6 +398,7 @@ export class Host {
         request["event"] = wire(call.raw.event);
         if (call.signals.length > 0) request["signals"] = wire(call.signals);
         if (call.budget !== undefined) request["budget"] = wire(call.budget);
+        if (call.deadlineMs !== undefined) request["deadline_ms"] = call.deadlineMs;
         this.invoked("controller", name, request);
         const state = isObject(request["state"]) ? request["state"] : {};
         const step = state["step"] ?? 0;
@@ -389,6 +473,17 @@ export class Host {
         throw new ReinsError("cancelled", `${kind} ${name} was cancelled`);
       }
       throw new ReinsError("deadline_exceeded", `${kind} ${name} was not cancelled`);
+    }
+    if (typeof reply["hold"] === "string") {
+      // Over HTTP the invocation is a lease of the host's remote worker, which keeps it (and this
+      // handler) alive while it waits, across a restart of the runtime too (durable_leases).
+      const held = await this.hold(reply["hold"], call.signal);
+      if (held === "aborted") {
+        const reason = call.signal.reason as { name?: string } | undefined;
+        if (reason?.name === "AbortError") this.countCancel(kind, name);
+        throw new ReinsError("cancelled", `${kind} ${name} was cancelled`);
+      }
+      if (held === "limit") throw new ReinsError("deadline_exceeded", `${kind} ${name} was not released`);
     }
     if (reply["error"] !== undefined) {
       throw ReinsError.fromObject(reply["error"] as unknown as Parameters<typeof ReinsError.fromObject>[0]);
@@ -621,10 +716,12 @@ class FakeRuntime {
 // The raw connection
 
 /** A runtime process whose lines the runner writes and reads itself. */
-class RawConnection {
+export class RawConnection {
   readonly buffer: Json[] = [];
   eof = false;
   stderr = "";
+  /** Whether a write met a runtime that no longer reads its input. */
+  inputBroken = false;
   private readonly lines: Lines;
   private readonly exited: Promise<number>;
 
@@ -649,8 +746,22 @@ class RawConnection {
   async write(data: Buffer): Promise<void> {
     const stdin = this.child.stdin!;
     if (stdin.writableEnded) throw new Problem("writing to the runtime: its input is closed");
+    // Node destroys the pipe once the other end is closed and the runtime has exited.
+    if (stdin.destroyed) this.inputBroken = true;
+    if (this.inputBroken) return;
     await new Promise<void>((resolve, reject) => {
-      stdin.write(data, (error) => (error ? reject(new Problem(`writing to the runtime: ${error.message}`)) : resolve()));
+      stdin.write(data, (error) => {
+        const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+        if (code === "EPIPE" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED") {
+          // The runtime stopped reading, as it does after a connection fault (conformance/README.md:
+          // "the runtime stops reading and exits 0"), before it read all of this (a line of 16 MiB and
+          // one byte, say). What it did not read is dropped; the next step (closed, receive) says
+          // whether that was right.
+          this.inputBroken = true;
+          resolve();
+        } else if (error) reject(new Problem(`writing to the runtime: ${error.message}`));
+        else resolve();
+      });
     });
   }
 
@@ -826,7 +937,10 @@ class RemoteWorker {
     return worker;
   }
 
-  /** Kills the worker by its process ID. */
+  /**
+   * Kills the worker by its process ID; one that has already exited (as the Python worker does in a
+   * call of text.crash) is only reaped.
+   */
   async stop(): Promise<void> {
     if (this.child.exitCode === null && this.child.signalCode === null) this.child.kill("SIGKILL");
     await before(this.exited, 5000);
@@ -1078,6 +1192,10 @@ class Runner {
         return { none: true };
       case "collect":
         return this.collect(step);
+      case "release":
+        if (typeof step["hold"] !== "string") throw new Problem("a release step names its hold");
+        this.host.release(step["hold"]);
+        return { none: true };
     }
     let client = this.needClient();
     if (step["principal"] !== undefined) client = await this.principalClient(String(step["principal"]));
@@ -1436,7 +1554,7 @@ export async function runScenario(source: JsonMap, runtime: string, http = false
   try {
     let values: [string, string][];
     try {
-      values = placeholders(source, tmp);
+      values = await placeholders(source, tmp);
     } catch (error) {
       return (error as Error).message;
     }

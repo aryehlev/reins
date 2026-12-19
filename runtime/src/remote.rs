@@ -78,8 +78,16 @@ pub(crate) trait Channel: Send + Sync {
 
     /// What happened to the `invoke` `id` of `run`, a call of a tool that is not idempotent
     /// whose run was interrupted (section 10.3). Version 1 has no reconcile message for worker
-    /// tools, so it is unknown unless the channel knows the request was never sent.
-    async fn reconcile(&self, _run: &RunId, _id: &str) -> Reconciliation {
+    /// tools, so it is unknown unless the channel knows the request was never sent. `cancel` is
+    /// the reconciliation's token: cancelled, with the reason, when the engine stops waiting, at
+    /// the latest `deadline_ms` after the reconciliation began.
+    async fn reconcile(
+        &self,
+        _run: &RunId,
+        _id: &str,
+        _cancel: &CancelToken,
+        _deadline_ms: u64,
+    ) -> Reconciliation {
         Reconciliation::Unknown
     }
 }
@@ -331,8 +339,14 @@ impl Tool for RemoteTool {
     }
 
     async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+        self.reconcile_within(call, CancelToken::new()).await
+    }
+
+    async fn reconcile_within(&self, call: ToolCall, cancel: CancelToken) -> Reconciliation {
         let id = self.channel.invoke_id(&call.run, call.call.as_str());
-        self.channel.reconcile(&call.run, &id).await
+        self.channel
+            .reconcile(&call.run, &id, &cancel, call.deadline_ms)
+            .await
     }
 }
 

@@ -5,8 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -273,10 +272,12 @@ func TestScriptEdgeCasesMatchRust(t *testing.T) {
 	})
 
 	t.Run("rejected arguments", func(t *testing.T) {
+		// Each call the script cannot describe fails the decide call with bad_arguments in both
+		// languages: the script does not get an error it could handle (section 6.8.7).
 		var calls []map[string]any
 		names := []string{
 			"", "a b", "é", "é", "\u0000", "a​b", "­", "aা", "ﾞ",
-			"x\U0001F3FB", "͸", "a\"b\\c\n", "_ok", "x" + strings.Repeat("y", 128), "-a",
+			"x\U0001F3FB", "͸", "a\"b\\c\n", "x" + strings.Repeat("y", 128), "-a",
 		}
 		for _, name := range names {
 			calls = append(calls, map[string]any{"kind": "model", "name": name})
@@ -290,17 +291,20 @@ func TestScriptEdgeCasesMatchRust(t *testing.T) {
 			calls = append(calls, map[string]any{"kind": "model", "name": "coder", "args": args})
 			calls = append(calls, map[string]any{"kind": "tool", "name": "read", "args": args})
 		}
-		decisions := journalScenario(t, rust, "echo", echoInput(t, calls...), echoResponder(t))
-		messages := resultMessages(finalOutput(t, decisions))
-		accepted := 0
-		for _, message := range messages {
-			if message == "" {
-				accepted++
+		for _, call := range calls {
+			// A valid call first: the refusal comes on the second step, after a replay.
+			decisions := journalScenario(t, rust, "echo", echoInput(t,
+				map[string]any{"kind": "model", "name": "_ok"}, call), echoResponder(t))
+			last := decisions[len(decisions)-1]
+			if len(decisions) != 2 || last.Error == nil || reins.ScriptErrorReason(last.Error) != reins.ScriptBadArguments {
+				t.Fatalf("%v: %d decisions, the last %s; want bad_arguments", call, len(decisions), last)
 			}
 		}
-		// "_ok" as a model and as a tool are the only valid calls.
-		if accepted != 2 || len(decisions) != 3 {
-			t.Fatalf("%d calls accepted in %d decisions: %q", accepted, len(decisions), messages)
+		// "_ok" as a model and as a tool are valid calls.
+		decisions := journalScenario(t, rust, "echo", echoInput(t,
+			map[string]any{"kind": "model", "name": "_ok"}, map[string]any{"kind": "tool", "name": "_ok"}), echoResponder(t))
+		if messages := resultMessages(finalOutput(t, decisions)); len(messages) != 2 || messages[0] != "" || messages[1] != "" {
+			t.Fatalf("valid calls: %q", messages)
 		}
 	})
 
@@ -387,21 +391,43 @@ func TestScriptEdgeCasesMatchRust(t *testing.T) {
 			}
 			return fromRust
 		}
-		needs := regexp.MustCompile(`^the script journal needs (\d+) bytes, more than its limit of 1048576 bytes$`)
 		over := outcome(1 << 20)
-		match := needs.FindStringSubmatch(errorMessage(over))
-		if match == nil {
+		if over.Error == nil {
+			t.Fatalf("a journal over 1 MiB was accepted")
+		}
+		if limit, _ := asInt(field(over.Error.Data, "limit")); reins.ScriptErrorReason(over.Error) != reins.ScriptJournalLimit || limit != 1<<20 {
 			t.Fatalf("a journal over 1 MiB: %s", over)
 		}
-		size, _ := strconv.Atoi(match[1])
+		size, ok := asInt(field(over.Error.Data, "size"))
+		if !ok || size <= 1<<20 {
+			t.Fatalf("a journal over 1 MiB has the size %v", field(over.Error.Data, "size"))
+		}
 		exact := 2<<20 - size
 		if fits := outcome(exact); fits.Reply == nil {
 			t.Fatalf("a journal of exactly 1 MiB was refused: %s", fits)
 		}
-		if one := outcome(exact + 1); errorMessage(one) != "the script journal needs 1048577 bytes, more than its limit of 1048576 bytes" {
+		one := outcome(exact + 1)
+		if one.Error == nil {
+			t.Fatalf("a journal one byte over 1 MiB was accepted")
+		}
+		if size, _ := asInt(field(one.Error.Data, "size")); reins.ScriptErrorReason(one.Error) != reins.ScriptJournalLimit || size != 1<<20+1 {
 			t.Fatalf("a journal one byte over 1 MiB: %s", one)
 		}
 	})
+}
+
+// asInt is a JSON number of an error's data as an int.
+func asInt(value any) (int, bool) {
+	switch value := value.(type) {
+	case int:
+		return value, true
+	case float64:
+		return int(value), value == float64(int(value))
+	case json.Number:
+		n, err := value.Int64()
+		return int(n), err == nil
+	}
+	return 0, false
 }
 
 func errorMessage(d decided) string {
@@ -413,19 +439,20 @@ func errorMessage(d decided) string {
 
 // TestUnstableScriptsFailTheSameWayInBothLanguages runs scripts that break the determinism rule
 // on their second run: effects in another order, other arguments, fewer or more actions. Both
-// languages must fail the second decision with the same error instead of continuing from a
-// wrong position.
+// languages must fail the second decision with not_deterministic at the same step instead of
+// continuing from a wrong position.
 func TestUnstableScriptsFailTheSameWayInBothLanguages(t *testing.T) {
 	digest := func(args map[string]any) string { return jsonx.Digest([]byte(jsonx.CanonicalValue(args))) }
 	a := digest(map[string]any{"n": 1})
-	b := digest(map[string]any{"n": 2})
-	modes := map[string]string{
-		"order": "the script is not deterministic: step 1 asked for tool b with arguments " + b + ", but the journal records tool a with arguments " + a,
-		"args": "the script is not deterministic: step 1 asked for tool a with arguments " +
-			digest(map[string]any{"n": 1, "at": "second run"}) + ", but the journal records tool a with arguments " + a,
-		"fewer": "the script is not deterministic: the script ended after 0 steps, but the journal records 1",
-		"extra": "the script is not deterministic: step 1 asked for checkpoint - with arguments " +
-			digest(map[string]any{"label": "extra"}) + ", but the journal records tool a with arguments " + a,
+	// Each mode, the step data.step names and what the message mentions.
+	modes := map[string]struct {
+		step    int
+		mention string
+	}{
+		"order": {0, "asked for tool b"},
+		"args":  {0, digest(map[string]any{"n": 1, "at": "second run"})},
+		"fewer": {0, "ended after 0 steps"},
+		"extra": {0, "asked for checkpoint"},
 	}
 	for mode, want := range modes {
 		t.Run(mode, func(t *testing.T) {
@@ -436,8 +463,11 @@ func TestUnstableScriptsFailTheSameWayInBothLanguages(t *testing.T) {
 					return fmt.Sprintf(`{"type":"tool","name":%q,"value":null}`, action["name"])
 				})
 			last := decisions[len(decisions)-1]
-			if len(decisions) != 2 || last.Error == nil || last.Error.Code != reins.CodeInternal || last.Error.Message != want {
-				t.Fatalf("%d decisions, the last %s; want the error %q", len(decisions), last, want)
+			if len(decisions) != 2 || last.Error == nil || reins.ScriptErrorReason(last.Error) != reins.ScriptNotDeterministic {
+				t.Fatalf("%d decisions, the last %s; want not_deterministic", len(decisions), last)
+			}
+			if step, _ := asInt(field(last.Error.Data, "step")); step != want.step || !strings.Contains(last.Error.Message, want.mention) {
+				t.Fatalf("the error %s, want step %d and a message with %q", last, want.step, want.mention)
 			}
 		})
 	}
@@ -446,12 +476,12 @@ func TestUnstableScriptsFailTheSameWayInBothLanguages(t *testing.T) {
 		rust := startRustHelper(t)
 		unstableRuns.Store(0)
 		state := `{"journal":[],"pending":{"type":"tool","name":"a","args":"` + a + `"}}`
-		for event, want := range map[string]string{
-			`{"type":"model","name":"a","value":1}`:   "the outcome of model arrived while the script waited for tool",
-			`{"type":"tool","name":"b","value":1}`:    "the outcome of tool arrived while the script waited for tool",
-			`{"type":"input","value":1}`:              "the outcome of input arrived while the script waited for tool",
-			`{"type":"checkpoint","value":{}}`:        "the outcome of checkpoint arrived while the script waited for tool",
-			`{"type":"tool","name":"a","value":"é "}`: "",
+		for event, unexpected := range map[string]bool{
+			`{"type":"model","name":"a","value":1}`:   true,
+			`{"type":"tool","name":"b","value":1}`:    true,
+			`{"type":"input","value":1}`:              true,
+			`{"type":"checkpoint","value":{}}`:        true,
+			`{"type":"tool","name":"a","value":"é "}`: false,
 		} {
 			request := decideRequest{V: 1, Op: "decide", ID: "run/1", Run: "run", Input: json.RawMessage(`{"mode":"order"}`),
 				State: json.RawMessage(state), Event: json.RawMessage(event)}
@@ -460,8 +490,8 @@ func TestUnstableScriptsFailTheSameWayInBothLanguages(t *testing.T) {
 			if !sameDecision(fromRust, fromGo) {
 				t.Fatalf("%s: the languages disagree\nRust: %s\nGo:   %s", event, fromRust, fromGo)
 			}
-			if !strings.HasSuffix(errorMessage(fromRust), want) || (want == "") != (fromRust.Error == nil) {
-				t.Fatalf("%s: %s, want %q", event, fromRust, want)
+			if unexpected != (reins.ScriptErrorReason(fromRust.Error) == reins.ScriptUnexpectedEvent) || unexpected == (fromRust.Error == nil) {
+				t.Fatalf("%s: %s, want unexpected_event: %v", event, fromRust, unexpected)
 			}
 		}
 	})
@@ -532,22 +562,53 @@ func TestScriptsThatMisuseTheirContext(t *testing.T) {
 		})
 		internal(t, err, "the data of the custom event x_bad cannot be encoded")
 	})
+	// What a script cannot describe fails the decide call with bad_arguments: the script never
+	// sees an error it could handle, and its code after the call does not run.
+	badArguments := func(t *testing.T, contains string, script reins.ScriptFunc) {
+		t.Helper()
+		_, err := decide(t, script)
+		internal(t, err, contains)
+		if reason := reins.ScriptErrorReason(err); reason != reins.ScriptBadArguments {
+			t.Fatalf("the reason is %q, want bad_arguments: %v", reason, err)
+		}
+	}
 	t.Run("arguments that are not JSON", func(t *testing.T) {
-		decision, err := decide(t, func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		badArguments(t, "the arguments of a tool call cannot be encoded", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 			_, err := ctx.Tool("read", json.RawMessage(`[1,`))
 			return ctx.Success(map[string]any{"error": err})
 		})
-		if err != nil || !strings.Contains(fmt.Sprintf("%s", decision.Action.Output), "the arguments of a tool call cannot be encoded") {
-			t.Fatalf("%s %v", decision.Action.Output, err)
-		}
 	})
 	t.Run("arguments that cannot be encoded", func(t *testing.T) {
-		decision, err := decide(t, func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		badArguments(t, "the arguments of a model call cannot be encoded", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 			_, err := ctx.Model("coder", map[string]any{"f": func() {}})
 			return ctx.Success(map[string]any{"error": err})
 		})
-		if err != nil || !strings.Contains(fmt.Sprintf("%s", decision.Action.Output), "the arguments of a model call cannot be encoded") {
-			t.Fatalf("%s %v", decision.Action.Output, err)
+	})
+	t.Run("an input schema that is not a schema", func(t *testing.T) {
+		for _, schema := range []any{"a string", 7, []any{}, nil, json.RawMessage(`{"open":`)} {
+			badArguments(t, "the schema of an input", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+				_, err := ctx.InputWith("which?", schema)
+				return ctx.Success(map[string]any{"error": err})
+			})
+		}
+	})
+	t.Run("a workspace that is not a workspace ID", func(t *testing.T) {
+		badArguments(t, "is not a workspace ID", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+			return ctx.SuccessIn("not a workspace", nil)
+		})
+		badArguments(t, "is not a workspace ID", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+			_, err := ctx.ToolIn("", "read", nil)
+			return ctx.Success(map[string]any{"error": err})
+		})
+	})
+	t.Run("ends its goroutine", func(t *testing.T) {
+		_, err := decide(t, func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+			runtime.Goexit()
+			return ctx.Success(nil)
+		})
+		internal(t, err, "without asking its context")
+		if reason := reins.ScriptErrorReason(err); reason != reins.ScriptAwaitedOutside {
+			t.Fatalf("the reason is %q, want awaited_outside", reason)
 		}
 	})
 	t.Run("calls its context from another goroutine", func(t *testing.T) {

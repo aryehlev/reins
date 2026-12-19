@@ -1418,3 +1418,29 @@ async fn a_listener_that_is_not_on_loopback_is_refused() {
         "nothing listens any more"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_the_settings_do_not_allow_is_denied_naming_the_settings_as_its_source() {
+    // The host principal of the test settings may not start process workers: the refusal
+    // names its source, its reason and the worker's entry (protocol section 6.5, revision
+    // 1.4), and no run is created.
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    let mut params = remote_run("r1", false);
+    params["config"]["workers"]["local"] = json!({"command": ["a-worker-that-is-never-started"]});
+    let refused = server.post("/v1/runs", params).await;
+    assert_eq!(
+        refused.status,
+        reins_protocol::ErrorCode::Denied.http_status(),
+        "{:?}",
+        refused.json()
+    );
+    assert_eq!(refused.code(), "denied");
+    let data = refused.data();
+    assert_eq!(data["source"], "settings", "{data}");
+    assert_eq!(data["reason"], "process_workers_not_allowed", "{data}");
+    assert_eq!(data["path"], "/config/workers/local", "{data}");
+    let result = server.get("/v1/runs/r1/result").await;
+    assert_eq!(result.status, 404, "{:?}", result.json());
+    server.stop().await;
+}

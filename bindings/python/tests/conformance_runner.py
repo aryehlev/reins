@@ -16,6 +16,7 @@ serve over the endpoint (conformance/README.md, "Transports").
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import json
 import os
@@ -75,17 +76,68 @@ def known_failure(doc: dict[str, Any], runner: str) -> bool:
 
 REPO = Path(__file__).resolve().parents[3]
 
+#: The longest the build of the Go test workers may take.
+GO_BUILD_TIMEOUT = 600.0
+#: The longest a ``hold`` reply waits for its ``release`` (or a cancellation) before it gives up with
+#: ``deadline_exceeded``: a bound, so that a scenario that never releases it leaves no handler behind for long.
+HOLD_LIMIT = 120.0
 
-def placeholders(doc: dict[str, Any], tmp: str) -> dict[str, str]:
+_gobin_lock: asyncio.Lock | None = None
+_gobin: tuple[str | None, str | None] | None = None  # (the directory, what went wrong)
+
+
+async def go_test_workers() -> str:
+    """The directory of the Go test workers (``controller``, ``texttool`` and ``remote``), built once per runner
+    process with ``go -C {repo}/bindings/go build -o <dir>/ ./worker/internal/testworkers/...`` by the ``go``
+    on PATH, into a temporary directory removed when the process exits. A build that fails fails every scenario
+    that names ``{gobin}``, with what ``go`` said."""
+    global _gobin_lock, _gobin
+    if _gobin_lock is None:
+        _gobin_lock = asyncio.Lock()
+    async with _gobin_lock:
+        if _gobin is None:
+            _gobin = await asyncio.to_thread(_build_go_test_workers)
+    directory, problem = _gobin
+    if directory is None:
+        raise Problem(problem or "{gobin}: the Go test workers were not built")
+    return directory
+
+
+def _build_go_test_workers() -> tuple[str | None, str | None]:
+    go = shutil.which("go")
+    if go is None:
+        return None, "the scenario needs a Go toolchain for {gobin}, and there is no go on PATH"
+    directory = tempfile.mkdtemp(prefix="reins-conformance-gobin-")
+    atexit.register(shutil.rmtree, directory, True)
+    try:
+        # A trailing separator makes -o a directory for every package of the pattern.
+        built = subprocess.run(
+            [go, "-C", str(REPO / "bindings" / "go"), "build", "-o", directory + os.sep, "./worker/internal/testworkers/..."],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=GO_BUILD_TIMEOUT,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"{{gobin}}: running go: {exc}"
+    if built.returncode != 0:
+        said = built.stderr.decode("utf-8", "replace").strip()
+        return None, f"{{gobin}}: go build of the Go test workers failed (status {built.returncode}): {said}"
+    return directory, None
+
+
+def placeholders(doc: dict[str, Any], tmp: str, gobin: str | None = None) -> dict[str, str]:
     """The values of the placeholders a scenario uses: ``{tmp}`` (the scenario directory), ``{repo}`` (the
-    repository's root) and the interpreters ``{python}`` (the one running this runner) and ``{node}`` (found
-    on PATH only when the scenario names it)."""
+    repository's root), the interpreters ``{python}`` (the one running this runner) and ``{node}`` (found
+    on PATH only when the scenario names it), and ``{gobin}`` (the Go test workers, :func:`go_test_workers`)."""
     values = {"{tmp}": tmp, "{repo}": str(REPO), "{python}": sys.executable}
-    if "{node}" in json.dumps(doc):
+    text = json.dumps(doc)
+    if "{node}" in text:
         node = shutil.which("node")
         if node is None:
             raise Problem("the scenario needs a Node.js 22.18 or later for {node}, and there is no node on PATH")
         values["{node}"] = os.path.abspath(node)
+    if "{gobin}" in text:
+        if gobin is None:
+            raise Problem("the scenario names {gobin}, and the Go test workers were not built")
+        values["{gobin}"] = gobin
     return values
 
 
@@ -135,6 +187,8 @@ class Host:
         self.records: dict[tuple[str, str], Record] = {}
         self.problems: list[str] = []
         self._changed = asyncio.Event()
+        #: The holds a ``release`` step named, kept across restarts.
+        self.released: set[str] = set()
 
     def problem(self, text: str) -> None:
         self.problems.append(text)
@@ -159,6 +213,26 @@ class Host:
     def count_cancel(self, kind: str, name: str) -> None:
         self._record(kind, name).cancelled += 1
         self._notify()
+
+    def release(self, hold: str) -> None:
+        """The step ``release``: every reply waiting on ``hold`` goes, and every later one at once."""
+        self.released.add(hold)
+        self._notify()
+
+    async def hold(self, hold: str) -> bool:
+        """Wait until ``hold`` is released (True), or for :data:`HOLD_LIMIT` (False). A cancellation of the
+        handler ends the wait with :class:`asyncio.CancelledError`."""
+        deadline = time.monotonic() + HOLD_LIMIT
+        while hold not in self.released:
+            changed = self._changed
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            try:
+                await asyncio.wait_for(changed.wait(), left)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        return True
 
     def view(self, kind: str, name: str) -> dict[str, Any]:
         return wire(self._record(kind, name).view())
@@ -270,6 +344,17 @@ class Host:
                     self.count_cancel(kind, name)
                 raise
             raise reins.Error(reins.Code.DEADLINE_EXCEEDED, f"{kind} {name} was not cancelled")
+        if isinstance(reply.get("hold"), str):
+            # Over HTTP the invocation is a lease of the host's remote worker, which keeps it (and this
+            # handler) alive while it waits, across a restart of the runtime too (durable_leases).
+            try:
+                released = await self.hold(reply["hold"])
+            except asyncio.CancelledError:
+                if call.cancelled.is_set():
+                    self.count_cancel(kind, name)
+                raise
+            if not released:
+                raise reins.Error(reins.Code.DEADLINE_EXCEEDED, f"{kind} {name} was not released")
         if "error" in reply:
             raise reins.Error.from_json(reply["error"])
         try:
@@ -438,6 +523,8 @@ class RawConnection:
         self.buffer: list[Any] = []
         self.eof = False
         self.stderr = bytearray()
+        #: Whether a write met a runtime that no longer reads its input.
+        self.input_broken = False
         self._reader = asyncio.get_running_loop().create_task(self._read())
         self._errors = asyncio.get_running_loop().create_task(self._read_stderr())
 
@@ -484,6 +571,11 @@ class RawConnection:
         try:
             self.process.stdin.write(data)
             await self.process.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            # The runtime stopped reading, as it does after a connection fault (conformance/README.md: "the
+            # runtime stops reading and exits 0"), before it read all of this (a line of 16 MiB and one byte,
+            # say). What it did not read is dropped; the next step (closed, receive) says whether that was right.
+            self.input_broken = True
         except (ConnectionError, OSError) as exc:
             raise Problem(f"writing to the runtime: {exc}") from None
 
@@ -697,9 +789,13 @@ class RemoteWorker:
             del self.stderr[: max(0, len(self.stderr) - 8192)]
 
     async def stop(self) -> None:
-        """Kill the worker by its process ID."""
+        """Kill the worker by its process ID; one that has already exited (as the Python worker does in a call
+        of text.crash) is only reaped."""
         if self.process.returncode is None:
-            self.process.kill()
+            try:
+                self.process.kill()
+            except ProcessLookupError:
+                pass
         await self.process.wait()
         for task in self._tasks:
             task.cancel()
@@ -900,6 +996,12 @@ class Runner:
             return Outcome(none=True)
         if op == "collect":
             return await self.collect(step)
+        if op == "release":
+            hold = step.get("hold")
+            if not isinstance(hold, str):
+                raise Problem("a release step names its hold")
+            self.host.release(hold)
+            return Outcome(none=True)
         client = self.need_client()
         if "principal" in step:
             client = await self.principal_client(str(step["principal"]))
@@ -1221,7 +1323,8 @@ async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) ->
     try:
         tmp = os.path.realpath(tmp)
         try:
-            values = placeholders(doc, tmp)
+            gobin = await go_test_workers() if "{gobin}" in json.dumps(doc) else None
+            values = placeholders(doc, tmp, gobin)
         except Problem as exc:
             return str(exc)
         doc = substitute(doc, values)

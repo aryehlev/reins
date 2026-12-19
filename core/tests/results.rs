@@ -405,6 +405,125 @@ async fn the_gate_is_evaluated_before_the_size_check() {
     harness.check.assert_clean();
 }
 
+/// A controller that performs `actions` in order (as [`sequence`]), then ends the run with
+/// `last`: a decision, or an error reply.
+fn ending(actions: Vec<Value>, last: Result<Value, ErrorObject>) -> FnController {
+    let decide = move |call: DecideCall| -> Result<Decision, ErrorObject> {
+        let mut state = call.state.clone();
+        let done = state.get("done").and_then(Value::as_u64).unwrap_or(0) as usize;
+        state.insert("done".into(), json!(done + 1));
+        match actions.get(done) {
+            Some(next) => Ok(Decision::new(state, action(next.clone()))),
+            None => last
+                .clone()
+                .map(|next| Decision::new(state, action(next))),
+        }
+    };
+    FnController::new(decide)
+}
+
+/// The result and events of a run of [`ending`] with `limits`.
+async fn ended_with(
+    harness: &Harness,
+    limits: ResultLimits,
+    name: &str,
+    actions: Vec<Value>,
+    last: Result<Value, ErrorObject>,
+) -> (ResultResult, Vec<Value>) {
+    let engine = harness
+        .builder()
+        .result_limits(limits)
+        .controller("c", controller(ending(actions, last)))
+        .tool(tool(observe()))
+        .tool(tool(edit()))
+        .tool(tool(big()))
+        .build()
+        .unwrap();
+    run(&engine, name, false).await
+}
+
+/// Each of `events` fits in an `events` page of its own within `limits` (section 8.4: a page
+/// holds at least one event when one is available).
+fn every_event_fits_a_page(events: &[Value], limits: &ResultLimits) {
+    for event in events {
+        let page = json!({"v": 1, "id": "h_1", "result": {"events": [event], "next": 1, "done": true}});
+        assert!(
+            size(&page) <= limits.result_bytes,
+            "a {} event takes {} bytes",
+            event["type"],
+            size(&page)
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_would_not_fit_fails_the_run_with_result_too_large() {
+    // The error of a `fail` action and of a controller's error reply goes into the result and
+    // into `run.failed`, next to the evidence of the partial result (section 8.10): it is bounded
+    // as the output of a `finish` is.
+    let harness = Harness::new();
+    let limits = ResultLimits::default()
+        .with_result_bytes(2 * 1_048_576)
+        .with_evidence_item_bytes(1_048_576);
+    let evidence = || vec![call("observe", json!({"bytes": 600_000, "items": 1}))];
+    let fail = |bytes: usize| {
+        json!({"type": "fail", "error": {
+            "code": "x_blocked", "message": "blocked", "retryable": true,
+            "data": {"blob": "z".repeat(bytes)}
+        }})
+    };
+
+    // An error that fits next to the evidence is kept as the controller gave it.
+    let (result, _) = ended_with(&harness, limits, "fail-fits", evidence(), Ok(fail(1_000))).await;
+    assert_eq!(result.status, RunStatus::Failed);
+    let error = result.error.as_ref().unwrap();
+    assert_eq!(error.code.as_str(), "x_blocked", "{error:?}");
+    assert_eq!(error.data_member("blob").unwrap().as_str().unwrap().len(), 1_000);
+
+    // 1.5 MiB of error data and 600 kB of evidence do not fit in 2 MiB.
+    let cases = [
+        ("fail-too-large", Ok(fail(1_572_864))),
+        (
+            "error-reply-too-large",
+            Err(ErrorObject::new(ErrorCode::Internal, "m".repeat(1_572_864))
+                .with_data("blob", "z".repeat(1_000))),
+        ),
+    ];
+    for (name, last) in cases {
+        let (result, events) = ended_with(&harness, limits, name, evidence(), last).await;
+        assert_eq!(result.status, RunStatus::Failed, "{name}");
+        let error = result.error.as_ref().unwrap();
+        assert_eq!(error.code, ErrorCode::ControllerFailed, "{name}: {error:?}");
+        assert_eq!(member(error, "reason"), "result_too_large", "{name}");
+        assert_eq!(member(error, "limit"), 2 * 1_048_576, "{name}");
+        assert_eq!(member(error, "bound"), "results.result_bytes", "{name}");
+        // What was measured: the error (in the reply case, its message twice: in the error and
+        // in its cause) next to the evidence.
+        let measured = member(error, "size").as_u64().unwrap();
+        assert!(
+            measured > 2 * 1_048_576 && measured < 4 * 1_048_576,
+            "{name}: {measured}"
+        );
+        // The cause is the controller's error without its data, and with a brief message.
+        let cause = error.cause().unwrap();
+        assert_eq!(cause.data, None, "{name}");
+        assert!(cause.message.len() <= 4_096, "{name}");
+        if name == "fail-too-large" {
+            assert_eq!(cause.code.as_str(), "x_blocked");
+            assert_eq!((cause.message.as_str(), cause.retryable), ("blocked", Some(true)));
+        } else {
+            assert_eq!(cause.code, ErrorCode::Internal);
+        }
+        // The failure itself fits, with the evidence, and so do its event and every page.
+        assert_eq!(result.evidence.len(), 1, "{name}");
+        assert!(size(&result) < 2 * 1_048_576, "{name}");
+        assert_eq!(count(&events, "run.failed"), 1, "{name}");
+        assert_eq!(events.last().unwrap()["type"], "run.failed", "{name}");
+        every_event_fits_a_page(&events, &limits);
+    }
+    harness.check.assert_clean();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pages of events (section 8.4)
 

@@ -77,8 +77,19 @@ export interface DecideCall {
   /** What is left of each limit (capability budget). */
   budget?: BudgetRemaining;
   /**
-   * Aborted when the runtime sends a cancel notification for the request, at its deadline, and
-   * when the client closes.
+   * The milliseconds the runtime waits for the reply, as the request carries them (capability
+   * deadline, section 6.1); absent without the capability.
+   */
+  deadlineMs?: number;
+  /**
+   * When the runtime stops waiting (milliseconds since the epoch): deadlineMs after the request
+   * arrived; absent without a deadline. The signal aborts then, and the request is answered
+   * deadline_exceeded.
+   */
+  deadline?: number;
+  /**
+   * Aborted when the runtime sends a cancel notification for the request, at its deadline (with a
+   * TimeoutError), and when the client closes.
    */
   signal: AbortSignal;
   /** The request as it arrived, numbers kept exactly (script controllers journal it). */
@@ -531,6 +542,7 @@ export function decideCall(request: string | TreeObject, signal: AbortSignal = n
   const state = message["state"] ?? (Object.create(null) as TreeObject);
   const event = message["event"] ?? toTree({ type: "start" });
   const controller = message["controller"];
+  const deadlineMs = deadlineOf(message);
   return {
     id: typeof message["id"] === "string" ? message["id"] : "",
     run: typeof message["run"] === "string" ? message["run"] : "",
@@ -540,7 +552,15 @@ export function decideCall(request: string | TreeObject, signal: AbortSignal = n
     event: toPlain(event) as unknown as ControllerEvent,
     signals: toPlain(message["signals"] ?? []) as unknown as Signal[],
     ...(message["budget"] !== undefined ? { budget: toPlain(message["budget"]) as unknown as BudgetRemaining } : {}),
+    ...(deadlineMs !== undefined ? { deadlineMs, deadline: Date.now() + deadlineMs } : {}),
     signal,
     raw: { input, state, event },
   };
+}
+
+/** The deadline_ms of a request (a positive integer), or undefined. */
+export function deadlineOf(message: TreeObject): number | undefined {
+  const value = message["deadline_ms"];
+  const ms = value instanceof JsonNumber ? Number(value.text) : typeof value === "number" ? value : Number.NaN;
+  return Number.isSafeInteger(ms) && ms >= 1 ? ms : undefined;
 }

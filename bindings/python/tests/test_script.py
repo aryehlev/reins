@@ -301,12 +301,17 @@ def test_a_finish_the_gate_rejected() -> None:
 
 def test_the_journal_limit_and_capabilities() -> None:
     async def script(ctx: reins.ScriptContext) -> reins.Outcome:
-        await ctx.model("coder", {"text": "x" * 200})
+        await ctx.model("coder", {"text": "x" * 2000})
         return ctx.success(None)
 
+    # A bound below 1 KiB is raised to 1 KiB (section 6.8.7).
     small = reins.Script(script).with_journal_limit(100)
-    with pytest.raises(reins.Error, match=r"^internal: the script journal needs \d+ bytes, more than its limit of 100 bytes$"):
-        decide(small, {}, {"type": "start"})
+    assert small.journal_limit == 1024
+    first = decide(small, {}, {"type": "start"})
+    with pytest.raises(reins.Error, match=r"^internal: the script journal needs \d+ bytes, more than its limit of 1024 bytes$") as raised:
+        decide(small, first.state, {"type": "model", "name": "coder", "value": "y" * 1100})
+    assert raised.value.data is not None and raised.value.data["reason"] == "journal_limit"
+    assert raised.value.data["limit"] == 1024 and raised.value.data["size"] > 1024
     assert reins.Script(script).capabilities == reins.SCRIPT_CAPABILITIES
     assert set(reins.SCRIPT_CAPABILITIES) == {"model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces"}
 

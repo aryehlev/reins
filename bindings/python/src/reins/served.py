@@ -144,10 +144,20 @@ class DecideCall:
     controller: str | None = None
     signals: list[Signal] = field(default_factory=list)
     budget: BudgetRemaining | None = None
+    #: The milliseconds the runtime waits for the reply, as the request carries them (capability deadline,
+    #: section 6.1); None without the capability.
+    deadline_ms: int | None = None
+    #: When the runtime stops waiting, on the :func:`time.monotonic` clock: ``deadline_ms`` after the request
+    #: arrived; None without a deadline. A served controller's task is cancelled then, and the request is
+    #: answered ``deadline_exceeded``.
+    deadline: float | None = field(default=None, compare=False)
     cancelled: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
 
     @classmethod
     def from_json(cls, message: Mapping[str, Any]) -> "DecideCall":
+        deadline_ms = message.get("deadline_ms")
+        if isinstance(deadline_ms, bool) or not isinstance(deadline_ms, int):
+            deadline_ms = None
         return cls(
             id=message["id"],
             run=message.get("run", ""),
@@ -157,7 +167,13 @@ class DecideCall:
             controller=message.get("controller"),
             signals=[Signal.from_json(item) for item in message.get("signals", [])],
             budget=BudgetRemaining.from_json(message["budget"]) if isinstance(message.get("budget"), dict) else None,
+            deadline_ms=deadline_ms,
+            deadline=None if deadline_ms is None else time.monotonic() + deadline_ms / 1000.0,
         )
+
+    def remaining(self) -> float | None:
+        """Seconds left before the deadline (never negative), or None without one."""
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
     def to_json(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -175,6 +191,8 @@ class DecideCall:
             out["signals"] = encode(self.signals)
         if self.budget is not None:
             out["budget"] = self.budget.to_json()
+        if self.deadline_ms is not None:
+            out["deadline_ms"] = self.deadline_ms
         return out
 
 

@@ -8,7 +8,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use reins_protocol::codec::{self, Receiver};
 use serde_json::{json, Value};
@@ -189,6 +191,7 @@ fn hello(provides: Value) -> Value {
     })
 }
 
+#[cfg(unix)]
 fn tool(name: &str, idempotent: bool) -> Value {
     json!({
         "name": name,
@@ -232,6 +235,7 @@ fn start(run: &str, config: Value) -> Value {
 }
 
 /// Every message the test worker read: `(pid, message)`.
+#[cfg(unix)]
 fn worker_log(log: &Path) -> Vec<(u64, Value)> {
     let Ok(text) = std::fs::read_to_string(log) else {
         return Vec::new();
@@ -244,6 +248,7 @@ fn worker_log(log: &Path) -> Vec<(u64, Value)> {
         .collect()
 }
 
+#[cfg(unix)]
 async fn logged(log: &Path, condition: impl Fn(&Value) -> bool) -> (u64, Value) {
     for _ in 0..800 {
         if let Some(entry) = worker_log(log)
@@ -456,6 +461,7 @@ async fn sigterm_stops_the_runtime_while_the_host_reads_nothing() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_workers_standard_error_that_is_not_text_is_logged_and_never_blocks_it() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -642,6 +648,7 @@ fn files_under(dir: &Path, found: &mut Vec<PathBuf>) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_worker() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("runs.db");

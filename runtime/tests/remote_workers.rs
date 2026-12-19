@@ -92,9 +92,21 @@ async fn an_expired_lease_goes_back_to_the_front_and_its_late_reply_changes_noth
         (410, "lease_expired".into(), json!("expired"))
     );
 
-    // The same request, with its ID, under a new lease.
+    // The same request, with its ID, under a new lease: identical apart from `deadline_ms`, the
+    // time that is left (sections 6.5 and 11.6, revision 1.4).
     let second = server.leased().await;
-    assert_eq!(second["request"], first["request"]);
+    let without_deadline = |lease: &Value| {
+        let mut request = lease["request"].clone();
+        let deadline_ms = request.as_object_mut().unwrap().remove("deadline_ms");
+        (
+            request,
+            deadline_ms.and_then(|ms| ms.as_u64()).expect("deadline_ms"),
+        )
+    };
+    let (first_request, first_ms) = without_deadline(&first);
+    let (second_request, second_ms) = without_deadline(&second);
+    assert_eq!(second_request, first_request);
+    assert!(second_ms + 1000 <= first_ms, "{first_ms}, then {second_ms}");
     assert_ne!(id_of(&second), lease);
     let reply = answer(
         &server,
@@ -365,10 +377,15 @@ async fn a_leased_invoke_carries_the_call_id_of_the_events_and_its_lease_keeps_r
             .await;
         assert_eq!(reply.status, 200, "{:?}", reply.json());
     }
-    // The next decides are queued in the order of the replies: r2's first.
-    for run in ["r2", "r1"] {
+    // The next decides of both runs follow, in either order: each run's driver forms its own
+    // once it has stored the result, so which is queued first is a race.
+    let mut runs = Vec::new();
+    for _ in 0..2 {
         let next = server.leased().await;
-        assert_eq!(next["request"]["run"], run, "{next}");
+        let run = next["request"]["run"].as_str().unwrap().to_owned();
+        assert!(!runs.contains(&run), "{next}");
+        runs.push(run.clone());
+        let run = run.as_str();
         assert_eq!(
             next["request"]["event"]["value"],
             json!({"passed": run == "r1"}),
@@ -1007,6 +1024,7 @@ async fn a_pipe_host_names_remote_workers_only_with_the_capability() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_run_mixes_a_process_worker_of_a_pipe_host_and_a_remote_worker() {
     // One runtime serves a pipe and HTTP; the pipe host starts a run whose controller is
     // remote and whose tools come from a process worker and the remote worker.
@@ -1352,5 +1370,130 @@ async fn remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_afte
     for wait in waits {
         assert_eq!(wait.await.unwrap().status, 204);
     }
+    server.stop().await;
+}
+
+/// Announce [`WORKER`] with `capabilities` and the test worker's `provides`; the capabilities
+/// the runtime lists in return.
+async fn announce_with(server: &Server, capabilities: Value) -> Value {
+    let reply = server
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/hello"),
+            Some(json!({
+                "protocol": {"min": 1, "max": 1},
+                "worker": {"name": "test-worker", "version": "0.0.0"},
+                "capabilities": capabilities,
+                "provides": worker_provides(),
+            })),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    reply.json()["capabilities"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leased_decide_carries_the_time_left() {
+    // With `deadline` negotiated, a leased decide request carries the time the runtime still
+    // waits for it: its `deadline_ms` shrinks while it waits in the queue and when it is leased
+    // again after its lease expired (sections 6.1 and 11.6, revision 1.4). Without it, a leased
+    // decide request has no `deadline_ms`.
+    let server = Server::with(json!({"lease_ms": 300}), json!({})).await;
+    let listed = announce_with(&server, json!(["finish", "tool", "deadline"])).await;
+    assert!(
+        listed.as_array().unwrap().contains(&json!("deadline")),
+        "{listed}"
+    );
+    start(
+        &server,
+        run_with("r1", false, |config| {
+            config["deadlines"] = json!({"decide_ms": 10_000});
+        }),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let first = server.leased().await;
+    let first_ms = first["request"]["deadline_ms"]
+        .as_u64()
+        .expect("deadline_ms");
+    assert!(first_ms <= 9_600, "{first}");
+    // Not renewed: the lease expires and the request is leased again, with less time.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let again = server.leased().await;
+    assert_eq!(again["request"]["id"], first["request"]["id"]);
+    let again_ms = again["request"]["deadline_ms"]
+        .as_u64()
+        .expect("deadline_ms");
+    assert!(again_ms + 300 <= first_ms, "{first_ms}, then {again_ms}");
+    let reply = answer(&server, &again, json!({"type": "finish", "output": "done"})).await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    assert_eq!(server.settle("r1").await["status"], "completed");
+
+    announce_with(&server, json!(["finish", "tool"])).await;
+    start(
+        &server,
+        run_with("r2", false, |config| {
+            config["deadlines"] = json!({"decide_ms": 10_000});
+        }),
+    )
+    .await;
+    let lease = server.leased().await;
+    assert!(lease["request"].get("deadline_ms").is_none(), "{lease}");
+    answer(&server, &lease, json!({"type": "finish", "output": "done"})).await;
+    assert_eq!(server.settle("r2").await["status"], "completed");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_lease_reconciles_unknown_in_call() {
+    // A leased call of a tool that is not idempotent whose lease expires is lost during the
+    // call: the runtime reconciles it at once (section 10.3, revision 1.4). A remote tool has no
+    // reconcile, so the outcome is `unknown`: `effect.reconciled` reports it, then `tool.failed`
+    // with `unknown_outcome`, which names the effect and the cause; the call is never leased
+    // again.
+    let server = Server::with(json!({"lease_ms": 300}), json!({})).await;
+    server.announce(worker_provides()).await;
+    start(&server, remote_run("r1", false)).await;
+    let call = leased_call(&server, "ci.deploy").await;
+    let failed = server.wait_event("r1", "tool.failed").await;
+    assert_eq!(failed["error"]["code"], "unknown_outcome", "{failed}");
+    let effect = failed["effect"].clone();
+    let events = server.events("r1").await;
+    let types: Vec<&str> = events
+        .iter()
+        .filter(|event| event["effect"] == effect && event["type"] != "step.decided")
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "policy.decided",
+            "tool.started",
+            "effect.reconciled",
+            "tool.failed"
+        ],
+        "{events:?}"
+    );
+    let reconciled = server.wait_event("r1", "effect.reconciled").await;
+    assert_eq!(reconciled["outcome"], "unknown", "{reconciled}");
+    assert_eq!(reconciled["tool"], "ci.deploy", "{reconciled}");
+    let next = server.leased().await;
+    assert_eq!(
+        next["request"]["op"], "decide",
+        "never leased again: {next}"
+    );
+    let error = &next["request"]["event"]["error"];
+    assert_eq!(error["code"], "unknown_outcome", "{next}");
+    assert_eq!(error["data"]["effect"], effect, "{next}");
+    assert!(error["data"]["cause"]["code"].is_string(), "{next}");
+    let late = server
+        .on_lease(
+            &id_of(&call),
+            "reply",
+            Some(json!({"v": 1, "id": call["request"]["id"], "value": "deployed"})),
+        )
+        .await;
+    assert_eq!(late.status, 410, "{:?}", late.json());
+    answer(&server, &next, json!({"type": "finish", "output": "done"})).await;
+    assert_eq!(server.settle("r1").await["status"], "completed");
     server.stop().await;
 }

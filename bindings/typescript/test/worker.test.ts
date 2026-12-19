@@ -12,6 +12,8 @@ import { describe, test } from "node:test";
 import {
   Agent,
   type ChatOutput,
+  type DecideCall,
+  type Decision,
   type JsonValue,
   ReinsError,
   type ReinsEvent,
@@ -347,6 +349,33 @@ describe("the worker loop", () => {
     worker.send(invoke("w2", "tool:wait", {}, { deadline_ms: 50 }));
     const timedOut = await worker.reply("w2");
     assert.equal((timedOut["error"] as Message)["code"], "deadline_exceeded");
+    await worker.end();
+  });
+
+  test("a served controller's signal aborts at the deadline of its decide request", async () => {
+    // The worker SDK serves deadline_ms (capability deadline, section 6.1) as the host does, and
+    // offers the capability.
+    const aborted = deferred<unknown>();
+    const seen: (number | undefined)[] = [];
+    const stall = (call: DecideCall) =>
+      new Promise<Decision>((_, reject) => {
+        seen.push(call.deadlineMs);
+        call.signal.addEventListener("abort", () => {
+          aborted.resolve(call.signal.reason);
+          reject(call.signal.reason);
+        });
+      });
+    const worker = new Harness({ controllers: { stall } });
+    worker.send(hello());
+    const answered = await worker.reply("hello");
+    assert.ok(((answered["result"] as Message)["capabilities"] as string[]).includes("deadline"));
+    const began = Date.now();
+    worker.send({ v: 1, op: "decide", id: "run_1/0", run: "run_1", input: null, state: {}, event: { type: "start" }, deadline_ms: 200 });
+    const reply = await worker.reply("run_1/0");
+    assert.equal((reply["error"] as Message)["code"], "deadline_exceeded", JSON.stringify(reply));
+    assert.ok(Date.now() - began >= 150, `answered after ${Date.now() - began} ms`);
+    assert.equal(((await aborted.promise) as DOMException).name, "TimeoutError");
+    assert.deepEqual(seen, [200]);
     await worker.end();
   });
 

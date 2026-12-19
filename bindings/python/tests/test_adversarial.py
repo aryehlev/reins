@@ -1063,3 +1063,25 @@ def test_a_worker_with_a_handler_that_never_returns() -> None:
     assert code == 0 and 0.9 <= took < 10, (code, took, stderr)
     assert "stubborn late ignored a cancellation" in stderr and "stubborn cancelled ignored a cancellation" in stderr
     assert "did not return" in stderr and "the worker returned" not in stderr, stderr
+
+
+def test_a_worker_cancels_a_controller_at_its_deadline() -> None:
+    """The worker SDK serves a decide request with deadline_ms (capability deadline, section 6.1) as the host
+    does: the controller's task is cancelled at the deadline and the request answered deadline_exceeded. The
+    worker offers the capability."""
+    worker = Worker()
+    try:
+        worker.send({"v": 1, "id": "hello", "op": "hello", "protocol": {"min": 1, "max": 1},
+                     "runtime": {"name": "test", "version": "0"}, "capabilities": list(reins.ALL_CAPABILITIES)})
+        assert "deadline" in worker.next()["result"]["capabilities"]
+        began = time.monotonic()
+        worker.send({"v": 1, "id": "run_1/0", "op": "decide", "run": "run_1", "controller": "stall", "input": None,
+                     "state": {}, "event": {"type": "start"}, "deadline_ms": 300})
+        reply = worker.next()
+        elapsed = time.monotonic() - began
+        assert reply["id"] == "run_1/0" and reply["error"]["code"] == "deadline_exceeded", reply
+        assert 0.25 < elapsed < 5, elapsed
+    finally:
+        code, _, stderr = worker.end()
+    assert code == 0, stderr
+    assert "stall run_1/0 deadline_ms=300" in stderr and "stall run_1/0 was cancelled" in stderr, stderr

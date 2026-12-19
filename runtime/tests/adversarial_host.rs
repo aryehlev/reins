@@ -611,58 +611,240 @@ fn id_of(line: &[u8]) -> Value {
     }
 }
 
+/// The failure of a run whose `finish` was refused because its result would not fit in one
+/// message (section 8.10, revision 1.4): `data.size`, after checking every other member.
+fn result_too_large(result: &Value, limit: u64, run: &str) -> u64 {
+    assert_eq!(result["status"], "failed", "{run}: {}", result["error"]);
+    let error = &result["error"];
+    assert_eq!(error["code"], "controller_failed", "{run}: {error}");
+    assert_eq!(
+        error["data"]["reason"], "result_too_large",
+        "{run}: {error}"
+    );
+    assert_eq!(error["data"]["limit"], limit, "{run}: {error}");
+    assert_eq!(
+        error["data"]["bound"], "results.result_bytes",
+        "{run}: {error}"
+    );
+    assert_eq!(error["data"]["cause"]["code"], "internal", "{run}: {error}");
+    let size = error["data"]["size"].as_u64().expect("data.size");
+    assert!(size > limit, "{run}: {error}");
+    size
+}
+
+/// The result of a run of `ctl` on `wire` that finishes with a JSON string of `bytes` bytes,
+/// quotes included.
+async fn finish_on_pipe(wire: &mut Wire, run: &str, bytes: usize) -> Value {
+    let decide = wire.start_ctl(run).await;
+    let output = "x".repeat(bytes - 2);
+    wire.decide(&decide, json!({"type": "finish", "output": output}))
+        .await;
+    wire.ok("result", json!({"run": run, "wait_ms": 30_000}))
+        .await
+}
+
+/// As [`finish_on_pipe`], over HTTP with a remote controller.
+async fn finish_over_http(server: &support::http::Server, run: &str, bytes: usize) -> Value {
+    use support::http::{decision, remote_run};
+    let started = server.post("/v1/runs", remote_run(run, false)).await;
+    assert_eq!(started.status, 200, "{:?}", started.json());
+    let lease = server.leased().await;
+    assert_eq!(lease["request"]["run"], run, "{lease}");
+    let output = "x".repeat(bytes - 2);
+    let reply = server
+        .on_lease(
+            lease["lease"].as_str().unwrap(),
+            "reply",
+            Some(decision(
+                &lease["request"],
+                json!({"type": "finish", "output": output}),
+            )),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    server.settle(run).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision() {
-    // The result and the final event carry the output inline, in a line of at most 16 MiB. An
-    // output that fills a decide reply would complete a run whose result can never be read
-    // (`internal` forever); the runtime refuses it at the decision instead, 1 MiB short of a line.
-    const LIMIT: usize = MAX_LINE_BYTES - 1024 * 1024;
+async fn a_result_always_fits_the_line_limit_on_both_transports() {
+    // The result and the final event carry the output inline, in a line (or body) of at most
+    // 16 MiB. An output that fills a decide reply would complete a run whose result could never
+    // be read; the engine refuses it at the decision instead, with `controller_failed` and
+    // `data.reason` `result_too_large` (section 8.10, revision 1.4), at `results.result_bytes`,
+    // which by default is 64 KiB short of a line. The runtime's own output-only check is gone:
+    // the engine's bound, measured on the `run.completed` event, decides on both transports.
+    let limit = reins_core::engine::ResultLimits::DEFAULT_RESULT_BYTES;
     let mut wire = Wire::open(RuntimeOptions::new(Settings::default()), 1 << 20);
     wire.hello_ctl().await;
-    for (run, output_bytes, completes) in [
-        ("fits", LIMIT, true),
-        ("over", LIMIT + 1, false),
-        ("full", MAX_LINE_BYTES - 200, false),
-    ] {
-        let decide = wire.start_ctl(run).await;
-        // A JSON string of `output_bytes` bytes, quotes included.
-        let output = "x".repeat(output_bytes - 2);
-        wire.decide(&decide, json!({"type": "finish", "output": output}))
-            .await;
-        let result = wire
-            .ok("result", json!({"run": run, "wait_ms": 30_000}))
-            .await;
-        if completes {
-            assert_eq!(result["status"], "completed", "{run}");
-            assert_eq!(
-                result["output"].as_str().map(str::len),
-                Some(output_bytes - 2)
-            );
-        } else {
-            assert_eq!(result["status"], "failed", "{run}: {}", result["error"]);
-            assert_eq!(result["error"]["code"], "controller_failed", "{run}");
-            assert_eq!(
-                result["error"]["data"]["cause"]["code"], "internal",
-                "{run}"
-            );
-            assert!(
-                result["error"]["data"]["cause"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains(&format!("{output_bytes} bytes")),
-                "{run}: {}",
-                result["error"]
-            );
-        }
-        // The events can be read too.
+    // What the result adds to the output: measured once, with an output far over the bound.
+    let probe = MAX_LINE_BYTES - 200;
+    let size = result_too_large(&finish_on_pipe(&mut wire, "p0", probe).await, limit, "p0");
+    let fits = usize::try_from(limit - (size - probe as u64)).unwrap();
+    let result = finish_on_pipe(&mut wire, "p1", fits).await;
+    assert_eq!(result["status"], "completed", "{}", result["error"]);
+    assert_eq!(result["output"].as_str().map(str::len), Some(fits - 2));
+    let size = result_too_large(
+        &finish_on_pipe(&mut wire, "p2", fits + 1).await,
+        limit,
+        "p2",
+    );
+    assert_eq!(size, limit + 1);
+    for run in ["p0", "p1", "p2"] {
+        // The final event can be read too, in a page of its own if need be.
         let events = wire.ok("events", json!({"run": run, "after": 0})).await;
-        assert!(
-            events["events"]
-                .as_array()
-                .is_some_and(|page| !page.is_empty()),
+        let mut after = 0;
+        let mut last = Value::Null;
+        let mut page = events;
+        loop {
+            let batch = page["events"].as_array().unwrap().clone();
+            if batch.is_empty() {
+                break;
+            }
+            after = batch.last().unwrap()["seq"].as_u64().unwrap();
+            last = batch.last().unwrap()["type"].clone();
+            page = wire.ok("events", json!({"run": run, "after": after})).await;
+        }
+        assert!(after > 0, "{run}");
+        let expected = if run == "p1" {
+            "run.completed"
+        } else {
+            "run.failed"
+        };
+        assert_eq!(last, expected, "{run}");
+    }
+
+    // The same bound over HTTP, where a reply to a lease and a response body have the limit of
+    // a line.
+    let server = support::http::Server::start().await;
+    server.announce(support::http::worker_provides()).await;
+    let size = result_too_large(&finish_over_http(&server, "h0", probe).await, limit, "h0");
+    let fits = usize::try_from(limit - (size - probe as u64)).unwrap();
+    let result = finish_over_http(&server, "h1", fits).await;
+    assert_eq!(result["status"], "completed", "{}", result["error"]);
+    assert_eq!(result["output"].as_str().map(str::len), Some(fits - 2));
+    let size = result_too_large(
+        &finish_over_http(&server, "h2", fits + 1).await,
+        limit,
+        "h2",
+    );
+    assert_eq!(size, limit + 1);
+    let completed = server.wait_event("h1", "run.completed").await;
+    assert_eq!(completed["output"].as_str().map(str::len), Some(fits - 2));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_always_fits_the_line_limit_on_both_transports() {
+    // The error of a `fail` action, or of a controller's error reply, goes into the result and
+    // into `run.failed`. A decide reply that fills a line would otherwise end the run with a
+    // result and a final event that could never be written, and a host reading `events` until
+    // the run ends would never see it end. The engine bounds the failure as it bounds a `finish`
+    // (section 8.10, revision 1.4): `controller_failed`, `data.reason` `result_too_large`, and as
+    // `data.cause` the controller's error without its data.
+    let limit = reins_core::engine::ResultLimits::DEFAULT_RESULT_BYTES;
+    let mut wire = Wire::open(RuntimeOptions::new(Settings::default()), 1 << 20);
+    wire.hello_ctl().await;
+    let decide = wire.start_ctl("f1").await;
+    wire.decide(&decide, line_filling_fail()).await;
+    let result = wire
+        .ok("result", json!({"run": "f1", "wait_ms": 30_000}))
+        .await;
+    failure_too_large(&result, limit, "f1", "x_big");
+    let decide = wire.start_ctl("f2").await;
+    wire.send(&line_filling_error(&decide["id"])).await;
+    let result = wire
+        .ok("result", json!({"run": "f2", "wait_ms": 30_000}))
+        .await;
+    failure_too_large(&result, limit, "f2", "internal");
+    for run in ["f1", "f2"] {
+        // A host that reads events until the run ends sees it end.
+        let mut after = 0;
+        let mut last = Value::Null;
+        loop {
+            let page = wire.ok("events", json!({"run": run, "after": after})).await;
+            let batch = page["events"].as_array().unwrap().clone();
+            if batch.is_empty() {
+                break;
+            }
+            after = batch.last().unwrap()["seq"].as_u64().unwrap();
+            last = batch.last().unwrap()["type"].clone();
+        }
+        assert_eq!(last, "run.failed", "{run}");
+    }
+
+    // The same over HTTP, where a reply to a lease has the limit of a line.
+    let server = support::http::Server::start().await;
+    server.announce(support::http::worker_provides()).await;
+    for (run, code) in [("h1", "x_big"), ("h2", "internal")] {
+        let started = server
+            .post("/v1/runs", support::http::remote_run(run, false))
+            .await;
+        assert_eq!(started.status, 200, "{:?}", started.json());
+        let lease = server.leased().await;
+        assert_eq!(lease["request"]["run"], run, "{lease}");
+        let body = if code == "x_big" {
+            support::http::decision(&lease["request"], line_filling_fail())
+        } else {
+            line_filling_error(&lease["request"]["id"])
+        };
+        let reply = server
+            .on_lease(lease["lease"].as_str().unwrap(), "reply", Some(body))
+            .await;
+        assert_eq!(reply.status, 200, "{:?}", reply.json());
+        failure_too_large(&server.settle(run).await, limit, run, code);
+        let failed = server.wait_event(run, "run.failed").await;
+        assert_eq!(
+            failed["error"]["data"]["reason"], "result_too_large",
             "{run}"
         );
     }
+    server.stop().await;
+}
+
+/// A `fail` action whose error data fills a decide reply to about 100 bytes short of a line.
+fn line_filling_fail() -> Value {
+    json!({"type": "fail", "error": {
+        "code": "x_big", "message": "m",
+        "data": {"s": "A".repeat(MAX_LINE_BYTES - 200)}
+    }})
+}
+
+/// An error reply to the decide request `id` whose message fills it to about 100 bytes short
+/// of a line.
+fn line_filling_error(id: &Value) -> Value {
+    json!({"v": 1, "id": id, "error": {
+        "code": "internal", "message": "M".repeat(MAX_LINE_BYTES - 200)
+    }})
+}
+
+/// The failure of a run whose controller's failure was replaced because its result would not
+/// fit in one message (section 8.10, revision 1.4); `code` is the controller's error code.
+fn failure_too_large(result: &Value, limit: u64, run: &str, code: &str) {
+    assert_eq!(result["status"], "failed", "{run}: {}", result["error"]);
+    let error = &result["error"];
+    assert_eq!(error["code"], "controller_failed", "{run}");
+    assert_eq!(error["data"]["reason"], "result_too_large", "{run}");
+    assert_eq!(error["data"]["limit"], limit, "{run}");
+    assert_eq!(error["data"]["bound"], "results.result_bytes", "{run}");
+    assert!(error["data"]["size"].as_u64().unwrap() > limit, "{run}");
+    let cause = &error["data"]["cause"];
+    assert_eq!(cause["code"], code, "{run}");
+    assert!(cause.get("data").is_none(), "{run}");
+    assert!(cause["message"].as_str().unwrap().len() <= 4_096, "{run}");
+    assert!(result.to_string().len() < 65_536, "{run}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_result_bound_of_the_settings_reaches_the_engine() {
+    // `results.result_bytes` at its lowest, 1 MiB: an output of 1 MiB no longer fits.
+    let mut settings = Settings::default();
+    settings.results.result_bytes = 1_048_576;
+    let mut wire = Wire::open(RuntimeOptions::new(settings), 1 << 20);
+    wire.hello_ctl().await;
+    let result = finish_on_pipe(&mut wire, "small", 64 * 1024).await;
+    assert_eq!(result["status"], "completed", "{}", result["error"]);
+    let result = finish_on_pipe(&mut wire, "large", 1_048_576).await;
+    result_too_large(&result, 1_048_576, "large");
 }
 
 #[tokio::test]

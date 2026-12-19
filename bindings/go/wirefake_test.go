@@ -26,9 +26,11 @@ type wireFake struct {
 
 	mu       sync.Mutex
 	received []map[string]any
-	notify   chan struct{}
-	logs     []string
-	ended    chan struct{}
+	// lines are the received lines as they were sent, in the order of received.
+	lines  []string
+	notify chan struct{}
+	logs   []string
+	ended  chan struct{}
 }
 
 // attachWire connects a client to a wireFake. The fake answers hello with every capability.
@@ -83,6 +85,7 @@ func (f *wireFake) read() {
 		}
 		f.mu.Lock()
 		f.received = append(f.received, message)
+		f.lines = append(f.lines, scanner.Text())
 		f.mu.Unlock()
 		select {
 		case f.notify <- struct{}{}:
@@ -111,6 +114,13 @@ func (f *wireFake) all() []map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]map[string]any(nil), f.received...)
+}
+
+// line is the received line at index as it was sent.
+func (f *wireFake) line(index int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lines[index]
 }
 
 // await returns the first received line, at index from or later, that matches; it fails the

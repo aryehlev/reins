@@ -601,7 +601,9 @@ impl Server {
         stream(self.address, target, &all).await
     }
 
-    /// Announce [`WORKER`] with `provides`, offering every capability.
+    /// Announce [`WORKER`] with `provides`, offering every protocol capability the runtime
+    /// implements (`deadline` included, revision 1.4), and not the worker capability
+    /// `durable_leases`.
     pub async fn announce(&self, provides: Value) -> Reply {
         let reply = self
             .worker_post(
@@ -610,7 +612,7 @@ impl Server {
                     "protocol": {"min": 1, "max": 1},
                     "worker": {"name": "test-worker", "version": "0.0.0"},
                     "capabilities": ["model", "tool", "finish", "fail", "input", "checkpoint",
-                        "signal", "emit", "verify", "workspaces", "budget"],
+                        "signal", "emit", "verify", "workspaces", "budget", "deadline"],
                     "provides": provides,
                 })),
             )

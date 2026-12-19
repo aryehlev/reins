@@ -214,7 +214,7 @@ fn broken_scenarios_and_results_are_rejected() {
         ),
         (
             "an unknown worker package",
-            changed(good, |s| s["worker_packages"] = json!(["go"])),
+            changed(good, |s| s["worker_packages"] = json!(["cobol"])),
         ),
         (
             "no worker package",
@@ -393,6 +393,7 @@ fn python() -> bool {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 fn the_matrix_generator_is_deterministic() {
     if !python() {
         return;

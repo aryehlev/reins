@@ -124,9 +124,6 @@ func TestKillTheHostAtOtherPoints(t *testing.T) {
 				a := startHostWith(t, "process A", common, []string{path})
 				killHost(t, a, waitForPID(t, pidFile))
 				hosts++
-				if patches := patchRecords(effectRecords(t, db)); len(patches) != 0 {
-					t.Fatalf("patch effects before any approval: %v", patches)
-				}
 			} else {
 				// A starts the run with the stand-in cargo (it builds nothing before the approval)
 				// and ends cleanly at the approval request; B resumes, approves, applies the first
@@ -142,10 +139,6 @@ func TestKillTheHostAtOtherPoints(t *testing.T) {
 				b := startHost(t, "process B", resume)
 				killHost(t, b, waitForPID(t, pidFile))
 				hosts += 2
-				patches := patchRecords(effectRecords(t, db))
-				if len(patches) != 1 || patches[0]["result"] == nil {
-					t.Fatalf("after process B the patch effects are %v, want one, completed", patches)
-				}
 			}
 
 			last := startHost(t, "the last process", resume)
@@ -211,8 +204,23 @@ func TestKillTheHostAtOtherPoints(t *testing.T) {
 					t.Fatalf("the patch effect %v started %d times:\n%s", effect, n, eventTypes(events))
 				}
 			}
-			if patches := patchRecords(effectRecords(t, db)); len(patches) != 2 {
-				t.Fatalf("%d patch effect records, want 2", len(patches))
+			// The effect records, rebuilt from the events and audited for exactly-once execution
+			// (section 10.3), and what the killed process left: the events before the next
+			// process's resume.
+			records := audit(t, events)
+			if patches := toolRecords(records, tools.ApplyPatch); len(patches) != 2 {
+				t.Fatalf("%d patch effects, want 2: %+v", len(patches), patches)
+			}
+			at := resumes(events)
+			if scenario == "before the approval request" {
+				if patches := toolRecords(audit(t, events[:at[0]]), tools.ApplyPatch); len(patches) != 0 {
+					t.Fatalf("patch effects before any approval: %+v", patches)
+				}
+			} else {
+				patches := toolRecords(audit(t, events[:at[1]]), tools.ApplyPatch)
+				if len(patches) != 1 || len(patches[0].Started) != 1 || patches[0].Result == nil {
+					t.Fatalf("after process B the patch effects are %+v, want one, completed", patches)
+				}
 			}
 		})
 	}

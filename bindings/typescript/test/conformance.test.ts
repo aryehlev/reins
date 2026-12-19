@@ -10,12 +10,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { VERSION } from "../src/index.ts";
 import { type JsonMap, isObject } from "./conformance-patterns.ts";
-import { knownFailure, runScenario } from "./conformance-runner.ts";
+import { RawConnection, knownFailure, runScenario } from "./conformance-runner.ts";
 import { needRuntime, noRuntime } from "./helpers.ts";
 import { repoRoot } from "./paths.ts";
 
@@ -145,5 +146,24 @@ test("conformance", { skip: noRuntime }, async (t) => {
     await t.test(`${label} (${verdict.outcome} in ${verdict.ms} ms)`, () => {
       assert.ok(verdict.outcome !== "failed" && verdict.outcome !== "unexpected_pass", `${label}: ${verdict.outcome}: ${verdict.detail ?? ""}`);
     });
+  }
+});
+
+test("a send the runtime stopped reading is not a failure", async () => {
+  // After a connection fault the runtime stops reading and exits 0 (conformance/README.md), possibly
+  // before it read the whole of the line that caused it, so the rest of a send step meets a closed
+  // pipe: that is not the runner's failure, and the next step (closed) checks the exit. A process
+  // that closes its input, waits a moment and exits stands in for the runtime: the first write fails
+  // while it runs (EPIPE), the second once it has exited.
+  const raw = RawConnection.start(process.execPath, ["-e", "require('node:fs').closeSync(0); setTimeout(() => {}, 500)"], tmpdir());
+  try {
+    await raw.write(Buffer.concat([Buffer.alloc(1 << 20, "x"), Buffer.from("\n")]));
+    assert.equal(raw.inputBroken, true);
+    assert.equal(await raw.exitCode(30_000), 0);
+    await raw.write(Buffer.from("more\n"));
+    assert.equal(await raw.closed(30_000), 0);
+    assert.deepEqual(raw.buffer, []);
+  } finally {
+    await raw.close();
   }
 });

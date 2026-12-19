@@ -53,15 +53,20 @@ from .errors import CODES, Code, ConnectionClosed, Error, TransportError, code_o
 from .events import EVENT_TYPES, Event, EventsPage, UnknownEvent
 from .script import (
     DEFAULT_JOURNAL_LIMIT,
+    MAX_JOURNAL_LIMIT,
+    MIN_JOURNAL_LIMIT,
     SCRIPT_CAPABILITIES,
     Fields,
     ModelRole,
     Outcome,
     Script,
     ScriptContext,
+    ScriptErrorReason,
     ToolOutcome,
     Trial,
     TrialDiff,
+    action_digest,
+    journal_size,
 )
 from .served import (
     MISSING,

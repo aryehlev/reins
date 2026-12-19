@@ -18,8 +18,8 @@ use crate::pattern::{self, Vars};
 /// How long a host operation may take before the runner gives up on its reply.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The twelve protocol capabilities of version 1.
-pub const ALL_CAPABILITIES: [&str; 12] = [
+/// The thirteen protocol capabilities of version 1 (`deadline` since revision 1.4).
+pub const ALL_CAPABILITIES: [&str; 13] = [
     "model",
     "tool",
     "finish",
@@ -32,6 +32,7 @@ pub const ALL_CAPABILITIES: [&str; 12] = [
     "verify",
     "workspaces",
     "budget",
+    "deadline",
 ];
 
 const BASE_CAPABILITIES: [&str; 4] = ["model", "tool", "finish", "fail"];
@@ -130,11 +131,19 @@ impl Records {
     }
 }
 
+/// The longest a `hold` reply waits for its `release` (or a cancellation) before it gives up
+/// with `deadline_exceeded`: a bound, so that a scenario that never releases it leaves no thread
+/// behind for long.
+const HOLD_LIMIT: Duration = Duration::from_secs(120);
+
 /// The scenario's host: what it serves, what its handlers saw, and the problems found.
 pub struct Host {
     spec: Value,
     pub records: Records,
     problems: Mutex<Vec<String>>,
+    /// The holds a `release` step named, kept across restarts.
+    released: Mutex<HashSet<String>>,
+    release_changed: Condvar,
 }
 
 impl Host {
@@ -143,6 +152,40 @@ impl Host {
             spec,
             records: Records::default(),
             problems: Mutex::default(),
+            released: Mutex::default(),
+            release_changed: Condvar::new(),
+        }
+    }
+
+    /// The step `release`: every reply waiting on `hold` goes, and every later one at once.
+    pub fn release(&self, hold: &str) {
+        lock(&self.released).insert(hold.to_owned());
+        self.release_changed.notify_all();
+    }
+
+    /// Wait until `hold` is released (`true`) or `flag` is raised by a cancellation (`false`);
+    /// after [`HOLD_LIMIT`], `None`.
+    fn hold(&self, hold: &str, flag: &Flag) -> Option<bool> {
+        let deadline = Instant::now() + HOLD_LIMIT;
+        let mut released = lock(&self.released);
+        loop {
+            if released.contains(hold) {
+                return Some(true);
+            }
+            if flag.raised() {
+                return Some(false);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            // A cancellation raises the flag without this condition: look again soon.
+            let wait = (deadline - now).min(Duration::from_millis(20));
+            released = self
+                .release_changed
+                .wait_timeout(released, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -241,6 +284,10 @@ impl Flag {
     fn raise(&self) {
         *lock(&self.set) = true;
         self.changed.notify_all();
+    }
+
+    fn raised(&self) -> bool {
+        *lock(&self.set)
     }
 
     /// Wait until raised or the timeout passes; whether it was raised.
@@ -866,6 +913,21 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             format!("{capability} was not cancelled"),
         );
     }
+    if let Some(hold) = reply.get("hold").and_then(Value::as_str) {
+        match host.hold(hold, flag) {
+            Some(true) => {}
+            Some(false) => {
+                host.records.cancelled(kind, name);
+                return error_reply("cancelled", format!("{capability} was cancelled"));
+            }
+            None => {
+                return error_reply(
+                    "deadline_exceeded",
+                    format!("{capability} was not released"),
+                )
+            }
+        }
+    }
     if let Some(error) = reply.get("error") {
         return Some(json!({"error": error}));
     }
@@ -881,5 +943,41 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             host.problem(format!("{capability}: {problem}"));
             error_reply("internal", problem)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A reply with `hold` waits for the step `release` of its name (and only that name), or for
+    /// a cancellation of its request; once released, a later reply with that `hold` goes at once.
+    #[test]
+    fn a_held_reply_waits_for_its_release_or_a_cancellation() {
+        let host = Arc::new(Host::new(json!({})));
+        let held = |hold: &'static str, flag: &Arc<Flag>| {
+            let (host, flag) = (host.clone(), flag.clone());
+            std::thread::spawn(move || host.hold(hold, &flag))
+        };
+        let charge = held("charge", &Arc::new(Flag::default()));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!charge.is_finished(), "a held reply waits for its release");
+        host.release("other");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !charge.is_finished(),
+            "the release of another hold does not let it go"
+        );
+        host.release("charge");
+        assert_eq!(charge.join().unwrap(), Some(true));
+        assert_eq!(host.hold("charge", &Flag::default()), Some(true));
+
+        let flag = Arc::new(Flag::default());
+        let cancelled = held("later", &flag);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!cancelled.is_finished());
+        flag.raise();
+        assert_eq!(cancelled.join().unwrap(), Some(false));
     }
 }

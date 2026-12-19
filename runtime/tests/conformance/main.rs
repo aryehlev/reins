@@ -123,6 +123,7 @@ fn not_applicable(scenario: &Value, transport: &str) -> Option<String> {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 fn conformance() {
     let runtime = runtime_under_test();
     let only: Vec<String> = std::env::var("REINS_CONFORMANCE_ONLY")
@@ -283,6 +284,7 @@ fn write_results(dir: &Path, results: &[Verdict]) {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 fn mutants_are_caught() {
     let runtime = PathBuf::from(env!("CARGO_BIN_EXE_reins-runtime"));
     let scenarios = load_scenarios();

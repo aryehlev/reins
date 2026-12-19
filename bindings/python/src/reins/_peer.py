@@ -688,7 +688,9 @@ class Connection:
                 reply["emit"] = [item.to_json() if isinstance(item, EmitItem) else item for item in decision.emit]
             return self._checked(reply, ("controller.schema.json", "DecideReply"), Code.INTERNAL, "the decision")
 
-        self._serve(msg_id, None, Code.INTERNAL, "the controller", run)
+        # With capability deadline the request carries deadline_ms: the handler's task is cancelled at the
+        # deadline and the request answered deadline_exceeded, as for a tool (section 6.1).
+        self._serve(msg_id, call.deadline, Code.INTERNAL, "the controller", run)
 
     def _checked(self, reply: dict[str, Any], definition: tuple[str, str], code: str, what: str) -> dict[str, Any]:
         """The reply when it validates, so that a handler's mistake (an action with a member of the wrong type,

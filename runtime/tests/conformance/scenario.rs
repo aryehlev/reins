@@ -102,8 +102,9 @@ fn run_with(
 }
 
 /// The values of the placeholders a scenario uses: `{tmp}` (the scenario directory), `{repo}`
-/// (the repository's root) and the interpreters `{python}` and `{node}`, looked up on `PATH` only
-/// when the scenario names them.
+/// (the repository's root), the interpreters `{python}` and `{node}`, looked up on `PATH` only
+/// when the scenario names them, and `{gobin}`, the Go test workers, built the first time a
+/// scenario names it ([`go_test_workers`]).
 fn placeholders(scenario: &Value, tmp: &Path) -> Result<Vec<(&'static str, String)>, String> {
     let text = scenario.to_string();
     let mut values = vec![("{tmp}", tmp.to_string_lossy().into_owned())];
@@ -124,7 +125,82 @@ fn placeholders(scenario: &Value, tmp: &Path) -> Result<Vec<(&'static str, Strin
             values.push((placeholder, found.to_string_lossy().into_owned()));
         }
     }
+    if text.contains("{gobin}") {
+        let dir = go_test_workers(&repo)?;
+        values.push(("{gobin}", dir.to_string_lossy().into_owned()));
+    }
     Ok(values)
+}
+
+/// The directory of the Go test workers (`controller`, `texttool` and `remote`, with the
+/// executable suffix of the platform), built once per runner process with
+/// `go -C <repo>/bindings/go build -o <dir>/ ./worker/internal/testworkers/...` by the `go` on
+/// `PATH`. The directory is `conformance-gobin-<process ID>` in cargo's scratch directory for
+/// tests; those of earlier runs, last changed more than [`GOBIN_STALE`] ago, are removed (one of
+/// a runner that is still running is left alone). A build that fails fails every scenario that
+/// names `{gobin}`, with what `go` said.
+fn go_test_workers(repo: &Path) -> Result<PathBuf, String> {
+    static BUILT: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let scratch = Path::new(env!("CARGO_TARGET_TMPDIR"));
+            let name = format!("conformance-gobin-{}", std::process::id());
+            if let Ok(entries) = std::fs::read_dir(scratch) {
+                for entry in entries.flatten() {
+                    let other = entry.file_name().to_string_lossy().into_owned();
+                    let stale = entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > GOBIN_STALE);
+                    if other.starts_with("conformance-gobin-") && other != name && stale {
+                        let _ = std::fs::remove_dir_all(entry.path());
+                    }
+                }
+            }
+            let go = on_path(&format!("go{}", std::env::consts::EXE_SUFFIX)).ok_or(
+                "the scenario needs a Go toolchain for {gobin}, and there is no go on PATH",
+            )?;
+            let dir = scratch.join(name);
+            build_go_mains(
+                &go,
+                &repo.join("bindings/go"),
+                "./worker/internal/testworkers/...",
+                &dir,
+            )
+            .map_err(|problem| format!("{{gobin}}: {problem}"))?;
+            Ok(dir)
+        })
+        .clone()
+}
+
+/// How old the directory of the Go test workers of another runner process must be to be removed.
+const GOBIN_STALE: Duration = Duration::from_secs(3600);
+
+/// Build the main packages `pattern` of the Go module in `module` with `go` into `dir`, which is
+/// emptied first: one executable per package, named after its directory.
+fn build_go_mains(go: &Path, module: &Path, pattern: &str, dir: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    // A trailing separator makes `-o` a directory for every package of the pattern.
+    let mut target = dir.to_string_lossy().into_owned();
+    target.push(std::path::MAIN_SEPARATOR);
+    let output = Command::new(go)
+        .arg("-C")
+        .arg(module)
+        .args(["build", "-o", &target, pattern])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("running go: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "go build of the Go test workers failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// `program` on `PATH`, as an absolute path.
@@ -456,7 +532,7 @@ impl Runner {
         let run = step.get("run").cloned().unwrap_or(Value::Null);
         let connected = !matches!(
             op,
-            "hello" | "calls" | "restart" | "files" | "transcript" | "collect"
+            "hello" | "calls" | "restart" | "files" | "transcript" | "collect" | "release"
         );
         let peer = if connected {
             Some(self.peer_of(step)?)
@@ -555,6 +631,13 @@ impl Runner {
             }
             "restart" => {
                 self.restart(step["mode"].as_str().unwrap_or("close"))?;
+                return Ok(None);
+            }
+            "release" => {
+                let hold = step["hold"]
+                    .as_str()
+                    .ok_or("a release step names its hold")?;
+                self.host.release(hold);
                 return Ok(None);
             }
             "files" => {
@@ -1424,6 +1507,42 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    /// `{gobin}`: every main package of the pattern is built into the one directory, named after
+    /// its own directory (without a Go toolchain on `PATH` there is nothing to check).
+    #[test]
+    fn go_main_packages_are_built_into_one_directory() {
+        let Some(go) = super::on_path(&format!("go{}", std::env::consts::EXE_SUFFIX)) else {
+            return;
+        };
+        let module = tempfile::tempdir().unwrap();
+        std::fs::write(
+            module.path().join("go.mod"),
+            "module example.com/gobin\n\ngo 1.21\n",
+        )
+        .unwrap();
+        for name in ["first", "second"] {
+            let package = module.path().join("internal/workers").join(name);
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(package.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().join("gobin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("left-over"), "").unwrap();
+        super::build_go_mains(&go, module.path(), "./internal/workers/...", &dir).unwrap();
+        let mut built: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        built.sort();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        assert_eq!(built, [format!("first{suffix}"), format!("second{suffix}")]);
+        let broken = super::build_go_mains(&go, module.path(), "./internal/missing/...", &dir);
+        assert!(broken
+            .unwrap_err()
+            .starts_with("go build of the Go test workers failed"));
+    }
+
     #[test]
     fn base64() {
         assert_eq!(super::base64_decode("aGk=").unwrap(), b"hi");

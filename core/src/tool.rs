@@ -174,6 +174,17 @@ pub trait Tool: Send + Sync {
     async fn reconcile(&self, _call: ToolCall) -> Reconciliation {
         Reconciliation::Unknown
     }
+
+    /// [`reconcile`](Tool::reconcile) with the token of the reconciliation (revision 1.4): it is
+    /// cancelled when the engine stops waiting, and its [`reason`](CancelToken::reason) says
+    /// why, [`StopReason::DeadlineExceeded`](crate::call::StopReason::DeadlineExceeded) when the
+    /// deadline passed, set before the call is dropped. A tool that hands the reconciliation to
+    /// another party (a lease that a worker answers) tells that party why it ended. The engine
+    /// always calls this method; the default calls `reconcile`.
+    async fn reconcile_within(&self, call: ToolCall, cancel: CancelToken) -> Reconciliation {
+        let _ = cancel;
+        self.reconcile(call).await
+    }
 }
 
 /// A workspace created by a tool during a call.

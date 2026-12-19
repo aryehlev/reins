@@ -13,16 +13,23 @@ export * from "./config.ts";
 export * from "./served.ts";
 export {
   DEFAULT_JOURNAL_LIMIT,
+  MAX_JOURNAL_LIMIT,
+  MIN_JOURNAL_LIMIT,
   Outcome,
   SCRIPT_CAPABILITIES,
+  SCRIPT_ERROR_REASONS,
   ScriptContext,
   ScriptController,
+  ScriptErrorReason,
   type ScriptFunction,
   type ScriptWorkspaces,
   ToolOutcome,
   Trial,
   TrialDiff,
+  actionDigest,
+  journalSize,
   script,
+  scriptErrorReason,
 } from "./script.ts";
 export { JsonNumber, type JsonObject, type JsonValue, type Tree, type TreeObject, jsonEqual, parseTree, stringify, toPlain, toTree } from "./json.ts";
 export { MAX_QUEUED_BYTES, MAX_QUEUED_EPHEMERAL, MAX_QUEUED_EVENTS, Subscription } from "./subscription.ts";

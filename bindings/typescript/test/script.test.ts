@@ -8,14 +8,18 @@ import { describe, test } from "node:test";
 import {
   DEFAULT_JOURNAL_LIMIT,
   type Decision,
+  MAX_JOURNAL_LIMIT,
+  MIN_JOURNAL_LIMIT,
   type Outcome,
   ReinsError,
   SCRIPT_CAPABILITIES,
   type ScriptContext,
+  ScriptErrorReason,
   Trial,
   TrialDiff,
   decideCall,
   script,
+  scriptErrorReason,
   stringify,
 } from "../src/index.ts";
 import { type TreeObject, argsHash, canonical, toPlain, toTree } from "../src/json.ts";
@@ -53,12 +57,15 @@ async function drive(
   throw new Error("the script did not end");
 }
 
-function internal(contains: string | RegExp) {
+/** An internal error whose message contains (or matches) contains, with that data.reason (none when undefined). */
+function internal(contains: string | RegExp, reason?: ScriptErrorReason) {
   return (error: unknown) => {
     assert.ok(error instanceof ReinsError, String(error));
     assert.equal(error.code, "internal");
     if (typeof contains === "string") assert.ok(error.message.includes(contains), error.message);
     else assert.match(error.message, contains);
+    assert.equal(scriptErrorReason(error), reason, error.message);
+    if (reason === undefined) assert.equal(error.data, undefined);
     return true;
   };
 }
@@ -69,7 +76,14 @@ describe("the script controller", () => {
     assert.deepEqual([...controller.capabilities], ["model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces"]);
     assert.deepEqual(servedCapabilities([controller]).sort(), [...SCRIPT_CAPABILITIES].sort());
     assert.equal(controller.journalLimit, DEFAULT_JOURNAL_LIMIT);
-    assert.equal(controller.withJournalLimit(10).journalLimit, 10);
+    // The bound is clamped into 1 KiB to 8 MiB (section 6.8.7).
+    assert.equal(controller.withJournalLimit(10).journalLimit, MIN_JOURNAL_LIMIT);
+    assert.equal(controller.withJournalLimit(5000).journalLimit, 5000);
+    assert.equal(controller.withJournalLimit(1 << 30).journalLimit, MAX_JOURNAL_LIMIT);
+    assert.equal(controller.withJournalLimit(Number.POSITIVE_INFINITY).journalLimit, MAX_JOURNAL_LIMIT);
+    assert.equal(MIN_JOURNAL_LIMIT, 1024);
+    assert.equal(MAX_JOURNAL_LIMIT, 8 * 1024 * 1024);
+    assert.throws(() => controller.withJournalLimit(Number.NaN), TypeError);
   });
 
   test("replays recorded outcomes and stops at the first new action", async () => {
@@ -150,15 +164,28 @@ describe("the script controller", () => {
       type: "fail",
       error: { code: "x_obj", message: "an object" },
     });
-    // An invalid workspace or an output that cannot be encoded is a failed script call: blocked.
-    const bad = toPlain(toTree(await end((ctx) => ctx.successIn("ws 2", null)))) as Record<string, any>;
-    assert.equal(bad["error"]["code"], "blocked");
-    assert.match(bad["error"]["message"], /"ws 2" is not a workspace ID/);
+    // An ending the script cannot describe (an invalid workspace, an output that cannot be
+    // encoded) fails the decision with bad_arguments, even when the script catches what it threw.
+    const refused = (outcome: (ctx: ScriptContext) => Outcome) =>
+      decide(
+        async (ctx) => {
+          try {
+            return outcome(ctx);
+          } catch {
+            return ctx.success("caught");
+          }
+        },
+        {},
+        { type: "start" },
+      );
+    await assert.rejects(refused((ctx) => ctx.successIn("ws 2", null)), internal(`"ws 2" is not a workspace ID`, "bad_arguments"));
+    await assert.rejects(refused((ctx) => ctx.success(null, { workspace: "" })), internal(`"" is not a workspace ID`, "bad_arguments"));
     const cyclic: Record<string, unknown> = {};
     cyclic["self"] = cyclic;
-    const unencodable = toPlain(toTree(await end((ctx) => ctx.success(cyclic)))) as Record<string, any>;
-    assert.equal(unencodable["error"]["code"], "blocked");
-    assert.match(unencodable["error"]["message"], /a script action failed: the output cannot be encoded: .*cyclic/);
+    await assert.rejects(refused((ctx) => ctx.success(cyclic)), internal(/^the output cannot be encoded: .*cyclic/, "bad_arguments"));
+    await assert.rejects(refused((ctx) => ctx.blocked("stuck", { n: Number.NaN })), internal("the data cannot be encoded", "bad_arguments"));
+    await assert.rejects(refused((ctx) => ctx.blocked(7 as unknown as string)), internal("the reason of blocked is a string", "bad_arguments"));
+    await assert.rejects(refused((ctx) => ctx.fail("no" as unknown as ReinsError)), internal("ctx.fail needs an error", "bad_arguments"));
   });
 
   test("custom events go with the decision that follows them", async () => {
@@ -185,7 +212,21 @@ describe("the script controller", () => {
         {},
         { type: "start" },
       ),
-      internal("the data of the custom event x_bad cannot be encoded"),
+      internal("the data of the custom event x_bad cannot be encoded", "bad_arguments"),
+    );
+    // An invalid name fails the decision at once, also while a journal is replayed.
+    const recorded = { journal: [{ type: "checkpoint", args: argsHash({ label: null }), value: {} }] };
+    await assert.rejects(
+      decide(
+        async (ctx) => {
+          ctx.emit("x é");
+          await ctx.checkpoint();
+          return ctx.success(null);
+        },
+        recorded,
+        { type: "start" },
+      ),
+      internal(`"x é" is not a valid name`, "bad_arguments"),
     );
   });
 
@@ -193,16 +234,35 @@ describe("the script controller", () => {
     const error = { code: "verification_failed", message: "no evidence named tests" };
     const decision = await decide(async (ctx) => ctx.success(null), { journal: [] }, { type: "finish", error });
     assert.deepEqual(toPlain(toTree(decision)), { state: { journal: [] }, action: { type: "fail", error } });
+    // Its null members are absent members, as for every error a journal reads.
+    const withNulls = await decide(async (ctx) => ctx.success(null), {}, { type: "finish", error: { ...error, retryable: null, data: null } });
+    assert.deepEqual(toPlain(toTree(withNulls.action)), { type: "fail", error });
+    // Its state is measured too.
+    const entry = { type: "model", name: "m", args: argsHash({}), value: "x".repeat(2000) };
+    await assert.rejects(
+      script(async (ctx) => ctx.success(null))
+        .withJournalLimit(1024)
+        .decide(decideCall(requestText("run/1", "{}", stringify({ journal: [entry] }), stringify({ type: "finish", error })))),
+      internal("more than its limit of 1024 bytes", "journal_limit"),
+    );
   });
 
   test("the journal bound", async () => {
     const big = script(async (ctx) => ctx.success(await ctx.model("coder", {}))).withJournalLimit(300);
+    assert.equal(big.journalLimit, 1024);
     const first = await big.decide(decideCall(requestText("run/0", "{}", "{}", `{"type":"start"}`)));
-    const event = stringify({ type: "model", name: "coder", value: "x".repeat(300) });
-    await assert.rejects(
-      big.decide(decideCall(requestText("run/1", "{}", stringify(first.state), event))),
-      internal(/^the script journal needs \d+ bytes, more than its limit of 300 bytes$/),
-    );
+    const event = stringify({ type: "model", name: "coder", value: "x".repeat(1100) });
+    let caught: unknown;
+    try {
+      await big.decide(decideCall(requestText("run/1", "{}", stringify(first.state), event)));
+    } catch (error) {
+      caught = error;
+    }
+    internal(/^the script journal needs \d+ bytes, more than its limit of 1024 bytes$/, "journal_limit")(caught);
+    const data = (caught as ReinsError).data!;
+    assert.equal(data["limit"], 1024);
+    assert.ok((data["size"] as number) > 1024);
+    assert.match((caught as ReinsError).message, new RegExp(`needs ${data["size"]} bytes`));
   });
 });
 
@@ -277,11 +337,13 @@ describe("trials and structured requests", () => {
     );
     assert.match(stringify(badPatch.actions.at(-1)), /a trial patch is the text of a diff/);
     // Two trials in one output need an explicit workspace.
-    const two = await decide(async (ctx) => {
-      const a = new Trial(ctx, "ws_2");
-      return ctx.success({ a: a.diff, b: new TrialDiff("ws_3") });
-    }, {}, { type: "start" });
-    assert.match(stringify(two.action), /more than one trial workspace/);
+    await assert.rejects(
+      decide(async (ctx) => {
+        const a = new Trial(ctx, "ws_2");
+        return ctx.success({ a: a.diff, b: new TrialDiff("ws_3") });
+      }, {}, { type: "start" }),
+      internal("more than one trial workspace", "bad_arguments"),
+    );
   });
 });
 
@@ -313,7 +375,7 @@ describe("scripts that misuse their context", () => {
         await sleep(5);
         return ctx.success(null);
       }, {}, start),
-      internal("the script awaited something other than its context"),
+      internal("the script awaited something other than its context", "awaited_outside"),
     );
     // A script that goes on after the decision changes nothing and is ignored.
     let late = false;
@@ -324,40 +386,74 @@ describe("scripts that misuse their context", () => {
         late = true;
         return ctx.success(null);
       }, {}, start),
-      internal("the script awaited something other than its context"),
+      internal("the script awaited something other than its context", "awaited_outside"),
     );
     await sleep(30);
     assert.equal(late, false);
   });
 
   test("arguments that cannot be encoded or are not objects", async () => {
+    // An action the script cannot describe fails the decision with bad_arguments: the script
+    // cannot catch it, and the replay stops there.
+    const cases: [(ctx: ScriptContext) => Promise<unknown>, string][] = [
+      [(ctx) => ctx.model("coder", { n: Number.NaN }), "the arguments of a model call cannot be encoded: /n: NaN is not a JSON number"],
+      [(ctx) => ctx.model("coder", 5), "the arguments of a model call must be a JSON object, not 5"],
+      [(ctx) => ctx.model("coder", "text"), `the arguments of a model call must be a JSON object, not "text"`],
+      [(ctx) => ctx.model("coder", [1]), "the arguments of a model call must be a JSON object, not [1]"],
+      [(ctx) => ctx.tool("read", true), "the arguments of a tool call must be a JSON object, not true"],
+      [(ctx) => ctx.tool("a b", {}), `"a b" is not a valid name`],
+      [(ctx) => ctx.toolIn("ws 2", "read", {}), `"ws 2" is not a workspace ID`],
+      [(ctx) => ctx.input(7 as unknown as string), "the prompt of an input action is a string"],
+      [(ctx) => ctx.input("p", [1]), `the schema of an input: invalid JSON Schema "[1]": expected a JSON object or a boolean`],
+      [(ctx) => ctx.checkpoint(7 as unknown as string), "the label of a checkpoint is a string"],
+      [(ctx) => ctx.ask("a b", "answer"), `"a b" is not a valid name`],
+    ];
+    for (const [call, message] of cases) {
+      let after = false;
+      await assert.rejects(
+        decide(async (ctx) => {
+          try {
+            await call(ctx);
+          } catch {
+            // Never reached: the refusal is not an error the script sees.
+          }
+          after = true;
+          return ctx.success(null);
+        }, {}, start),
+        (error: unknown) => {
+          assert.ok(error instanceof ReinsError && error.message === message, `${message}: ${String(error)}`);
+          assert.deepEqual(error.data, { reason: "bad_arguments" });
+          return true;
+        },
+      );
+      assert.equal(after, false, message);
+    }
+    // A schema of more than 80 characters is shown cut, as Rust shows it.
+    const long = Array.from({ length: 50 }, (_, index) => index);
+    await assert.rejects(
+      decide(async (ctx) => ctx.success(await ctx.input("p", long)), {}, start),
+      internal(`invalid JSON Schema "${JSON.stringify(long).slice(0, 80)}\u2026": expected`, "bad_arguments"),
+    );
+    // An action the script creates but never awaits is never described.
     const decision = await decide(async (ctx) => {
-      const errors: string[] = [];
-      for (const args of [{ n: Number.NaN }, 5, "text", [1], true]) {
-        try {
-          await ctx.model("coder", args);
-        } catch (error) {
-          errors.push((error as ReinsError).message);
-        }
-      }
-      try {
-        await ctx.tool("a b", {});
-      } catch (error) {
-        errors.push((error as ReinsError).message);
-      }
-      return ctx.success(errors);
+      void ctx.model("coder", 5);
+      return ctx.success(null);
     }, {}, start);
-    assert.deepEqual(toPlain(toTree(decision.action)), {
-      type: "finish",
-      output: [
-        "the arguments of a model call cannot be encoded: /n: NaN is not a JSON number",
-        "the arguments of a model call must be a JSON object, not 5",
-        `the arguments of a model call must be a JSON object, not "text"`,
-        "the arguments of a model call must be a JSON object, not [1]",
-        "the arguments of a model call must be a JSON object, not true",
-        `"a b" is not a valid name`,
-      ],
-    });
+    assert.deepEqual(toPlain(toTree(decision.action)), { type: "finish", output: null });
+  });
+
+  test("input with a schema", async () => {
+    const schema = { type: "object", properties: { ok: { type: "boolean" } } };
+    const asked = await decide(async (ctx) => ctx.success(await ctx.input("approve?", schema)), {}, start);
+    assert.deepEqual(toPlain(toTree(asked.action)), { type: "input", prompt: "approve?", schema });
+    assert.deepEqual(toPlain(toTree(asked.state)), { journal: [], pending: { type: "input", args: argsHash({ prompt: "approve?", schema }) } });
+    const plain = await decide(async (ctx) => ctx.success(await ctx.input("approve?", null)), {}, start);
+    assert.deepEqual(toPlain(toTree(plain.state)), { journal: [], pending: { type: "input", args: argsHash({ prompt: "approve?" }) } });
+    const never = await decide(async (ctx) => ctx.success(await ctx.input("approve?", false)), {}, start);
+    assert.deepEqual(toPlain(toTree(never.action)), { type: "input", prompt: "approve?", schema: false });
+    assert.deepEqual(toPlain(toTree(never.state)), { journal: [], pending: { type: "input", args: argsHash({ prompt: "approve?", schema: false }) } });
+    const answered = await decide(async (ctx) => ctx.success(await ctx.input("approve?", schema)), asked.state, { type: "input", value: { ok: true } });
+    assert.deepEqual(toPlain(toTree(answered.action)), { type: "finish", output: { ok: true } });
   });
 
   test("calls it does not await, in order, and journaled errors nobody awaits", async () => {
@@ -395,9 +491,36 @@ describe("scripts that misuse their context", () => {
 
   test("a state that is not a script's", async () => {
     const run = (state: unknown, event: unknown) => decide(async (ctx) => ctx.success(null), state, event);
-    await assert.rejects(run({ journal: "no" }, start), internal("the script state has no journal"));
-    await assert.rejects(run({}, { type: "tool", name: "t", value: 1 }), internal("a tool event without a pending script action"));
-    await assert.rejects(run({ journal: [], pending: { type: "model", name: "m", args: "x" } }, start), internal("a start event for a script that already ran"));
+    const args = argsHash({});
+    await assert.rejects(run({ journal: "no" }, start), internal("the script journal is not an array", "bad_journal"));
+    await assert.rejects(
+      run({ journal: [], z: 1, b: 2 }, start),
+      internal(`the script state has the member "b"; it holds journal and pending only`, "bad_journal"),
+    );
+    // Rust reads the state into a sorted map: it names the first stray member in code point order.
+    await assert.rejects(
+      run({ "\u{1F600}": 1, journal: [], "\u{ff21}": 2 }, start),
+      internal(`the script state has the member "\u{ff21}"; it holds journal and pending only`, "bad_journal"),
+    );
+    await assert.rejects(run({ journal: [7] }, start), internal("an entry of the script journal is not an entry", "bad_journal"));
+    await assert.rejects(
+      run({ journal: [{ type: "finish", args }] }, start),
+      internal("an entry of the script journal is not an entry", "bad_journal"),
+    );
+    await assert.rejects(
+      run({ journal: [], pending: { type: "model", name: "m", args: "x" } }, start),
+      internal("the pending action of the script is not an action", "bad_journal"),
+    );
+    await assert.rejects(run({ pending: null }, start), internal("the pending action of the script is not an action", "bad_journal"));
+    await assert.rejects(run({}, { type: "tool", name: "t", value: 1 }), internal("a tool event without a pending script action", "unexpected_event"));
+    await assert.rejects(
+      run({ journal: [], pending: { type: "model", name: "m", args } }, start),
+      internal("a start event for a script that already ran", "unexpected_event"),
+    );
+    await assert.rejects(
+      run({ journal: [], pending: { type: "model", name: "m", args } }, { type: "model", name: "n", value: 1 }),
+      internal("the outcome of model n arrived while the script waited for model m", "unexpected_event"),
+    );
     // A decide call without raw trees (made by hand) works from its plain values.
     const decision = await script(async (ctx) => ctx.success(ctx.task)).decide({
       id: "run/0",

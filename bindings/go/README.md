@@ -9,6 +9,7 @@ the standard library only. Go 1.24 or later.
 |---|---|
 | `reins` | The connection (`Connect`, `Attach`, `ConnectHTTP`), every host operation, typed messages and events, errors, served controllers, tools, models and policies, the script controller (`Script`), and the composition layer (`New`, `Config`, `Agent`). |
 | `reins/tools` | Names of the runtime's built-in tools, the sets `ReadOnly` and `Editing`, and `Combine` for built-in, host and worker tools. |
+| `reins/worker` | Workers: `Serve` answers hello, decide and invoke on the pipes of a process the runtime starts, `ServeHTTP` serves a remote worker over the HTTP endpoint ([Workers](#workers)). |
 | `reins/coding` | The built-in coding controllers: `Repair` (`coding.repair`), `Review` (`coding.review`), their options, `Require` for the verification gate, and `RepoContext` (`coding.repo`). |
 
 ## Finding the runtime
@@ -156,15 +157,58 @@ An HTTP request cannot carry the runtime's requests to the host, so `HTTPOptions
 the same handler code as on a pipe: deltas are posted as they come, a lease is renewed at half its time (at most
 every 100 ms, whatever `expires_in_ms` the runtime answers), a renewal that fails (the run was cancelled, the
 deadline passed) or has no answer by the time the lease expires (at least 1 s) cancels the handler's context,
-and the reply is posted (again, until the lease expires, when the connection drops). `Start` turns a controller of kind `host` that
+and the reply is posted again when the connection drops. A renewal, delta or reply that fails at the transport
+level (the runtime restarting) keeps the work and is tried again 50 ms later, the delay doubling up to 1 s, until
+the lease would have expired by its last renewal: the announcement lists the worker capability `durable_leases`
+(revision 1.4, `reins.CapDurableLeases`, which is never part of `Capabilities()`), so the runtime may restore the
+lease of a call of a tool that is not idempotent across its restart. Deltas stay in order: a later one waits for
+the one being sent again, and at most 64 deltas of at most 1 MiB together wait behind it; beyond either bound the
+oldest waiting deltas are dropped (a delta is progress; the dropping is logged once per outage), and the reply is
+never dropped. `Start` turns a controller of kind `host` that
 the client serves into the remote worker's and adds the worker to the configuration's `Workers` as
 `reins.RemoteWorker()` (`{"kind": "remote"}`). When the runtime restarts, the loop announces the worker again.
 There is no field for policies: a remote worker cannot provide one (section 11.6), and the runtime refuses a
 policy of kind `host` over HTTP; use a static policy whose `defer` rules the host answers with `Resolve`.
 
-Go has no worker SDK (a Go program serves handlers as a host, on a pipe or through `ConnectHTTP`), so there is
-no Go counterpart of the Python and TypeScript `serve_http`/`serveHTTP`; a Go program that only serves a remote
-worker calls `ConnectHTTP` with `Worker` and its handlers and starts no run.
+## Workers
+
+The package `github.com/aryehlev/reins/bindings/go/worker` serves the same handlers as a worker: a process the
+runtime starts from `config.workers` (`worker.Serve`, protocol sections 7 and 13), or a remote worker that leases
+its requests from the runtime's HTTP endpoint (`worker.ServeHTTP`, section 11.6). It is the Go counterpart of the
+Python `reins.worker` and the TypeScript `reins/worker`.
+
+```go
+words := reins.NewTool(reins.ToolSpec{Name: "text.words", Description: "Count words.", Idempotent: true},
+	func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
+		var args struct{ Text string `json:"text"` }
+		if err := call.Decode(&args); err != nil {
+			return reins.ToolResult{}, err
+		}
+		return reins.ToolResult{Value: map[string]any{"words": len(strings.Fields(args.Text))}}, nil
+	})
+err := worker.Serve(ctx, worker.Options{Tools: []reins.Tool{words}})
+```
+
+`Serve` answers `hello` with protocol 1, the worker's `Name` and `Version` (default `reins-go-worker` and the
+binding's version), its capabilities (default: every capability, narrowed to what served scripts handle) and
+what it provides; a hello whose range does not hold version 1 gets `unsupported_version` with `received` and
+`supported`; a malformed hello gets `invalid_message` with `data.path`; a request without a string `id` cannot be
+answered and is logged. `decide` and `invoke` run each in its own goroutine as on a host connection (deadlines
+from `deadline_ms`, `cancel`, deltas, the mapping of errors). Unless `Options.Output` is given, `Serve` moves the
+process's standard output to a private descriptor and points descriptor 1 and `os.Stdout` at standard error, so
+that a stray `fmt.Println`, C code or a child process given `os.Stdout` cannot corrupt the protocol
+(`ProtectStdout` overrides it). At the end of the input, or of `ctx`, the handlers' contexts are cancelled and
+they get `Options.Grace` (default 5 s, at most 10 min); `Serve` returns `nil`, `worker.ErrHandlersRunning` when
+one did not return in time, or the connection's fault. A worker cannot serve policies: the worker hello of
+protocol 1.4 has none (H1), so `Serve` refuses `Options.Policies`.
+
+`ServeHTTP` takes `HTTPOptions`: the endpoint (`URL`, else `$REINS_URL`), the token (`Token`, else the file
+`TokenFile` or `$REINS_TOKEN_FILE` names, at most 4096 bytes and trimmed, else `$REINS_TOKEN`), the worker's name
+(`Worker`, else `$REINS_WORKER`), `Leases` (default 16, at most 1024), `RequestTimeout`, `HTTPClient` and
+`Ready`, called once the runtime accepted the announcement. It removes `REINS_TOKEN` from the environment first,
+so that processes the handlers start do not inherit it, and never puts the token or a token file's content in an
+error. It serves until `ctx` ends or the process gets SIGINT or SIGTERM, then cancels the leases and gives the
+handlers `Grace`. The leases are durable (`durable_leases`, see [Over HTTP](#over-http)).
 
 ## Serving controllers, tools, models and policies
 
@@ -200,7 +244,10 @@ canonical `ChatRequest` (`call.Chat()`) and returns a `ChatOutput`; its delta fu
 events. Every request runs in its own goroutine, so implementations must be safe for concurrent use. The context
 of a request is cancelled by the runtime's `cancel` notification (deadline passed, run cancelled, reply no longer
 wanted) and when the connection ends; tool, model and policy contexts carry the request's `deadline_ms` (one beyond
-what a `time.Duration` holds, about 292 years, is clamped to it rather than wrapping into the past).
+what a `time.Duration` holds, about 292 years, is clamped to it rather than wrapping into the past). So does a
+controller's context when the capability `deadline` is negotiated (revision 1.4, offered by default): the decide
+request then carries `deadline_ms`, which `DecideCall.DeadlineMS` and `DecideCall.Deadline` give too, and a
+controller that is still deciding when it passes gets `deadline_exceeded` from its context.
 
 What a handler returns is mapped as follows: a `*reins.Error` is sent as it is; `context.Canceled` becomes
 `cancelled`, `context.DeadlineExceeded` `deadline_exceeded`; any other error `tool_failed` (tools),
@@ -231,8 +278,9 @@ client, err := reins.Connect(ctx, reins.Options{
 ```
 
 Capabilities are negotiated per connection, not per controller (G3 in `docs/missing-primitives.md`). A script
-declares the capabilities it handles (`CapabilityDeclarer`; `ScriptCapabilities`, the same set as the Rust script
-controller: not `signal`, `verify`, `budget` or `children`), and `Connect` with `Options.Capabilities` nil offers only what
+declares the capabilities it handles (`CapabilityDeclarer`; `ScriptCapabilities`, the set of the Rust script
+controller, not `signal`, `verify`, `budget` or `children`, plus `deadline`, whose member a script ignores but
+whose deadline ends its decide context), and `Connect` with `Options.Capabilities` nil offers only what
 every served controller that declares its capabilities handles. So a signal to a script's run fails with
 `unsupported_capability` instead of reaching a script that would drop it. A host that sets
 `Options.Capabilities` gets exactly that set; on a wider connection a Go script ignores signals and budgets, and
@@ -240,15 +288,35 @@ fails the run with the gate's error when a `finish` is rejected. An `Agent` refu
 `Config.Client`, that negotiated more than a script of its loop handles.
 
 A script runs again from the start at each decision; the outcomes of its earlier actions come from a journal in the
-controller state. The journal format is exactly that of `core/src/script.rs`: `{"journal": [...], "pending":
-{...}}`, each entry the controller event plus `"args": "sha256:<hex>"` of the RFC 8785 form of the arguments, with
-the same determinism checks, error messages and 1 MiB default bound (measured as `serde_json` writes the state).
-`script_journal_test.go` builds a small Rust program against `reins-core` and checks, step by step, that Rust and
-Go make the same decisions from journals written by either.
+controller state. The journal is the one of section 6.8 of the specification, which every implementation shares
+(the Rust reference `core/src/script.rs`, Python and TypeScript): `{"journal": [...], "pending": {...}}`, each
+entry the controller event without its `null` members plus `"args": "sha256:<hex>"` of the RFC 8785 form of what
+the script asked with. `InputWith(prompt, schema)` asks for input that satisfies a JSON Schema, and the schema is
+part of the digest. The state a decision writes is bounded by its RFC 8785 length: 1 MiB by default,
+`WithJournalLimit` clamps another bound into 1 KiB to 8 MiB (`MinJournalLimit`, `MaxJournalLimit`).
+
+A decide request the script controller cannot answer fails with `internal` and `data.reason`
+(`ScriptErrorReason(err)` reads it), so the run fails with `controller_failed`:
+
+| `data.reason` | When |
+|---|---|
+| `not_deterministic` (`ScriptNotDeterministic`), with `data.step` | A replayed action differs from journal entry `step`, or the script ended after `step` actions while the journal records more. |
+| `unexpected_event` | The event does not answer the pending action. |
+| `bad_journal` | The state is not a script's state: another member than `journal` and `pending`, an entry or a pending action without a journaled type or an `args` digest, an error or evidence that cannot be read. |
+| `bad_arguments` | The script asked for an action it cannot describe: arguments that are neither an object nor `nil`, a name that is not a name, a workspace that is not a workspace ID, an input schema that is neither an object nor a boolean, or a custom event with a bad name or data. The script does not get an error for it: its code after the call does not run. |
+| `awaited_outside` | The script ended its goroutine itself (`runtime.Goexit`) without asking for an action or returning. |
+| `journal_limit`, with `data.limit` and `data.size` | The state of the reply would be longer than the bound. |
+
+Programs branch on the code and the reason; messages are for people. `script_fixtures_test.go` plays every
+conversation of `protocol/fixtures/journal` (the reference script `journal-echo`) through a served script and
+recomputes the digests of `args-digests.json`; `script_journal_test.go` builds a small Rust program against
+`reins-core` and checks, step by step, that Rust and Go make the same decisions from journals written by either.
 
 A script must be deterministic and must reach the outside world only through its `ScriptContext`. Go cannot detect
-a script that waits on something else (a channel, a lock, the network); the decide request then waits until the
-runtime's decide deadline cancels it. A script that panics fails the decision with `internal`.
+a script that waits on something else (a channel, a lock, the network); the decide request then waits until its
+context ends, at the request's `deadline_ms` when the runtime sends one, and fails with the context's error. A
+script that panics, or returns the zero `Outcome`, fails the decision with `internal` and no `data.reason`: these
+are programming errors of Go scripts, outside the reasons of section 6.8.7.
 
 ## Composing an agent
 
@@ -311,17 +379,24 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `fake_test.go` | A fake runtime through `Attach`: a `hello` reply that chooses a version outside the offered range (refused at once), `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`; a handler error whose `Error` method panics; a `deadline_ms` of 2^53-1. |
 | `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
 | `script_journal_test.go` | Rust and Go script controllers on the same journals, and the recorded exchanges of `protocol/fixtures`. |
+| `script_fixtures_test.go` | Every conversation of `protocol/fixtures/journal` played to a served `journal-echo` script, each reply compared as a JSON value and each error by code and `data`; the digests of `args-digests.json` recomputed by asking for each action. |
+| `deadline_test.go` | A served controller's context ends at the decide request's `deadline_ms` (and the controller gets `deadline_exceeded` then), and has no deadline without it; `deadline` is offered by default and declared by scripts. |
 | `contexts_test.go`, `wirefake_test.go` | Every call with a cancelled, expired or in-flight-cancelled context sends nothing or abandons cleanly (late replies discarded, abandoned subscriptions unsubscribed), goroutines back to their baseline; `Close` during in-flight calls and racing calls, with a handler that ignores its context. |
 | `process_test.go` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls: every pending call, served handler and subscription ends promptly with the exit status; a runtime that dies after `hello`; 32 runs from many goroutines on one runtime, closed while calls wait. |
 | `subscriptions_test.go` | Subscriptions ended by the runtime, by concurrent `Close` calls (one `unsubscribe`), by an invalid notification and by the connection; ephemeral floods; a consumer that falls behind by more than the durable bounds (resubscribed, nothing lost); unknown events and members kept byte for byte; every registry code and application codes mapped to `*Error`. |
 | `handlers_test.go` | Served tools, models, policies and controllers that panic, call `runtime.Goexit`, block, ignore their deadline, are cancelled, or return bad codes, values, evidence or data; duplicate request IDs. |
-| `script_edge_test.go` | Rust and Go scripts on Unicode names, keys and values, numbers at the edges of 64 bits and doubles, deep nesting, long strings, custom events, rejected arguments, hand-written journals and the journal bound to the byte; scripts that reorder effects, change arguments, ask for fewer or more actions (the same determinism error in both); Go-only misuse (panics, foreign goroutines, blocking, values that are not JSON). |
+| `script_edge_test.go` | Rust and Go scripts on Unicode names, keys and values, numbers at the edges of 64 bits and doubles, deep nesting, long strings, custom events, rejected arguments, hand-written journals and the journal bound to the byte; scripts that reorder effects, change arguments, ask for fewer or more actions (`not_deterministic` at the same step in both), events that answer another action (`unexpected_event`), every call a script cannot describe (`bad_arguments` in both); Go-only misuse (panics, foreign goroutines, blocking, a script that ends its goroutine, values and schemas that are not JSON). |
 | `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
 | `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget` or `children`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
 | `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
 | `http_test.go` | `ConnectHTTP` against the runtime (`internal/httpruntime` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): a served script controller, tool and model with a run ID of `..`, event streams that end, `Unsubscribe` of ended subscriptions, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned and deadline-capped waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file; against `httptest` servers: answers outside the protocol as `ErrTransport`, a 400 `unsupported_version` as a protocol error with its data (a version mismatch over HTTP), path encoding and prefixes, `Close` cancelling requests in flight. |
 | `http_faults_test.go` | `ConnectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects to another host or port, never followed and never sent the token, also with an `HTTPClient` of the caller's; 401, 410 and 5xx answers, `Retry-After` honoured and bounded (one longer than `RequestTimeout` is not waited for), a token the server echoes redacted in errors; every call cancelled or timed out with no goroutine or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; requests in origin form. |
 | `headless_test.go` | The release test "run without a terminal": a copy of the test binary started in a new session (no controlling terminal), with standard input at end of file and an environment that holds only the runtime's path, runs a run whose tool call is deferred, answers the approval through the API and prints the structured result (Linux and macOS). |
+| `durable_leases_test.go` | The announcement of a client that serves over HTTP lists `durable_leases`, which is not among its capabilities; a reply whose post fails at the transport level four times, and a renewal that fails three times, are tried again with a delay doubling from 50 ms, the handler of a call that is not idempotent runs once and is not cancelled; a delta that fails twice is posted again, in order before the reply; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order and the dropping is logged once. |
+| `worker/worker_test.go` | `worker.Serve` on pipes: hello answered (twice) with protocol, name, version, capabilities and provides, defaults and a script's capabilities; `unsupported_version` with `received` and `supported`; hellos with an unknown or a missing member (`invalid_message` with `data.path`), without a string `id` (logged, the next request served); decide before and after hello, invoke, an unknown tool; `cancel`; the end of the input with a handler that returns and one that ignores its context (`ErrHandlersRunning` after `Grace`); the end of `ctx`; a line longer than 16 MiB (`invalid_message`, also when the input ends while a handler returns); policies, out-of-range grace periods and bad capability names refused. |
+| `worker/protect_unix_test.go` | The test binary as a worker whose tool prints with `fmt.Println`, starts `sh` with `os.Stdout` and writes to descriptor 1: every line of the standard output is a protocol message, the noise is on standard error (Linux, macOS and the BSDs). |
+| `worker/http_test.go` | `worker.ServeHTTP` against an `httptest` endpoint: the token from the options, the options' file (trimmed), `$REINS_TOKEN_FILE` over `$REINS_TOKEN`, `$REINS_TOKEN`, always removed from the environment; no token, endpoint or name, a token file too long, empty, a directory or missing, out-of-range leases and policies refused before anything is sent, errors that name the file and never the token; a token file of exactly 4096 bytes; `Ready` after the announcement, never for a refused one; the end of `ctx` with a handler that returns and one that does not. |
+| `worker/runtime_test.go` | The Go test workers (`worker/internal/testworkers`, built once) under the runtime: `texttool` serving a host script's `text.words` from `config.workers`; `controller` serving `go-words`, a script that uses `workspace.read`, a host tool and `texttool`; `remote` over HTTP with its endpoint, token file and name from the environment (the file over a `REINS_TOKEN` that is also set), ready, serving a run's tool call and exiting 0 on SIGTERM. |
 | `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
 | `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only, each scenario over its own transport and over HTTP (`ConnectHTTP`, or recorded as not applicable there with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
 | `internal/jsonx` | RFC 8785, `serde_json` number text and Rust `Debug` escaping; `args_hash` of every hashed fixture of `protocol/fixtures`. |
@@ -331,4 +406,5 @@ they drift, and `go generate ./internal/schema` copies them again.
 What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), sections "Step 5: the Go binding", "Step 6"
 (which records G5 as resolved and the binding defects fixed in step 6) and "Step 7" (G6 resolved; over HTTP, H1:
-no host-served policies, H2: a remote worker announces again after a runtime restart; H5: no worker SDK).
+no host-served policies). Step 8 closed H5 (the package `worker`), H2 for this binding (`durable_leases`), G4
+(controller deadlines) and G8 (the script journal of section 6.8).

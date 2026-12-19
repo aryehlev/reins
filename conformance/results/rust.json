@@ -41,6 +41,30 @@
       "transport": "pipes"
     },
     {
+      "digest": "99044790ff88c6e962af6eddbc8112219bd26c752e610adf7b79962b1f7f33d3",
+      "name": "controller-decide-deadline",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "99044790ff88c6e962af6eddbc8112219bd26c752e610adf7b79962b1f7f33d3",
+      "name": "controller-decide-deadline",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "name": "controller-decide-no-deadline",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "73b729959bbd48bbf658e4f0fa3e7d3050050e38d709b394ef2a9a820af64b84",
+      "name": "controller-decide-no-deadline",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "f22c8f75b8dae834cf594e63ef35f4673ac4af99d6fb545d83cf8094e560e568",
       "name": "host-controller-capabilities",
       "outcome": "passed",
@@ -87,6 +111,19 @@
       "detail": "Principals and bearer tokens exist only over HTTP: a pipe's host is whoever started the runtime.",
       "digest": "db3ed9b669bbb286aecaae3e75979614fb359caf7f4877450253b4a7542e3b02",
       "name": "http-auth",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "digest": "dadc301aaa04930ac16d938a24b65ea481adb969e6d6dd7bb193ad09b37f5221",
+      "name": "http-start-denied-settings",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Principals and their settings exist only over HTTP: a pipe's host may start whatever the runtime's command line allows.",
+      "digest": "dadc301aaa04930ac16d938a24b65ea481adb969e6d6dd7bb193ad09b37f5221",
+      "name": "http-start-denied-settings",
       "outcome": "not_applicable",
       "transport": "pipes"
     },
@@ -219,6 +256,18 @@
       "transport": "pipes"
     },
     {
+      "digest": "b9d8b3f3727300d1840461d8049082928e8ab3c8d2f3372148363eafd0b8d57b",
+      "name": "payloads-nesting",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "b9d8b3f3727300d1840461d8049082928e8ab3c8d2f3372148363eafd0b8d57b",
+      "name": "payloads-nesting",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "60d54f54cd203498afa94a1e65fbf4201841cc8f4188824ae0df2fc67e052d75",
       "name": "payloads-unicode",
       "outcome": "passed",
@@ -600,28 +649,72 @@
       "transport": "pipes"
     },
     {
-      "digest": "90b764f2e363f2e4b21a0868589c1b4d462a9b63b607fc21bde3abf09f86d275",
-      "name": "workers-remote-tools",
+      "detail": "process workers named in config.workers are exercised over pipes; workers-remote-go covers the HTTP worker",
+      "digest": "d492dc4bfc6e1ca64a474e089be6db3b36090a382400721a452244466fb8f638",
+      "name": "workers-go-workers",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "detail": "{gobin}: go build of the Go test workers failed (exit status: 1): pattern ./worker/internal/testworkers/...: lstat ./worker/internal/testworkers/: no such file or directory",
+      "digest": "d492dc4bfc6e1ca64a474e089be6db3b36090a382400721a452244466fb8f638",
+      "name": "workers-go-workers",
+      "outcome": "failed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
+      "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
+      "digest": "1ddd098f425122f34bbe77ee58f9380277f34638712ead8379f408351b8a2af6",
+      "name": "workers-remote-durable-lease",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "detail": "{gobin}: go build of the Go test workers failed (exit status: 1): pattern ./worker/internal/testworkers/...: lstat ./worker/internal/testworkers/: no such file or directory",
+      "digest": "8292a739d4d44a2a514d793aac37776d476e3c8ac949b982a256a7b246101fae",
+      "name": "workers-remote-go",
+      "outcome": "failed",
+      "transport": "http"
+    },
+    {
+      "detail": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-go-workers).",
+      "digest": "8292a739d4d44a2a514d793aac37776d476e3c8ac949b982a256a7b246101fae",
+      "name": "workers-remote-go",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
+      "digest": "351a232adf1a4cae61eef8dfc5ff2a396274d6be4d9b9eaa19c0bc2dbfe047f8",
+      "name": "workers-remote-tools",
+      "outcome": "failed",
+      "transport": "http"
+    },
+    {
       "detail": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-tool-workers).",
-      "digest": "90b764f2e363f2e4b21a0868589c1b4d462a9b63b607fc21bde3abf09f86d275",
+      "digest": "351a232adf1a4cae61eef8dfc5ff2a396274d6be4d9b9eaa19c0bc2dbfe047f8",
       "name": "workers-remote-tools",
       "outcome": "not_applicable",
       "transport": "pipes"
     },
     {
-      "digest": "360e47b7074e6409932a62068b5fab5700eda5cf0112d76241bb78d27ba62bed",
+      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
+      "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
-      "outcome": "passed",
+      "outcome": "failed",
       "transport": "http"
     },
     {
-      "digest": "360e47b7074e6409932a62068b5fab5700eda5cf0112d76241bb78d27ba62bed",
+      "detail": "step 5 (start): failed: {\"code\":\"validation_failed\",\"data\":{\"reason\":\"unknown tool text.crash\",\"stage\":\"config\"},\"message\":\"config validation failed: unknown tool text.crash\"}",
+      "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
-      "outcome": "passed",
+      "outcome": "failed",
       "transport": "pipes"
     }
   ],

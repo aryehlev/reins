@@ -371,26 +371,57 @@ impl Inner {
         Ok(decision)
     }
 
-    /// An accepted `finish` whose result would not fit in one message (section 8.10, revision
-    /// 1.4): the failure the run ends with instead. The result is what the reducer would record,
-    /// so the check runs after the verification gate (a rejected `finish` ends nothing) and is
-    /// decided from the record and the facts alone, as a recovery decides it again.
-    fn result_too_large(
-        &self,
-        cell: &Cell,
-        decision: &Decision,
-        facts: &reducer::Facts,
-    ) -> Option<ErrorObject> {
-        let input = Input::Decided {
-            decision: decision.clone(),
-            facts: Some(facts.clone()),
+    /// The failure the run ends with instead of `input` when the result `input` would give the
+    /// run does not fit in one message (section 8.10, revision 1.4); `None` when it fits. The
+    /// inputs measured are those whose result holds what a controller gave: an accepted `finish`
+    /// (its output; measured after the verification gate, since a rejected `finish` ends
+    /// nothing), a `fail` action and a controller's failure (their error). The result is what
+    /// the reducer would record, so the check is decided from the record and the facts alone,
+    /// as a recovery decides it again.
+    fn too_large(&self, cell: &Cell, input: &Input) -> Option<(ErrorObject, reducer::Facts)> {
+        let (final_type, error, facts) = match input {
+            Input::Decided {
+                decision,
+                facts: Some(facts),
+            } => match &decision.action {
+                Action::Finish { .. } => ("run.completed", None, facts),
+                Action::Fail { error } => ("run.failed", Some(error), facts),
+                _ => return None,
+            },
+            Input::DecideFailed { cause, facts } => ("run.failed", Some(cause), facts),
+            _ => return None,
         };
-        let reduced = reducer::reduce(&cell.record, input, self.clock.now_ms()).ok()?;
-        let completed = reduced
+        let reduced = reducer::reduce(&cell.record, input.clone(), self.clock.now_ms()).ok()?;
+        let event = reduced
             .events
             .iter()
-            .find(|event| event["type"] == "run.completed")?;
-        super::bounds::result_too_large(&self.results, completed)
+            .find(|event| event["type"] == final_type)?;
+        let result = reduced
+            .record
+            .result
+            .as_ref()
+            .map(|result| (result, &reduced.record.usage));
+        let size = super::bounds::final_size(event, result);
+        let error = match error {
+            None => super::bounds::result_too_large(&self.results, size),
+            Some(error) => super::bounds::failure_too_large(&self.results, size, error),
+        }?;
+        Some((error, facts.clone()))
+    }
+
+    /// Commit `input`, which ends the run with what a controller gave, or the failure of
+    /// [`too_large`](Self::too_large) instead when its result would not fit in one message.
+    async fn commit_bounded(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        cell: &mut Cell,
+        input: Input,
+    ) -> Flow {
+        let input = match self.too_large(cell, &input) {
+            Some((error, facts)) => Input::Failed { error, facts },
+            None => input,
+        };
+        self.commit(active, cell, input).await
     }
 
     async fn decide(
@@ -481,21 +512,13 @@ impl Inner {
                         Action::Fail { .. } => Some(self.facts(active, &cell.record, None).await),
                         _ => None,
                     };
-                    if let (Action::Finish { .. }, Some(facts)) = (&decision.action, &facts) {
-                        if let Some(error) = self.result_too_large(&cell, &decision, facts) {
-                            let facts = facts.clone();
-                            return self
-                                .commit(active, &mut cell, Input::Failed { error, facts })
-                                .await;
-                        }
-                    }
-                    self.commit(active, &mut cell, Input::Decided { decision, facts })
-                        .await
+                    let input = Input::Decided { decision, facts };
+                    self.commit_bounded(active, &mut cell, input).await
                 }
                 Err(cause) => {
                     let facts = self.facts(active, &cell.record, None).await;
-                    self.commit(active, &mut cell, Input::DecideFailed { cause, facts })
-                        .await
+                    let input = Input::DecideFailed { cause, facts };
+                    self.commit_bounded(active, &mut cell, input).await
                 }
             },
         }
@@ -513,6 +536,15 @@ impl Inner {
         let inner = Arc::downgrade(self);
         let (run, call, name) = (run.clone(), call.clone(), name.clone());
         DeltaSink::new(move |delta| {
+            // A delta is a free-form value (section 2.5): one that nests deeper than the floor of
+            // section 12, rule 8 would make its event deeper than a message may be. Deltas are
+            // progress for the host only, and the runtime may drop them (section 7.4, as it drops
+            // a delta that is not a valid ChatDelta): this one is dropped.
+            if reins_protocol::depth::too_deep(&delta, reins_protocol::depth::MAX_VALUE_DEPTH)
+                .is_some()
+            {
+                return;
+            }
             let Some(inner) = inner.upgrade() else { return };
             let hub = inner.hub(&run);
             let seq = (*hub.watch().borrow()).max(1);
@@ -1556,13 +1588,17 @@ impl Inner {
             forks: None,
         };
         let tool = registered.tool.clone();
-        let reconciling = isolated(async move { tool.reconcile(call).await }, |_| {
-            Reconciliation::Unknown
-        });
-        let outcome = match self
-            .race(reconciling, deadline.at_ms, &active.cancel.child())
-            .await
-        {
+        // The reconciliation's own token: it says why the engine stopped waiting (section 7.5).
+        let token = active.cancel.child();
+        let reconciling = {
+            let stop = token.clone();
+            stoppable(
+                async move { tool.reconcile_within(call, stop).await },
+                token.clone(),
+                |_| Reconciliation::Unknown,
+            )
+        };
+        let outcome = match self.race(reconciling, deadline.at_ms, &token).await {
             Raced::Done(outcome) => outcome,
             Raced::Deadline => Reconciliation::Unknown,
             Raced::Cancelled => return Flow::Continue,

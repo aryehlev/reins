@@ -6,7 +6,6 @@ mod support;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use reins_core::store::{MemoryStore, Store};
 use reins_runtime::{serve_until, RuntimeOptions, Settings};
@@ -51,7 +50,7 @@ async fn exits(pid: u64) {
         if !Path::new(&format!("/proc/{pid}")).exists() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     panic!("the worker process {pid} is still running");
 }
@@ -73,6 +72,7 @@ async fn worker_pid(host: &Host, run: &str) -> (u64, Value) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -164,6 +164,7 @@ fn line_of(message: &Value) -> Vec<u8> {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn serve_until_stops_when_asked_and_writes_what_is_queued() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");

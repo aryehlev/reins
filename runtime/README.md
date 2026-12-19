@@ -153,6 +153,10 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). |
 | `lease_ms` | integer > 0 | the engine's (60000) | The ownership lease of active runs. A process that crashes keeps its runs leased for at most this long. |
 | `log` | bool | `false` | Diagnostics and the workers' standard error on standard error. |
+| `results.result_bytes` | integer, 1048576 to 16711680 | `16711680` (16 MiB less 64 KiB) | The largest result of a run (`RunResult` as `result` returns it), which is also the largest page of `events`. A `finish` whose result would be larger fails the run with `controller_failed`, `data.reason` `result_too_large` (`data.limit`, `data.size`, `data.bound` `results.result_bytes`); the default keeps every `result` reply and `run.completed` event within the 16 MiB line limit on both transports. |
+| `results.evidence_item_bytes` | integer, 1024 to 1048576 | `262144` | The largest evidence item a tool may return; a larger one fails the call with `validation_failed`, `data.reason` `evidence_limit`. |
+| `results.revision_evidence_bytes` | integer, 65536 to 8388608 | `4194304` | The most evidence one revision of a workspace may collect. |
+| `results.diff_files_bytes` | integer, 0 to 1048576 | `262144` | The longest list of files a diff reference carries; a longer one is left out and the host reads the files from the diff artifact. |
 | `tools.checks` | object | detection from marker files | Options of the built-in `check` tool, as `reins_tools::CheckTool::from_options` reads them: `detect` (`"base"`, `"current"`, `"off"` or a bool), `profiles` (explicit check profiles), `isolation` (`"process"`, `"sandbox"`, `"none"`), `timeout_ms`. |
 | `tools.exec` | array of `{"argv": [...], "extra_args": bool}` | `[]` | The argument vectors `exec.run` may run (an `ExecRule` each: a call must start with `argv`; further arguments only with `extra_args`). Empty: there is no `exec.run` tool. |
 | `models.allow_endpoints` | array of URLs or `{"url": URL, "key_env": [NAME, ...]}` | `[]` | The `base_url` values run configurations may set for `anthropic` and `openai`, each with the credential variables that may be sent to it (none for a bare URL; below). Each URL must be an `http` or `https` URL with a host and without credentials; trailing slashes are ignored. |
@@ -161,7 +165,7 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `workers.hello_ms` | integer > 0 | `10000` | How long a worker has to answer `hello`. |
 | `workers.max_restarts` | integer ≥ 0 | `3` | How often a worker that exited is started again, per run and worker. |
 | `workers.stop_ms` | integer > 0 | `2000` | How long a worker has to exit after its standard input was closed before it is killed. |
-| `workers.allow_env_from` | array of variable names | `[]` | The variables of the runtime's environment that a worker's `{"from": NAME}` may copy. Any other `{"from"}` fails `start` with `denied`, `data.path` `/config/workers/<worker>/env/<KEY>`, `data.reason` `env_not_allowed`, whether the variable is set or not; a listed variable that is not set is `validation_failed` (section 9). |
+| `workers.allow_env_from` | array of variable names | `[]` | The variables of the runtime's environment that a worker's `{"from": NAME}` may copy. Any other `{"from"}` fails `start` with `denied`, `data.source` `settings`, `data.path` `/config/workers/<worker>/env/<KEY>`, `data.reason` `env_not_allowed`, whether the variable is set or not; a listed variable that is not set is `validation_failed` (section 9). |
 | `mcp.servers` | object: server name → server (below) | `{}` | The MCP servers whose tools runs may use, as `mcp.<server>.<tool>` ([MCP servers](#mcp-servers)). A name is 1 to 64 of `A-Z a-z 0-9 _ -`, not starting with `-`. |
 | `mcp.servers.<name>.command` | non-empty array of strings | (required) | The argument vector, never run through a shell. The first item is looked up on the runtime's `PATH` unless it holds a path separator; a program that is not found fails the setup (exit status 1, `mcp.servers.<name>.command.0`). |
 | `mcp.servers.<name>.env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the environment baseline of section 9. `{"from": NAME}` copies a variable of the runtime's environment; these settings are the operator's, so no allowlist applies, but the variable must be set (else the setup fails, `mcp.servers.<name>.env.<KEY>`). |
@@ -182,7 +186,7 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `http.principals.<p>.host` | bool | `false` | May call the host operations. |
 | `http.principals.<p>.workers` | array of worker names | `[]` | The worker names it may announce and serve. |
 | `http.principals.<p>.act_for_others` | bool | `false` | May `resolve` naming another `identity` (logged with the principal's name). |
-| `http.principals.<p>.process_workers` | bool | `false` | May `start` runs whose `config.workers` start processes; otherwise such a `start` fails with `denied`, `data.reason` `process_workers_not_allowed`. |
+| `http.principals.<p>.process_workers` | bool | `false` | May `start` runs whose `config.workers` start processes; otherwise such a `start` fails with `denied`, `data.source` `settings`, `data.reason` `process_workers_not_allowed` and `data.path` `/config/workers/<worker>`. |
 | `http.cors.origins` | non-empty array of origins | absent | Send CORS headers to these origins (exactly, such as `https://console.example`) and answer their preflights. Absent: no CORS headers at all, and `OPTIONS` is `unsupported_op`. |
 | `http.max_wait_ms` | integer ≥ 30000 | `60000` | The cap on `wait_ms` of `events`, `result` and `lease`. |
 | `http.lease_ms` | integer > 0 | `30000` | `expires_in_ms` of every lease. The protocol asks for at least 10000; smaller values are for tests. |
@@ -197,7 +201,9 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `http.limits.header_read_ms`, `body_read_ms` | integers > 0 | `30000`, `30000` | Time to read a request's head (also the longest an idle keep-alive connection stays open) and its body; then the connection is closed. |
 | `http.limits.write_stall_ms` | integer > 0 | `10000` | How long a write to a client may wait for the client to take bytes (a client that reads none of its answers, or stopped reading an event stream); then the connection is closed. |
 
-Settings configure the process. A run configuration arrives with each `start` and cannot change them.
+Settings configure the process. A run configuration arrives with each `start` and cannot change them. A value
+outside its bounds stops the runtime before it serves, naming the setting (`results.result_bytes must be
+between 1048576 and 16711680 (bytes), not 5`).
 
 **Replay files** (`models.replay`). One recorded model call per line of JSON Lines, the format of
 `reins_models::RecordingProvider` ([reins-models README](../adapters/models/README.md#recording-and-replay)):
@@ -229,11 +235,17 @@ so a test can write the file by hand; a call beyond the last line, like a call w
   and the connection stays open; only an unpaired escape in the `id` itself is a connection fault. A message nests
   up to 128 levels of arrays and objects, itself included (section 12, rule 8); a deeper one is treated the same
   way, with `data.path` at the first array or object nested too deeply, and is a connection fault only when its
-  `id` cannot be read.
+  `id` cannot be read. A free-form value of a request (a task's input, a signal's input, a resolution's value)
+  nests up to 100 levels, itself included; a deeper one fails its request with `invalid_message`, `data.reason`
+  `too_deep`, `data.limit` 100 and `data.path` at the first array or object too deep. Values from controllers,
+  tools and models are checked where they enter the engine (section 12, revision 1.4).
 * **Results fit in a message.** The `result` of a run and its final event carry the output inline, so a
-  controller's `finish` with an output larger than 15 MiB as JSON (1 MiB short of a line, room for the run's ID,
-  diffs, evidence and usage) fails the run at the decision with `controller_failed`, `data.cause` `internal`,
-  whatever serves the controller; otherwise the run would complete with a result no transport could return.
+  controller's `finish` whose result (the output with the run's diffs, evidence and usage, as `result` returns it)
+  would be larger than `results.result_bytes` (16 MiB less 64 KiB by default) fails the run at the decision with
+  `controller_failed`, `data.reason` `result_too_large`, `data.limit`, `data.size`, `data.bound`
+  `results.result_bytes` and `data.cause` `internal`, whatever serves the controller; otherwise the run would
+  complete with a result no transport could return. The engine checks this itself (revision 1.4), so it holds on
+  the pipe and over HTTP alike.
 * **`hello` first, once.** Any other request before it fails with `conflict`, `data.reason` `hello_required`; a
   second `hello` with `conflict`, `data.reason` `hello_repeated`. The version is the highest both sides speak (else
   `unsupported_version` with `data.supported`). The runtime offers every capability of version 1 except
@@ -276,12 +288,16 @@ host replies.
   whose `v` is wrong, an action of an unknown type or one that needs a capability the connection did not negotiate
   (`unsupported_action`), a member that needs one (`unsupported_capability`), and a reply that fails the schema
   (`invalid_message`) fail the run with `controller_failed` and the reason in `data.cause`; so does the absence of
-  a reply within `config.deadlines.decide_ms` (`deadline_exceeded`).
+  a reply within `config.deadlines.decide_ms` (`deadline_exceeded`). When the connection negotiated `deadline`
+  (revision 1.4), every `decide` carries `deadline_ms`: how long the runtime will wait for the reply,
+  `decide_ms` or less when the run's `budget.max_elapsed_ms` has less left; without it, no `deadline_ms`.
 * **Tools, models and policies** (`provides.tools`, `.models`, `.policies`): `invoke` with `tool:<name>`,
   `model:<name>` (with `options` `{"role", "model"?, "options"?}` from the binding) or `policy:<name>` (with a
   `PolicyQuery` as `args` and no `effect`). Stream items (`delta`) become `tool.progress` and `model.delta`
-  events. Deadlines are `tool_ms`, `model_ms`, and for policy queries `decide_ms`. A failing policy query, or a
-  reply that is not a policy decision, denies.
+  events. Deadlines are `tool_ms`, `model_ms`, and for policy queries the time the engine waits for the policy:
+  `decide_ms`, or less when the run's `budget.max_elapsed_ms` has less left. A policy query the engine stops
+  waiting for (its deadline passed, the run was cancelled) is sent `cancel` (revision 1.4). A failing policy
+  query, or a reply that is not a policy decision, denies.
 * **Ids.** `decide`: `<run>/<revision>`. `invoke`: `<run>/<call>`, where `<call>` is the engine's call ID
   (`call_<n>`, the `call` of events and evidence); policy queries: `<effect>/policy`. An id is never reused on one
   connection for a different request: should one come up twice (a run recovered on the same connection), the
@@ -318,11 +334,13 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   connection. Stream items become `tool.progress` and `model.delta`.
 * **Restarts.** A worker that exits is started again on the next request, at most `workers.max_restarts` times
   per run, with a new handshake. A request in flight when it exited is sent again when that is safe — `decide`,
-  model calls, and tools declared idempotent. A `decide` is sent as it was, with the same `id` (section 6.5); an
+  model calls, and tools declared idempotent. A `decide` is sent again with the same `id` (section 6.5) and, when
+  the worker negotiated `deadline`, with `deadline_ms` what is left of the engine's wait; an
   `invoke` sent again is a new attempt of the same `effect`, with an `id` of its own (the first one with `~<n>`)
   and, as `deadline_ms`, what is left of the first attempt's deadline (section 7.3). A call of a tool that is not
-  idempotent ends
-  with `unknown_outcome` (section 10.3), which the controller receives as it is. Errors a worker's tool replies
+  idempotent is reconciled at once (section 10.3, revision 1.4): `effect.reconciled` with outcome `unknown`, then
+  `tool.failed` with `unknown_outcome` (`data.effect`, and `data.cause` the worker's exit), which the controller
+  receives as it is. Errors a worker's tool replies
   with are restricted as section 4.4 says (a reserved code becomes `tool_failed` with the original in
   `data.cause`); `unknown_outcome` from the runtime itself is not (`Tool::restricts_errors`). Without a restart
   left, requests fail with `internal`.
@@ -422,10 +440,12 @@ endpoint-changing option of both adapters) is therefore refused unless `models.a
 
 ```json
 {"code": "denied", "message": "the run configuration sets a model endpoint this runtime does not allow; ...",
- "data": {"path": "/models/coder/options/base_url", "reason": "endpoint_not_allowed"}}
+ "data": {"source": "settings", "path": "/models/coder/options/base_url", "reason": "endpoint_not_allowed"}}
 ```
 
-`start` fails and no run is created. The URL is not repeated in the error. The default endpoint (Anthropic's, or
+`start` fails and no run is created. The URL is not repeated in the error. Every refusal of a run configuration
+by these settings has `data.source` `settings` (protocol section 4.3, revision 1.4), so that a host can tell it
+from a policy's denial. The default endpoint (Anthropic's, or
 `ANTHROPIC_BASE_URL` in the runtime's own environment) is chosen by whoever starts the runtime and is always
 allowed; `openai` has no default endpoint, so every `openai` binding needs a listed `base_url`. Providers the host
 or a worker serves are not checked: they use their own credentials, not the runtime's. The code is `denied`
@@ -481,8 +501,8 @@ that could serve it what the pipe host provides.
   exactly the pipe's, with two additions of section 11: `start` refuses a host controller or a host policy
   (`validation_failed` at `/config/controller/kind` or `/config/policy/kind`: there is no host connection to serve
   them) and, unless the principal has `process_workers`, process workers (`denied`). No body is larger than
-  16 MiB (section 11.7): an answer that would be (an event that alone does, a `result` whose diffs and evidence
-  fill what a bounded output leaves) is `internal`, "the reply cannot be written", as on the pipe. A body nested
+  16 MiB (section 11.7): an answer that would be is `internal`, "the reply cannot be written", as on the pipe;
+  with `results.result_bytes` no `result` or `events` page is. A body nested
   deeper than 128 levels is `invalid_message` at step 7 with `data.path`, as on the pipe, not `not_json`.
 * **Authentication.** `Authorization: Bearer <token>`, the scheme in any case, exactly one space, one header.
   Configured tokens are kept as SHA-256 digests; a presented token is hashed and compared with every digest in
@@ -553,7 +573,8 @@ its environment: it holds only what the requests carry.
 
 * **Announce.** `POST /v1/workers/{worker}/hello` with a `WorkerAnnouncement` makes the announcement in effect for
   the name until the next one or the end of the process. The answer is the runtime's version and the capabilities
-  it supports for workers; the set a run of the worker uses is the base set plus what both name. A name listed
+  it supports for workers, `deadline` and the worker capability `durable_leases` among them; the set a run of the
+  worker uses is the base set plus what both name. A name listed
   twice in one list of `provides` is `invalid_message` at the second one.
 * **Start.** A remote entry needs the host capability `remote_workers`: always there over HTTP, negotiated on the
   pipe only when this process serves HTTP too (otherwise `start` fails with `unsupported_capability`). At `start`
@@ -567,9 +588,12 @@ its environment: it holds only what the requests carry.
   takes a query parameter (any one is `invalid_message` at `/<name>`). A request the announcement in effect cannot
   serve (a tool it no longer provides, a capability the run uses that it did not announce) fails its call with
   `unsupported_capability` instead of being leased. The `Lease` holds the complete `decide` or `invoke` message,
-  an `invoke`'s `deadline_ms` being what is left of it; a request whose `Lease` would be larger than 16 MiB fails
+  its `deadline_ms` (an `invoke`'s always, a `decide`'s when the run negotiated `deadline`) being what is left of
+  it when the lease is granted; a request whose `Lease` would be larger than 16 MiB fails
   with `internal` when it is made and is never queued, as a request too large for a line fails on a pipe. Before the `Lease` of a call to a tool that is not
-  idempotent is sent, a mark is stored with the run, so that the call's fate is known after a crash. Lease IDs
+  idempotent is sent, a mark is stored with the run at `x-lease/<call>`, so that the call's fate is known after a
+  crash: `{"worker", "principal", "lease_sha256", "durable"}`, the SHA-256 of the lease ID (never the ID itself) and
+  whether the announcement listed `durable_leases`. Lease IDs
   are `lease_` and 36 hex digits of the operating system's random numbers. A decide's `id` is `<run>/<revision>`;
   an invoke's `id` is the bare call ID (`call_<n>`, the `call` of the run's events), as on a worker pipe. Call
   IDs are unique within a run only, so two runs' leases can carry the same `id`: the lease, not the `id`,
@@ -591,13 +615,32 @@ its environment: it holds only what the requests carry.
   idempotent fails with `unknown_outcome`. A reply after that is late and changes nothing.
 * **Cancellation and deadlines.** A cancelled run's queued requests leave their queue and its leased ones are
   closed; the worker learns it from the answer to its next `renew`, `delta` or `reply` (`cancelled`, or
-  `deadline_exceeded` when the request's deadline passed). Which of the two a closed lease reports is decided by
-  the time: a request closed within 250 ms of its deadline is reported as `deadline_exceeded`.
-* **Restarts.** Announcements, queues and leases live in the process. After a restart every earlier lease is
-  `unknown`, and `lease` answers `conflict`, `data.reason` `hello_required`, until the worker announces again.
-  Recovered runs follow section 10.3: a decide is queued again with its `id`; a model call or a call of an
-  idempotent tool runs again with a new call ID; a call of a tool that is not idempotent whose `Lease` was sent
-  (its mark is stored) reconciles as `unknown`, one that was only queued is queued again.
+  `deadline_exceeded` when the request's deadline passed). Which of the two a closed lease reports is why the
+  engine stopped waiting: its deadline (`deadline_exceeded`) or anything else, a cancellation or the end of the
+  run (`cancelled`).
+* **Restarts.** Announcements and queues live in the process; `lease` answers `conflict`, `data.reason`
+  `hello_required`, until the worker announces again. Recovered runs follow section 10.3: a decide is queued again
+  with its `id`; a model call or a call of an idempotent tool runs again with a new call ID; a call of a tool that
+  is not idempotent whose `Lease` was sent (its mark is stored) reconciles as `unknown`, one that was only queued
+  is queued again. Every earlier lease is `unknown` (410), except durable ones.
+* **Durable leases** (revision 1.4). When the announcement under which a call of a tool that is not idempotent
+  was leased listed `durable_leases`, the runtime restores the lease when it starts again on the same store,
+  before its endpoint serves: for each run that is not final and is executing that call. `renew`, `delta` and
+  `reply` with the old lease ID are then answered as before, for the same worker name and principal only (anyone
+  else gets 410 `unknown`): `renew` answers `{"expires_in_ms": ...}`, `http.lease_ms` or less, a `delta` is
+  examined and dropped, a `reply` is examined and kept. The lease expires `http.lease_ms` after the restart unless
+  renewed, and renewals never keep it past the run's tool deadline (`deadlines.tool_ms`) and one `http.lease_ms`
+  after the restart. A step on the lease of a run that ended (cancelled after the restart, say) answers 409
+  `cancelled`, as before a restart, and gives its place back. When the run is recovered (`--recover`, `resume` or
+  any host operation that recovers it), its reconciliation waits for the lease, within the run's tool deadline: a
+  reply with a value is `effect.reconciled` with outcome `applied` and `tool.completed` with that value; an error
+  reply, a reply that fails its checks, and expiry are `unknown`, then `tool.failed` with `unknown_outcome`. When
+  the reconciliation stops waiting, the lease closes with its reason: 504 `deadline_exceeded` (with
+  `data.deadline_ms`) at the deadline, 409 `cancelled` otherwise. A reply that arrives before the run is recovered
+  is kept for it as long as the run is not final; an ended lease nothing waits for is forgotten `http.lease_ms`
+  after the time it would have expired (then 410 `unknown`). A lease is restored only while fewer than
+  `http.limits.leases_total` are held; one beyond that reconciles as `unknown`. A mark written before revision 1.4
+  (without `durable`) also reconciles as `unknown`.
 * **Mixing.** One run may use process workers and remote workers together; in mixed mode the pipe host can start
   such runs too (`tests/remote_workers.rs` runs a remote controller with a tool of a Python process worker). An
   HTTP principal's runs never reach what the pipe host serves (`tests/mixed_mode.rs`).
@@ -645,28 +688,29 @@ writes to a host, and every message the test worker receives, is validated again
 | File | What it covers |
 |---|---|
 | `tests/host.rs` | `hello` (versions, capabilities, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
-| `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, host tools, models (`model.delta`) and policies, error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
-| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping. |
+| `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
+| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping. |
 | `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the worker launcher, refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable). |
 | `tests/mcp_adversarial.rs` | MCP servers against hostile settings and servers (also `hostile_server.py`): a tool whose effects the settings do not declare is denied with every grant and no policy, with rules for some effect classes, with every class allowed but one, with a rule for another tool, with a path rule, without a workspace, one grant short, when the run does not name it, and when the host is asked and says no; it runs only under a rule naming it (the server's records prove nothing else reached it); two servers with the same tool names and dotted names stay apart; the binary (through its launcher) gives a server the environment baseline and its `env` only, not the runtime's other variables; servers that crash in a call and then while starting again; a refused `start`, a cancelled and a failed run stop the servers they started; a runtime that stops with a call in flight, or while a server is starting, stops promptly and leaves no process behind. |
 | `tests/final_reads.rs` | `events` on a completed, failed or cancelled run returns at once whatever its `wait_ms`, at, beyond and before the last event; a run that is not final still waits. |
-| `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, or loses an event of the log; the same scenarios pass through the unchanged relay); `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
+| `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, or loses an event of the log; the same scenarios pass through the unchanged relay); unit tests of the runner (a `hold` reply waits for its `release` or a cancellation; a lease step that fails with a transport failure is sent again after a growing pause; `{gobin}` builds every Go main package into one directory); `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
 | `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`. |
 | `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
 | `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers. |
 | `tests/allowlist.rs` | The model endpoint allowlist. |
-| `tests/adversarial_host.rs` | A host that does not read (reading pauses, bounded backlog), pipelined `artifact` and `events` (16 at a time, a long `wait_ms` takes no place), duplicate ids in flight, the bounds on requests and subscriptions, idempotent `unsubscribe`, many interleaved requests on a multi-threaded runtime, end of input inside a request, lines of exactly 16 MiB (LF and CRLF) and longer, input without a line feed, a table of lines that are not messages, strings with an unpaired surrogate escape (the request fails, the connection stays; one in the `id` is a fault), messages nested 127 and 128 levels (accepted) and 129, 130 and 100 000 (the request fails at the first value too deep, the connection stays; without an `id` it is a fault), a `finish` at the output bound (completes) and above it (fails at the decision, the result readable), and every error of section 8 where the specification puts it. |
+| `tests/adversarial_host.rs` | A host that does not read (reading pauses, bounded backlog), pipelined `artifact` and `events` (16 at a time, a long `wait_ms` takes no place), duplicate ids in flight, the bounds on requests and subscriptions, idempotent `unsubscribe`, many interleaved requests on a multi-threaded runtime, end of input inside a request, lines of exactly 16 MiB (LF and CRLF) and longer, input without a line feed, a table of lines that are not messages, strings with an unpaired surrogate escape (the request fails, the connection stays; one in the `id` is a fault), a task input nested 100 levels (accepted) and 101 and 125 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100, at the value: the floor of free-form values), messages deeper than 128 levels, up to 100 000 (the request fails at the first value too deep, the connection stays; without an `id` it is a fault), a result always fits the line limit on both transports (a `finish` at `results.result_bytes` completes, one byte more fails with `result_too_large` and the events stay readable), `results.result_bytes` from the settings reaching the engine, and every error of section 8 where the specification puts it. |
 | `tests/adversarial_served.rs` | Host-served extensions: a reply sent twice (mismatched; the tool counts once), replies of the wrong kind or form, replies racing `cancel`, a `cancel` from another connection followed by a late reply, recovery on a connection without the controller, replies, stream items and decisions with an unpaired surrogate escape (only their request fails). |
 | `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
 | `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL (Linux). |
 | `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, and a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third. |
-| `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability; a listener handed over on an address that is not loopback refused. |
-| `tests/http_hardening.rs` | Attacks on the endpoint: clients that send requests and never read (every connection taken, then freed after `write_stall_ms`); smuggling (CL.TE, TE.CL, doubled, signed and oversized lengths, codings other than chunked, chunk-size overflow, folded headers, chunked HTTP/1.0); pipelining and HTTP/1.0; every route with missing, malformed, oversized, doubled and non-UTF-8 `Authorization`, a token of the other role and of another worker name, no token echoed; run, request and artifact IDs with encoded slashes, dots and other bytes; content types and codings; bodies nested 127 and 128 levels (accepted) and 129 and 130 (`invalid_message` at the first value too deep, no `data.reason`); nesting to the limit, recovered after a restart on SQLite; `Last-Event-ID` that is garbage, of another run or ahead of the log; streams and leases whose client left; an event stream nobody reads (its connection freed after `write_stall_ms`); no answer over 16 MiB; a shutdown during stalled writers, an unread stream, waiting and held leases, a long poll, and a head and a body that never end. |
+| `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability; a listener handed over on an address that is not loopback refused; a `start` the settings do not allow is `denied` with `data.source` `settings`. |
+| `tests/http_hardening.rs` | Attacks on the endpoint: clients that send requests and never read (every connection taken, then freed after `write_stall_ms`); smuggling (CL.TE, TE.CL, doubled, signed and oversized lengths, codings other than chunked, chunk-size overflow, folded headers, chunked HTTP/1.0); pipelining and HTTP/1.0; every route with missing, malformed, oversized, doubled and non-UTF-8 `Authorization`, a token of the other role and of another worker name, no token echoed; run, request and artifact IDs with encoded slashes, dots and other bytes; content types and codings; a task input nested 100 levels (accepted) and 101 and 126 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100), bodies deeper than 128 levels (`invalid_message` at the first value too deep, no `data.reason`); nesting to the limit, recovered after a restart on SQLite; `Last-Event-ID` that is garbage, of another run or ahead of the log; streams and leases whose client left; an event stream nobody reads (its connection freed after `write_stall_ms`); no answer over 16 MiB; a shutdown during stalled writers, an unread stream, waiting and held leases, a long poll, and a head and a body that never end. |
 | `tests/lease_hardening.rs` | Lease races: a reply at the instant of the expiry (answered once, or expired and answered by the next lease), concurrent replies to one lease, workers racing for requests, replies under another worker's name, the bound on leases in total, renewals racing the expiry of a call that is not idempotent (never leased twice), a request too large for a `Lease` (failed, never leased), a `cancel` racing a reply and a renewal, and a restart on SQLite with a call of a tool that is not idempotent leased and an event stream open (the call is not leased again, its outcome is unknown, the old lease is `unknown`, and the stream resumed with `Last-Event-ID` repeats and misses nothing). |
 | `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed. |
 | `tests/http_process.rs` | The binary over HTTP (Unix): a run on SQLite waiting for approval, the runtime killed with SIGKILL and restarted with `--recover` on the same file; the client resolves the request, the remote worker announces again and the run completes; SIGTERM, the address file removed, no token in any file; bad settings stop the runtime before it listens without showing a token; with `log` on, tokens misused every way (the other role, nearly right, another scheme, two spaces, in the query, doubled), a resolution for another identity, a mismatched reply and an expired lease leave no token or `Bearer` in the log or the events; a worker name and version with line feeds, an escape sequence and a bidirectional override reach the log escaped, on one line. |
 | `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, and a run whose mark cannot be stored is cancelled. |
-| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown. |
+| `tests/lease_restart.rs` | Durable leases across a restart on SQLite (two runtime processes on one file): a lease renewed after the restart, a delta, a reply that is applied (`effect.reconciled` `applied`, `tool.completed`) and its duplicate `answered`; a reply that arrives before the run is recovered; a lease without `durable_leases` (`unknown`); a restored lease that expires or is answered with an error (`unknown`); the bound `leases_total` on restored leases; another principal's steps on a restored lease (410 `unknown`); a run cancelled after the restart (409 `cancelled`, its place given back); renewals capped at the tool deadline; ended restored leases forgotten unless their reply may still be taken; a restored lease closed at the reconciliation's deadline (504 `deadline_exceeded`). |
+| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown. |
 
 The worker tests use `python3` and skip a language whose interpreter (`node` 22.6 or later, `perl`, `jq`) is not on
 `PATH`, saying so on standard error.
@@ -675,20 +719,19 @@ The worker tests use `python3` and skip a language whose interpreter (`node` 22.
 
 * One pipe host per process, one connection per host; with `http`, any number of HTTP clients share the process's
   engine with it. HTTP/1.1 only, plain text on loopback only (no TLS: put a TLS proxy in front).
-* Remote workers' announcements, queues and leases are not durable: a restart forgets them (section 11.6). The
-  announcement a run was started with is stored with the run; a process that crashes between `start` and storing
+* Remote workers' announcements, queues and leases are not durable: a restart forgets them (section 11.6), except
+  the durable leases of calls of tools that are not idempotent. A restored lease holds a place of its principal's
+  `leases_per_principal` until it ends, so a principal can briefly hold more than that after a restart (never
+  more than `leases_total` in all). The announcement a run was started with is stored with the run; a process that crashes between `start` and storing
   it, or a store that fails to take it (logged), leaves the run unrecoverable before its workers announce again
   (`internal`).
 * `http.lease_ms` may be set below the 10 s section 11.6 recommends; small values are for tests.
-* A closed lease reports `deadline_exceeded` rather than `cancelled` when it was closed within 250 ms of the
-  request's deadline: the registry learns that a request ended, not why.
 * Workers are per run: two runs naming the same command get two processes. MCP servers are shared unless their
   `scope` is `run`.
 * MCP servers are reached over stdio only (no Streamable HTTP), and the client declares no capabilities: servers
   that ask for sampling, elicitation or roots get `method not found`, and a result that needs more input
   (`input_required`) fails the call with `tool_failed`.
-* Policies cannot be served by workers in version 1, and the engine's `Policy` trait has no deadline, so policy
-  queries to the host use `decide_ms` as their `deadline_ms`.
+* Policies cannot be served by workers in version 1 (section 11.6).
 * `children` is not offered: the engine does not implement child runs yet.
 * The gaps found while building the runtime are listed in
   [docs/missing-primitives.md](../docs/missing-primitives.md#step-5-reins-runtime).

@@ -107,6 +107,7 @@ async fn answer_check(host: &Host, patch: &str, report: Value) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn the_example_controller_workers_drive_runs_in_every_language() {
     let mut languages = vec!["python"];
     for (language, program) in [("typescript", "node"), ("perl", "perl"), ("jq", "jq")] {
@@ -270,6 +271,7 @@ async fn exits(pid: u64) {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_worker_gets_the_baseline_environment_and_its_env_only() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -332,6 +334,7 @@ async fn a_worker_gets_the_baseline_environment_and_its_env_only() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn workers_that_cannot_be_started_refuse_start() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -405,6 +408,7 @@ async fn workers_that_cannot_be_started_refuse_start() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn without_a_handshake_the_configuration_says_what_a_worker_serves() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -455,6 +459,7 @@ async fn without_a_handshake_the_configuration_says_what_a_worker_serves() {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn an_exited_worker_is_restarted_and_calls_that_may_be_repeated_are_sent_again() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -536,6 +541,7 @@ async fn an_exited_worker_is_restarted_and_calls_that_may_be_repeated_are_sent_a
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn deadlines_cancel_malformed_output_and_deltas_on_a_worker_connection() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
@@ -622,6 +628,7 @@ fn misbehaving(run: &str, mode: &str, extra: Value) -> Value {
 }
 
 #[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_controller_worker_that_breaks_the_contract_fails_its_run() {
     let mut settings = Settings::default();
     settings.workers.max_restarts = 1;
@@ -655,6 +662,126 @@ async fn a_controller_worker_that_breaks_the_contract_fails_its_run() {
         );
     }
 
+    host.close().await;
+    host.assert_clean();
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_decide_resent_to_a_restarted_worker_carries_less_time() {
+    // With `deadline` negotiated, a decide request carries the time the engine waits for it.
+    // Sent again to a restarted worker it keeps its `id` and is identical apart from
+    // `deadline_ms`, which is what is left (sections 6.1 and 6.5, revision 1.4). Without the
+    // capability neither request carries it.
+    for (capabilities, negotiated) in [("finish,deadline", true), ("finish", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        let mut settings = Settings::default();
+        settings.workers.max_restarts = 1;
+        let host = Host::with(RuntimeOptions::new(settings));
+        host.hello(json!({})).await;
+        let mut worker = test_worker(&log);
+        worker["env"]["WORKER_CAPABILITIES"] = json!(capabilities);
+        let config = json!({
+            "version": 1,
+            "controller": {"kind": "worker", "worker": "tw", "name": "flaky"},
+            "workers": {"tw": worker},
+            "deadlines": {"decide_ms": 20_000},
+        });
+        host.ok("start", start_params("r1", json!({}), config, None))
+            .await;
+        let result = host.settle("r1").await;
+        assert_eq!(result["status"], "completed", "{capabilities}: {result}");
+        let decides: Vec<(u64, Value)> = worker_log(&log)
+            .into_iter()
+            .filter(|(_, message)| message["op"] == "decide")
+            .collect();
+        assert_eq!(decides.len(), 2, "{capabilities}");
+        assert_ne!(decides[0].0, decides[1].0, "a new process");
+        let (mut first, mut second) = (decides[0].1.clone(), decides[1].1.clone());
+        let first_ms = first.as_object_mut().unwrap().remove("deadline_ms");
+        let second_ms = second.as_object_mut().unwrap().remove("deadline_ms");
+        assert_eq!(first, second, "the same request, with the same id");
+        if negotiated {
+            let (first_ms, second_ms) = (
+                first_ms.and_then(|ms| ms.as_u64()).expect("deadline_ms"),
+                second_ms.and_then(|ms| ms.as_u64()).expect("deadline_ms"),
+            );
+            assert!(first_ms <= 20_000, "{first_ms}");
+            assert!(
+                second_ms >= 1 && second_ms + 50 <= first_ms,
+                "deadline_ms {first_ms}, then {second_ms}"
+            );
+            assert_eq!(result["output"]["deadline_ms"], second_ms);
+        } else {
+            assert_eq!((first_ms, second_ms), (None, None));
+            assert_eq!(result["output"]["deadline_ms"], Value::Null);
+        }
+        assert_valid_for_workers(&log);
+        host.close().await;
+        host.assert_clean();
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_worker_that_exits_mid_call_reconciles_unknown_in_call() {
+    // A call of a tool that is not idempotent is in flight when its worker exits: the runtime
+    // reconciles it at once (section 10.3, revision 1.4). A worker tool has no reconcile, so the
+    // outcome is `unknown`: `effect.reconciled` reports it, then `tool.failed` with
+    // `unknown_outcome`, which names the effect and the cause, and the call is never sent again.
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_as_driver(&host).await;
+    host.ok(
+        "start",
+        driven("r1", test_worker(&log), &["crash"], json!({})),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let decide = step(&host, &decide, call("crash")).await;
+    let error = &decide["event"]["error"];
+    assert_eq!(error["code"], "unknown_outcome", "{decide}");
+    assert_eq!(error["data"]["effect"], "r1/0", "{decide}");
+    assert!(error["data"]["cause"]["code"].is_string(), "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    let events = host.events("r1").await;
+    let of_effect: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["effect"] == "r1/0" && event["type"] != "step.decided")
+        .collect();
+    let types: Vec<&str> = of_effect
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "policy.decided",
+            "tool.started",
+            "effect.reconciled",
+            "tool.failed"
+        ],
+        "{of_effect:?}"
+    );
+    assert_eq!(of_effect[2]["outcome"], "unknown", "{}", of_effect[2]);
+    assert_eq!(of_effect[2]["tool"], "crash", "{}", of_effect[2]);
+    assert_eq!(
+        of_effect[3]["error"]["code"], "unknown_outcome",
+        "{}",
+        of_effect[3]
+    );
+    let crashes = worker_log(&log)
+        .into_iter()
+        .filter(|(_, message)| message["capability"] == "tool:crash")
+        .count();
+    assert_eq!(
+        crashes, 1,
+        "a call that is not idempotent is not sent again"
+    );
     host.close().await;
     host.assert_clean();
 }

@@ -29,6 +29,7 @@ import {
   type PolicyQuery,
   type Tool,
   type ToolCall,
+  deadlineOf,
   decideCall,
   decisionReply,
 } from "../served.ts";
@@ -336,7 +337,11 @@ export class Responder {
       return;
     }
     const served = controller;
-    this.serve(id, undefined, "internal", "the controller", async (signal) => {
+    // With capability deadline the request carries deadline_ms: the handler's signal aborts at the
+    // deadline with a TimeoutError, and the request is answered deadline_exceeded (section 6.1).
+    const deadlineMs = deadlineOf(message);
+    const deadline = deadlineMs === undefined ? undefined : Date.now() + deadlineMs;
+    this.serve(id, deadline, "internal", "the controller", async (signal) => {
       const call = decideCall(message, signal);
       return checked(decisionReply(id, await served.decide(call)), "controller.schema.json", "DecideReply", "internal", "the decision");
     });

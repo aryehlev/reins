@@ -17,9 +17,13 @@ object per line with its process ID, and answers (protocol sections 3 and 7):
 * `tool:progress` with two deltas and then the value;
 * `tool:parent_environment` with whether `/proc/<parent>/environ` (the runtime's environment)
   could be read and, if so, the *names* of the variables in it (never their values);
-* `model:echo` with its arguments and options.
+* `model:echo` with its arguments and options;
+* `decide` of the controller `flaky` by exiting without an answer 50 ms after the request the
+  first time, which a second marker file records, and afterwards by finishing with the request's
+  `deadline_ms` (null when it has none) as the output.
 
-A `cancel` notification is logged and not answered.
+The worker lists the capabilities in the variable WORKER_CAPABILITIES, separated by commas (none
+when it is not set). A `cancel` notification is logged and not answered.
 """
 
 import json
@@ -29,6 +33,8 @@ import time
 
 WORKER_LOG = os.environ["WORKER_LOG"]
 MARKER = WORKER_LOG + ".flaky"
+CONTROLLER_MARKER = WORKER_LOG + ".flaky-controller"
+CAPABILITIES = [name for name in os.environ.get("WORKER_CAPABILITIES", "").split(",") if name]
 
 
 def tool(name, idempotent=True):
@@ -52,7 +58,7 @@ TOOLS = [
     tool("progress"),
     tool("parent_environment"),
 ]
-PROVIDES = {"tools": TOOLS, "models": [{"name": "echo"}]}
+PROVIDES = {"tools": TOOLS, "models": [{"name": "echo"}], "controllers": [{"name": "flaky"}]}
 
 
 def log(message):
@@ -109,6 +115,16 @@ def invoke(request):
     return None
 
 
+def decide(request):
+    if not os.path.exists(CONTROLLER_MARKER):
+        with open(CONTROLLER_MARKER, "w", encoding="utf-8") as file:
+            file.write("crashed once\n")
+        time.sleep(0.05)
+        sys.exit(3)
+    action = {"type": "finish", "output": {"deadline_ms": request.get("deadline_ms")}}
+    send({"v": 1, "id": request["id"], "state": {}, "action": action})
+
+
 def main():
     for line in sys.stdin:
         message = json.loads(line)
@@ -118,12 +134,14 @@ def main():
             result = {
                 "protocol": 1,
                 "worker": {"name": "runtime-test-worker", "version": "0.0.1"},
-                "capabilities": [],
+                "capabilities": CAPABILITIES,
                 "provides": PROVIDES,
             }
             send({"v": 1, "id": message["id"], "result": result})
         elif op == "invoke":
             invoke(message)
+        elif op == "decide":
+            decide(message)
 
 
 if __name__ == "__main__":

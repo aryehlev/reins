@@ -21,9 +21,9 @@
 //! 9). `{"from": NAME}` in a worker's `env` copies a variable of the runtime's environment into
 //! a program the configuration chooses, so `NAME` must be listed in `workers.allow_env_from`.
 //!
-//! Every refusal is `denied` with `data.path` at the member and `data.reason`
-//! `endpoint_not_allowed`, `key_env_not_allowed` or `env_not_allowed`; the value itself is not
-//! repeated.
+//! Every refusal is `denied` with `data.source` `settings`, `data.path` at the member and
+//! `data.reason` `endpoint_not_allowed`, `key_env_not_allowed` or `env_not_allowed` (protocol
+//! section 4.3, revision 1.4); the value itself is not repeated.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,8 +81,11 @@ pub(crate) fn normalize(endpoint: &str) -> Result<String, String> {
     Ok(endpoint.trim_end_matches('/').to_owned())
 }
 
+/// A refusal by the settings (protocol section 4.3, revision 1.4): `denied` with `data.source`
+/// `settings`, `data.path` at the member and `data.reason`.
 fn denied(message: &str, path: String, reason: &str) -> ErrorObject {
     ErrorObject::new(ErrorCode::Denied, message)
+        .with_data("source", "settings")
         .with_data("path", path)
         .with_data("reason", reason)
 }
@@ -270,7 +273,14 @@ mod tests {
         Allowlist::new(&models, &workers)
     }
 
+    /// `(code, data.path, data.reason)` of a refusal, which always names the settings as its
+    /// source (protocol section 6.5, revision 1.4).
     fn refusal(error: &ErrorObject) -> (ErrorCode, Value, Value) {
+        assert_eq!(
+            error.data_member("source"),
+            Some(&json!("settings")),
+            "{error:?}"
+        );
         (
             error.code.clone(),
             error.data_member("path").cloned().unwrap_or_default(),

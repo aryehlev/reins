@@ -562,3 +562,157 @@ async fn a_new_connection_recovers_runs_it_can_serve() {
     third.close().await;
     third.assert_clean();
 }
+
+/// Every capability of [`Host::hello`], and `deadline`.
+fn with_deadline() -> Value {
+    json!([
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "input",
+        "checkpoint",
+        "signal",
+        "emit",
+        "verify",
+        "workspaces",
+        "budget",
+        "deadline"
+    ])
+}
+
+#[tokio::test]
+async fn a_host_controller_that_negotiated_deadline_is_told_the_time_the_engine_waits() {
+    // Section 6.1, revision 1.4: with `deadline`, a decide request carries `deadline_ms`, the
+    // time the runtime waits for the reply: the run's `decide_ms`, or what is left of its
+    // elapsed-time budget when that is less. Without it, the request has no `deadline_ms`.
+    let host = Host::start();
+    let hello = host
+        .hello_with(with_deadline(), json!({"controllers": [{"name": "ctl"}]}))
+        .await;
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("deadline")),
+        "{hello}"
+    );
+    host.ok(
+        "start",
+        hosted("r1", json!({"deadlines": {"decide_ms": 7_000}})),
+    )
+    .await;
+    let decide = host.next_request().await;
+    assert_eq!(decide["deadline_ms"], 7_000, "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    host.settle("r1").await;
+    host.ok(
+        "start",
+        hosted(
+            "r2",
+            json!({"deadlines": {"decide_ms": 7_000}, "budget": {"max_elapsed_ms": 3_000}}),
+        ),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let ms = decide["deadline_ms"].as_u64().expect("deadline_ms");
+    assert!((1..=3_000).contains(&ms), "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    host.settle("r2").await;
+    host.close().await;
+    host.assert_clean();
+
+    let host = Host::start();
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    host.ok(
+        "start",
+        hosted("r1", json!({"deadlines": {"decide_ms": 7_000}})),
+    )
+    .await;
+    let decide = host.next_request().await;
+    assert!(decide.get("deadline_ms").is_none(), "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    host.settle("r1").await;
+    host.close().await;
+    host.assert_clean();
+}
+
+#[tokio::test]
+async fn a_host_policy_is_told_the_time_the_engine_waits_and_a_query_given_up_is_cancelled() {
+    // Section 7.8, revision 1.4: a policy query's `deadline_ms` is the time the engine waits for
+    // the decision, which an elapsed-time budget may shorten, and the runtime sends `cancel`
+    // for a query it stops waiting for: at that deadline, and when the run is cancelled.
+    let host = Host::start();
+    host.hello(json!({
+        "controllers": [{"name": "ctl"}],
+        "tools": [tool_with_output("t")],
+        "policies": [{"name": "gate"}]
+    }))
+    .await;
+    let tool_call = json!({"type": "tool", "name": "t", "args": {"x": 1}});
+    let gated = |extra: Value| {
+        let mut config = json!({"tools": ["t"], "policy": {"kind": "host", "name": "gate"}});
+        for (key, value) in extra.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        config
+    };
+
+    // The budget leaves less than `decide_ms`: the query carries what is left.
+    host.ok(
+        "start",
+        hosted(
+            "r1",
+            gated(json!({"deadlines": {"decide_ms": 60_000}, "budget": {"max_elapsed_ms": 5_000}})),
+        ),
+    )
+    .await;
+    let decide = host.next_request().await;
+    host.decide(&decide, json!({}), tool_call.clone()).await;
+    let query = host.next_request().await;
+    assert_eq!(query["capability"], "policy:gate");
+    let ms = query["deadline_ms"].as_u64().unwrap();
+    assert!((1..=5_000).contains(&ms), "{query}");
+    host.reply_value(&query, json!({"decision": "deny"})).await;
+    let decide = host.next_request().await;
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    host.settle("r1").await;
+
+    // Unanswered: at the deadline the query is denied and cancelled.
+    host.ok(
+        "start",
+        hosted("r2", gated(json!({"deadlines": {"decide_ms": 300}}))),
+    )
+    .await;
+    let decide = host.next_request().await;
+    host.decide(&decide, json!({}), tool_call.clone()).await;
+    let query = host.next_request().await;
+    assert_eq!(query["deadline_ms"], 300, "{query}");
+    let cancel = host
+        .notification_where(|message| message["op"] == "cancel" && message["id"] == query["id"])
+        .await;
+    assert_eq!(cancel["id"], "r2/0/policy");
+    let decide = host.next_request().await;
+    assert_eq!(decide["event"]["error"]["code"], "denied", "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    host.settle("r2").await;
+
+    // Cancelling the run cancels the query.
+    host.ok("start", hosted("r3", gated(json!({})))).await;
+    let decide = host.next_request().await;
+    host.decide(&decide, json!({}), tool_call).await;
+    let query = host.next_request().await;
+    host.ok("cancel", json!({"run": "r3"})).await;
+    let cancel = host
+        .notification_where(|message| message["op"] == "cancel" && message["id"] == query["id"])
+        .await;
+    assert_eq!(cancel["id"], "r3/0/policy");
+    assert_eq!(host.settle("r3").await["status"], "cancelled");
+    host.close().await;
+    host.assert_clean();
+}

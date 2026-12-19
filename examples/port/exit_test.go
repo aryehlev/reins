@@ -50,8 +50,8 @@ const runID = "port-ini"
 // process group or closed cleanly. Process B, a new host with a new runtime on the same store
 // file and state directory, resumes the run, approves (the flow asks twice, once per proposal)
 // and the run completes. Then a third runtime reads the run back: each patch was applied
-// exactly once (events, effect records, file content), a second resolve gets already_resolved,
-// and the results of the two variants are identical.
+// exactly once (the events, audited for exactly-once execution, and the file content), a second
+// resolve gets already_resolved, and the results of the two variants are identical.
 func TestResumeInAnotherProcess(t *testing.T) {
 	porttest.Need(t)
 	porttest.Runtime(t)
@@ -118,11 +118,6 @@ func twoProcesses(t *testing.T, kill bool) outcome {
 	// Nothing of A is left: not the host, not its runtime, not the parity worker.
 	waitGroupGone(t, a.cmd.Process.Pid)
 	waitProcessesGone(t, "process A", treeA)
-	beforeB := effectRecords(t, db)
-	if record := patchRecords(beforeB); len(record) != 1 || record[0]["started"] != nil || record[0]["result"] != nil {
-		t.Fatalf("after process A the patch effect is %v, want recorded but not started", record)
-	}
-
 	// Process B: a new host and runtime resume the run, approve, finish and deliver.
 	b := startHost(t, "process B", append(append([]string(nil), common...), "-resume", "-out", out))
 	summaryB := b.summary(t)
@@ -191,26 +186,28 @@ func twoProcesses(t *testing.T, kill bool) outcome {
 		}) != 2 {
 		t.Fatalf("unexpected events:\n%s", eventTypes(events))
 	}
-	records := effectRecords(t, db)
-	patches := patchRecords(records)
+	// The effect records, rebuilt from the events and audited for exactly-once execution
+	// (section 10.3): no peek into the store.
+	records := audit(t, events)
+	// What process A left, the events before the resume: the first patch effect decided (its
+	// approval requested) but not started.
+	if before := toolRecords(audit(t, events[:resumedAt]), tools.ApplyPatch); len(before) != 1 ||
+		len(before[0].Started) != 0 || before[0].Result != nil || before[0].Error != nil {
+		t.Fatalf("after process A the patch effects are %+v, want one, decided but not started", before)
+	}
+	patches := toolRecords(records, tools.ApplyPatch)
 	if len(patches) != 2 {
-		t.Fatalf("%d patch effects, want 2: %v", len(patches), patches)
+		t.Fatalf("%d patch effects, want 2: %+v", len(patches), patches)
 	}
 	for _, record := range patches {
-		effect := record["effect"]
 		var started []int
 		for i, event := range events {
-			if event["type"] == reins.EventToolStarted && event["effect"] == effect {
+			if event["type"] == reins.EventToolStarted && event["effect"] == record.Effect {
 				started = append(started, i)
 			}
 		}
-		completed := count(reins.EventToolCompleted, func(e map[string]any) bool { return e["effect"] == effect })
-		if len(started) != 1 || completed != 1 || started[0] < resumedAt {
-			t.Fatalf("effect %v: tool.started at %v, %d tool.completed, resumed at %d", effect, started, completed, resumedAt)
-		}
-		result, _ := record["result"].(map[string]any)
-		if record["started"] != events[started[0]]["call"] || result["value"] == nil {
-			t.Fatalf("effect record %v does not match its tool.started %v", record, events[started[0]])
+		if len(record.Started) != 1 || len(started) != 1 || started[0] < resumedAt || record.Result == nil || record.Error != nil || len(record.Reconciled) != 0 {
+			t.Fatalf("effect %+v: tool.started at %v, resumed at %d", record, started, resumedAt)
 		}
 	}
 
@@ -251,7 +248,7 @@ func twoProcesses(t *testing.T, kill bool) outcome {
 	if again := readEvents(t, ctx, handle); len(again) != len(events) {
 		t.Fatalf("the second resolve added events: %d, then %d", len(events), len(again))
 	}
-	if after := effectRecords(t, db); !reflect.DeepEqual(after, records) {
+	if after := audit(t, readEvents(t, ctx, handle)); !reflect.DeepEqual(after, records) {
 		t.Fatal("the second resolve changed the effect records")
 	}
 
@@ -443,37 +440,14 @@ func groupGone(group int) bool {
 	return true
 }
 
-// effectRecords reads the effect records of the run from the store file, the way the SQLite
-// store lays them out (adapters/sqlite/README.md), with Python's sqlite3 module, read-only.
-func effectRecords(t *testing.T, db string) []map[string]any {
+// audit is the effect records of the events, audited for exactly-once execution.
+func audit(t *testing.T, events []map[string]any) []*effectRecord {
 	t.Helper()
-	const script = `import json, sqlite3, sys
-connection = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-rows = connection.execute("SELECT record FROM effects WHERE run = ? ORDER BY effect", (sys.argv[2],)).fetchall()
-print(json.dumps([json.loads(record) for (record,) in rows]))
-`
-	var stderr bytes.Buffer
-	cmd := exec.Command(porttest.Need(t).Python, "-I", "-c", script, db, runID)
-	cmd.Stderr = &stderr
-	output, err := cmd.Output()
+	records, err := auditEffects(events, notIdempotent)
 	if err != nil {
-		t.Fatalf("reading the effect records: %v\n%s", err, stderr.String())
-	}
-	var records []map[string]any
-	if err := json.Unmarshal(output, &records); err != nil {
-		t.Fatal(err)
+		t.Fatalf("the event log: %v\n%s", err, eventTypes(events))
 	}
 	return records
-}
-
-func patchRecords(records []map[string]any) []map[string]any {
-	var patches []map[string]any
-	for _, record := range records {
-		if record["action"] == "tool" && record["name"] == tools.ApplyPatch {
-			patches = append(patches, record)
-		}
-	}
-	return patches
 }
 
 func readEvents(t *testing.T, ctx context.Context, run *reins.Run) []map[string]any {

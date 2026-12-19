@@ -1,5 +1,6 @@
 """A worker for the adversarial worker tests: tools that echo, return what cannot be sent, stream deltas
-too large for a line, raise an exception without a string form, and ignore their cancellation."""
+too large for a line, raise an exception without a string form, and ignore their cancellation; a controller
+that never decides."""
 
 from __future__ import annotations
 
@@ -58,6 +59,22 @@ async def stubborn(call: reins.ToolCall, progress: Any) -> Any:
             print(f"stubborn {call.id} ignored a cancellation", file=sys.stderr, flush=True)
 
 
+async def stall(call: reins.DecideCall) -> reins.Decision:
+    """A controller that never decides; it reports the deadline it got and its cancellation on standard error."""
+    print(f"stall {call.id} deadline_ms={call.deadline_ms}", file=sys.stderr, flush=True)
+    try:
+        await asyncio.sleep(3600)
+    except asyncio.CancelledError:
+        print(f"stall {call.id} was cancelled", file=sys.stderr, flush=True)
+        raise
+    raise AssertionError("not reached")
+
+
 if __name__ == "__main__":
-    worker.serve(tools=[echo, huge, surrogate, spam, unprintable, stubborn], name="adversarial-worker", grace=1.0)
+    worker.serve(
+        controllers={"stall": stall},
+        tools=[echo, huge, surrogate, spam, unprintable, stubborn],
+        name="adversarial-worker",
+        grace=1.0,
+    )
     print("the worker returned", file=sys.stderr)

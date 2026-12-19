@@ -47,12 +47,14 @@ use reins_core::tool::{Reconciliation, ToolOutput};
 use reins_protocol::adapter::{InvokeReply, WorkerAnnouncement, WorkerProvides};
 use reins_protocol::capability::{select_version, CapabilitySet, WorkerCapability};
 use reins_protocol::codec::{self, MessageClass, Receiver};
+use reins_protocol::common::RunStatus;
 use reins_protocol::host::HostHelloResult;
 use reins_protocol::http::LeaseExpiredReason;
 use reins_protocol::http::MAX_BODY_BYTES;
 use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
@@ -250,10 +252,16 @@ struct Restored {
     /// The run and the `id` of the `invoke`, whose reconciliation the reply decides.
     run: RunId,
     id: String,
-    /// `Active`, `Answered`, `Expired`, or `Closed` when the reconciliation stopped waiting.
+    /// `Active`, `Answered`, `Expired`, or `Closed` when the reconciliation stopped waiting or
+    /// the run ended.
     state: LeaseState,
     expires: Instant,
-    /// When an ended lease may be forgotten (once its reply was taken).
+    /// The latest time it may expire, however often it is renewed: the call's tool deadline
+    /// after the restart, when a reconciliation that began at the restart stops waiting, and
+    /// `lease_ms` more, so that such a reconciliation closes it first and tells the worker why.
+    cap: Instant,
+    /// When an ended lease may be forgotten: once its reply was taken, or at once when no reply
+    /// is kept for a reconciliation.
     forget: Instant,
     /// The reply, or the error that answered the lease, until the reconciliation takes it.
     reply: Option<Result<Value, ErrorObject>>,
@@ -496,6 +504,15 @@ fn old_mark(run: &RunId, id: &str) -> Value {
     json!({"reins_remote_lease": {"run": run, "request": id}})
 }
 
+/// The content of a mark at `x-lease/<id>`, as [`lease_mark`] writes it.
+#[derive(Debug, Deserialize)]
+struct LeaseMark {
+    worker: String,
+    principal: String,
+    lease_sha256: String,
+    durable: bool,
+}
+
 /// The output of a restored lease's reply that has a value, or `None` for an error reply or a
 /// reply that does not fit the `invoke` reply.
 fn restored_output(reply: Value) -> Option<ToolOutput> {
@@ -646,6 +663,368 @@ impl Remote {
             runtime: runtime_info(),
             capabilities: listed,
         })
+    }
+
+    /// Restore the durable leases of the store's runs (section 11.6, revision 1.4). The runtime
+    /// calls it once, when it starts and before its endpoint serves, so that the first `renew`,
+    /// `delta` or `reply` of a worker that kept working through the restart finds its lease.
+    ///
+    /// A lease is restored for each run that is not final, is executing a call (its record is
+    /// in the phase `act` with a started mark), and holds the mark `x-lease/<call>` of that call
+    /// with `durable` set. A restored lease expires `lease_ms` after the restart unless it is
+    /// renewed, and is known by the SHA-256 of its ID, which is all the mark keeps. At most
+    /// `leases_total` leases are held: a lease beyond is not restored, and its call reconciles
+    /// as `unknown`, as without the capability. Renewals never extend a restored lease past the
+    /// run's tool deadline (`deadlines.tool_ms`) and one `lease_ms` after the restart, and a
+    /// restored lease of a run that ended closes as `cancelled` at the worker's next step.
+    /// Returns how many leases were restored.
+    pub(crate) async fn restore(self: &Arc<Self>) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        let runs = match self.store.active_runs().await {
+            Ok(runs) => runs,
+            Err(error) => {
+                self.log.say(format_args!(
+                    "no lease is restored: the runs of the store cannot be listed ({error})"
+                ));
+                return 0;
+            }
+        };
+        let mut restored = 0;
+        for run in runs {
+            let Some((id, mark, tool_ms)) = self.durable_mark(&run).await else {
+                continue;
+            };
+            let now = Instant::now();
+            let lease = Duration::from_millis(self.settings.lease_ms);
+            let cap = now + Duration::from_millis(tool_ms) + lease;
+            let expires = now + lease;
+            {
+                let mut state = lock(&self.state);
+                if state.active >= self.settings.leases_total {
+                    drop(state);
+                    self.log.say(format_args!(
+                        "the lease of the call {id} of the run {run} is not restored: {} leases are held, the most this runtime holds (http.limits.leases_total)",
+                        self.settings.leases_total
+                    ));
+                    continue;
+                }
+                if state.restored.contains_key(&mark.lease_sha256) {
+                    continue;
+                }
+                state.hold(&mark.principal);
+                state.restored.insert(
+                    mark.lease_sha256.clone(),
+                    Restored {
+                        worker: mark.worker,
+                        principal: mark.principal,
+                        run: run.clone(),
+                        id,
+                        state: LeaseState::Active,
+                        expires,
+                        cap,
+                        forget: expires,
+                        reply: None,
+                        taken: false,
+                    },
+                );
+            }
+            restored += 1;
+            let remote = self.clone();
+            tokio::spawn(async move { remote.watch_restored(mark.lease_sha256).await });
+        }
+        if restored > 0 {
+            self.log.say(format_args!(
+                "restored {restored} durable lease(s) of remote workers"
+            ));
+        }
+        restored
+    }
+
+    /// The call `run` is executing, its durable lease mark when it has one, and the run's tool
+    /// deadline.
+    async fn durable_mark(&self, run: &RunId) -> Option<(String, LeaseMark, u64)> {
+        let stored = self.store.load(run).await.ok()??;
+        let record: RunRecord = serde_json::from_value(stored.record).ok()?;
+        let Phase::Act { progress, .. } = &record.phase else {
+            return None;
+        };
+        let id = progress.started.as_ref()?.call.as_str().to_owned();
+        let artifact = self
+            .store
+            .artifact(run, &lease_mark_ref(&id))
+            .await
+            .ok()??;
+        let mark: LeaseMark = serde_json::from_slice(&artifact.content).ok()?;
+        mark.durable.then_some((id, mark, record.tool_ms()))
+    }
+
+    /// Whether `run` ended (it is final, or no longer stored): nobody takes the reply of its
+    /// restored lease any more. `false` when the store cannot tell.
+    async fn run_ended(&self, run: &RunId) -> bool {
+        match self.store.head(run).await {
+            Ok(Some(head)) => head.status.is_some_and(RunStatus::is_final),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Expire a restored lease when its time is up without a renewal, then forget it once it
+    /// may be forgotten. A reply no reconciliation took yet is kept while its run may still
+    /// reconcile the call, and forgotten once the run ended.
+    async fn watch_restored(self: Arc<Self>, digest: String) {
+        loop {
+            let changed = self.restored_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let next = {
+                let mut state = lock(&self.state);
+                let Some(entry) = state.restored.get(&digest) else {
+                    return;
+                };
+                let now = Instant::now();
+                match (entry.state, entry.taken) {
+                    (LeaseState::Active, _) if now >= entry.expires => {
+                        self.end_restored(&mut state, &digest, LeaseState::Expired, None);
+                        continue;
+                    }
+                    (LeaseState::Active, _) => Ok(entry.expires),
+                    // A reply waits for the reconciliation of the call as long as the run may
+                    // still reconcile it: looked at again every `keep`.
+                    (LeaseState::Answered, false) if now >= entry.forget => Err(entry.run.clone()),
+                    // Taken, or nothing to take: forgotten once it may be.
+                    _ if now >= entry.forget => {
+                        state.restored.remove(&digest);
+                        return;
+                    }
+                    _ => Ok(entry.forget),
+                }
+            };
+            let at = match next {
+                Ok(at) => at,
+                Err(run) => {
+                    let ended = self.run_ended(&run).await;
+                    let mut state = lock(&self.state);
+                    let Some(entry) = state.restored.get_mut(&digest) else {
+                        return;
+                    };
+                    if entry.taken {
+                        continue;
+                    }
+                    if ended {
+                        state.restored.remove(&digest);
+                        return;
+                    }
+                    entry.forget = Instant::now() + self.keep();
+                    entry.forget
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(at) => {}
+                () = &mut changed => {}
+            }
+        }
+    }
+
+    /// A restored lease that was active ended: in `state`, with the reply or error that answered
+    /// it. What it held is released, and the reconciliation waiting for it is told.
+    fn end_restored(
+        &self,
+        state: &mut State,
+        digest: &str,
+        ended: LeaseState,
+        reply: Option<Result<Value, ErrorObject>>,
+    ) {
+        let Some(entry) = state.restored.get_mut(digest) else {
+            return;
+        };
+        if entry.state != LeaseState::Active {
+            return;
+        }
+        entry.state = ended;
+        entry.reply = reply;
+        // Remembered until the time it would have expired, and `keep` longer, as a live lease.
+        entry.forget = entry.expires.max(Instant::now()) + self.keep();
+        let principal = entry.principal.clone();
+        state.release(&principal);
+        self.restored_changed.notify_waiters();
+    }
+
+    /// Close a restored lease for `closed` (the reconciliation stopped waiting, or the run
+    /// ended): its worker learns to stop, and nothing waits for its reply any more.
+    fn close_restored(&self, state: &mut State, digest: &str, closed: Closed) {
+        self.end_restored(state, digest, LeaseState::Closed(closed), None);
+        if let Some(entry) = state.restored.get_mut(digest) {
+            entry.taken = true;
+        }
+        self.restored_changed.notify_waiters();
+    }
+
+    /// Step 1 for a lease that is not among the leases of this process: the restored lease whose
+    /// ID has that SHA-256, for `worker` and `principal`. Its digest, or the error.
+    fn check_restored(
+        &self,
+        state: &mut State,
+        worker: &str,
+        principal: &str,
+        lease: &str,
+    ) -> Result<String, ErrorObject> {
+        let digest = lease_digest(lease);
+        let Some(entry) = state
+            .restored
+            .get(&digest)
+            .filter(|entry| entry.worker == worker && entry.principal == principal)
+        else {
+            return Err(lease_expired(LeaseExpiredReason::Unknown, lease));
+        };
+        if entry.state == LeaseState::Active && Instant::now() >= entry.expires {
+            self.end_restored(state, &digest, LeaseState::Expired, None);
+        }
+        let entry = state.restored.get(&digest).expect("it was just found");
+        let error = match entry.state {
+            LeaseState::Active => return Ok(digest),
+            LeaseState::Answered => lease_expired(LeaseExpiredReason::Answered, lease),
+            LeaseState::Expired => lease_expired(LeaseExpiredReason::Expired, lease),
+            LeaseState::Closed(closed) => closed_error(closed, lease),
+        };
+        Err(error)
+    }
+
+    /// The steps `delta`, `renew` and `reply` on a restored lease (section 11.6, revision 1.4):
+    /// answered as before the restart. A `delta` is examined and dropped, since nobody streams
+    /// the call any more; a reply is kept for the reconciliation of the call. The lease of a run
+    /// that ended closes as `cancelled`, as a live lease does when its run is cancelled; a renewal
+    /// extends it by `lease_ms` up to its cap.
+    async fn step_restored(
+        &self,
+        worker: &str,
+        principal: &str,
+        lease: &str,
+        step: Step,
+    ) -> Result<Value, ErrorObject> {
+        let run = {
+            let mut state = lock(&self.state);
+            let digest = self.check_restored(&mut state, worker, principal, lease)?;
+            state.restored[&digest].run.clone()
+        };
+        if self.run_ended(&run).await {
+            let mut state = lock(&self.state);
+            let digest = self.check_restored(&mut state, worker, principal, lease)?;
+            self.close_restored(&mut state, &digest, Closed::Cancelled);
+            return Err(closed_error(Closed::Cancelled, lease));
+        }
+        let deadline_ms = {
+            let mut state = lock(&self.state);
+            let digest = self.check_restored(&mut state, worker, principal, lease)?;
+            let entry = state
+                .restored
+                .get_mut(&digest)
+                .expect("it was just checked");
+            if let Step::Renew = step {
+                let now = Instant::now();
+                entry.expires =
+                    (now + Duration::from_millis(self.settings.lease_ms)).min(entry.cap);
+                let left = entry.expires.saturating_duration_since(now).as_millis();
+                self.restored_changed.notify_waiters();
+                return Ok(json!({"expires_in_ms": u64::try_from(left).unwrap_or(u64::MAX)}));
+            }
+            let (Step::Delta(body, _) | Step::Reply(body, _)) = &step else {
+                unreachable!("renew was answered")
+            };
+            check_body(body, &entry.id, lease)?;
+            entry
+                .expires
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+        };
+        let kind = Kind::Invoke {
+            deadline_ms: u64::try_from(deadline_ms).unwrap_or(u64::MAX),
+        };
+        let examined = match step {
+            Step::Renew => unreachable!("renew was answered"),
+            Step::Delta(body, defect) => examine_delta(body, defect),
+            Step::Reply(body, defect) => examine_reply_body(kind, body, defect),
+        };
+        let mut state = lock(&self.state);
+        let digest = self.check_restored(&mut state, worker, principal, lease)?;
+        match examined {
+            Ok(Examined::Delta(_)) => Ok(json!({})),
+            Ok(Examined::Reply(reply)) => {
+                self.end_restored(&mut state, &digest, LeaseState::Answered, Some(Ok(reply)));
+                Ok(json!({}))
+            }
+            Err(error) => {
+                self.end_restored(
+                    &mut state,
+                    &digest,
+                    LeaseState::Answered,
+                    Some(Err(error.clone())),
+                );
+                Err(error)
+            }
+        }
+    }
+
+    /// The outcome of the call `id` of `run` that a restored lease decides, once its worker
+    /// replied or the lease expired: `None` when no lease of the call was restored. A reply with a
+    /// value is `applied`, with the value as the result; an error reply, a reply that fails its
+    /// checks and expiry are `unknown` (section 11.6, revision 1.4). When `cancel` is cancelled
+    /// or the future is dropped (the engine stopped waiting), the lease closes with the token's
+    /// reason, `deadline_exceeded` with `deadline_ms` or `cancelled`, so its worker learns to stop.
+    async fn restored_outcome(
+        &self,
+        run: &RunId,
+        id: &str,
+        cancel: &CancelToken,
+        deadline_ms: u64,
+    ) -> Option<Reconciliation> {
+        let digest = {
+            let state = lock(&self.state);
+            state
+                .restored
+                .iter()
+                .find(|(_, entry)| entry.run == *run && entry.id == id && !entry.taken)
+                .map(|(digest, _)| digest.clone())?
+        };
+        let mut waiting = Waiting {
+            remote: self,
+            digest: digest.clone(),
+            cancel,
+            deadline_ms,
+            armed: true,
+        };
+        loop {
+            let changed = self.restored_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let expires = {
+                let mut state = lock(&self.state);
+                let entry = state.restored.get(&digest)?;
+                if entry.state == LeaseState::Active && Instant::now() >= entry.expires {
+                    self.end_restored(&mut state, &digest, LeaseState::Expired, None);
+                }
+                let entry = state.restored.get_mut(&digest)?;
+                if entry.state == LeaseState::Active {
+                    entry.expires
+                } else {
+                    entry.taken = true;
+                    let reply = entry.reply.take();
+                    self.restored_changed.notify_waiters();
+                    waiting.armed = false;
+                    return Some(match reply.map(|reply| reply.map(restored_output)) {
+                        Some(Ok(Some(output))) => Reconciliation::Applied(output),
+                        _ => Reconciliation::Unknown,
+                    });
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep_until(expires) => {}
+                () = &mut changed => {}
+                // Closed by `waiting`, with the token's reason.
+                () = cancel.cancelled() => return Some(Reconciliation::Unknown),
+            }
+        }
     }
 
     /// The step `lease` of `principal` for `worker`, waiting up to `wait_ms` (capped).
@@ -928,8 +1307,18 @@ impl Remote {
         }
     }
 
-    /// The steps `delta`, `renew` and `reply` (section 11.6, in the order it gives).
-    pub(crate) fn step(&self, worker: &str, lease: &str, step: Step) -> Result<Value, ErrorObject> {
+    /// The steps `delta`, `renew` and `reply` of `principal` (section 11.6, in the order it
+    /// gives). A lease this process did not grant may be one it restored.
+    pub(crate) async fn step(
+        &self,
+        worker: &str,
+        principal: &str,
+        lease: &str,
+        step: Step,
+    ) -> Result<Value, ErrorObject> {
+        if !lock(&self.state).leases.contains_key(lease) {
+            return self.step_restored(worker, principal, lease, step).await;
+        }
         // 1. The lease. 2. The body. 3. The request.
         let (kind, deltas) = {
             let mut state = lock(&self.state);
@@ -947,26 +1336,7 @@ impl Remote {
             let (Step::Delta(body, _) | Step::Reply(body, _)) = &step else {
                 unreachable!("renew was answered")
             };
-            let Some(id) = body.get("id").and_then(Value::as_str) else {
-                return Err(ErrorObject::invalid_message(
-                    "the body has no string member id; it is a reply or stream item of the leased request",
-                    Some("/id"),
-                ));
-            };
-            if body.contains_key("op") {
-                // A request, which a worker never sends: on a pipe the runtime answers such a
-                // line with an error and the request it names stays pending (section 2.7), so
-                // here it has no effect either.
-                return Err(request_refusal(body));
-            }
-            if id != pending.id {
-                return Err(ErrorObject::new(
-                    ErrorCode::MismatchedReply,
-                    format!("the id {id:?} is not the id of the request of this lease"),
-                )
-                .with_data("id", id)
-                .with_data("lease", lease));
-            }
+            check_body(body, &pending.id, lease)?;
             if matches!(step, Step::Delta(..)) && pending.kind.decide().is_some() {
                 return Err(ErrorObject::invalid_message(
                     "a decide request has no stream items; only invoke streams deltas",
@@ -1014,10 +1384,20 @@ impl Remote {
         }
     }
 
-    /// Step 1 of `delta`, `renew` and `reply` alone, before their body is read.
-    pub(crate) fn check(&self, worker: &str, lease: &str) -> Result<(), ErrorObject> {
+    /// Step 1 of `delta`, `renew` and `reply` of `principal` alone, before their body is read.
+    pub(crate) fn check(
+        &self,
+        worker: &str,
+        principal: &str,
+        lease: &str,
+    ) -> Result<(), ErrorObject> {
         let mut state = lock(&self.state);
-        self.check_lease(&mut state, worker, lease)
+        if state.leases.contains_key(lease) {
+            self.check_lease(&mut state, worker, lease)
+        } else {
+            self.check_restored(&mut state, worker, principal, lease)
+                .map(|_| ())
+        }
     }
 
     /// Step 1: the lease is known for `worker` and active (an active lease whose time is up
@@ -1089,11 +1469,7 @@ impl Remote {
             .and_then(Value::as_str)
             .map(str::to_owned);
         let mark = (request.resend == Resend::Unknown)
-            .then(|| {
-                let run: RunId = request.message.get("run")?.as_str()?.parse().ok()?;
-                let content = mark(&run, &request.id);
-                Some((run, content))
-            })
+            .then(|| request.message.get("run")?.as_str()?.parse::<RunId>().ok())
             .flatten();
         let (sender, receiver) = oneshot::channel();
         let (key, notify) = {
@@ -1185,14 +1561,79 @@ impl Remote {
         pending.reply.take();
     }
 
-    /// Whether the `Lease` of the `invoke` `id` of `run` was sent (its mark is stored).
+    /// Whether the `Lease` of the `invoke` `id` of `run` was sent: its mark is stored, at
+    /// `x-lease/<id>` or, for a run leased by revision 1.3, content-addressed. `None` when the
+    /// store cannot tell.
     async fn was_leased(&self, run: &RunId, id: &str) -> Option<bool> {
-        let record = ArtifactRecord::json(&mark(run, id));
+        if self
+            .store
+            .artifact(run, &lease_mark_ref(id))
+            .await
+            .ok()?
+            .is_some()
+        {
+            return Some(true);
+        }
+        let old = ArtifactRecord::json(&old_mark(run, id));
         self.store
-            .artifact(run, record.descriptor.reference.as_str())
+            .artifact(run, old.descriptor.reference.as_str())
             .await
             .ok()
             .map(|found| found.is_some())
+    }
+}
+
+/// Steps 2 and 3 of a `delta` or `reply` (section 11.6): a body with a string `id` that is not a
+/// request, and whose `id` is `id`, the `id` of the leased request.
+fn check_body(body: &Map<String, Value>, id: &str, lease: &str) -> Result<(), ErrorObject> {
+    let Some(sent) = body.get("id").and_then(Value::as_str) else {
+        return Err(ErrorObject::invalid_message(
+            "the body has no string member id; it is a reply or stream item of the leased request",
+            Some("/id"),
+        ));
+    };
+    if body.contains_key("op") {
+        // A request, which a worker never sends: on a pipe the runtime answers such a line with
+        // an error and the request it names stays pending (section 2.7), so here it has no
+        // effect either.
+        return Err(request_refusal(body));
+    }
+    if sent != id {
+        return Err(ErrorObject::new(
+            ErrorCode::MismatchedReply,
+            format!("the id {sent:?} is not the id of the request of this lease"),
+        )
+        .with_data("id", sent)
+        .with_data("lease", lease));
+    }
+    Ok(())
+}
+
+/// Closes a restored lease when the reconciliation that waits for it stops waiting (the engine
+/// dropped it at its deadline or with the run), so that its worker learns to stop, and why.
+struct Waiting<'a> {
+    remote: &'a Remote,
+    digest: String,
+    /// The reconciliation's token, whose reason says why it stopped waiting.
+    cancel: &'a CancelToken,
+    /// The deadline of the reconciliation, for `deadline_exceeded`.
+    deadline_ms: u64,
+    armed: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // As `close` does for a live lease: without a reason (the engine shut down) the request
+        // was cancelled.
+        let closed = match self.cancel.reason() {
+            Some(StopReason::DeadlineExceeded) => Closed::Deadline(self.deadline_ms),
+            Some(StopReason::Cancelled) | None => Closed::Cancelled,
+        };
+        let mut state = lock(&self.remote.state);
+        self.remote.close_restored(&mut state, &self.digest, closed);
     }
 }
 
@@ -1322,10 +1763,24 @@ impl Channel for LeasedChannel {
         self.remote.call(&self.worker, request, decide).await
     }
 
-    /// A call of a tool that is not idempotent, interrupted by a restart: `unknown` when its
-    /// `Lease` was sent (its mark is stored), `not_applied` when it was only queued, so it is
-    /// queued again (section 11.6, "Restarts").
-    async fn reconcile(&self, run: &RunId, id: &str) -> Reconciliation {
+    /// A call of a tool that is not idempotent, interrupted by a restart or by the loss of its
+    /// lease: when a durable lease of the call was restored, what its reply decides; otherwise
+    /// `unknown` when its `Lease` was sent (its mark is stored), and `not_applied` when it was only
+    /// queued, so it is queued again (section 11.6, "Restarts").
+    async fn reconcile(
+        &self,
+        run: &RunId,
+        id: &str,
+        cancel: &CancelToken,
+        deadline_ms: u64,
+    ) -> Reconciliation {
+        if let Some(outcome) = self
+            .remote
+            .restored_outcome(run, id, cancel, deadline_ms)
+            .await
+        {
+            return outcome;
+        }
         match self.remote.was_leased(run, id).await {
             Some(false) => Reconciliation::NotApplied,
             Some(true) | None => Reconciliation::Unknown,
@@ -1371,18 +1826,250 @@ mod tests {
         assert_eq!(leased_id(&other, "call_3"), "call_3");
     }
 
+    fn registry(store: Arc<dyn Store>) -> Arc<Remote> {
+        Remote::new(
+            true,
+            RemoteSettings {
+                lease_ms: 60_000,
+                max_wait_ms: 30_000,
+                leases_per_principal: 8,
+                leases_total: 8,
+                queued_per_worker: 8,
+            },
+            store,
+            Log::off(),
+        )
+    }
+
+    fn announce(remote: &Remote, durable: bool) {
+        let mut capabilities = vec!["model", "tool", "finish", "fail"];
+        if durable {
+            capabilities.push("durable_leases");
+        }
+        let announcement: WorkerAnnouncement = serde_json::from_value(json!({
+            "protocol": {"min": 1, "max": 1},
+            "worker": {"name": "test", "version": "1"},
+            "capabilities": capabilities,
+            "provides": {"tools": [{"name": "echo", "description": "Echo.",
+                "input_schema": {"type": "object"}, "effects": [], "idempotent": false}]}
+        }))
+        .unwrap();
+        remote.announce("w", announcement).unwrap();
+    }
+
+    fn invoke(
+        run: &str,
+        id: &str,
+        deadline_ms: u64,
+        resend: Resend,
+        cancel: CancelToken,
+    ) -> Request {
+        Request {
+            id: id.to_owned(),
+            decide: false,
+            message: json!({"v": 1, "op": "invoke", "id": id, "capability": "tool:echo",
+                "run": run, "args": {}, "deadline_ms": deadline_ms}),
+            deltas: None,
+            resend,
+            cancel: Some(cancel),
+        }
+    }
+
+    /// Queue `request` as an engine call does, dropping it when `cancel` fires, and lease it.
+    /// The call's task and the lease ID.
+    async fn leased(
+        remote: &Arc<Remote>,
+        request: Request,
+        cancel: CancelToken,
+    ) -> (tokio::task::JoinHandle<()>, String) {
+        let calling = remote.clone();
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                _ = calling.call("w", request, None) => {}
+                () = cancel.cancelled() => {}
+            }
+        });
+        let lease = loop {
+            match remote.lease("w", "p", 1_000).await.unwrap() {
+                Leased::Granted(body) => break body["lease"].as_str().unwrap().to_owned(),
+                _ => tokio::task::yield_now().await,
+            }
+        };
+        (task, lease)
+    }
+
+    /// H4: the reason of a closed lease comes from the call's token, never from timing. A run
+    /// cancelled a moment before the request's deadline (within the 250 ms the registry used to
+    /// allow) closes the lease as `cancelled`.
+    #[tokio::test]
+    async fn a_cancel_just_before_the_deadline_closes_as_cancelled() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        announce(&remote, false);
+        let cancel = CancelToken::new();
+        let request = invoke("run_1", "call_1", 600, Resend::Yes, cancel.clone());
+        let (task, lease) = leased(&remote, request, cancel.clone()).await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        cancel.cancel_because(StopReason::Cancelled);
+        task.await.unwrap();
+        let error = remote
+            .step("w", "p", &lease, Step::Renew)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+    }
+
+    /// H4: an engine deadline shorter than the request's `deadline_ms` (the run's
+    /// `max_elapsed_ms` leaves less) closes the lease as `deadline_exceeded`.
+    #[tokio::test]
+    async fn an_engine_deadline_shorter_than_the_request_closes_as_deadline_exceeded() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        announce(&remote, false);
+        let cancel = CancelToken::new();
+        let request = invoke("run_1", "call_1", 60_000, Resend::Yes, cancel.clone());
+        let (task, lease) = leased(&remote, request, cancel.clone()).await;
+        cancel.cancel_because(StopReason::DeadlineExceeded);
+        task.await.unwrap();
+        let error = remote
+            .step("w", "p", &lease, Step::Renew)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::DeadlineExceeded, "{error:?}");
+        assert_eq!(error.data_member("deadline_ms"), Some(&json!(60_000)));
+        // A call dropped without a reason (the engine shut down) is cancelled.
+        let cancel = CancelToken::new();
+        let request = invoke("run_1", "call_2", 60_000, Resend::Yes, cancel.clone());
+        let (task, lease) = leased(&remote, request, cancel.clone()).await;
+        task.abort();
+        let _ = task.await;
+        let error = remote
+            .step("w", "p", &lease, Step::Renew)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Cancelled, "{error:?}");
+    }
+
+    /// H2: the mark of a leased call of a tool that is not idempotent is stored at
+    /// `x-lease/<call>`, holds the SHA-256 of the lease ID and never the ID, and says whether the
+    /// announcement negotiated `durable_leases`.
+    #[tokio::test]
+    async fn the_lease_mark_is_at_a_fixed_reference_and_keeps_only_a_digest() {
+        for durable in [false, true] {
+            let store = Arc::new(reins_core::store::MemoryStore::new());
+            let run: RunId = "run_1".parse().unwrap();
+            store
+                .create(reins_core::store::Commit {
+                    run: run.clone(),
+                    owner: "test".to_owned(),
+                    expected_version: 0,
+                    now_ms: 0,
+                    record: json!({"run": "run_1"}),
+                    events: Vec::new(),
+                    effects: Vec::new(),
+                    artifacts: Vec::new(),
+                    lease: reins_core::store::LeaseChange::Keep,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            let remote = registry(store.clone());
+            announce(&remote, durable);
+            let cancel = CancelToken::new();
+            let request = invoke("run_1", "call_7", 60_000, Resend::Unknown, cancel.clone());
+            let (task, lease) = leased(&remote, request, cancel.clone()).await;
+            let mark = store
+                .artifact(&run, "x-lease/call_7")
+                .await
+                .unwrap()
+                .unwrap();
+            let content = String::from_utf8(mark.content.clone()).unwrap();
+            assert!(!content.contains(&lease), "{content}");
+            let mark: LeaseMark = serde_json::from_slice(&mark.content).unwrap();
+            assert_eq!(mark.worker, "w");
+            assert_eq!(mark.principal, "p");
+            assert_eq!(mark.lease_sha256, lease_digest(&lease));
+            assert_eq!(mark.durable, durable);
+            assert_eq!(remote.was_leased(&run, "call_7").await, Some(true));
+            assert_eq!(remote.was_leased(&run, "call_8").await, Some(false));
+            cancel.cancel();
+            task.await.unwrap();
+        }
+    }
+
+    /// A mark of revision 1.3 (content-addressed, stored by a runtime before this one) still
+    /// says that a call was leased, so its reconciliation is `unknown`; a call with no mark of
+    /// either kind was never leased and is `not_applied`.
+    #[tokio::test]
+    async fn old_marks_still_reconcile_as_unknown() {
+        let store = Arc::new(reins_core::store::MemoryStore::new());
+        let run: RunId = "run_1".parse().unwrap();
+        store
+            .create(reins_core::store::Commit {
+                run: run.clone(),
+                owner: "test".to_owned(),
+                expected_version: 0,
+                now_ms: 0,
+                record: json!({"run": "run_1"}),
+                events: Vec::new(),
+                effects: Vec::new(),
+                artifacts: vec![ArtifactRecord::json(&old_mark(&run, "call_3"))],
+                lease: reins_core::store::LeaseChange::Keep,
+                force: false,
+            })
+            .await
+            .unwrap();
+        let remote = registry(store);
+        assert_eq!(remote.was_leased(&run, "call_3").await, Some(true));
+        assert_eq!(remote.was_leased(&run, "call_4").await, Some(false));
+        assert!(remote
+            .restored_outcome(&run, "call_3", &CancelToken::new(), 1)
+            .await
+            .is_none());
+    }
+
+    /// The response to an announcement lists `durable_leases` after the protocol capabilities,
+    /// and the announcement in effect says whether the worker listed it too.
+    #[test]
+    fn durable_leases_are_negotiated_with_the_announcement() {
+        for durable in [false, true] {
+            let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+            announce(&remote, durable);
+            assert_eq!(remote.announcement("w").unwrap().durable_leases, durable);
+        }
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        let announcement: WorkerAnnouncement = serde_json::from_value(json!({
+            "protocol": {"min": 1, "max": 1},
+            "worker": {"name": "test", "version": "1"},
+            "capabilities": ["model", "tool", "finish", "fail", "durable_leases"],
+            "provides": {}
+        }))
+        .unwrap();
+        let result = remote.announce("w", announcement).unwrap();
+        let names: Vec<&str> = result
+            .capabilities
+            .iter()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(names.last(), Some(&"durable_leases"), "{names:?}");
+    }
+
     #[test]
     fn announcements_survive_storage() {
-        let announcement = Announcement {
-            capabilities: CapabilitySet::from_names(["model", "tool", "finish", "fail", "input"]),
-            provides: serde_json::from_value(json!({"tools": [{"name": "ci.run",
-                "description": "Run CI.", "input_schema": {"type": "object"}, "effects": ["exec"],
-                "idempotent": true}]}))
-            .unwrap(),
-        };
-        let stored = Announcement::from_value(&announcement.to_value()).unwrap();
-        assert_eq!(stored.capabilities, announcement.capabilities);
-        assert!(stored.provides("tool:ci.run"));
-        assert!(!stored.provides("model:ci.run"));
+        for durable_leases in [false, true] {
+            let announcement = Announcement {
+                capabilities: CapabilitySet::from_names([
+                    "model", "tool", "finish", "fail", "input",
+                ]),
+                durable_leases,
+                provides: serde_json::from_value(json!({"tools": [{"name": "ci.run",
+                    "description": "Run CI.", "input_schema": {"type": "object"}, "effects": ["exec"],
+                    "idempotent": true}]}))
+                .unwrap(),
+            };
+            let stored = Announcement::from_value(&announcement.to_value()).unwrap();
+            assert_eq!(stored.capabilities, announcement.capabilities);
+            assert_eq!(stored.durable_leases, durable_leases);
+            assert!(stored.provides("tool:ci.run"));
+            assert!(!stored.provides("model:ci.run"));
+        }
     }
 }

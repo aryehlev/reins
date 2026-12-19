@@ -262,6 +262,7 @@ fn check_origin(config: &RunConfig, origin: Origin) -> Result<(), ErrorObject> {
                         "the settings do not allow this principal to start runs with process workers ({name}); process workers run programs as the runtime's user"
                     ),
                 )
+                .with_data("source", "settings")
                 .with_data("reason", "process_workers_not_allowed")
                 .with_data("path", path));
             }

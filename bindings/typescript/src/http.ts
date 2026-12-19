@@ -21,7 +21,7 @@ import { def, validator } from "./internal/schema.ts";
 import { fireAt } from "./internal/timer.ts";
 import { type Controller, type ControllerFunction, type ModelFunction, type ModelProvider, type Tool, normalizedSpec } from "./served.ts";
 import type { Subscription } from "./subscription.ts";
-import type { PeerInfo } from "./types.ts";
+import { DURABLE_LEASES, type PeerInfo } from "./types.ts";
 
 /** The largest body a request or an answer may hold (section 11.3). */
 export const MAX_BODY = 16 * 1024 * 1024;
@@ -30,6 +30,22 @@ export const MAX_BODY = 16 * 1024 * 1024;
 const MIN_RENEW_WAIT_MS = 100;
 /** The least time a renewal may take; beyond it, a renewal is bounded by the lease's expiry. */
 const MIN_RENEW_TIMEOUT_MS = 1000;
+/**
+ * The first and the longest pause before a renewal, delta or reply that failed with a transport
+ * failure is sent again (the worker capability durable_leases, section 11.6): the pause doubles
+ * from the first to the longest, and never reaches past the time the lease would expire.
+ */
+const RESEND_FIRST_MS = 50;
+const RESEND_MOST_MS = 1000;
+/**
+ * The deltas a lease keeps while the runtime does not take them (a transport failure: the runtime
+ * is restarting): at most WAITING_DELTAS wait behind the one being sent, of at most
+ * WAITING_DELTA_BYTES together. The oldest are dropped to make room for a new one, since a delta
+ * is progress that the reply supersedes; the reply is never dropped. A single delta larger than
+ * the byte bound still waits, alone.
+ */
+const WAITING_DELTAS = 64;
+const WAITING_DELTA_BYTES = 1024 * 1024;
 const TOKEN = /^[A-Za-z0-9\-._~+/]+=*$/;
 const UNRESERVED = /^[A-Za-z0-9\-._~]$/;
 /** A protocol Name (common.schema.json#/$defs/Name). */
@@ -1086,17 +1102,34 @@ interface Held {
   expires: number;
   replied: boolean;
   ended: boolean;
-  chain: Promise<void>;
+  /**
+   * What waits to be posted, in the order the handler wrote it: deltas only, and the reply last;
+   * bounded by WAITING_DELTAS and WAITING_DELTA_BYTES (see Leaser.route).
+   */
+  queue: { body: string; delta: boolean; size: number }[];
+  /** The bytes of the deltas in queue. */
+  deltaBytes: number;
+  /** Whether a drain posts what is queued. */
+  posting: boolean;
+  /** Deltas were dropped since the last one the runtime took (logged once). */
+  dropping: boolean;
   abort: AbortController;
 }
 
-/** The announcement of a remote worker (section 11.6): what it serves, without policies. */
+/**
+ * The announcement of a remote worker (section 11.6): what it serves, without policies, and
+ * `capabilities` with the worker capability durable_leases (revision 1.4), which the Leaser always
+ * honours: it keeps a lease's work through a transport failure and sends the step again until the
+ * lease would have expired, so a runtime that restarts restores the lease and takes the reply.
+ */
 export function announcement(served: Served, name: string, version: string, capabilities: readonly string[]): Record<string, unknown> {
   const provides: Record<string, unknown> = {};
   if (served.controllers.size > 0) provides["controllers"] = namedItems(served.controllers);
   if (served.tools.size > 0) provides["tools"] = [...served.tools.values()].map((tool) => normalizedSpec(tool.spec));
   if (served.models.size > 0) provides["models"] = namedItems(served.models);
-  return { protocol: { min: 1, max: 1 }, worker: { name, version }, capabilities: [...capabilities], provides };
+  const listed = [...capabilities];
+  if (!listed.includes(DURABLE_LEASES)) listed.push(DURABLE_LEASES);
+  return { protocol: { min: 1, max: 1 }, worker: { name, version }, capabilities: listed, provides };
 }
 
 /**
@@ -1244,7 +1277,10 @@ export class Leaser {
       expires: Date.now() + expiresMs,
       replied: false,
       ended: false,
-      chain: Promise.resolve(),
+      queue: [],
+      deltaBytes: 0,
+      posting: false,
+      dropping: false,
       abort: new AbortController(),
     };
     const key = JSON.stringify([run, id]);
@@ -1278,9 +1314,46 @@ export class Leaser {
     message["id"] = held.request;
     const body = stringify(message);
     const delta = Object.hasOwn(message, "delta");
-    if (!delta) held.replied = true;
-    held.chain = held.chain.then(() => this.post(held, body, delta));
+    const size = Buffer.byteLength(body, "utf8");
+    if (!delta) {
+      held.replied = true;
+    } else {
+      // While the runtime does not take the deltas, the backlog stays bounded: the oldest waiting
+      // deltas make room for this one. Only deltas wait before the reply, which ends what is routed.
+      let dropped = false;
+      while (held.queue.length > 0 && (held.queue.length >= WAITING_DELTAS || held.deltaBytes + size > WAITING_DELTA_BYTES)) {
+        held.deltaBytes -= held.queue.shift()!.size;
+        dropped = true;
+      }
+      if (dropped && !held.dropping) {
+        held.dropping = true;
+        this.say(
+          `reins: the runtime does not take the deltas of ${held.request}: the oldest waiting deltas are dropped ` +
+            `(at most ${WAITING_DELTAS} deltas or ${WAITING_DELTA_BYTES} bytes wait)`,
+        );
+      }
+      held.deltaBytes += size;
+    }
+    held.queue.push({ body, delta, size });
+    if (!held.posting) {
+      held.posting = true;
+      void this.drain(held);
+    }
     return true;
+  }
+
+  /** Posts what is queued for the lease, in order, until the queue is empty. */
+  private async drain(held: Held): Promise<void> {
+    try {
+      for (let next = held.queue.shift(); next !== undefined; next = held.queue.shift()) {
+        if (next.delta) held.deltaBytes -= next.size;
+        await this.post(held, next.body, next.delta);
+      }
+    } catch (error) {
+      this.say(`reins: posting to the lease of ${held.request} failed: ${(error as Error).message}`);
+    } finally {
+      held.posting = false;
+    }
   }
 
   private end(held: Held, answered: boolean): void {
@@ -1290,6 +1363,8 @@ export class Leaser {
     const key = JSON.stringify([held.run, held.request]);
     if (this.requests.get(key) === held) this.requests.delete(key);
     if (!answered && !held.replied) this.responder.cancel(held.lease);
+    held.queue.length = 0;
+    held.deltaBytes = 0;
     held.abort.abort();
     this.release();
   }
@@ -1298,6 +1373,7 @@ export class Leaser {
     if (held.ended) return;
     const step = delta ? "delta" : "reply";
     const path = `${this.path}/leases/${segment(held.lease)}/${step}`;
+    let pause = RESEND_FIRST_MS;
     for (;;) {
       try {
         const answer = await this.endpoint.send("POST", path, { raw: body, signal: held.abort.signal });
@@ -1305,20 +1381,25 @@ export class Leaser {
       } catch (error) {
         if (held.abort.signal.aborted || error instanceof ClosedError) return;
         if (error instanceof TransportError) {
-          if (delta) {
-            this.say(`reins: a delta of ${held.request} was lost: ${error.message}`);
-            return;
-          }
-          if (Date.now() > held.expires) {
+          // The outcome is unknown (the runtime may be restarting): the step is sent again after a
+          // growing pause until the lease would have expired (durable_leases); a duplicate reply is
+          // answered "answered". Deltas stay in order: the next one waits for this one.
+          const left = held.expires - Date.now();
+          if (left <= 0) {
+            if (delta) {
+              this.say(`reins: a delta of ${held.request} was lost: ${error.message}`);
+              return;
+            }
             this.say(`reins: the reply to ${held.request} could not be delivered before its lease expired: ${error.message}`);
             this.end(held, true);
             return;
           }
           try {
-            await sleep(200, held.abort.signal);
+            await sleep(Math.min(pause, left), held.abort.signal);
           } catch {
             return;
           }
+          pause = Math.min(pause * 2, RESEND_MOST_MS);
           continue;
         }
         const failure = error instanceof ReinsError ? error : new ReinsError("internal", String(error));
@@ -1332,6 +1413,7 @@ export class Leaser {
         return;
       }
       if (!delta) this.end(held, true);
+      else held.dropping = false;
       return;
     }
   }
@@ -1339,10 +1421,13 @@ export class Leaser {
   /**
    * Renews the lease when half of its time is left, but at most every MIN_RENEW_WAIT_MS; a renewal
    * that has no answer once the lease expired (or within MIN_RENEW_TIMEOUT_MS) is a transport
-   * failure.
+   * failure. After a transport failure the handler keeps working and the renewal is sent again,
+   * after a pause that grows from RESEND_FIRST_MS to RESEND_MOST_MS, until the lease would have
+   * expired by its last renewal (durable_leases): a runtime that restarted has restored it.
    */
   private async renew(held: Held, expiresMs: number): Promise<void> {
     let wait = Math.max(expiresMs / 2, MIN_RENEW_WAIT_MS);
+    let pause = RESEND_FIRST_MS;
     const path = `${this.path}/leases/${segment(held.lease)}/renew`;
     for (;;) {
       try {
@@ -1357,6 +1442,7 @@ export class Leaser {
         const next = Number((renewal["expires_in_ms"] as JsonNumber).text);
         held.expires = Date.now() + next;
         wait = Math.max(next / 2, MIN_RENEW_WAIT_MS);
+        pause = RESEND_FIRST_MS;
       } catch (error) {
         if (held.abort.signal.aborted || error instanceof ClosedError) return;
         if (error instanceof TransportError) {
@@ -1365,7 +1451,8 @@ export class Leaser {
             if (!held.replied) this.end(held, false);
             return;
           }
-          wait = Math.max(left / 4, 50);
+          wait = Math.min(pause, left);
+          pause = Math.min(pause * 2, RESEND_MOST_MS);
           continue;
         }
         // cancelled, deadline_exceeded or lease_expired: the request is closed for this worker.
