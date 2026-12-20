@@ -385,9 +385,10 @@ Where the plan's sketch has no meaning on the wire, the binding says what it doe
   to the Python binding's.
 * `async with ctx.workspace.trial(patch) as trial` is `const trial = await ctx.workspace.trial(patch)`: it forks
   the run's workspace (`workspace.fork`) and applies the patch (`workspace.apply_patch`, with the text of a diff
-  or `{patch}`). The fork is never discarded: the runtime cannot discard a workspace (P7 in
-  [`docs/missing-primitives.md`](../../docs/missing-primitives.md)). `Trial` has a no-op `Symbol.asyncDispose`, so
-  `await using` works where the runtime supports it (Node 22 does not).
+  or `{patch}`). The helper does not discard the fork. Since revision 1.4 the runtime can: a run whose tools
+  include `tools.DISCARD` (`workspace.discard`) can discard a fork it no longer needs; the helper doing it is planned
+  for phase 4 of step 8 (P7 in [`docs/missing-primitives.md`](../../docs/missing-primitives.md)). `Trial` has a
+  no-op `Symbol.asyncDispose`, so `await using` works where the runtime supports it (Node 22 does not).
 * `ctx.success(diff=trial.diff, evidence=report)` is `ctx.success({diff: trial.diff, evidence: report})`: a
   `Trial` or `TrialDiff` in the output (or one of its members) finishes in that workspace and is written as
   `{"workspace": id}`. The diff itself reaches the host as the run result's `diffs`, not inside the output.
@@ -533,7 +534,7 @@ Python out, saying why, without one.
 
 What the protocol and the runtime lack for the bindings is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P7 (no workspace discard) and P8 (no served context builders,
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts) and P8 (no served context builders,
 verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
 neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
 one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no

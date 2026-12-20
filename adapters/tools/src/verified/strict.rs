@@ -258,8 +258,8 @@ pub(crate) fn path_problem(path: &str) -> Option<&'static str> {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Some("has an empty, `.` or `..` segment");
         }
-        if segment.eq_ignore_ascii_case(".git") {
-            return Some("has a `.git` segment");
+        if crate::path::is_git_alias(segment) {
+            return Some("has a `.git` segment, or one that NTFS or HFS+ reads as `.git`");
         }
     }
     None
@@ -809,11 +809,15 @@ fn apply_sections(
     Ok(node)
 }
 
-/// Why the target of a link the diff writes at `path` leaves the root or names `.git`.
+/// Why the target of a link the diff writes at `path` leaves the root or names `.git` or one of
+/// its aliases (step 8).
 fn link_problem(path: &str, target: &[u8]) -> Option<&'static str> {
     let Ok(text) = std::str::from_utf8(target) else {
         return Some("would become a link whose target is not UTF-8");
     };
+    if text.contains('\0') {
+        return Some("would become a link whose target contains a NUL byte");
+    }
     if text.is_empty() || text.starts_with('/') {
         return Some("would become a link with an empty or absolute target");
     }
@@ -825,7 +829,7 @@ fn link_problem(path: &str, target: &[u8]) -> Option<&'static str> {
                 return Some("would become a link that leads outside the directory")
             }
             ".." => depth -= 1,
-            _ if segment.eq_ignore_ascii_case(".git") => {
+            _ if crate::path::is_git_alias(segment) => {
                 return Some("would become a link into .git")
             }
             _ => depth += 1,
@@ -1036,6 +1040,187 @@ mod tests {
         assert!(link_problem("a", b"").is_some());
         assert!(link_problem("a", b"x/.Git/config").is_some());
         assert!(link_problem("a", &[0xff]).is_some());
+    }
+
+    /// Every form of a `.git` alias (section 5.6, step 2, revision 1.4).
+    const GIT_ALIASES: [&str; 12] = [
+        ".git",
+        ".GIT",
+        ".git.",
+        ".git. .",
+        ".git ",
+        ".git:x",
+        ".GiT::$INDEX_ALLOCATION",
+        "git~1",
+        "GIT~12",
+        ".g\u{200c}it",
+        "\u{feff}.git",
+        "\u{206a}.Gi\u{202e}t\u{200f}",
+    ];
+
+    /// Names that are not aliases of `.git`.
+    const NOT_ALIASES: [&str; 9] = [
+        ".github",
+        ".gitignore",
+        "git",
+        "git~",
+        "git~a",
+        "git~1x",
+        "x.git",
+        "a:.git",
+        ".g\u{200b}it",
+    ];
+
+    /// Step 2 refuses a segment that is `.git` or an alias of it, in any position of the path,
+    /// with its own reason; other names pass.
+    #[test]
+    fn paths_with_a_git_alias_break_step_2() {
+        for alias in GIT_ALIASES {
+            for path in [
+                alias.to_owned(),
+                format!("{alias}/config"),
+                format!("sub/{alias}/hooks/x"),
+            ] {
+                if path.ends_with(' ') {
+                    assert_eq!(path_problem(&path), Some("ends with white space"));
+                    continue;
+                }
+                assert_eq!(
+                    path_problem(&path),
+                    Some("has a `.git` segment, or one that NTFS or HFS+ reads as `.git`"),
+                    "{path:?}"
+                );
+            }
+        }
+        for name in NOT_ALIASES {
+            assert_eq!(path_problem(&format!("sub/{name}/x")), None, "{name:?}");
+        }
+    }
+
+    /// Step 8 refuses a link whose target has a segment that is `.git` or an alias of it, and a
+    /// target that holds a NUL byte.
+    #[test]
+    fn link_targets_with_a_git_alias_or_a_nul_break_step_8() {
+        for alias in GIT_ALIASES {
+            for target in [
+                alias.to_owned(),
+                format!("{alias}/config"),
+                format!("../{alias}/hooks"),
+                format!("x/./{alias}"),
+            ] {
+                assert_eq!(
+                    link_problem("dir/lnk", target.as_bytes()),
+                    Some("would become a link into .git"),
+                    "{target:?}"
+                );
+            }
+        }
+        for name in NOT_ALIASES {
+            assert_eq!(link_problem("dir/lnk", name.as_bytes()), None, "{name:?}");
+        }
+        for target in [&b"a\0b"[..], b"\0", b"x/\0/y", b"../\0"] {
+            assert_eq!(
+                link_problem("dir/lnk", target),
+                Some("would become a link whose target contains a NUL byte"),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// The diff that turns `old` into `new`, as the producer writes it.
+    fn produced(old: &[(&str, Kind, &[u8])], new: &[(&str, Kind, &[u8])]) -> String {
+        let tree = |files: &[(&str, Kind, &[u8])]| {
+            files
+                .iter()
+                .map(|(path, kind, content)| {
+                    (
+                        (*path).to_owned(),
+                        Node {
+                            kind: *kind,
+                            content: content.to_vec(),
+                        },
+                    )
+                })
+                .collect::<BTreeMap<String, Node>>()
+        };
+        crate::vdiff::produce(&tree(old), &tree(new), Some("rev_a"), Some("rev_b"))
+            .unwrap()
+            .0
+    }
+
+    /// The reason and `data.file` of a refusal.
+    fn refused(error: &ErrorObject) -> (&str, &str) {
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+        assert_eq!(error.data_member("stage"), Some(&Value::from("input")));
+        (
+            error
+                .data_member("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            error
+                .data_member("file")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A path with a `.git` alias is refused while the diff is read (step 2), with `bad_path`
+    /// and the path: before its sections are read (a body that breaks step 3 does not matter)
+    /// and before any state is read, so a stale base never shows.
+    #[test]
+    fn a_path_with_a_git_alias_is_refused_while_the_diff_is_read() {
+        for alias in GIT_ALIASES.iter().filter(|alias| !alias.ends_with(' ')) {
+            let path = format!("{alias}/hooks/pre-commit");
+            let text = produced(
+                &[("README.md", Kind::File, b"a\n")],
+                &[
+                    ("README.md", Kind::File, b"a\n"),
+                    (path.as_str(), Kind::Exec, b"#!/bin/sh\n"),
+                ],
+            );
+            let error = parse(&text).unwrap_err();
+            assert_eq!(refused(&error), ("bad_path", path.as_str()), "{text}");
+            // Without its body, the same diff still fails at step 2, not at step 3.
+            let head = &text[..text.find("\n\n").unwrap() + 2];
+            let error = parse(head).unwrap_err();
+            assert_eq!(refused(&error), ("bad_path", path.as_str()), "{head:?}");
+        }
+        // The first path that breaks step 2 is named, in order.
+        let text = produced(
+            &[],
+            &[
+                ("GIT~1/x", Kind::File, b"x\n"),
+                (".git./y", Kind::File, b"y\n"),
+            ],
+        );
+        assert_eq!(refused(&parse(&text).unwrap_err()), ("bad_path", ".git./y"));
+    }
+
+    /// A link whose target is or passes through a `.git` alias, or holds a NUL byte, is refused
+    /// at step 8, with `bad_path` and the link's path, after its content was computed (steps 6
+    /// and 7) and before anything is written.
+    #[test]
+    fn a_link_into_a_git_alias_or_with_a_nul_is_refused_at_step_8() {
+        let mut targets: Vec<Vec<u8>> = GIT_ALIASES
+            .iter()
+            .map(|alias| format!("../{alias}/hooks").into_bytes())
+            .collect();
+        targets.push(b"README\0.md".to_vec());
+        for target in targets {
+            let text = produced(
+                &[("README.md", Kind::File, b"a\n")],
+                &[
+                    ("README.md", Kind::File, b"a\n"),
+                    ("dir/lnk", Kind::Link, &target),
+                ],
+            );
+            let strict = parse(&text).unwrap();
+            let current: BTreeMap<String, Option<Node>> =
+                [("dir/lnk".to_owned(), None)].into_iter().collect();
+            strict.check_base(&current).unwrap();
+            let error = strict.apply(&current).unwrap_err();
+            assert_eq!(refused(&error), ("bad_path", "dir/lnk"), "{target:?}");
+        }
     }
 
     #[test]

@@ -913,10 +913,13 @@ defect and nine places where the specification said too little, all resolved in 
   transports (Go `bindings/go/worker/policies_runtime_test.go`, Python `tests/test_worker_policies_runtime.py`,
   TypeScript `test/worker-policies-runtime.test.ts`); the conformance scenarios `permissions-worker-policy` and
   `permissions-worker-policy-cancelled`. A host policy of kind `host` is still refused over HTTP: an HTTP host
-  serves its policy as its remote worker's. **Still open:** section 11.6 now says that an announcement that
-  negotiates `policies` but leaves out `provides.policies` keeps the policies of the announcement it replaces, so
-  that the first announcement of a restarting instance does not withdraw them from the other instances of its
-  name; the runtime does not do this yet (it replaces them, so a query leased in that window is denied).
+  serves its policy as its remote worker's. An announcement that negotiates `policies` but leaves out
+  `provides.policies` keeps the policies of the announcement it replaces when that one negotiated `policies` too
+  (rule K of section 11.6), so that the first announcement of a restarting instance does not withdraw them from
+  the other instances of its name; an empty list withdraws them, and so does an announcement without the
+  capability (`runtime/src/lease.rs`, tests
+  `runtime/tests/remote_workers.rs::a_restarting_instance_does_not_withdraw_the_policy_of_the_others` and the
+  unit tests of `lease.rs`).
 
 ### H2. Remote workers are not durable across a runtime restart (resolved in step 8)
 
@@ -1154,7 +1157,7 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
 | P3 | Resolved in step 8 | [P3](#p3-only-rust-can-apply-a-verified-diff-resolved-in-step-8) |
 | P6 | Resolved in step 8, on SQLite and on one machine | [P6](#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead-resolved-in-step-8) |
 | P7 | Resolved in step 8; the bindings' trial helpers do not discard their forks yet (trials in Python and TypeScript are phase 4) | [P7](#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
-| H1 | Resolved in step 8; rule K of section 11.6 (a repeated announcement keeps its policies) is specified, not yet implemented by the runtime | [H1](#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
+| H1 | Resolved in step 8, with rule K of section 11.6 (a repeated announcement that negotiates `policies` but leaves out `provides.policies` keeps the policies of the one it replaces, when that one negotiated `policies` too) | [H1](#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
 | H3 | Resolved in step 8, for host principals | [H3](#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
 | 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open, planned for phases 3 and 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
 
@@ -1177,8 +1180,9 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
   SHA-256 of the identifier, so long identifiers never collide with short ones
   ([`adapters/tools/README.md`](../adapters/tools/README.md)).
 * **The garbage-collection lock (WIN-TOOLS).** The object store's partition lock `<state>/roots/<key>/lock` is
-  taken with `File::lock_shared`/`try_lock` on Unix and with `share_mode` on Windows, from the standard library
-  (Rust 1.89), without unsafe code. A collection takes one partition at a time and skips a partition in use.
+  taken with `File::try_lock_shared`/`File::try_lock` on Unix and with `share_mode` on Windows, from the standard
+  library (Rust 1.89), without unsafe code. A collection takes one partition at a time and skips a partition in
+  use.
 * **A run created with its marks (M1).** `Engine::start_marked` stores the run's marks in the commit that creates
   it, so the runtime's `x-owner` (H3) is never missing after a crash (`core/tests/marks.rs`, and the crash rows
   of `core/tests/crash_matrix.rs`).
@@ -1215,18 +1219,28 @@ The review of phase 2 found these; each was fixed with a test that fails without
 * in the specification: a `finish` whose candidate workspace was discarded is rejected by the gate (sections 10.9
   and 10.10; now played by `workspaces-discard-fork` in all four runners), an applier may refuse what it or its platform cannot apply with a reason of its own (section 5.6), and
   five conformance scenarios and an HTTP fixture gave a reason that no longer held after H1;
-  `adapters/tools/tests/vdiff_fixtures.rs` no longer tolerates any deviation of `reins-tools` from a fixture.
+  `adapters/tools/tests/vdiff_fixtures.rs` no longer tolerates any deviation of `reins-tools` from a fixture;
+* the runtime replaced the policies of a remote worker with every announcement, so while a restarting instance
+  announced twice, a policy query leased in between was denied; it now follows rule K of section 11.6 (H1;
+  `runtime/tests/remote_workers.rs::a_restarting_instance_does_not_withdraw_the_policy_of_the_others`, and
+  `runtime/src/lease.rs::an_announcement_that_leaves_out_the_policies_keeps_those_in_effect`,
+  `::an_empty_list_of_policies_withdraws_them`, `::an_announcement_without_the_capability_replaces_the_policies`);
+* `reins-tools` refused aliases of `.git` and a NUL in a link target only in its writer, after reading the state
+  of the paths, so a diff with such a path and a stale base gave `stale_revision`; its step 2 check now refuses
+  such a path before the state of any path is read, and its step 8 check refuses such a link target before
+  anything is written, both with `bad_path` and `data.file`
+  (`adapters/tools/tests/vdiff_strict.rs::a_path_with_a_git_alias_is_refused_before_its_base_is_read`,
+  `adapters/tools/src/verified/strict.rs::paths_with_a_git_alias_break_step_2`,
+  `::a_path_with_a_git_alias_is_refused_while_the_diff_is_read`,
+  `::link_targets_with_a_git_alias_or_a_nul_break_step_8`,
+  `::a_link_into_a_git_alias_or_with_a_nul_is_refused_at_step_8`).
+
+The manifests of `reins-coding`, `reins-bench` and the facade declared Rust 1.88, below the 1.89 that
+`reins-tools` needs (`File::try_lock`); they now declare 1.89 ([`docs/releasing.md`](releasing.md), section 1).
 
 ### Still open from phase 2
 
-* **Rule K in the runtime.** Section 11.6 says that an announcement that negotiates a worker capability without
-  the members it permits keeps those of the announcement it replaces. The runtime still replaces them, so while a
-  restarting instance announces twice, a policy query leased in between is denied (H1).
-* **`reins-tools`' strict parser** refuses aliases of `.git` and a NUL in a link target through the writer's own
-  checks (still `bad_path` before anything is written), not in its step 2 and step 8 checks.
 * **`retry_after_ms`** is added by the runtime; an embedder of `reins-core` without the runtime does not get it
   (P6).
 * **`RevisionSource`** is a Rust API of the workspace provider; no member of `start` names it (8).
 * **Trial helpers** of the bindings do not discard the forks they make (P7).
-* **Minimum Rust version.** `reins-tools`, `reins-sqlite` and `reins-runtime` need Rust 1.89; the manifests of
-  `reins-coding` and of the facade still declare 1.88 ([`docs/releasing.md`](releasing.md)).

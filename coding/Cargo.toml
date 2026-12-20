@@ -4,9 +4,9 @@ description = "The Reins default coding loop and read-only reviewer, built on th
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-# reins-tools (feature `tools`, a default) needs Rust 1.88; checked with
-# `cargo +1.88.0 check --locked` (docs/releasing.md).
-rust-version = "1.88"
+# reins-tools (feature `tools`, a default) needs Rust 1.89. Before a release, check with
+# `cargo +1.89.0 check --locked` (docs/releasing.md, section 3).
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

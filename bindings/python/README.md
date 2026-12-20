@@ -415,8 +415,10 @@ Where the plan's sketch has no meaning on the wire, the binding says what it doe
   of that tool, and a model that calls no such tool raises `validation_failed`. The protocol has no structured
   model call.
 * `ctx.workspace.trial(patch)` forks the run's workspace (`workspace.fork`) and applies the patch to the fork
-  (`workspace.apply_patch`). The fork is not discarded at the end of the block: the runtime cannot discard a
-  workspace (P7 in `docs/missing-primitives.md`); the script never uses it again.
+  (`workspace.apply_patch`). The fork is not discarded at the end of the block, and the script never uses it
+  again. Since revision 1.4 the runtime can discard a workspace: a run whose tools include `tools.DISCARD`
+  (`workspace.discard`) can discard a fork it no longer needs; the helper doing it is planned for phase 4 of step 8
+  (P7 in `docs/missing-primitives.md`).
 * `trial.diff` is `{"workspace": <id>}` as output, and `ctx.success(diff=trial.diff, ...)` finishes in that
   workspace. The diff itself reaches the host as the run result's `diffs`, not inside the output.
 * `ctx.emit(name, data)` publishes with the next decision. It can be awaited, as in the sketch, or not.
@@ -569,7 +571,7 @@ Every line the binding sends in the tests is validated against the protocol's sc
 
 What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P7 (a trial workspace cannot be discarded) and P8 (no
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts) and P8 (no
 served context builders, verifiers or observers) apply to Python as they do to Go, and so do entries 1 and 2 of
 step 4 (a decide request carries neither the run's tool specifications nor its `verify.require`: `coding.repair`
 writes its checks and the gate from one list and checks that the tools it uses are tools of the run, and a script

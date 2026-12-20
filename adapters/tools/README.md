@@ -423,12 +423,15 @@ The body is what `git apply` accepts (tested in both directions, `git apply` and
 `index` lines. `VerifiedDiff` follows section 5.6 of the protocol exactly: `parse` reads the
 format strictly (exactly the members of the verification lines, paths in strictly increasing
 order, every line ending with a line feed, a section exactly where one is required, stored-only
-zlib literals that decode to their size), and `apply_to(dir)` runs the algorithm of that section:
-the state of each path read without following links, the base check (digest *and* mode;
-`stale_revision` with `data.paths` and `data.expected`, the diff's base revision), every hunk at
-exactly its stated position (no fuzz), the result check, and confinement of the result (no path
-beneath a file or link, link targets that stay inside `dir` and out of `.git`), all before
-anything is written; then it writes atomically per file. Every other refusal is
+zlib literals that decode to their size) and refuses a path with a segment that is `.git` or one of
+its aliases (`path::is_git_alias`, see [Platforms](#platforms)) with `bad_path` before it reads the
+sections; `apply_to(dir)` runs the algorithm of that section: the state of each path read without
+following links, the base check (digest *and* mode; `stale_revision` with `data.paths` and
+`data.expected`, the diff's base revision), every hunk at exactly its stated position (no fuzz),
+the result check, and confinement of the result (no path beneath a file or link; link targets that
+are UTF-8, hold no NUL byte, stay inside `dir` and have no segment that is `.git` or an alias of it),
+all before anything is written; then it writes atomically per file. The writer refuses a path in
+`.git` or one of its aliases again, as a second line of defence. Every other refusal is
 `validation_failed` with `data.reason` `bad_format`, `bad_path`, `not_regular` or
 `digest_mismatch` and `data.file`. `revert_from` applies the reverse diff with the same
 algorithm. `tests/vdiff_strict.rs` plays every fixture of `protocol/fixtures/vdiff` both ways.
@@ -526,9 +529,9 @@ that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder:
 * **The stat cache** keys files by size, last write time, creation time and attributes (the file index is not
   available on stable Rust); hashing catches what the key misses, as on Unix.
 * **The partition lock** of the object store is the file `<state>/roots/<key>/lock`. On Unix it is locked with
-  `File::lock_shared`/`try_lock` (`flock`, advisory); on Windows it is opened with `share_mode` (read and write
-  shared for a shared lock, nothing shared for an exclusive one), so a sharing violation means "held". Both come
-  from the standard library (Rust 1.89), without unsafe code.
+  `File::try_lock_shared`/`File::try_lock` (`flock`, advisory); on Windows it is opened with `share_mode` (read
+  and write shared for a shared lock, nothing shared for an exclusive one), so a sharing violation means "held".
+  Both come from the standard library (Rust 1.89), without unsafe code.
 
 ## Tests
 
@@ -543,7 +546,7 @@ outcomes of the sandbox are tested.
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`. |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
-| `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly. |
+| `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between), listings that read no file, 100 000 files. |
 | `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage). |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |

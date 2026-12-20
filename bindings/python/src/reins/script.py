@@ -528,8 +528,10 @@ class _Workspace:
         (``workspace.apply_patch``) when given, and yield the :class:`Trial`. ``patch`` is the text of a
         unified diff or an object with a ``patch`` member.
 
-        The fork is not discarded at the end of the block: the runtime has no way to discard a workspace
-        (docs/missing-primitives.md, P7). It is left alone and never used again by the script."""
+        The helper does not discard the fork at the end of the block; the script never uses it again. A run
+        whose tools include ``workspace.discard`` (``tools.DISCARD``) can discard it itself, for example with
+        ``await trial.tool(tools.DISCARD)``. A helper that does it is planned for phase 4 of step 8
+        (docs/missing-primitives.md, P7)."""
         return _TrialScope(self._ctx, patch)
 
 

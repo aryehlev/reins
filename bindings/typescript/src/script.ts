@@ -202,8 +202,10 @@ export class Trial {
   }
 
   /**
-   * Nothing: the runtime cannot discard a workspace (docs/missing-primitives.md, P7). The fork is
-   * left alone and never used again by the script. It lets `await using trial = ...` compile.
+   * Nothing: the helper does not discard the fork, and the script never uses it again. A run whose
+   * tools include workspace.discard (tools.DISCARD) can discard it itself, for example with
+   * `await trial.tool(DISCARD)`. A helper that does it is planned for phase 4 of step 8
+   * (docs/missing-primitives.md, P7). It lets `await using trial = ...` compile.
    */
   async [Symbol.asyncDispose](): Promise<void> {}
 

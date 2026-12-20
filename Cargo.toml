@@ -69,10 +69,11 @@ readme = "README.md"
 include = ["/src/**", "/README.md", "/CHANGELOG.md", "/LICENSE", "/Cargo.toml"]
 version.workspace = true
 edition.workspace = true
-# The default features `models` and `tools` need Rust 1.88 (reins-models, reins-tools), the
-# feature `sqlite` 1.89 (reins-sqlite); checked with `cargo +1.88.0 check --locked` and
-# `cargo +1.89.0 check --locked --all-features` (docs/releasing.md).
-rust-version = "1.88"
+# The default feature `tools` needs Rust 1.89 (reins-tools locks files with `File::try_lock`),
+# as does the feature `sqlite` (reins-sqlite); `models` needs 1.88 (reins-models). Before a
+# release, check with `cargo +1.89.0 check --locked -p reins` and
+# `cargo +1.89.0 check --locked --all-features` (docs/releasing.md, section 3).
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

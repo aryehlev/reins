@@ -17,7 +17,7 @@ bench/run.sh --no-build      # use the binaries already built
 bench/run.sh --out DIR       # write somewhere other than bench/out
 ```
 
-What `run.sh` needs: cargo and rustc 1.88 or later, Go 1.24 or later (`/usr/local/go/bin/go` when it exists,
+What `run.sh` needs: cargo and rustc 1.89 or later, Go 1.24 or later (`/usr/local/go/bin/go` when it exists,
 otherwise `GO` or `go` on `PATH`; it builds with `GOTOOLCHAIN=local GOFLAGS=-mod=mod`), Python 3.10 or later
 (the binding is imported from `bindings/python/src`, and the corpus runs `python3 -m unittest`), and Node.js
 22.18 or later (runs `bench/typescript/bench.ts` directly, with type stripping). `CARGO_TARGET_DIR` is

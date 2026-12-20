@@ -4,8 +4,10 @@ description = "Reins repository tools: local and disposable workspaces, file too
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-# ignore 0.4.35 and globset 0.4.22 (the versions of the lock file) need Rust 1.88; checked with
-# `cargo +1.88.0 check --locked` (docs/releasing.md).
+# File::try_lock and File::try_lock_shared (src/fsutil.rs) are stable since Rust 1.89; ignore
+# 0.4.35 and globset 0.4.22 (the versions of the lock file) need 1.88. Checked with clippy's
+# `incompatible_msrv`, not with a 1.89 toolchain; before a release, check with
+# `cargo +1.89.0 check --locked` (docs/releasing.md, section 3).
 rust-version = "1.89"
 license.workspace = true
 repository.workspace = true

@@ -97,7 +97,9 @@ pub(crate) struct Announcement {
     /// Whether the worker capability `policies` was negotiated (revision 1.4): the worker
     /// listed it, and may list `provides.policies`.
     pub policies: bool,
-    /// What it provides.
+    /// What it provides. When the worker negotiated `policies` without listing
+    /// `provides.policies`, the policies of the announcement it replaced, if that one
+    /// negotiated `policies` too.
     pub provides: WorkerProvides,
 }
 
@@ -680,15 +682,31 @@ impl Remote {
                 Some("/provides/policies"),
             ));
         }
-        let entry = Arc::new(Announcement {
-            capabilities,
-            durable_leases: WorkerCapability::DurableLeases
-                .negotiated(&announcement.capabilities, &listed),
-            policies,
-            provides: announcement.provides,
-        });
+        let durable_leases =
+            WorkerCapability::DurableLeases.negotiated(&announcement.capabilities, &listed);
+        let mut provides = announcement.provides;
         let notify = {
             let mut state = lock(&self.state);
+            // An announcement that negotiates `policies` without `provides.policies` keeps the
+            // policies of the announcement it replaces when that one negotiated `policies` too:
+            // the first announcement of a restarting instance does not take them from the other
+            // instances of its name. A list (an empty one withdraws them all) or an announcement
+            // without the capability replaces them (section 11.6, revision 1.4).
+            if policies && provides.policies.is_none() {
+                if let Some(previous) = state
+                    .announcements
+                    .get(worker)
+                    .filter(|previous| previous.policies)
+                {
+                    provides.policies.clone_from(&previous.provides.policies);
+                }
+            }
+            let entry = Arc::new(Announcement {
+                capabilities,
+                durable_leases,
+                policies,
+                provides,
+            });
             state.announcements.insert(worker.to_owned(), entry);
             state.notify(worker)
         };
@@ -2160,5 +2178,210 @@ mod tests {
             assert!(stored.provides("tool:ci.run"));
             assert!(!stored.provides("model:ci.run"));
         }
+    }
+
+    /// Announce `w`, with the worker capability `policies` when `capability` is set, and with
+    /// `provides.policies` listing `policies` when it is `Some`.
+    fn announce_policies(remote: &Remote, capability: bool, policies: Option<&[&str]>) {
+        let mut capabilities = vec!["model", "tool", "finish", "fail"];
+        if capability {
+            capabilities.push("policies");
+        }
+        let mut provides = json!({"tools": [{"name": "echo", "description": "Echo.",
+            "input_schema": {"type": "object"}, "effects": [], "idempotent": true}]});
+        if let Some(policies) = policies {
+            provides["policies"] = policies
+                .iter()
+                .map(|name| json!({"name": name}))
+                .collect::<Value>();
+        }
+        let announcement: WorkerAnnouncement = serde_json::from_value(json!({
+            "protocol": {"min": 1, "max": 1},
+            "worker": {"name": "test", "version": "1"},
+            "capabilities": capabilities,
+            "provides": provides
+        }))
+        .unwrap();
+        remote.announce("w", announcement).unwrap();
+    }
+
+    /// The body of the lease `principal` gets of `w`'s queue, which `task` filled. A request
+    /// that the registry refused instead (`task` ended) fails the test, as does an empty queue.
+    async fn granted(
+        remote: &Arc<Remote>,
+        principal: &str,
+        task: &tokio::task::JoinHandle<Result<Value, ErrorObject>>,
+    ) -> Value {
+        for _ in 0..50 {
+            if let Leased::Granted(body) = remote.lease("w", principal, 100).await.unwrap() {
+                return body;
+            }
+            assert!(!task.is_finished(), "the request was not leased");
+        }
+        panic!("nothing was leased");
+    }
+
+    /// Rule K (section 11.6, revision 1.4): an announcement that negotiates `policies` and
+    /// leaves out `provides.policies` keeps the policies of the announcement it replaces, when
+    /// that one negotiated `policies` too. It is the first announcement of a restarting instance,
+    /// which must not take the policies from the other instances of its name. It changes the
+    /// rest: here the tools.
+    #[test]
+    fn an_announcement_that_leaves_out_the_policies_keeps_those_in_effect() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        // The first announcement ever: nothing to keep.
+        announce_policies(&remote, true, None);
+        assert!(!remote.announcement("w").unwrap().provides("policy:review"));
+        announce_policies(&remote, true, Some(&["review", "audit"]));
+        let mut restarted: WorkerAnnouncement = serde_json::from_value(json!({
+            "protocol": {"min": 1, "max": 1},
+            "worker": {"name": "test", "version": "2"},
+            "capabilities": ["model", "tool", "finish", "fail", "policies"],
+            "provides": {}
+        }))
+        .unwrap();
+        remote.announce("w", restarted.clone()).unwrap();
+        let kept = remote.announcement("w").unwrap();
+        assert!(kept.policies);
+        assert!(kept.provides("policy:review"));
+        assert!(kept.provides("policy:audit"));
+        assert!(!kept.provides("tool:echo"), "the tools are replaced");
+        // What is stored with a run is the announcement in effect, policies included.
+        let stored = Announcement::from_value(&kept.to_value()).unwrap();
+        assert!(stored.provides("policy:audit"));
+        // Again and again: still kept.
+        remote.announce("w", restarted.clone()).unwrap();
+        assert!(remote.announcement("w").unwrap().provides("policy:review"));
+        // Another name keeps nothing of `w`.
+        restarted.worker.version = "3".to_owned();
+        remote.announce("v", restarted).unwrap();
+        assert!(!remote.announcement("v").unwrap().provides("policy:review"));
+    }
+
+    /// Rule K: an announcement that lists the policies replaces them, and an empty list
+    /// withdraws them all; a later announcement that leaves them out keeps none.
+    #[test]
+    fn an_empty_list_of_policies_withdraws_them() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        announce_policies(&remote, true, Some(&["review", "audit"]));
+        announce_policies(&remote, true, Some(&["audit"]));
+        let replaced = remote.announcement("w").unwrap();
+        assert!(!replaced.provides("policy:review"));
+        assert!(replaced.provides("policy:audit"));
+        announce_policies(&remote, true, Some(&[]));
+        let withdrawn = remote.announcement("w").unwrap();
+        assert!(withdrawn.policies);
+        assert!(!withdrawn.provides("policy:audit"));
+        announce_policies(&remote, true, None);
+        assert!(!remote.announcement("w").unwrap().provides("policy:audit"));
+    }
+
+    /// Rule K: an announcement that does not negotiate `policies` replaces the policies (it
+    /// serves none), and a later announcement that negotiates it again without listing them
+    /// has none to keep.
+    #[test]
+    fn an_announcement_without_the_capability_replaces_the_policies() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        announce_policies(&remote, true, Some(&["review"]));
+        announce_policies(&remote, false, None);
+        let without = remote.announcement("w").unwrap();
+        assert!(!without.policies);
+        assert!(!without.provides("policy:review"));
+        announce_policies(&remote, true, None);
+        let again = remote.announcement("w").unwrap();
+        assert!(again.policies);
+        assert!(!again.provides("policy:review"));
+    }
+
+    /// Rule K at the lease: a policy query queued while one instance restarts (between its first
+    /// and its second announcement) is leased to an instance of the name, not refused.
+    #[tokio::test]
+    async fn a_policy_query_is_leased_between_the_announcements_of_a_restart() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        announce_policies(&remote, true, Some(&["review"]));
+        // Instance A restarts: its first announcement lists the capability, not the policies.
+        announce_policies(&remote, true, None);
+        let cancel = CancelToken::new();
+        let request = Request {
+            id: "eff_1/policy".to_owned(),
+            decide: false,
+            message: json!({"v": 1, "op": "invoke", "id": "eff_1/policy",
+                "capability": "policy:review", "run": "run_1", "args": {},
+                "deadline_ms": 60_000}),
+            deltas: None,
+            resend: Resend::Yes,
+            cancel: Some(cancel.clone()),
+        };
+        let calling = remote.clone();
+        let task = tokio::spawn(async move { calling.call("w", request, None).await });
+        // Instance B leases it.
+        let body = granted(&remote, "b", &task).await;
+        assert_eq!(body["request"]["capability"], "policy:review", "{body}");
+        let lease = body["lease"].as_str().unwrap().to_owned();
+        // Instance A's second announcement changes nothing for the lease.
+        announce_policies(&remote, true, Some(&["review"]));
+        let body = json!({"v": 1, "id": "eff_1/policy", "value": {"decision": "allow"}});
+        let Value::Object(body) = body else {
+            unreachable!()
+        };
+        remote
+            .step("w", "b", &lease, Step::Reply(body, None))
+            .await
+            .unwrap();
+        let reply = task.await.unwrap().unwrap();
+        assert_eq!(reply["value"]["decision"], "allow", "{reply}");
+    }
+
+    /// A request is formed under the announcement in effect when it is leased, and its reply is
+    /// checked against the capabilities negotiated then: an announcement in between, which no
+    /// longer negotiates `input`, does not make the reply of a leased `decide` invalid.
+    #[tokio::test]
+    async fn a_reply_is_checked_against_the_set_its_request_was_leased_under() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        let announcement = |capabilities: &[&str]| -> WorkerAnnouncement {
+            serde_json::from_value(json!({
+                "protocol": {"min": 1, "max": 1},
+                "worker": {"name": "test", "version": "1"},
+                "capabilities": capabilities,
+                "provides": {"controllers": [{"name": "loop"}]}
+            }))
+            .unwrap()
+        };
+        remote
+            .announce(
+                "w",
+                announcement(&["model", "tool", "finish", "fail", "input", "policies"]),
+            )
+            .unwrap();
+        let run = CapabilitySet::from_names(["model", "tool", "finish", "fail", "input"]);
+        let request = Request {
+            id: "run_1/0".to_owned(),
+            decide: true,
+            message: json!({"v": 1, "op": "decide", "id": "run_1/0", "run": "run_1"}),
+            deltas: None,
+            resend: Resend::Yes,
+            cancel: None,
+        };
+        let calling = remote.clone();
+        let task =
+            tokio::spawn(async move { calling.call("w", request, Some((run, 60_000))).await });
+        let lease = granted(&remote, "p", &task).await["lease"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        remote
+            .announce("w", announcement(&["model", "tool", "finish", "fail"]))
+            .unwrap();
+        let body = json!({"v": 1, "id": "run_1/0", "state": {}, "action": {"type": "input",
+            "prompt": "Which version?"}});
+        let Value::Object(body) = body else {
+            unreachable!()
+        };
+        remote
+            .step("w", "p", &lease, Step::Reply(body, None))
+            .await
+            .unwrap();
+        let reply = task.await.unwrap().unwrap();
+        assert_eq!(reply["action"]["type"], "input", "{reply}");
     }
 }

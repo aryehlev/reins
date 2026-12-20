@@ -203,6 +203,48 @@ fn a_stale_base_names_the_expected_revision() {
     assert_eq!(read_back(&root), before);
 }
 
+/// Section 5.6, step 2: a path with a segment that is an alias of `.git` is refused while the
+/// diff is read, before the state of any path is read (step 4) or checked against its base (step
+/// 5). Here the file the diff would create already exists, so its base is stale: the refusal is
+/// still `bad_path` with the path, and nothing changes.
+#[test]
+fn a_path_with_a_git_alias_is_refused_before_its_base_is_read() {
+    for name in [
+        "git-short-name-path",
+        "git-ignorable-path",
+        "git-trailing-dot-path",
+        "git-stream-path",
+    ] {
+        let (_, document) = fixtures()
+            .into_iter()
+            .find(|(fixture, _)| fixture == name)
+            .unwrap_or_else(|| panic!("the fixture {name}"));
+        let text = document["diff"].as_str().unwrap();
+        let file = document["expect"]["error"]["data"]["file"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut before = tree_of(&document["before"]);
+        before.insert(
+            file.clone(),
+            ("file".to_owned(), b"already here\n".to_vec()),
+        );
+        let (_tmp, root) = root_with(&before);
+        let error = VerifiedDiff::parse(text)
+            .and_then(|diff| diff.check(&root).map(|()| diff))
+            .and_then(|diff| diff.apply_to(&root))
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{name}: {error:?}");
+        assert_eq!(
+            error.data_member("reason").unwrap(),
+            "bad_path",
+            "{name}: {error:?}"
+        );
+        assert_eq!(error.data_member("file").unwrap(), &json!(file), "{name}");
+        assert_eq!(read_back(&root), before, "{name}");
+    }
+}
+
 /// Format rule 1: only the empty text is the empty diff.
 #[test]
 fn only_the_empty_text_is_the_empty_diff() {

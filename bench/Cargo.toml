@@ -3,8 +3,8 @@ name = "reins-bench"
 description = "Benchmarks of Reins with deterministic fixtures: decision latency, time to first model output, cancellation delay, memory per session, usage accounting and verified task success."
 version.workspace = true
 edition.workspace = true
-# reins-tools and reins-models (through reins-coding) need Rust 1.88.
-rust-version = "1.88"
+# reins-tools needs Rust 1.89 and reins-models 1.88.
+rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true

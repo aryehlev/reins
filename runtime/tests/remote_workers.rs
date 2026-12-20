@@ -1529,9 +1529,16 @@ async fn an_expired_lease_reconciles_unknown_in_call() {
 /// `provides.policies` (`review`) when `policies` is set: the first and the second announcement
 /// of a worker that serves a policy (section 11.6, revision 1.4). Returns the reply.
 async fn announce_policies(server: &Server, policies: bool) -> Reply {
+    let listed = policies.then(|| json!([{"name": "review", "description": "Reviews calls."}]));
+    announce_listing(server, listed).await
+}
+
+/// The announcement of [`WORKER`] with the worker capability `policies`, and with
+/// `provides.policies` set to `policies` when it is `Some`. Returns the reply.
+async fn announce_listing(server: &Server, policies: Option<Value>) -> Reply {
     let mut provides = worker_provides();
-    if policies {
-        provides["policies"] = json!([{"name": "review", "description": "Reviews calls."}]);
+    if let Some(policies) = policies {
+        provides["policies"] = policies;
     }
     server
         .worker_post(
@@ -1608,8 +1615,9 @@ async fn an_announcement_with_policies_and_without_the_capability_is_invalid() {
 }
 
 /// The policy queries of a worker policy are leased as `invoke` `policy:review` with the ID
-/// `<effect>/policy`; the decision is the run's. When the worker announces again without the
-/// policy, a query cannot be served by it any more, and the policy denies.
+/// `<effect>/policy`; the decision is the run's. When the worker announces again with an empty
+/// list of policies, which withdraws them, a query cannot be served by it any more, and the
+/// policy denies.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_remote_worker_serves_the_policy_over_leases() {
     let server = Server::start().await;
@@ -1655,9 +1663,10 @@ async fn a_remote_worker_serves_the_policy_over_leases() {
     assert_eq!(decided["decision"], "allow", "{decided}");
     assert_eq!(decided["reason"], "fine", "{decided}");
 
-    // The worker announces again without the policy: the next query is refused at the lease,
-    // and the policy denies.
-    assert_eq!(announce_policies(&server, false).await.status, 200);
+    // The worker announces again with an empty list of policies, which withdraws them (an
+    // announcement that leaves the list out would keep them): the next query is refused at the
+    // lease, and the policy denies.
+    assert_eq!(announce_listing(&server, Some(json!([]))).await.status, 200);
     let reply = answer(
         &server,
         &decide,
@@ -1678,6 +1687,73 @@ async fn a_remote_worker_serves_the_policy_over_leases() {
     )
     .await;
     assert_eq!(reply.status, 200, "{:?}", reply.json());
+    assert_eq!(server.settle("r1").await["status"], "completed");
+    server.stop().await;
+}
+
+/// Rule K (section 11.6, revision 1.4): two instances, A and B, serve the worker policy under
+/// one name. A restarts: its first announcement negotiates `policies` without listing them. It
+/// does not withdraw the policy: B leases the policy query queued between A's first and second
+/// announcement, and its decision is the run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarting_instance_does_not_withdraw_the_policy_of_the_others() {
+    let server = Server::start().await;
+    // A and B start, each with its double announcement.
+    for _instance in ["a", "b"] {
+        assert_eq!(announce_policies(&server, false).await.status, 200);
+        assert_eq!(announce_policies(&server, true).await.status, 200);
+    }
+    start(&server, worker_policy_run("r1")).await;
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["op"], "decide", "{decide}");
+    // A restarts: its first announcement.
+    assert_eq!(announce_policies(&server, false).await.status, 200);
+    let reply = answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "ci.run", "args": {"suite": "unit"}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    // B leases the policy query.
+    let query = server.leased().await;
+    let request = &query["request"];
+    assert_eq!(request["op"], "invoke", "{query}");
+    assert_eq!(request["capability"], "policy:review", "{query}");
+    assert_eq!(request["id"], "r1/0/policy", "{query}");
+    // A's second announcement, while B holds the lease.
+    assert_eq!(announce_policies(&server, true).await.status, 200);
+    let reply = server
+        .on_lease(
+            &id_of(&query),
+            "reply",
+            Some(
+                json!({"v": 1, "id": request["id"], "value": {"decision": "allow", "reason": "B"}}),
+            ),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let call = server.leased().await;
+    assert_eq!(call["request"]["capability"], "tool:ci.run", "{call}");
+    let reply = server
+        .on_lease(
+            &id_of(&call),
+            "reply",
+            Some(json!({"v": 1, "id": call["request"]["id"], "value": {"passed": true}})),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let decided = server.wait_event("r1", "policy.decided").await;
+    assert_eq!(decided["decision"], "allow", "{decided}");
+    assert_eq!(decided["reason"], "B", "{decided}");
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["event"]["value"], json!({"passed": true}));
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
     assert_eq!(server.settle("r1").await["status"], "completed");
     server.stop().await;
 }

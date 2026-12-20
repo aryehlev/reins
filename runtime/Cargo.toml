@@ -4,7 +4,8 @@ description = "The Reins runtime process: serves hosts over JSON Lines on stdio,
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-# reins-sqlite (rusqlite 0.44) needs Rust 1.89, above the workspace's declared minimum.
+# reins-sqlite (rusqlite 0.44) and reins-tools (File::try_lock) need Rust 1.89, above the
+# workspace's declared minimum.
 rust-version = "1.89"
 license.workspace = true
 repository.workspace = true

@@ -20,7 +20,7 @@ complete: the specification and the packages that implement it (the engine, the 
 TypeScript bindings, the platforms and the conformance results). The entries marked "1.4 phase 2" are its
 second phase (workspaces across runs, verified diffs, retention and ownership), which is also complete in the
 same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
-open from phase 2" (among it, rule K of section 11.6 is specified but not yet implemented by the runtime).
+open from phase 2".
 Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
@@ -149,7 +149,10 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `Toolbox::tools_declaring_only`; the tool `workspace.discard`; `DirWorkspaces::remove_run`,
   `collect_garbage` and `collect_garbage_if_pending` (`GcReport`), with a partition lock taken one partition at
   a time; long names in the state directory hashed (`%%` and a SHA-256, C21). Every new write is interrupted in
-  `tests/across_runs.rs` and `tests/retention.rs`.
+  `tests/across_runs.rs` and `tests/retention.rs`. `VerifiedDiff` refuses a path with a segment that is an
+  alias of `.git` while it reads the diff (step 2 of section 5.6), and a link whose target has such a segment or
+  a NUL byte before it writes (step 8), both with `bad_path` and `data.file`. Rust 1.89 or newer
+  (`File::try_lock`).
 - `reins-sqlite`: migration 2 (`ended_ms` and its index), `final_runs`, `delete_run`; owner locks
   (`<store>.owners/<owner>.lock`): a lease whose owner's lock can be taken is taken over at once (P6);
   `auto_vacuum = INCREMENTAL` for new files, `reclaim`, `journal_size_limit` (`JOURNAL_SIZE_LIMIT`, 64 MiB) and
@@ -158,11 +161,14 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - `reins-runtime`: `retention.*` settings (`workspaces_after_ms`, `runs_after_ms`, `sweep_interval_ms`,
   `sweep_batch`, `reclaim_pages`) and the sweeper; `--compact`; `sqlite.allow_network_filesystem`;
   `http.principals.<p>.runs` (`"all"` or `"own"`, the mark `x-owner`) and `http.principals.<p>.remote_workers`
-  (`denied`, `remote_worker_not_allowed`); policies of kind `worker` over pipes and leased over HTTP; `conflict`
+  (`denied`, `remote_worker_not_allowed`); policies of kind `worker` over pipes and leased over HTTP, where an
+  announcement that negotiates `policies` without `provides.policies` keeps the policies of the announcement it
+  replaces (rule K of section 11.6); `conflict`
   `run_owned` with `data.retry_after_ms`, and a startup recovery that retries once the runs another process held
   when their leases lapse. Rust 1.89 or newer.
 - `reins-coding`: `RepoContext` builds its map and reads the rules files at the run's base revision (with
-  `list_entries` and `read_at`), and `ReviewAgent` uses `Toolbox::fs_read_tools`.
+  `list_entries` and `read_at`), and `ReviewAgent` uses `Toolbox::fs_read_tools`. With its default feature
+  `tools` it needs Rust 1.89, as `reins-tools` does.
 
 #### Rust crates, 1.4 phase 1
 
@@ -403,6 +409,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   serves a policy of kind `host` say that the runtime refuses that kind over HTTP and point to
   `permissions-worker-policy`. `adapters/tools/tests/vdiff_fixtures.rs` tolerates no deviation from a fixture
   any more.
+- Rust crates, 1.4 phase 2: `reins-coding`, `reins-bench` and the facade `reins` declare `rust-version` 1.89
+  (was 1.88), because they depend on `reins-tools`, which needs 1.89. `reins-models` stays at 1.88; `reins-protocol`,
+  `reins-core` and `reins-mcp` stay at 1.85.
 - Protocol 1.4, phase 2: the reasons of the invalid fixtures
   `invalid/adapter/WorkerHelloReply/provides-policies.json` and
   `invalid/adapter/WorkerAnnouncement/provides-policies.json` now name the missing worker capability
