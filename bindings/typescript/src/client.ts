@@ -33,8 +33,11 @@ import { MAX_QUEUED_BYTES, MAX_QUEUED_EVENTS, Subscription, type SubscriptionOwn
 import {
   ALL_CAPABILITIES,
   BASE_CAPABILITIES,
+  HOST_CAPABILITIES,
+  WORKER_POLICIES,
   type ArtifactChunk,
   type ArtifactRef,
+  type DiffRef,
   type HelloResult,
   PROTOCOL_VERSION,
   type PeerInfo,
@@ -49,6 +52,7 @@ import {
   chunkBytes,
 } from "./types.ts";
 import type { RunConfig } from "./config.ts";
+import { type VerifiedDiff, verifiedDiffOf } from "./vdiff.ts";
 
 /** The environment variable that names the reins-runtime executable when options.runtime is empty. */
 export const RUNTIME_ENV = "REINS_RUNTIME";
@@ -114,7 +118,10 @@ export interface ClientOptions extends RuntimeFlags {
    * The capabilities offered in hello. The negotiated set governs every controller this host
    * serves. Absent means every capability of version 1, narrowed to what every served controller
    * that declares its capabilities handles (script controllers do), so that the runtime refuses
-   * what such a controller would drop. A set given here is offered as it is.
+   * what such a controller would drop, and the host capability worker_policies (revision 1.4), so
+   * that runs may name a policy a worker serves (workerPolicy). A set given here is offered as it
+   * is; host capabilities in it (HOST_CAPABILITIES) are negotiated for the connection, not for
+   * controllers (hasCapability).
    */
   capabilities?: readonly string[];
   /** Controllers this host serves, by name; runs select one with hosted(name). */
@@ -371,6 +378,8 @@ export class Client implements SubscriptionOwner {
   private resolveFinished!: (error: Error) => void;
   private helloResult: HelloResult | undefined;
   private negotiated: string[] = [];
+  /** The host capabilities offered in hello and answered (section 3.3). */
+  private hostNegotiated: string[] = [];
   private readonly served: Served;
   private readonly responder: Responder;
   private readonly readerDone: Promise<void>;
@@ -464,22 +473,20 @@ export class Client implements SubscriptionOwner {
    * streams resumed with Last-Event-ID and keep the queue bounds of a pipe. There is no hello for
    * hosts over HTTP and no runtime process: close aborts the requests in flight.
    *
-   * Controllers, tools and models in options are served over the remote-worker lease protocol
-   * (section 11.6) as the remote worker options.worker, with the same handler code as on a pipe;
-   * start rewrites a host controller this client serves into that worker's. Policies cannot be
-   * served over HTTP.
+   * Controllers, tools, models and policies in options are served over the remote-worker lease
+   * protocol (section 11.6) as the remote worker options.worker, with the same handler code as on
+   * a pipe; start rewrites a host controller this client serves into that worker's. Policies are
+   * announced in a second announcement once the runtime's answer lists the worker capability
+   * policies (revision 1.4); a run names one with workerPolicy(options.worker, name).
    */
   static async connectHTTP(url: string, token: string, options: HttpClientOptions = {}): Promise<Client> {
-    if (Object.hasOwn(options, "policies")) {
-      throw new TypeError(
-        "reins: policies cannot be served over HTTP: a remote worker provides controllers, tools and models (protocol section 11.6); use a static policy and answer its defer rules with resolve",
-      );
-    }
     const served = servedMaps(options);
-    const serving = served.controllers.size + served.tools.size + served.models.size > 0;
+    const serving = served.controllers.size + served.tools.size + served.models.size + served.policies.size > 0;
     const worker = options.worker;
     if (serving && worker === undefined) {
-      throw new TypeError("reins: serving controllers, tools or models over HTTP needs options.worker, the name of the remote worker they are served as");
+      throw new TypeError(
+        "reins: serving controllers, tools, models or policies over HTTP needs options.worker, the name of the remote worker they are served as",
+      );
     }
     if (worker !== undefined && !NAME.test(worker)) {
       throw new TypeError(`reins: the worker name ${JSON.stringify(worker)} is not a protocol name (letters, digits, _ . -, at most 128)`);
@@ -504,7 +511,15 @@ export class Client implements SubscriptionOwner {
     if (worker === undefined) return client;
     const offered = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
     const peer = { name: options.host?.name || "reins-ts", version: options.host?.version || VERSION };
-    const leaser = new Leaser(endpoint, served, worker, announcement(served, peer.name, peer.version, offered), log, options.leases ?? 16);
+    const leaser = new Leaser(
+      endpoint,
+      served,
+      worker,
+      announcement(served, peer.name, peer.version, offered),
+      log,
+      options.leases ?? 16,
+      announcement(served, peer.name, peer.version, offered, true),
+    );
     leaser.onAnnounce = (result) => {
       const hello = toPlain(result) as unknown as HelloResult;
       client.helloResult = hello;
@@ -555,7 +570,7 @@ export class Client implements SubscriptionOwner {
   private async handshake(): Promise<void> {
     const host = { name: this.options.host?.name || "reins-ts", version: this.options.host?.version || VERSION };
     const { controllers, tools, models, policies } = this.served;
-    const offered = this.options.capabilities !== undefined ? [...this.options.capabilities] : servedCapabilities(controllers);
+    const offered = this.options.capabilities !== undefined ? [...this.options.capabilities] : [...servedCapabilities(controllers), WORKER_POLICIES];
     const params: Record<string, unknown> = { protocol: SUPPORTED, host, capabilities: offered };
     const provides: Record<string, unknown> = {};
     if (controllers.size > 0) provides["controllers"] = namedItems(controllers);
@@ -575,6 +590,7 @@ export class Client implements SubscriptionOwner {
     }
     this.helloResult = result;
     this.negotiated = negotiate(offered, result.capabilities);
+    this.hostNegotiated = offered.filter((name) => HOST_CAPABILITIES.includes(name) && result.capabilities.includes(name));
   }
 
   /** The runtime's answer to hello. */
@@ -589,13 +605,20 @@ export class Client implements SubscriptionOwner {
     return this.helloResult;
   }
 
-  /** The negotiated capability set of the connection: what the controllers this host serves may use. */
+  /**
+   * The negotiated capability set of the connection: what the controllers this host serves may
+   * use. Host capabilities never govern a run and are not in it.
+   */
   get capabilities(): string[] {
     return [...this.negotiated];
   }
 
-  /** Whether the capability was negotiated. */
+  /**
+   * Whether the capability was negotiated. For a host capability (HOST_CAPABILITIES): whether
+   * hello offered it and the runtime answered it; over HTTP every host capability is in effect.
+   */
   hasCapability(name: string): boolean {
+    if (HOST_CAPABILITIES.includes(name)) return this.http !== undefined || this.hostNegotiated.includes(name);
     return this.negotiated.includes(name);
   }
 
@@ -775,6 +798,18 @@ export class Client implements SubscriptionOwner {
       if (chunk.next <= offset) throw new ReinsError("internal", "the artifact read made no progress");
       offset = chunk.next;
     }
+  }
+
+  /**
+   * Reads the verified diff of one of the run's results (a DiffRef of RunResult.diffs) with
+   * readArtifact and parses it (protocol section 5.6). The content must have the reference's
+   * digest and size when it states them, and a diff that is not empty must lead from the
+   * reference's base revision to its revision; otherwise validation_failed with data.reason
+   * "digest_mismatch" or "bad_format" and data.ref. Apply it with VerifiedDiff.applyTo.
+   */
+  async verifiedDiff(run: string, ref: DiffRef, options: CallOptions = {}): Promise<VerifiedDiff> {
+    const { content } = await this.readArtifact(run, ref.ref, options);
+    return verifiedDiffOf(content, ref);
   }
 
   /**
@@ -1130,11 +1165,14 @@ export function combine(a: AbortSignal | undefined, b: AbortSignal | undefined):
   return AbortSignal.any([a, b]);
 }
 
-/** base ∪ (offered ∩ answered) (section 3.2), in the order of ALL_CAPABILITIES and then of offered. */
+/**
+ * base ∪ (offered ∩ answered) (section 3.2), in the order of ALL_CAPABILITIES and then of offered,
+ * without the host capabilities, which never govern a run (section 3.3).
+ */
 export function negotiate(offered: readonly string[], answered: readonly string[]): string[] {
   const set = new Set(BASE_CAPABILITIES);
   const theirs = new Set(answered);
-  for (const name of offered) if (theirs.has(name)) set.add(name);
+  for (const name of offered) if (theirs.has(name) && !HOST_CAPABILITIES.includes(name)) set.add(name);
   const list: string[] = [];
   for (const name of [...ALL_CAPABILITIES, ...offered]) {
     if (set.has(name) && !list.includes(name)) list.push(name);

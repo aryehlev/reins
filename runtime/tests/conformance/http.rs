@@ -50,6 +50,9 @@ pub struct Principal {
     pub workers: Vec<String>,
     pub act_for_others: bool,
     pub process_workers: bool,
+    /// `"runs": "own"`: the principal reaches only the runs it started (section 11.2, revision
+    /// 1.4).
+    pub own_runs: bool,
 }
 
 /// An obviously fake token of the test: random, never written anywhere but the token file the
@@ -102,6 +105,9 @@ impl Server {
             }
             if principal.process_workers {
                 entry["process_workers"] = json!(true);
+            }
+            if principal.own_runs {
+                entry["runs"] = json!("own");
             }
             entries.insert(principal.name.to_owned(), entry);
         }
@@ -1107,20 +1113,17 @@ fn rewrite_start(shared: &Shared, mut body: Value) -> Value {
     body
 }
 
-/// `hello` of the pipe host: the announcement of the remote worker (without policies, which a
-/// remote worker cannot provide); the answer is `HostHelloResult`, as on a pipe.
+/// `hello` of the pipe host: the announcement of the remote worker; the answer is
+/// `HostHelloResult`, as on a pipe. The host's policies are served too, with the worker
+/// capability `policies` (section 11.6, revision 1.4): see [`announce`].
 fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, CallError> {
     let Some(worker) = shared.worker.clone() else {
         return Err(CallError::Protocol(json!({"code": "unsupported_op",
             "message": "there is no hello for hosts over HTTP (protocol section 11.1)", "data": {"op": "hello"}})));
     };
     let mut provides = params["provides"].as_object().cloned().unwrap_or_default();
-    if provides.remove("policies").is_some() {
-        return Err(CallError::Broken(
-            "the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http".into(),
-        ));
-    }
-    let serving = !provides.is_empty();
+    let policies = provides.remove("policies");
+    let serving = !provides.is_empty() || policies.is_some();
     // The worker capability `durable_leases` (section 11.6, revision 1.4): this worker keeps a
     // lease's work through a restart of the runtime, renewing it and sending its steps again.
     let mut capabilities = params["capabilities"]
@@ -1128,6 +1131,9 @@ fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, Ca
         .cloned()
         .unwrap_or_default();
     capabilities.push(json!("durable_leases"));
+    if policies.is_some() {
+        capabilities.push(json!("policies"));
+    }
     let announcement = json!({
         "protocol": params["protocol"],
         "worker": params["host"],
@@ -1135,6 +1141,7 @@ fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, Ca
         "provides": provides,
     });
     *lock(&shared.announcement) = Some(announcement);
+    *lock(&shared.policies) = policies;
     let answer = announce(shared)?;
     if serving && !shared.leasing.swap(true, Ordering::SeqCst) {
         for _ in 0..8 {
@@ -1146,14 +1153,34 @@ fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, Ca
     Ok(answer)
 }
 
+/// Announce the remote worker. With policies to serve, twice (section 11.6, revision 1.4): first
+/// without `provides.policies`, and once the response lists the worker capability `policies`,
+/// again with them. The answer is the last response.
 fn announce(shared: &Shared) -> Result<Value, CallError> {
     let worker = shared.worker.clone().unwrap_or_default();
     let announcement = lock(&shared.announcement).clone().unwrap_or(json!({}));
     let target = format!("/v1/workers/{}/hello", segment(&worker));
-    shared
-        .call(&shared.sockets, "POST", target, Some(&announcement), 0)?
-        .0
-        .ok_or_else(|| CallError::Broken("announce: HTTP 204".into()))
+    let post = |announcement: &Value| {
+        shared
+            .call(&shared.sockets, "POST", target.clone(), Some(announcement), 0)?
+            .0
+            .ok_or_else(|| CallError::Broken("announce: HTTP 204".into()))
+    };
+    let answer = post(&announcement)?;
+    let Some(policies) = lock(&shared.policies).clone() else {
+        return Ok(answer);
+    };
+    let negotiated = answer["capabilities"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|name| name == "policies"));
+    if !negotiated {
+        return Err(CallError::Broken(
+            "the runtime did not list the worker capability policies; the host's policies cannot be served over HTTP".into(),
+        ));
+    }
+    let mut full = announcement;
+    full["provides"]["policies"] = policies;
+    post(&full)
 }
 
 /// Lease the requests addressed to the remote worker, one long poll at a time, until the bridge

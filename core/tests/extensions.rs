@@ -451,6 +451,213 @@ async fn a_resolver_serves_worker_controllers_workers_and_tools_per_run() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A worker policy (revision 1.4)
+
+/// A resolver whose worker `guard` serves the policy `paths` while `present` holds: it allows
+/// `{"mode": "allow"}`, defers `{"mode": "ask"}` and denies the rest.
+#[derive(Default)]
+struct Guard {
+    present: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl Extensions for Guard {
+    async fn open(&self, _run: RunInfo<'_>) -> Result<(), ErrorObject> {
+        Ok(())
+    }
+
+    async fn worker_policy(
+        &self,
+        _run: RunInfo<'_>,
+        worker: &Name,
+        name: &Name,
+    ) -> Option<Arc<dyn Policy>> {
+        let served = self.present.load(Ordering::SeqCst)
+            && worker.as_str() == "guard"
+            && name.as_str() == "paths";
+        served.then(|| Arc::new(GuardPolicy) as Arc<dyn Policy>)
+    }
+}
+
+struct GuardPolicy;
+
+#[async_trait]
+impl Policy for GuardPolicy {
+    async fn decide(&self, query: PolicyQuery) -> PolicyDecision {
+        let (decision, reason) = match query.args.get("mode").and_then(Value::as_str) {
+            Some("allow") => (PolicyDecisionKind::Allow, None),
+            Some("ask") => (PolicyDecisionKind::Defer, None),
+            _ => (
+                PolicyDecisionKind::Deny,
+                Some("the guard says no".to_owned()),
+            ),
+        };
+        PolicyDecision {
+            decision,
+            reason,
+            deadline_ms: None,
+        }
+    }
+}
+
+fn guarded_config(worker: &str) -> reins_protocol::config::RunConfig {
+    config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "c"},
+        "workers": {worker: {"command": ["guard"]}},
+        "tools": ["noop"],
+        "policy": {"kind": "worker", "worker": "guard", "name": "paths"},
+        "grants": []
+    }))
+}
+
+/// noop ask → noop allow → noop deny → finish with what each gave.
+fn guarded(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let mut state = call.state.clone();
+    let mut seen = state
+        .get("seen")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let ControllerEvent::Tool { result, .. } = &call.event {
+        seen.push(match result {
+            Ok(output) => output.value.clone(),
+            Err(error) => json!(error.code.as_str()),
+        });
+    }
+    let next = match seen.len() {
+        0 => json!({"type": "tool", "name": "noop", "args": {"mode": "ask"}}),
+        1 => json!({"type": "tool", "name": "noop", "args": {"mode": "allow"}}),
+        2 => json!({"type": "tool", "name": "noop", "args": {"mode": "deny"}}),
+        _ => json!({"type": "finish", "output": {"seen": seen}}),
+    };
+    state.insert("seen".into(), json!(seen));
+    Ok(Decision::new(state, action(next)))
+}
+
+fn guarded_engine(harness: &Harness, guard: Arc<Guard>) -> Engine {
+    // A host policy of the same name is registered: a worker policy never falls back to it.
+    let allow_all = |_query: &PolicyQuery| PolicyDecision {
+        decision: PolicyDecisionKind::Allow,
+        reason: None,
+        deadline_ms: None,
+    };
+    harness
+        .builder()
+        .extensions(guard)
+        .controller("c", controller(FnController::new(guarded)))
+        .tool(tool(noop("noop")))
+        .policy("paths", Arc::new(FnPolicy(allow_all)))
+        .build()
+        .unwrap()
+}
+
+fn decisions(events: &[Value]) -> Vec<(String, Option<String>)> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "policy.decided")
+        .map(|event| {
+            (
+                event["decision"].as_str().unwrap().to_owned(),
+                event["reason"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// `config.policy` of kind `worker` is the policy the run's worker serves: asked like a host
+/// policy, with no fallback to a registration of the same name; a start whose worker is not
+/// configured, or serves no such policy, is refused at the member that names it; and when the
+/// worker is gone (here: not served again at recovery) every action is denied.
+#[tokio::test]
+async fn a_worker_policy_decides_and_denies_when_its_worker_is_gone() {
+    let harness = Harness::new();
+    let guard = Arc::new(Guard::default());
+    let engine = guarded_engine(&harness, guard.clone());
+
+    // Refused at start, before anything is created.
+    for (name, worker, path) in [
+        ("unserved", "guard", "/config/policy/name"),
+        ("unconfigured", "other", "/config/policy/worker"),
+    ] {
+        guard
+            .present
+            .store(name == "unconfigured", Ordering::SeqCst);
+        let refused = engine
+            .start(start_params(name, json!({}), None, guarded_config(worker)))
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "validation_failed", "{refused}");
+        assert_eq!(refused.data_member("stage"), Some(&json!("config")));
+        assert_eq!(refused.data_member("path"), Some(&json!(path)), "{refused}");
+        assert!(harness.store.load(&run_id(name)).await.unwrap().is_none());
+    }
+
+    // Served: allow, defer and deny as the worker decides.
+    guard.present.store(true, Ordering::SeqCst);
+    let run = engine
+        .start(start_params(
+            "guarded",
+            json!({}),
+            None,
+            guarded_config("guard"),
+        ))
+        .await
+        .unwrap()
+        .run;
+    let request = approval(&engine, &run).await;
+    engine.resolve(&run, &request, allow()).await.unwrap();
+    let result = ended(&engine, &run).await;
+    assert_eq!(
+        result.output,
+        Some(json!({"seen": ["ok", "ok", "denied"]})),
+        "{result:?}"
+    );
+    let events = all_events(&engine, &run).await;
+    assert_eq!(
+        decisions(&events),
+        [
+            ("defer".to_owned(), None),
+            ("allow".to_owned(), None),
+            ("deny".to_owned(), Some("the guard says no".to_owned())),
+        ]
+    );
+
+    // Gone: another engine recovers the run while the worker serves nothing.
+    let run = engine
+        .start(start_params(
+            "orphaned",
+            json!({}),
+            None,
+            guarded_config("guard"),
+        ))
+        .await
+        .unwrap()
+        .run;
+    let request = approval(&engine, &run).await;
+    engine.shutdown().await;
+    guard.present.store(false, Ordering::SeqCst);
+    let other = guarded_engine(&harness, guard.clone());
+    other.resolve(&run, &request, allow()).await.unwrap();
+    let result = ended(&other, &run).await;
+    assert_eq!(
+        result.output,
+        Some(json!({"seen": ["ok", "denied", "denied"]})),
+        "{result:?}"
+    );
+    let gone = "the policy paths of the worker guard is not available".to_owned();
+    assert_eq!(
+        decisions(&all_events(&other, &run).await),
+        [
+            ("defer".to_owned(), None),
+            ("deny".to_owned(), Some(gone.clone())),
+            ("deny".to_owned(), Some(gone)),
+        ]
+    );
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
 // Context
 
 /// `context` without `builder` means the runtime's default (section 9): the engine's

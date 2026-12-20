@@ -1,0 +1,91 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-worker-policy",
+  "category": "permissions",
+  "title": "A policy served by a remote worker decides tool calls; a call it denies never runs",
+  "description": "The run's policy is of kind worker (protocol section 9, revision 1.4): the policy review, served by the remote worker conformance-host, which lists the worker capability policies and announces its policies again once the response lists that capability (section 11.6). The runtime leases each policy query to the worker as an invoke of policy:review (section 7.8). The policy allows note and denies erase: the denied call fails with denied and data.source policy, the tool is never invoked, and policy.decided records each decision with the policy's reason.",
+  "spec": ["7.8", "9", "11.6", "10.4", "3.3"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {"pipes": "On a pipe the host serves its policy itself, as a policy of kind host; a policy of kind worker served by the host's remote worker exists only over HTTP."},
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "keep"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "note", "value": {"noted": true}}},
+            "action": {"type": "tool", "name": "erase", "args": {"all": true}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "erase", "error": {"code": "denied", "data": {"source": "policy"}}}},
+            "action": {"type": "finish", "output": {"$from": "/event/error/code"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": true}}]
+      },
+      "erase": {
+        "description": "Erase every note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"erased": true}}]
+      }
+    },
+    "policies": {
+      "review": {
+        "rules": [
+          {"when": {"tool": "erase"}, "decision": "deny", "reason": "erasing needs a person"},
+          {"decision": "allow", "reason": "reviewed"}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "note": "The announcement's response lists the worker capability policies.", "expect": {"capabilities": {"$contains": "policies"}}},
+    {
+      "op": "start",
+      "run": "review",
+      "task": {"input": {}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "worker", "worker": "conformance-host", "name": "act"},
+        "workers": {"conformance-host": {"kind": "remote"}},
+        "tools": ["note", "erase"],
+        "policy": {"kind": "worker", "worker": "conformance-host", "name": "review"}
+      }
+    },
+    {"op": "await", "run": "review", "status": "completed", "expect": {"output": "denied"}},
+    {"op": "calls", "kind": "policy", "name": "review", "expect": {"invoked": 2, "requests": [{"tool": "note"}, {"tool": "erase"}]}},
+    {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 1}},
+    {"op": "calls", "kind": "tool", "name": "erase", "expect": {"invoked": 0}},
+    {
+      "op": "events",
+      "run": "review",
+      "after": 0,
+      "types": [
+        "run.started",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "policy.decided", "tool.failed",
+        "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {},
+          {}, {"tool": "note", "decision": "allow", "reason": "reviewed"}, {}, {},
+          {}, {"tool": "erase", "decision": "deny", "reason": "erasing needs a person"}, {"tool": "erase", "error": {"code": "denied", "data": {"source": "policy"}}},
+          {}, {}
+        ]
+      }
+    }
+  ]
+}

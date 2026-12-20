@@ -29,6 +29,11 @@ tokio = { workspace = true }
 # `cache` for prepared-statement caching; the other default feature only concerns WebAssembly.
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "cache"] }
 
+# `statfs`, to refuse a store on a network file system (`src/fs.rs`). Already a dependency of
+# reins-tools; safe wrappers, no `unsafe` in this crate.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 # Temporary database files for the tests.

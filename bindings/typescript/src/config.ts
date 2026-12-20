@@ -115,6 +115,8 @@ export interface WorkerProvides {
   controllers?: NamedItem[];
   tools?: ToolSpec[];
   models?: NamedItem[];
+  /** Policies (revision 1.4): a worker entry with them needs the host capability worker_policies. */
+  policies?: NamedItem[];
 }
 
 /**
@@ -172,8 +174,16 @@ export interface HostPolicy {
   name: string;
 }
 
+/** A policy a worker of the run serves (section 9, revision 1.4). */
+export interface WorkerPolicy {
+  kind: "worker";
+  /** The key of the worker in the run's workers. */
+  worker: string;
+  name: string;
+}
+
 /** The policy of a run. */
-export type PolicyConfig = StaticPolicy | HostPolicy;
+export type PolicyConfig = StaticPolicy | HostPolicy | WorkerPolicy;
 
 /** A static policy: the rules in order, then the default. */
 export function staticPolicy(defaultDecision: string, ...rules: PolicyRule[]): StaticPolicy {
@@ -183,6 +193,19 @@ export function staticPolicy(defaultDecision: string, ...rules: PolicyRule[]): S
 /** Refers to a policy this host serves under name. */
 export function hostPolicy(name: string): HostPolicy {
   return { kind: "host", name };
+}
+
+/**
+ * Refers to the policy name that the worker `worker` (its key in the run's workers) serves
+ * (section 9, revision 1.4). The runtime asks the worker with invoke policy:<name>, within the
+ * query's deadline_ms; an error or no answer in time is deny. Starting such a run needs the host
+ * capability worker_policies, which a host offers in hello by default (over HTTP it is always in
+ * effect). The worker serves it with serve or serveHTTP of "reins/worker" and options.policies, or
+ * Client.connectHTTP with worker and policies: connectHTTP does not rewrite a host policy, so a
+ * run of an HTTP client names workerPolicy(options.worker, name).
+ */
+export function workerPolicy(worker: string, name: string): WorkerPolicy {
+  return { kind: "worker", worker, name };
 }
 
 /** Refers to a policy this host serves under name, with its implementation, which an Agent registers. */

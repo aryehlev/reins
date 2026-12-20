@@ -1,5 +1,5 @@
-//! Per-run resolution of extensions: where the controller, tools, model providers, host policies
-//! and context builders of a run come from.
+//! Per-run resolution of extensions: where the controller, tools, model providers, host and
+//! worker policies and context builders of a run come from.
 //!
 //! An [`Engine`](crate::engine::Engine) has static registrations made with its builder: native
 //! controllers (as [`ControllerFactory`]s), tools, providers, policies and builders. That is
@@ -109,6 +109,20 @@ pub trait Extensions: Send + Sync {
 
     /// The host policy `config.policy` names. `None`: the engine's registration.
     async fn policy(&self, _run: RunInfo<'_>, _name: &Name) -> Option<Arc<dyn Policy>> {
+        None
+    }
+
+    /// The policy `name` that the worker `worker` of `config.workers` serves, when
+    /// `config.policy` is of kind `worker` (revision 1.4). The engine has no registrations of
+    /// worker policies: `None` refuses the run at `start` (`validation_failed`, stage `config`,
+    /// path `/config/policy/name`) and, at recovery, the policy is missing and denies every
+    /// action. A policy whose worker went away answers `deny` itself.
+    async fn worker_policy(
+        &self,
+        _run: RunInfo<'_>,
+        _worker: &Name,
+        _name: &Name,
+    ) -> Option<Arc<dyn Policy>> {
         None
     }
 

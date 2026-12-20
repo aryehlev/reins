@@ -106,6 +106,41 @@ JSON layer keeps them) is a `bigint`; other numbers are doubles. Values passed t
 per line, no duplicate member names, at most 16 MiB; an unpaired surrogate escape fails only its message
 (`invalid_message` with `data.path`), or the connection when it is in the `id`.
 
+## Applying the change
+
+A completed run that changed a workspace carries one verified diff per workspace (`RunResult.diffs`, protocol
+section 5.6): a header with the base and result revisions, one `reins-file:` line per path with the base and result
+digests and modes, then the git sections. `verifiedDiff` (on `Client` and an agent's `Run`) reads it with
+`readArtifact`, checks it against the reference's size, digest and revisions, and parses it; `applyTo` writes it to a
+checkout:
+
+```ts
+const result = await run.wait();
+const diff = await run.verifiedDiff(result.diffs[0]!);
+try {
+  await diff.applyTo("/src/app");
+} catch (error) {
+  if (error instanceof ReinsError && error.code === Code.StaleRevision) {
+    // error.data.paths: the paths that are not at the diff's base
+  }
+}
+```
+
+`VerifiedDiff.parse(text)` (a `Uint8Array` or a string) checks steps 1 to 3 of section 5.6 (header, paths, body)
+without touching a file system; `check(directory)` also checks the directory (steps 4 to 8: what is at each path,
+every base, every result in memory, and that no path goes through a file or link and no link points out of the
+directory) and writes nothing. `applyTo` checks the same, then writes: new content to temporary files flushed with
+their mode, links as temporary links, each renamed over its path, deletions last, directories synced; a failure part
+of the way leaves no temporary file, and the paths already written are the ones applying again reports as stale. The
+first failing step decides the refusal: `stale_revision` (`data.paths` in the diff's order, `data.expected` the base
+revision) when a base differs, otherwise `validation_failed` with `data.stage` `input` and `data.reason`
+(`VerifiedDiffReason`) `bad_format`, `bad_path` (`data.file`), `not_regular` (`data.file`), `digest_mismatch`
+(`data.file`), and for this host `too_large` (a file over `MAX_VERIFIED_FILE`, 1 GiB: `data.limit`, `data.size`,
+`data.file`) and, on Windows, `windows_name` (a path Windows cannot hold, checked before the directory is read) and
+`links_unsupported` (a diff that creates a link). On Windows a file reads as mode `100644`. An I/O error rejects as
+the Node error it is. An empty diff (no change) applies to anything. The Go and Python bindings refuse the same diffs
+with the same reasons; the tests play every case of `protocol/fixtures/vdiff`.
+
 ## Errors
 
 A failed operation rejects with a `ReinsError` (`code`, `message`, `retryable`, `data`, as the runtime sent them).
@@ -171,9 +206,15 @@ deltas are dropped (a delta is progress; the dropping is logged once per outage)
 `start` turns a controller of kind `host` that the client serves into the remote worker's
 (`{kind: "worker", worker}`) and adds the worker to the configuration's `workers` as `{kind: "remote"}`
 (`remoteWorker()`); a tool or model the client serves is named as on a pipe. When the runtime restarts, the loop
-announces the worker again. `policies` is refused with a `TypeError`: a remote worker cannot provide a policy
-(section 11.6), and the runtime refuses a policy of kind `host` over HTTP; use a static policy whose `defer` rules
-the host answers with `resolve`. Without `options.worker` nothing is announced and `hello` throws.
+announces the worker again. `options.policies` serves policies as the remote worker's (revision 1.4, H1): the
+announcement lists the worker capability `policies` (`POLICIES`) without `provides.policies`, and once the
+runtime's answer lists `policies` a second announcement provides them; only then are policy queries (`invoke`
+`policy:<name>`, leased, with the query's `deadline_ms`) answered, and until then they get
+`unsupported_capability`. Both announcements go again whenever the runtime asks for one. `start` does not rewrite
+a policy of kind `host`, which the runtime refuses over HTTP: a run names the remote worker's policy with
+`workerPolicy(options.worker, name)`. Over HTTP every host capability is in effect, so
+`hasCapability(WORKER_POLICIES)` is true. Without `options.worker` nothing is announced and `hello` throws; serving
+anything needs it.
 
 The client uses `node:http` and `node:https`, not `fetch`: the WHATWG URL parser behind `fetch` turns a
 percent-encoded dot segment (`%2E%2E`) back into `..`, so a run named `..` would never reach the runtime. Each
@@ -241,6 +282,12 @@ of version 1 narrowed by the served controllers: a controller that declares `cap
 `SCRIPT_CAPABILITIES`: no `signal`, `verify`, `budget` or `children`) removes what it does not handle, so a signal
 to a script's run fails with `unsupported_capability` instead of reaching a script that would drop it.
 `options.capabilities` sets the offer exactly.
+
+Host capabilities (`HOST_CAPABILITIES`: `REMOTE_WORKERS` and `WORKER_POLICIES`, section 3.3) are negotiated in the
+host hello only and never govern a run, so they are never in `client.capabilities`. Without
+`options.capabilities` the binding also offers `worker_policies` (revision 1.4), so that a run may name a policy a
+worker serves (`workerPolicy(worker, name)`, `{kind: "worker", ...}`); `hasCapability` reports a host capability
+that was offered and answered, and over HTTP every host capability.
 
 ## Script controllers
 
@@ -408,7 +455,15 @@ standard error and the worker goes on (section 13). When standard input ends it 
 to `graceMs` (5 s) for the handlers and exits with status 0. While it serves, what else the process writes to
 `process.stdout` (`console.log`) goes to standard error; write nothing to standard output before `serve`, and give
 child processes `"pipe"` or `"ignore"` for theirs. `serve({input, output, exit: false})` serves other streams and
-resolves instead of exiting. Workers serve no policies (only hosts do).
+resolves instead of exiting.
+
+`options.policies` serves policies under the worker capability `policies` (revision 1.4, H1): the hello reply
+lists it, with `provides.policies`, only when the runtime's hello offered it, and a later hello without it
+withdraws them; a policy query before then gets `unsupported_capability`. A policy's signal aborts at the query's
+`deadline_ms` (the reply is then `deadline_exceeded` if the handler throws) and on `cancel`; an error or no answer
+in time counts as `deny` in the runtime. A run names such a policy with `workerPolicy(worker, name)`, where
+`worker` is the key of the worker in `workers`. `serveHTTP` with `options.policies` announces twice, as
+`Client.connectHTTP` does ([Over HTTP](#over-http)).
 
 `serveHTTP(options)` serves the same handlers as a remote worker (protocol section 11.6) of a runtime's HTTP
 endpoint: a process the runtime does not start, named in a run's `workers` as `remoteWorker()`. The endpoint,
@@ -452,15 +507,17 @@ Python out, saying why, without one.
 | `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime; the release test "run without a terminal": a host program in a new session, with standard input closed and an empty environment, answers an approval through the API and prints the structured result. |
 | `served.test.ts` | A script with host tools, models and a policy against the runtime; capability narrowing; cancellation of a tool call in flight; handlers that throw, block, ignore deadlines, return what cannot be encoded; duplicate IDs; deadlines beyond the longest timer (2^31 ms up to 2^53 − 1 ms) kept, and chained timers that fire at their time; a served controller's signal aborted at the `deadline_ms` of its decide request. |
 | `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go, Python and TypeScript deciding the same requests and continuing each other's journals (an action created but awaited later, or never, takes its step when awaited, as in Rust and Python), the recorded exchanges, edge cases, the journal bound to the byte, journals in another member order, strings that differ only in normalization, and reordered effects (the same determinism error in every language). |
+| `vdiff-fixtures.test.ts`, `vdiff.test.ts` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `check` agrees with `applyTo`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines and groups, header numbers of thousands of digits, unpaired surrogate escapes (refused at step 1, also in a path step 2 would refuse), `1.0` or `true` for the version, repeated members, a mode that is a list, bytes that are not UTF-8, strings that are not Unicode text; White_Space (not JavaScript's `\s`) and format characters at the end of paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); the Windows names and links refused with the Windows rules on; `Run.verifiedDiff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`) and `Client.verifiedDiff` on a run that modifies, creates and deletes files in a disposable workspace, applied to a copy of its source. |
 | `script-fixtures.test.ts` | The conversations of `protocol/fixtures/journal/` replayed through `script()` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, a journal of 70,000 entries replayed in bounded time. |
 | `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store. |
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
+| `worker-policies.test.ts` | Policies of `reins/worker` over in-memory streams: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`, a worker without policies never listing it; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel` (no reply); against a fake lease endpoint, `serveHTTP` announcing twice (without, then with `provides.policies`, otherwise equal; `ready` after both) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query's signal aborted at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`; `Client.connectHTTP` with `policies` as the remote worker; `workerPolicy` in a run configuration and through an `Agent`, checked against the configuration schema; `Client.attach` offering `worker_policies` by default, `hasCapability` for host capabilities, never in `capabilities`, and a given set as it is. |
 | `adversarial.test.ts` | Every operation abandoned through an aborted signal and through `AbortSignal.timeout`, with no listener or pending call left; `close` with calls, handlers and subscriptions in flight; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count, by bytes, ephemeral bytes, an aborted wait or `close` while it subscribes again, the end of the connection), and against the runtime's log; thrown values without a string form; results and decisions that would not validate; every registry code from a handler; the runtime killed under a subscription, a streamed model and a wait; a worker process (`test/workers/adversarial-worker.ts`) given malformed lines, invalid UTF-8, lone surrogates, exact Unicode, 16 MiB values and deltas, thrown values without a string form, and a handler that ignores its deadline, a cancel and the end of its input. |
 | `process.test.ts` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls; resume by another process after a close and after a kill; many runs on one runtime, closed while calls wait. |
 | `package.test.ts` | `dist/` built with `npm run build` (which removes it first: a file planted there beforehand is gone, and every file left maps to a module of `src/`), imported through `node_modules` by name and subpath, type-checked by a consumer, and a worker written against it. |
 | `mixed.test.ts` | Workers of two languages in one run: a TypeScript controller worker (`test/workers/mixed-controller-worker.ts`) whose run uses a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`, with `PYTHONPATH` in its `env`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a `python3` of 3.10 or later. `test/workers/text-tool-worker.ts` is the TypeScript tool worker of the Python mixed-language test. |
 | `exit.test.ts` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to a JavaScript module with a served editor and small host `capture` and `parity` tools; then `coding.repair` again with a provider served by the test, and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
-| `http.test.ts` | The HTTP transport against a runtime serving `--http` with principals whose tokens the test generates (`http-runtime.ts`): a served controller, tool and model on a run named `..`, and `unsubscribe` of ended streams; error codes kept and tokens absent from errors and diagnostics; a lease renewed past its period and cancelled with the run; abandoned waits; a subscription resumed with `Last-Event-ID` across a runtime killed and restarted on its SQLite store, the remote worker announced again; a reader that falls behind its queue; `serveHTTP` in process and in a worker process, and `REINS_TOKEN` taken out of the environment. Against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, codes kept in chunked bodies, `Retry-After`, path encoding, `close` and aborted calls closing their requests. |
+| `http.test.ts` | The HTTP transport against a runtime serving `--http` with principals whose tokens the test generates (`http-runtime.ts`): a served controller, tool and model on a run named `..`, and `unsubscribe` of ended streams; error codes kept and tokens absent from errors and diagnostics; a lease renewed past its period and cancelled with the run; abandoned waits; a subscription resumed with `Last-Event-ID` across a runtime killed and restarted on its SQLite store, the remote worker announced again; a reader that falls behind its queue; `serveHTTP` in process and in a worker process, and `REINS_TOKEN` taken out of the environment; `policies` needing `options.worker`, and served as the remote worker's. Against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, codes kept in chunked bodies, `Retry-After`, path encoding, `close` and aborted calls closing their requests. |
 | `http-faults.test.ts` | `connectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end (also a refusal whose body never ends), wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, a huge or malformed `Retry-After` (one longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `util.inspect` of the client and its open streams; aborted calls with no request or socket left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; a lease kept through transport failures of its renewal, delta and reply, each sent again after a growing pause, with `durable_leases` in the announcement; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order, the dropping is logged once and the reply arrives; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
 | `conformance.test.ts` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance-runner.ts`, `conformance-patterns.ts`), each scenario over its own transport and over HTTP (or recorded as not applicable there, with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `typescript.json` for `conformance/MATRIX.md`. |
 
@@ -468,9 +525,8 @@ Python out, saying why, without one.
 
 What the protocol and the runtime lack for the bindings is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff: the
-exit test reads the diff's text and applies nothing), P7 (no workspace discard) and P8 (no served context builders,
-verifiers or observers) apply as they do to Go, with H1 (no host-served policies over HTTP) of section "Step 7", and so do entries 1 and 2 of step 4 (a decide request carries
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P7 (no workspace discard) and P8 (no served context builders,
+verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
 neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
 one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no
 structured model call: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
@@ -479,4 +535,6 @@ other than its context fails the decision. G5 (the specification's example `args
 journal format is specified only by `core/src/script.rs`) and H2 (a lease does not survive a restart of the
 runtime) were resolved by protocol revision 1.4: the capability `deadline`
 ([above](#serving-controllers-tools-models-and-policies)), section 6.8 ([Script controllers](#script-controllers))
-and the worker capability `durable_leases` ([Over HTTP](#over-http)).
+and the worker capability `durable_leases` ([Over HTTP](#over-http)). Step 8 also closed P3 (`parseVerifiedDiff`,
+`client.verifiedDiff`: the binding applies a verified diff itself) and the worker side of H1 (policies served by
+workers and remote workers, `workerPolicy`; [Workers](#workers)).

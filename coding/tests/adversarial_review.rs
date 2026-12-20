@@ -213,7 +213,7 @@ fn a_read_or_diff_tool_that_is_not_read_only_is_never_dispatched() {
         .offer(["workspace.read"])
         .build_loop()
         .unwrap();
-    let mut driver = Driver::new(lp, json!({"task": "Review.", "from": "rev_1"}));
+    let mut driver = Driver::new(lp, json!({"task": "Review.", "from": revision_of(CALC)}));
     let error = fail_of(&driver.step(ControllerEvent::Start));
     assert_eq!(error.code, ErrorCode::ValidationFailed);
     assert_eq!(error.data_member("path"), Some(&json!("/from")));
@@ -505,7 +505,8 @@ fn enormous_tool_results_and_errors_are_cut() {
         .max_tool_result_bytes(max_result)
         .build_loop()
         .unwrap();
-    let input = json!({"task": "Review.", "from": "rev_1", "paths": ["calc.py", "big.py"]});
+    let input =
+        json!({"task": "Review.", "from": revision_of(CALC), "paths": ["calc.py", "big.py"]});
     // An enormous error of the diff for `from` fails the review (there is nothing to review),
     // with the error cut.
     let mut failing = Driver::new(lp.clone(), input.clone());
@@ -983,4 +984,41 @@ fn changes_and_files_cannot_close_the_tags_of_the_first_message() {
     assert_eq!(first.matches("</file>").count(), 1, "{first}");
     assert!(first.contains("<file path=\"a&lt;b&gt;.py\">"), "{first}");
     assert!(first.contains("<changeset> and <filed> stay."), "{first}");
+}
+
+/// The reviewer is built on the toolbox's set of content-reading tools (revision 1.4), not on a
+/// list of names: whatever that set holds, the reviewer offers exactly it, and every one of them
+/// declares `fs.read` alone.
+#[tokio::test]
+async fn the_review_agent_offers_exactly_the_fs_read_tools() {
+    let repo = repo(false);
+    let provider = scripted("reviewer", &[]);
+    let agent = ReviewAgent::builder(provider, &repo.state)
+        .build()
+        .await
+        .unwrap();
+    let offered: Vec<String> = agent
+        .agent()
+        .run_config()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let toolbox = reins_tools::Toolbox::new(Arc::new(reins_tools::Executor::new()));
+    let expected: Vec<String> = toolbox
+        .fs_read_tools()
+        .iter()
+        .map(|tool| tool.spec().name.to_string())
+        .collect();
+    assert_eq!(offered, expected);
+    for tool in toolbox.fs_read_tools() {
+        assert_eq!(
+            tool.spec().effects,
+            vec![EffectClass::FsRead],
+            "{}",
+            tool.spec().name
+        );
+    }
 }

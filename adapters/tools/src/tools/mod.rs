@@ -4,6 +4,7 @@
 //! |---|---|---|---|
 //! | `workspace.read`, `workspace.list`, `workspace.search`, `workspace.diff` | `fs.read` | yes | `none` |
 //! | `workspace.fork` | `fs.read` | yes (a repeat makes another copy) | `none` |
+//! | `workspace.discard` | `fs.write` | yes (a discarded workspace stays discarded) | `none` |
 //! | `workspace.write` | `fs.write` | no (reconciled from hashes) | `none` |
 //! | `workspace.apply_patch` | `fs.write` | no (reconciled from hashes) | `none` |
 //! | `git.status`, `git.diff`, `git.log`, `git.show` | `fs.read`, `exec` | yes | `process` |
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use reins_core::tool::{Tool, ToolCall};
 use reins_core::workspace::Workspace;
-use reins_protocol::common::{EffectClass, IsolationLevel, JsonSchema, ToolSpec};
+use reins_protocol::common::{EffectClass, EffectClasses, IsolationLevel, JsonSchema, ToolSpec};
 use reins_protocol::ident::Name;
 use reins_protocol::ErrorObject;
 use serde_json::{json, Map, Value};
@@ -33,7 +34,9 @@ pub mod git;
 pub mod run;
 
 pub use check::{CheckList, CheckTool};
-pub use files::{ApplyPatch, DiffTool, ForkTool, ListTool, ReadTool, SearchTool, WriteTool};
+pub use files::{
+    ApplyPatch, DiffTool, DiscardTool, ForkTool, ListTool, ReadTool, SearchTool, WriteTool,
+};
 pub use git::{GitDiff, GitLog, GitShow, GitStatus};
 pub use run::{ExecRule, ExecTool};
 
@@ -248,7 +251,7 @@ impl Toolbox {
         self
     }
 
-    /// The workspace tools only: read, list, search, diff, write, apply_patch, fork.
+    /// The workspace tools only: read, list, search, diff, write, apply_patch, fork, discard.
     pub fn workspace_tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![
             Arc::new(ReadTool),
@@ -258,10 +261,42 @@ impl Toolbox {
             Arc::new(WriteTool),
             Arc::new(ApplyPatch::new(self.artifacts.clone())),
             Arc::new(ForkTool),
+            Arc::new(DiscardTool),
         ]
     }
 
-    /// The read-only tools: read, list, search, diff, the git tools, `check` and `check.list`.
+    /// The tools that only read the workspace's content: `workspace.read`, `workspace.list`,
+    /// `workspace.search` and `workspace.diff`. Each declares `fs.read` alone and runs no
+    /// program. `workspace.fork` also declares only `fs.read`, but it creates a workspace (state
+    /// of the run), so it is left out; `check.list` declares only `fs.read` too, but it is not a
+    /// tool of the workspace's content ([`tools_declaring_only`](Self::tools_declaring_only)
+    /// includes both).
+    pub fn fs_read_tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![
+            Arc::new(ReadTool),
+            Arc::new(ListTool),
+            Arc::new(SearchTool),
+            Arc::new(DiffTool::new(self.artifacts.clone())),
+        ]
+    }
+
+    /// The tools of [`tools`](Self::tools) whose declared effects are all among `classes` (a
+    /// tool that declares no effect is included).
+    pub fn tools_declaring_only(&self, classes: &EffectClasses) -> Vec<Arc<dyn Tool>> {
+        self.tools()
+            .into_iter()
+            .filter(|tool| {
+                tool.spec()
+                    .effects
+                    .iter()
+                    .all(|effect| classes.contains(effect))
+            })
+            .collect()
+    }
+
+    /// The tools that do not change the workspace (they may run commands): read, list, search,
+    /// diff, the git tools, `check` and `check.list`. For tools that only read the content, see
+    /// [`fs_read_tools`](Self::fs_read_tools).
     pub fn read_only_tools(&self) -> Vec<Arc<dyn Tool>> {
         vec![
             Arc::new(ReadTool),

@@ -1,0 +1,59 @@
+{
+  "description": "Paths in strictly increasing order of their UTF-8 bytes: B < a-b < a.txt < a/b < aa < e-acute < fullwidth A < emoji (UTF-16 order would put the emoji first).",
+  "diff": "reins-diff: {\"base_revision\":\"rev_41f70564fcaa796dcc3b45eb9a68c751cd200c35a534826efbcc0e69035aa090\",\"revision\":\"rev_3a08fab8f73a4ab4926e90db8d5434713a0ea03f888baaddae4f5b54324cde53\",\"version\":1}\nreins-file: {\"base\":\"sha256:c0cde77fa8fef97d476c10aad3d2d54fcc2f336140d073651c2dcccf1e379fd6\",\"base_mode\":\"100644\",\"path\":\"B.txt\",\"result\":\"sha256:c40d4d16189564a3f530b6a01baaa7f2022f455dbb72cb76706cdf862cba49d7\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"a-b.txt\",\"result\":\"sha256:7d17362cca32429c54dcaf0ffe6e48a16d6ae8f404b46da4f518281c532757e9\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":\"sha256:a63d8014dba891345b30174df2b2a57efbb65b4f9f09b98f245d1b3192277ece\",\"base_mode\":\"100644\",\"path\":\"a/b.txt\",\"result\":\"sha256:7167a273aea114c65e741c2b287e24748542a292aab9607a3d586c1cb051ed6c\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"aa.txt\",\"result\":\"sha256:d9cd8155764c3543f10fad8a480d743137466f8d55213c8eaefcd12f06d43a80\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":\"sha256:dc5e6f7cab235dd4b0f3882320de1d3c090a2ab202fc2514b86346a4681b0000\",\"base_mode\":\"100644\",\"path\":\"zz.txt\",\"result\":null,\"result_mode\":null}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"é.txt\",\"result\":\"sha256:a2bbdb2de53523b8099b37013f251546f3d65dbe7a0774fa41af0a4176992fd4\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"Ａ.txt\",\"result\":\"sha256:f84a3a0bd60e69a05ce123a11e45ca1b425c984707e44432102d5fdbfe48a80f\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"😀.txt\",\"result\":\"sha256:afdbe5c62eaa85fb1610acd334f294a746bbd9e361d6c336bceaf4e04edc8b3f\",\"result_mode\":\"100644\"}\n\ndiff --git a/B.txt b/B.txt\n--- a/B.txt\n+++ b/B.txt\n@@ -1,1 +1,1 @@\n-B\n+B!\ndiff --git a/a-b.txt b/a-b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a-b.txt\n@@ -0,0 +1,1 @@\n+a-b\ndiff --git a/a/b.txt b/a/b.txt\n--- a/a/b.txt\n+++ b/a/b.txt\n@@ -1,1 +1,1 @@\n-ab\n+AB\ndiff --git a/aa.txt b/aa.txt\nnew file mode 100644\n--- /dev/null\n+++ b/aa.txt\n@@ -0,0 +1,1 @@\n+aa\ndiff --git a/zz.txt b/zz.txt\ndeleted file mode 100644\n--- a/zz.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-zz\ndiff --git a/é.txt b/é.txt\nnew file mode 100644\n--- /dev/null\n+++ b/é.txt\n@@ -0,0 +1,1 @@\n+e\ndiff --git a/Ａ.txt b/Ａ.txt\nnew file mode 100644\n--- /dev/null\n+++ b/Ａ.txt\n@@ -0,0 +1,1 @@\n+fullwidth\ndiff --git a/😀.txt b/😀.txt\nnew file mode 100644\n--- /dev/null\n+++ b/😀.txt\n@@ -0,0 +1,1 @@\n+smile\n",
+  "produced": true,
+  "before": {
+    "B.txt": {
+      "kind": "file",
+      "content": "B\n"
+    },
+    "a.txt": {
+      "kind": "file",
+      "content": "a\n"
+    },
+    "a/b.txt": {
+      "kind": "file",
+      "content": "ab\n"
+    },
+    "zz.txt": {
+      "kind": "file",
+      "content": "zz\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "B.txt": {
+        "kind": "file",
+        "content": "B!\n"
+      },
+      "a-b.txt": {
+        "kind": "file",
+        "content": "a-b\n"
+      },
+      "a.txt": {
+        "kind": "file",
+        "content": "a\n"
+      },
+      "a/b.txt": {
+        "kind": "file",
+        "content": "AB\n"
+      },
+      "aa.txt": {
+        "kind": "file",
+        "content": "aa\n"
+      },
+      "é.txt": {
+        "kind": "file",
+        "content": "e\n"
+      },
+      "Ａ.txt": {
+        "kind": "file",
+        "content": "fullwidth\n"
+      },
+      "😀.txt": {
+        "kind": "file",
+        "content": "smile\n"
+      }
+    }
+  }
+}

@@ -1,1 +1,1 @@
-A remote worker lists policies; only the host can provide policies.
+A remote worker lists policies without the worker capability policies, which permits them (revision 1.4).

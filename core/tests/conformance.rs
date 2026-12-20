@@ -12,6 +12,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use reins_core::reference::{OnePass, Repair};
+use reins_core::testing::revision_of_files;
 use reins_core::tool::{ScriptedTool, ToolOutput};
 use reins_core::wire::{MessageKind, SchemaCheck, Tap};
 use reins_protocol::common::RunStatus;
@@ -63,16 +64,35 @@ fn check_patch() -> ScriptedTool {
         })
 }
 
+/// The recorded lines, with the recorded revision identifiers replaced by the identifiers this
+/// engine's memory provider gives the same content (section 10.10: revisions are opaque, so a
+/// recording names them as its provider did). The scripted `check_patch` never writes, so every
+/// revision in these recordings is the one of the untouched `shout.py`.
 fn recorded(name: &str) -> Vec<Value> {
     let path = format!(
         "{}/../protocol/fixtures/exchanges/{name}.jsonl",
         env!("CARGO_MANIFEST_DIR")
     );
+    let shout = revision_of_files(&[("shout.py", SHOUT)]);
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| {
+            let mut value = serde_json::from_str(line).unwrap();
+            rename(&mut value, "rev_1", shout.as_str());
+            value
+        })
         .collect()
+}
+
+/// Replace every string `from` in `value` with `to`.
+fn rename(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(text) if text == from => *text = to.to_owned(),
+        Value::Array(items) => items.iter_mut().for_each(|item| rename(item, from, to)),
+        Value::Object(members) => members.values_mut().for_each(|item| rename(item, from, to)),
+        _ => {}
+    }
 }
 
 /// Run one scenario and compare its exchanges with the recorded file.
@@ -206,7 +226,7 @@ async fn repair_matches_the_recorded_exchange() {
     assert_eq!(
         completed["evidence"].as_array().unwrap().len(),
         2,
-        "both checks are bound to rev_1"
+        "both checks are bound to the revision of the untouched workspace"
     );
 }
 

@@ -227,8 +227,15 @@ def test_errors_keep_their_codes_and_never_show_the_token(server: HttpRuntime) -
         assert announce.value.code == reins.Code.UNAUTHORIZED and announce.value.data["reason"] == "not_permitted"
         with pytest.raises(ValueError, match="worker="):
             await connect(server, logs, controllers={"c": tool_then_finish})
-        with pytest.raises(ValueError, match="policies"):
-            await connect(server, logs, worker="py-host", policies={"gate": lambda query: reins.policy_allow("ok")})
+        # A host serves its policies as its remote worker, listing the worker capability policies; a runtime
+        # that does not list it in its response never gets them (revision 1.4, section 11.6).
+        with pytest.raises(ValueError, match="worker="):
+            await connect(server, logs, policies={"gate": lambda query: reins.policy_allow("ok")})
+        policing = await connect(server, logs, worker="py-host", policies={"gate": lambda query: reins.policy_allow("ok")})
+        try:
+            assert policing.hello is not None and policing.has_capability(reins.Capability.WORKER_POLICIES)
+        finally:
+            await policing.close()
         # A worker principal may not call host operations.
         reader = await aio.connect_http(server.endpoint, server.tokens["reader"], logger=logs)
         try:

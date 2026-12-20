@@ -497,7 +497,11 @@ fn the_typed_layer_alone_refuses_what_it_can() {
             // The values of `options` in a chat request are free-form objects for the typed
             // layer; that each is an object is a schema rule.
             let free_form = issue.keyword == "type" && issue.path.starts_with("/options/");
-            if !(free_form || LEFT_TO_THE_SCHEMA.contains(&issue.keyword.as_str())) {
+            // A member that a worker capability permits relates two members (`capabilities`
+            // and `provides`), which the typed layer leaves to the schema (revision 1.4).
+            let gated =
+                issue.keyword == "falseSchema" && issue.path.ends_with("/provides/policies");
+            if !(free_form || gated || LEFT_TO_THE_SCHEMA.contains(&issue.keyword.as_str())) {
                 failures.push(format!(
                     "{}: the type accepts what the schema refuses with `{}` at {:?}",
                     fixture.path, issue.keyword, issue.path

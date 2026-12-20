@@ -379,6 +379,54 @@ impl<'de> Deserialize<'de> for HostPolicy {
     }
 }
 
+string_constant! {
+    /// The `kind` of a worker policy: `"worker"`.
+    WorkerPolicyKind = "worker"
+}
+
+/// A policy served by a configured worker as the adapter `policy:<name>` (revision 1.4).
+///
+/// It needs the host capability `worker_policies`
+/// ([`HostCapability::WorkerPolicies`](crate::capability::HostCapability::WorkerPolicies)), and
+/// the worker the worker capability `policies`
+/// ([`WorkerCapability::Policies`](crate::capability::WorkerCapability::Policies)). On the wire
+/// it is `{"kind":"worker","worker":...,"name":...}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkerPolicy {
+    /// Key in `workers` of the worker that serves the policy.
+    pub worker: Name,
+    /// Name of the policy, as the worker lists it under `provides.policies`.
+    pub name: Name,
+}
+
+impl Serialize for WorkerPolicy {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut policy = serializer.serialize_struct("WorkerPolicy", 3)?;
+        policy.serialize_field("kind", WorkerPolicyKind::VALUE)?;
+        policy.serialize_field("worker", &self.worker)?;
+        policy.serialize_field("name", &self.name)?;
+        policy.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(rename = "kind")]
+            _kind: WorkerPolicyKind,
+            worker: Name,
+            name: Name,
+        }
+
+        Wire::deserialize(deserializer).map(|wire| WorkerPolicy {
+            worker: wire.worker,
+            name: wire.name,
+        })
+    }
+}
+
 /// The policy of a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Policy {
@@ -386,6 +434,8 @@ pub enum Policy {
     Static(StaticPolicy),
     /// A policy the host serves.
     Host(HostPolicy),
+    /// A policy a configured worker serves (revision 1.4).
+    Worker(WorkerPolicy),
 }
 
 impl Serialize for Policy {
@@ -393,16 +443,21 @@ impl Serialize for Policy {
         match self {
             Policy::Static(policy) => policy.serialize(serializer),
             Policy::Host(policy) => policy.serialize(serializer),
+            Policy::Worker(policy) => policy.serialize(serializer),
         }
     }
 }
 
 impl<'de> Deserialize<'de> for Policy {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // The two forms have no member in common: a host policy has `kind`, a static policy has
-        // `default`.
+        // A host or worker policy has `kind`, which says which; a static policy has `default`
+        // and no `kind`.
         let value = Value::deserialize(deserializer)?;
-        if value.get("kind").is_some() {
+        if value.get("kind").and_then(Value::as_str) == Some(WorkerPolicyKind::VALUE) {
+            WorkerPolicy::deserialize(value)
+                .map(Policy::Worker)
+                .map_err(de::Error::custom)
+        } else if value.get("kind").is_some() {
             HostPolicy::deserialize(value)
                 .map(Policy::Host)
                 .map_err(de::Error::custom)
@@ -586,9 +641,29 @@ mod tests {
             serde_json::to_value(&host).unwrap(),
             json!({"kind": "host", "name": "review"})
         );
+        let worker: Policy = serde_json::from_value(
+            json!({"kind": "worker", "worker": "reviewer", "name": "review"}),
+        )
+        .unwrap();
+        assert_eq!(
+            worker,
+            Policy::Worker(WorkerPolicy {
+                worker: "reviewer".parse().unwrap(),
+                name: "review".parse().unwrap(),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&worker).unwrap(),
+            json!({"kind": "worker", "worker": "reviewer", "name": "review"})
+        );
         for bad in [
             json!({"kind": "host", "name": "review", "default": "allow"}),
+            json!({"kind": "host", "worker": "reviewer", "name": "review"}),
             json!({"kind": "worker", "name": "review"}),
+            json!({"kind": "worker", "worker": "reviewer"}),
+            json!({"kind": "worker", "worker": "reviewer", "name": "review", "default": "deny"}),
+            json!({"kind": "worker", "worker": ".bad", "name": "review"}),
+            json!({"kind": "process", "name": "review"}),
             json!({"rules": []}),
             json!({"default": "maybe"}),
         ] {

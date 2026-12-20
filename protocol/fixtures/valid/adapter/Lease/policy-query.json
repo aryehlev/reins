@@ -1,0 +1,29 @@
+{
+  "lease": "lease_Pq7wK2mZ9xB4nC1vT5yR8s",
+  "expires_in_ms": 30000,
+  "request": {
+    "v": 1,
+    "op": "invoke",
+    "id": "run_42/7/policy",
+    "capability": "policy:review",
+    "run": "run_42",
+    "args": {
+      "effect": "run_42/7",
+      "tool": "workspace.write",
+      "args": {
+        "path": "src/lib.rs",
+        "content": "pub fn answer() -> u32 {\n    42\n}\n"
+      },
+      "args_hash": "sha256:24287928854418c91e48304bb4bec2363dd2ce0dd77d3c37c54d3af0d3d03859",
+      "effects": [
+        "fs.write"
+      ],
+      "workspace": "ws_1",
+      "workspace_revision": "rev_5",
+      "paths": [
+        "src/lib.rs"
+      ]
+    },
+    "deadline_ms": 10000
+  }
+}

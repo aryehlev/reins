@@ -1,0 +1,34 @@
+{
+  "protocol": {
+    "min": 1,
+    "max": 1
+  },
+  "worker": {
+    "name": "conformance-host",
+    "version": "1.4.0"
+  },
+  "capabilities": [
+    "durable_leases"
+  ],
+  "provides": {
+    "tools": [
+      {
+        "name": "ci.run",
+        "description": "Run the continuous-integration suite.",
+        "input_schema": {
+          "type": "object"
+        },
+        "effects": [
+          "exec"
+        ],
+        "idempotent": true
+      }
+    ],
+    "policies": [
+      {
+        "name": "review",
+        "description": "Allow reads, ask before writes outside src/, deny the rest."
+      }
+    ]
+  }
+}

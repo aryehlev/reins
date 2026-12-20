@@ -91,13 +91,28 @@ class Capability:
     #: Worker capability: a lease of a call of a tool that is not idempotent survives a restart of the runtime
     #: (section 11.6, revision 1.4). A remote worker lists it in its announcement; it is not offered in ``hello``.
     DURABLE_LEASES = "durable_leases"
+    #: Worker capability: member ``policies`` of a worker's ``provides`` and policy queries to it (sections 7.2
+    #: and 7.8, revision 1.4). :mod:`reins.worker` and the remote worker of :func:`reins.aio.connect_http` list
+    #: it themselves when they serve policies.
+    POLICIES = "policies"
+    #: Host capability: worker entries of kind ``remote`` on a pipe (section 9, revision 1.3).
+    REMOTE_WORKERS = "remote_workers"
+    #: Host capability: a policy of kind ``worker`` (:func:`reins.worker_policy`) and ``provides.policies`` in a
+    #: worker entry without a handshake (section 9, revision 1.4). A host offers it in ``hello`` unless given
+    #: capabilities say otherwise.
+    WORKER_POLICIES = "worker_policies"
 
+
+#: The host capabilities (section 3.3): negotiated only in the hello of a host connection, they govern what the
+#: host may send in its own requests and are never part of the set that governs a run. Over HTTP every host
+#: capability is in effect.
+HOST_CAPABILITIES: tuple[str, ...] = (Capability.REMOTE_WORKERS, Capability.WORKER_POLICIES)
 
 #: The capabilities every connection has.
 BASE_CAPABILITIES: tuple[str, ...] = (Capability.MODEL, Capability.TOOL, Capability.FINISH, Capability.FAIL)
 
-#: Every controller capability of version 1, in the order of section 3.3 (not the host capability
-#: ``remote_workers`` or the worker capability ``durable_leases``).
+#: Every controller capability of version 1, in the order of section 3.3 (not the host capabilities
+#: ``remote_workers`` and ``worker_policies`` or the worker capabilities ``durable_leases`` and ``policies``).
 ALL_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,

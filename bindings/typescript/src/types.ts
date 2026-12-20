@@ -53,12 +53,37 @@ export const Capability = {
  */
 export const DURABLE_LEASES = "durable_leases";
 
+/**
+ * The worker capability policies (sections 7.2 and 11.6, revision 1.4): a worker serves policies.
+ * A worker lists it, and provides.policies, only when the runtime's hello offered it; a remote
+ * worker lists it in its first announcement and announces provides.policies in a second one once
+ * the runtime's answer lists it.
+ */
+export const POLICIES = "policies";
+
+/**
+ * The host capability remote_workers (section 3.3, revision 1.3): runs may name remote workers.
+ * Host capabilities are negotiated in the host hello only and never govern a run; over HTTP every
+ * one of them is in effect.
+ */
+export const REMOTE_WORKERS = "remote_workers";
+
+/**
+ * The host capability worker_policies (section 3.3, revision 1.4): runs may name a policy a worker
+ * serves (workerPolicy). A host offers it in hello by default.
+ */
+export const WORKER_POLICIES = "worker_policies";
+
+/** The host capabilities: negotiated in the host hello, never part of the negotiated set of a run. */
+export const HOST_CAPABILITIES: readonly string[] = [REMOTE_WORKERS, WORKER_POLICIES];
+
 /** Capabilities that are always negotiated. */
 export const BASE_CAPABILITIES: readonly string[] = ["model", "tool", "finish", "fail"];
 
 /**
  * The controller capabilities of version 1, which the binding supports; a host offers them by
- * default (not the host capability remote_workers or the worker capability durable_leases).
+ * default (not the host capabilities, HOST_CAPABILITIES, nor the worker capabilities
+ * durable_leases and policies).
  */
 export const ALL_CAPABILITIES: readonly string[] = Object.values(Capability);
 

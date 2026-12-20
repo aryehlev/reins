@@ -40,15 +40,18 @@ type HTTPOptions struct {
 	// handles, as for Connect.
 	Capabilities []string
 
-	// Controllers, Tools and Models are served over the remote-worker lease protocol (protocol
-	// section 11.6) as the remote worker named Worker: an HTTP request cannot carry requests
-	// from the runtime to the host, so the client announces them, leases the requests addressed
-	// to them and answers each with the same handler code as on a pipe. There is no field for
-	// policies: a remote worker cannot provide one (section 11.6); use a static policy whose
-	// defer rules the host answers with Resolve.
+	// Controllers, Tools, Models and Policies are served over the remote-worker lease protocol
+	// (protocol section 11.6) as the remote worker named Worker: an HTTP request cannot carry
+	// requests from the runtime to the host, so the client announces them, leases the requests
+	// addressed to them and answers each with the same handler code as on a pipe. Policies are
+	// served only when the runtime lists the worker capability policies (revision 1.4): the
+	// first announcement lists the capability without them, and a second one lists them once the
+	// response lists the capability. A run names such a policy WorkerPolicy(Worker, name); Start
+	// does not rewrite a HostPolicy, which the runtime refuses over HTTP.
 	Controllers map[string]Controller
 	Tools       []Tool
 	Models      map[string]Model
+	Policies    map[string]Policy
 	// Worker is the remote worker name the served handlers are announced as. It is required
 	// when anything is served, and the token's principal must be allowed to serve it (the
 	// runtime's http.principals.<p>.workers). With a Worker, ConnectHTTP announces it even when
@@ -90,11 +93,12 @@ var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9\-._~+/]+=*$`)
 // logged and never appears in an error.
 //
 // The client has every host operation of Client. There is no hello for hosts, so nothing is sent
-// until the first operation, unless opts serve controllers, tools or models: they are then
-// announced as the remote worker opts.Worker before ConnectHTTP returns, and a loop leases the
-// requests addressed to them (section 11.6). Start rewrites a run configuration that names what
-// the client serves: a controller of kind "host" becomes the remote worker's controller, and
-// opts.Worker gets an entry of kind "remote" in its workers.
+// until the first operation, unless opts serve controllers, tools, models or policies: they are
+// then announced as the remote worker opts.Worker before ConnectHTTP returns, and a loop leases
+// the requests addressed to them (section 11.6). Start rewrites a run configuration that names
+// what the client serves: a controller of kind "host" becomes the remote worker's controller,
+// and opts.Worker gets an entry of kind "remote" in its workers. A policy is not rewritten: a run
+// names one that the client serves as WorkerPolicy(opts.Worker, name).
 func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) (*Client, error) {
 	base, err := parseEndpoint(endpoint)
 	if err != nil {
@@ -103,9 +107,9 @@ func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) 
 	if len(token) < 32 || len(token) > 1024 || !tokenPattern.MatchString(token) {
 		return nil, errors.New("reins: the token must be 32 to 1024 characters of RFC 6750 b64token (A-Z a-z 0-9 - . _ ~ + / and trailing =)")
 	}
-	serving := len(opts.Controllers) > 0 || len(opts.Tools) > 0 || len(opts.Models) > 0
+	serving := len(opts.Controllers) > 0 || len(opts.Tools) > 0 || len(opts.Models) > 0 || len(opts.Policies) > 0
 	if (serving || opts.Worker != "") && !namePattern.MatchString(opts.Worker) {
-		return nil, fmt.Errorf("reins: serving controllers, tools or models over HTTP needs HTTPOptions.Worker, a remote worker name the token's principal may serve; %q is not a name", opts.Worker)
+		return nil, fmt.Errorf("reins: serving controllers, tools, models or policies over HTTP needs HTTPOptions.Worker, a remote worker name the token's principal may serve; %q is not a name", opts.Worker)
 	}
 	// The token goes with every request; a redirect is not a protocol answer and is never
 	// followed, whatever the CheckRedirect of a client the caller gives.
@@ -801,8 +805,8 @@ func encodeBody(value any) ([]byte, error) {
 // rewriteStart maps the parts of a start body that name what this client serves onto its
 // remote worker (protocol section 11.6): a controller of kind host becomes {"kind": "worker",
 // "worker": W, "name": ...}, and workers gets {W: {"kind": "remote"}} unless it names W already.
-// Host-served policies cannot be served by a remote worker: a policy of kind host is sent as it
-// is, and the runtime refuses it.
+// A policy of kind host is sent as it is, and the runtime refuses it (section 11.4): a run names a
+// policy the remote worker serves as WorkerPolicy(W, name) itself.
 func (h *httpConn) rewriteStart(body []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()

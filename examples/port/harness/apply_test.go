@@ -11,8 +11,15 @@ import (
 	"strings"
 	"testing"
 
+	reins "github.com/aryehlev/reins/bindings/go"
 	"github.com/aryehlev/reins/examples/port/harness"
 )
+
+// The port applies the verified diff of a run with the Go binding's applier (protocol section
+// 5.6; reins.ParseVerifiedDiff and VerifiedDiff.ApplyTo). These tests keep the port's own cases
+// against it: the patches the controller writes, wrapped as the runtime wraps them, apply
+// exactly, and what the port must never write is refused. The general cases (every fixture of
+// protocol/fixtures/vdiff, interruptions, links, Windows rules) are the binding's tests.
 
 // verified builds a verified diff around a git diff: one reins-file line per path, from the
 // base and result contents (nil where the file is absent) and modes.
@@ -65,9 +72,9 @@ func writeTree(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
-func parse(t *testing.T, content []byte) *harness.VerifiedDiff {
+func parse(t *testing.T, content []byte) *reins.VerifiedDiff {
 	t.Helper()
-	diff, err := harness.ParseVerifiedDiff(content)
+	diff, err := reins.ParseVerifiedDiff(content)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, content)
 	}
@@ -114,12 +121,12 @@ func TestWholeFilePatchRoundTrip(t *testing.T) {
 	}
 	dir := t.TempDir()
 	writeTree(t, dir, base)
-	written, err := parse(t, verified(t, patch, files, nil)).ApplyTo(dir)
-	if err != nil {
+	diff := parse(t, verified(t, patch, files, nil))
+	if err := diff.ApplyTo(dir); err != nil {
 		t.Fatalf("%v\n%s", err, patch)
 	}
-	if want := []string{"rust/src/empty.rs", "rust/src/lib.rs", "rust/src/new.rs", "rust/src/tail.rs"}; !reflect.DeepEqual(written, want) {
-		t.Fatalf("written %v, want %v", written, want)
+	if want := []string{"rust/src/empty.rs", "rust/src/lib.rs", "rust/src/new.rs", "rust/src/tail.rs"}; !reflect.DeepEqual(paths(diff), want) {
+		t.Fatalf("written %v, want %v", paths(diff), want)
 	}
 	for _, file := range proposed {
 		if got := readFile(t, filepath.Join(dir, filepath.FromSlash(file.Path))); string(got) != file.Content {
@@ -146,12 +153,12 @@ func TestApplyDeletesAndSetsModes(t *testing.T) {
 	}
 	dir := t.TempDir()
 	writeTree(t, dir, base)
-	written, err := parse(t, verified(t, body, files, map[string][2]string{"run.sh": {"100644", "100755"}})).ApplyTo(dir)
-	if err != nil {
+	diff := parse(t, verified(t, body, files, map[string][2]string{"run.sh": {"100644", "100755"}}))
+	if err := diff.ApplyTo(dir); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(written, []string{"gone.txt", "run.sh"}) {
-		t.Fatalf("written %v", written)
+	if !reflect.DeepEqual(paths(diff), []string{"gone.txt", "run.sh"}) {
+		t.Fatalf("written %v", paths(diff))
 	}
 	if _, err := os.Stat(filepath.Join(dir, "gone.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("gone.txt: %v", err)
@@ -181,15 +188,11 @@ func TestApplyRefusesAStaleBase(t *testing.T) {
 				// A diff that creates a file that already exists.
 				created := verified(t, "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1,1 @@\n+TWO\n",
 					map[string][2]*string{"b.txt": {nil, text("TWO\n")}}, nil)
-				if _, err := parse(t, created).ApplyTo(dir); !errors.Is(err, harness.ErrStale) {
-					t.Fatalf("err %v, want ErrStale", err)
-				}
+				checkStale(t, parse(t, created).ApplyTo(dir), "b.txt")
 				return
 			}
 			change(dir)
-			if _, err := parse(t, content).ApplyTo(dir); !errors.Is(err, harness.ErrStale) {
-				t.Fatalf("err %v, want ErrStale", err)
-			}
+			checkStale(t, parse(t, content).ApplyTo(dir), "b.txt")
 			if got := string(readFile(t, filepath.Join(dir, "a.txt"))); got != "one\n" {
 				t.Fatalf("a.txt was written: %q", got)
 			}
@@ -197,33 +200,38 @@ func TestApplyRefusesAStaleBase(t *testing.T) {
 	}
 }
 
-// TestApplyRefusesWhatItDoesNotApply: escaping paths, .git, renames, links and binary patches,
-// results that do not have the stated digest, and directories that are links.
+// TestApplyRefusesWhatItDoesNotApply: escaping paths, .git, renames, binary patches without
+// their index line, sections without a reins-file line, text without a header, results that
+// do not have the stated digest, links that leave the directory, and directories that are
+// links.
 func TestApplyRefusesWhatItDoesNotApply(t *testing.T) {
 	modify := func(path string) string {
 		return "diff --git a/" + path + " b/" + path + "\n--- a/" + path + "\n+++ b/" + path + "\n@@ -1,1 +1,1 @@\n-x\n+y\n"
 	}
 	x, y := text("x\n"), text("y\n")
-	parseErrors := map[string][]byte{
-		"escape":     verified(t, modify("../x"), map[string][2]*string{"../x": {x, y}}, nil),
-		"absolute":   verified(t, modify("/x"), map[string][2]*string{"/x": {x, y}}, nil),
-		"git":        verified(t, modify(".git/config"), map[string][2]*string{".git/config": {x, y}}, nil),
-		"rename":     verified(t, "diff --git a/a b/b\n--- a/a\n+++ b/b\n", map[string][2]*string{"a": {x, y}}, nil),
-		"link":       verified(t, modify("a"), map[string][2]*string{"a": {x, y}}, map[string][2]string{"a": {"120000", "120000"}}),
-		"binary":     verified(t, "diff --git a/a b/a\nGIT binary patch\nliteral 1\n", map[string][2]*string{"a": {x, y}}, nil),
-		"no section": verified(t, modify("a"), map[string][2]*string{"a": {x, y}, "b": {x, y}}, nil),
-		"no header":  []byte(modify("a")),
+	parseErrors := map[string]struct {
+		content []byte
+		reason  string
+	}{
+		"escape":     {verified(t, modify("../x"), map[string][2]*string{"../x": {x, y}}, nil), "bad_path"},
+		"absolute":   {verified(t, modify("/x"), map[string][2]*string{"/x": {x, y}}, nil), "bad_path"},
+		"git":        {verified(t, modify(".git/config"), map[string][2]*string{".git/config": {x, y}}, nil), "bad_path"},
+		"git case":   {verified(t, modify(".GIT/config"), map[string][2]*string{".GIT/config": {x, y}}, nil), "bad_path"},
+		"rename":     {verified(t, "diff --git a/a b/b\n--- a/a\n+++ b/b\n", map[string][2]*string{"a": {x, y}}, nil), "bad_format"},
+		"binary":     {verified(t, "diff --git a/a b/a\nGIT binary patch\nliteral 1\n", map[string][2]*string{"a": {x, y}}, nil), "bad_format"},
+		"no section": {verified(t, modify("a"), map[string][2]*string{"a": {x, y}, "b": {x, y}}, nil), "bad_format"},
+		"no header":  {[]byte(modify("a")), "bad_format"},
 	}
-	for name, content := range parseErrors {
-		if _, err := harness.ParseVerifiedDiff(content); err == nil {
-			t.Errorf("%s: parsed", name)
+	for name, tc := range parseErrors {
+		if _, err := reins.ParseVerifiedDiff(tc.content); !refused(err, tc.reason) {
+			t.Errorf("%s: %v, want validation_failed %s", name, err, tc.reason)
 		}
 	}
 
 	dir := t.TempDir()
 	writeTree(t, dir, map[string]string{"a": "x\n"})
 	wrong := verified(t, modify("a"), map[string][2]*string{"a": {x, text("z\n")}}, nil)
-	if _, err := parse(t, wrong).ApplyTo(dir); err == nil || !strings.Contains(err.Error(), "digest") {
+	if err := parse(t, wrong).ApplyTo(dir); !refused(err, "digest_mismatch") {
 		t.Fatalf("a wrong result digest: %v", err)
 	}
 	if got := string(readFile(t, filepath.Join(dir, "a"))); got != "x\n" {
@@ -231,17 +239,49 @@ func TestApplyRefusesWhatItDoesNotApply(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
+		escaping := verified(t, "diff --git a/out b/out\nnew file mode 120000\n--- /dev/null\n+++ b/out\n@@ -0,0 +1,1 @@\n+../../etc\n\\ No newline at end of file\n",
+			map[string][2]*string{"out": {nil, text("../../etc")}}, map[string][2]string{"out": {"", "120000"}})
+		if err := parse(t, escaping).ApplyTo(dir); !refused(err, "bad_path") {
+			t.Fatalf("a link out of the directory: %v", err)
+		}
 		outside := t.TempDir()
 		writeTree(t, outside, map[string]string{"a": "x\n"})
 		if err := os.Symlink(outside, filepath.Join(dir, "linked")); err != nil {
 			t.Fatal(err)
 		}
 		through := verified(t, modify("linked/a"), map[string][2]*string{"linked/a": {x, y}}, nil)
-		if _, err := parse(t, through).ApplyTo(dir); err == nil {
-			t.Fatal("applied through a symbolic link")
+		if err := parse(t, through).ApplyTo(dir); !refused(err, "bad_path") {
+			t.Fatalf("applied through a symbolic link: %v", err)
 		}
 		if got := string(readFile(t, filepath.Join(outside, "a"))); got != "x\n" {
 			t.Fatalf("the file behind the link was written: %q", got)
 		}
+	}
+}
+
+// paths are the paths a diff changes, in order.
+func paths(diff *reins.VerifiedDiff) []string {
+	var out []string
+	for _, file := range diff.Files {
+		out = append(out, file.Path)
+	}
+	return out
+}
+
+// refused reports whether err is validation_failed with the data.reason.
+func refused(err error, reason string) bool {
+	var failure *reins.Error
+	return errors.As(err, &failure) && failure.Code == reins.CodeValidationFailed && failure.DataString("reason") == reason
+}
+
+// checkStale checks that err is stale_revision naming exactly the paths.
+func checkStale(t *testing.T, err error, paths ...string) {
+	t.Helper()
+	var failure *reins.Error
+	if !errors.As(err, &failure) || failure.Code != reins.CodeStaleRevision {
+		t.Fatalf("err %v, want stale_revision", err)
+	}
+	if got, _ := failure.Data["paths"].([]string); !reflect.DeepEqual(got, paths) || failure.DataString("expected") != "rev_base" {
+		t.Fatalf("stale %v (expected %v), want %v", failure.Data["paths"], failure.Data["expected"], paths)
 	}
 }

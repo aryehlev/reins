@@ -11,6 +11,7 @@ import (
 	"math"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -60,8 +61,11 @@ type Options struct {
 	// every served controller that declares its capabilities (CapabilityDeclarer, which Script
 	// controllers implement) handles, so that the runtime refuses what such a controller would
 	// drop: a host serving only scripts offers ScriptCapabilities, and a signal to one of its
-	// runs fails with unsupported_capability, as with the Rust script controller. A set given
-	// here is offered as it is.
+	// runs fails with unsupported_capability, as with the Rust script controller. With nil the
+	// host also offers the host capability CapWorkerPolicies, so that its runs may name a
+	// WorkerPolicy (host capabilities never govern a run, and Capabilities leaves them out). A
+	// set given here is offered as it is: add CapWorkerPolicies (or CapRemoteWorkers) to it when
+	// the runs need it.
 	Capabilities []string
 
 	// Controllers this host serves, by name; runs select one with Hosted(name).
@@ -71,7 +75,9 @@ type Options struct {
 	// Models this host serves, by provider name; runs bind a role to one with
 	// ModelBinding{Provider: name}.
 	Models map[string]Model
-	// Policies this host serves, by name; runs refer to one with HostPolicy(name).
+	// Policies this host serves, by name; runs refer to one with HostPolicy(name). A worker
+	// (package worker, or ConnectHTTP's remote worker) serves them when the runtime negotiates the
+	// worker capability policies; runs then refer to one with WorkerPolicy(worker, name).
 	Policies map[string]Policy
 
 	// Logf receives the binding's diagnostics: late and unknown replies, messages that did not
@@ -116,6 +122,8 @@ type Client struct {
 
 	hello      HelloResult
 	negotiated []string
+	// hostNegotiated are the host capabilities the hello negotiated (section 3.3).
+	hostNegotiated []string
 
 	controllers map[string]Controller
 	tools       map[string]Tool
@@ -136,6 +144,12 @@ type Client struct {
 	worker *workerSide
 	// running counts the handlers of served requests that have not returned.
 	running atomic.Int64
+	// gated is set for a worker, on a pipe (package worker) or leased over HTTP (ConnectHTTP):
+	// it serves its policies only once the runtime negotiated the worker capability policies
+	// (sections 7.2 and 11.6, revision 1.4), and policiesListed says whether it did. A host
+	// serves its policies whenever it has some.
+	gated          bool
+	policiesListed atomic.Bool
 }
 
 // pending is a request this host sent that awaits its reply.
@@ -199,13 +213,15 @@ func attach(ctx context.Context, r io.Reader, w io.Writer, opts Options, proc *p
 }
 
 func newClient(r io.Reader, w io.Writer, opts Options, proc *process) (*Client, error) {
-	return newClientAs(r, w, opts, proc, nil)
+	return newClientAs(r, w, opts, proc, nil, false)
 }
 
-// newClientAs is newClient in the worker role when worker is set.
-func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *workerSide) (*Client, error) {
+// newClientAs is newClient in the worker role when worker is set. A gated client serves its
+// policies only while policiesListed is set (Client.gated).
+func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *workerSide, gated bool) (*Client, error) {
 	c := &Client{
 		worker:      worker,
+		gated:       gated,
 		opts:        opts,
 		validator:   schema.Default(),
 		proc:        proc,
@@ -278,14 +294,14 @@ func (c *Client) handshake(ctx context.Context) error {
 	}
 	offered := c.opts.Capabilities
 	if offered == nil {
-		offered = servedCapabilities(c.opts.Controllers)
+		offered = append(servedCapabilities(c.opts.Controllers), CapWorkerPolicies)
 	}
 	params := map[string]any{
 		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
 		"host":         host,
 		"capabilities": offered,
 	}
-	if provides := c.provides(); len(provides) > 0 {
+	if provides := c.provides(true); len(provides) > 0 {
 		params["provides"] = provides
 	}
 	var result HelloResult
@@ -308,14 +324,21 @@ func (c *Client) handshake(ctx context.Context) error {
 	c.mu.Lock()
 	c.hello = result
 	c.negotiated = negotiate(offered, result.Capabilities)
+	c.hostNegotiated = nil
+	for _, name := range offered {
+		if hostCapability(name) && slices.Contains(result.Capabilities, name) && !slices.Contains(c.hostNegotiated, name) {
+			c.hostNegotiated = append(c.hostNegotiated, name)
+		}
+	}
 	c.mu.Unlock()
 	return nil
 }
 
 // provides is what this client serves, as hello (section 8.1), a worker's hello (section 7)
-// and a remote worker's announcement (section 11.6) list it: the controllers, tools, models and
-// policies that are served, each list only when it is not empty.
-func (c *Client) provides() map[string]any {
+// and a remote worker's announcement (section 11.6) list it: the controllers, tools, models and,
+// with policies, the policies that are served, each list only when it is not empty. A worker
+// lists its policies only once the runtime negotiated the worker capability policies.
+func (c *Client) provides(policies bool) map[string]any {
 	provides := map[string]any{}
 	if items := namedItems(c.controllers); len(items) > 0 {
 		provides["controllers"] = items
@@ -330,7 +353,7 @@ func (c *Client) provides() map[string]any {
 	if items := namedItems(c.models); len(items) > 0 {
 		provides["models"] = items
 	}
-	if items := namedItems(c.policies); len(items) > 0 {
+	if items := namedItems(c.policies); policies && len(items) > 0 {
 		provides["policies"] = items
 	}
 	return provides
@@ -378,7 +401,7 @@ func namedItems[T any](items map[string]T) []NamedItem {
 }
 
 // negotiate is base ∪ (offered ∩ answered) (section 3.2), in the order of AllCapabilities and
-// then of offered.
+// then of offered, without the host capabilities: they never govern a run (section 3.3).
 func negotiate(offered, answered []string) []string {
 	set := map[string]bool{}
 	for _, name := range BaseCapabilities {
@@ -389,7 +412,7 @@ func negotiate(offered, answered []string) []string {
 		theirs[name] = true
 	}
 	for _, name := range offered {
-		if theirs[name] {
+		if theirs[name] && !hostCapability(name) {
 			set[name] = true
 		}
 	}
@@ -419,8 +442,18 @@ func (c *Client) Capabilities() []string {
 	return append([]string(nil), c.negotiated...)
 }
 
-// HasCapability reports whether the capability was negotiated.
+// HasCapability reports whether the capability was negotiated: one of Capabilities, or a host
+// capability (CapRemoteWorkers, CapWorkerPolicies) that the hello negotiated. Over HTTP every
+// host capability is in effect (section 11.4).
 func (c *Client) HasCapability(name string) bool {
+	if hostCapability(name) {
+		if c.http != nil {
+			return true
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return slices.Contains(c.hostNegotiated, name)
+	}
 	for _, capability := range c.Capabilities() {
 		if capability == name {
 			return true
@@ -1283,7 +1316,8 @@ func (c *Client) invoke(line []byte, id string) {
 		})
 	case "policy":
 		policy := c.policies[name]
-		if policy == nil {
+		if policy == nil || (c.gated && !c.policiesListed.Load()) {
+			// A worker that did not list its policies does not provide them (section 13).
 			unsupported()
 			return
 		}

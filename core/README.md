@@ -100,11 +100,11 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 | `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`; `reconcile_within(ToolCall, CancelToken)` is what the engine calls, with a token cancelled when it stops waiting (its reason `DeadlineExceeded` at the tool deadline), for a tool that hands the reconciliation to another party and must tell it why (default: `reconcile`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then | `ScriptedTool`, `FnTool` |
 | `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; `decide_within(PolicyQuery, deadline_ms, CancelToken)` is what the engine calls, with the time it waits and a token cancelled with the run (default: `decide`); static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run. `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context` | `WorkspaceFiles` |
-| `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork | `MemoryWorkspace`, `MemoryWorkspaces` |
-| `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load` | `MemoryStore`, `testing::FaultyStore`; `testing::store_suite` checks any implementation against every behaviour `MemoryStore` guarantees |
+| `Workspace`, `WorkspaceProvider` | revisions, read, list, hash, write, `apply_diff` with base hashes, revert, diff, fork; `list_entries` and `read_at` at a revision (defaults over the current content); `open` from a `RevisionSource` of another run, `discard` (default: refused) and `release_run` (default: keeps everything), revision 1.4 | `MemoryWorkspace`, `MemoryWorkspaces`, `DiscardedWorkspace`; `testing::workspace_suite` checks a provider's revisions across runs, sources and listings |
+| `Store` | atomic commits with compare-and-swap, ordered events, effect records, artifacts, ownership lease; `head` (version, last `seq`, status, lease) for cheap polling and `active_runs` for `recover_all`, both with defaults over `load`; `final_runs` (default over `runs` and `load`), `delete_run` (default: refused) and `reclaim` (default: nothing to reclaim), revision 1.4 | `MemoryStore`, `testing::FaultyStore`; `testing::store_suite` checks any implementation against every behaviour `MemoryStore` guarantees |
 | `Observer` | receives every event after redaction | `FnObserver` |
 | `Clock`, `IdSource` | time and identifiers (default `RandomIds`; `start` draws again if a drawn run ID exists) | `SystemClock`, `ManualClock`, `SeqIds`, `RandomIds` |
-| `Extensions` | per-run resolver: `open` (accepts `config.workers`), `controller` (kinds `host` and `worker`, or a built-in name nothing registers), `tool`, `model_provider`, `policy`, `context_builder`, `close`. Asked when a run starts and again when an engine recovers it; what it serves is used for that run only, before anything registered statically is consulted | `StaticOnly` (serves nothing) |
+| `Extensions` | per-run resolver: `open` (accepts `config.workers`), `controller` (kinds `host` and `worker`, or a built-in name nothing registers), `tool`, `model_provider`, `policy`, `worker_policy` (a policy of kind `worker`, revision 1.4; no static fallback), `context_builder`, `close`. Asked when a run starts and again when an engine recovers it; what it serves is used for that run only, before anything registered statically is consulted | `StaticOnly` (serves nothing) |
 
 Model calls receive only the complete output on the controller side; deltas become ephemeral `model.delta`
 events for the host. A model role may name `fallback` bindings: on `model_failed` or `deadline_exceeded` the
@@ -225,6 +225,52 @@ Clocks: semantic deadlines (request expiry, call deadlines, `max_elapsed_ms`, le
 `Clock`, so tests drive them with `ManualClock`; host waits (`result` and `events` with `wait_ms`) use real
 time.
 
+## Workspaces across runs, discards, retention and marks (revision 1.4)
+
+* **Revisions name content.** `workspace::tree_revision` is the identifier of a tree: `rev_` and the SHA-256 of
+  `reins-tree-1\0` followed by, for every entry in byte order of its path, the path's length (u64, big-endian),
+  the path, the kind code (`f`, `x`, `l`: `TreeKind`) and the lowercase hex SHA-256 of the content. Equal
+  content has the same revision in every run and every provider that uses it (`reins-tools` computes the same).
+  `MemoryWorkspaces` keeps one table of revisions for all its runs; tests name revisions with
+  `testing::revision_of_files` instead of writing identifiers down.
+* **Revision sources.** `OpenWorkspace.source: Option<RevisionSource { run, workspace, revision }>` opens a new
+  workspace of the opener whose base and first revision are that revision of another run. Opening again keeps
+  what the opener did since; a revision the provider does not hold for that run is `not_found` with
+  `data.revision` and `data.run`; the source run is never written, and the revision stays readable after the
+  source run is released while the opener uses it. `WorkspaceRecord.source` records it, so recovery reopens
+  the same way.
+* **Listings at a revision.** `Workspace::list_entries(at, prefix, limit)` returns a `Listing` of `EntryInfo`
+  (path, `EntryKind`, size) and `truncated`, at most `limit` entries (1 ..= `MAX_LIST_ENTRIES` = 100 000, else
+  `validation_failed` with `data.limit` and `data.size`); `read_at(revision, path, limit)` reads a file as it was.
+  The defaults serve the current revision only; `MemoryWorkspace` serves every revision it produced.
+* **Discards.** A linked tool discards a workspace of its run through `ToolCall::discards`
+  (`Discards::discard`): never the default workspace (`validation_failed`, stage `input`, reason
+  `default_workspace`), never one the run does not have (`not_found`). The provider writes a tombstone, then
+  removes the content; a discarded workspace reopens as a `DiscardedWorkspace`, whose content operations are
+  `not_found` with `data.workspace`. The completion of the call marks `WorkspaceRecord.discarded`; recovery
+  does not reopen a marked workspace, and an action that names a discarded workspace is refused right after
+  its decision (`tool.failed`, `not_found`, `data.workspace`, no `policy.decided`).
+* **Retention.** `RunRecord.ended_ms` is set in the commit that makes the run final (`store::record_ended_ms`
+  reads it from a stored record). `Store::final_runs(ended_before_ms, after, limit)` pages final runs that ended
+  before a time, in run ID order; `Store::delete_run` deletes a final run with its events, effects and
+  artifacts (`Rejected` for a run that is not final, `Ok` for a missing one); `store::eligible(store, run)` is
+  the hook a sweeper asks first (the run exists and is final; child runs add their rule there);
+  `WorkspaceProvider::release_run` releases a final run's workspaces without changing its result;
+  `Store::reclaim(pages)` returns free space where a store can (`Reclaimed`). A deleted run is `not_found` for
+  every operation.
+* **Marks.** `Engine::start_marked(params, marks)` stores artifacts of the embedding (who started the run, over
+  which transport) in the commit that creates the run, so the run never exists without them. Each mark's
+  reference starts with `x-`; at most `MAX_RUN_MARKS` (64) marks of at most `MAX_MARK_BYTES` (65 536) bytes,
+  with distinct references; otherwise the call fails with `internal` (`data.limit`, `data.size` for the
+  bounds) and creates nothing.
+* **Worker policies.** `config.policy` of kind `worker` is served by `Extensions::worker_policy` and asked like
+  a host policy. At `start`, a worker that is not in `config.workers` is refused at `/config/policy/worker` and
+  a policy the worker does not serve at `/config/policy/name`; when it is missing later (its worker is gone),
+  every action is denied ("the policy N of the worker W is not available").
+* **`ToolCall::for_test(tool, args)`** builds a call as the engine does (call `call_1`, effect `run_1/1`, run
+  `run_1`, a deadline of 60 s, nothing else); `ToolCall` is `#[non_exhaustive]`, so code outside the crate
+  builds calls with it and sets the fields it needs.
+
 ## What is not implemented
 
 * Child runs (section 10.11, capability `children`) and `max_concurrency`. The engine does not offer
@@ -264,12 +310,15 @@ time.
 | `tests/control.rs` | Cancellation during a model stream and a tool call, late results, every budget limit, signals, the verification gate, capability gating, model fallback, values over 64 KiB as artifact references. |
 | `tests/script.rs` | A script controller decides exactly like the hand-written `repair` controller, and survives a new engine. |
 | `tests/agent.rs` | The `Agent` layer through `Run` handles only; `Agent::shutdown` with handles held gives a `running` run's lease up at once (a second agent resumes it without the clock moving) and refuses to start or take back runs afterwards; a `start` in progress at the shutdown leaves its run in the store without a lease (the host is told) for another agent to resume. |
-| `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases. |
-| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result; the cases `unknown_in_call` and `result_too_large`; for every case and fault, the effect records equal what the events show and the events pass the audit rule of section 10.3. |
+| `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases, one that claims to delete runs but keeps them, and one whose `final_runs` ignores the end time. |
+| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result; the cases `unknown_in_call`, `result_too_large` and `discard` (a fork written, discarded and refused afterwards, created with a mark that exists exactly when the run does, and a discard interrupted between its tombstone and its removal); for every case and fault, the effect records equal what the events show and the events pass the audit rule of section 10.3. |
 | `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call. |
 | `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, arguments that fail a tool schema whose error report would be exponential (refused at once), scripts that break the replay rule. |
 | `tests/streams.rs` | A cursor carried across an engine restart, a slow subscriber, a subscription on an engine that does not execute the run, an elapsed budget that runs out mid-stream. |
 | `tests/permissions.rs` | Automatic, deferring and denying hosts; the permission order; a host policy that never answers; isolation; approval bindings; an input request that expires while no engine runs. |
 | `tests/gate.rs` | The verification gate against evidence that should not count. |
 | `tests/resilience.rs` | A store that is unavailable for one commit or for a while, panicking workspaces, observers and taps, a cancellation by another engine during a call, a restarted process drawing run IDs, readers that back off. |
-| `tests/extensions.rs` | Controllers built from their options (a factory's refusal keeps its `data.path`, relative to the run configuration, and its error as `data.cause`), a resolver serving a worker controller, workers, tools, providers and policies at start and at recovery, the default context builder, every workspace for a builder, a patch readable by its policy and applied only on the authorized content, agent bindings with fallback. |
+| `tests/discards.rs` | Discarding a fork marks it and a recovery does not reopen it; an action on a discarded workspace is refused before any policy, also after a call that failed once it had discarded; the default workspace and an unknown one cannot be discarded. |
+| `tests/retention.rs` | `ended_ms` is the time a run became final (completed or cancelled) and never moves; `final_runs` and `eligible` follow it; released workspaces keep the result and the events; a deleted run is `not_found` for every operation; a running run is not deleted. |
+| `tests/marks.rs` | Marks are stored with the run; the bounds are accepted; a reference outside `x-`, too many marks, a mark too large and a repeated reference are refused with `internal` and create nothing. |
+| `tests/extensions.rs` | A worker policy allows, defers and denies, never falls back to a host policy of the same name, is refused at start at `/config/policy/worker` and `/config/policy/name`, and denies once its worker is gone. Controllers built from their options (a factory's refusal keeps its `data.path`, relative to the run configuration, and its error as `data.cause`), a resolver serving a worker controller, workers, tools, providers and policies at start and at recovery, the default context builder, every workspace for a builder, a patch readable by its policy and applied only on the authorized content, agent bindings with fallback. |

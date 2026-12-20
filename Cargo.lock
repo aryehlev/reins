@@ -1244,6 +1244,7 @@ dependencies = [
  "reins-core",
  "reins-protocol",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

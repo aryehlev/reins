@@ -1,0 +1,19 @@
+{
+  "description": "The empty text is the diff of no change; applying it changes nothing.",
+  "diff": "",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      }
+    }
+  }
+}

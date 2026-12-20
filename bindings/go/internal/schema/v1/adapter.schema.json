@@ -19,7 +19,12 @@
       "properties": {
         "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}},
         "tools": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/ToolSpec"}},
-        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}}
+        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}},
+        "policies": {
+          "description": "Policies the worker serves as adapter capability `policy:<name>` (revision 1.4). A `hello` result or an announcement lists them only together with the worker capability `policies`.",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/NamedItem"}
+        }
       },
       "additionalProperties": false
     },
@@ -32,7 +37,12 @@
         "provides": {"$ref": "#/$defs/WorkerProvides"}
       },
       "required": ["protocol", "worker", "capabilities", "provides"],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {"properties": {"capabilities": {"items": {"not": {"const": "policies"}}}}},
+      "then": {
+        "description": "Without the worker capability `policies` in `capabilities`, `provides` has no `policies` (revision 1.4). Written without `contains`, with keywords every binding's validator implements.",
+        "properties": {"provides": {"properties": {"policies": false}}}
+      }
     },
     "WorkerHelloRequest": {
       "description": "Handshake, the first message the runtime sends to a worker.",
@@ -183,7 +193,12 @@
         "provides": {"$ref": "#/$defs/WorkerProvides"}
       },
       "required": ["protocol", "worker", "capabilities", "provides"],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {"properties": {"capabilities": {"items": {"not": {"const": "policies"}}}}},
+      "then": {
+        "description": "Without the worker capability `policies` in `capabilities`, `provides` has no `policies` (revision 1.4). Written without `contains`, with keywords every binding's validator implements.",
+        "properties": {"provides": {"properties": {"policies": false}}}
+      }
     },
     "LeaseParams": {
       "description": "Body of the remote-worker step `lease` (section 11.6).",

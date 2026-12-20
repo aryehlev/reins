@@ -1,0 +1,19 @@
+{
+  "description": "The reverse literal decodes, but not to the content before (which matches the base digest): bad_format.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_22b4c2901ef67945b2383a0dcfdfc2c841d0a98400b95bf071e0224b36f2c5c8\",\"revision\":\"rev_07b78992d52a74c1490bb637c303a2fe21f45e5f8382d6ad1d287565591fa21c\",\"version\":1}\nreins-file: {\"base\":\"sha256:14d9d40ac15108f6e35aa551dc08c52950def46dd7fc0473b75a263f9422b5fa\",\"base_mode\":\"100644\",\"path\":\"img.bin\",\"result\":\"sha256:2e6e745c0156367d2f463aee5422f43006274dfb75ead21778cd80f734ec72a4\",\"result_mode\":\"100644\"}\n\ndiff --git a/img.bin b/img.bin\nindex 71630f22f053ba8bc74a8c4172e226ea6467e43b..827c4fad567ab92fdb5c746736a2223431adf9f9 100644\nGIT binary patch\nliteral 91\nzcmV-h0Hpr|3K19|CM`5OLP=0pUS(`^dVz?KmYt-lvbn&=&eh!G>hbvh1`QM&A}KI8\nxK1EDZT488!c7244l9`~VuC=_w%F)>0=I!+R0tpZo9wjU@IzdQJR$XLkasVSOD3SmG\n\nliteral 106\nzcmV-w0G0p$0RjUA1qKHQ2?`4g4Gs?w5fT#=6&4p585$cL9UdPbAtECrB_<~*DJm;0\nzEiNxGF)}kWH8wXmIXXK$Jw87`K|(`BMMg(RNlHshO-@fxQBqS>RaRG6Sz23MU0z>c\nMVPazd{{a60|8gQ1Qvd(}\n\n",
+  "before": {
+    "img.bin": {
+      "kind": "file",
+      "content_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiYwD/AP8A/w=="
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_format"
+      }
+    }
+  }
+}

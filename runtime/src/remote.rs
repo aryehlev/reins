@@ -453,13 +453,15 @@ impl ModelProvider for RemoteModel {
     }
 }
 
-/// A policy served by the host (`config.policy` is `{"kind": "host", "name": ...}`). A query
-/// that fails, or a reply that is not a policy decision, denies.
+/// A policy served by the host (`config.policy` is `{"kind": "host", "name": ...}`) or by a
+/// worker (`{"kind": "worker", ...}`, revision 1.4). A query that fails, or a reply that is not
+/// a policy decision, denies.
 pub(crate) struct RemotePolicy {
     channel: Arc<dyn Channel>,
     name: Name,
     run: RunId,
     deadline_ms: u64,
+    resend: Resend,
 }
 
 impl RemotePolicy {
@@ -471,7 +473,16 @@ impl RemotePolicy {
             name,
             run,
             deadline_ms,
+            resend: Resend::No,
         }
+    }
+
+    /// Ask the query again when its first attempt is lost (a worker restarted, a lease
+    /// expired): a policy query has no effects. Used for the policies workers serve
+    /// (revision 1.4).
+    pub(crate) fn resendable(mut self) -> Self {
+        self.resend = Resend::Yes;
+        self
     }
 
     async fn ask(
@@ -501,7 +512,7 @@ impl RemotePolicy {
                 decide: false,
                 message,
                 deltas: None,
-                resend: Resend::No,
+                resend: self.resend,
                 cancel: Some(cancel.clone()),
             }),
             cancel,

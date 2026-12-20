@@ -682,7 +682,22 @@ impl Engine {
 
     /// `start` (section 8.3): validate the configuration, create the run durably and return.
     pub async fn start(&self, params: StartParams) -> Result<RunSnapshot> {
-        let snapshot = self.inner.start(params).await?;
+        self.start_marked(params, Vec::new()).await
+    }
+
+    /// [`start`](Self::start) with run marks: artifacts the embedding stores with the run in
+    /// the commit that creates it, so that a run never exists without them (who started it, and
+    /// over which transport). Each mark's reference starts with `x-`; at most
+    /// [`MAX_RUN_MARKS`] marks of at most [`MAX_MARK_BYTES`] bytes each, with distinct
+    /// references. Marks are the embedding's own, so breaking these rules is a programming
+    /// error: the run is not created and the call fails with `internal`.
+    pub async fn start_marked(
+        &self,
+        params: StartParams,
+        marks: Vec<ArtifactRecord>,
+    ) -> Result<RunSnapshot> {
+        check_marks(&marks)?;
+        let snapshot = self.inner.start(params, marks).await?;
         self.reply("start", &snapshot);
         Ok(snapshot)
     }
@@ -1616,8 +1631,13 @@ impl Inner {
         let Some(id) = id else {
             return Facts::default();
         };
-        let (Some(handle), Some(stored)) = (active.workspace(id), record.workspace_record(id))
-        else {
+        let found = active.workspace(id).zip(record.workspace_record(id));
+        // A discarded workspace is one the run does not have (section 10.10, revision 1.4).
+        let found = found.filter(|(handle, stored)| {
+            !stored.discarded
+                && !crate::workspace::DiscardedWorkspace::is_discarded(handle.as_ref())
+        });
+        let Some((handle, stored)) = found else {
             return Facts {
                 workspace: Some(id.clone()),
                 unknown_workspace: true,
@@ -1718,6 +1738,40 @@ impl Inner {
                 None => {}
             }
         }
+        if let Some(ConfigPolicy::Worker(policy)) = &config.policy {
+            let configured = config
+                .workers
+                .as_ref()
+                .is_some_and(|workers| workers.contains_key(&policy.worker));
+            if strict && !configured {
+                return Err(errors::validation_failed_at(
+                    "config",
+                    "/config/policy/worker",
+                    format!("there is no worker {} in workers", policy.worker),
+                ));
+            }
+            // Served by a worker only: the engine's registrations are host policies.
+            match self
+                .extensions
+                .worker_policy(info, &policy.worker, &policy.name)
+                .await
+            {
+                Some(found) => {
+                    ext.policies.insert(worker_policy_key(policy), found);
+                }
+                None if strict => {
+                    return Err(errors::validation_failed_at(
+                        "config",
+                        "/config/policy/name",
+                        format!(
+                            "the worker {} serves no policy {}",
+                            policy.worker, policy.name
+                        ),
+                    ))
+                }
+                None => {}
+            }
+        }
         if let Some(context) = &config.context {
             let name = context
                 .builder
@@ -1746,7 +1800,11 @@ impl Inner {
         }
     }
 
-    async fn start(self: &Arc<Self>, params: StartParams) -> Result<RunSnapshot> {
+    async fn start(
+        self: &Arc<Self>,
+        params: StartParams,
+        marks: Vec<ArtifactRecord>,
+    ) -> Result<RunSnapshot> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(shut_down().into());
         }
@@ -1808,6 +1866,7 @@ impl Inner {
                 config,
                 controller_name,
                 resolved,
+                marks,
                 &mut activated,
             )
             .await;
@@ -1819,8 +1878,9 @@ impl Inner {
         created
     }
 
-    /// The second half of `start`: open the default workspace, negotiate, create the run.
-    /// `activated` is set once the run is active here.
+    /// The second half of `start`: open the default workspace, negotiate, create the run with
+    /// its marks. `activated` is set once the run is active here.
+    #[allow(clippy::too_many_arguments)]
     async fn create(
         self: &Arc<Self>,
         run: RunId,
@@ -1828,6 +1888,7 @@ impl Inner {
         config: reins_protocol::config::RunConfig,
         controller_name: Name,
         (controller, ext): (Arc<dyn Controller>, RunExtensions),
+        marks: Vec<ArtifactRecord>,
         activated: &mut bool,
     ) -> Result<RunSnapshot> {
         // The default workspace.
@@ -1836,13 +1897,7 @@ impl Inner {
             None => None,
             Some(spec) => {
                 let id: WorkspaceId = crate::ids::scoped(crate::ids::ScopedKind::Workspace, 1);
-                let request = OpenWorkspace {
-                    run: run.clone(),
-                    id: id.clone(),
-                    spec: spec.clone(),
-                    parent: None,
-                    reopen: false,
-                };
+                let request = OpenWorkspace::new(run.clone(), id.clone(), spec.clone());
                 let opened =
                     self.workspaces
                         .open(request)
@@ -1856,12 +1911,9 @@ impl Inner {
                         })?;
                 let base_revision = opened.revision().await.map_err(Error::from)?;
                 workspaces.insert(id.clone(), opened);
-                Some(WorkspaceRecord {
-                    id,
-                    spec: Some(spec.clone()),
-                    parent: None,
-                    base_revision,
-                })
+                let mut record = WorkspaceRecord::new(id, base_revision);
+                record.spec = Some(spec.clone());
+                Some(record)
             }
         };
 
@@ -1899,7 +1951,8 @@ impl Inner {
                 .map_err(|error| errors::internal(error.to_string()))?,
             events: reduced.events.clone(),
             effects: Vec::new(),
-            artifacts: Vec::new(),
+            // The marks are created with the run: no run exists without them.
+            artifacts: marks,
             lease: LeaseChange::Hold {
                 until_ms: now + self.lease_ms,
             },
@@ -2036,15 +2089,10 @@ impl Inner {
                 )))
             })?;
             let mut workspaces = HashMap::new();
-            for workspace in &record.workspaces {
-                let spec = workspace_spec(&record, workspace);
-                let request = OpenWorkspace {
-                    run: run.clone(),
-                    id: workspace.id.clone(),
-                    spec,
-                    parent: workspace.parent.clone(),
-                    reopen: true,
-                };
+            // A discarded workspace is not reopened: actions that name it fail with
+            // `not_found`, as for a workspace the run never had (section 10.10).
+            for workspace in record.workspaces.iter().filter(|stored| !stored.discarded) {
+                let request = reopen(&record, workspace);
                 let opened = self.workspaces.open(request).await.map_err(Error::from)?;
                 workspaces.insert(workspace.id.clone(), opened);
             }
@@ -2358,14 +2406,7 @@ impl Inner {
         let Some(stored) = record.workspace_record(id) else {
             return Facts::default();
         };
-        let request = OpenWorkspace {
-            run: record.run.clone(),
-            id: id.clone(),
-            spec: workspace_spec(record, stored),
-            parent: stored.parent.clone(),
-            reopen: true,
-        };
-        match self.workspaces.open(request).await {
+        match self.workspaces.open(reopen(record, stored)).await {
             Ok(workspace) => workspace_facts(workspace.as_ref(), stored, &self.results).await,
             Err(_) => Facts {
                 workspace: Some(id.clone()),
@@ -2440,6 +2481,70 @@ fn ended(record: &RunRecord, request: &RequestId, response: &ResolveResponse) ->
         }
         Err(error) => error.into(),
     }
+}
+
+/// The most marks [`Engine::start_marked`] stores with a run.
+pub const MAX_RUN_MARKS: usize = 64;
+
+/// The largest mark [`Engine::start_marked`] stores, in bytes.
+pub const MAX_MARK_BYTES: usize = 65_536;
+
+/// Refuse marks that break the rules of [`Engine::start_marked`], with `internal`. A breach of a
+/// bound names it in `data.bound` (`run_marks` or `mark_bytes`, both constants), with `data.limit`
+/// and `data.size`.
+fn check_marks(marks: &[ArtifactRecord]) -> Result<()> {
+    if marks.len() > MAX_RUN_MARKS {
+        return Err(errors::internal(format!(
+            "a run has at most {MAX_RUN_MARKS} marks, not {}",
+            marks.len()
+        ))
+        .with_data("limit", MAX_RUN_MARKS as u64)
+        .with_data("bound", "run_marks")
+        .with_data("size", marks.len() as u64)
+        .into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for mark in marks {
+        let reference = mark.descriptor.reference.as_str();
+        if !reference.starts_with("x-") {
+            return Err(
+                errors::internal(format!("the mark {reference} is not named x-...")).into(),
+            );
+        }
+        if mark.content.len() > MAX_MARK_BYTES {
+            return Err(errors::internal(format!(
+                "the mark {reference} has {} bytes, more than {MAX_MARK_BYTES}",
+                mark.content.len()
+            ))
+            .with_data("limit", MAX_MARK_BYTES as u64)
+            .with_data("bound", "mark_bytes")
+            .with_data("size", mark.content.len() as u64)
+            .into());
+        }
+        if !seen.insert(reference) {
+            return Err(errors::internal(format!("the mark {reference} is given twice")).into());
+        }
+    }
+    Ok(())
+}
+
+/// The key of a worker policy among a run's resolved policies: distinct from every host policy
+/// name, since a name has no `/`.
+pub(crate) fn worker_policy_key(policy: &reins_protocol::config::WorkerPolicy) -> String {
+    format!("worker/{}/{}", policy.worker, policy.name)
+}
+
+/// What a recorded workspace is opened again with.
+fn reopen(record: &RunRecord, workspace: &WorkspaceRecord) -> OpenWorkspace {
+    let mut request = OpenWorkspace::new(
+        record.run.clone(),
+        workspace.id.clone(),
+        workspace_spec(record, workspace),
+    );
+    request.parent = workspace.parent.clone();
+    request.reopen = true;
+    request.source = workspace.source.clone();
+    request
 }
 
 fn workspace_spec(

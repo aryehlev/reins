@@ -133,7 +133,7 @@ call, and the tool is never invoked.
 | `optional` | no | `{"reason": "..."}`: a binding that cannot express the scenario may report it as `unsupported` instead of `failed`. |
 | `expected_failure` | no | `{"reason": "...", "runners": ["go"]}`: a known defect makes the scenario fail for these runners, or for every runner when `runners` is absent. See [Verdicts](#verdicts). |
 | `worker_packages` | no | The worker SDKs whose workers the scenario runs (`config.workers`, started by the runtime, or `remote_workers`): some of `python` (`reins.worker`), `typescript` (`reins/worker`) and `go` (the package `worker` of `bindings/go`). MATRIX.md counts the scenario for those SDKs. See [Worker scenarios](#worker-scenarios). |
-| `not_applicable` | no | `{"http": "why"}` or `{"pipes": "why"}`: the one transport the scenario cannot be played over, with the reason (at least 10 characters). `pipes` stands for the scenario's own transport. Required with `http` for transports `raw` and `fake` and for a `host` that serves policies; required with `pipes` with `remote_workers`. See [The HTTP transport](#the-http-transport). |
+| `not_applicable` | no | `{"http": "why"}` or `{"pipes": "why"}`: the one transport the scenario cannot be played over, with the reason (at least 10 characters). `pipes` stands for the scenario's own transport. Required with `http` for transports `raw` and `fake`; required with `pipes` with `remote_workers`. See [The HTTP transport](#the-http-transport). |
 | `remote_workers` | no | Over HTTP only: worker processes that the runner starts and that connect to the runtime's endpoint as remote workers (protocol section 11.6). See [Remote workers](#remote-workers). Only with transport `runtime` and `not_applicable.pipes`. |
 
 ### The scenario directory and placeholders
@@ -183,8 +183,11 @@ binding's HTTP option (`reins.ConnectHTTP` in Go, `Client.connect_http` in Pytho
 
 A scenario that cannot be played over HTTP says why in `not_applicable.http`, and the schema
 requires it where HTTP has nothing to offer: transports `raw` and `fake` (there is no HTTP form of
-the runner's own lines or of a fake runtime attached to the binding's streams) and a host that
-serves policies (a remote worker cannot provide policies, protocol section 11.6). A scenario that
+the runner's own lines or of a fake runtime attached to the binding's streams). A scenario whose
+`config.policy` is of kind `host` declares it too, because over HTTP the runtime refuses that kind
+(protocol section 11.4); its HTTP counterpart, if any, is a scenario of its own that names the policy
+as kind `worker` (`permissions-worker-policy-cancelled` for `permissions-host-policy-cancelled`).
+Before revision 1.4 a host that served policies could not be played over HTTP at all. A scenario that
 exists only over HTTP says why in `not_applicable.pipes`. A runner reports such a pair as
 `not_applicable` with the scenario's reason in `detail`, and never skips a pair silently.
 
@@ -206,7 +209,13 @@ Over HTTP, the runner:
    announcement's `HostHelloResult`. A `start` whose `config.controller` is a controller of kind
    `host` that the host serves goes out with `{"kind": "worker", "worker": "conformance-host"}`
    instead, and with `config.workers.conformance-host` `{"kind": "remote"}`; the bindings' HTTP
-   options do this themselves, as they would for an application.
+   options do this themselves, as they would for an application. When the host serves policies,
+   the remote worker serves them too (protocol section 11.6, revision 1.4): it lists the worker
+   capability `policies` in its first announcement, without `provides.policies`, and once the
+   response lists `policies` it announces again with them. A policy query reaches it as a leased
+   `invoke` of `policy:<name>`. A `start` names such a policy as
+   `{"kind": "worker", "worker": "conformance-host", "name": ...}` itself; the runner does not
+   rewrite a policy of kind `host`.
 4. Plays the steps. Host operations are the requests of section 11.4, subscriptions are event
    streams (section 11.5) that reconnect with `Last-Event-ID` and deliver each durable event once,
    and errors come back as the same protocol error objects as over pipes. An answer that is not one
@@ -223,6 +232,7 @@ The principals of the endpoint:
 | `conformance-host` | `host`, `workers: ["conformance-host"]`, `act_for_others`, `process_workers` | The host: every step without `principal`, and the remote worker that serves the host's handlers. |
 | `conformance-restricted` | `workers: ["conformance-nobody"]` | Steps with `"principal": "restricted"`: a principal that may serve a worker but not call host operations. |
 | `conformance-limited` | `host` | Steps with `"principal": "limited"`: a host principal without `act_for_others`. |
+| `conformance-tenant` | `host`, `runs: "own"` | Steps with `"principal": "tenant"`: a host principal that reaches only the runs it started (protocol section 11.2, revision 1.4). |
 | `conformance-workers` | `workers`: the names of `remote_workers` | The scenario's remote workers. Present only when the scenario has some. |
 | none | | Steps with `"principal": "unknown"`: a fresh token that no principal has. |
 
@@ -246,6 +256,11 @@ The scenarios of category `http` check the transport itself:
   workers, that names one is refused with `denied`, `data.source` `settings`, `data.reason`
   `process_workers_not_allowed` and `data.path` the worker's entry, and creates nothing (protocol
   sections 4.3 and 8.3, revision 1.4).
+* `http-run-scope`: for `conformance-tenant`, every host operation on a run the host started fails
+  with `not_found` and `data.run`, as for a run that does not exist, a `resolve` with another
+  identity included (the run is not found before the identity is checked); a `start` with that run's
+  ID answers `conflict` (`run_exists`); the tenant's own run works, and the host reaches it too
+  (protocol section 11.2, revision 1.4).
 
 `workers-remote-tools` and `workers-remote-go` (category `workers`) run tools served by remote
 workers of other languages, and `workers-remote-durable-lease` a lease that survives a restart; see
@@ -303,7 +318,7 @@ Members that most steps share:
 | `save` | `{"name": "/json/pointer"}`: after a successful step, store the value at that pointer in the outcome as variable `name`. A pointer that resolves to nothing is a failure. `""` saves the whole outcome. |
 | `types` | (`events`, `subscribe`) The exact list of `type`s of the outcome's durable events (`ephemeral` not `true`), in order. |
 | `timeout_ms` | (waiting steps) How long to wait before failing. The default is 10000. |
-| `principal` | (binding steps that call the runtime) Over HTTP: send the step with the token of another principal, `unknown`, `restricted` or `limited` (see [The HTTP transport](#the-http-transport)). Only in scenarios with `not_applicable.pipes`. |
+| `principal` | (binding steps that call the runtime) Over HTTP: send the step with the token of another principal, `unknown`, `restricted`, `limited` or `tenant` (see [The HTTP transport](#the-http-transport)). Only in scenarios with `not_applicable.pipes`. |
 
 A step without `error` must succeed. A protocol error fails it, and the error is reported. A step
 with `error` must fail with a protocol error. An error that is not a protocol error (a broken
@@ -440,7 +455,12 @@ last item. A reply:
 **Policies.** The first rule whose `when` pattern matches the policy query (the invocation's `args`,
 a PolicyQuery, protocol section 8.12) decides: the reply is `{decision, reason?, deadline_ms?}`
 copied from the rule. A rule without `when` matches every query. A query that no rule matches gets
-`{"decision": "deny", "reason": "no rule of the scenario's policy matches"}`.
+`{"decision": "deny", "reason": "no rule of the scenario's policy matches"}`. A rule with
+`block: true` instead of `decision` never answers: like a `block` reply of a tool, it waits until
+the runtime cancels the query (a `cancel` notification, or over HTTP a refused renewal of its lease),
+counts a cancellation and replies with error `cancelled`, or replies `deadline_exceeded` at the
+query's `deadline_ms` (at most 60 s). `permissions-host-policy-cancelled` and
+`permissions-worker-policy-cancelled` use it (protocol section 7.8, revision 1.4).
 
 **Requests.** What `$from`, `expect` and `calls.requests` see is this view of a request:
 
@@ -452,9 +472,9 @@ copied from the rule. A rule without `when` matches every query. A query that no
 | policy | The query, which is the invocation's `args`. |
 
 <a id="records"></a>**Records.** For each handler the runner keeps `{invoked, cancelled, requests}`:
-the number of invocations, the number of those that ended by cancellation (`block` replies only),
-and the views of the requests in arrival order. Records persist across `restart`, so `calls` sees
-both processes. A decide request is recorded before it is checked.
+the number of invocations, the number of those that ended by cancellation (`block` replies and `block`
+policy rules only), and the views of the requests in arrival order. Records persist across
+`restart`, so `calls` sees both processes. A decide request is recorded before it is checked.
 
 **Problems.** Anything a correct runtime never does is a problem that fails the scenario after the
 current step: a decide request for a controller the host does not serve, one that `expect` refuses,
@@ -486,7 +506,10 @@ Recovery scenarios restart the runtime in the middle of a run (protocol section 
    process.
 
 After a `kill`, the run may still be leased to the dead process. `resume` with `retry_ms` covers
-the time until the lease lapses (the scenarios start the runtime with a short `--lease-ms`). A
+the time until the lease lapses (the scenarios start the runtime with a short `--lease-ms`).
+`recovery-kill-takeover` is the exception: it keeps the runtime's default lease (60 s) and gives
+`resume` 3 s, so it passes only when the new process takes the runs over at once because the
+operating system guarantees that the killed one ended (protocol section 10.3, revision 1.4). A
 binding that can only stop the runtime gracefully cannot express `kill`, which is a failure.
 
 ### Worker scenarios

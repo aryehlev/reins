@@ -1,0 +1,19 @@
+{
+  "description": "The content and the mode change together.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_653bb664ef987ac74523c2e2e4313efd9da31c7240b86209d2ddd89aab9183fb\",\"revision\":\"rev_d5e1115eded0fef9f73cdee00b93aef16dabb567c02e7a2ebfe614ec2ab60471\",\"version\":1}\nreins-file: {\"base\":\"sha256:299001868fb8c02fd431c336c6d058f5558c5dff5b5af5e6fe04b870a6a9cbba\",\"base_mode\":\"100644\",\"path\":\"run.sh\",\"result\":\"sha256:bfdeaeb08cffb6a36438bcd12dda25417e3cdd36f1e7e482a2849d539225288b\",\"result_mode\":\"100755\"}\n\ndiff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n--- a/run.sh\n+++ b/run.sh\n@@ -1,2 +1,2 @@\n #!/bin/sh\n-echo hi\n+echo hello\n",
+  "produced": true,
+  "before": {
+    "run.sh": {
+      "kind": "file",
+      "content": "#!/bin/sh\necho hi\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "run.sh": {
+        "kind": "exec",
+        "content": "#!/bin/sh\necho hello\n"
+      }
+    }
+  }
+}

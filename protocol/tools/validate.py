@@ -64,6 +64,12 @@ What it checks, in order:
     section 6.8.4; a reply that ends the run has no `pending`; an error is `internal` with a
     `data.reason` of section 6.8.7 and the members that go with it. Every case of
     args-digests.json carries the digest of section 6.8.4.
+16. Every verified-diff fixture under fixtures/vdiff (README.md, section 5.6) is listed in MANIFEST.json
+    with its expected outcome and sha256, has the members description, diff, before, expect and
+    optionally produced, and gives exactly its `expect` when this script's own applier of section 5.6
+    plays it: the tree `after`, or the error `code` with every member of `data` it names. Together the
+    fixtures expect a success, stale_revision, and validation_failed with each of bad_format, bad_path
+    and digest_mismatch.
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
 MANIFEST.json from the files on disk (keeping existing `sha256` pins of schema fixtures; the
@@ -74,6 +80,7 @@ for one fixture.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import re
@@ -415,6 +422,7 @@ def write_manifest(schemas: dict[str, dict], pins: list[str]) -> None:
         "exchanges": disk_exchanges(previous.get("exchanges", {})),
         "http": disk_http(),
         "journal": disk_journal(previous.get("journal", {})),
+        "vdiff": disk_vdiff(),
     }
     MANIFEST.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1970,6 +1978,580 @@ def check_http_binding(manifest: dict, schemas: dict[str, dict], registry: Regis
 # --------------------------------------------------------------------------- main
 
 
+# --------------------------------------------------------------------------- verified diffs (section 5.6)
+#
+# A second, independent applier of section 5.6 (the first is reins-tools' `VerifiedDiff`), on a tree held
+# in memory: {path: (kind, bytes)}, kind "file", "exec" or "link" (a link's bytes are its target).
+# Directories are implied by paths. Every fixture under fixtures/vdiff is played through it.
+
+VDIFF_DIR = FIXTURE_DIR / "vdiff"
+VDIFF_MODES = {"100644": "file", "100755": "exec", "120000": "link"}
+VDIFF_MODE_OF = {kind: mode for mode, kind in VDIFF_MODES.items()}
+VDIFF_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+VDIFF_HUNK = re.compile(r"@@ -(0|[1-9][0-9]*),(0|[1-9][0-9]*) \+(0|[1-9][0-9]*),(0|[1-9][0-9]*) @@")
+VDIFF_INDEX = re.compile(r"index ([0-9a-f]{40})\.\.([0-9a-f]{40})(?: (100644|100755|120000))?")
+VDIFF_LITERAL = re.compile(r"literal (0|[1-9][0-9]*)")
+VDIFF_MAX_LITERAL = 1 << 30
+VDIFF_NO_NEWLINE = "\\ No newline at end of file"
+VDIFF_BASE85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
+VDIFF_EMPTY = "sha256:" + hashlib.sha256(b"").hexdigest()
+VDIFF_REASONS = ("bad_format", "bad_path", "not_regular", "digest_mismatch")
+# Unicode's White_Space property (a path does not end with one of them).
+VDIFF_WHITE_SPACE = frozenset("\t\n\u000b\u000c\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+                              "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+VDIFF_NOT_PATH = re.compile("[\u0000-\u001f\u007f-\u009f\u2028\u2029\\\\]")
+VDIFF_FIXTURE_MEMBERS = {"description", "diff", "produced", "before", "expect"}
+
+
+class VdiffRefusal(Exception):
+    """An applier's refusal: the error code, the `data` members of section 5.6, and why."""
+
+    def __init__(self, code: str, why: str, **data) -> None:
+        super().__init__(why)
+        self.code = code
+        self.data = data
+
+
+def vdiff_bad_format(why: str):
+    raise VdiffRefusal("validation_failed", why, stage="input", reason="bad_format")
+
+
+def vdiff_bad_path(path: str, why: str):
+    raise VdiffRefusal("validation_failed", f"{path!r} {why}", stage="input", reason="bad_path", file=path)
+
+
+def vdiff_digest(content: bytes) -> str:
+    return "sha256:" + hashlib.sha256(content).hexdigest()
+
+
+def vdiff_utf8_key(path: str) -> bytes:
+    return path.encode("utf-8", "surrogatepass")
+
+
+def vdiff_json_line(text: str, members: tuple) -> dict:
+    try:
+        value = strict_loads(text.encode("utf-8", "surrogatepass"))
+    except StrictJsonError as exc:
+        vdiff_bad_format(f"a verification line is not JSON: {exc}")
+    if not isinstance(value, dict) or set(value) != set(members):
+        vdiff_bad_format(f"a verification line does not have exactly the members {', '.join(members)}")
+    return value
+
+
+def vdiff_side(entry: dict, digest: str, mode: str):
+    value, kind = entry[digest], entry[mode]
+    if value is None and kind is None:
+        return None
+    if not isinstance(value, str) or not VDIFF_DIGEST.fullmatch(value) or kind not in VDIFF_MODES:
+        vdiff_bad_format(f"{digest} and {mode} are not a digest and a mode, or both null")
+    return value, kind
+
+
+def vdiff_path_problem(path: str):
+    """Why a reins-file path breaks the rules of section 5.6, step 2; None when it does not."""
+    if not path:
+        return "is empty"
+    if path.startswith("/") or (len(path) >= 2 and path[0] in string.ascii_letters and path[1] == ":"):
+        return "is absolute"
+    if VDIFF_NOT_PATH.search(path):
+        return "contains a control character, a line or paragraph separator or a backslash"
+    if path[-1] in VDIFF_WHITE_SPACE:
+        return "ends with white space"
+    for segment in path.split("/"):
+        if segment in ("", ".", ".."):
+            return "has an empty, `.` or `..` segment"
+        if segment.lower() == ".git" and segment.isascii():
+            return "has a `.git` segment"
+    return None
+
+
+def vdiff_base85(line: str) -> bytes:
+    if not line or not ("A" <= line[0] <= "Z" or "a" <= line[0] <= "z"):
+        vdiff_bad_format("a base85 line does not start with a length character")
+    length = ord(line[0]) - ord("A") + 1 if line[0] <= "Z" else ord(line[0]) - ord("a") + 27
+    body = line[1:]
+    if len(body) != (length + 3) // 4 * 5:
+        vdiff_bad_format("a base85 line has the wrong length")
+    out = bytearray()
+    for at in range(0, len(body), 5):
+        value = 0
+        for symbol in body[at:at + 5]:
+            digit = VDIFF_BASE85.find(symbol)
+            if digit < 0:
+                vdiff_bad_format("a base85 line has a character outside the alphabet")
+            value = value * 85 + digit
+        if value > 0xFFFFFFFF:
+            vdiff_bad_format("a base85 group is larger than four bytes")
+        out += value.to_bytes(4, "big")
+    return bytes(out[:length])
+
+
+def vdiff_adler32(data: bytes) -> int:
+    a, b = 1, 0
+    for byte in data:
+        a = (a + byte) % 65521
+        b = (b + a) % 65521
+    return (b << 16) | a
+
+
+def vdiff_inflate_stored(stream: bytes) -> bytes:
+    """The content of a zlib stream made of stored blocks only (section 5.6, format rule 4)."""
+    if len(stream) < 2:
+        vdiff_bad_format("a zlib stream is too short")
+    cmf, flg = stream[0], stream[1]
+    if cmf & 0x0F != 8 or (cmf * 256 + flg) % 31 or flg & 0x20:
+        vdiff_bad_format("a binary literal is not a zlib stream")
+    position, out = 2, bytearray()
+    while True:
+        if position + 5 > len(stream):
+            vdiff_bad_format("a zlib stream ends early")
+        header = stream[position]
+        if (header >> 1) & 3:
+            vdiff_bad_format("a binary literal has a compressed block; only stored blocks are allowed")
+        length = int.from_bytes(stream[position + 1:position + 3], "little")
+        if int.from_bytes(stream[position + 3:position + 5], "little") != length ^ 0xFFFF:
+            vdiff_bad_format("a stored block's length and its complement disagree")
+        start = position + 5
+        if start + length > len(stream):
+            vdiff_bad_format("a zlib stream ends early")
+        out += stream[start:start + length]
+        position = start + length
+        if header & 1:
+            break
+    if position + 4 != len(stream):
+        vdiff_bad_format("a zlib stream lacks its checksum or has bytes after it")
+    if int.from_bytes(stream[position:], "big") != vdiff_adler32(bytes(out)):
+        vdiff_bad_format("a zlib stream's Adler-32 checksum does not match")
+    return bytes(out)
+
+
+class VdiffReader:
+    """The lines of a diff's body, read in order."""
+
+    def __init__(self, lines: list, at: int) -> None:
+        self.lines, self.at = lines, at
+
+    def peek(self):
+        return self.lines[self.at] if self.at < len(self.lines) else None
+
+    def take(self, expected=None) -> str:
+        line = self.peek()
+        if line is None:
+            vdiff_bad_format("the diff ends early")
+        if expected is not None and line != expected:
+            vdiff_bad_format(f"expected {expected!r}, found {line!r}")
+        self.at += 1
+        return line
+
+    def literal(self) -> bytes:
+        match = VDIFF_LITERAL.fullmatch(self.take())
+        if not match:
+            vdiff_bad_format("expected a `literal <n>` line")
+        size = int(match.group(1))
+        if size > VDIFF_MAX_LITERAL:
+            vdiff_bad_format("a binary literal is larger than 1 GiB")
+        stream = bytearray()
+        while (line := self.take()) != "":
+            stream += vdiff_base85(line)
+        content = vdiff_inflate_stored(bytes(stream))
+        if len(content) != size:
+            vdiff_bad_format("a binary literal does not hold the number of bytes its header states")
+        return content
+
+    def hunks(self) -> list:
+        hunks = []
+        while (line := self.peek()) is not None and line.startswith("@@ "):
+            match = VDIFF_HUNK.fullmatch(self.take())
+            if not match:
+                vdiff_bad_format(f"a bad hunk header {line!r}")
+            old_start, old_count, _, new_count = (int(group) for group in match.groups())
+            if old_count and not old_start:
+                vdiff_bad_format("a hunk that removes or keeps lines starts at line 0")
+            body, old_left, new_left = [], old_count, new_count
+            old_end = new_end = False
+            while old_left or new_left or self.peek() == VDIFF_NO_NEWLINE:
+                text = self.take()
+                if text == VDIFF_NO_NEWLINE:
+                    if not body:
+                        vdiff_bad_format("a no-newline marker without a line before it")
+                    tag = body[-1][0]
+                    if (tag in " -" and old_end) or (tag in " +" and new_end):
+                        vdiff_bad_format("two no-newline markers for one side of a hunk")
+                    old_end, new_end = old_end or tag in " -", new_end or tag in " +"
+                    continue
+                if old_end and text[:1] in " -" or new_end and text[:1] in " +":
+                    vdiff_bad_format("a line follows the no-newline marker of its side")
+                if text[:1] == " " and old_left and new_left:
+                    old_left, new_left = old_left - 1, new_left - 1
+                elif text[:1] == "-" and old_left:
+                    old_left -= 1
+                elif text[:1] == "+" and new_left:
+                    new_left -= 1
+                else:
+                    vdiff_bad_format(f"a hunk line {text!r} that does not fit its header")
+                body.append((text[0], text[1:].encode("utf-8", "surrogatepass")))
+            hunks.append((old_start, old_count, body, old_end, new_end))
+        if not hunks:
+            vdiff_bad_format("a text patch without hunks")
+        return hunks
+
+
+def vdiff_split(content: bytes):
+    if not content:
+        return [], True
+    newline = content.endswith(b"\n")
+    return (content[:-1] if newline else content).split(b"\n"), newline
+
+
+def vdiff_join(lines: list, newline: bool) -> bytes:
+    if not lines:
+        return b""
+    return b"\n".join(lines) + (b"\n" if newline else b"")
+
+
+def vdiff_patch_text(old: bytes, hunks: list) -> bytes:
+    """Section 5.6, step 6: hunks at exactly their stated positions, no fuzz, no offset."""
+    lines, newline = vdiff_split(old)
+    out, done = [], 0
+    for old_start, old_count, body, old_end, new_end in hunks:
+        start = old_start - 1 if old_count else old_start
+        if start < done or start + old_count > len(lines):
+            vdiff_bad_format("a hunk overlaps the one before it or lies beyond the end of the file")
+        expected = [text for tag, text in body if tag in " -"]
+        if lines[start:start + old_count] != expected:
+            vdiff_bad_format("a hunk's context or removed lines do not match at its stated position")
+        reaches_end = start + old_count == len(lines)
+        if old_end and not (reaches_end and old_count):
+            vdiff_bad_format("a no-newline marker on a line that is not the last line of the old content")
+        if reaches_end and old_count and old_end == newline:
+            vdiff_bad_format("a hunk disagrees with the old content about its final line feed")
+        if new_end and not reaches_end:
+            vdiff_bad_format("a no-newline marker on a line that is not the last line of the new content")
+        out += lines[done:start] + [text for tag, text in body if tag in " +"]
+        done = start + old_count
+        if reaches_end:
+            newline = not new_end
+    out += lines[done:]
+    return vdiff_join(out, newline)
+
+
+def vdiff_parse(text: str):
+    """Steps 1 to 3 of section 5.6: the header lines, the paths and the body. Returns the header and,
+    per reins-file line, (path, base side, result side, [sections]); a section is (op, mode, body)."""
+    if not text.endswith("\n"):
+        vdiff_bad_format("the text does not end with a line feed")
+    lines = text[:-1].split("\n")
+    if not lines[0].startswith("reins-diff: "):
+        vdiff_bad_format("the first line is not a reins-diff line")
+    header = vdiff_json_line(lines[0][len("reins-diff: "):], ("version", "base_revision", "revision"))
+    if type(header["version"]) is not int or header["version"] != 1:
+        vdiff_bad_format("the reins-diff version is not 1")
+    if not all(isinstance(header[key], str) and re.fullmatch("[!-~]{1,200}", header[key])
+               for key in ("base_revision", "revision")):
+        vdiff_bad_format("base_revision and revision are not revision identifiers")
+    files, at = [], 1
+    while at < len(lines) and lines[at].startswith("reins-file: "):
+        entry = vdiff_json_line(lines[at][len("reins-file: "):], ("path", "base", "result", "base_mode", "result_mode"))
+        if not isinstance(entry["path"], str):
+            vdiff_bad_format("a reins-file path is not a string")
+        base, result = vdiff_side(entry, "base", "base_mode"), vdiff_side(entry, "result", "result_mode")
+        if base is None and result is None:
+            vdiff_bad_format("a reins-file line with neither a base nor a result")
+        if base == result:
+            vdiff_bad_format("a reins-file line that changes nothing")
+        if files and vdiff_utf8_key(files[-1][0]) >= vdiff_utf8_key(entry["path"]):
+            vdiff_bad_format("the reins-file paths are not in strictly increasing byte order")
+        files.append((entry["path"], base, result))
+        at += 1
+    if not files:
+        vdiff_bad_format("no reins-file line")
+    if at >= len(lines) or lines[at] != "":
+        vdiff_bad_format("the reins-file lines are not followed by one empty line")
+    for path, _, _ in files:                                            # step 2
+        problem = vdiff_path_problem(path)
+        if problem:
+            vdiff_bad_path(path, problem)
+    reader, parsed = VdiffReader(lines, at + 1), []                     # step 3
+    for path, base, result in files:
+        if base is None:
+            plan = [("create", result[1], result[0] != VDIFF_EMPTY)]
+        elif result is None:
+            plan = [("delete", base[1], base[0] != VDIFF_EMPTY)]
+        elif (base[1] == "120000") != (result[1] == "120000"):
+            plan = [("delete", base[1], base[0] != VDIFF_EMPTY), ("create", result[1], result[0] != VDIFF_EMPTY)]
+        else:
+            plan = [("modify", (base[1], result[1]), base[0] != result[0])]
+        sections = []
+        for op, mode, changes in plan:
+            reader.take(f"diff --git a/{path} b/{path}")
+            if op == "create":
+                reader.take(f"new file mode {mode}")
+            elif op == "delete":
+                reader.take(f"deleted file mode {mode}")
+            elif mode[0] != mode[1]:
+                reader.take(f"old mode {mode[0]}")
+                reader.take(f"new mode {mode[1]}")
+            body, line = None, reader.peek()
+            if line is not None and line.startswith("--- "):
+                reader.take("--- /dev/null" if op == "create" else f"--- a/{path}")
+                reader.take("+++ /dev/null" if op == "delete" else f"+++ b/{path}")
+                body = ("text", reader.hunks())
+            elif line is not None and line.startswith("index "):
+                match = VDIFF_INDEX.fullmatch(reader.take())
+                same = mode[0] if op == "modify" and mode[0] == mode[1] else None
+                if not match or match.group(3) != same:
+                    vdiff_bad_format(f"a bad index line for {path!r}")
+                reader.take("GIT binary patch")
+                body = ("binary", reader.literal(), reader.literal())
+            if changes != (body is not None):
+                vdiff_bad_format(f"the section of {path!r} {'lacks' if changes else 'has'} a content part")
+            sections.append((op, mode, body))
+        parsed.append((path, base, result, sections))
+    if reader.peek() is not None:
+        vdiff_bad_format("the body has lines after the last section, or a section of a path no reins-file line lists")
+    return header, parsed
+
+
+def vdiff_state(node):
+    return None if node is None else (vdiff_digest(node[1]), VDIFF_MODE_OF[node[0]])
+
+
+def vdiff_apply_sections(node, sections):
+    """Step 6: the new state of one path, from its old state (already checked against its base)."""
+    for op, mode, body in sections:
+        old = b"" if node is None else node[1]
+        if body is None:
+            new = old
+        elif body[0] == "text":
+            new = vdiff_patch_text(old, body[1])
+        else:
+            if body[2] != old:
+                vdiff_bad_format("a reverse binary literal is not the content before")
+            new = body[1]
+        if op == "delete":
+            if new:
+                vdiff_bad_format("a deletion leaves content behind")
+            node = None
+        else:
+            node = (VDIFF_MODES[mode if op == "create" else mode[1]], new)
+    return node
+
+
+def vdiff_link_problem(path: str, target: bytes):
+    """Step 8: why the target of a link the diff writes leaves the directory or names `.git`."""
+    try:
+        text = target.decode("utf-8")
+    except UnicodeDecodeError:
+        return "would become a link whose target is not UTF-8"
+    if not text or text.startswith("/"):
+        return "would become a link with an empty or absolute target"
+    resolved = path.split("/")[:-1]
+    for segment in text.split("/"):
+        if segment in ("", "."):
+            continue
+        if segment == "..":
+            if not resolved:
+                return "would become a link that leads outside the directory"
+            resolved.pop()
+            continue
+        if segment.isascii() and segment.lower() == ".git":
+            return "would become a link into .git"
+        resolved.append(segment)
+    return None
+
+
+def vdiff_apply(text: str, tree: dict) -> dict:
+    """Section 5.6: the tree after applying `text` to `tree`, or a VdiffRefusal."""
+    if text == "":
+        return dict(tree)
+    header, parsed = vdiff_parse(text)
+    current = {}
+    for path, _, _, _ in parsed:                                        # step 4
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            if "/".join(parts[:depth]) in tree:
+                vdiff_bad_path(path, "lies beneath a file or a link")
+        if any(other.startswith(path + "/") for other in tree):
+            vdiff_bad_path(path, "is a directory")
+        current[path] = tree.get(path)
+    stale = [path for path, base, _, _ in parsed if vdiff_state(current[path]) != base]  # step 5
+    if stale:
+        raise VdiffRefusal("stale_revision", "the base differs", paths=stale, expected=header["base_revision"])
+    new = {path: vdiff_apply_sections(current[path], sections) for path, _, _, sections in parsed}  # step 6
+    for path, _, result, _ in parsed:                                   # step 7
+        if vdiff_state(new[path]) != result:
+            raise VdiffRefusal("validation_failed", f"{path!r} does not get its result digest",
+                               stage="input", reason="digest_mismatch", file=path)
+    after = dict(tree)
+    for path, node in new.items():
+        if node is None:
+            after.pop(path, None)
+        else:
+            after[path] = node
+    for path, node in new.items():                                      # step 8
+        if node is None:
+            continue
+        parts = path.split("/")
+        for depth in range(1, len(parts)):
+            if "/".join(parts[:depth]) in after:
+                vdiff_bad_path(path, "lies beneath a file or a link of the result")
+        if node[0] == "link":
+            problem = vdiff_link_problem(path, node[1])
+            if problem:
+                vdiff_bad_path(path, problem)
+    return after
+
+
+def vdiff_tree(where: str, value, problems: Problems):
+    """A fixture's tree as {path: (kind, bytes)}, or None after reporting a problem."""
+    if not isinstance(value, dict):
+        problems.add(where, "is not an object")
+        return None
+    tree = {}
+    for path, entry in value.items():
+        kind = entry.get("kind") if isinstance(entry, dict) else None
+        allowed = {"kind", "target"} if kind == "link" else {"kind", "content", "content_base64"}
+        if kind not in ("file", "exec", "link") or not set(entry) <= allowed or len(entry) != 2 \
+                or vdiff_path_problem(path):
+            problems.add(where, f"the entry {path!r} is not a file, an executable file or a link at a valid path")
+            return None
+        if kind == "link":
+            if not isinstance(entry["target"], str) or not entry["target"]:
+                problems.add(where, f"the link {path!r} has no target")
+                return None
+            content = entry["target"].encode("utf-8")
+        elif "content" in entry:
+            if not isinstance(entry["content"], str):
+                problems.add(where, f"the content of {path!r} is not a string")
+                return None
+            content = entry["content"].encode("utf-8", "surrogatepass")
+        else:
+            try:
+                content = base64.b64decode(entry["content_base64"], validate=True)
+            except (ValueError, TypeError):
+                problems.add(where, f"the content_base64 of {path!r} is not base64")
+                return None
+        tree[path] = (kind, content)
+    for path in tree:
+        parts = path.split("/")
+        if any("/".join(parts[:depth]) in tree for depth in range(1, len(parts))):
+            problems.add(where, f"{path!r} lies beneath another entry of the tree")
+            return None
+    return tree
+
+
+def vdiff_expectation(document) -> tuple:
+    """(expect, reason) of the MANIFEST entry of a vdiff fixture, from its `expect` member."""
+    expect = document.get("expect") if isinstance(document, dict) else None
+    if isinstance(expect, dict) and isinstance(expect.get("error"), dict):
+        error = expect["error"]
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        return error.get("code"), data.get("reason")
+    return "applies", None
+
+
+def disk_vdiff() -> dict[str, dict]:
+    entries = {}
+    for path in sorted(VDIFF_DIR.glob("*")) if VDIFF_DIR.is_dir() else []:
+        raw = path.read_bytes()
+        try:
+            expect, reason = vdiff_expectation(strict_loads(raw))
+        except StrictJsonError:
+            expect, reason = None, None
+        entry = {"expect": expect}
+        if reason is not None:
+            entry["reason"] = reason
+        entry["sha256"] = hashlib.sha256(raw).hexdigest()
+        entries[rel(path)] = entry
+    return entries
+
+
+def check_vdiff_fixture(key: str, document, problems: Problems) -> bool:
+    if not isinstance(document, dict) or not {"description", "diff", "before", "expect"} <= set(document) \
+            or not set(document) <= VDIFF_FIXTURE_MEMBERS:
+        problems.add(key, f"does not have exactly the members {sorted(VDIFF_FIXTURE_MEMBERS)} (produced optional)")
+        return False
+    if not isinstance(document["description"], str) or not document["description"].strip():
+        problems.add(key, "has no description")
+    if not isinstance(document["diff"], str):
+        problems.add(key, "diff is not a string")
+        return False
+    before = vdiff_tree(f"{key} before", document["before"], problems)
+    expect = document["expect"]
+    if before is None:
+        return False
+    if not isinstance(expect, dict) or len(expect) != 1 or not {"after", "error"} & set(expect):
+        problems.add(key, "expect is not {\"after\": tree} or {\"error\": {code, data}}")
+        return False
+    try:
+        outcome, refusal = vdiff_apply(document["diff"], before), None
+    except VdiffRefusal as exc:
+        outcome, refusal = None, exc
+    if "after" in expect:
+        after = vdiff_tree(f"{key} expect.after", expect["after"], problems)
+        if refusal is not None:
+            problems.add(key, f"expected to apply, but section 5.6 refuses it: {refusal.code} {refusal.data} ({refusal})")
+        elif after is not None and outcome != after:
+            problems.add(key, "applying the diff does not give expect.after")
+        if document.get("produced", True) is not True:
+            problems.add(key, "produced is present but not true")
+        return True
+    error = expect["error"]
+    if not isinstance(error, dict) or set(error) - {"code", "data"} or "code" not in error \
+            or not isinstance(error.get("data", {}), dict):
+        problems.add(key, "expect.error is not {code, data}")
+        return False
+    if "produced" in document:
+        problems.add(key, "a fixture that fails is not produced")
+    data = error.get("data", {})
+    if error["code"] == "validation_failed" and data.get("reason") not in VDIFF_REASONS:
+        problems.add(key, f"data.reason is not one of {', '.join(VDIFF_REASONS)}")
+    if refusal is None:
+        problems.add(key, f"expected {error['code']}, but section 5.6 applies the diff")
+        return False
+    got = {"code": refusal.code, "data": refusal.data}
+    if refusal.code != error["code"] or any(refusal.data.get(member) != value for member, value in data.items()):
+        problems.add(key, f"expected {error}, but section 5.6 gives {got} ({refusal})")
+    elif set(refusal.data) - set(data):
+        problems.add(key, f"expect.error.data lacks members section 5.6 gives: {sorted(set(refusal.data) - set(data))}")
+    return True
+
+
+def check_vdiff(manifest: dict, problems: Problems) -> int:
+    """Check 16: every verified-diff fixture under fixtures/vdiff (README.md, section 5.6)."""
+    listed = manifest.get("vdiff", {})
+    on_disk = disk_vdiff()
+    for key in sorted(set(listed) ^ set(on_disk)):
+        problems.add(key, "is listed in MANIFEST.json but missing on disk" if key in listed
+                     else "is on disk but not listed in MANIFEST.json (member vdiff)")
+    seen_reasons, seen_codes, played = set(), set(), 0
+    for key in sorted(set(listed) & set(on_disk)):
+        path = PROTOCOL / key
+        if path.suffix != ".json" or not FIXTURE_NAME.fullmatch(path.stem):
+            problems.add(key, "a vdiff fixture is named <lower-case-name>.json")
+            continue
+        if listed[key] != on_disk[key]:
+            problems.add(key, f"its MANIFEST entry {listed[key]} does not match the file ({on_disk[key]})")
+        try:
+            document = strict_loads(path.read_bytes())
+        except StrictJsonError as exc:
+            problems.add(key, f"is not strict JSON: {exc}")
+            continue
+        if check_vdiff_fixture(key, document, problems):
+            played += 1
+            expect, reason = vdiff_expectation(document)
+            seen_codes.add(expect)
+            if reason:
+                seen_reasons.add(reason)
+    for needed in ("applies", "stale_revision", "validation_failed"):
+        if listed and needed not in seen_codes:
+            problems.add(rel(VDIFF_DIR), f"no fixture expects {needed}")
+    for reason in ("bad_format", "bad_path", "digest_mismatch"):
+        if listed and reason not in seen_reasons:
+            problems.add(rel(VDIFF_DIR), f"no fixture expects validation_failed with reason {reason}")
+    return played
+
+
 def report(problems: Problems, note: str) -> int:
     """Print every problem and return the exit status of a failed run."""
     print(f"FAILED: {len(problems.items)} problem(s)")
@@ -2024,6 +2606,7 @@ def main(argv=None) -> int:
     digests = check_digests(manifest, problems)
     operations, http_fixtures = check_http_binding(manifest, schemas, registry, binding, problems)
     journal, journal_digests = check_journal(manifest, registry, problems)
+    vdiffs = check_vdiff(manifest, problems)
 
     if not args.quiet:
         width = max((len(f"{f.split('.', 1)[0]}/{d}") for f, d, *_ in rows), default=10)
@@ -2039,7 +2622,7 @@ def main(argv=None) -> int:
         f"{total_valid} valid and {total_invalid} invalid fixtures, {malformed} malformed lines, "
         f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests, "
         f"{operations} operations in openapi.yaml, {http_fixtures} HTTP fixtures, "
-        f"{journal} journal conversations and {journal_digests} journal digest cases"
+        f"{journal} journal conversations, {journal_digests} journal digest cases and {vdiffs} verified diffs"
     )
     if problems:
         return report(problems, summary)

@@ -19,7 +19,7 @@
   "tags": [
     {
       "name": "host",
-      "description": "Host operations (section 11.4). The principal needs the host role."
+      "description": "Host operations (section 11.4). The principal needs the host role. The runtime records which principal started each run; the settings may restrict a principal to the runs it started, and every other run is then `not_found` for it, as an unknown run is (section 11.2; revision 1.4)."
     },
     {
       "name": "worker",
@@ -355,7 +355,7 @@
           "host"
         ],
         "summary": "Recover a run from the store (section 8.9).",
-        "description": "The body is `{}` or empty. `resume` is idempotent.",
+        "description": "The body is `{}` or empty. `resume` is idempotent. While another live runtime process owns the run it fails with `conflict` (`data.reason` `run_owned`), with `data.retry_after_ms`, the milliseconds until the owner's lease expires, when this runtime knows them; a runtime that can prove the owner has ended takes the run over at once instead (README.md sections 4.3, 8.9 and 10.3; revision 1.4).",
         "x-reins-operation": "resume",
         "parameters": [
           {
@@ -524,7 +524,7 @@
           "worker"
         ],
         "summary": "Announce what a remote worker provides (section 11.6).",
-        "description": "The body is what a worker's `hello` result contains, with `protocol` as a range. The response states the version of the path and the capabilities the runtime supports for workers. The announcement is in effect until the next one of the same name or until the runtime process stops.",
+        "description": "The body is what a worker's `hello` result contains, with `protocol` as a range. The response states the version of the path and the capabilities the runtime supports for workers. The announcement is in effect until the next one of the same name or until the runtime process stops. A worker announces first without the members that worker capabilities permit, and again with them when the response lists the capability; in revision 1.4 the one such member is `provides.policies`, with the worker capability `policies`. Two announcements of one name differ only in such members (section 11.6).",
         "x-reins-operation": "announce",
         "parameters": [
           {
@@ -1028,7 +1028,7 @@
         ]
       },
       "NotFound": {
-        "description": "The run, request or artifact does not exist.",
+        "description": "The run, request or artifact does not exist, or the run is one the principal may not reach (section 11.2; revision 1.4).",
         "content": {
           "application/json": {
             "schema": {

@@ -243,6 +243,12 @@ interface InboundRequest {
  */
 export class Responder {
   readonly served: Served;
+  /**
+   * Whether a worker's policies are in effect: the runtime listed the worker capability policies
+   * in its last hello (or in its answer to the announcement) and the worker then provided them.
+   * Until then a worker answers a policy query with unsupported_capability. A host's are always.
+   */
+  policiesListed = false;
   private readonly link: Link;
   private readonly role: string;
   private readonly inbound = new Map<string, InboundRequest>();
@@ -430,7 +436,7 @@ export class Responder {
       }
       case "policy": {
         const served = this.served.policies.get(name);
-        if (served === undefined) return unsupported();
+        if (served === undefined || (this.role === "worker" && !this.policiesListed)) return unsupported();
         const query = (isTreeObject(args) ? args : {}) as Record<string, unknown>;
         this.serve(id, deadline, "internal", `the policy ${name}`, async (signal) => {
           const decision = await served.decide({ ...(query as object), run, signal } as PolicyQuery);

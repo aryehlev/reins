@@ -1,0 +1,24 @@
+{
+  "description": "sub is a link on disk (to a directory inside); creating sub/new.txt would write through it.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_6b2c9f56caf26de8056999ca611b95a1807da57306d77380d9131552e7863e1f\",\"revision\":\"rev_bb46b57edace2431a97c4dc0d9a81bdcf972cf7b44e4eaf21f0cf4d1d70a3b1e\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"sub/new.txt\",\"result\":\"sha256:7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c\",\"result_mode\":\"100644\"}\n\ndiff --git a/sub/new.txt b/sub/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/sub/new.txt\n@@ -0,0 +1,1 @@\n+new\n",
+  "before": {
+    "real/a.txt": {
+      "kind": "file",
+      "content": "A\n"
+    },
+    "sub": {
+      "kind": "link",
+      "target": "real"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "sub/new.txt"
+      }
+    }
+  }
+}

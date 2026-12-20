@@ -1,21 +1,29 @@
 //! Snapshots: a content-addressed object store and the manifests that name revisions.
 //!
-//! Every file content a workspace has ever had at a computed revision is kept once, under its
-//! SHA-256, in the run's object store; a revision is a manifest (path → kind, digest, size)
-//! whose own digest is the revision identifier. Equal identifiers therefore denote identical
-//! content, across every workspace of a run and across processes, and the content of any
-//! revision of the run can be recovered to produce a diff.
-
+//! Every file content a workspace has had at a computed revision is kept once, under its SHA-256,
+//! in the object store of its root's partition (`<state>/roots/<rk>/objects`); a revision is a
+//! manifest (path → kind, digest, size) whose digest ([`revision_of`], the protocol-wide
+//! [`tree_revision`]) is the revision identifier. Equal identifiers therefore denote identical
+//! content, across every workspace, run and process, and the content of any revision of the
+//! partition can be recovered to produce a diff.
+//!
+//! Each run that computes a revision also keeps a **use marker** of it, a copy of its manifest in
+//! `<state>/runs/<run>/revisions/`: garbage collection keeps exactly what markers name. Writes go
+//! to the partition first and to the marker last, under the partition's shared lock; reads look
+//! in the partition first, then in the run's own markers and its legacy per-run `objects/`
+//! (state directories written before the partitions keep working).
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
+use reins_core::workspace::{tree_revision, TreeKind};
 use reins_protocol::ident::{Digest, RevisionId};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 
-use crate::fsutil::{self, hex, temp_beside};
+use crate::fsutil::{self, hex, temp_beside, FileLock, LockKind};
 
 /// Files up to this size are hashed in memory; larger ones are streamed.
 const IN_MEMORY: u64 = 1 << 20;
@@ -51,20 +59,20 @@ impl Kind {
         }
     }
 
-    fn code(self) -> &'static str {
+    /// The kind in core's terms.
+    pub fn tree_kind(self) -> TreeKind {
         match self {
-            Kind::File => "f",
-            Kind::Exec => "x",
-            Kind::Link => "l",
+            Kind::File => TreeKind::File,
+            Kind::Exec => TreeKind::Executable,
+            Kind::Link => TreeKind::Link,
         }
     }
 
     fn from_code(code: &str) -> Option<Kind> {
-        match code {
-            "f" => Some(Kind::File),
-            "x" => Some(Kind::Exec),
-            "l" => Some(Kind::Link),
-            _ => None,
+        match TreeKind::from_code(code)? {
+            TreeKind::File => Some(Kind::File),
+            TreeKind::Executable => Some(Kind::Exec),
+            TreeKind::Link => Some(Kind::Link),
         }
     }
 
@@ -103,45 +111,193 @@ pub fn digest_of_hex(hex: &str) -> Digest {
 /// The content of a revision: every path with its kind and digest.
 pub type Manifest = BTreeMap<String, Item>;
 
-/// The revision identifier of a manifest: `rev_` followed by the SHA-256 of its canonical
-/// serialization (length-prefixed path, kind and digest of every entry, in path order).
+/// The revision identifier of a manifest: [`tree_revision`] of its entries, `rev_` followed by
+/// the SHA-256 of their canonical serialization (length-prefixed path, kind and digest of every
+/// entry, in path order). Every provider that names revisions this way gives equal content an
+/// equal identifier.
 pub fn revision_of(manifest: &Manifest) -> RevisionId {
-    let mut hasher = Sha256::new();
-    hasher.update(b"reins-tree-1\0");
-    for (path, item) in manifest {
-        hasher.update((path.len() as u64).to_be_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update(item.kind.code().as_bytes());
-        hasher.update(item.hex.as_bytes());
-    }
-    RevisionId::new(format!("rev_{}", hex(&hasher.finalize()))).expect("a valid identifier")
+    tree_revision(
+        manifest
+            .iter()
+            .map(|(path, item)| (path.as_str(), item.kind.tree_kind(), item.hex.as_str())),
+    )
 }
 
-/// The object store and manifests of one run, under one directory.
+/// Whether `revision` has the form of the identifiers [`revision_of`] gives: `rev_` and 64
+/// lowercase hexadecimal digits. No other identifier names anything in a store, so others are
+/// never looked up.
+pub(crate) fn is_tree_revision(revision: &str) -> bool {
+    revision.strip_prefix("rev_").is_some_and(|digits| {
+        digits.len() == 64
+            && digits
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+type Observer = Arc<dyn Fn(usize, &'static str) + Send + Sync>;
+
+/// A test seam: counts the file-system writes a provider makes to its state directory, names
+/// each (`object`, `manifest`, `marker`, `root`, `meta`, `tree`, `tree_rename`, `tombstone`,
+/// `remove_tree`, `trash`, `trash_remove`, `gc_manifest`, `gc_object`), and fails every write
+/// from a chosen one on, as a process that crashed just before it would. Optionally an observer
+/// is called before each write, to run something (garbage collection, the release of a run) at
+/// that exact point. Not part of the API.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct FailAfter {
+    inner: Arc<FailState>,
+}
+
+#[derive(Default)]
+struct FailState {
+    from: Option<usize>,
+    writes: Mutex<Vec<&'static str>>,
+    observer: Mutex<Option<Observer>>,
+}
+
+impl std::fmt::Debug for FailAfter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FailAfter")
+            .field("from", &self.inner.from)
+            .field("writes", &self.writes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl FailAfter {
+    /// Count the writes and fail none.
+    pub fn counting() -> Self {
+        Self::default()
+    }
+
+    /// Fail the write with index `index` (from 0, in the order of [`writes`](Self::writes)) and
+    /// every write after it: they are not done, and their operations fail.
+    pub fn from(index: usize) -> Self {
+        Self {
+            inner: Arc::new(FailState {
+                from: Some(index),
+                ..FailState::default()
+            }),
+        }
+    }
+
+    /// Call `observer` with the index and the name of every write, before it is done or failed.
+    pub fn observe(&self, observer: impl Fn(usize, &'static str) + Send + Sync + 'static) {
+        *self
+            .inner
+            .observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(observer));
+    }
+
+    /// The names of the writes so far, in order (failed ones included).
+    pub fn writes(&self) -> Vec<&'static str> {
+        self.inner
+            .writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Count the write `point`, which is about to be done; fails when it must not be.
+    pub(crate) fn before(&self, point: &'static str) -> io::Result<()> {
+        let index = {
+            let mut writes = self
+                .inner
+                .writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            writes.push(point);
+            writes.len() - 1
+        };
+        let observer = self
+            .inner
+            .observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(observer) = observer {
+            observer(index, point);
+        }
+        match self.inner.from {
+            Some(from) if index >= from => Err(io::Error::other(format!(
+                "injected failure of write {index} ({point})"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// [`FailAfter::before`] when there is a seam.
+pub(crate) fn before(hook: Option<&FailAfter>, point: &'static str) -> io::Result<()> {
+    hook.map_or(Ok(()), |hook| hook.before(point))
+}
+
+/// The objects and manifests of one partition of a state directory, as one run sees them.
 #[derive(Clone, Debug)]
 pub struct Objects {
-    dir: PathBuf,
+    /// The partition: `objects/`, `revisions/` and `lock`.
+    shared: PathBuf,
+    /// The run's directory: its markers in `revisions/`, its legacy objects in `objects/`.
+    run: Option<PathBuf>,
+    hook: Option<FailAfter>,
 }
 
 impl Objects {
-    /// The store under `dir` (created on first write).
+    /// A store of its own under `dir` (created on first write), without markers.
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            shared: dir,
+            run: None,
+            hook: None,
+        }
+    }
+
+    /// The partition `shared` as the run whose directory is `run` sees it.
+    pub(crate) fn partition(shared: PathBuf, run: PathBuf, hook: Option<FailAfter>) -> Self {
+        Self {
+            shared,
+            run: Some(run),
+            hook,
+        }
     }
 
     fn object_path(&self, hex: &str) -> PathBuf {
-        self.dir.join("objects").join(&hex[..2]).join(&hex[2..])
+        object_path(&self.shared, hex)
+    }
+
+    fn legacy_object_path(&self, hex: &str) -> Option<PathBuf> {
+        self.run.as_ref().map(|run| object_path(run, hex))
     }
 
     fn manifest_path(&self, revision: &str) -> PathBuf {
-        self.dir
-            .join("revisions")
-            .join(format!("{}.json", fsutil::encode_name(revision)))
+        manifest_path(&self.shared, revision)
     }
 
-    /// Whether an object exists.
+    fn marker_path(&self, revision: &str) -> Option<PathBuf> {
+        self.run.as_ref().map(|run| manifest_path(run, revision))
+    }
+
+    /// Take the partition's shared lock: garbage collection does not delete anything of the
+    /// partition while it is held. Every snapshot holds it from its first object to its marker,
+    /// and every read of a revision of the partition while it reads.
+    pub(crate) fn lock_shared(&self) -> io::Result<FileLock> {
+        fsutil::create_dirs(&self.shared)?;
+        fsutil::lock_file(
+            &self.shared.join(LOCK_FILE),
+            LockKind::Shared,
+            fsutil::LOCK_WAIT,
+        )
+    }
+
+    /// Whether an object exists (in the partition or among the run's legacy objects).
     pub fn has(&self, hex: &str) -> bool {
         self.object_path(hex).is_file()
+            || self
+                .legacy_object_path(hex)
+                .is_some_and(|path| path.is_file())
     }
 
     /// Store `bytes`; returns their hexadecimal SHA-256.
@@ -149,6 +305,7 @@ impl Objects {
         let hex = fsutil::sha256_hex(bytes);
         let path = self.object_path(&hex);
         if !path.is_file() {
+            before(self.hook.as_ref(), "object")?;
             if let Some(parent) = path.parent() {
                 fsutil::create_dirs(parent)?;
             }
@@ -170,12 +327,13 @@ impl Objects {
             return Ok((self.put_bytes(&bytes)?, length));
         }
         let (hex, length) = fsutil::hash_file(path)?;
-        if self.has(&hex) {
+        if self.object_path(&hex).is_file() {
             return Ok((hex, length));
         }
+        before(self.hook.as_ref(), "object")?;
         // Copy and hash in one pass, then name the object by what was copied.
-        let staging = self.dir.join("objects");
-        fs::create_dir_all(&staging)?;
+        let staging = self.shared.join("objects");
+        fsutil::create_dirs(&staging)?;
         let temp = temp_beside(&staging.join("x"));
         let copied = (|| {
             let (mut source, _) = fsutil::open_regular(path)?;
@@ -220,65 +378,177 @@ impl Objects {
 
     /// The content of an object.
     pub fn get(&self, hex: &str) -> io::Result<Vec<u8>> {
-        fs::read(self.object_path(hex))
+        self.get_limited(hex, u64::MAX)
     }
 
-    /// Store a manifest under its revision identifier (idempotent); returns the identifier.
+    /// At most `limit` bytes from the start of an object.
+    pub fn get_limited(&self, hex: &str, limit: u64) -> io::Result<Vec<u8>> {
+        let file = match File::open(self.object_path(hex)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match self.legacy_object_path(hex) {
+                    Some(legacy) => File::open(legacy)?,
+                    None => return Err(error),
+                }
+            }
+            other => other?,
+        };
+        let mut content = Vec::new();
+        file.take(limit).read_to_end(&mut content)?;
+        Ok(content)
+    }
+
+    /// Copy the object `hex` into the file `target` (created; it must not exist), streaming it.
+    pub(crate) fn copy_to(&self, hex: &str, target: &Path) -> io::Result<u64> {
+        let mut source = match File::open(self.object_path(hex)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match self.legacy_object_path(hex) {
+                    Some(legacy) => File::open(legacy)?,
+                    None => return Err(error),
+                }
+            }
+            other => other?,
+        };
+        let mut file = File::create_new(target)?;
+        io::copy(&mut source, &mut file)
+    }
+
+    /// Make sure the partition has the object `hex`, copying it from the run's legacy store
+    /// when only that has it (the run's own directory is only read).
+    pub(crate) fn import(&self, hex: &str) -> io::Result<()> {
+        if self.object_path(hex).is_file() {
+            return Ok(());
+        }
+        let legacy = self
+            .legacy_object_path(hex)
+            .filter(|path| path.is_file())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("the object {hex} is missing from the object store"),
+                )
+            })?;
+        let (stored, _) = self.put_file(&legacy)?;
+        if stored != hex {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the object {hex} of the legacy store does not have that digest"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Store a manifest under its revision identifier in the partition, then the run's marker
+    /// of it (both idempotent); returns the identifier.
     pub fn save(&self, manifest: &Manifest) -> io::Result<RevisionId> {
         let revision = revision_of(manifest);
-        let path = self.manifest_path(revision.as_str());
-        if !path.is_file() {
+        let document = || {
+            let entries: Vec<Value> = manifest
+                .iter()
+                .map(|(path, item)| {
+                    json!([path, item.kind.tree_kind().code(), item.hex, item.size])
+                })
+                .collect();
+            json!({"version": 1, "entries": entries}).to_string()
+        };
+        let shared = self.manifest_path(revision.as_str());
+        let marker = self.marker_path(revision.as_str());
+        let mut text = None;
+        for (path, point) in [(Some(shared), "manifest"), (marker, "marker")] {
+            let Some(path) = path else { continue };
+            if path.is_file() {
+                continue;
+            }
+            before(self.hook.as_ref(), point)?;
             if let Some(parent) = path.parent() {
                 fsutil::create_dirs(parent)?;
             }
-            let entries: Vec<Value> = manifest
-                .iter()
-                .map(|(path, item)| json!([path, item.kind.code(), item.hex, item.size]))
-                .collect();
-            let document = json!({"version": 1, "entries": entries});
-            fsutil::atomic_write(&path, document.to_string().as_bytes(), None)?;
+            let text = text.get_or_insert_with(document);
+            fsutil::atomic_write(&path, text.as_bytes(), None)?;
         }
         Ok(revision)
     }
 
-    /// The manifest of a revision, `None` when this store never saw it.
+    /// The manifest of a revision: from the partition, else from the run's own markers; `None`
+    /// when neither has it.
     pub fn load(&self, revision: &RevisionId) -> io::Result<Option<Manifest>> {
-        let path = self.manifest_path(revision.as_str());
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let bad = || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("corrupt manifest {}", path.display()),
-            )
-        };
-        let document: Value = serde_json::from_str(&text).map_err(|_| bad())?;
-        let mut manifest = Manifest::new();
-        for entry in document["entries"].as_array().ok_or_else(bad)? {
-            let path = entry[0].as_str().ok_or_else(bad)?;
-            let kind = entry[1]
-                .as_str()
-                .and_then(Kind::from_code)
-                .ok_or_else(bad)?;
-            let hex = entry[2].as_str().ok_or_else(bad)?;
-            let size = entry[3].as_u64().ok_or_else(bad)?;
-            manifest.insert(
-                path.to_owned(),
-                Item {
-                    kind,
-                    hex: hex.to_owned(),
-                    size,
-                },
-            );
+        if !is_tree_revision(revision.as_str()) {
+            return Ok(None);
         }
-        if revision_of(&manifest) != *revision {
-            return Err(bad());
+        let candidates = [
+            Some(self.manifest_path(revision.as_str())),
+            self.marker_path(revision.as_str()),
+        ];
+        for path in candidates.into_iter().flatten() {
+            if let Some(manifest) = read_manifest(&path, Some(revision))? {
+                return Ok(Some(manifest));
+            }
         }
-        Ok(Some(manifest))
+        Ok(None)
     }
+
+    /// Whether the partition itself has the manifest of `revision` (not only the run's marker).
+    pub(crate) fn in_partition(&self, revision: &RevisionId) -> bool {
+        is_tree_revision(revision.as_str()) && self.manifest_path(revision.as_str()).is_file()
+    }
+}
+
+/// The name of a partition's lock file.
+pub(crate) const LOCK_FILE: &str = "lock";
+
+/// Where a store under `dir` keeps the object `hex`.
+pub(crate) fn object_path(dir: &Path, hex: &str) -> PathBuf {
+    dir.join("objects").join(&hex[..2]).join(&hex[2..])
+}
+
+/// Where a store under `dir` keeps the manifest of `revision`.
+pub(crate) fn manifest_path(dir: &Path, revision: &str) -> PathBuf {
+    dir.join("revisions")
+        .join(format!("{}.json", fsutil::encode_name(revision)))
+}
+
+/// The manifest in the file `path`; `None` when there is no such file. With `revision`, its
+/// content must have that identifier.
+pub(crate) fn read_manifest(
+    path: &Path,
+    revision: Option<&RevisionId>,
+) -> io::Result<Option<Manifest>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let bad = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt manifest {}", path.display()),
+        )
+    };
+    let document: Value = serde_json::from_str(&text).map_err(|_| bad())?;
+    let mut manifest = Manifest::new();
+    for entry in document["entries"].as_array().ok_or_else(bad)? {
+        let path = entry[0].as_str().ok_or_else(bad)?;
+        let kind = entry[1]
+            .as_str()
+            .and_then(Kind::from_code)
+            .ok_or_else(bad)?;
+        let hex = entry[2]
+            .as_str()
+            .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .ok_or_else(bad)?;
+        let size = entry[3].as_u64().ok_or_else(bad)?;
+        manifest.insert(
+            path.to_owned(),
+            Item {
+                kind,
+                hex: hex.to_owned(),
+                size,
+            },
+        );
+    }
+    if revision.is_some_and(|revision| revision_of(&manifest) != *revision) {
+        return Err(bad());
+    }
+    Ok(Some(manifest))
 }
 
 fn hex_of(hasher: Sha256) -> String {

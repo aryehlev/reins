@@ -547,7 +547,8 @@ impl std::fmt::Debug for ReviewAgentBuilder {
     }
 }
 
-/// The tools the reviewer gets from the toolbox.
+/// The names of the tools the reviewer gets from the toolbox: those of
+/// `reins_tools::Toolbox::fs_read_tools`, the tools that only read the workspace's content.
 pub const REVIEW_TOOLS: [&str; 4] = crate::review::DEFAULT_TOOLS;
 
 impl ReviewAgentBuilder {
@@ -565,11 +566,9 @@ impl ReviewAgentBuilder {
         let parts = &self.parts;
         let (executor, isolation, workspaces, store) = parts.infrastructure().await?;
         let toolbox = Toolbox::new(executor).artifacts(StoreArtifacts::new(store.clone()));
-        let base: Vec<Arc<dyn Tool>> = toolbox
-            .workspace_tools()
-            .into_iter()
-            .filter(|tool| REVIEW_TOOLS.contains(&tool.spec().name.as_str()))
-            .collect();
+        // The tools that only read the workspace's content (each declares `fs.read` alone);
+        // the reviewer still refuses any tool that declares more.
+        let base: Vec<Arc<dyn Tool>> = toolbox.fs_read_tools();
         let tools = parts.merge_tools(base);
         let specs: Vec<_> = tools.iter().map(|tool| tool.spec()).collect();
         let controller = self

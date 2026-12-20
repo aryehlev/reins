@@ -129,6 +129,8 @@ class WorkerProvides(Record):
     controllers: list[NamedItem] | None = None
     tools: list[ToolSpec] | None = None
     models: list[NamedItem] | None = None
+    #: Policies the worker serves (revision 1.4); they need the host capability ``worker_policies``.
+    policies: list[NamedItem] | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -167,14 +169,20 @@ class PolicyRule(Record):
 
 @dataclass
 class PolicyConfig:
-    """The policy of a run: static (``default`` and ``rules``) or served by the host (``host``)."""
+    """The policy of a run: static (``default`` and ``rules``), served by the host (``host``) or served by a
+    worker of the run (``worker`` and ``name``, revision 1.4)."""
 
     default: str = DENY
     rules: list[PolicyRule] = field(default_factory=list)
     host: str | None = None
     served: Any = field(default=None, repr=False, compare=False)
+    #: The key in ``workers`` of the worker that serves the policy ``name`` (:func:`worker_policy`).
+    worker: str | None = None
+    name: str | None = None
 
     def to_json(self) -> dict[str, Any]:
+        if self.worker:
+            return {"kind": "worker", "worker": self.worker, "name": self.name}
         if self.host:
             return {"kind": "host", "name": self.host}
         out: dict[str, Any] = {"default": self.default or DENY}
@@ -186,6 +194,8 @@ class PolicyConfig:
     def from_json(cls, value: Mapping[str, Any]) -> "PolicyConfig":
         if value.get("kind") == "host":
             return cls(host=value.get("name"))
+        if value.get("kind") == "worker":
+            return cls(worker=value.get("worker"), name=value.get("name"))
         return cls(
             default=value.get("default", DENY),
             rules=[PolicyRule.from_json(rule) for rule in value.get("rules", [])],
@@ -205,6 +215,18 @@ def host_policy(name: str) -> PolicyConfig:
 def served_policy(name: str, policy: "Policy") -> PolicyConfig:
     """A policy the host serves under name; the composition API serves it on its connection."""
     return PolicyConfig(host=name, served=policy)
+
+
+def worker_policy(worker: str, name: str) -> PolicyConfig:
+    """The policy ``name`` that the worker ``worker`` (its key in the run's ``workers``) serves: ``{"kind":
+    "worker", "worker": ..., "name": ...}`` (protocol sections 7.8 and 9, revision 1.4). The worker is a process
+    worker or a remote worker that provides the policy under the worker capability ``policies``
+    (:mod:`reins.worker`, or ``policies=`` of :func:`reins.aio.connect_http`). Its policy queries are ``invoke``
+    requests of ``policy:<name>`` on the worker's connection, or leased to a remote worker; an error, or no
+    answer within the query's deadline, counts as deny. It needs the host capability ``worker_policies``, which
+    a client offers on a pipe unless given capabilities say otherwise and which is always in effect over HTTP;
+    without it ``start`` fails with ``unsupported_capability``."""
+    return PolicyConfig(worker=worker, name=name)
 
 
 @dataclass

@@ -1,0 +1,19 @@
+{
+  "description": "Two changes far apart give two hunks; each applies at exactly its stated position.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_a17ce1839b58247b8cd994cf7fbf34673cf57a16632364f240b7418a0dfec6ad\",\"revision\":\"rev_ae4a262ac990617664581f4230388d89099df5a0bda6b2f4b88181b98b0411b9\",\"version\":1}\nreins-file: {\"base\":\"sha256:a1f3f276818333c6204958360ed1b73f3f8fe73258c9a3b5d7609210c9527fd6\",\"base_mode\":\"100644\",\"path\":\"long.txt\",\"result\":\"sha256:9ac7782fd3ecc5a9378c71e2e12b3d190e295b8b8e792836c9c54d013adf907d\",\"result_mode\":\"100644\"}\n\ndiff --git a/long.txt b/long.txt\n--- a/long.txt\n+++ b/long.txt\n@@ -1,5 +1,5 @@\n line 1\n-line 2\n+line two\n line 3\n line 4\n line 5\n@@ -15,6 +15,6 @@\n line 15\n line 16\n line 17\n-line 18\n+line eighteen\n line 19\n line 20\n",
+  "produced": true,
+  "before": {
+    "long.txt": {
+      "kind": "file",
+      "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "long.txt": {
+        "kind": "file",
+        "content": "line 1\nline two\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline eighteen\nline 19\nline 20\n"
+      }
+    }
+  }
+}

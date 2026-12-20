@@ -1,0 +1,27 @@
+{
+  "description": "The reins-file lines (and their sections) of a.txt and b.txt are swapped.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_f53f59b36e48da0edcaeb0c8d071f2d9fe9d0cc3f5ea389d1418fe5a40ceab86\",\"revision\":\"rev_0a3ab3fa66cf10f5fb4fda5e2bcf500564ce2f63b5be220bac4e7344b1e1c3f7\",\"version\":1}\nreins-file: {\"base\":\"sha256:0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f\",\"base_mode\":\"100644\",\"path\":\"b.txt\",\"result\":\"sha256:6d4a443f954cc7a2c71747ea58e45a09228b4df3fb45dabfe94f146a74ccb7be\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":\"sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7\",\"base_mode\":\"100644\",\"path\":\"a.txt\",\"result\":\"sha256:78230b526f9213fee494a82bc3a4f8467feaa685a5738e43ff83e173ac93eec3\",\"result_mode\":\"100644\"}\nreins-file: {\"base\":\"sha256:a3a5e715f0cc574a73c3f9bebb6bc24f32ffd5b67b387244c2c909da779a1478\",\"base_mode\":\"100644\",\"path\":\"c.txt\",\"result\":\"sha256:c0c99e1a56f0105acb162e7d1141335b37a61f8e886517871e72251105475d6d\",\"result_mode\":\"100644\"}\n\ndiff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1,1 +1,1 @@\n-b\n+b!\ndiff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-a\n+a!\ndiff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -1,1 +1,1 @@\n-c\n+c!\n",
+  "before": {
+    "a.txt": {
+      "kind": "file",
+      "content": "a\n"
+    },
+    "b.txt": {
+      "kind": "file",
+      "content": "b\n"
+    },
+    "c.txt": {
+      "kind": "file",
+      "content": "c\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_format"
+      }
+    }
+  }
+}

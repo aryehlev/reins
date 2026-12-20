@@ -34,10 +34,29 @@
 //!   crash after a commit, the engine finds out by reading the run again.
 //! * With [`Durability::Full`] (the default) a commit has reached stable storage when it
 //!   returns.
+//! * Owner locks (below): a lease whose owner is proven to have ended is taken over at once
+//!   instead of when it expires.
+//! * Retention (revision 1.4): [`Store::final_runs`] answers from an index of end times,
+//!   [`Store::delete_run`] deletes a final run in one transaction, and [`Store::reclaim`] gives
+//!   the pages deleted runs left free back to the file system (new files use
+//!   `auto_vacuum = INCREMENTAL`; [`SqliteStore::compact`] converts older ones).
+//! * A file on a network or FUSE file system is refused unless
+//!   [`SqliteOptions::allow_network_filesystem`] is set ([`fs`]).
+//!
+//! # Owner locks
+//!
+//! Before a store writes the first lease of an owner, it locks the file
+//! `<canonical database path>.owners/<owner>.lock` and keeps it locked while the store exists.
+//! When another store finds a lease of that owner and can take that lock, the owner's process
+//! has ended (or its store was dropped), and the lease counts as expired. Only owners named with
+//! 1 to 64 characters of `a-z`, `0-9`, `_` and `-` get a file (the engine's owners do); the
+//! leases of other owners are honoured until they expire.
 //!
 //! The crate's `README.md` describes the file layout, the concurrency and durability guarantees
 //! and the limits.
 
+pub mod fs;
+mod owners;
 mod schema;
 
 use std::future::Future;
@@ -47,8 +66,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use reins_core::store::{
-    record_status, ArtifactRecord, Commit, EffectRecord, Lease, LeaseChange, RunHead, Store,
-    StoreError, StoredRun,
+    record_ended_ms, record_status, ArtifactRecord, Commit, EffectRecord, Lease, LeaseChange,
+    Reclaimed, RunHead, Store, StoreError, StoredRun,
 };
 use reins_protocol::common::{ArtifactRef, RunStatus};
 use reins_protocol::ident::{EffectId, RunId};
@@ -57,7 +76,15 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use fs::FsKind;
 pub use schema::SCHEMA_VERSION;
+
+use crate::fs::FilesystemProbe;
+use crate::owners::{Liveness, Owners};
+
+/// `PRAGMA journal_size_limit` of every connection: after a checkpoint resets the write-ahead log,
+/// the file is truncated to at most this many bytes (64 MiB).
+pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
 /// How many levels of nested arrays and objects a stored JSON document may have. A protocol
 /// message nests up to 128 levels ([`reins_protocol::codec::MAX_NESTING_DEPTH`]), and a record
@@ -96,6 +123,15 @@ pub struct SqliteOptions {
     pub busy_timeout: Duration,
     /// How many idle reader connections a handle keeps. Default 4.
     pub max_idle_readers: usize,
+    /// Open a file on a network or FUSE file system (NFS, SMB, sshfs, a Windows share) instead
+    /// of refusing it. Default `false`. SQLite's locks and its WAL index are unsafe on such file
+    /// systems when more than one host opens the file; set this only if exactly one host ever
+    /// opens it and its locks are known to work. It never makes sharing a store between machines
+    /// safe.
+    pub allow_network_filesystem: bool,
+    /// How the file system of the store's directory is told. For tests.
+    #[doc(hidden)]
+    pub filesystem_probe: FilesystemProbe,
 }
 
 impl Default for SqliteOptions {
@@ -104,6 +140,8 @@ impl Default for SqliteOptions {
             durability: Durability::Full,
             busy_timeout: Duration::from_secs(5),
             max_idle_readers: 4,
+            allow_network_filesystem: false,
+            filesystem_probe: FilesystemProbe::default(),
         }
     }
 }
@@ -126,6 +164,32 @@ impl SqliteOptions {
         self.max_idle_readers = max_idle_readers;
         self
     }
+
+    /// The same settings, allowing (or refusing) a file on a network file system; see
+    /// [`allow_network_filesystem`](Self::allow_network_filesystem).
+    pub fn with_allow_network_filesystem(mut self, allow: bool) -> Self {
+        self.allow_network_filesystem = allow;
+        self
+    }
+
+    /// The same settings with another way to tell the file system of a directory. For tests,
+    /// which cannot mount a network file system.
+    #[doc(hidden)]
+    pub fn with_filesystem_probe(mut self, probe: fn(&Path) -> FsKind) -> Self {
+        self.filesystem_probe = FilesystemProbe(probe);
+        self
+    }
+}
+
+/// What [`SqliteStore::compact`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactReport {
+    /// The size of the database before, in bytes (pages times page size, without the
+    /// write-ahead log).
+    pub bytes_before: u64,
+    /// The size after.
+    pub bytes_after: u64,
 }
 
 /// A [`Store`] in an SQLite file. Clones share the connections; handles opened separately on
@@ -140,6 +204,29 @@ struct Inner {
     options: SqliteOptions,
     writer: Mutex<Connection>,
     readers: Mutex<Vec<Connection>>,
+    owners: Owners,
+}
+
+impl Drop for Inner {
+    /// The store closes: its owner locks are given up. A lock file whose owner still holds a
+    /// lease of an active run stays, so that the next store takes that lease over at once.
+    fn drop(&mut self) {
+        let writer = self
+            .writer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.owners.close(|owner| holds_active_lease(writer, owner));
+    }
+}
+
+/// Whether `owner` holds the lease of a run that is not final (an error counts as yes, which
+/// keeps the owner's lock file).
+fn holds_active_lease(connection: &Connection, owner: &str) -> bool {
+    connection
+        .prepare_cached("SELECT 1 FROM runs WHERE final = 0 AND lease_owner = ?1 LIMIT 1")
+        .and_then(|mut statement| statement.query_row([owner], |_| Ok(())).optional())
+        .map(|found| found.is_some())
+        .unwrap_or(true)
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -161,7 +248,9 @@ impl SqliteStore {
     /// application), `schema_incomplete` (a store of this version that lacks tables),
     /// `not_a_database`, `corrupt` (a damaged file), `wal_unavailable` (an in-memory database, or a
     /// file system without the shared memory WAL needs), `busy` (locked beyond the busy timeout;
-    /// retryable) or `sqlite` (anything else SQLite reports). `data.path` names the file.
+    /// retryable), `network_filesystem` (the file's directory is on a network or FUSE file system;
+    /// `data.filesystem` names it; see [`SqliteOptions::allow_network_filesystem`]) or `sqlite`
+    /// (anything else SQLite reports). `data.path` names the file.
     pub fn open(
         path: impl AsRef<Path>,
     ) -> impl Future<Output = Result<SqliteStore, ErrorObject>> + Send + 'static {
@@ -189,16 +278,96 @@ impl SqliteStore {
     }
 
     fn open_blocking(path: PathBuf, options: SqliteOptions) -> Result<SqliteStore, ErrorObject> {
+        // Before anything is created: a refused file is not created.
+        if !options.allow_network_filesystem {
+            if let FsKind::Network(name) = (options.filesystem_probe.0)(fs::directory_of(&path)) {
+                return Err(schema::open_error(
+                    &path,
+                    "network_filesystem",
+                    format!(
+                        "the store file is on a network file system ({name}); SQLite's locking \
+                         and WAL index are unsafe there. Use a local disk, or set \
+                         allow_network_filesystem if exactly one host ever opens this file"
+                    ),
+                )
+                .with_data("filesystem", name));
+            }
+        }
         let mut writer = connect(&path, &options, Role::Writer)
             .map_err(|error| schema::sqlite_open_error(&path, &error))?;
         schema::prepare(&mut writer, &path, options.busy_timeout)?;
+        let owners = Owners::new(&path);
+        owners.sweep(|owner| holds_active_lease(&writer, owner));
         Ok(SqliteStore {
             inner: Arc::new(Inner {
                 path,
                 options,
                 writer: Mutex::new(writer),
                 readers: Mutex::new(Vec::new()),
+                owners,
             }),
+        })
+    }
+
+    /// Rewrite the store file at `path` so that it gives space back to the file system: the file
+    /// is converted to `auto_vacuum = INCREMENTAL` (files created before revision 1.4 lack it, so
+    /// [`Store::reclaim`] cannot shrink them) and compacted with `VACUUM`. Every run, event,
+    /// effect record and artifact is kept as it is.
+    ///
+    /// Meant to run while no runtime uses the file: it fails with `internal` and `data.reason`
+    /// `in_use` when an owner lock of the file is held (a live engine holds or held a lease),
+    /// and a writer that is not stopped waits for the busy timeout and then fails. The other
+    /// errors are those of [`open_with`](Self::open_with); `VACUUM` is atomic, so a failed
+    /// compaction leaves the file as it was.
+    pub fn compact(
+        path: impl AsRef<Path>,
+        options: SqliteOptions,
+    ) -> impl Future<Output = Result<CompactReport, ErrorObject>> + Send + 'static {
+        let path = path.as_ref().to_path_buf();
+        async move {
+            let task_path = path.clone();
+            match tokio::task::spawn_blocking(move || Self::compact_blocking(task_path, options))
+                .await
+            {
+                Ok(result) => result,
+                Err(error) => Err(schema::open_error(
+                    &path,
+                    "sqlite",
+                    format!("the compacting task failed: {error}"),
+                )),
+            }
+        }
+    }
+
+    fn compact_blocking(
+        path: PathBuf,
+        options: SqliteOptions,
+    ) -> Result<CompactReport, ErrorObject> {
+        let store = Self::open_blocking(path.clone(), options)?;
+        if store.inner.owners.any_alive() {
+            return Err(schema::open_error(
+                &path,
+                "in_use",
+                "a runtime is using the store (an owner lock is held); stop it before compacting",
+            ));
+        }
+        let sqlite = |error: rusqlite::Error| schema::sqlite_open_error(&path, &error);
+        let writer = store
+            .inner
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let bytes_before = database_bytes(&writer).map_err(sqlite)?;
+        writer
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+            .map_err(sqlite)?;
+        writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .map_err(sqlite)?;
+        let bytes_after = database_bytes(&writer).map_err(sqlite)?;
+        Ok(CompactReport {
+            bytes_before,
+            bytes_after,
         })
     }
 
@@ -270,6 +439,47 @@ impl SqliteStore {
         .await
     }
 
+    /// `PRAGMA journal_size_limit` of the writer connection and of a reader connection. For
+    /// tests: both are [`JOURNAL_SIZE_LIMIT`].
+    #[doc(hidden)]
+    pub async fn journal_size_limits(&self) -> Result<[i64; 2], StoreError> {
+        fn limit(connection: &Connection) -> Result<i64, StoreError> {
+            connection
+                .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+                .map_err(database)
+        }
+        self.blocking(|inner| {
+            let writer = limit(&inner.writer.lock().unwrap_or_else(PoisonError::into_inner))?;
+            Ok([writer, inner.read(limit)?])
+        })
+        .await
+    }
+
+    /// `PRAGMA auto_vacuum` of the file (2: incremental, which new files use) and
+    /// `PRAGMA freelist_count`. For tests and inspection.
+    #[doc(hidden)]
+    pub async fn vacuum_state(&self) -> Result<(i64, i64), StoreError> {
+        self.blocking(|inner| {
+            inner.read(|connection| {
+                let mode = connection
+                    .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                    .map_err(database)?;
+                let free = connection
+                    .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+                    .map_err(database)?;
+                Ok((mode, free))
+            })
+        })
+        .await
+    }
+
+    /// The owner-lock directory of the file (`<canonical path>.owners`), or `None` when owners
+    /// get no lock files. For tests and inspection.
+    #[doc(hidden)]
+    pub fn owners_directory(&self) -> Option<&Path> {
+        self.inner.owners.dir()
+    }
+
     /// Run `work` on the blocking pool.
     async fn blocking<T, F>(&self, work: F) -> Result<T, StoreError>
     where
@@ -322,10 +532,20 @@ fn connect(path: &Path, options: &SqliteOptions, role: Role) -> rusqlite::Result
         }
         Durability::Normal => "PRAGMA synchronous = NORMAL;",
     })?;
+    connection.execute_batch(&format!(
+        "PRAGMA journal_size_limit = {JOURNAL_SIZE_LIMIT};"
+    ))?;
     if matches!(role, Role::Reader) {
         connection.execute_batch("PRAGMA query_only = ON;")?;
     }
     Ok(connection)
+}
+
+/// The size of the database: pages times page size.
+fn database_bytes(connection: &Connection) -> rusqlite::Result<u64> {
+    let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(from_sql(pages.saturating_mul(size)))
 }
 
 impl Inner {
@@ -561,11 +781,20 @@ fn exists(connection: &Connection, run: &RunId) -> Result<(), StoreError> {
 }
 
 /// The lease rule of [`MemoryStore`](reins_core::store::MemoryStore): another owner's lease
-/// keeps everyone else out until it expires.
-fn check_lease(lease: Option<&Lease>, owner: &str, now_ms: u64) -> Result<(), StoreError> {
+/// keeps everyone else out until it expires, unless its owner is proven to have ended (its owner
+/// lock is free), which makes it expired at once (revision 1.4, section 10.3).
+fn check_lease(
+    lease: Option<&Lease>,
+    owner: &str,
+    now_ms: u64,
+    owners: &Owners,
+) -> Result<(), StoreError> {
     match lease {
         Some(lease) if lease.owner != owner && lease.expires_at_ms > now_ms => {
-            Err(StoreError::Owned)
+            match owners.ended(&lease.owner) {
+                Liveness::Ended => Ok(()),
+                Liveness::Alive | Liveness::Unknown => Err(StoreError::Owned),
+            }
         }
         _ => Ok(()),
     }
@@ -619,6 +848,7 @@ fn apply(
     transaction: &rusqlite::Transaction<'_>,
     commit: Commit,
     create: bool,
+    owners: &Owners,
 ) -> Result<u64, StoreError> {
     let run = &commit.run;
     let found = current(transaction, run)?;
@@ -642,7 +872,7 @@ fn apply(
             });
         }
         if !commit.force {
-            check_lease(found.lease.as_ref(), &commit.owner, commit.now_ms)?;
+            check_lease(found.lease.as_ref(), &commit.owner, commit.now_ms, owners)?;
         }
         (found.version, found.seq, found.lease)
     };
@@ -711,14 +941,20 @@ fn apply(
 
     let status_text = status.map(RunStatus::as_str);
     let ended = status.is_some_and(RunStatus::is_final);
+    // When a final run ended (revision 1.4): what `final_runs` reads, through its index.
+    let ended_ms = if ended {
+        record_ended_ms(&commit.record).map(bound)
+    } else {
+        None
+    };
     let lease_owner = lease.as_ref().map(|lease| lease.owner.as_str());
     let lease_expires = lease.as_ref().map(|lease| to_sql(lease.expires_at_ms));
     let sql = if create {
-        "INSERT INTO runs (run, version, seq, status, final, lease_owner, lease_expires_ms, record)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        "INSERT INTO runs (run, version, seq, status, final, lease_owner, lease_expires_ms, record,
+         ended_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
     } else {
         "UPDATE runs SET version = ?2, seq = ?3, status = ?4, final = ?5, lease_owner = ?6,
-         lease_expires_ms = ?7, record = ?8 WHERE run = ?1"
+         lease_expires_ms = ?7, record = ?8, ended_ms = ?9 WHERE run = ?1"
     };
     transaction
         .prepare_cached(sql)
@@ -732,6 +968,7 @@ fn apply(
             lease_owner,
             lease_expires,
             record,
+            ended_ms,
         ])
         .map_err(database)?;
     {
@@ -766,8 +1003,13 @@ fn apply(
 #[async_trait]
 impl Store for SqliteStore {
     async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
-        self.blocking(move |inner| inner.write(|transaction| apply(transaction, commit, true)))
-            .await
+        self.blocking(move |inner| {
+            if matches!(commit.lease, LeaseChange::Hold { .. }) {
+                inner.owners.register(&commit.owner)?;
+            }
+            inner.write(|transaction| apply(transaction, commit, true, &inner.owners))
+        })
+        .await
     }
 
     async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
@@ -834,8 +1076,13 @@ impl Store for SqliteStore {
     }
 
     async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
-        self.blocking(move |inner| inner.write(|transaction| apply(transaction, commit, false)))
-            .await
+        self.blocking(move |inner| {
+            if matches!(commit.lease, LeaseChange::Hold { .. }) {
+                inner.owners.register(&commit.owner)?;
+            }
+            inner.write(|transaction| apply(transaction, commit, false, &inner.owners))
+        })
+        .await
     }
 
     async fn events(
@@ -967,10 +1214,11 @@ impl Store for SqliteStore {
         let run = run.clone();
         let owner = owner.to_owned();
         self.blocking(move |inner| {
+            inner.owners.register(&owner)?;
             inner.write(|transaction| {
                 let found =
                     current(transaction, &run)?.ok_or_else(|| StoreError::NotFound(run.clone()))?;
-                check_lease(found.lease.as_ref(), &owner, now_ms)?;
+                check_lease(found.lease.as_ref(), &owner, now_ms, &inner.owners)?;
                 transaction
                     .prepare_cached(
                         "UPDATE runs SET lease_owner = ?2, lease_expires_ms = ?3 WHERE run = ?1",
@@ -1008,7 +1256,7 @@ impl Store for SqliteStore {
 
     async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
         self.blocking(|inner| {
-            inner.read(|connection| run_ids(connection, "SELECT run FROM runs ORDER BY run"))
+            inner.read(|connection| run_ids(connection, "SELECT run FROM runs ORDER BY run", []))
         })
         .await
     }
@@ -1019,17 +1267,125 @@ impl Store for SqliteStore {
                 run_ids(
                     connection,
                     "SELECT run FROM runs WHERE final = 0 ORDER BY run",
+                    [],
                 )
             })
         })
         .await
     }
+
+    /// Answered from the index `runs_ended` over `(ended_ms, run)` of final runs (migration 2).
+    /// A file migrated from version 1 gives the runs that had ended by then the time of the
+    /// migration, so they become eligible one retention period after the upgrade.
+    async fn final_runs(
+        &self,
+        ended_before_ms: u64,
+        after: Option<&RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunId>, StoreError> {
+        if limit == 0 || ended_before_ms == 0 {
+            return Ok(Vec::new());
+        }
+        // `ended_ms` is stored clamped to i64::MAX; compare with the last millisecond included.
+        let last = bound(ended_before_ms - 1);
+        let after = after.map(|run| run.as_str().to_owned()).unwrap_or_default();
+        self.blocking(move |inner| {
+            inner.read(|connection| {
+                run_ids(
+                    connection,
+                    "SELECT run FROM runs WHERE final = 1 AND ended_ms <= ?1 AND run > ?2
+                     ORDER BY run LIMIT ?3",
+                    params![last, after, bound(limit)],
+                )
+            })
+        })
+        .await
+    }
+
+    /// One transaction: the run's events, effect records, artifacts and row go together, or
+    /// nothing does.
+    async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
+        let run = run.clone();
+        self.blocking(move |inner| {
+            inner.write(|transaction| {
+                let ended = transaction
+                    .prepare_cached("SELECT final FROM runs WHERE run = ?1")
+                    .map_err(database)?
+                    .query_row([run.as_str()], |row| row.get::<_, bool>(0))
+                    .optional()
+                    .map_err(database)?;
+                match ended {
+                    None => return Ok(()),
+                    Some(false) => {
+                        return Err(StoreError::Rejected(format!("the run {run} is not final")))
+                    }
+                    Some(true) => {}
+                }
+                for table in ["events", "effects", "artifacts", "runs"] {
+                    transaction
+                        .prepare_cached(&format!("DELETE FROM {table} WHERE run = ?1"))
+                        .map_err(database)?
+                        .execute([run.as_str()])
+                        .map_err(database)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    /// `PRAGMA incremental_vacuum` of at most `pages` pages of the free list, in one write
+    /// transaction, then a passive checkpoint (which never waits for readers) so that the file
+    /// shrinks. A file without `auto_vacuum = INCREMENTAL` (created before revision 1.4 and not
+    /// [compacted](SqliteStore::compact)) gives nothing back.
+    async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
+        self.blocking(move |inner| {
+            if pages == 0 {
+                return Ok(Reclaimed::default());
+            }
+            let freed = inner.write(|transaction| {
+                let mode: i64 = transaction
+                    .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+                    .map_err(database)?;
+                if mode != 2 {
+                    return Ok(0);
+                }
+                let free = |transaction: &rusqlite::Transaction<'_>| {
+                    transaction
+                        .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+                        .map_err(database)
+                };
+                let before = free(transaction)?;
+                let count = before.min(i64::from(pages));
+                if count > 0 {
+                    // Every page given back is one row of the pragma's result: step to the end.
+                    let mut statement = transaction
+                        .prepare(&format!("PRAGMA incremental_vacuum({count})"))
+                        .map_err(database)?;
+                    let mut rows = statement.query([]).map_err(database)?;
+                    while rows.next().map_err(database)?.is_some() {}
+                }
+                Ok(from_sql(before.saturating_sub(free(transaction)?)))
+            })?;
+            if freed > 0 {
+                let writer = inner.writer.lock().unwrap_or_else(PoisonError::into_inner);
+                // Best effort: SQLite checkpoints by itself as well.
+                let _ = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            }
+            Ok(Reclaimed::new(freed))
+        })
+        .await
+    }
 }
 
-fn run_ids(connection: &Connection, sql: &str) -> Result<Vec<RunId>, StoreError> {
+fn run_ids(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl rusqlite::Params,
+) -> Result<Vec<RunId>, StoreError> {
     let mut statement = connection.prepare_cached(sql).map_err(database)?;
     let names = statement
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map(parameters, |row| row.get::<_, String>(0))
         .map_err(database)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(database)?;

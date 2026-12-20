@@ -1,0 +1,21 @@
+{
+  "description": "The diff deletes old.txt, which does not exist: stale_revision.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_99b2e9ea75e5bddebe266c31e98960fec000d3a91cc16de950d9cc9cd63e27da\",\"revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"version\":1}\nreins-file: {\"base\":\"sha256:abdcccf4a6a5fae3da2c8232d6fbf33b61d5db886742c35218e724b8e5c6b0e0\",\"base_mode\":\"100644\",\"path\":\"old.txt\",\"result\":null,\"result_mode\":null}\n\ndiff --git a/old.txt b/old.txt\ndeleted file mode 100644\n--- a/old.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-obsolete\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "stale_revision",
+      "data": {
+        "paths": [
+          "old.txt"
+        ],
+        "expected": "rev_99b2e9ea75e5bddebe266c31e98960fec000d3a91cc16de950d9cc9cd63e27da"
+      }
+    }
+  }
+}

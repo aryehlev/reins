@@ -1,9 +1,13 @@
 //! The `reins-runtime` binary: serves one host on standard input and output, or the HTTP
 //! endpoint of its settings (`--http`), or both (`--http` with `--stdio`).
 //!
+//! With `--compact` it compacts the SQLite store file of `--store` instead, prints its size
+//! before and after, and exits.
+//!
 //! Exit status: 0 after a clean shutdown (end of input, or for HTTP alone SIGTERM or SIGINT;
 //! SIGTERM and SIGINT end a pipe as well; or `--help` and
-//! `--version`), 1 when the runtime could not be set up, 2 for bad arguments. Standard output
+//! `--version`; or a compaction), 1 when the runtime could not be set up (or the store not
+//! compacted), 2 for bad arguments. Standard output
 //! carries protocol messages only (or the text `--help` and `--version` ask for); everything
 //! else goes to standard error, and only with `--log`, except the one line that explains a
 //! failure to start.
@@ -13,7 +17,7 @@ use std::pin::Pin;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use reins_runtime::settings::USAGE;
+use reins_runtime::settings::{SqliteSettings, USAGE};
 use reins_runtime::{serve_http_until, serve_until, Invocation, RuntimeOptions, Settings};
 
 fn main() -> ExitCode {
@@ -35,8 +39,13 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     let dumpable =
         rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable);
+    let mut compact = None;
     let settings = match Settings::from_args(std::env::args().skip(1)) {
         Ok(Invocation::Serve(settings)) => *settings,
+        Ok(Invocation::Compact { path, sqlite }) => {
+            compact = Some((path, sqlite));
+            Settings::default()
+        }
         Ok(Invocation::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -66,6 +75,9 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some((path, sqlite)) = compact {
+        return runtime.block_on(compact_store(&path, sqlite));
+    }
     let http_only = settings.http.as_ref().is_some_and(|http| !http.stdio);
     let result = runtime.block_on(async {
         // The handlers are installed before anything else happens, so a signal that arrives
@@ -92,6 +104,36 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("reins-runtime: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// `--compact`: compact the SQLite store file at `path` and print its size before and after.
+/// Exit status 1 when it cannot be compacted, a runtime using it included (`data.reason`
+/// `in_use`).
+async fn compact_store(path: &std::path::Path, sqlite: SqliteSettings) -> ExitCode {
+    match reins_sqlite::SqliteStore::compact(path, sqlite.options()).await {
+        Ok(report) => {
+            println!(
+                "compacted sqlite:{}: {} bytes before, {} bytes after",
+                path.display(),
+                report.bytes_before,
+                report.bytes_after
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let reason = error
+                .data_member("reason")
+                .and_then(|reason| reason.as_str())
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            eprintln!(
+                "reins-runtime: the store sqlite:{} cannot be compacted: {}{reason}",
+                path.display(),
+                error.message
+            );
             ExitCode::from(1)
         }
     }

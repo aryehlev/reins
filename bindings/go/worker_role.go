@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/aryehlev/reins/bindings/go/internal/schema"
@@ -46,7 +47,10 @@ type workerHelloResult struct {
 
 // workerHello answers the runtime's hello (section 7.1): invalid_message for a message that is
 // not a hello, unsupported_version when version 1 is outside the offered range, otherwise the
-// worker, its capabilities and what it provides. Every hello is answered the same way.
+// worker, its capabilities and what it provides. A worker that serves policies lists the worker
+// capability policies and its policies only when the runtime's hello offered the capability
+// (sections 7.2 and 13, revision 1.4); otherwise it does not provide them on this connection and
+// a policy query is answered unsupported_capability. Every hello is answered that way.
 func (c *Client) workerHello(message map[string]any, id string) {
 	if err := c.validator.Validate(schema.Def("adapter.schema.json", "WorkerHelloRequest"), message); err != nil {
 		c.sendError(id, invalid(err))
@@ -68,11 +72,20 @@ func (c *Client) workerHello(message map[string]any, id string) {
 		})
 		return
 	}
+	capabilities := append([]string{}, c.worker.capabilities...)
+	listed := false
+	if len(c.policies) > 0 {
+		runtime, _ := message["capabilities"].([]any)
+		listed = slices.Contains(runtime, any(CapPolicies))
+	}
+	if listed {
+		capabilities = append(capabilities, CapPolicies)
+	}
 	reply := workerHelloReply{V: ProtocolVersion, ID: id, Result: workerHelloResult{
 		Protocol:     ProtocolVersion,
 		Worker:       c.worker.info,
-		Capabilities: append([]string{}, c.worker.capabilities...),
-		Provides:     c.provides(),
+		Capabilities: capabilities,
+		Provides:     c.provides(listed),
 	}}
 	line, err := encodeLine(reply)
 	if err == nil {
@@ -85,6 +98,7 @@ func (c *Client) workerHello(message map[string]any, id string) {
 		c.sendError(id, &Error{Code: CodeInternal, Message: "the worker cannot describe what it serves: " + err.Error()})
 		return
 	}
+	c.policiesListed.Store(listed)
 	c.out.push(line)
 }
 
@@ -96,9 +110,6 @@ func serveWorker(ctx context.Context, r io.Reader, w io.Writer, handlers any, cf
 	if !ok {
 		return fmt.Errorf("reins: a worker serves an Options, not %T", handlers)
 	}
-	if len(opts.Policies) > 0 {
-		return errors.New("reins: a worker cannot provide policies: the worker hello of protocol 1.4 has no policies (H1)")
-	}
 	capabilities := cfg.Capabilities
 	if capabilities == nil {
 		capabilities = servedCapabilities(opts.Controllers)
@@ -108,6 +119,9 @@ func serveWorker(ctx context.Context, r io.Reader, w io.Writer, handlers any, cf
 			return fmt.Errorf("reins: %q is not a capability name", name)
 		}
 	}
+	// The worker capability policies is listed by workerHello, and only when the runtime offers
+	// it and the worker serves policies.
+	capabilities = slices.DeleteFunc(slices.Clone(capabilities), func(name string) bool { return name == CapPolicies })
 	if cfg.Name == "" || cfg.Version == "" {
 		return errors.New("reins: a worker needs a name and a version")
 	}
@@ -116,7 +130,7 @@ func serveWorker(ctx context.Context, r io.Reader, w io.Writer, handlers any, cf
 	}
 	opts.Logf = cfg.Logf
 	worker := &workerSide{info: PeerInfo{Name: cfg.Name, Version: cfg.Version}, capabilities: capabilities}
-	client, err := newClientAs(r, w, opts, nil, worker)
+	client, err := newClientAs(r, w, opts, nil, worker, true)
 	if err != nil {
 		return err
 	}

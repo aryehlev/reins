@@ -23,6 +23,12 @@
 // serves and leases the run's requests:
 //
 //     await serveHTTP({ tools: [parity], name: "parity-worker" }); // REINS_URL, REINS_TOKEN_FILE, REINS_WORKER
+//
+// Policies (options.policies) are served under the worker capability policies (revision 1.4):
+// the worker lists it, and provides them, only when the runtime's hello offers it; a remote
+// worker announces without them, then again with them once the runtime's answer lists it. Until
+// then a policy query is answered with unsupported_capability. A run names such a policy with
+// workerPolicy(worker, name) of "reins".
 
 import { readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
@@ -44,8 +50,17 @@ import {
 } from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
 import { Endpoint, type HttpTlsOptions, Leaser, NAME, announcement } from "./http.ts";
-import { type Controller, type ControllerFunction, type ModelFunction, type ModelProvider, type Tool, normalizedSpec } from "./served.ts";
-import { type HelloResult, PROTOCOL_VERSION, VERSION } from "./types.ts";
+import {
+  type Controller,
+  type ControllerFunction,
+  type ModelFunction,
+  type ModelProvider,
+  type Policy,
+  type PolicyFunction,
+  type Tool,
+  normalizedSpec,
+} from "./served.ts";
+import { type HelloResult, POLICIES, PROTOCOL_VERSION, VERSION } from "./types.ts";
 
 /** What a worker serves and how. */
 export interface ServeOptions {
@@ -55,6 +70,12 @@ export interface ServeOptions {
   tools?: readonly Tool[];
   /** Model providers by provider name; config.models.<role>.provider refers to them. */
   models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+  /**
+   * Policies by name; a run names one with workerPolicy(worker, name), and the runtime asks it
+   * with invoke policy:<name> within the query's deadline_ms. They are served only when the
+   * runtime's hello offers the worker capability policies (revision 1.4).
+   */
+  policies?: Readonly<Record<string, Policy | PolicyFunction>>;
   /** Names the worker in hello. Default "reins-ts-worker". */
   name?: string;
   /** Its version in hello. Default the binding's VERSION. */
@@ -62,6 +83,8 @@ export interface ServeOptions {
   /**
    * The capabilities the worker answers in hello. Absent means every capability of version 1,
    * narrowed to what every served controller that declares its capabilities handles (a script does).
+   * The worker capability policies is not taken from here: it is listed when policies are served
+   * and the runtime offers it.
    */
   capabilities?: readonly string[];
   /** Where requests come from. Default process.stdin. */
@@ -88,15 +111,17 @@ export interface ServeOptions {
 }
 
 /**
- * Serves controllers, tools and models on standard input and output (or options.input and
- * options.output) until input ends. It resolves with whether every handler returned within
+ * Serves controllers, tools, models and policies on standard input and output (or options.input
+ * and options.output) until input ends. It resolves with whether every handler returned within
  * graceMs of the end; with exit (the default for standard input) the process ends instead.
  */
 export async function serve(options: ServeOptions = {}): Promise<boolean> {
-  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models });
+  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models, policies: options.policies });
   const name = options.name || "reins-ts-worker";
   const version = options.version || VERSION;
-  const capabilities = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
+  const capabilities = (options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers)).filter(
+    (capability) => capability !== POLICIES,
+  );
   const input = options.input ?? process.stdin;
   const exit = options.exit ?? options.input === undefined;
   const graceMs = options.graceMs ?? 5000;
@@ -179,13 +204,23 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
         }),
       );
     }
-    const result = { protocol: PROTOCOL_VERSION, worker: { name, version }, capabilities, provides };
+    // The worker capability policies (section 7.2): listed, with provides.policies, only when the
+    // runtime offers it; a later hello without it withdraws them.
+    const offered = message["capabilities"];
+    const listed = served.policies.size > 0 && Array.isArray(offered) && offered.includes(POLICIES);
+    const result = {
+      protocol: PROTOCOL_VERSION,
+      worker: { name, version },
+      capabilities: listed ? [...capabilities, POLICIES] : capabilities,
+      provides: listed ? { ...provides, policies: namedItems(served.policies) } : provides,
+    };
     let line: string;
     try {
       line = encodeLine({ v: PROTOCOL_VERSION, id, result });
     } catch (error) {
       return responder.sendError(id, new ReinsError("internal", `the hello reply cannot be encoded: ${(error as Error).message}`));
     }
+    responder.policiesListed = listed;
     if (!closed) send(line);
   };
 
@@ -278,6 +313,11 @@ export interface ServeHTTPOptions {
   tools?: readonly Tool[];
   /** Model providers by provider name. */
   models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+  /**
+   * Policies by name, served when the runtime's answer to the announcement lists the worker
+   * capability policies: the worker then announces again with them (section 11.6).
+   */
+  policies?: Readonly<Record<string, Policy | PolicyFunction>>;
   /** The runtime's HTTP endpoint (https://, or http:// to a loopback address). Default $REINS_URL. */
   url?: string;
   /**
@@ -342,19 +382,20 @@ function httpSettings(options: ServeHTTPOptions): { url: string; token: string; 
 }
 
 /**
- * Serves controllers, tools and models as a remote worker of the runtime's HTTP endpoint
+ * Serves controllers, tools, models and policies as a remote worker of the runtime's HTTP endpoint
  * (protocol section 11.6), with the same handlers as serve: it announces them (an announcement
  * that fails rejects), calls ready, then leases at most options.leases requests at a time until
  * options.signal aborts (without one, until SIGTERM or SIGINT). A failing endpoint is retried and
  * the announcement repeated when the runtime asks for it (after a restart). Each leased request's
  * handler gets an AbortSignal that the request's cancellation, its deadline or the stop aborts;
- * deltas and the reply go to its lease. Policies cannot be served: a remote worker cannot provide
- * them. Resolves with whether every handler returned within graceMs of the stop; with exit (the
- * default without a signal) the process ends instead.
+ * deltas and the reply go to its lease. Policies are announced in a second announcement once the
+ * runtime's answer to the first lists the worker capability policies, and again after every
+ * announcement the runtime asks for. Resolves with whether every handler returned within graceMs
+ * of the stop; with exit (the default without a signal) the process ends instead.
  */
 export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean> {
   const { url, token, worker } = httpSettings(options);
-  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models });
+  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models, policies: options.policies });
   const name = options.name || "reins-ts-worker";
   const version = options.version || VERSION;
   const capabilities = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
@@ -373,7 +414,15 @@ export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean
     }
   };
   const endpoint = new Endpoint(url, token, { requestTimeoutMs: options.requestTimeoutMs, tls: options.tls });
-  const leaser = new Leaser(endpoint, served, worker, announcement(served, name, version, capabilities), say, options.leases ?? 16);
+  const leaser = new Leaser(
+    endpoint,
+    served,
+    worker,
+    announcement(served, name, version, capabilities),
+    say,
+    options.leases ?? 16,
+    announcement(served, name, version, capabilities, true),
+  );
 
   let stop: AbortSignal;
   let removeHandlers = () => {};

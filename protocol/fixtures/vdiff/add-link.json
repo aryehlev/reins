@@ -1,0 +1,23 @@
+{
+  "description": "A symbolic link is created; its content is its target, without a final line feed.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_13626510e677e9220dd4ab3507e667d33850cbe3a2df811360dc2ab1fe4a34f6\",\"revision\":\"rev_bb71105d24f7b1104fc984f6d5fe0a67c324f54344df6b342cc42152fe97c570\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"latest\",\"result\":\"sha256:18b7cb099a9ea3f50ba899b5ba81e0d377a5f3b16f8f6eeb8b3e58cd4692b993\",\"result_mode\":\"120000\"}\n\ndiff --git a/latest b/latest\nnew file mode 120000\n--- /dev/null\n+++ b/latest\n@@ -0,0 +1,1 @@\n+a.txt\n\\ No newline at end of file\n",
+  "produced": true,
+  "before": {
+    "a.txt": {
+      "kind": "file",
+      "content": "A\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "a.txt": {
+        "kind": "file",
+        "content": "A\n"
+      },
+      "latest": {
+        "kind": "link",
+        "target": "a.txt"
+      }
+    }
+  }
+}

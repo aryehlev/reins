@@ -1,7 +1,7 @@
-// Package worker serves controllers, tools and models as a worker of the Reins runtime: a
-// process the runtime starts from config.workers and talks to over its standard input and
-// output (Serve, protocol sections 7 and 13), or a remote worker that leases requests from the
-// runtime's HTTP endpoint (ServeHTTP, section 11.6). It is the Go counterpart of the Python
+// Package worker serves controllers, tools, models and policies as a worker of the Reins
+// runtime: a process the runtime starts from config.workers and talks to over its standard input
+// and output (Serve, protocol sections 7 and 13), or a remote worker that leases requests from
+// the runtime's HTTP endpoint (ServeHTTP, section 11.6). It is the Go counterpart of the Python
 // reins.worker and the TypeScript reins/worker modules.
 //
 // A tool worker:
@@ -22,10 +22,17 @@
 //		}
 //	}
 //
-// The handlers are the binding's: a reins.Controller (reins.Script among them), a reins.Tool
-// and a reins.Model, served exactly as a host serves them (each request in its own goroutine,
-// cancellation, deadlines from deadline_ms, deltas, the mapping of errors). The runtime sends
-// hello first; the worker answers with its name, its capabilities and what it provides.
+// The handlers are the binding's: a reins.Controller (reins.Script among them), a reins.Tool,
+// a reins.Model and a reins.Policy, served exactly as a host serves them (each request in its
+// own goroutine, cancellation, deadlines from deadline_ms, deltas, the mapping of errors). The
+// runtime sends hello first; the worker answers with its name, its capabilities and what it
+// provides.
+//
+// Policies (revision 1.4) are served only when the runtime negotiates the worker capability
+// policies: Serve lists the capability and its policies in the hello answer only when the
+// runtime's hello offered it, and ServeHTTP announces first without them, listing the capability,
+// and again with them once the response lists it. A run names such a policy with
+// reins.WorkerPolicy, which needs the host capability worker_policies on a pipe.
 //
 // Serve keeps the protocol stream clean: unless Options.Output is given, it moves the
 // process's standard output to a private descriptor and points descriptor 1 and os.Stdout at

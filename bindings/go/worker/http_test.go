@@ -25,13 +25,17 @@ import (
 // hands out the leases queued with offer, and records what arrives.
 type fakeEndpoint struct {
 	*httptest.Server
-	mu            sync.Mutex
-	refuse        bool
+	mu     sync.Mutex
+	refuse bool
+	// capabilities answer an announcement; nil means tool, finish, fail and durable_leases.
+	capabilities  []string
 	tokens        []string
 	announcements []map[string]any
 	paths         []string
 	queue         []string
 	replies       chan string
+	// cancelled leases have their renewal answered 409 cancelled, as when the run was cancelled.
+	cancelled map[string]bool
 }
 
 func newFakeEndpoint(t *testing.T) *fakeEndpoint {
@@ -56,14 +60,24 @@ func newFakeEndpoint(t *testing.T) *fakeEndpoint {
 			_ = json.Unmarshal(body, &announcement)
 			f.mu.Lock()
 			f.announcements = append(f.announcements, announcement)
+			capabilities := f.capabilities
 			f.mu.Unlock()
-			_, _ = w.Write([]byte(`{"protocol":1,"runtime":{"name":"fake","version":"0"},"capabilities":["tool","finish","fail","durable_leases"]}`))
+			if capabilities == nil {
+				capabilities = []string{"tool", "finish", "fail", "durable_leases"}
+			}
+			answer, _ := json.Marshal(map[string]any{"protocol": 1, "runtime": map[string]any{"name": "fake", "version": "0"}, "capabilities": capabilities})
+			_, _ = w.Write(answer)
 		case strings.HasSuffix(r.URL.Path, "/lease"):
 			f.mu.Lock()
 			if len(f.queue) > 0 {
 				next := f.queue[0]
 				f.queue = f.queue[1:]
 				f.mu.Unlock()
+				if next == helloRequired {
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write([]byte(`{"error":{"code":"conflict","message":"announce first","data":{"reason":"hello_required"}}}`))
+					return
+				}
 				_, _ = w.Write([]byte(next))
 				return
 			}
@@ -74,6 +88,15 @@ func newFakeEndpoint(t *testing.T) *fakeEndpoint {
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case strings.HasSuffix(r.URL.Path, "/renew"):
+			parts := strings.Split(r.URL.Path, "/")
+			f.mu.Lock()
+			cancelled := f.cancelled[parts[len(parts)-2]]
+			f.mu.Unlock()
+			if cancelled {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":{"code":"cancelled","message":"the run was cancelled"}}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"expires_in_ms":30000}`))
 		default:
 			_, _ = w.Write([]byte(`{}`))
@@ -90,6 +113,28 @@ func (f *fakeEndpoint) offer(lease, tool string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.queue = append(f.queue, fmt.Sprintf(`{"lease":%q,"expires_in_ms":30000,"request":{"v":1,"op":"invoke","id":"c-%s","capability":"tool:%s","run":"r","args":{"text":"a b"},"deadline_ms":600000,"effect":"r/1"}}`, lease, lease, tool))
+}
+
+// helloRequired in the queue answers a lease with 409 conflict, data.reason hello_required.
+const helloRequired = "hello_required"
+
+// queueRaw queues a lease answer, or helloRequired.
+func (f *fakeEndpoint) queueRaw(answer string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queue = append(f.queue, answer)
+}
+
+// offerPolicyQuery queues the lease of a policy query of the policy name.
+func (f *fakeEndpoint) offerPolicyQuery(lease, name string) {
+	f.offerPolicyQueryWith(lease, name, 30000, 10000)
+}
+
+// offerPolicyQueryWith queues the lease of a policy query with the lease's expiry and the
+// query's deadline_ms.
+func (f *fakeEndpoint) offerPolicyQueryWith(lease, name string, expiresMS, deadlineMS int) {
+	f.queueRaw(fmt.Sprintf(`{"lease":%q,"expires_in_ms":%d,"request":{"v":1,"op":"invoke","id":"run_1/%s/policy","capability":"policy:%s","run":"run_1","args":{"effect":"run_1/3","tool":"fs.write","args":{"path":"a.txt"},"args_hash":"sha256:%s","effects":["fs.write"],"paths":["a.txt"]},"deadline_ms":%d}}`,
+		lease, expiresMS, lease, name, strings.Repeat("0", 64), deadlineMS))
 }
 
 func (f *fakeEndpoint) seen() (tokens []string, announcements []map[string]any) {
@@ -207,9 +252,6 @@ func TestServeHTTPRefusesWhatItCannotUse(t *testing.T) {
 	empty := writeToken(t, " \n\t")
 	directory := t.TempDir()
 	missing := filepath.Join(t.TempDir(), "absent.token")
-	policy := reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
-		return reins.PolicyDecision{Decision: "allow"}, nil
-	})
 	cases := []struct {
 		name  string
 		opts  func(endpoint string) worker.HTTPOptions
@@ -242,10 +284,6 @@ func TestServeHTTPRefusesWhatItCannotUse(t *testing.T) {
 		{"too many leases", func(endpoint string) worker.HTTPOptions {
 			return worker.HTTPOptions{URL: endpoint, Worker: "w", Token: secret, Leases: worker.MaxLeases + 1}
 		}, "leases"},
-		{"policies", func(endpoint string) worker.HTTPOptions {
-			return worker.HTTPOptions{URL: endpoint, Worker: "w", Token: secret,
-				Options: worker.Options{Policies: map[string]reins.Policy{"p": policy}}}
-		}, "policies"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -362,5 +400,192 @@ func TestServeHTTPStopsOnContext(t *testing.T) {
 				t.Fatal("ServeHTTP did not return after its context ended")
 			}
 		})
+	}
+}
+
+// policyServer runs ServeHTTP with a tool and the policy review against the endpoint until
+// the test ends.
+func policyServer(t *testing.T, endpoint *fakeEndpoint) {
+	t.Helper()
+	policyServerWith(t, endpoint, map[string]reins.Policy{"review": reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
+		return reins.PolicyDecision{Decision: reins.DecisionDeny, Reason: query.Run + " " + query.Tool}, nil
+	})})
+}
+
+// policyServerWith runs ServeHTTP with a tool and the policies until the test ends.
+func policyServerWith(t *testing.T, endpoint *fakeEndpoint, policies map[string]reins.Policy) {
+	t.Helper()
+	clearWorkerEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	ready := make(chan struct{})
+	go func() {
+		returned <- worker.ServeHTTP(ctx, worker.HTTPOptions{URL: endpoint.URL, Worker: "w", Token: httpruntime.NewToken(),
+			Ready:   func() { close(ready) },
+			Options: worker.Options{Tools: []reins.Tool{wordsTool()}, Logf: t.Logf, Policies: policies}})
+	}()
+	select {
+	case <-ready:
+	case err := <-returned:
+		t.Fatalf("ServeHTTP: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("ServeHTTP did not announce")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Errorf("ServeHTTP: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Error("ServeHTTP did not return")
+		}
+	})
+}
+
+// nextReply is the next reply the worker posted, decoded.
+func (f *fakeEndpoint) nextReply(t *testing.T) map[string]any {
+	t.Helper()
+	select {
+	case body := <-f.replies:
+		var reply map[string]any
+		if err := json.Unmarshal([]byte(body), &reply); err != nil {
+			t.Fatalf("a reply that is not JSON: %q", body)
+		}
+		return reply
+	case <-time.After(20 * time.Second):
+		t.Fatal("the worker posted no reply")
+		return nil
+	}
+}
+
+// announced reports the capabilities and the provided policies of an announcement.
+func announced(t *testing.T, announcement map[string]any) (capabilities []string, policies []string, tools int) {
+	t.Helper()
+	listed, _ := announcement["capabilities"].([]any)
+	capabilities = strings_(listed)
+	provides := object(t, announcement["provides"], "provides")
+	items, _ := provides["policies"].([]any)
+	for _, item := range items {
+		name, _ := object(t, item, "policy")["name"].(string)
+		policies = append(policies, name)
+	}
+	listedTools, _ := provides["tools"].([]any)
+	return capabilities, policies, len(listedTools)
+}
+
+// TestServeHTTPAnnouncesPoliciesTwice: a remote worker that serves policies announces first
+// with the worker capability policies and without provides.policies, and again with them once
+// the response lists policies (section 11.6, revision 1.4); a leased policy query is answered
+// with the policy's decision; after a lease answered hello_required both announcements are
+// made again.
+func TestServeHTTPAnnouncesPoliciesTwice(t *testing.T) {
+	endpoint := newFakeEndpoint(t)
+	endpoint.capabilities = []string{"tool", "finish", "fail", "durable_leases", "policies"}
+	policyServer(t, endpoint)
+	check := func(announcements []map[string]any) {
+		t.Helper()
+		if len(announcements) != 2 {
+			t.Fatalf("%d announcements, want 2", len(announcements))
+		}
+		for index, want := range [][]string{nil, {"review"}} {
+			capabilities, policies, tools := announced(t, announcements[index])
+			if !slices.Contains(capabilities, reins.CapPolicies) || !slices.Contains(capabilities, reins.CapDurableLeases) ||
+				!slices.Equal(policies, want) || tools != 1 {
+				t.Fatalf("announcement %d: capabilities %v, policies %v, %d tools", index+1, capabilities, policies, tools)
+			}
+		}
+		first, _ := json.Marshal(announcements[0]["capabilities"])
+		second, _ := json.Marshal(announcements[1]["capabilities"])
+		if string(first) != string(second) {
+			t.Fatalf("the announcements differ in capabilities: %s, %s", first, second)
+		}
+	}
+	_, announcements := endpoint.seen()
+	check(announcements)
+
+	endpoint.offerPolicyQuery("l-1", "review")
+	reply := endpoint.nextReply(t)
+	value := object(t, reply["value"], "the decision")
+	if reply["id"] != "run_1/l-1/policy" || value["decision"] != "deny" || value["reason"] != "run_1 fs.write" {
+		t.Fatalf("the reply to a leased policy query: %v", reply)
+	}
+
+	endpoint.queueRaw(helloRequired)
+	endpoint.offerPolicyQuery("l-2", "review")
+	reply = endpoint.nextReply(t)
+	if reply["id"] != "run_1/l-2/policy" || object(t, reply["value"], "the decision")["decision"] != "deny" {
+		t.Fatalf("the reply after announcing again: %v", reply)
+	}
+	_, announcements = endpoint.seen()
+	check(announcements[2:])
+}
+
+// TestServeHTTPPolicyQueriesEndAtTheirDeadlineAndOnCancel: a leased policy query's context ends
+// at the query's deadline_ms (the reply is then deadline_exceeded, which the runtime counts as
+// deny) and when a renewal of its lease answers cancelled.
+func TestServeHTTPPolicyQueriesEndAtTheirDeadlineAndOnCancel(t *testing.T) {
+	endpoint := newFakeEndpoint(t)
+	endpoint.capabilities = []string{"tool", "finish", "fail", "durable_leases", "policies"}
+	endpoint.cancelled = map[string]bool{"l-cancel": true}
+	ended := make(chan error, 2)
+	policyServerWith(t, endpoint, map[string]reins.Policy{"slow": reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
+		<-ctx.Done()
+		ended <- ctx.Err()
+		return reins.PolicyDecision{}, ctx.Err()
+	})})
+	wait := func(what string) error {
+		t.Helper()
+		select {
+		case err := <-ended:
+			return err
+		case <-time.After(20 * time.Second):
+			t.Fatalf("the policy's context did not end at %s", what)
+			return nil
+		}
+	}
+
+	began := time.Now()
+	endpoint.offerPolicyQueryWith("l-deadline", "slow", 30000, 300)
+	if err := wait("its deadline"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("at the deadline the context ended with %v", err)
+	}
+	reply := endpoint.nextReply(t)
+	if failure := errorOf(t, reply); reply["id"] != "run_1/l-deadline/policy" || failure["code"] != string(reins.CodeDeadlineExceeded) {
+		t.Fatalf("the reply at the deadline: %v", reply)
+	}
+	if elapsed := time.Since(began); elapsed > 10*time.Second {
+		t.Fatalf("the deadline of 300 ms took %v", elapsed)
+	}
+
+	// The renewal (at half of the 400 ms lease) answers cancelled: the context ends.
+	endpoint.offerPolicyQueryWith("l-cancel", "slow", 400, 600000)
+	if err := wait("the cancellation"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("on cancel the context ended with %v", err)
+	}
+}
+
+// TestServeHTTPWithoutThePoliciesCapability: when the response does not list policies the
+// worker announces once, never lists its policies, and answers a leased policy query
+// unsupported_capability.
+func TestServeHTTPWithoutThePoliciesCapability(t *testing.T) {
+	endpoint := newFakeEndpoint(t)
+	policyServer(t, endpoint)
+	_, announcements := endpoint.seen()
+	if len(announcements) != 1 {
+		t.Fatalf("%d announcements, want 1", len(announcements))
+	}
+	if capabilities, policies, _ := announced(t, announcements[0]); !slices.Contains(capabilities, reins.CapPolicies) || policies != nil {
+		t.Fatalf("the announcement: capabilities %v, policies %v", capabilities, policies)
+	}
+	endpoint.offerPolicyQuery("l-1", "review")
+	reply := endpoint.nextReply(t)
+	if failure := errorOf(t, reply); failure["code"] != string(reins.CodeUnsupportedCapability) {
+		t.Fatalf("a policy query the runtime could not have formed: %v", reply)
+	}
+	endpoint.offer("l-2", "text.words")
+	if reply := endpoint.nextReply(t); object(t, reply["value"], "the value")["words"] != float64(2) {
+		t.Fatalf("a tool call: %v", reply)
 	}
 }

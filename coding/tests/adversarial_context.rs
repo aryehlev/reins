@@ -1,7 +1,11 @@
 //! Adversarial tests of `RepoContext`: huge repositories (the reads and the bytes stay
 //! bounded), huge, binary, linked and unreadable rules files, rules files and file names that
 //! try to close the data section, listings out of order, stability of the system text across
-//! calls, the provenance items, and run options of the wrong type.
+//! calls and edits, the provenance items, and run options of the wrong type.
+//!
+//! Since revision 1.4 the section is read at the workspace's base revision, so a test that
+//! changes files before the context is assembled forks the workspace first: the fork's base is
+//! the changed content.
 
 mod support;
 
@@ -14,7 +18,7 @@ use async_trait::async_trait;
 use reins_coding::context::DATA_NOTICE;
 use reins_coding::RepoContext;
 use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
-use reins_core::workspace::{Diff, MemoryWorkspace, OpenWorkspace, Workspace};
+use reins_core::workspace::{Diff, Listing, MemoryWorkspace, OpenWorkspace, Workspace};
 use reins_protocol::common::{BaseHashes, EffectClass, EffectClasses, WorkspaceKind};
 use reins_protocol::ident::{Id, RevisionId, RunId, WorkspaceId};
 use reins_protocol::{ErrorCode, ErrorObject, Name};
@@ -71,11 +75,20 @@ fn system(assembled: &AssembledContext) -> &str {
     assembled.args["system"].as_str().unwrap()
 }
 
-/// A workspace that counts reads and records their limits, and can return its listing out of
-/// order and with duplicates.
+/// A workspace whose base revision is the current content of `workspace` (a fork of it).
+async fn based(workspace: Arc<dyn Workspace>) -> Arc<dyn Workspace> {
+    workspace
+        .fork(WorkspaceId::new("ws_based").unwrap())
+        .await
+        .unwrap()
+}
+
+/// A workspace that counts reads that open a file and reads at a revision, records their
+/// limits, and can return its listings out of order and with duplicates.
 struct Watched {
     inner: Arc<dyn Workspace>,
     reads: AtomicUsize,
+    reads_at: AtomicUsize,
     limits: Mutex<Vec<(String, u64)>>,
     scrambled: bool,
 }
@@ -85,6 +98,7 @@ impl Watched {
         Arc::new(Self {
             inner,
             reads: AtomicUsize::new(0),
+            reads_at: AtomicUsize::new(0),
             limits: Mutex::new(Vec::new()),
             scrambled,
         })
@@ -129,6 +143,35 @@ impl Workspace for Watched {
             paths.extend(again);
         }
         Ok(paths)
+    }
+    async fn list_entries(
+        &self,
+        at: Option<&RevisionId>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Listing, ErrorObject> {
+        let listing = self.inner.list_entries(at, prefix, limit).await?;
+        if !self.scrambled {
+            return Ok(listing);
+        }
+        let mut entries = listing.entries.clone();
+        entries.reverse();
+        let again = entries.clone();
+        entries.extend(again);
+        Ok(Listing::new(entries, listing.truncated))
+    }
+    async fn read_at(
+        &self,
+        revision: &RevisionId,
+        path: &str,
+        limit: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        self.reads_at.fetch_add(1, Ordering::SeqCst);
+        self.limits
+            .lock()
+            .unwrap()
+            .push((path.to_owned(), limit as u64));
+        self.inner.read_at(revision, path, limit).await
     }
     async fn write(&self, path: &str, content: Option<Vec<u8>>) -> Result<RevisionId, ErrorObject> {
         self.inner.write(path, content).await
@@ -215,20 +258,18 @@ async fn a_huge_repository_costs_bounded_reads_and_bytes() {
         .collect();
     let watched = Watched::new(memory(&files), false);
     let assembled = assemble(&RepoContext::new(), watched.clone()).await;
-    // At most max_entries reads for the map, one per rules file.
-    assert!(
-        watched.reads.load(Ordering::SeqCst) <= 500 + 3,
-        "{} reads",
-        watched.reads.load(Ordering::SeqCst)
-    );
+    // One bounded listing for the map: no file is opened; nothing to read for the rules files,
+    // which do not exist.
+    assert_eq!(watched.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(watched.reads_at.load(Ordering::SeqCst), 0);
     let map = &assembled.items[0];
     assert!(map.selected);
     assert_eq!(
         map.reason.as_deref(),
-        Some("500 of 20000 paths (max_entries)")
+        Some("the first 500 paths (max_entries)")
     );
     assert!(map.bytes <= 32 * 1024 + 256, "{} bytes", map.bytes);
-    assert!(system(&assembled).contains("[... 19500 more paths not shown ...]"));
+    assert!(system(&assembled).contains("[... more paths not shown ...]"));
 
     // Long names: the byte cap cuts first.
     let long: Vec<String> = (0..3000)
@@ -240,7 +281,7 @@ async fn a_huge_repository_costs_bounded_reads_and_bytes() {
     let map = &assembled.items[0];
     assert!(map.bytes <= 4096 + 256, "{} bytes", map.bytes);
     assert!(map.reason.as_deref().unwrap().ends_with("(max_map_bytes)"));
-    assert!(watched.reads.load(Ordering::SeqCst) < 30);
+    assert_eq!(watched.reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -258,15 +299,23 @@ async fn huge_and_binary_rules_files_are_bounded_or_left_out() {
         .write(".reins/rules.md", Some("é".repeat(20_000).into_bytes()))
         .await
         .unwrap();
-    let watched = Watched::new(workspace, false);
+    let watched = Watched::new(based(workspace).await, false);
     let context = RepoContext::new().max_rule_bytes(1001);
     let assembled = assemble(&context, watched.clone()).await;
     let limits = watched.limits.lock().unwrap().clone();
     for rule in ["AGENTS.md", "CLAUDE.md", ".reins/rules.md"] {
-        // (The map reads every path with limit 0 for its size; the rules read comes last.)
-        let (_, limit) = limits.iter().rev().find(|(path, _)| path == rule).unwrap();
-        assert_eq!(*limit, 1001, "{rule} is read up to the limit only");
+        let reads: Vec<u64> = limits
+            .iter()
+            .filter(|(path, _)| path == rule)
+            .map(|(_, limit)| *limit)
+            .collect();
+        assert_eq!(reads, [1001], "{rule} is read once, up to the limit only");
     }
+    assert_eq!(
+        watched.reads.load(Ordering::SeqCst),
+        0,
+        "all at the base revision"
+    );
     let items: HashMap<&str, _> = assembled
         .items
         .iter()
@@ -328,6 +377,7 @@ async fn links_directories_and_unreadable_files_do_not_fail_the_model_call() {
             spec: DirWorkspaces::spec(WorkspaceKind::Local, &root, vec![EffectClass::FsRead]),
             parent: None,
             reopen: false,
+            source: None,
         })
         .await
         .unwrap();
@@ -340,7 +390,8 @@ async fn links_directories_and_unreadable_files_do_not_fail_the_model_call() {
     assert!(text.contains("calc.py (32 bytes)"), "{text}");
     #[cfg(unix)]
     {
-        // A link inside the root is followed; links out of the root or in a loop are not.
+        // A link inside the root is followed (in the base revision); links out of the root or
+        // in a loop are not.
         assert!(
             text.contains("<project_rules path=\"CLAUDE.md\">\nUse tabs.\n</project_rules>"),
             "{text}"
@@ -359,8 +410,46 @@ async fn links_directories_and_unreadable_files_do_not_fail_the_model_call() {
                 .starts_with("not readable ("),
             "{agents:?}"
         );
-        assert!(text.contains("escape.md (not readable)"), "{text}");
-        assert!(text.contains("loop.md (not readable)"), "{text}");
+        // The map lists links as links; it opens nothing.
+        for link in ["AGENTS.md", "CLAUDE.md", "escape.md", "loop.md"] {
+            assert!(
+                text.contains(&format!("\n{link} (link)\n")),
+                "{link}: {text}"
+            );
+        }
+        // Named as rules files: a link out of the root and a link to itself are not followed.
+        let options = json!({"repo_context": {"rules": ["escape.md", "loop.md", "CLAUDE.md"]}});
+        let assembled = RepoContext::new()
+            .assemble(request(workspace.clone(), None, Some(options)))
+            .await
+            .unwrap();
+        let reasons: Vec<(Option<&str>, bool, Option<&str>)> = assembled.items[1..]
+            .iter()
+            .map(|item| {
+                (
+                    item.reference.as_deref(),
+                    item.selected,
+                    item.reason.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                (
+                    Some("escape.md"),
+                    false,
+                    Some("not readable (a link that leads out of the workspace)")
+                ),
+                (
+                    Some("loop.md"),
+                    false,
+                    Some("not readable (more than 8 links, or links in a loop)")
+                ),
+                (Some("CLAUDE.md"), true, None),
+            ]
+        );
+        assert!(!system(&assembled).contains("the secret"));
     }
     // A directory where a rules file is expected is no rules file.
     assert!(!assembled
@@ -418,6 +507,7 @@ fn named_pipes_as_rules_files_do_not_hang_the_model_call() {
                     ),
                     parent: None,
                     reopen: false,
+                    source: None,
                 })
                 .await
                 .unwrap();
@@ -442,22 +532,26 @@ fn named_pipes_as_rules_files_do_not_hang_the_model_call() {
     };
     let text = system(&assembled);
     assert!(text.contains("calc.py (32 bytes)"), "{text}");
-    assert!(text.contains("CLAUDE.md (not readable)"), "{text}");
+    // Named pipes are not workspace content: neither the map nor the base revision has them.
+    assert!(text.contains("\nCLAUDE.md (link)\n"), "{text}");
+    assert!(!text.contains("AGENTS.md ("), "{text}");
+    assert!(!text.contains("rules.pipe"), "{text}");
     assert!(!text.contains("<project_rules"), "{text}");
-    for rules in ["AGENTS.md", "CLAUDE.md"] {
-        let item = assembled
-            .items
-            .iter()
-            .find(|item| item.reference.as_deref() == Some(rules))
-            .unwrap_or_else(|| panic!("an item for {rules}: {:?}", assembled.items));
-        assert!(!item.selected);
-        let reason = item.reason.as_deref().unwrap();
-        assert!(
-            reason.starts_with("not readable (validation_failed: ")
-                && reason.contains("not a regular file"),
-            "{item:?}"
-        );
-    }
+    assert!(!assembled
+        .items
+        .iter()
+        .any(|item| item.reference.as_deref() == Some("AGENTS.md")));
+    // The link leads to a path that is no file there.
+    let item = assembled
+        .items
+        .iter()
+        .find(|item| item.reference.as_deref() == Some("CLAUDE.md"))
+        .unwrap_or_else(|| panic!("an item for CLAUDE.md: {:?}", assembled.items));
+    assert!(!item.selected);
+    assert_eq!(
+        item.reason.as_deref(),
+        Some("not readable (a link to a path that is not a file)")
+    );
 }
 
 /// Review finding: a named pipe called `.gitignore` blocked every walk of the repository (the
@@ -506,6 +600,7 @@ fn a_named_pipe_called_gitignore_does_not_hang_the_model_call() {
                     ),
                     parent: None,
                     reopen: false,
+                    source: None,
                 })
                 .await
                 .unwrap();
@@ -611,12 +706,20 @@ async fn the_system_text_is_stable_across_calls_and_listing_orders() {
     let scrambled = assemble(&context, Watched::new(workspace.clone(), true)).await;
     assert_eq!(system(&scrambled), system(&first));
     assert_eq!(scrambled.items, first.items);
-    // Reading does not change anything; a change to the files does change the map.
+    // A change to the files does not change the section, which describes the base revision;
+    // a workspace based on the changed content (a fork) shows the change.
     workspace
         .write("src/m00.py", Some(b"changed".to_vec()))
         .await
         .unwrap();
-    let changed = assemble(&context, workspace).await;
+    workspace
+        .write("src/new.py", Some(b"new".to_vec()))
+        .await
+        .unwrap();
+    let edited = assemble(&context, workspace.clone()).await;
+    assert_eq!(system(&edited), system(&first));
+    assert_eq!(edited.items, first.items);
+    let changed = assemble(&context, based(workspace).await).await;
     assert_ne!(system(&changed), system(&first));
     assert!(system(&changed).contains("src/m00.py (7 bytes)"));
 }
@@ -632,6 +735,7 @@ async fn provenance_items_describe_every_candidate() {
         .write(".reins/rules.md", Some(vec![0xff; 10]))
         .await
         .unwrap();
+    let workspace = based(workspace).await;
     let context = RepoContext::new().max_rule_bytes(1000);
     // A budget that fits the map and AGENTS.md but not CLAUDE.md.
     let all = assemble(&context, workspace.clone()).await;
@@ -747,4 +851,27 @@ async fn run_options_of_the_wrong_type_are_reported() {
             .await
             .unwrap_or_else(|error| panic!("{options}: {error:?}"));
     }
+}
+
+/// A workspace that implements only the trait's required methods reaches no revision but its
+/// current one: once its content changed, the section describes it as it is at the call (as
+/// before revision 1.4) instead of failing or leaving the rules out.
+#[tokio::test]
+async fn a_workspace_that_cannot_read_its_base_revision_is_described_as_it_is() {
+    let inner = memory(&[("AGENTS.md", "Be brief.\n")]);
+    let workspace = Arc::new(Unlistable(inner.clone()));
+    let before = assemble(&RepoContext::new(), workspace.clone()).await;
+    assert!(system(&before).contains("Be brief.\n"));
+    inner
+        .write("AGENTS.md", Some(b"Be very brief.\n".to_vec()))
+        .await
+        .unwrap();
+    let after = assemble(&RepoContext::new(), workspace).await;
+    let rule = after
+        .items
+        .iter()
+        .find(|item| item.reference.as_deref() == Some("AGENTS.md"))
+        .unwrap();
+    assert!(rule.selected, "{rule:?}");
+    assert!(system(&after).contains("Be very brief.\n"));
 }

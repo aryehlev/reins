@@ -219,10 +219,14 @@ async fn evidence_from_a_call_that_changed_the_workspace_describes_the_revision_
         .filter(|event| event["type"] == "evidence.recorded")
         .collect();
     assert_eq!(
-        recorded[0]["evidence"]["revision"], "rev_1",
+        recorded[0]["evidence"]["revision"],
+        shout_revision(SHOUT).as_str(),
         "bound to the revision the call was given"
     );
-    assert_eq!(recorded[1]["evidence"]["revision"], "rev_2");
+    assert_eq!(
+        recorded[1]["evidence"]["revision"],
+        shout_revision("def shout(text):\n    return text\n").as_str()
+    );
     assert_eq!(result.evidence.len(), 1);
     assert_eq!(result.evidence[0].summary.as_deref(), Some("check 1"));
 }
@@ -251,8 +255,9 @@ async fn a_candidate_that_changed_and_changed_back_keeps_its_evidence() {
     assert_eq!(result.output, Some(json!({"rejected": [["tests"]]})));
     assert_eq!(result.evidence.len(), 1);
     assert_eq!(
-        result.evidence[0].revision.as_ref().unwrap().as_str(),
-        "rev_1"
+        result.evidence[0].revision.as_ref().unwrap(),
+        &shout_revision(SHOUT),
+        "the content is identical again, so the revision is too"
     );
 }
 

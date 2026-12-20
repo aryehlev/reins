@@ -1,0 +1,19 @@
+{
+  "description": "A base85 line holds a character outside git's alphabet.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_ed0db3c6a2585db28c16b27d07bb67e3a6632ac5c06b2d6ad3cccc65bd4228fb\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"img.bin\",\"result\":\"sha256:14d9d40ac15108f6e35aa551dc08c52950def46dd7fc0473b75a263f9422b5fa\",\"result_mode\":\"100644\"}\n\ndiff --git a/img.bin b/img.bin\nnew file mode 100644\nindex 0000000000000000000000000000000000000000..71630f22f053ba8bc74a8c4172e226ea6467e43b\nGIT binary patch\nliteral 106\nzcmV-w0G0m\"0RjUA1qKHQ2?`4g4Gs?w5fT#=6&4p585$cL9UdPbAtECrB_<~*DJm;0\nzEiNxGF)}kWH8wXmIXXK$Jw87`K|(`BMMg(RNlHshO-@fxQBqS>RaRG6Sz23MU0z>c\nMVPazd{{a60{|Jm0Q~&?~\n\nliteral 0\nKcmV+b0RR6000031\n\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_format"
+      }
+    }
+  }
+}

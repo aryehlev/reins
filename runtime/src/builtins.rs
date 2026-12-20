@@ -86,11 +86,11 @@ impl Drop for StateDir {
     }
 }
 
-/// Open the store the settings name.
-pub(crate) async fn open_store(setting: &StoreSetting) -> Result<Arc<dyn Store>, RuntimeError> {
-    match setting {
+/// Open the store the settings name (`store`, with `sqlite` for an SQLite file).
+pub(crate) async fn open_store(settings: &Settings) -> Result<Arc<dyn Store>, RuntimeError> {
+    match &settings.store {
         StoreSetting::Memory => Ok(Arc::new(MemoryStore::new())),
-        StoreSetting::Sqlite(path) => reins_sqlite::SqliteStore::open(path.clone())
+        StoreSetting::Sqlite(path) => reins_sqlite::SqliteStore::open_with(path.clone(), settings.sqlite.options())
             .await
             .map(|store| Arc::new(store) as Arc<dyn Store>)
             .map_err(|error| {
@@ -108,13 +108,13 @@ pub(crate) async fn open_store(setting: &StoreSetting) -> Result<Arc<dyn Store>,
     }
 }
 
-/// The engine builder with every built-in registered, and what the resolver needs to know about
-/// them.
+/// The engine builder with every built-in registered, what the resolver needs to know about
+/// them, and the directory workspaces (for the retention sweeper).
 pub(crate) async fn engine_builder(
     settings: &Settings,
     store: Arc<dyn Store>,
     state: &StateDir,
-) -> Result<(EngineBuilder, Builtin), RuntimeError> {
+) -> Result<(EngineBuilder, Builtin, DirWorkspaces), RuntimeError> {
     let executor = Arc::new(Executor::new());
     let isolation = executor.available().await;
     let workspaces = DirWorkspaces::builder(state.path().join("workspaces"))
@@ -137,7 +137,7 @@ pub(crate) async fn engine_builder(
     let mut builtin = Builtin::default();
     let mut builder = Engine::builder()
         .store(store)
-        .workspaces(Arc::new(workspaces) as Arc<dyn WorkspaceProvider>)
+        .workspaces(Arc::new(workspaces.clone()) as Arc<dyn WorkspaceProvider>)
         .isolation(&isolation)
         .controller("one-pass", Arc::new(OnePass))
         .controller("repair", Arc::new(Repair))
@@ -176,5 +176,5 @@ pub(crate) async fn engine_builder(
         }
         builder = builder.model_provider(name, Arc::new(provider));
     }
-    Ok((builder, builtin))
+    Ok((builder, builtin, workspaces))
 }

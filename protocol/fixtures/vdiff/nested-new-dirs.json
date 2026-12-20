@@ -1,0 +1,23 @@
+{
+  "description": "A file is created three directories deep; the applier creates the directories.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_f9212dbb552796e6bb7434f504b6ffe7279bb224a751ca76a71fce54cfcc3bc6\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"a/b/c/d.txt\",\"result\":\"sha256:64896f89fd11190013b70103e603a1c5826e56b7fb7d2197ab279b0690043599\",\"result_mode\":\"100644\"}\n\ndiff --git a/a/b/c/d.txt b/a/b/c/d.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a/b/c/d.txt\n@@ -0,0 +1,1 @@\n+deep\n",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      },
+      "a/b/c/d.txt": {
+        "kind": "file",
+        "content": "deep\n"
+      }
+    }
+  }
+}

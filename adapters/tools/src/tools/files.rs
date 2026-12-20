@@ -1,5 +1,6 @@
 //! The workspace tools: `workspace.read`, `workspace.list`, `workspace.search`,
-//! `workspace.diff`, `workspace.write`, `workspace.apply_patch` and `workspace.fork`.
+//! `workspace.diff`, `workspace.write`, `workspace.apply_patch`, `workspace.fork` and
+//! `workspace.discard`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,7 +9,7 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::hash::digest;
 use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
-use reins_core::workspace::Workspace;
+use reins_core::workspace::{Workspace, MAX_LIST_ENTRIES};
 use reins_protocol::common::{
     ArtifactKind, ArtifactRef, BaseHashes, ChangeKind, EffectClass, FileChange, ToolSpec,
     WorkspaceKind,
@@ -25,6 +26,7 @@ use crate::error;
 use crate::fsutil;
 use crate::objects::Kind;
 use crate::vdiff::{self, Node, Tree};
+use crate::workspace::DirWorkspace;
 
 const READ_DEFAULT: u64 = 64 * 1024;
 const READ_MAX: u64 = 1024 * 1024;
@@ -37,6 +39,39 @@ const READ_WHOLE_MAX: u64 = 16 * 1024 * 1024;
 fn path_arg(args: &Map<String, Value>) -> Result<String, ErrorObject> {
     let path = required(args, "path")?;
     crate::path::normalize(path).map_err(|reason| error::bad_path(path, reason))
+}
+
+/// The optional `revision` argument.
+fn revision_arg(args: &Map<String, Value>) -> Result<Option<RevisionId>, ErrorObject> {
+    string(args, "revision")?
+        .map(|revision| {
+            RevisionId::new(revision)
+                .map_err(|problem| error::invalid_at("revision", problem.to_string()))
+        })
+        .transpose()
+}
+
+/// The digest of `path` at `revision`, for a file read only in part: a directory workspace
+/// takes it from the revision's manifest; another workspace reaches only its current revision.
+async fn hash_at(
+    workspace: &dyn Workspace,
+    revision: &RevisionId,
+    path: &str,
+) -> Result<Option<Digest>, ErrorObject> {
+    if let Some(dir) = workspace
+        .as_any()
+        .and_then(|any| any.downcast_ref::<DirWorkspace>())
+    {
+        return dir.hash_at(revision, path).await;
+    }
+    if *revision != workspace.revision().await? {
+        return Err(reins_core::error::errors::not_found(
+            "revision",
+            "revision",
+            revision.as_str(),
+        ));
+    }
+    workspace.hash(path).await
 }
 
 fn digest_value(digest: Option<&Digest>) -> Value {
@@ -90,14 +125,17 @@ impl Tool for ReadTool {
             "Read a file of the workspace. Text comes back as UTF-8, other files base64-encoded. \
              start_line and end_line (1-based, inclusive) select lines of a text file; max_bytes \
              caps the content (default 65536). Of a file over 16 MiB only the first 16 MiB are \
-             read (lines are counted within them; total_lines is left out).",
+             read (lines are counted within them; total_lines is left out). revision reads the \
+             file as it was at a revision of this workspace's root (of this run, or of another \
+             run of the same state directory) instead of its current content.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "minLength": 1, "description": "Workspace-relative path."},
                     "start_line": {"type": "integer", "minimum": 1},
                     "end_line": {"type": "integer", "minimum": 1},
-                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": READ_MAX}
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": READ_MAX},
+                    "revision": {"type": "string", "minLength": 1, "description": "A revision to read instead of the current content."}
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -140,21 +178,30 @@ impl Tool for ReadTool {
         let start = integer(args, "start_line", 1, u64::MAX)?;
         let end = integer(args, "end_line", 1, u64::MAX)?;
         let max = integer(args, "max_bytes", 1, READ_MAX)?.unwrap_or(READ_DEFAULT) as usize;
+        let revision = revision_arg(args)?;
         // At most READ_WHOLE_MAX bytes are read; the digest of a larger file is computed by
-        // the workspace (which streams it) and its content is read from the start only.
-        let (mut bytes, size) = workspace
-            .read_limited(&path, READ_WHOLE_MAX)
-            .await
+        // the workspace (which streams it, or takes it from the revision's manifest) and its
+        // content is read from the start only.
+        let read = match &revision {
+            None => workspace.read_limited(&path, READ_WHOLE_MAX).await,
+            Some(revision) => {
+                workspace
+                    .read_at(revision, &path, READ_WHOLE_MAX as usize)
+                    .await
+            }
+        };
+        let (mut bytes, size) = read
             .map_err(error::at_path_argument)?
             .ok_or_else(|| error::no_file(&path))?;
         let whole = bytes.len() as u64 == size;
         let file_digest = if whole {
             digest(&bytes)
         } else {
-            workspace
-                .hash(&path)
-                .await?
-                .ok_or_else(|| error::no_file(&path))?
+            match &revision {
+                None => workspace.hash(&path).await?,
+                Some(revision) => hash_at(workspace.as_ref(), revision, &path).await?,
+            }
+            .ok_or_else(|| error::no_file(&path))?
         };
         if !whole {
             // A character cut at the end of the part read does not make the file binary.
@@ -222,7 +269,8 @@ impl Tool for ReadTool {
 // ----------------------------------------------------------------------------------------
 
 /// `workspace.list`: the files of the workspace (ignore rules applied), optionally filtered by
-/// a glob, up to a cap.
+/// a glob, up to a cap; optionally as they were at a revision, and with each entry's kind and
+/// size.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ListTool;
 
@@ -233,12 +281,18 @@ impl Tool for ListTool {
             "workspace.list",
             "List the files of the workspace (ignored files excluded), sorted. glob filters them: \
              a pattern without '/' matches file names (\"*.rs\"), one with '/' whole paths \
-             (\"src/**/*.rs\"). max_entries caps the list (default 1000).",
+             (\"src/**/*.rs\"). max_entries caps the list (default 1000). revision lists the \
+             files as they were at a revision of this workspace's root (of this run, or of \
+             another run of the same state directory). details adds entries, each with its kind \
+             (file, executable or link) and size, read without opening any file. With revision \
+             or details, at most 100000 files are looked at (total counts within them).",
             json!({
                 "type": "object",
                 "properties": {
                     "glob": {"type": "string", "minLength": 1},
-                    "max_entries": {"type": "integer", "minimum": 1, "maximum": 10000}
+                    "max_entries": {"type": "integer", "minimum": 1, "maximum": 10000},
+                    "revision": {"type": "string", "minLength": 1, "description": "A revision to list instead of the current content."},
+                    "details": {"type": "boolean", "description": "Also return each file's kind and size."}
                 },
                 "additionalProperties": false
             }),
@@ -246,6 +300,19 @@ impl Tool for ListTool {
                 "type": "object",
                 "properties": {
                     "files": {"type": "array", "items": {"type": "string"}},
+                    "entries": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": {"type": "string"},
+                                "kind": {"enum": ["file", "executable", "link"]},
+                                "size": {"type": "integer", "minimum": 0}
+                            },
+                            "required": ["path", "kind", "size"],
+                            "additionalProperties": false
+                        }
+                    },
                     "total": {"type": "integer", "minimum": 0},
                     "truncated": {"type": "boolean"}
                 },
@@ -269,6 +336,38 @@ impl Tool for ListTool {
             .map(|pattern| PathGlob::new(pattern, "glob"))
             .transpose()?;
         let max = integer(&call.args, "max_entries", 1, 10000)?.unwrap_or(1000) as usize;
+        let revision = revision_arg(&call.args)?;
+        let details = flag(&call.args, "details")?;
+        if revision.is_some() || details {
+            let listing = workspace
+                .list_entries(revision.as_ref(), "", MAX_LIST_ENTRIES)
+                .await?;
+            let matched: Vec<_> = listing
+                .entries
+                .into_iter()
+                .filter(|entry| glob.as_ref().is_none_or(|glob| glob.matches(&entry.path)))
+                .collect();
+            let total = matched.len();
+            let kept = &matched[..total.min(max)];
+            let mut value = json!({
+                "files": kept.iter().map(|entry| entry.path.as_str()).collect::<Vec<_>>(),
+                "total": total,
+                "truncated": total > max || listing.truncated,
+            });
+            if details {
+                value["entries"] = kept
+                    .iter()
+                    .map(|entry| {
+                        json!({
+                            "path": entry.path,
+                            "kind": entry.kind.as_str(),
+                            "size": entry.size,
+                        })
+                    })
+                    .collect();
+            }
+            return Ok(ToolOutput::new(value));
+        }
         let files: Vec<String> = workspace
             .list()
             .await?
@@ -458,8 +557,9 @@ impl Tool for SearchTool {
 // workspace.diff
 // ----------------------------------------------------------------------------------------
 
-/// `workspace.diff`: the verified diff from a revision of the run (default: the workspace's
-/// base revision) to the current content.
+/// `workspace.diff`: the verified diff from a revision of the workspace's root (of this run or
+/// of another run of the same state directory; default: the workspace's base revision) to the
+/// current content.
 #[derive(Clone, Default)]
 pub struct DiffTool {
     artifacts: Option<Arc<dyn ArtifactSink>>,
@@ -502,8 +602,9 @@ impl Tool for DiffTool {
     fn spec(&self) -> ToolSpec {
         spec(
             "workspace.diff",
-            "The diff of the workspace from a revision of this run (default: the revision it was \
-             opened at) to its current content, in git format with per-file base and result \
+            "The diff of the workspace from a revision of its root, in this run or another run \
+             of the same state directory (default: the revision it was opened at), to its \
+             current content, in git format with per-file base and result \
              hashes. The text is inline up to max_inline_bytes (default 32768); the whole diff is \
              an artifact when the host stores artifacts.",
             json!({
@@ -1139,5 +1240,56 @@ impl Tool for ForkTool {
             "parent": parent,
             "revision": revision,
         })))
+    }
+}
+
+// ----------------------------------------------------------------------------------------
+// workspace.discard
+// ----------------------------------------------------------------------------------------
+
+/// `workspace.discard`: discard the workspace the call addresses (a fork or another workspace
+/// of the run that is not its default), through the engine's registry. A discarded workspace
+/// stays discarded: a repeat returns the same output, and every later use of it fails with
+/// `not_found` and `data.workspace`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DiscardTool;
+
+#[async_trait]
+impl Tool for DiscardTool {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "workspace.discard",
+            "Discard this workspace (a fork or another workspace of the run, not its default \
+             workspace): its files are deleted and it can no longer be used. A repeat succeeds.",
+            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "discarded": {"type": "string"}
+                },
+                "required": ["discarded"],
+                "additionalProperties": false
+            }),
+            vec![EffectClass::FsWrite],
+            true,
+            None,
+        )
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        _progress: ProgressSink,
+        _cancel: CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        let workspace = workspace(&call)?;
+        let discards = call.discards.as_ref().ok_or_else(|| {
+            error::tool_failed(
+                "discarding needs the engine's workspace registry, which this call does not have",
+            )
+        })?;
+        let id = workspace.id().clone();
+        discards.discard(&id).await?;
+        Ok(ToolOutput::new(json!({ "discarded": id })))
     }
 }

@@ -221,6 +221,9 @@ type WorkerProvides struct {
 	Controllers []NamedItem `json:"controllers,omitempty"`
 	Tools       []ToolSpec  `json:"tools,omitempty"`
 	Models      []NamedItem `json:"models,omitempty"`
+	// Policies a worker without a handshake serves (revision 1.4); they need the host capability
+	// worker_policies (CapWorkerPolicies).
+	Policies []NamedItem `json:"policies,omitempty"`
 }
 
 // Worker is a process the runtime starts and supervises for a run (section 9). No shell is
@@ -259,14 +262,18 @@ type PolicyRule struct {
 	DeadlineMS int64 `json:"deadline_ms,omitempty"`
 }
 
-// PolicyConfig is the policy of a run: static rules the runtime evaluates, or a policy this
-// host serves (Options.Policies).
+// PolicyConfig is the policy of a run: static rules the runtime evaluates, a policy this host
+// serves (Options.Policies), or a policy a worker serves (revision 1.4).
 type PolicyConfig struct {
 	// Default and Rules form a static policy.
 	Default string
 	Rules   []PolicyRule
 	// Host names a policy served by this host. When set, Default and Rules are not used.
 	Host string
+	// Worker and Name name a policy served by the worker that is the key Worker in the run's
+	// workers (WorkerPolicy). When Worker is set, Default, Rules and Host are not used.
+	Worker string
+	Name   string
 
 	// served is the implementation an Agent registers on its connection (ServedPolicy).
 	served Policy
@@ -288,8 +295,24 @@ func HostPolicy(name string) *PolicyConfig {
 	return &PolicyConfig{Host: name}
 }
 
-// MarshalJSON writes {"default", "rules"} or {"kind": "host", "name"}.
+// WorkerPolicy refers to the policy name that the worker worker serves (protocol sections 7.8
+// and 9, revision 1.4): worker is its key in the run's workers, a process worker or a remote
+// worker (RemoteWorker), which provides the policy under the worker capability policies (package
+// worker, or HTTPOptions.Policies). Its policy queries are invoke requests of policy:<name> on
+// the worker's connection or leased to the remote worker; an error, or no answer within the
+// query's deadline, counts as deny. It needs the host capability worker_policies, which a
+// client offers on a pipe unless Options.Capabilities says otherwise and which is always in
+// effect over HTTP; without it start fails with unsupported_capability.
+func WorkerPolicy(worker, name string) *PolicyConfig {
+	return &PolicyConfig{Worker: worker, Name: name}
+}
+
+// MarshalJSON writes {"default", "rules"}, {"kind": "host", "name"} or {"kind": "worker",
+// "worker", "name"}.
 func (p PolicyConfig) MarshalJSON() ([]byte, error) {
+	if p.Worker != "" {
+		return json.Marshal(map[string]string{"kind": KindWorker, "worker": p.Worker, "name": p.Name})
+	}
 	if p.Host != "" {
 		return json.Marshal(map[string]string{"kind": "host", "name": p.Host})
 	}
@@ -303,19 +326,24 @@ func (p PolicyConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(static)
 }
 
-// UnmarshalJSON reads either form.
+// UnmarshalJSON reads each form.
 func (p *PolicyConfig) UnmarshalJSON(data []byte) error {
 	var decoded struct {
 		Kind    string       `json:"kind"`
 		Name    string       `json:"name"`
+		Worker  string       `json:"worker"`
 		Default string       `json:"default"`
 		Rules   []PolicyRule `json:"rules"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	if decoded.Kind == KindHost {
+	switch decoded.Kind {
+	case KindHost:
 		*p = PolicyConfig{Host: decoded.Name}
+		return nil
+	case KindWorker:
+		*p = PolicyConfig{Worker: decoded.Worker, Name: decoded.Name}
 		return nil
 	}
 	*p = PolicyConfig{Default: decoded.Default, Rules: decoded.Rules}

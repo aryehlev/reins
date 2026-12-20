@@ -194,12 +194,11 @@ async fn a_reviewer_allowed_to_write_is_still_stopped_by_the_grants() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_review_from_a_revision_of_another_run_fails_with_not_found() {
+async fn a_review_from_the_base_revision_of_another_run_shows_its_change() {
     // The host applies the coding run's verified diff and asks for a review of what changed
-    // since the coding run's base. Revisions are stored per run: the reviewer's run only has
-    // the revision of its own (patched) checkout, so the diff cannot be shown (the host passes
-    // the coding run's diff as `changes` instead). Reviewing "the diff is not available" as if
-    // it were the change would complete a review that saw nothing.
+    // since the coding run's base. Since revision 1.4 the runs of one state directory over the
+    // same root share their revisions, so the reviewer's run reaches the coding run's base and
+    // shows the change (before, this failed with not_found: revisions were stored per run).
     let repo = repo(false);
     let coder = scripted(
         "coder",
@@ -227,7 +226,7 @@ async fn a_review_from_a_revision_of_another_run_fails_with_not_found() {
         .apply_to(&repo.original)
         .unwrap();
 
-    let provider = scripted("reviewer", &[submit("r1", vec![])]);
+    let provider = scripted("reviewer", &[submit("r1", vec![finding(2)])]);
     let agent = ReviewAgent::builder(provider.clone(), &repo.state)
         .max_steps(20)
         .build()
@@ -239,11 +238,40 @@ async fn a_review_from_a_revision_of_another_run_fails_with_not_found() {
     };
     let run = agent.start(task, &repo.original).await.unwrap();
     let result = run.result().await.unwrap();
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(result.output.unwrap()["findings"], json!([finding(2)]));
+    // The first request holds the change since the coding run's base: the applied patch.
+    let sent = requests(&provider);
+    assert_eq!(sent.len(), 1);
+    let first = last_text(&sent[0]);
+    assert!(first.contains("--- a/calc.py"), "{first}");
+    assert!(
+        first.contains("-    return a - b\n+    return a + b"),
+        "{first}"
+    );
+    // A revision of no run over this root still fails before the model is called.
+    let provider = scripted("reviewer", &[submit("r1", vec![])]);
+    let agent = ReviewAgent::builder(provider.clone(), &repo.state)
+        .max_steps(20)
+        .build()
+        .await
+        .unwrap();
+    let unknown = reins_core::testing::revision_of_files(&[("calc.py", "unrelated\n")]);
+    let task = Task {
+        input: json!({"from": unknown.as_str()}),
+        ..Task::new("Review the fix.")
+    };
+    let run = agent.start(task, &repo.original).await.unwrap();
+    let result = run.result().await.unwrap();
     assert_eq!(result.status, RunStatus::Failed, "{result:?}");
     let error = result.error.unwrap();
     assert_eq!(error.code, ErrorCode::NotFound, "{error:?}");
     assert_eq!(error.data_member("path"), Some(&json!("/from")));
-    assert!(error.message.contains(&base), "{}", error.message);
+    assert!(
+        error.message.contains(unknown.as_str()),
+        "{}",
+        error.message
+    );
     assert!(requests(&provider).is_empty(), "the model was never called");
 }
 

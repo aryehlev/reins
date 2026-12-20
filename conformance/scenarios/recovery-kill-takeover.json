@@ -1,0 +1,82 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "recovery-kill-takeover",
+  "category": "recovery",
+  "title": "Kill the runtime during tool calls: a new process takes the runs over at once, without waiting for their leases",
+  "description": "recovery-kill-during-tool with the runtime's default ownership lease (60 s) instead of a short one. Two runs on a SQLite store each have a host tool call in flight when the runtime process is killed. The process that starts next on the same file may treat the leases of the killed one as released, because the operating system guarantees that it ended (protocol section 10.3, revision 1.4), so resume succeeds within 3 s instead of answering conflict run_owned until the lease expires. After that the runs recover as in recovery-kill-during-tool: the idempotent tool is invoked again, the tool that is not idempotent never is, and its controller receives unknown_outcome.",
+  "spec": ["10.3", "8.9", "4.3"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state"]},
+  "host": {
+    "controllers": {
+      "fetch": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "lookup", "args": {"key": "answer"}}},
+          {"expect": {"event": {"type": "tool", "name": "lookup", "value": {"$exact": {"found": "answer"}}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}
+        ]
+      },
+      "pay": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "charge", "args": {"cents": 100}}},
+          {"expect": {"event": {"type": "tool", "name": "charge", "error": {"code": "unknown_outcome"}}}, "action": {"type": "finish", "output": {"$from": "/event/error/code"}}}
+        ]
+      }
+    },
+    "tools": {
+      "lookup": {
+        "description": "Look a key up; safe to repeat.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"block": true}, {"value": {"found": {"$from": "/args/key"}}}]
+      },
+      "charge": {
+        "description": "Charge an amount; must not be repeated.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": false,
+        "replies": [{"block": true}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "fetch",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "fetch"}, "tools": ["lookup"], "policy": {"default": "allow"}, "deadlines": {"tool_ms": 5000}}
+    },
+    {
+      "op": "start",
+      "run": "pay",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "pay"}, "tools": ["charge"], "policy": {"default": "allow"}, "deadlines": {"tool_ms": 5000}}
+    },
+    {"op": "await", "run": "fetch", "event": {"type": "tool.started"}},
+    {"op": "await", "run": "pay", "event": {"type": "tool.started"}},
+    {"op": "calls", "kind": "tool", "name": "lookup", "expect": {"invoked": 1}},
+    {"op": "calls", "kind": "tool", "name": "charge", "expect": {"invoked": 1}},
+    {"op": "restart", "mode": "kill"},
+    {"op": "resume", "run": "fetch", "retry_ms": 3000, "note": "The killed process's lease runs for 60 s: only a takeover answers within 3 s.", "expect": {"run": "fetch"}},
+    {"op": "resume", "run": "pay", "retry_ms": 3000, "expect": {"run": "pay"}},
+    {"op": "await", "run": "fetch", "status": "completed", "expect": {"output": {"$exact": {"found": "answer"}}}},
+    {"op": "await", "run": "pay", "status": "completed", "expect": {"output": "unknown_outcome"}},
+    {"op": "calls", "kind": "tool", "name": "lookup", "expect": {"invoked": 2}},
+    {"op": "calls", "kind": "tool", "name": "charge", "expect": {"invoked": 1}},
+    {
+      "op": "events",
+      "run": "fetch",
+      "after": 0,
+      "types": ["run.started", "step.decided", "policy.decided", "tool.started", "run.resumed", "tool.started", "tool.completed", "step.decided", "run.completed"]
+    },
+    {
+      "op": "events",
+      "run": "pay",
+      "after": 0,
+      "types": ["run.started", "step.decided", "policy.decided", "tool.started", "run.resumed", "effect.reconciled", "tool.failed", "step.decided", "run.completed"],
+      "expect": {"events": [{}, {}, {}, {"tool": "charge"}, {}, {"tool": "charge", "outcome": "unknown"}, {"tool": "charge", "error": {"code": "unknown_outcome"}}, {}, {}]}
+    }
+  ]
+}

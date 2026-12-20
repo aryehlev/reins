@@ -24,6 +24,7 @@ from .events import Event, EventsPage
 from .types import (
     ArtifactChunk,
     ArtifactRef,
+    DiffRef,
     HelloResult,
     ResolveResult,
     Response,
@@ -32,6 +33,7 @@ from .types import (
     SignalReceipt,
     Task,
 )
+from .vdiff import VerifiedDiff
 
 __all__ = ["Client", "Subscription"]
 
@@ -212,6 +214,11 @@ class Client:
 
     def read_artifact(self, run: str, ref: str, *, timeout: float | None = None) -> tuple[bytes, ArtifactRef]:
         return self._loop.run(self._client.read_artifact(run, ref), timeout)
+
+    def verified_diff(self, run: str, ref: DiffRef, *, timeout: float | None = None) -> VerifiedDiff:
+        """The verified diff of one of the run's results (protocol section 5.6); see
+        :meth:`reins.aio.Client.verified_diff`."""
+        return self._loop.run(self._client.verified_diff(run, ref), timeout)
 
     def wait(self, run: str, timeout: float | None = None) -> RunResult:
         """Wait until the run is no longer running; :class:`TimeoutError` after timeout seconds."""

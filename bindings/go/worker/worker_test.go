@@ -476,15 +476,10 @@ func TestALineTooLongIsAFault(t *testing.T) {
 	}
 }
 
-// TestPoliciesAreRefused: the worker hello of protocol 1.4 has no policies (H1), so a worker
-// that has some does not start; nor does one with an out-of-range grace period or a capability
-// that is not a capability name.
-func TestPoliciesAreRefused(t *testing.T) {
-	policy := reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
-		return reins.PolicyDecision{Decision: "allow"}, nil
-	})
+// TestOptionsAreRefused: a worker with an out-of-range grace period or a capability that is
+// not a capability name does not start.
+func TestOptionsAreRefused(t *testing.T) {
 	cases := map[string]worker.Options{
-		"policies":       {Policies: map[string]reins.Policy{"p": policy}},
 		"negative grace": {Grace: -time.Second},
 		"long grace":     {Grace: worker.MaxGrace + time.Second},
 		"capability":     {Capabilities: []string{"Not A Name"}},
@@ -492,16 +487,149 @@ func TestPoliciesAreRefused(t *testing.T) {
 	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
 			opts.Input, opts.Output = strings.NewReader(""), io.Discard
-			err := worker.Serve(context.Background(), opts)
-			if err == nil {
+			if err := worker.Serve(context.Background(), opts); err == nil {
 				t.Fatal("Serve started")
-			}
-			if name == "policies" && !strings.Contains(err.Error(), "policies") {
-				t.Fatalf("the refusal does not say why: %v", err)
 			}
 		})
 	}
 	if err := worker.Serve(context.Background(), worker.Options{Grace: worker.MaxGrace, Input: strings.NewReader(""), Output: io.Discard}); err != nil {
 		t.Fatalf("Serve with the longest grace period: %v", err)
+	}
+}
+
+// policyQuery is an invoke of policy:<name> as the runtime sends it (section 7.8).
+func policyQuery(id, name string, deadlineMS int) map[string]any {
+	return map[string]any{"v": 1, "op": "invoke", "id": id, "capability": "policy:" + name, "run": "run_1",
+		"args": map[string]any{"effect": "run_1/3", "tool": "fs.write", "args": map[string]any{"path": "a.txt"},
+			"args_hash": "sha256:" + strings.Repeat("0", 64), "effects": []any{"fs.write"}, "paths": []any{"a.txt"}},
+		"deadline_ms": deadlineMS}
+}
+
+// reviewPolicy allows reads and asks for the rest, saying which tool and run it saw.
+func reviewPolicy() reins.Policy {
+	return reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
+		return reins.PolicyDecision{Decision: reins.DecisionDefer, Reason: query.Run + " " + query.Tool, DeadlineMS: 5000}, nil
+	})
+}
+
+// TestPoliciesAreListedOnlyWhenOffered: a worker that serves policies lists the worker
+// capability policies and provides.policies only when the runtime's hello offered the
+// capability (sections 7.2 and 13, revision 1.4), and answers a policy query only then; a
+// worker without policies never lists the capability, and one given the capability in
+// Options.Capabilities lists it only as the rule says.
+func TestPoliciesAreListedOnlyWhenOffered(t *testing.T) {
+	offering := func(id string) map[string]any {
+		message := hello(id, 1, 1)
+		message["capabilities"] = []any{"model", "tool", "finish", "fail", "policies"}
+		return message
+	}
+	t.Run("not offered", func(t *testing.T) {
+		w := serve(t, context.Background(), worker.Options{Tools: []reins.Tool{wordsTool()},
+			Policies: map[string]reins.Policy{"review": reviewPolicy()}, Capabilities: []string{"model", "tool", "policies"}})
+		w.send(hello("h", 1, 1))
+		result := object(t, w.next()["result"], "the hello result")
+		capabilities, _ := result["capabilities"].([]any)
+		provides := object(t, result["provides"], "provides")
+		if slices.Contains(strings_(capabilities), reins.CapPolicies) || provides["policies"] != nil || provides["tools"] == nil {
+			t.Fatalf("a hello that did not offer policies: capabilities %v, provides %v", capabilities, provides)
+		}
+		w.send(policyQuery("run_1/3/policy", "review", 10000))
+		failure := errorOf(t, w.next())
+		if failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("a policy query to a worker that did not list its policies: %v", failure)
+		}
+	})
+	t.Run("offered", func(t *testing.T) {
+		w := serve(t, context.Background(), worker.Options{Policies: map[string]reins.Policy{"review": reviewPolicy()}})
+		w.send(offering("h"))
+		result := object(t, w.next()["result"], "the hello result")
+		capabilities, _ := result["capabilities"].([]any)
+		provides := object(t, result["provides"], "provides")
+		policies, _ := provides["policies"].([]any)
+		if !slices.Contains(strings_(capabilities), reins.CapPolicies) || len(policies) != 1 || object(t, policies[0], "policy")["name"] != "review" {
+			t.Fatalf("a hello that offered policies: capabilities %v, provides %v", capabilities, provides)
+		}
+		w.send(policyQuery("run_1/3/policy", "review", 10000))
+		reply := w.next()
+		value := object(t, reply["value"], "the decision")
+		if reply["id"] != "run_1/3/policy" || value["decision"] != "defer" || value["reason"] != "run_1 fs.write" || value["deadline_ms"] != json.Number("5000") {
+			t.Fatalf("the policy query: %v", reply)
+		}
+		w.send(policyQuery("run_1/4/policy", "other", 10000))
+		if failure := errorOf(t, w.next()); failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("a query of a policy the worker does not serve: %v", failure)
+		}
+		// A later hello that does not offer the capability withdraws the policies.
+		w.send(hello("h2", 1, 1))
+		result = object(t, w.next()["result"], "the second hello result")
+		if object(t, result["provides"], "provides")["policies"] != nil {
+			t.Fatalf("a second hello without policies: %v", result)
+		}
+		w.send(policyQuery("run_1/5/policy", "review", 10000))
+		if failure := errorOf(t, w.next()); failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("a policy query after a hello without policies: %v", failure)
+		}
+	})
+	t.Run("no policies", func(t *testing.T) {
+		w := serve(t, context.Background(), worker.Options{Tools: []reins.Tool{wordsTool()}})
+		w.send(offering("h"))
+		result := object(t, w.next()["result"], "the hello result")
+		capabilities, _ := result["capabilities"].([]any)
+		if slices.Contains(strings_(capabilities), reins.CapPolicies) || object(t, result["provides"], "provides")["policies"] != nil {
+			t.Fatalf("a worker without policies: %v", result)
+		}
+	})
+}
+
+// TestPolicyQueriesEndAtTheirDeadlineAndOnCancel: the context of a policy handler ends at the
+// query's deadline_ms, and a cancel ends it sooner (section 7.8, revision 1.4); nothing is
+// written for a cancelled query, and the worker goes on answering.
+func TestPolicyQueriesEndAtTheirDeadlineAndOnCancel(t *testing.T) {
+	type ending struct {
+		err      error
+		deadline time.Time
+	}
+	ended := make(chan ending, 2)
+	waits := reins.PolicyFunc(func(ctx context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
+		deadline, _ := ctx.Deadline()
+		<-ctx.Done()
+		ended <- ending{ctx.Err(), deadline}
+		return reins.PolicyDecision{Decision: reins.DecisionAllow}, nil
+	})
+	w := serve(t, context.Background(), worker.Options{Policies: map[string]reins.Policy{"waits": waits, "review": reviewPolicy()}})
+	message := hello("h", 1, 1)
+	message["capabilities"] = []any{"policies"}
+	w.send(message)
+	w.next()
+
+	sent := time.Now()
+	w.send(policyQuery("run_1/3/policy", "waits", 300))
+	select {
+	case got := <-ended:
+		if !errors.Is(got.err, context.DeadlineExceeded) || got.deadline.Sub(sent) > 2*time.Second || got.deadline.Sub(sent) < 0 {
+			t.Fatalf("the handler's context ended with %v at a deadline %v after the query", got.err, got.deadline.Sub(sent))
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the deadline did not end the handler's context")
+	}
+	// The handler's answer after the deadline still goes out; the runtime has stopped waiting
+	// and counts the query as deny.
+	if reply := w.next(); reply["id"] != "run_1/3/policy" {
+		t.Fatalf("the reply after the deadline: %v", reply)
+	}
+
+	w.send(policyQuery("run_1/4/policy", "waits", 600000))
+	w.send(map[string]any{"v": 1, "op": "cancel", "id": "run_1/4/policy"})
+	select {
+	case got := <-ended:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("the handler's context ended with %v", got.err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancel did not end the handler's context")
+	}
+	w.send(policyQuery("run_1/5/policy", "review", 10000))
+	if reply := w.next(); reply["id"] != "run_1/5/policy" {
+		t.Fatalf("the line after a cancelled query: %v", reply)
 	}
 }

@@ -4,17 +4,20 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use async_trait::async_trait;
 
 use reins_coding::context::DATA_NOTICE;
 use reins_coding::{CodingAgent, RepoContext};
 use reins_core::agent::Task;
 use reins_core::context::{ContextBuilder, ContextRequest};
-use reins_core::workspace::{MemoryWorkspace, Workspace};
-use reins_protocol::common::{EffectClass, RunStatus};
-use reins_protocol::ident::Id;
+use reins_core::workspace::{Diff, Listing, MemoryWorkspace, Workspace};
+use reins_protocol::common::{BaseHashes, EffectClass, EffectClasses, RunStatus, WorkspaceKind};
+use reins_protocol::ident::{Id, RevisionId, WorkspaceId};
 use reins_protocol::schema::Definition;
-use reins_protocol::Name;
+use reins_protocol::{ErrorObject, Name};
 use serde_json::{json, Map, Value};
 use support::*;
 
@@ -113,13 +116,15 @@ async fn the_map_is_bounded_and_says_so() {
         .await
         .unwrap();
     let system = assembled.args["system"].as_str().unwrap();
-    assert!(system.contains("<repository_map entries=\"10\" total=\"50\">"));
-    assert!(system
-        .contains("file_09.txt (1 bytes)\n[... 40 more paths not shown ...]\n</repository_map>"));
+    // The listing stops at max_entries, so the total is not known: the map says there is more.
+    assert!(system.contains("<repository_map entries=\"10\" truncated=\"true\">"));
+    assert!(
+        system.contains("file_09.txt (1 bytes)\n[... more paths not shown ...]\n</repository_map>")
+    );
     assert!(!system.contains("file_10.txt"));
     assert_eq!(
         assembled.items[0].reason.as_deref(),
-        Some("10 of 50 paths (max_entries)")
+        Some("the first 10 paths (max_entries)")
     );
 
     let assembled = RepoContext::new()
@@ -258,4 +263,195 @@ async fn the_builder_works_through_the_coding_agent() {
         .map(|item| item["source"].as_str().unwrap())
         .collect();
     assert_eq!(sources, ["map", "rule"]);
+}
+
+/// The patch the model makes first: calc.py grows by a line.
+const GROW: &str = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,3 @@\n def add(a, b):\n-    return a - b\n+    # The sum of the arguments.\n+    return a + b\n";
+
+/// Its second patch: a new file.
+const NOTES: &str = "--- /dev/null\n+++ b/notes.md\n@@ -0,0 +1 @@\n+add() returns the sum.\n";
+
+/// Revision 1.4: the section describes the workspace at its base revision, so the model's own
+/// edits (a file that grows, a new file) never change it, and every model call of the run sends
+/// the same system prompt. Before, the map showed the files as they were at each call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_system_prompt_is_stable_while_the_model_edits_files() {
+    let repo = repo(true);
+    std::fs::write(repo.original.join("AGENTS.md"), "Keep functions small.\n").unwrap();
+    let provider = scripted(
+        "coder",
+        &[
+            call("t1", "workspace.apply_patch", json!({"patch": GROW})),
+            call("t2", "workspace.apply_patch", json!({"patch": NOTES})),
+            call("t3", "workspace.read", json!({"path": "calc.py"})),
+            out("add() returns the sum now.", &[], "end"),
+        ],
+    );
+    let agent = CodingAgent::builder(provider.clone(), &repo.state)
+        .context(Arc::new(RepoContext::new()))
+        .max_steps(20)
+        .build()
+        .await
+        .unwrap();
+    let run = agent
+        .start(Task::new("Fix add()."), &repo.original)
+        .await
+        .unwrap();
+    let result = run.result().await.unwrap();
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let requests = requests(&provider);
+    assert!(requests.len() >= 4, "{}", requests.len());
+    // The edits happened: the model read its own change back.
+    assert!(
+        last_text(&requests[3]).contains("# The sum of the arguments."),
+        "{}",
+        last_text(&requests[3])
+    );
+    let first = requests[0]["system"].as_str().unwrap();
+    assert!(first.contains("calc.py (32 bytes)\n"), "{first}");
+    assert!(!first.contains("notes.md"), "{first}");
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(
+            request["system"].as_str().unwrap(),
+            first,
+            "the system prompt of model call {}",
+            index + 1
+        );
+    }
+    // And so are the provenance items of every call.
+    let page = agent
+        .agent()
+        .engine()
+        .events(run.id(), 0, Some(1000), None)
+        .await
+        .unwrap();
+    let items: Vec<Value> = page
+        .events
+        .iter()
+        .map(|event| serde_json::to_value(event).unwrap())
+        .filter(|event| event["type"] == "context.assembled")
+        .map(|event| event["items"].clone())
+        .collect();
+    assert_eq!(items.len(), requests.len());
+    assert!(items.iter().all(|call| *call == items[0]), "{items:#?}");
+}
+
+/// A workspace that counts the reads that open a file (`read`, `read_limited`) apart from the
+/// listings and the reads at a revision, which it passes on.
+struct Counting {
+    inner: Arc<dyn Workspace>,
+    opened: AtomicUsize,
+    listings: AtomicUsize,
+    reads_at: AtomicUsize,
+}
+
+#[async_trait]
+impl Workspace for Counting {
+    fn id(&self) -> &WorkspaceId {
+        self.inner.id()
+    }
+    fn kind(&self) -> WorkspaceKind {
+        self.inner.kind()
+    }
+    fn grants(&self) -> EffectClasses {
+        self.inner.grants()
+    }
+    fn base_revision(&self) -> RevisionId {
+        self.inner.base_revision()
+    }
+    async fn revision(&self) -> Result<RevisionId, ErrorObject> {
+        self.inner.revision().await
+    }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, ErrorObject> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.inner.read(path).await
+    }
+    async fn read_limited(
+        &self,
+        path: &str,
+        limit: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_limited(path, limit).await
+    }
+    async fn list(&self) -> Result<Vec<String>, ErrorObject> {
+        self.inner.list().await
+    }
+    async fn list_entries(
+        &self,
+        at: Option<&RevisionId>,
+        prefix: &str,
+        limit: usize,
+    ) -> Result<Listing, ErrorObject> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_entries(at, prefix, limit).await
+    }
+    async fn read_at(
+        &self,
+        revision: &RevisionId,
+        path: &str,
+        limit: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, ErrorObject> {
+        self.reads_at.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_at(revision, path, limit).await
+    }
+    async fn write(&self, path: &str, content: Option<Vec<u8>>) -> Result<RevisionId, ErrorObject> {
+        self.inner.write(path, content).await
+    }
+    async fn apply_diff(
+        &self,
+        diff: &str,
+        expected: &BaseHashes,
+    ) -> Result<RevisionId, ErrorObject> {
+        self.inner.apply_diff(diff, expected).await
+    }
+    async fn revert(&self, diff: &str, expected: &BaseHashes) -> Result<RevisionId, ErrorObject> {
+        self.inner.revert(diff, expected).await
+    }
+    async fn diff(&self, from: &RevisionId) -> Result<Diff, ErrorObject> {
+        self.inner.diff(from).await
+    }
+    async fn fork(&self, id: WorkspaceId) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        self.inner.fork(id).await
+    }
+}
+
+/// Revision 1.4: the map comes from one listing with metadata; no file is opened for it (before,
+/// every listed path was read for its size). The rules files are read at the base revision.
+#[tokio::test]
+async fn the_map_does_not_open_files() {
+    let names: Vec<String> = (0..300)
+        .map(|index| format!("src/m{index:03}.py"))
+        .collect();
+    let mut files: Vec<(&str, &str)> = names
+        .iter()
+        .map(|name| (name.as_str(), "x = 1\n"))
+        .collect();
+    files.extend(FILES);
+    let counting = Arc::new(Counting {
+        inner: workspace(&files),
+        opened: AtomicUsize::new(0),
+        listings: AtomicUsize::new(0),
+        reads_at: AtomicUsize::new(0),
+    });
+    let assembled = RepoContext::new()
+        .assemble(request(chat(), Some(counting.clone()), None, None))
+        .await
+        .unwrap();
+    let system = assembled.args["system"].as_str().unwrap();
+    assert!(
+        system.contains("<repository_map entries=\"304\" total=\"304\">"),
+        "{system}"
+    );
+    assert!(system.contains("src/m299.py (6 bytes)\n"));
+    assert!(system.contains("<project_rules path=\"AGENTS.md\">"));
+    assert_eq!(
+        counting.opened.load(Ordering::SeqCst),
+        0,
+        "no file was opened"
+    );
+    // One listing for the map, one per rules file to learn what it is.
+    assert_eq!(counting.listings.load(Ordering::SeqCst), 1 + 3);
+    // The two rules files that exist, read at the base revision.
+    assert_eq!(counting.reads_at.load(Ordering::SeqCst), 2);
 }

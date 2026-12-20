@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::controller::DecideCall;
+use crate::workspace::RevisionSource;
 
 /// The default decide deadline (section 10.8).
 pub const DEFAULT_DECIDE_MS: u64 = 30_000;
@@ -82,6 +83,11 @@ pub struct RunRecord {
     /// The result, once the run has ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<FinalResult>,
+    /// When the run reached its final status, in milliseconds since the Unix epoch, by the
+    /// engine's clock. Retention counts from it (section 10.3, revision 1.4). Absent in records
+    /// of runs that ended before revision 1.4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
 }
 
 /// What a run is doing at its current revision.
@@ -175,6 +181,28 @@ pub struct WorkspaceRecord {
     pub parent: Option<WorkspaceId>,
     /// The revision it started from. Diffs of a result lead from here.
     pub base_revision: RevisionId,
+    /// The revision of another run it was opened from; it is opened from it again on recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RevisionSource>,
+    /// True once a tool discarded it (section 10.10, revision 1.4): recovery does not reopen
+    /// it, and an action that names it fails with `not_found`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discarded: bool,
+}
+
+impl WorkspaceRecord {
+    /// The record of the workspace `id` that started from `base_revision`: no specification
+    /// of its own, no parent, no source, not discarded.
+    pub fn new(id: WorkspaceId, base_revision: RevisionId) -> Self {
+        Self {
+            id,
+            spec: None,
+            parent: None,
+            base_revision,
+            source: None,
+            discarded: false,
+        }
+    }
 }
 
 /// A denied tool action (section 10.4, rule 1).
@@ -321,6 +349,12 @@ impl RunRecord {
     /// The record of a workspace.
     pub fn workspace_record(&self, id: &WorkspaceId) -> Option<&WorkspaceRecord> {
         self.workspaces.iter().find(|workspace| &workspace.id == id)
+    }
+
+    /// Whether the workspace `id` was discarded.
+    pub fn discarded(&self, id: &WorkspaceId) -> bool {
+        self.workspace_record(id)
+            .is_some_and(|workspace| workspace.discarded)
     }
 
     /// Whether the identical tool action was denied earlier.

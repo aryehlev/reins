@@ -19,7 +19,7 @@ use reins_protocol::common::{EffectClass, IsolationLevel, RunStatus, ToolSpec, W
 use reins_protocol::config::RunConfig;
 use reins_protocol::events::AnyEvent;
 use reins_protocol::host::{ResultResult, StartParams, Task};
-use reins_protocol::ident::RunId;
+use reins_protocol::ident::{RevisionId, RunId};
 use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
 
@@ -27,6 +27,15 @@ pub const TASK: &str = "Return an empty string if the input is empty.";
 pub const SHOUT: &str = "def shout(text):\n    return text.upper() + \"!\"\n";
 pub const FIRST_PATCH: &str = "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if text is None:\n+        return \"\"\n     return text.upper() + \"!\"\n";
 pub const SECOND_PATCH: &str = "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout(text):\n+    if not text:\n+        return \"\"\n     return text.upper() + \"!\"\n";
+/// shout.py after [`SECOND_PATCH`].
+pub const SECOND_PATCHED: &str =
+    "def shout(text):\n    if not text:\n        return \"\"\n    return text.upper() + \"!\"\n";
+
+/// The revision of a workspace that holds only shout.py with `content` (section 10.10: equal
+/// content, equal revision).
+pub fn shout_revision(content: &str) -> RevisionId {
+    reins_core::testing::revision_of_files(&[("shout.py", content)])
+}
 
 pub fn run_id(text: &str) -> RunId {
     RunId::new(text).unwrap()

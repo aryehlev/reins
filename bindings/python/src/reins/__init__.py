@@ -48,6 +48,7 @@ from .config import (
     served_model,
     served_policy,
     static_policy,
+    worker_policy,
 )
 from .errors import CODES, Code, ConnectionClosed, Error, TransportError, code_of
 from .events import EVENT_TYPES, Event, EventsPage, UnknownEvent
@@ -106,6 +107,7 @@ from .types import (
     BASE_CAPABILITIES,
     DEFER,
     DENY,
+    HOST_CAPABILITIES,
     ArtifactChunk,
     ArtifactRef,
     BoundEvidence,
@@ -140,8 +142,9 @@ from .types import (
     local,
     value,
 )
+from .vdiff import VerifiedDiff, VerifiedFile, parse_verified_diff
 
-from . import coding, tools, worker  # noqa: E402  (after the names they use)
+from . import coding, tools, vdiff, worker  # noqa: E402  (after the names they use)
 
 __version__ = aio.VERSION
 

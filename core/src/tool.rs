@@ -11,7 +11,7 @@
 //! binding. A tool that is not idempotent can implement [`Tool::reconcile`] so that the engine
 //! can tell, after a crash between the started mark and the result, whether the effect happened.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -27,10 +27,12 @@ use tokio::sync::Notify;
 use crate::call::{CancelToken, ProgressSink};
 use crate::error::errors;
 use crate::time::BoxFuture;
-use crate::workspace::Workspace;
+use crate::workspace::{Workspace, WorkspaceProvider};
 
-/// One invocation of a tool.
+/// One invocation of a tool. The engine creates it; tests create one with
+/// [`ToolCall::for_test`] and set the members they need.
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct ToolCall {
     /// The call ID of this attempt.
     pub call: CallId,
@@ -60,6 +62,9 @@ pub struct ToolCall {
     /// Creates further workspaces of the run (section 10.10). Only tools linked into the engine
     /// can create workspaces.
     pub forks: Option<Forks>,
+    /// Discards workspaces of the run (section 10.10, revision 1.4). Only tools linked into the
+    /// engine can discard workspaces.
+    pub discards: Option<Discards>,
 }
 
 impl fmt::Debug for ToolCall {
@@ -78,6 +83,25 @@ impl fmt::Debug for ToolCall {
 }
 
 impl ToolCall {
+    /// A call of `tool` with `args`, for tests: call `call_1`, effect `run_1/1`, run `run_1`,
+    /// a deadline of 60 000 ms, and no handle, workspace, base hashes, forks or discards. Set
+    /// the members a test needs on the result.
+    pub fn for_test(tool: Name, args: Map<String, Value>) -> Self {
+        Self {
+            call: crate::ids::id("call_1"),
+            effect: crate::ids::id("run_1/1"),
+            run: crate::ids::id("run_1"),
+            tool,
+            args,
+            deadline_ms: 60_000,
+            handle: None,
+            workspace: None,
+            base_hashes: None,
+            forks: None,
+            discards: None,
+        }
+    }
+
     /// Whether the call's grants include `effect`.
     pub fn granted(&self, effect: EffectClass) -> bool {
         self.handle
@@ -246,6 +270,109 @@ impl Forks {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// Discards workspaces of a run on behalf of a tool (section 10.10, revision 1.4). The engine
+/// marks them in the run's record together with the result of the call; from then on an action
+/// that names one fails with `not_found`, and a recovery does not reopen it.
+///
+/// Only a workspace the run had when the call started can be discarded, and never the run's
+/// default workspace.
+#[derive(Clone)]
+pub struct Discards {
+    run: RunId,
+    default: Option<WorkspaceId>,
+    known: Arc<BTreeSet<WorkspaceId>>,
+    provider: Arc<dyn WorkspaceProvider>,
+    discarded: Arc<Mutex<Vec<WorkspaceId>>>,
+}
+
+impl fmt::Debug for Discards {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Discards")
+            .field("run", &self.run)
+            .field("default", &self.default)
+            .field("known", &self.known)
+            .field("discarded", &self.discarded())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Discards {
+    /// A registry for the run `run`, whose default workspace is `default` and whose workspaces
+    /// are `known`; `provider` discards them.
+    pub fn new(
+        run: RunId,
+        default: Option<WorkspaceId>,
+        known: impl IntoIterator<Item = WorkspaceId>,
+        provider: Arc<dyn WorkspaceProvider>,
+    ) -> Self {
+        Self {
+            run,
+            default,
+            known: Arc::new(known.into_iter().collect()),
+            provider,
+            discarded: Arc::default(),
+        }
+    }
+
+    /// The run's default workspace, which cannot be discarded.
+    pub fn default_workspace(&self) -> Option<&WorkspaceId> {
+        self.default.as_ref()
+    }
+
+    /// Discard the workspace `id` through the run's workspace provider, and register it. Fails
+    /// with `validation_failed` (stage `input`, reason `default_workspace`) for the default
+    /// workspace and with `not_found` (`data.workspace`) for a workspace the run does not have;
+    /// the provider's error otherwise. Discarding a workspace again succeeds.
+    pub async fn discard(&self, id: &WorkspaceId) -> Result<(), ErrorObject> {
+        self.check(id)?;
+        self.provider.discard(&self.run, id).await?;
+        self.push(id);
+        Ok(())
+    }
+
+    /// Register a workspace the tool discarded by other means, with the checks of
+    /// [`discard`](Self::discard).
+    pub fn register(&self, id: &WorkspaceId) -> Result<(), ErrorObject> {
+        self.check(id)?;
+        self.push(id);
+        Ok(())
+    }
+
+    /// The workspaces discarded so far, in order.
+    pub fn discarded(&self) -> Vec<WorkspaceId> {
+        self.discarded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn check(&self, id: &WorkspaceId) -> Result<(), ErrorObject> {
+        if self.default.as_ref() == Some(id) {
+            return Err(ErrorObject::new(
+                ErrorCode::ValidationFailed,
+                format!("{id} is the run's default workspace, which cannot be discarded"),
+            )
+            .with_data("stage", "input")
+            .with_data("reason", "default_workspace"));
+        }
+        if !self.known.contains(id) {
+            return Err(errors::not_found("workspace", "workspace", id.as_str()));
+        }
+        Ok(())
+    }
+
+    fn push(&self, id: &WorkspaceId) {
+        let mut discarded = self
+            .discarded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !discarded.contains(id) {
+            discarded.push(id.clone());
+        }
     }
 }
 
@@ -613,18 +740,11 @@ mod tests {
     use super::*;
 
     fn call(effect: &str, args: Value) -> ToolCall {
-        ToolCall {
-            call: "call_1".parse().unwrap(),
-            effect: effect.parse().unwrap(),
-            run: "r".parse().unwrap(),
-            tool: "t".parse().unwrap(),
-            args: args.as_object().cloned().unwrap(),
-            deadline_ms: 1000,
-            handle: None,
-            workspace: None,
-            base_hashes: None,
-            forks: None,
-        }
+        let mut call = ToolCall::for_test("t".parse().unwrap(), args.as_object().cloned().unwrap());
+        call.effect = effect.parse().unwrap();
+        call.run = "r".parse().unwrap();
+        call.deadline_ms = 1000;
+        call
     }
 
     #[tokio::test]

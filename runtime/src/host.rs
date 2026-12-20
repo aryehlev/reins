@@ -367,6 +367,16 @@ impl Connection {
         }
     }
 
+    /// The origin of this connection's operations: the host capabilities its `hello`
+    /// negotiated.
+    fn origin(&self) -> Origin {
+        let served = self.host.served.get();
+        Origin::Pipe {
+            remote_workers: served.is_some_and(|served| served.remote_workers),
+            worker_policies: served.is_some_and(|served| served.worker_policies),
+        }
+    }
+
     fn hello(self: &Arc<Self>, params: HostHelloParams) -> Result<Value, ErrorObject> {
         if self.host.served.get().is_some() {
             return Err(ErrorObject::new(
@@ -381,9 +391,12 @@ impl Connection {
         if self.remote_workers {
             offered.push(HostCapability::RemoteWorkers.name());
         }
+        offered.push(HostCapability::WorkerPolicies.name());
         let mut served = HostServed {
             capabilities: CapabilitySet::negotiate(&params.capabilities, &ours.to_names()),
             remote_workers: HostCapability::RemoteWorkers
+                .negotiated(&params.capabilities, &offered),
+            worker_policies: HostCapability::WorkerPolicies
                 .negotiated(&params.capabilities, &offered),
             ..HostServed::default()
         };
@@ -428,27 +441,9 @@ impl Connection {
             params.host.name, params.host.version
         ));
         if self.recover {
-            let connection = self.clone();
             // The pipe host asks for these recoveries: they are its operations (crate::ops).
-            let origin = Origin::Pipe {
-                remote_workers: self
-                    .host
-                    .served
-                    .get()
-                    .is_some_and(|served| served.remote_workers),
-            };
-            self.spawn(async move {
-                match with_origin(origin, connection.engine.recover_all()).await {
-                    Ok(runs) => connection.log.say(format_args!(
-                        "recovered {} run(s) from the store",
-                        runs.len()
-                    )),
-                    Err(error) => connection.log.say(format_args!(
-                        "recovering the runs of the store failed: {}",
-                        error.object().message
-                    )),
-                }
-            });
+            // The retries of runs another process held end with the connection.
+            self.spawn(with_origin(self.origin(), self.ops.recover(self.log)));
         }
         let result = HostHelloResult {
             protocol,
@@ -478,14 +473,7 @@ impl Connection {
                 unreachable!("hello and subscribe are handled before")
             }
         };
-        let origin = Origin::Pipe {
-            remote_workers: self
-                .host
-                .served
-                .get()
-                .is_some_and(|served| served.remote_workers),
-        };
-        self.ops.perform(op, origin).await
+        self.ops.perform(op, self.origin()).await
     }
 
     async fn subscribe(&self, id: MessageId, params: SubscribeParams) {

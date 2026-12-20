@@ -48,7 +48,7 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "CapabilityName": {
-      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, deadline (revision 1.4), the host capability remote_workers, and the worker capability durable_leases (revision 1.4). Receivers MUST ignore names they do not know.",
+      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, deadline (revision 1.4), the host capability remote_workers, the host capability worker_policies (revision 1.4), the worker capability durable_leases (revision 1.4) and the worker capability policies (revision 1.4). Receivers MUST ignore names they do not know.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },

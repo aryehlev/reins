@@ -49,8 +49,10 @@ harness.Deliver: applies the verified    (verify.require ["parity"])
 - **The host** composes the agent with `reins.New`. It serves the controller `port.package`
   (`reins.Hosted` plus `Serve`) and the editor model (`reins.ServedModel`) on its connection to the
   runtime. Both are answered in the host process. It decides approval requests in code
-  (`ApproveCrateEdits`). It reads the verified diff of a completed run, checks its digest and
-  revisions, and applies it to a copy of the project (`Deliver`). The project directory itself is
+  (`ApproveCrateEdits`). It reads the verified diff of a completed run and applies it to a copy of
+  the project with the binding's verified-diff applier (`Run.VerifiedDiff`, then
+  `VerifiedDiff.ApplyTo`, protocol section 5.6), which checks the digest, the revisions, every
+  path, every base and every result before it writes (`Deliver`). The project directory itself is
   never written.
 - **The runtime** (`reins-runtime`, started by the binding) runs the engine. Static policy allows
   reads and the parity worker's tools. It defers `workspace.apply_patch` when every path is under
@@ -147,7 +149,7 @@ The runtime is `REINS_RUNTIME` when set; otherwise the tests build it with
 | `TestAParityWorkerThatCrashes` | The worker killed in every capture (the runtime gives up after its restarts; `blocked`, `baseline_failed`) and once in a parity check (restarted, the call sent again, the run completes with each patch once). |
 | `TestACorpusWithLargeOutputs`, `TestParityWorkerOnTrickyCorpora`, `TestParityReportsStayBounded`, `TestParityWorkerBuildsDieWithTheWorker` | A corpus whose Go output exceeds a script's default journal; corpora with non-UTF-8 names, links, pipes, oversized and odd files; reports bounded for runaway output and large inputs; builds that die with a killed worker. |
 | `TestTheReadmeCommands`, `TestBadArguments` | The two commands of "Running it" as written, in a directory that does not exist yet (stop at the approval, then resume and deliver); contradictory flags and an existing `-out` refused before anything starts. |
-| `TestWholeFilePatch*`, `TestApply*`, `TestProposal*`, `TestDescribeMismatch` | The patch the controller writes, the host's verified-diff applier (stale bases, deletions, modes, refused paths and links) and the checks on the editor's output. |
+| `TestWholeFilePatch*`, `TestApply*`, `TestProposal*`, `TestDescribeMismatch` | The patch the controller writes, the binding's verified-diff applier on the diffs this example produces (stale bases with their paths, deletions, modes, refused paths and links, each with its reason) and the checks on the editor's output. The applier itself plays every case of `protocol/fixtures/vdiff` in the Go binding's tests. |
 
 ### The exit test
 

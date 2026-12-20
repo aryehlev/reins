@@ -341,6 +341,10 @@ class Handlers:
     tools: dict[str, Any] = field(default_factory=dict)
     models: dict[str, Any] = field(default_factory=dict)
     policies: dict[str, Any] = field(default_factory=dict)
+    #: Whether a worker (on a pipe or leased over HTTP) listed its policies: it serves them only once the
+    #: runtime negotiated the worker capability ``policies`` (sections 7.2 and 11.6, revision 1.4). A host
+    #: serves its policies whenever it has some.
+    policies_listed: bool = False
 
     @classmethod
     def build(
@@ -370,7 +374,8 @@ class Handlers:
             handlers.policies[name] = policy
         return handlers
 
-    def provides(self) -> dict[str, Any]:
+    def provides(self, policies: bool = True) -> dict[str, Any]:
+        """What is served, each list only when it is not empty; the policies only with ``policies``."""
         out: dict[str, Any] = {}
         if self.controllers:
             out["controllers"] = described(self.controllers)
@@ -378,7 +383,7 @@ class Handlers:
             out["tools"] = [served_tool.spec.to_json() for served_tool in self.tools.values()]
         if self.models:
             out["models"] = described(self.models)
-        if self.policies:
+        if self.policies and policies:
             out["policies"] = described(self.policies)
         return out
 
@@ -761,9 +766,10 @@ class Connection:
                 return {"v": PROTOCOL_VERSION, "id": msg_id, "value": _encode_value(output, Code.MODEL_FAILED, "the output of the model")}
 
             self._serve(msg_id, deadline, Code.MODEL_FAILED, f"the model {name}", run_model)
-        elif kind == "policy" and self.role == "host":
+        elif kind == "policy":
             policy = self.handlers.policies.get(name)
-            if policy is None:
+            if policy is None or (self.role == "worker" and not self.handlers.policies_listed):
+                # A worker that did not list its policies does not provide them (section 13).
                 unsupported()
                 return
             try:

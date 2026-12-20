@@ -4,8 +4,14 @@
 //! engine relies on: creation, compare-and-swap on the version, the contiguous event log and its
 //! paging, effect records with at most one result, content-addressed artifacts, the ownership
 //! lease (including `force` and expiry), `head`, `runs` and `active_runs`, atomicity of every
-//! rejected commit, exact round trips of JSON values, two handles on the same data, and races
-//! between concurrent writers.
+//! rejected commit, exact round trips of JSON values, two handles on the same data, races
+//! between concurrent writers, and retention (revision 1.4): `final_runs`, `delete_run` and
+//! `reclaim`.
+//!
+//! A store that does not delete runs (it keeps the default [`Store::delete_run`], which refuses
+//! with [`StoreError::Rejected`]) passes the deletion checks when it refuses every deletion and
+//! changes nothing; a store that deletes a missing run without an error is checked for the whole
+//! behaviour.
 //!
 //! A store implementation runs it from one of its tests with a factory that returns a fresh,
 //! empty store for every check:
@@ -96,6 +102,11 @@ pub const CHECKS: &[&str] = &[
     "values_round_trip",
     "handles_share_data",
     "concurrent_writers",
+    "final_runs_pages_by_end_time",
+    "delete_run_removes_everything_of_a_final_run",
+    "delete_run_refuses_a_running_run",
+    "delete_run_is_idempotent",
+    "reclaim_keeps_every_run",
 ];
 
 /// Run every check, each on a store from `factory`, and return the failures (empty when the
@@ -164,6 +175,13 @@ async fn dispatch(check: &'static str, subject: Subject) -> Result<(), String> {
         "values_round_trip" => values_round_trip(subject).await,
         "handles_share_data" => handles_share_data(subject).await,
         "concurrent_writers" => concurrent_writers(subject).await,
+        "final_runs_pages_by_end_time" => final_runs_pages_by_end_time(subject).await,
+        "delete_run_removes_everything_of_a_final_run" => {
+            delete_run_removes_everything_of_a_final_run(subject).await
+        }
+        "delete_run_refuses_a_running_run" => delete_run_refuses_a_running_run(subject).await,
+        "delete_run_is_idempotent" => delete_run_is_idempotent(subject).await,
+        "reclaim_keeps_every_run" => reclaim_keeps_every_run(subject).await,
         other => Err(format!("no check is named {other}")),
     }
 }
@@ -1522,6 +1540,416 @@ async fn concurrent_writers(subject: Subject) -> Outcome {
         &(stored.version, stored.seq),
         &(2 + WRITERS * APPENDS, 2 + WRITERS * APPENDS),
         "version and seq after the appends",
+    )?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------- retention
+
+/// A final record that ended at `ended_ms` (`None`: before revision 1.4 recorded it).
+fn ended(status: &str, ended_ms: Option<u64>) -> Value {
+    let mut record = record(status, 1);
+    if let Some(ended_ms) = ended_ms {
+        record["ended_ms"] = json!(ended_ms);
+    }
+    record
+}
+
+fn names(runs: &[RunId]) -> Vec<String> {
+    runs.iter().map(|run| run.as_str().to_owned()).collect()
+}
+
+fn texts(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    same(
+        &ok(store.final_runs(u64::MAX, None, 10).await, "final_runs")?,
+        &Vec::new(),
+        "final runs of an empty store",
+    )?;
+    let runs = [
+        ("run_a", ended("completed", Some(100))),
+        ("run_b", ended("failed", Some(300))),
+        ("run_c", record("running", 0)),
+        ("run_d", ended("cancelled", Some(200))),
+        ("run_e", ended("completed", None)),
+        ("run_f", ended("completed", Some(500))),
+        // A record that is not final is never listed, whatever it holds.
+        ("run_g", {
+            let mut record = record("running", 0);
+            record["ended_ms"] = json!(1);
+            record
+        }),
+    ];
+    // Created in an order other than the run IDs': the listing is in run ID order.
+    for (name, record) in runs.iter().rev() {
+        ok(
+            store.create(commit(&run_id(name), 0, record.clone())).await,
+            "create",
+        )?;
+    }
+    let listed = |before: u64, after: Option<&'static str>, limit: usize| {
+        let after = after.map(run_id);
+        async move {
+            ok(
+                store.final_runs(before, after.as_ref(), limit).await,
+                "final_runs",
+            )
+            .map(|runs| names(&runs))
+        }
+    };
+    same(
+        &listed(400, None, 10).await?,
+        &texts(&["run_a", "run_b", "run_d"]),
+        "final runs that ended before 400, in run ID order",
+    )?;
+    same(
+        &listed(300, None, 10).await?,
+        &texts(&["run_a", "run_d"]),
+        "ended_ms must be strictly before the bound",
+    )?;
+    same(
+        &listed(400, None, 2).await?,
+        &texts(&["run_a", "run_b"]),
+        "the first page of two",
+    )?;
+    same(
+        &listed(400, Some("run_b"), 2).await?,
+        &texts(&["run_d"]),
+        "the page after run_b",
+    )?;
+    same(
+        &listed(400, Some("run_d"), 2).await?,
+        &Vec::new(),
+        "the page after the last",
+    )?;
+    same(&listed(400, None, 0).await?, &Vec::new(), "a limit of 0")?;
+    same(
+        &listed(0, None, 10).await?,
+        &Vec::new(),
+        "nothing ended before 0",
+    )?;
+    same(
+        &listed(u64::MAX, None, 10).await?,
+        &texts(&["run_a", "run_b", "run_d", "run_f"]),
+        "every final run with an end time",
+    )?;
+    // A run that becomes final is listed from then on.
+    ok(
+        store
+            .commit(commit(&run_id("run_c"), 1, ended("failed", Some(50))))
+            .await,
+        "commit",
+    )?;
+    same(
+        &listed(400, None, 10).await?,
+        &texts(&["run_a", "run_b", "run_c", "run_d"]),
+        "after run_c ended",
+    )?;
+    same(
+        &names(&ok(
+            subject.other.final_runs(400, None, 10).await,
+            "final_runs",
+        )?),
+        &texts(&["run_a", "run_b", "run_c", "run_d"]),
+        "final runs through the other handle",
+    )?;
+    Ok(())
+}
+
+/// Whether the store deletes runs: deleting a run that does not exist succeeds exactly then.
+async fn deletes(store: &dyn Store) -> Result<bool, String> {
+    match store.delete_run(&run_id("run_never_created")).await {
+        Ok(()) => Ok(true),
+        Err(StoreError::Rejected(_)) => Ok(false),
+        Err(error) => Err(format!(
+            "delete_run of a missing run: unexpected outcome {error:?}"
+        )),
+    }
+}
+
+/// A run with events, an effect record and two artifacts, final when `status` is.
+async fn populated(store: &dyn Store, run: &RunId, status: &str) -> Result<(), String> {
+    let mut first = commit(run, 0, record("running", 0));
+    first.events = events(run, 1..=3);
+    first.effects = vec![effect(run, 1)];
+    first.artifacts = vec![ArtifactRecord::json(&json!({"run": run.as_str()}))];
+    ok(store.create(first).await, "create")?;
+    ok(
+        store
+            .put_artifact(
+                run,
+                ArtifactRecord::new(ArtifactKind::Text, Some("text/plain"), b"note".to_vec()),
+            )
+            .await,
+        "put_artifact",
+    )?;
+    let mut last = commit(run, 1, ended(status, Some(10)));
+    last.events = events(run, 4..=4);
+    ok(store.commit(last).await, "commit")?;
+    Ok(())
+}
+
+async fn everything(store: &dyn Store, run: &RunId) -> Result<Snapshot, String> {
+    let effect = effect(run, 1).effect;
+    let json = ArtifactRecord::json(&json!({"run": run.as_str()}));
+    let text = ArtifactRecord::new(ArtifactKind::Text, Some("text/plain"), b"note".to_vec());
+    snapshot(
+        store,
+        run,
+        &[effect],
+        &[
+            json.descriptor.reference.as_str(),
+            text.descriptor.reference.as_str(),
+        ],
+    )
+    .await
+}
+
+async fn delete_run_removes_everything_of_a_final_run(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    let gone = run_id("run_deleted");
+    let kept = run_id("run_kept");
+    populated(store, &gone, "completed").await?;
+    populated(store, &kept, "completed").await?;
+    let kept_before = everything(store, &kept).await?;
+    if !deletes(store).await? {
+        let before = everything(store, &gone).await?;
+        fails(
+            store.delete_run(&gone).await,
+            is_rejected,
+            "delete_run of a store that does not delete runs",
+        )?;
+        same(
+            &everything(store, &gone).await?,
+            &before,
+            "a refused deletion changes nothing",
+        )?;
+        return Ok(());
+    }
+    ok(store.delete_run(&gone).await, "delete_run of a final run")?;
+    for handle in [store, subject.other.as_ref()] {
+        same(
+            &ok(handle.load(&gone).await, "load")?,
+            &None,
+            "load of a deleted run",
+        )?;
+        same(
+            &ok(handle.head(&gone).await, "head")?,
+            &None,
+            "head of a deleted run",
+        )?;
+        fails(
+            handle.events(&gone, 0, 10).await,
+            is_not_found,
+            "events of a deleted run",
+        )?;
+        fails(
+            handle.effect(&gone, &effect(&gone, 1).effect).await,
+            is_not_found,
+            "an effect record of a deleted run",
+        )?;
+        fails(
+            handle
+                .artifact(
+                    &gone,
+                    ArtifactRecord::json(&json!({"run": gone.as_str()}))
+                        .descriptor
+                        .reference
+                        .as_str(),
+                )
+                .await,
+            is_not_found,
+            "an artifact of a deleted run",
+        )?;
+        same(
+            &names(&ok(handle.runs().await, "runs")?),
+            &texts(&["run_kept"]),
+            "runs after the deletion",
+        )?;
+        same(
+            &names(&ok(
+                handle.final_runs(u64::MAX, None, 10).await,
+                "final_runs",
+            )?),
+            &texts(&["run_kept"]),
+            "final runs after the deletion",
+        )?;
+    }
+    same(
+        &everything(store, &kept).await?,
+        &kept_before,
+        "another run is untouched",
+    )?;
+    // Nothing of the deleted run is left behind: the ID starts afresh.
+    let mut again = commit(&gone, 0, record("running", 0));
+    again.events = events(&gone, 1..=1);
+    same(
+        &ok(store.create(again).await, "create of a deleted run's ID")?,
+        &1,
+        "the version of a run created again",
+    )?;
+    same(
+        &all_events(store, &gone).await?,
+        &events(&gone, 1..=1),
+        "the events of a run created again",
+    )?;
+    same(
+        &ok(
+            store.effect(&gone, &effect(&gone, 1).effect).await,
+            "effect",
+        )?,
+        &None,
+        "the effect records of a run created again",
+    )?;
+    Ok(())
+}
+
+async fn delete_run_refuses_a_running_run(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    let supported = deletes(store).await?;
+    let run = run_id("run_running");
+    let mut first = commit(&run, 0, record("running", 0));
+    first.events = events(&run, 1..=2);
+    first.effects = vec![effect(&run, 1)];
+    first.artifacts = vec![ArtifactRecord::json(&json!({"run": run.as_str()}))];
+    first.lease = LeaseChange::Hold { until_ms: 1_000 };
+    ok(store.create(first).await, "create")?;
+    let before = everything(store, &run).await?;
+    for status in ["running", "awaiting_approval", "awaiting_input"] {
+        let version = loaded(store, &run).await?.version;
+        ok(
+            store
+                .commit(commit(&run, version, record(status, version)))
+                .await,
+            "commit",
+        )?;
+        let before = everything(store, &run).await?;
+        fails(
+            store.delete_run(&run).await,
+            is_rejected,
+            &format!("delete_run of a run that is {status}"),
+        )?;
+        same(
+            &everything(store, &run).await?,
+            &before,
+            "a refused deletion changes nothing",
+        )?;
+    }
+    // A record without a status is not final either.
+    let bare = run_id("run_bare");
+    ok(
+        store.create(commit(&bare, 0, json!({"state": {}}))).await,
+        "create",
+    )?;
+    fails(
+        store.delete_run(&bare).await,
+        is_rejected,
+        "delete_run of a run without a status",
+    )?;
+    same(
+        &ok(store.load(&bare).await, "load")?.map(|stored| stored.version),
+        &Some(1),
+        "the run without a status is kept",
+    )?;
+    if supported {
+        // Once final, it can be deleted.
+        let version = loaded(store, &run).await?.version;
+        ok(
+            store
+                .commit(commit(&run, version, ended("cancelled", Some(5))))
+                .await,
+            "commit",
+        )?;
+        ok(store.delete_run(&run).await, "delete_run once final")?;
+        same(
+            &ok(store.load(&run).await, "load")?,
+            &None,
+            "the run is gone",
+        )?;
+    } else {
+        ensure!(
+            everything(store, &run).await?.stored.is_some() && before.stored.is_some(),
+            "the run is kept"
+        );
+    }
+    Ok(())
+}
+
+async fn delete_run_is_idempotent(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    let supported = deletes(store).await?;
+    let run = run_id("run_twice");
+    populated(store, &run, "failed").await?;
+    if !supported {
+        let before = everything(store, &run).await?;
+        for attempt in ["first", "second"] {
+            fails(
+                store.delete_run(&run).await,
+                is_rejected,
+                &format!("the {attempt} deletion by a store that does not delete runs"),
+            )?;
+        }
+        return same(
+            &everything(store, &run).await?,
+            &before,
+            "refused deletions change nothing",
+        );
+    }
+    ok(store.delete_run(&run).await, "the first deletion")?;
+    ok(store.delete_run(&run).await, "the second deletion")?;
+    ok(
+        subject.other.delete_run(&run).await,
+        "a deletion through the other handle",
+    )?;
+    same(
+        &ok(store.load(&run).await, "load")?,
+        &None,
+        "the run is gone",
+    )?;
+    same(
+        &ok(store.runs().await, "runs")?,
+        &Vec::new(),
+        "no run is left",
+    )?;
+    Ok(())
+}
+
+async fn reclaim_keeps_every_run(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    let supported = deletes(store).await?;
+    let runs = [run_id("run_r1"), run_id("run_r2"), run_id("run_r3")];
+    for run in &runs {
+        populated(store, run, "completed").await?;
+    }
+    ok(store.reclaim(0).await, "reclaim of no pages")?;
+    if supported {
+        ok(store.delete_run(&runs[1]).await, "delete_run")?;
+    }
+    let mut before = Vec::new();
+    for run in &runs {
+        before.push(everything(store, run).await);
+    }
+    ok(store.reclaim(1_000_000).await, "reclaim")?;
+    ok(store.reclaim(1).await, "reclaim again")?;
+    for (run, before) in runs.iter().zip(before) {
+        let after = everything(store, run).await;
+        same(&after, &before, &format!("{run} after reclaim"))?;
+    }
+    same(
+        &names(&ok(
+            subject.other.final_runs(u64::MAX, None, 10).await,
+            "final_runs",
+        )?),
+        &if supported {
+            texts(&["run_r1", "run_r3"])
+        } else {
+            texts(&["run_r1", "run_r2", "run_r3"])
+        },
+        "final runs after reclaim",
     )?;
     Ok(())
 }

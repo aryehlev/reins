@@ -33,12 +33,15 @@ let store = SqliteStore::open_with(
 |---|---|
 | `SqliteStore::open(path) -> impl Future<Output = Result<SqliteStore, reins_protocol::ErrorObject>> + Send + 'static` | Open (and create, if the file does not exist; its directory must) a store with the default settings. |
 | `SqliteStore::open_with(path, SqliteOptions)` | The same with explicit settings. |
-| `impl Store for SqliteStore` | Every method of the trait, including `head` and `active_runs` answered from indexed columns. `SqliteStore` is `Clone + Send + Sync + 'static`; clones share the connections. |
+| `impl Store for SqliteStore` | Every method of the trait, including `head` and `active_runs` answered from indexed columns, and (revision 1.4) `final_runs` from the indexed `ended_ms` column, `delete_run` in one transaction and `reclaim` (below). `SqliteStore` is `Clone + Send + Sync + 'static`; clones share the connections and the owner locks. |
+| `SqliteStore::compact(path, SqliteOptions) -> impl Future<Output = Result<CompactReport, ErrorObject>>` | Offline: switch a file to incremental auto-vacuum and rewrite it (`VACUUM`), returning `CompactReport { bytes_before, bytes_after }`. Refused with `internal`, `data.reason` `in_use`, while any process holds an owner lock of the file. |
 | `SqliteStore::effects(run)` | Every effect record of a run, for tests and inspection (like `MemoryStore::effects`). |
 | `SqliteStore::path()`, `options()`, `schema_version()` | The file, the settings, the schema version stored in the file. |
-| `SqliteOptions { durability, busy_timeout, max_idle_readers }` | Settings, `#[non_exhaustive]`; build them with `SqliteOptions::default().with_…()`. Defaults: `Durability::Full`, 5 s, 4. |
+| `SqliteOptions { durability, busy_timeout, max_idle_readers, allow_network_filesystem }` | Settings, `#[non_exhaustive]`; build them with `SqliteOptions::default().with_…()`. Defaults: `Durability::Full`, 5 s, 4, `false`. |
 | `Durability::{Full, Normal}` | What a returned commit survives (below). |
-| `SCHEMA_VERSION` | The schema version this release writes and the newest it opens (1). |
+| `fs::{filesystem, classify_magic, classify_type_name, classify_windows_path}`, `FsKind::{Local, Network(name), Unknown}` | How the file system of a store's directory is told (below). |
+| `SCHEMA_VERSION` | The schema version this release writes and the newest it opens (2). |
+| `JOURNAL_SIZE_LIMIT` | The size the WAL is truncated to after a checkpoint (64 MiB), on every connection. |
 | `MAX_JSON_DEPTH` | The deepest JSON document the store accepts (160 levels; below). |
 
 Opening fails with an `internal` error object whose `data.reason` says why and whose `data.path` names the file:
@@ -46,8 +49,9 @@ Opening fails with an `internal` error object whose `data.reason` says why and w
 application; nothing is written to it), `schema_incomplete` (a Reins store of the current version that lacks some
 of its tables), `not_a_database`, `corrupt` (a damaged file: truncated, or pages overwritten where SQLite notices),
 `wal_unavailable` (`:memory:`, or a file system without the shared memory WAL needs), `busy` (locked beyond the busy
-timeout; `retryable: true`) or `sqlite` (anything else SQLite reports, such as a missing directory). A path is always
-a path: one that starts with `file:` is not read as an SQLite URI.
+timeout; `retryable: true`), `network_filesystem` (the file's directory is on a network or FUSE file system;
+`data.filesystem` names it; nothing is created) or `sqlite` (anything else SQLite reports, such as a missing
+directory). A path is always a path: one that starts with `file:` is not read as an SQLite URI.
 
 While SQLite reports the file busy, opening tries again with short pauses until the busy timeout has passed. When
 several processes open one *new* file at the same moment, SQLite answers some of their switches to WAL mode with
@@ -66,7 +70,7 @@ and `<file>-shm`; copy or back up all three, or use SQLite's backup API. The dat
 | Table | Key | Columns |
 |---|---|---|
 | `meta` | `key` | `value`. Holds `schema_version`. |
-| `runs` | `run` | `version`, `seq` (last durable event), `status` (the record's `status`, if it is a run status), `final` (1 for `completed`, `failed`, `cancelled`), `lease_owner`, `lease_expires_ms`, `record` (the run record as JSON text, last). A partial index over `run WHERE final = 0` answers `active_runs`. |
+| `runs` | `run` | `version`, `seq` (last durable event), `status` (the record's `status`, if it is a run status), `final` (1 for `completed`, `failed`, `cancelled`), `lease_owner`, `lease_expires_ms`, `record` (the run record as JSON text), `ended_ms` (schema 2: when a final run ended, from the record's `ended_ms`; `NULL` otherwise). A partial index over `run WHERE final = 0` answers `active_runs`; `runs_ended` over `(ended_ms, run) WHERE final = 1` answers `final_runs`. |
 | `events` | `(run, seq)` | `event`: the durable event as JSON text. |
 | `effects` | `(run, effect)` | `record`: the effect record (`EffectRecord`) as JSON text. |
 | `artifacts` | `(run, ref)` | `descriptor` (the `ArtifactRef` as JSON text), `content` (the bytes, a BLOB). |
@@ -79,6 +83,22 @@ value round-trips; a lease until `u64::MAX` reads as `-1` in the SQLite shell.
 (entry *n* turns version *n* into *n + 1*) and are never edited once released. A file with a newer version than the
 crate knows is refused with `schema_too_new` rather than read wrongly. Processes that share a file must be upgraded
 together: a process that opened the file before a newer release migrated it keeps its own assumptions.
+
+Migration 2 (revision 1.4) adds `ended_ms` and `runs_ended`. It fills `ended_ms` of the final runs that are already
+in the file with the time of the migration: they become eligible for retention one retention period after the
+upgrade, never earlier than an operator could expect.
+
+**Owner locks** (revision 1.4). Next to the file, the directory `<file>.owners/` (created at the first lease, mode
+0700) holds one `<owner>.lock` per lease owner, which the store that writes the owner's leases keeps locked
+(`flock` on Unix, `LockFileEx` on Windows, through the standard library) for as long as it exists. The operating
+system releases the lock when the process ends, however it ends. A store that finds another owner's unexpired lease
+tries that owner's lock: when it can take it, the owner has ended and the lease is taken over at once, instead of
+when it expires. A lease whose owner holds its lock, whose owner has no lock file, or whose owner's name is not 1 to
+64 characters of `a-z0-9_-` (the engine's owners are) is honoured until it expires, as before. Two stores in one
+process never take each other's leases (locks belong to the open file), and a store refuses (`Rejected`) to write a
+lease for an owner whose lock another live store holds: every engine needs an owner of its own. A store removes its
+own lock files when it closes unless they still name the lease of an active run, and opening a store removes the
+files of ended owners that hold none. When the directory cannot be created, the store works without owner locks.
 
 ## Concurrency
 
@@ -187,14 +207,24 @@ If records ever grow large *and* mostly cold, the split can be added by a schema
 
 ## Limits
 
-* **One machine, local file systems.** WAL mode needs shared memory between the processes (`<file>-shm`), so all
-  processes must run on the same host and the file must not be on a network file system (NFS, SMB). Use another
-  store (or the runtime's HTTP binding, later) to share runs between machines.
+* **One machine, local file systems.** WAL mode needs shared memory between the processes (`<file>-shm`), and
+  SQLite's file locks are unreliable on network file systems, so all processes must run on the same host and the
+  file must be on a local disk. Opening refuses a file whose directory is on a network or FUSE file system
+  (`network_filesystem`): NFS, SMB/CIFS, AFS, Ceph, 9p (also WSL 2's view of Windows drives), Coda, NCP and FUSE
+  on Linux (by `statfs` magic number), `nfs`, `smbfs`, `afpfs`, `webdav`, `ftp` and macFUSE on macOS and the BSDs
+  (by type name), UNC paths on Windows. What cannot be identified is allowed. `allow_network_filesystem` opens such a
+  file anyway, for setups where exactly one host ever opens it. To serve runs to several machines, run one runtime
+  next to the file and let the others use its HTTP transport; for failover, move the file (cold, with no process
+  using it) to the next host: owner locks make the new host take its runs over at once.
 * **One writer at a time.** Commits of all processes are serialised by SQLite's write lock: with `Durability::Full`
   a few thousand commits per second on a fast local disk, far fewer on slow disks. Readers do not wait for writers.
-* **Nothing is ever deleted.** The `Store` trait has no operation that deletes a run, an event or an artifact, so
-  the file only grows; artifacts (diffs, large outputs) are stored inline as BLOBs. Archiving or deleting old runs
-  is an application's job (for example, with SQL while no engine has them active), and `VACUUM` reclaims the space.
+* **Retention and space** (revision 1.4). `delete_run` removes a final run (its record, events, effects and
+  artifacts) in one transaction; the runtime's retention sweep picks runs with `final_runs`. Deleted pages go to
+  SQLite's free list: new files use `auto_vacuum = INCREMENTAL`, and `reclaim(pages)` gives up to `pages` free pages
+  back to the file system in one transaction, then checkpoints without waiting, so the file shrinks. A file created
+  before revision 1.4 keeps its size until it is compacted: `SqliteStore::compact` (offline, refused while an owner
+  lock is held) converts it and rewrites it; `reclaim` on it gives nothing back. Every connection sets
+  `journal_size_limit` to `JOURNAL_SIZE_LIMIT`, so the WAL is truncated back to at most 64 MiB after a checkpoint.
 * **Sizes.** A single record, event or artifact is limited by SQLite's maximum string or BLOB length (1 000 000 000
   bytes by default); a commit that exceeds it is `Rejected` (it can never succeed, so it is not reported as
   `Unavailable`). JSON documents are limited by `MAX_JSON_DEPTH`. An artifact is read whole (the `Store` trait reads
@@ -210,8 +240,10 @@ If records ever grow large *and* mostly cold, the split can be added by a schema
 
 | File | What it proves |
 |---|---|
-| `tests/store.rs` | The conformance suite of `reins-core` on a file opened twice (two handles sharing the data), on one and several threads, with both durability settings and without idle readers; `Durability::Full` sets `fullfsync` and `checkpoint_fullfsync` on the writer and the readers, `Normal` neither; everything survives closing and reopening; a new file is marked, versioned and in WAL mode; newer schemas, foreign databases, non-database files, missing directories and `:memory:` are refused with their reasons; eight handles creating one file at once agree on its schema; a lock held beyond the busy timeout is `Unavailable` and retryable while readers carry on, and one released in time is waited for; documents too deep to read back are rejected without changing anything; unreadable rows are reported; a dropped operation still completes. |
-| `tests/crash_matrix.rs` | The crash matrix of `reins-core` on a file: a failure and a crash at every single write of a run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, then the same at the first and second write of the recovery; every engine opens the file anew; each case ends with the same result as the run on `MemoryStore`, the patch and the changelog entry applied exactly once, and the file, read by yet another handle, agreeing with the engine. |
+| `tests/store.rs` | The conformance suite of `reins-core` on a file opened twice (two handles sharing the data), on one and several threads, with both durability settings and without idle readers; `Durability::Full` sets `fullfsync` and `checkpoint_fullfsync` on the writer and the readers, `Normal` neither; everything survives closing and reopening; a new file is marked, versioned and in WAL mode; newer schemas, foreign databases, non-database files, missing directories and `:memory:` are refused with their reasons; eight handles creating one file at once agree on its schema; a lock held beyond the busy timeout is `Unavailable` and retryable while readers carry on, and one released in time is waited for; documents too deep to read back are rejected without changing anything; unreadable rows are reported; a dropped operation still completes. Revision 1.4: migration 2 fills `ended_ms` of a version-1 file and `final_runs` uses its index; new files use incremental auto-vacuum; `journal_size_limit` is set on every connection; `reclaim` shrinks a file after `delete_run` (and is a no-op on an old file), `compact` converts an old file keeping every run and refuses while an owner lock is held; a failed delete changes nothing. |
+| `tests/crash_matrix.rs` | The crash matrix of `reins-core` on a file: a failure and a crash at every single write of a run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, then the same at the first and second write of the recovery; every engine opens the file anew; each case ends with the same result as the run on `MemoryStore`, the patch and the changelog entry applied exactly once, and the file, read by yet another handle, agreeing with the engine. Revision 1.4: the run is started with a mark (`Engine::start_marked`), which exists exactly when the run does; a dead engine's unexpired lease is taken over at once (its owner lock is free) and no lock file is left at the end; `delete_run` and `reclaim` failed at their write change nothing, crashed they are whole, and the next call succeeds without touching another run. |
+| `tests/owners.rs` | Owner locks with real processes: the lease of a killed process, and of one that exited without releasing it, is taken over at once (also by an ordinary commit); a live process's lease, running or stopped (`SIGSTOP`), is honoured until it expires; an owner name held by a live process is refused to another store; two stores in one process never take each other's leases, and the last clone's drop frees them; a lease without its lock file, owners that are not file names, and an unwritable lock directory fall back to expiry; files of ended owners are swept on open; a store without leases leaves no file. |
 | `tests/multiprocess.rs` | Real processes (the test binary re-executing itself): the lease, a forced commit, the compare-and-swap and the event order between two processes in a deterministic interleaving; three processes and the parent creating a new file at once and appending 160 events with retries on conflicts into one contiguous log; and the exit test of weeks 4–5: a run waits for an approval in one process, which then exits cleanly or is killed, and a host in another process resolves it, the approved effect happens once, a second answer is `already_resolved`, and both endings give the same result. |
-| `tests/adversarial.rs` | Twelve handles racing to create one new file, a hundred times, never fail as busy; an open blocked beyond the busy timeout fails `busy` and retryable only after the timeout, and one released in time succeeds; sixteen writers on four handles retrying their compare-and-swap build one contiguous log with every append once; twelve contenders for a lease have exactly one winner, and the others can neither commit nor release it; a process killed ten times in the middle of committing (three events, an effect, an artifact and the record per transaction) leaves every commit whole or absent; truncated files are refused as `corrupt`; changed artifact bytes and overwritten pages are reported, never served; a file that lost tables is refused; a 48 MiB artifact round trips and stays content-addressed; 30 000 events (20 000 in one commit) stay ordered and pageable, and a gap in a 5 000-event commit stores nothing. |
+| `tests/adversarial.rs` | A store on a network file system is refused before anything is created (an existing file too), opened with `allow_network_filesystem`, and an unknown file system is allowed; the test's temporary directory, `/dev/shm` and `/proc` are local. Twelve handles racing to create one new file, a hundred times, never fail as busy; an open blocked beyond the busy timeout fails `busy` and retryable only after the timeout, and one released in time succeeds; sixteen writers on four handles retrying their compare-and-swap build one contiguous log with every append once; twelve contenders for a lease have exactly one winner, and the others can neither commit nor release it; a process killed ten times in the middle of committing (three events, an effect, an artifact and the record per transaction) leaves every commit whole or absent; truncated files are refused as `corrupt`; changed artifact bytes and overwritten pages are reported, never served; a file that lost tables is refused; a 48 MiB artifact round trips and stays content-addressed; 30 000 events (20 000 in one commit) stay ordered and pageable, and a gap in a 5 000-event commit stores nothing. |
 | `src/lib.rs` | The JSON depth limit is exactly serde_json's; `u64` values keep every bit; `SQLITE_TOOBIG` is `Rejected`, busy and damage are `Unavailable`; artifacts are checked against their descriptor. |
+| `src/fs.rs`, `src/owners.rs` | The file-system decision for every platform's input (Linux magic numbers, BSD type names, Windows canonical paths) and the real probe; which owner names get a lock file, and a lock's life cycle (alive, ended, swept, removed on close). |

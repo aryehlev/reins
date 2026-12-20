@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 
@@ -590,8 +590,17 @@ fn probe_without_writing(root: &Path) -> Option<bool> {
     Some(fs::symlink_metadata(root.join(swap(name))).is_ok())
 }
 
+/// The longest name [`encode_name`] returns in its short form: the longest file name most file
+/// systems hold (`NAME_MAX`).
+pub(crate) const MAX_ENCODED_NAME: usize = 255;
+
 /// Encode an identifier for use as one file name (specification section 12, rule 7): letters,
 /// digits, `_` and `-` stay, every other byte becomes `%XX`, so `.`, `/` and `..` cannot appear.
+///
+/// A name longer than [`MAX_ENCODED_NAME`] bytes (an identifier of 200 dots encodes to 600) is
+/// replaced by its long form: `%%` and the hexadecimal SHA-256 of the identifier. `%` itself is
+/// always encoded (`%25`), so `%%` never occurs in a short form and the two forms never collide;
+/// every name that fits keeps the encoding it always had.
 pub(crate) fn encode_name(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for byte in id.bytes() {
@@ -601,7 +610,118 @@ pub(crate) fn encode_name(id: &str) -> String {
             out.push_str(&format!("%{byte:02X}"));
         }
     }
+    if out.len() > MAX_ENCODED_NAME {
+        return format!("%%{}", sha256_hex(id.as_bytes()));
+    }
     out
+}
+
+/// How long a writer of the object store waits for its lock while garbage collection holds it
+/// ([`lock_file`]): 10 minutes. A constant, not a setting: garbage collection holds a partition
+/// only while it reads the markers and deletes what they do not name.
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(600);
+
+/// The first and the longest pause between two attempts of [`poll_lock`].
+const LOCK_POLL_MS: (u64, u64) = (1, 100);
+
+/// The two ways a lock file is held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockKind {
+    /// Held by any number of holders at once (the writers and readers of a partition).
+    Shared,
+    /// Held by one holder alone (garbage collection).
+    Exclusive,
+}
+
+/// A held lock on a lock file, released when dropped (or when the process ends).
+#[derive(Debug)]
+pub(crate) struct FileLock {
+    _file: File,
+}
+
+/// Take `kind` on the lock file `path` (created when missing) without waiting: `Ok(None)` when a
+/// holder of a conflicting kind has it. On Windows the file is opened with a share mode (none
+/// for `Exclusive`, read and write for `Shared`), and a sharing violation means it is held;
+/// elsewhere it is `flock` (`File::try_lock`, `File::try_lock_shared`). Both are per open file,
+/// so two holders in one process exclude each other as two processes do, and both are released
+/// by the system when their holder dies.
+pub(crate) fn try_lock_file(path: &Path, kind: LockKind) -> io::Result<Option<FileLock>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        /// `FILE_SHARE_READ | FILE_SHARE_WRITE`.
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let share = match kind {
+            LockKind::Shared => SHARE_READ_WRITE,
+            LockKind::Exclusive => 0,
+        };
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(share)
+            .open(path)
+        {
+            Ok(file) => Ok(Some(FileLock { _file: file })),
+            // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let taken = match kind {
+            LockKind::Shared => file.try_lock_shared(),
+            LockKind::Exclusive => file.try_lock(),
+        };
+        match taken {
+            Ok(()) => Ok(Some(FileLock { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+/// Take `kind` on the lock file `path`, waiting at most `wait` while it is held.
+pub(crate) fn lock_file(path: &Path, kind: LockKind, wait: Duration) -> io::Result<FileLock> {
+    poll_lock(|| try_lock_file(path, kind), wait, std::thread::sleep)
+}
+
+/// Run `attempt` until it returns a lock, pausing (through `sleep`) 1 ms, then twice as long
+/// each time up to 100 ms, for at most `wait` in all; then fail with `WouldBlock`. Errors of
+/// `attempt` are returned at once.
+pub(crate) fn poll_lock<T>(
+    mut attempt: impl FnMut() -> io::Result<Option<T>>,
+    wait: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<T> {
+    let mut waited = Duration::ZERO;
+    let mut pause = Duration::from_millis(LOCK_POLL_MS.0);
+    loop {
+        if let Some(lock) = attempt()? {
+            return Ok(lock);
+        }
+        if waited >= wait {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "the object store stayed locked by garbage collection for {} s",
+                    wait.as_secs()
+                ),
+            ));
+        }
+        let step = pause.min(wait - waited);
+        sleep(step);
+        waited += step;
+        pause = (pause * 2).min(Duration::from_millis(LOCK_POLL_MS.1));
+    }
 }
 
 /// Decode standard base64 (with or without padding; ASCII white space is ignored).
@@ -747,6 +867,73 @@ mod tests {
     fn names_are_encoded() {
         assert_eq!(encode_name("run_1"), "run_1");
         assert_eq!(encode_name("../x"), "%2E%2E%2Fx");
+        assert_eq!(encode_name("50%"), "50%25");
+    }
+
+    /// C21: a name whose encoding exceeds 255 bytes gets the long form `%%<sha256>`; the longest
+    /// short form is kept as it is. Revert check: without the long form, 200 dots encode to 600
+    /// bytes.
+    #[test]
+    fn long_names_get_the_long_form() {
+        let dots = ".".repeat(200);
+        let long = encode_name(&dots);
+        assert_eq!(long, format!("%%{}", sha256_hex(dots.as_bytes())));
+        assert_eq!(long.len(), 66);
+        // 85 dots encode to exactly 255 bytes: the short form.
+        let fits = ".".repeat(85);
+        assert_eq!(encode_name(&fits), "%2E".repeat(85));
+        assert_eq!(encode_name(&".".repeat(86)).len(), 66);
+        assert_eq!(encode_name(&"a".repeat(200)), "a".repeat(200));
+    }
+
+    /// The pauses of [`poll_lock`] grow from 1 ms to 100 ms and stop at the bound.
+    #[test]
+    fn poll_lock_waits_within_its_bound() {
+        let mut slept = Vec::new();
+        let mut attempts = 0;
+        let result: io::Result<()> = poll_lock(
+            || {
+                attempts += 1;
+                Ok(None)
+            },
+            Duration::from_millis(300),
+            |pause| slept.push(pause.as_millis()),
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(slept, [1, 2, 4, 8, 16, 32, 64, 100, 73]);
+        assert_eq!(slept.iter().sum::<u128>(), 300);
+        assert_eq!(attempts, slept.len() + 1);
+        let mut left = 3;
+        let taken = poll_lock(
+            || {
+                left -= 1;
+                Ok((left == 0).then_some("lock"))
+            },
+            LOCK_WAIT,
+            |_| {},
+        );
+        assert_eq!(taken.unwrap(), "lock");
+        let failed: io::Result<()> =
+            poll_lock(|| Err(io::Error::other("broken")), LOCK_WAIT, |_| {});
+        assert_eq!(failed.unwrap_err().to_string(), "broken");
+    }
+
+    /// Shared holders coexist, an exclusive holder excludes everyone, also within one process.
+    #[test]
+    fn lock_files_exclude_as_their_kinds_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        let first = try_lock_file(&path, LockKind::Shared).unwrap().unwrap();
+        let second = try_lock_file(&path, LockKind::Shared).unwrap().unwrap();
+        assert!(try_lock_file(&path, LockKind::Exclusive).unwrap().is_none());
+        drop((first, second));
+        let exclusive = try_lock_file(&path, LockKind::Exclusive).unwrap().unwrap();
+        assert!(try_lock_file(&path, LockKind::Shared).unwrap().is_none());
+        assert!(try_lock_file(&path, LockKind::Exclusive).unwrap().is_none());
+        let waited = lock_file(&path, LockKind::Shared, Duration::from_millis(20));
+        assert_eq!(waited.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(exclusive);
+        lock_file(&path, LockKind::Shared, Duration::ZERO).unwrap();
     }
 
     /// WIN-TOOLS: a rename another process blocks for a moment is retried with a backoff, and

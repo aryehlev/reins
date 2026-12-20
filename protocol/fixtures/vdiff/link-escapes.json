@@ -1,0 +1,20 @@
+{
+  "description": "A created link whose target, resolved from its directory, leads outside the directory being patched.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_22a08414d9e04229cc5f66b38f4892a6346938d8bf7e730df41bca8ace6d8acd\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"out\",\"result\":\"sha256:62ca1d92c4a3fc44a5fa30d1ddc593be1a9945ca21c0821af53d4f2b604075e7\",\"result_mode\":\"120000\"}\n\ndiff --git a/out b/out\nnew file mode 120000\n--- /dev/null\n+++ b/out\n@@ -0,0 +1,1 @@\n+../outside\n\\ No newline at end of file\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "out"
+      }
+    }
+  }
+}

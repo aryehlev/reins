@@ -1,0 +1,23 @@
+{
+  "description": "An empty file is created: the section has a mode line and no content part.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_e15ec12a0c662e9b13c0874891da7052cd4a1ac7985c7946636a16929996ce73\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"empty.txt\",\"result\":\"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"result_mode\":\"100644\"}\n\ndiff --git a/empty.txt b/empty.txt\nnew file mode 100644\n",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      },
+      "empty.txt": {
+        "kind": "file",
+        "content": ""
+      }
+    }
+  }
+}

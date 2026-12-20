@@ -785,3 +785,265 @@ async fn a_worker_that_exits_mid_call_reconciles_unknown_in_call() {
     host.close().await;
     host.assert_clean();
 }
+
+/// `hello` as the driver, with the host capability `worker_policies` (revision 1.4).
+async fn hello_with_worker_policies(host: &Host) {
+    host.hello_with(
+        json!(["model", "tool", "finish", "fail", "input", "worker_policies"]),
+        json!({"controllers": [{"name": "driver"}]}),
+    )
+    .await;
+}
+
+/// The test worker with the worker capability `policies`: it serves `review` and `silent`.
+fn policy_worker(log: &Path) -> Value {
+    let mut worker = test_worker(log);
+    worker["env"]["WORKER_CAPABILITIES"] = json!("policies");
+    worker
+}
+
+/// A run whose policy is `name` of the test worker.
+fn worker_policed(run: &str, worker: Value, name: &str, extra: Value) -> Value {
+    let mut config = json!({"policy": {"kind": "worker", "worker": "tw", "name": name}});
+    for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+        config[key] = value;
+    }
+    driven(run, worker, &["pid", "environment", "progress"], config)
+}
+
+/// A worker that negotiated `policies` serves the run's policy: each tool action is asked as
+/// `invoke` `policy:review` on the worker's connection, with the ID `<effect>/policy`, and its
+/// decision (allow, deny, defer to an approval) is the run's (revision 1.4).
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_process_worker_serves_the_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_with_worker_policies(&host).await;
+    host.ok(
+        "start",
+        worker_policed("r1", policy_worker(&log), "review", json!({})),
+    )
+    .await;
+    let decide = host.next_request().await;
+    // Allowed.
+    let decide = step(&host, &decide, call("pid")).await;
+    assert!(decide["event"]["value"]["pid"].is_u64(), "{decide}");
+    // Denied, with the policy as the source.
+    let decide = step(&host, &decide, call("progress")).await;
+    assert_eq!(decide["event"]["error"]["code"], "denied", "{decide}");
+    // Deferred to an approval, which the host allows.
+    host.decide(&decide, json!({}), call("environment")).await;
+    let events = loop {
+        let events = host.events("r1").await;
+        if events
+            .iter()
+            .any(|event| event["type"] == "approval.requested")
+        {
+            break events;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let request = events
+        .iter()
+        .find(|event| event["type"] == "approval.requested")
+        .unwrap()["id"]
+        .clone();
+    host.ok(
+        "resolve",
+        json!({"run": "r1", "request": request, "response": {"decision": "allow"}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    assert!(decide["event"]["value"]["PATH"].is_string(), "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    let decided: Vec<(String, String)> = host
+        .events("r1")
+        .await
+        .iter()
+        .filter(|event| event["type"] == "policy.decided")
+        .map(|event| {
+            (
+                event["tool"].as_str().unwrap().to_owned(),
+                event["decision"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decided,
+        [
+            ("pid".to_owned(), "allow".to_owned()),
+            ("progress".to_owned(), "deny".to_owned()),
+            ("environment".to_owned(), "defer".to_owned())
+        ]
+    );
+    let hello = worker_log(&log)
+        .into_iter()
+        .find(|(_, message)| message["op"] == "hello")
+        .unwrap()
+        .1;
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("policies")),
+        "the runtime offers the worker capability: {hello}"
+    );
+    let queries: Vec<Value> = worker_log(&log)
+        .into_iter()
+        .map(|(_, message)| message)
+        .filter(|message| message["capability"] == "policy:review")
+        .collect();
+    assert_eq!(queries.len(), 3, "{queries:?}");
+    assert_eq!(queries[0]["id"], "r1/0/policy");
+    assert_eq!(queries[0]["args"]["tool"], "pid");
+    assert_valid_for_workers(&log);
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A worker policy that never answers denies at the decide deadline, and its query is
+/// cancelled.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_worker_policy_that_does_not_answer_denies() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_with_worker_policies(&host).await;
+    host.ok(
+        "start",
+        worker_policed(
+            "r1",
+            policy_worker(&log),
+            "silent",
+            json!({"deadlines": {"decide_ms": 300}}),
+        ),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let decide = step(&host, &decide, call("pid")).await;
+    assert_eq!(decide["event"]["error"]["code"], "denied", "{decide}");
+    let (_, query) = logged(&log, |message| message["capability"] == "policy:silent").await;
+    assert_eq!(query["deadline_ms"], 300, "{query}");
+    logged(&log, |message| {
+        message["op"] == "cancel" && message["id"] == query["id"]
+    })
+    .await;
+    let denied = host
+        .events("r1")
+        .await
+        .into_iter()
+        .find(|event| event["type"] == "policy.decided")
+        .unwrap();
+    assert_eq!(denied["decision"], "deny", "{denied}");
+    assert!(
+        denied["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the policy silent of the worker tw did not answer in time"),
+        "{denied}"
+    );
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}
+
+/// The start fails when the policy's worker is not in `workers`, or does not serve the policy
+/// (it lists another, or did not negotiate `policies`); a pipe whose `hello` did not negotiate
+/// `worker_policies` cannot name a worker policy at all.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_policy_the_worker_does_not_provide_fails_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_with_worker_policies(&host).await;
+    let refused = |error: &Value, path: &str| {
+        assert_eq!(error["code"], "validation_failed", "{error}");
+        assert_eq!(error["data"]["stage"], "config", "{error}");
+        assert_eq!(error["data"]["path"], path, "{error}");
+    };
+    let error = host
+        .err(
+            "start",
+            worker_policed("r1", policy_worker(&log), "absent", json!({})),
+        )
+        .await;
+    refused(&error, "/config/policy/name");
+    let mut elsewhere = worker_policed("r2", policy_worker(&log), "review", json!({}));
+    elsewhere["config"]["policy"]["worker"] = json!("other");
+    let error = host.err("start", elsewhere).await;
+    refused(&error, "/config/policy/worker");
+    // Without the worker capability the worker serves no policy.
+    let error = host
+        .err(
+            "start",
+            worker_policed("r3", test_worker(&log), "review", json!({})),
+        )
+        .await;
+    refused(&error, "/config/policy/name");
+    for run in ["r1", "r2", "r3"] {
+        let error = host.err("result", json!({"run": run})).await;
+        assert_eq!(error["code"], "not_found", "{run}");
+    }
+    host.close().await;
+    host.assert_clean();
+}
+
+/// On a pipe, a worker policy and `provides.policies` of a worker without a handshake need the
+/// host capability `worker_policies`; with it, the configuration says which policies such a
+/// worker serves (revision 1.4).
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_pipe_start_without_worker_policies_is_unsupported_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_as_driver(&host).await;
+    let error = host
+        .err(
+            "start",
+            worker_policed("r1", policy_worker(&log), "review", json!({})),
+        )
+        .await;
+    assert_eq!(error["code"], "unsupported_capability", "{error}");
+    assert_eq!(error["data"]["capability"], "worker_policies", "{error}");
+    assert_eq!(error["data"]["path"], "/config/policy", "{error}");
+    let mut unhandshaken = test_worker(&log);
+    unhandshaken["handshake"] = json!(false);
+    unhandshaken["provides"] = json!({
+        "tools": [plain_tool("pid", true), plain_tool("progress", true)],
+        "policies": [{"name": "review"}]
+    });
+    let mut config = driven("r2", unhandshaken.clone(), &["pid"], json!({}));
+    let error = host.err("start", config.clone()).await;
+    assert_eq!(error["code"], "unsupported_capability", "{error}");
+    assert_eq!(
+        error["data"]["path"], "/config/workers/tw/provides/policies",
+        "{error}"
+    );
+    assert!(worker_log(&log).is_empty(), "no worker was started");
+    host.close().await;
+
+    let host = Host::start();
+    hello_with_worker_policies(&host).await;
+    config["config"]["policy"] = json!({"kind": "worker", "worker": "tw", "name": "review"});
+    config["config"]["tools"] = json!(["pid", "progress"]);
+    host.ok("start", config).await;
+    let decide = host.next_request().await;
+    let decide = step(&host, &decide, call("pid")).await;
+    assert!(decide["event"]["value"]["pid"].is_u64(), "{decide}");
+    let decide = step(&host, &decide, call("progress")).await;
+    assert_eq!(decide["event"]["error"]["code"], "denied", "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    assert_eq!(host.settle("r2").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}

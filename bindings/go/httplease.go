@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,8 +16,8 @@ import (
 	"github.com/aryehlev/reins/bindings/go/internal/schema"
 )
 
-// leaser serves controllers, tools and models over the remote-worker lease protocol (protocol
-// section 11.6). The handlers run in a client of their own (the served half), exactly as on a
+// leaser serves controllers, tools, models and policies over the remote-worker lease protocol
+// (protocol section 11.6). The handlers run in a client of their own (the served half), exactly as on a
 // pipe: each leased request is handed to it under its lease ID, which is unique where request
 // IDs are not (call IDs are unique within a run only), a lease that ends unanswered cancels
 // it, and what it writes (deltas and replies) is posted to the lease with the request's own id.
@@ -24,9 +25,12 @@ type leaser struct {
 	h      *httpConn
 	worker string
 	path   string // "/v1/workers/{worker}"
-	body   []byte // the announcement
-	served *Client
-	feed   *io.PipeWriter
+	body   []byte // the announcement, without provides.policies
+	// withPolicies is the second announcement, with provides.policies, of a remote worker that
+	// serves policies; nil when it serves none.
+	withPolicies []byte
+	served       *Client
+	feed         *io.PipeWriter
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -108,34 +112,52 @@ func (h *httpConn) serve(ctx context.Context) error {
 		leases:   map[string]*heldLease{},
 		requests: map[requestKey]*heldLease{},
 	}
-	served, err := newClient(reader, leaseWriter{l}, Options{
-		Controllers: opts.Controllers, Tools: opts.Tools, Models: opts.Models,
+	served, err := newClientAs(reader, leaseWriter{l}, Options{
+		Controllers: opts.Controllers, Tools: opts.Tools, Models: opts.Models, Policies: opts.Policies,
 		Logf: opts.Logf, ShutdownTimeout: opts.ShutdownTimeout,
-	}, nil)
+	}, nil, nil, true)
 	if err != nil {
 		writer.Close()
 		return err
 	}
 	l.served = served
+	offered = slices.DeleteFunc(slices.Clone(offered), func(name string) bool {
+		return name == CapPolicies || name == CapDurableLeases
+	})
 	if offered == nil {
 		offered = []string{}
 	}
-	// The worker capability durable_leases (section 3.3, revision 1.4) is negotiated with the
-	// runtime only and is never part of a run's capabilities: the lease loop keeps the work of a
-	// lease through transport failures until the lease would have expired (heldLease.send and
-	// heldLease.renew), so the runtime may restore the lease of a call that is not idempotent
-	// after it restarts.
+	// The worker capabilities (section 3.3, revision 1.4) are negotiated with the runtime only
+	// and are never part of a run's capabilities. durable_leases: the lease loop keeps the work
+	// of a lease through transport failures until the lease would have expired (heldLease.send
+	// and heldLease.renew), so the runtime may restore the lease of a call that is not
+	// idempotent after it restarts. policies: the first announcement lists the capability
+	// without provides.policies, and a second one lists the policies once the response lists the
+	// capability (section 11.6).
 	announced := append(append([]string{}, offered...), CapDurableLeases)
-	l.body, err = encodeBody(map[string]any{
-		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
-		"worker":       host,
-		"capabilities": announced,
-		"provides":     served.provides(),
-	})
-	if err != nil {
-		writer.Close()
-		served.Close()
-		return err
+	if len(opts.Policies) > 0 {
+		announced = append(announced, CapPolicies)
+	}
+	for _, withPolicies := range []bool{false, true} {
+		if withPolicies && len(opts.Policies) == 0 {
+			break
+		}
+		body, err := encodeBody(map[string]any{
+			"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
+			"worker":       host,
+			"capabilities": announced,
+			"provides":     served.provides(withPolicies),
+		})
+		if err != nil {
+			writer.Close()
+			served.Close()
+			return err
+		}
+		if withPolicies {
+			l.withPolicies = body
+		} else {
+			l.body = body
+		}
 	}
 	h.lease = l
 	l.ctx, l.cancel = context.WithCancel(h.owner.ctx)
@@ -150,26 +172,22 @@ func (h *httpConn) serve(ctx context.Context) error {
 	return nil
 }
 
-// announce sends the announcement and records the runtime's answer as the client's hello.
+// announce sends the announcement and records the runtime's answer as the client's hello. A
+// remote worker that serves policies announces a second time, with its policies, when the
+// response lists the worker capability policies (section 11.6, revision 1.4); until that second
+// announcement is answered, and when the runtime does not list the capability, it answers a
+// policy query unsupported_capability.
 func (l *leaser) announce(ctx context.Context, offered []string) error {
-	request := httpRequest{method: http.MethodPost, path: l.path + "/hello", body: l.body}
-	answer, err := l.h.send(ctx, request)
+	l.served.policiesListed.Store(false)
+	result, err := l.announceOnce(ctx, l.body)
 	if err != nil {
 		return err
 	}
-	if answer.status != http.StatusOK {
-		return transportError("POST "+request.path, "HTTP %d is not an answer of announce", answer.status)
-	}
-	body, err := l.h.result("POST "+request.path, schema.Def("host.schema.json", "HostHelloResult"), answer)
-	if err != nil {
-		return err
-	}
-	var result HelloResult
-	if err := json.Unmarshal(body, &result); err != nil {
-		return invalid(err)
-	}
-	if result.Protocol != ProtocolVersion {
-		return &Error{Code: CodeUnsupportedVersion, Message: fmt.Sprintf("the runtime chose protocol version %d for the remote worker", result.Protocol)}
+	if l.withPolicies != nil && slices.Contains(result.Capabilities, CapPolicies) {
+		if result, err = l.announceOnce(ctx, l.withPolicies); err != nil {
+			return err
+		}
+		l.served.policiesListed.Store(true)
 	}
 	c := l.h.owner
 	c.mu.Lock()
@@ -177,6 +195,30 @@ func (l *leaser) announce(ctx context.Context, offered []string) error {
 	c.negotiated = negotiate(offered, result.Capabilities)
 	c.mu.Unlock()
 	return nil
+}
+
+// announceOnce sends one announcement and returns the runtime's answer.
+func (l *leaser) announceOnce(ctx context.Context, announcement []byte) (HelloResult, error) {
+	request := httpRequest{method: http.MethodPost, path: l.path + "/hello", body: announcement}
+	answer, err := l.h.send(ctx, request)
+	if err != nil {
+		return HelloResult{}, err
+	}
+	if answer.status != http.StatusOK {
+		return HelloResult{}, transportError("POST "+request.path, "HTTP %d is not an answer of announce", answer.status)
+	}
+	body, err := l.h.result("POST "+request.path, schema.Def("host.schema.json", "HostHelloResult"), answer)
+	if err != nil {
+		return HelloResult{}, err
+	}
+	var result HelloResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		return HelloResult{}, invalid(err)
+	}
+	if result.Protocol != ProtocolVersion {
+		return HelloResult{}, &Error{Code: CodeUnsupportedVersion, Message: fmt.Sprintf("the runtime chose protocol version %d for the remote worker", result.Protocol)}
+	}
+	return result, nil
 }
 
 // run is the lease loop: one long poll at a time, while fewer than Leases requests are held.

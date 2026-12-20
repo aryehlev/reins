@@ -23,7 +23,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "kind": "message",
-      "valid": 3,
+      "valid": 4,
       "invalid": 6
     },
     {
@@ -79,8 +79,8 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
       "kind": "type",
-      "valid": 2,
-      "invalid": 3
+      "valid": 3,
+      "invalid": 4
     },
     {
       "schema": "schema/adapter.schema.json",
@@ -93,7 +93,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "Lease",
       "kind": "type",
-      "valid": 2,
+      "valid": 3,
       "invalid": 4
     },
     {
@@ -114,7 +114,7 @@
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "kind": "message",
-      "valid": 6,
+      "valid": 7,
       "invalid": 7
     },
     {
@@ -184,8 +184,8 @@
       "schema": "schema/config.schema.json",
       "definition": "RunConfig",
       "kind": "message",
-      "valid": 7,
-      "invalid": 18
+      "valid": 8,
+      "invalid": 20
     },
     {
       "schema": "schema/controller.schema.json",
@@ -791,6 +791,11 @@
       "definition": "Lease",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/Lease/policy-query.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "Lease",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/LeaseParams/immediate.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "LeaseParams",
@@ -866,12 +871,22 @@
       "definition": "WorkerAnnouncement",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/WorkerAnnouncement/policies.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/WorkerHelloReply/controller-and-model.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "expected": "valid"
     },
     "fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloReply/policies.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "expected": "valid"
@@ -957,6 +972,11 @@
       "expected": "valid"
     },
     "fixtures/valid/common/ErrorReply/application-code.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/conflict-run-owned.json": {
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "expected": "valid"
@@ -1087,6 +1107,11 @@
       "expected": "valid"
     },
     "fixtures/valid/config/RunConfig/worker-controller-without-handshake.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "valid"
+    },
+    "fixtures/valid/config/RunConfig/worker-policy.json": {
       "schema": "schema/config.schema.json",
       "definition": "RunConfig",
       "expected": "valid"
@@ -2474,6 +2499,12 @@
       "expected": "invalid",
       "reason": "The worker does not say what it provides."
     },
+    "fixtures/invalid/adapter/WorkerAnnouncement/policies-without-capability.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "The announcement lists policies but not the worker capability policies, which permits them (revision 1.4)."
+    },
     "fixtures/invalid/adapter/WorkerAnnouncement/protocol-number.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
@@ -2484,7 +2515,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
       "expected": "invalid",
-      "reason": "A remote worker lists policies; only the host can provide policies."
+      "reason": "A remote worker lists policies without the worker capability policies, which permits them (revision 1.4)."
     },
     "fixtures/invalid/adapter/WorkerHelloReply/missing-provides.json": {
       "schema": "schema/adapter.schema.json",
@@ -2508,7 +2539,7 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "expected": "invalid",
-      "reason": "A worker lists policies; only the host can provide policies."
+      "reason": "A worker lists policies without the worker capability policies, which permits them (revision 1.4)."
     },
     "fixtures/invalid/adapter/WorkerHelloReply/tool-without-effects.json": {
       "schema": "schema/adapter.schema.json",
@@ -2947,6 +2978,18 @@
       "definition": "RunConfig",
       "expected": "invalid",
       "reason": "A controller of kind worker does not say which worker serves it."
+    },
+    "fixtures/invalid/config/RunConfig/worker-policy-extra-member.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A policy of kind worker has a member besides kind, worker and name."
+    },
+    "fixtures/invalid/config/RunConfig/worker-policy-without-worker.json": {
+      "schema": "schema/config.schema.json",
+      "definition": "RunConfig",
+      "expected": "invalid",
+      "reason": "A policy of kind worker does not say which worker serves it."
     },
     "fixtures/invalid/controller/DecideReply/action-is-string.json": {
       "schema": "schema/controller.schema.json",
@@ -4738,6 +4781,11 @@
       "status": 401,
       "sha256": "e2960815d7bf32460d2c997bbb20b907b9198da85060458f22c41c668e7c627b"
     },
+    "fixtures/http/announce/policies.json": {
+      "operation": "announce",
+      "status": 200,
+      "sha256": "14fedaafbc0a440685fc9521c0f0be25a5f611f43db89a98d54c8066023d55fc"
+    },
     "fixtures/http/announce/provides-policies.json": {
       "operation": "announce",
       "status": 400,
@@ -4812,6 +4860,11 @@
       "operation": "events",
       "status": 404,
       "sha256": "eabc7ee5cc4cec494dbd59e0df98f7588c7d6f514f3a32fb6169fabaafea8898"
+    },
+    "fixtures/http/events/not-own-run.json": {
+      "operation": "events",
+      "status": 404,
+      "sha256": "2886c080ecc39e98d415eb23cb53ba8a1854b943cf9acc4b8ec72935316ac99b"
     },
     "fixtures/http/events/page.json": {
       "operation": "events",
@@ -5265,6 +5318,281 @@
       "script": "journal-echo",
       "pairs": 3,
       "sha256": "9a61225a4541b8ebda449fa503488ebb893693a5903b113e7eea4ba790534b6c"
+    }
+  },
+  "vdiff": {
+    "fixtures/vdiff/absolute-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "f14fd03a13738c83a3fb5513766b06f00b3bf7c3e021680527a847501088bc53"
+    },
+    "fixtures/vdiff/add-file.json": {
+      "expect": "applies",
+      "sha256": "3a8813e25bdd689ee1f87ac7d022f2e99a0145991f6226e4dafc0916ac381688"
+    },
+    "fixtures/vdiff/add-link.json": {
+      "expect": "applies",
+      "sha256": "90be783dabdc70f3d1954ed02a5e64717cf4cd9305d8d42333cbcdb70c706f8f"
+    },
+    "fixtures/vdiff/backslash-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "62c0fb1b73af5aa4fd12bab07f0bc3b49b12ff3a821d24a1d9c0f5d6a55cd576"
+    },
+    "fixtures/vdiff/bad-adler.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "8a9e86f678991fbc88d3e5ce0e27d12703f9728a16a13b650dce141bcd637612"
+    },
+    "fixtures/vdiff/bad-base85.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "4febe9f04d5b87e4f974963728cf5ae23ac488f82ed649ce558ad59e6f3b8ea2"
+    },
+    "fixtures/vdiff/binary-add.json": {
+      "expect": "applies",
+      "sha256": "8a7c15a5ecc75c8d6af2eed27bd98e88c52bd1d452ca13ba80447189be18c528"
+    },
+    "fixtures/vdiff/binary-delete.json": {
+      "expect": "applies",
+      "sha256": "1865bdfc9ae425f52f7a118bb39491df1598acf10f1e52edef718fa817783818"
+    },
+    "fixtures/vdiff/binary-modify.json": {
+      "expect": "applies",
+      "sha256": "a3c9672436699c71d6bf5e1cc0e151d5864d4d1d192c6ad0ef2c1efee8d37cfa"
+    },
+    "fixtures/vdiff/binary-two-blocks.json": {
+      "expect": "applies",
+      "sha256": "eeaf58a41ef4b8bb44cbe0738c16616c27523a379e38536e685acc2187929648"
+    },
+    "fixtures/vdiff/compressed-literal.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "dc4d475f8c6699d522b40850ad637ea8fbd4a99ce5e4a4979288153a4718dc44"
+    },
+    "fixtures/vdiff/content-and-mode.json": {
+      "expect": "applies",
+      "sha256": "8ec3e330c4f871b45c1b5c7f830bd44b083122fe632a33d1630bf138d6fc8e33"
+    },
+    "fixtures/vdiff/crlf-content.json": {
+      "expect": "applies",
+      "sha256": "e945913ad0e70eb452586d7dd93704d039c09828d7c2b1184ec7b6c21f2cdcd1"
+    },
+    "fixtures/vdiff/delete-file.json": {
+      "expect": "applies",
+      "sha256": "9a41be03cf58ce6f385b555fa83ea01a64e52c61f45b4cb447d46177a76513dc"
+    },
+    "fixtures/vdiff/delete-last-in-dir.json": {
+      "expect": "applies",
+      "sha256": "217a345679b7edf2b4d54edfe374b647413aa0b880595d7ba6349e46cdf9978d"
+    },
+    "fixtures/vdiff/directory-in-place.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "813cbf8865182c7f023e7532bf67102339ca0b4a31bad4cfff02b0bcad5b1b52"
+    },
+    "fixtures/vdiff/dot-git-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "1bc9fa01e3840d533406965130ba9172258629e8d3a9890d5bdc706f8353da0e"
+    },
+    "fixtures/vdiff/dot-segment-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "e91f2ba04355cb9c830d20a507f0148c42fe6725db5e78f7e5dd647c3b8fffec"
+    },
+    "fixtures/vdiff/dotdot-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "340dbd0ed5b817f0dbf2e6b53acdf4162a84573ff13778adb052eb8e78187816"
+    },
+    "fixtures/vdiff/duplicate-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "e6c95f6c3edf2ae42b7f1ecc558addc559d1c98c7e701a9a0096230de9cb1826"
+    },
+    "fixtures/vdiff/empty-file-add.json": {
+      "expect": "applies",
+      "sha256": "d6b9d2082bcf28c8dd254e2fc47a66b65d957fc21d5ad4facd4448dd24518337"
+    },
+    "fixtures/vdiff/empty-file-delete.json": {
+      "expect": "applies",
+      "sha256": "4bcb3cb4a66b3cb5735c6c3d934c1e32aca9de87d394e1f2d826d26074860e86"
+    },
+    "fixtures/vdiff/empty.json": {
+      "expect": "applies",
+      "sha256": "249362dae718be4af875b8331885736f976a94fa94d92a06a9df11192d3dbc52"
+    },
+    "fixtures/vdiff/exec-add.json": {
+      "expect": "applies",
+      "sha256": "91006d58e95b5113197069881bcd18b090b64fe06b0ac8233b7331bdb08be104"
+    },
+    "fixtures/vdiff/file-in-place-of-dir.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "bcedcc0da9c56eea1c7427d351cdbc0f61505380d71e577071acd4f7ba55e014"
+    },
+    "fixtures/vdiff/file-to-link.json": {
+      "expect": "applies",
+      "sha256": "1b82436af736f8b167dd6e065405ff3b0861656c6e8a12bfaf588bb7b166d013"
+    },
+    "fixtures/vdiff/header-extra-member.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "81e257aa2f2c7a9ad28d15eb18aa4c13bec4099efa77d0ad1e5298880a6f1b20"
+    },
+    "fixtures/vdiff/hunk-wrong-position.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "13b53bca8fea8233d50c59ce7127775feda02508f33010192d6fd49697af1bd8"
+    },
+    "fixtures/vdiff/link-absolute.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "4df0febb3d3d32f68a1e1b7f40a1b3d4015ba8f7a7eaff965d25e69013369dd1"
+    },
+    "fixtures/vdiff/link-escapes.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "21fb98877c976c47d93483f9b7f7fd7cf1fe38ede46771bad9d24d5325905937"
+    },
+    "fixtures/vdiff/link-retarget.json": {
+      "expect": "applies",
+      "sha256": "2d16926b1da8c2f0af427f8422e04e8689abfd9577041f545d59d5ad1b259071"
+    },
+    "fixtures/vdiff/link-to-file.json": {
+      "expect": "applies",
+      "sha256": "b5338c61ccab3998404518a5b52d3949bfd0ea54e60f6c21e83cc1af2accc925"
+    },
+    "fixtures/vdiff/literal-size-mismatch.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "be146be4f5156f542d1c4b748cd0ac5e73db83fa27f1504ddce2d1c26dac44f3"
+    },
+    "fixtures/vdiff/many-files-sorted.json": {
+      "expect": "applies",
+      "sha256": "4016a5a30101e57039fc5c2c3dd033163318be899ba6b1dd4f22e1a28cfa6a9c"
+    },
+    "fixtures/vdiff/missing-section.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "34a4aeb934baf491848635a59ccf0aa1f04ce48acec8cc678a77df1d64184fd6"
+    },
+    "fixtures/vdiff/mode-exec.json": {
+      "expect": "applies",
+      "sha256": "932d85fd7ee0771b72be1840a3440210fbe7346b720e087bdbb3979cedf17819"
+    },
+    "fixtures/vdiff/modify-text.json": {
+      "expect": "applies",
+      "sha256": "869af2c97e2a40360034a75b86e41d238064849a22236fce94e087bac937e74b"
+    },
+    "fixtures/vdiff/nested-new-dirs.json": {
+      "expect": "applies",
+      "sha256": "65a5f216999c8a254fbcdfda0ae5b7ea865696f9c4fafd26397496bc7e2c3971"
+    },
+    "fixtures/vdiff/newline-eof-added.json": {
+      "expect": "applies",
+      "sha256": "74dcf43b43b3ca3125a6b38871e71d45e48ef692d38dc8d06a4d4fc48d9b0e07"
+    },
+    "fixtures/vdiff/no-final-line-feed.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "53f31d9f21dca1ac2d9613fe13a249863fbd9ce4586b54aba9725e130943f131"
+    },
+    "fixtures/vdiff/no-header.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "baf95533d8e16e233be384abcfff0b135e8d00aa3f6861decde98a2398047cbb"
+    },
+    "fixtures/vdiff/no-newline-eof.json": {
+      "expect": "applies",
+      "sha256": "716901207c8bc922aa29ddc5ee86bbcb241808021b0a8022b86219875acbb7d0"
+    },
+    "fixtures/vdiff/null-pair-mismatch.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "218c69d2eb56f088a9924145781cea40da6562c7c9e9a41f5500966db5e58f8e"
+    },
+    "fixtures/vdiff/path-with-spaces.json": {
+      "expect": "applies",
+      "sha256": "86af85f246478febf08ec0449a200a622cdb9afd2a90bfcb9cc7c3ec9f15e2eb"
+    },
+    "fixtures/vdiff/section-mode-mismatch.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "a7ba929ac0b3e583bbb06bb958898d20c01ce91e5ca4054c3bad2b8542db35f0"
+    },
+    "fixtures/vdiff/stale-added-exists.json": {
+      "expect": "stale_revision",
+      "sha256": "7460f18b9545af46be01cda3575f3f3a550ff81185979ee98a76178e3c5f608a"
+    },
+    "fixtures/vdiff/stale-content.json": {
+      "expect": "stale_revision",
+      "sha256": "94205c987ad4b79d71fce786de4adde45397a986c3af6f9bd60b89b82801b8ab"
+    },
+    "fixtures/vdiff/stale-deleted-missing.json": {
+      "expect": "stale_revision",
+      "sha256": "bef460ce2f04ea59adf2f7967651d0f7bf2c76c12fa5fb6deb727e61fd501f5b"
+    },
+    "fixtures/vdiff/stale-mode.json": {
+      "expect": "stale_revision",
+      "sha256": "371e9473dd0cb7f7e32f0a557ac3eb88da0fc323e162d47e7acadb946c82b1b4"
+    },
+    "fixtures/vdiff/stale-several.json": {
+      "expect": "stale_revision",
+      "sha256": "ae429764eefdd47ee44d007875ff66da2047b4843e9d860797c72b0027907d46"
+    },
+    "fixtures/vdiff/tab-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "c5ba81c323c4c26a022ad9711cdf1ad6f3444436af5d009073f21575a862151a"
+    },
+    "fixtures/vdiff/tampered-hunk.json": {
+      "expect": "validation_failed",
+      "reason": "digest_mismatch",
+      "sha256": "a44919caf10643a8d6751c8c063d7c0a51a8c87472c8fc75efb3d3c1ccc4df44"
+    },
+    "fixtures/vdiff/tampered-reverse-literal.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "1eb4bf738f3d88bc0d8c8951adb3437259d0be8af112add5d877737886c2ba62"
+    },
+    "fixtures/vdiff/text-to-binary.json": {
+      "expect": "applies",
+      "sha256": "7fecdc69de7a5e6044a7033fafa1dd42ecbaed15eca8fd1224594b573a384d4e"
+    },
+    "fixtures/vdiff/trailing-space-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "4caf325ab9996dc7109ec9e65be81c10c4df9ed5305fea46ac5edbd547d6bd0c"
+    },
+    "fixtures/vdiff/two-hunks.json": {
+      "expect": "applies",
+      "sha256": "ea0669ce3071889227eacbcc024e385fc18fc278a132d002bb1e64db86ce8341"
+    },
+    "fixtures/vdiff/unicode-path.json": {
+      "expect": "applies",
+      "sha256": "3bad3dfaa4ffe2fdc7ed37c4b3020e3fcdbf6b8b18a7be49cfe69e9e25dd4ceb"
+    },
+    "fixtures/vdiff/unlisted-section.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "f965de99870b0aa739b41a83ed68d7e5a3dd006e22f8b0894388071a1c071ba8"
+    },
+    "fixtures/vdiff/unsorted-files.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "abd767ac42a0a139d99812c514a6186eb595b3031aafef417f98f4af2bf812a5"
+    },
+    "fixtures/vdiff/write-through-existing-link.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "2f06dfc19d277c6ea5d9d392974abee7f36039a03840d5d263be0274669eca97"
+    },
+    "fixtures/vdiff/write-through-new-link.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "0aef3776b00d043a9c485034cbf72303ae875af29bb97a8521854ca2873c9b0c"
     }
   }
 }

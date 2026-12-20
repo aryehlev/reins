@@ -1,0 +1,20 @@
+{
+  "description": "A path with a `..` segment. Refused before anything is read.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_a71f36ea13c0805e5157f4c76d6c4a6cef7d2466c263e63bd7c836f25accbf1e\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"../escape.txt\",\"result\":\"sha256:54034ac5c6e9ea95734ec2b729fd6d62abf64af34a9f9ce5d466cb788191a73d\",\"result_mode\":\"100644\"}\n\ndiff --git a/../escape.txt b/../escape.txt\nnew file mode 100644\n--- /dev/null\n+++ b/../escape.txt\n@@ -0,0 +1,1 @@\n+out\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "../escape.txt"
+      }
+    }
+  }
+}

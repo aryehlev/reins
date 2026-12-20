@@ -8,11 +8,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
-use reins_core::store::{
-    ArtifactRecord, Commit, EffectRecord, MemoryStore, RunHead, Store, StoreError, StoredRun,
-};
-use reins_protocol::ident::{EffectId, RunId};
+use reins_core::store::{MemoryStore, Store};
 use reins_runtime::{RuntimeOptions, Settings};
 use serde_json::{json, Value};
 use support::http::*;
@@ -39,16 +35,15 @@ struct Mixed {
 
 impl Mixed {
     async fn start(store: Arc<dyn Store>) -> Mixed {
+        Self::start_with(store, json!({"stdio": true})).await
+    }
+
+    /// A runtime whose `http` settings are merged with `http`.
+    async fn start_with(store: Arc<dyn Store>, http: Value) -> Mixed {
         let dir = tempfile::tempdir().unwrap();
         let host_token = fake_token("host");
         let worker_token = fake_token("worker");
-        let settings = settings_json(
-            dir.path(),
-            &host_token,
-            &worker_token,
-            json!({"stdio": true}),
-            json!({}),
-        );
+        let settings = settings_json(dir.path(), &host_token, &worker_token, http, json!({}));
         let settings = Settings::from_json(&settings.to_string()).expect("valid settings");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -277,91 +272,30 @@ async fn a_recovery_over_http_is_served_nothing_the_pipe_host_serves_and_an_http
     second.host.close().await;
 }
 
-/// A store that refuses the mark of a run started over HTTP.
-struct NoMark(MemoryStore);
-
-#[async_trait]
-impl Store for NoMark {
-    async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
-        self.0.create(commit).await
-    }
-    async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
-        self.0.load(run).await
-    }
-    async fn head(&self, run: &RunId) -> Result<Option<RunHead>, StoreError> {
-        self.0.head(run).await
-    }
-    async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
-        self.0.commit(commit).await
-    }
-    async fn events(
-        &self,
-        run: &RunId,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<Value>, StoreError> {
-        self.0.events(run, after, limit).await
-    }
-    async fn effect(
-        &self,
-        run: &RunId,
-        effect: &EffectId,
-    ) -> Result<Option<EffectRecord>, StoreError> {
-        self.0.effect(run, effect).await
-    }
-    async fn artifact(
-        &self,
-        run: &RunId,
-        reference: &str,
-    ) -> Result<Option<ArtifactRecord>, StoreError> {
-        self.0.artifact(run, reference).await
-    }
-    async fn put_artifact(&self, run: &RunId, artifact: ArtifactRecord) -> Result<(), StoreError> {
-        if artifact.descriptor.reference.as_str() == "x-origin" {
-            return Err(StoreError::Unavailable("the test store refuses it".into()));
-        }
-        self.0.put_artifact(run, artifact).await
-    }
-    async fn acquire(
-        &self,
-        run: &RunId,
-        owner: &str,
-        now_ms: u64,
-        until_ms: u64,
-    ) -> Result<u64, StoreError> {
-        self.0.acquire(run, owner, now_ms, until_ms).await
-    }
-    async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
-        self.0.release(run, owner).await
-    }
-    async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
-        self.0.runs().await
-    }
-}
-
+/// A pipe host sees every run, those of an HTTP principal limited to its own runs included;
+/// that principal does not see the runs the pipe host started (section 11.2, revision 1.4).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_run_started_over_http_whose_mark_cannot_be_stored_is_cancelled() {
-    let store: Arc<dyn Store> = Arc::new(NoMark(MemoryStore::new()));
-    let server = Server::with_options(json!({}), json!({}), move |options| {
-        options.with_store(store)
-    })
+async fn a_pipe_host_sees_the_runs_of_a_principal_limited_to_its_own() {
+    let mixed = Mixed::start_with(
+        Arc::new(MemoryStore::new()),
+        json!({"stdio": true, "principals": {"host": {"runs": "own"}}}),
+    )
     .await;
-    server.announce(worker_provides()).await;
-    let started = server.post("/v1/runs", remote_run("unmarked", false)).await;
+    let started = mixed.post(true, "/v1/runs", remote_run("h1", false)).await;
     assert_eq!(started.status, 200, "{:?}", started.json());
-    let result = server.settle("unmarked").await;
-    assert_eq!(result["status"], "cancelled", "{result}");
-    let events = server.events("unmarked").await;
-    let cancelled = events
-        .iter()
-        .find(|event| event["type"] == "run.cancelled")
-        .expect("run.cancelled");
-    assert!(
-        cancelled["reason"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("started over HTTP"),
-        "{cancelled}"
-    );
-    server.stop().await;
+    let result = mixed.host.ok("result", json!({"run": "h1"})).await;
+    assert_eq!(result["run"], "h1", "{result}");
+    let mut piped = remote_run("p1", false);
+    piped["config"]["tools"] = json!(["ci.deploy"]);
+    mixed.host.ok("start", piped).await;
+    let get = |target: &'static str| {
+        let auth = mixed.host_auth.clone();
+        let address = mixed.address;
+        async move { send(address, "GET", target, &[("Authorization", auth.as_str())], None).await }
+    };
+    assert_eq!(get("/v1/runs/h1/result").await.status, 200);
+    let theirs = get("/v1/runs/p1/result").await;
+    assert_eq!(theirs.status, 404, "{:?}", theirs.json());
+    assert_eq!(theirs.data(), json!({"run": "p1"}));
+    mixed.host.close().await;
 }

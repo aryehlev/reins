@@ -250,7 +250,10 @@ async fn a_script_survives_a_new_engine_while_it_waits_for_an_approval() {
         .unwrap();
     let result = ended(&second, &run).await;
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
-    assert_eq!(result.output, Some(json!({"revision": "rev_2"})));
+    assert_eq!(
+        result.output,
+        Some(json!({"revision": shout_revision(SECOND_PATCHED)}))
+    );
     assert_eq!(patch.executions(), 1);
     assert_eq!(
         model.calls().len(),

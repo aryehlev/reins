@@ -8,7 +8,7 @@
 //
 //   - this package, in the host process: the controller (Controller), the scripted editor
 //     (ScriptedEditor), the approval decisions (Drive, ApproveCrateEdits) and the delivery of
-//     the result (Deliver, VerifiedDiff);
+//     the result (Deliver, with the binding's verified-diff applier);
 //   - reins-runtime, a child process of the host: the engine, the store (memory or SQLite),
 //     the workspaces (a disposable copy of testdata/project and one fork per trial), the
 //     built-in tools workspace.read, workspace.list, workspace.fork and workspace.apply_patch,
@@ -19,6 +19,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -300,28 +302,20 @@ type Delivery struct {
 }
 
 // Deliver is the host's side of the plan's "the host receives the verified diff and chooses
-// whether to apply it": it reads the diff of a completed run, checks its digest and revisions,
-// copies the project to dest (which must not exist) and applies the diff there, every base
-// digest checked first. The project itself is never changed.
+// whether to apply it": it reads the verified diff of a completed run with the binding
+// (reins.Run.VerifiedDiff, which checks the digest, size and revisions the result states),
+// copies the project to dest (which must not exist) and applies the diff there with the
+// binding's applier of protocol section 5.6 (reins.VerifiedDiff.ApplyTo): every path is checked
+// against its base digest and mode, and the result against its own, before anything is
+// written. The project itself is never changed.
 func Deliver(ctx context.Context, run *reins.Run, result reins.RunResult, project, dest string) (Delivery, error) {
 	if result.Status != reins.StatusCompleted || len(result.Diffs) != 1 {
 		return Delivery{}, fmt.Errorf("harness: nothing to deliver: the run is %s with %d diffs", result.Status, len(result.Diffs))
 	}
 	ref := result.Diffs[0]
-	content, _, err := run.ReadArtifact(ctx, ref.Ref)
-	if err != nil {
-		return Delivery{}, err
-	}
-	if ref.Digest != "" && Digest(content) != ref.Digest {
-		return Delivery{}, fmt.Errorf("harness: the diff %s does not have the digest the result states", ref.Ref)
-	}
-	diff, err := ParseVerifiedDiff(content)
+	diff, err := run.VerifiedDiff(ctx, ref)
 	if err != nil {
 		return Delivery{}, fmt.Errorf("harness: the diff %s: %w", ref.Ref, err)
-	}
-	if diff.BaseRevision != ref.BaseRevision || diff.Revision != ref.Revision {
-		return Delivery{}, fmt.Errorf("harness: the diff %s leads from %s to %s, the result says %s to %s",
-			ref.Ref, diff.BaseRevision, diff.Revision, ref.BaseRevision, ref.Revision)
 	}
 	if _, err := os.Lstat(dest); err == nil {
 		return Delivery{}, fmt.Errorf("harness: %s already exists", dest)
@@ -329,11 +323,21 @@ func Deliver(ctx context.Context, run *reins.Run, result reins.RunResult, projec
 	if err := CopyTree(project, dest); err != nil {
 		return Delivery{}, err
 	}
-	files, err := diff.ApplyTo(dest)
-	if err != nil {
+	if err := diff.ApplyTo(dest); err != nil {
 		return Delivery{}, err
 	}
+	files := make([]string, 0, len(diff.Files))
+	for _, file := range diff.Files {
+		files = append(files, file.Path)
+	}
 	return Delivery{Diff: ref, Dir: dest, Files: files}, nil
+}
+
+// Digest is the "sha256:<hex>" digest of content, as verification lines and artifact
+// descriptors state it.
+func Digest(content []byte) string {
+	sum := sha256.Sum256(content)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // CopyTree copies the directories and regular files of source to dest, leaving out build

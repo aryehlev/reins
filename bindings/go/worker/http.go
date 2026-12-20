@@ -99,7 +99,7 @@ func ServeHTTP(ctx context.Context, opts HTTPOptions) error {
 	client, err := reins.ConnectHTTP(stopping, url, token, reins.HTTPOptions{
 		Host:         reins.PeerInfo{Name: settled.Name, Version: settled.Version},
 		Capabilities: settled.Capabilities,
-		Controllers:  settled.Controllers, Tools: settled.Tools, Models: settled.Models,
+		Controllers:  settled.Controllers, Tools: settled.Tools, Models: settled.Models, Policies: settled.Policies,
 		Worker: name, Leases: opts.Leases, RequestTimeout: opts.RequestTimeout, HTTPClient: opts.HTTPClient,
 		ShutdownTimeout: settled.Grace, Logf: settled.Logf,
 	})

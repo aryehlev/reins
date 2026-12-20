@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::store::ArtifactRecord;
-use reins_core::tool::{Forks, Reconciliation, Tool, ToolCall, ToolOutput};
-use reins_core::workspace::{OpenWorkspace, Workspace};
+use reins_core::tool::{Discards, Forks, Reconciliation, Tool, ToolCall, ToolOutput};
+use reins_core::workspace::{OpenWorkspace, Workspace, WorkspaceProvider};
 #[cfg(unix)]
 use reins_protocol::common::IsolationLevel;
 use reins_protocol::common::{
@@ -18,8 +18,8 @@ use reins_protocol::common::{
 use reins_protocol::ident::{Id, RunId, WorkspaceId};
 use reins_protocol::{CompiledSchema, ErrorCode, ErrorObject};
 use reins_tools::tools::{
-    ApplyPatch, CheckList, DiffTool, ForkTool, GitDiff, GitLog, GitShow, GitStatus, ListTool,
-    ReadTool, SearchTool, WriteTool,
+    ApplyPatch, CheckList, DiffTool, DiscardTool, ForkTool, GitDiff, GitLog, GitShow, GitStatus,
+    ListTool, ReadTool, SearchTool, WriteTool,
 };
 use reins_tools::{
     ArtifactSink, CheckProfile, CheckTool, Counts, DirWorkspace, DirWorkspaces, ExecConfig,
@@ -63,6 +63,7 @@ async fn fixture(kind: WorkspaceKind, files: &[(&str, &[u8])]) -> Fixture {
             spec,
             parent: None,
             reopen: false,
+            source: None,
         })
         .await
         .unwrap();
@@ -83,18 +84,11 @@ async fn make_call(tool: &dyn Tool, workspace: &Arc<DirWorkspace>, args: Value) 
         revision: workspace.revision().await.unwrap(),
         grants: spec.effects.clone(),
     };
-    ToolCall {
-        call: Id::new("call_1").unwrap(),
-        effect: Id::new("effect_1").unwrap(),
-        run: RunId::new("run_1").unwrap(),
-        tool: spec.name,
-        args: args.as_object().unwrap().clone(),
-        deadline_ms: 60_000,
-        handle: Some(handle),
-        workspace: Some(workspace.clone() as Arc<dyn Workspace>),
-        base_hashes: None,
-        forks: None,
-    }
+    let mut call = ToolCall::for_test(spec.name, args.as_object().unwrap().clone());
+    call.effect = Id::new("effect_1").unwrap();
+    call.handle = Some(handle);
+    call.workspace = Some(workspace.clone() as Arc<dyn Workspace>);
+    call
 }
 
 /// Invoke a tool the way the engine does: arguments that pass the input schema, a value checked
@@ -204,6 +198,7 @@ fn every_tool_declares_compilable_schemas_and_unique_names() {
             "git.status",
             "workspace.apply_patch",
             "workspace.diff",
+            "workspace.discard",
             "workspace.fork",
             "workspace.list",
             "workspace.read",
@@ -229,6 +224,68 @@ fn every_tool_declares_compilable_schemas_and_unique_names() {
     assert!(!idempotence["exec.run"]);
     assert!(idempotence["check"]);
     assert!(idempotence["workspace.read"]);
+    assert!(idempotence["workspace.discard"]);
+}
+
+fn names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
+    tools
+        .iter()
+        .map(|tool| tool.spec().name.to_string())
+        .collect()
+}
+
+#[test]
+fn fs_read_tools_declare_only_fs_read() {
+    let toolbox = Toolbox::new(Arc::new(Executor::new()));
+    let tools = toolbox.fs_read_tools();
+    assert_eq!(
+        names(&tools),
+        [
+            "workspace.read",
+            "workspace.list",
+            "workspace.search",
+            "workspace.diff"
+        ]
+    );
+    for tool in &tools {
+        assert_eq!(tool.spec().effects, vec![EffectClass::FsRead]);
+    }
+    // Every tool declaring fs.read alone is among them, but for fork (which creates a
+    // workspace) and check.list (which reads no workspace content).
+    let mut fs_read_only = names(&toolbox.tools_declaring_only(&vec![EffectClass::FsRead]));
+    fs_read_only.retain(|name| name != "workspace.fork" && name != "check.list");
+    fs_read_only.sort();
+    let mut expected = names(&tools);
+    expected.sort();
+    assert_eq!(fs_read_only, expected);
+}
+
+#[test]
+fn tools_declaring_only_filters_by_subset() {
+    let toolbox = Toolbox::new(Arc::new(Executor::new()));
+    let all = toolbox.tools();
+    let everything: Vec<EffectClass> = all.iter().flat_map(|tool| tool.spec().effects).collect();
+    assert_eq!(
+        names(&toolbox.tools_declaring_only(&everything)),
+        names(&all)
+    );
+    let read = names(&toolbox.tools_declaring_only(&vec![EffectClass::FsRead]));
+    assert!(read.contains(&"workspace.fork".to_string()), "{read:?}");
+    assert!(read.contains(&"check.list".to_string()), "{read:?}");
+    for name in ["workspace.write", "workspace.discard", "check", "exec.run"] {
+        assert!(!read.contains(&name.to_string()), "{name} in {read:?}");
+    }
+    let write =
+        names(&toolbox.tools_declaring_only(&vec![EffectClass::FsRead, EffectClass::FsWrite]));
+    for name in [
+        "workspace.write",
+        "workspace.apply_patch",
+        "workspace.discard",
+    ] {
+        assert!(write.contains(&name.to_string()), "{name} not in {write:?}");
+    }
+    assert!(!write.contains(&"exec.run".to_string()), "{write:?}");
+    assert!(toolbox.tools_declaring_only(&vec![]).is_empty());
 }
 
 // ----------------------------------------------------------------------------------------
@@ -699,6 +756,7 @@ async fn apply_patch_handles_renames_modes_and_binary_verified_diffs() {
             ),
             parent: None,
             reopen: false,
+            source: None,
         })
         .await
         .unwrap();
@@ -778,6 +836,216 @@ async fn fork_creates_a_workspace_through_the_engine_registry() {
         .await
         .unwrap();
     assert_eq!(fs::read(ws.path().join("a.txt")).unwrap(), b"1\n");
+}
+
+#[tokio::test]
+async fn read_and_list_at_a_revision() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[
+            ("a.txt", b"1\n"),
+            ("sub/b.txt", b"bee\n"),
+            ("sub/c.bin", b"\0\x01"),
+        ],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let before = ws.revision().await.unwrap();
+    ws.write("a.txt", Some(b"two\n".to_vec())).await.unwrap();
+    ws.write("sub/b.txt", None).await.unwrap();
+    ws.write("d.txt", Some(b"d\n".to_vec())).await.unwrap();
+
+    let old = invoke(&ReadTool, ws, json!({"path": "a.txt", "revision": before}))
+        .await
+        .unwrap();
+    assert_eq!(old["content"], "1\n");
+    assert_eq!(old["digest"], sha(b"1\n"));
+    assert_eq!(old["size"], 2);
+    let now = invoke(&ReadTool, ws, json!({"path": "a.txt"}))
+        .await
+        .unwrap();
+    assert_eq!(now["content"], "two\n");
+    let gone = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "sub/b.txt", "revision": before}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gone["content"], "bee\n");
+    let missing = invoke(&ReadTool, ws, json!({"path": "d.txt", "revision": before}))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    assert_eq!(missing.data_member("file"), Some(&json!("d.txt")));
+    let unknown = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "a.txt", "revision": "rev_unknown"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+    assert_eq!(unknown.data_member("revision"), Some(&json!("rev_unknown")));
+
+    let listed = invoke(&ListTool, ws, json!({"revision": before}))
+        .await
+        .unwrap();
+    assert_eq!(listed["files"], json!(["a.txt", "sub/b.txt", "sub/c.bin"]));
+    assert_eq!(listed["total"], 3);
+    assert!(listed.get("entries").is_none(), "{listed}");
+    let detailed = invoke(
+        &ListTool,
+        ws,
+        json!({"revision": before, "details": true, "glob": "sub/*", "max_entries": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detailed["files"], json!(["sub/b.txt"]));
+    assert_eq!(
+        detailed["entries"],
+        json!([{"path": "sub/b.txt", "kind": "file", "size": 4}])
+    );
+    assert_eq!(detailed["total"], 2);
+    assert_eq!(detailed["truncated"], true);
+    let current = invoke(&ListTool, ws, json!({"details": true}))
+        .await
+        .unwrap();
+    assert_eq!(current["files"], json!(["a.txt", "d.txt", "sub/c.bin"]));
+    assert_eq!(
+        current["entries"],
+        json!([
+            {"path": "a.txt", "kind": "file", "size": 4},
+            {"path": "d.txt", "kind": "file", "size": 2},
+            {"path": "sub/c.bin", "kind": "file", "size": 2},
+        ])
+    );
+    let unknown = invoke(&ListTool, ws, json!({"revision": "rev_unknown"}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, ErrorCode::NotFound);
+    assert_eq!(unknown.data_member("revision"), Some(&json!("rev_unknown")));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn list_details_report_executables_and_links() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = fixture(
+        WorkspaceKind::Local,
+        &[("run.sh", b"#!/bin/sh\n"), ("a.txt", b"a\n")],
+    )
+    .await;
+    fs::set_permissions(
+        fixture.root.join("run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("a.txt", fixture.root.join("link")).unwrap();
+    let ws = &fixture.workspace;
+    let expected = json!([
+        {"path": "a.txt", "kind": "file", "size": 2},
+        {"path": "link", "kind": "link", "size": 5},
+        {"path": "run.sh", "kind": "executable", "size": 10},
+    ]);
+    let current = invoke(&ListTool, ws, json!({"details": true}))
+        .await
+        .unwrap();
+    assert_eq!(current["entries"], expected);
+    let revision = ws.revision().await.unwrap();
+    fs::remove_file(fixture.root.join("link")).unwrap();
+    let past = invoke(
+        &ListTool,
+        ws,
+        json!({"details": true, "revision": revision}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(past["entries"], expected);
+}
+
+#[tokio::test]
+async fn large_files_at_a_revision_are_read_in_part() {
+    let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+    let big: String = line.repeat((17 << 20) / line.len() + 1);
+    let fixture = fixture(WorkspaceKind::Disposable, &[("big.txt", big.as_bytes())]).await;
+    let ws = &fixture.workspace;
+    let revision = ws.revision().await.unwrap();
+    ws.write("big.txt", Some(b"small\n".to_vec()))
+        .await
+        .unwrap();
+    let read = invoke(
+        &ReadTool,
+        ws,
+        json!({"path": "big.txt", "revision": revision}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["size"], big.len());
+    assert_eq!(read["digest"], sha(big.as_bytes()));
+    assert_eq!(read["truncated"], true);
+    assert_eq!(read["content"].as_str().unwrap().len(), 65536);
+}
+
+/// A registry over the fixture's provider, for run `run_1` whose default workspace is `ws_1`.
+fn discards(fixture: &Fixture, known: &[&str]) -> Discards {
+    Discards::new(
+        RunId::new("run_1").unwrap(),
+        Some(WorkspaceId::new("ws_1").unwrap()),
+        known.iter().map(|id| WorkspaceId::new(*id).unwrap()),
+        Arc::new(fixture.provider.clone()) as Arc<dyn WorkspaceProvider>,
+    )
+}
+
+#[tokio::test]
+async fn discard_removes_a_fork_and_refuses_the_default_workspace() {
+    let fixture = fixture(WorkspaceKind::Disposable, &[("a.txt", b"1\n")]).await;
+    let ws = &fixture.workspace;
+    let without = invoke(&DiscardTool, ws, json!({})).await.unwrap_err();
+    assert_eq!(without.code, ErrorCode::ToolFailed);
+
+    let registry = discards(&fixture, &["ws_1", "ws_2"]);
+    let mut call = make_call(&DiscardTool, ws, json!({})).await;
+    call.discards = Some(registry.clone());
+    let refused = run_call(&DiscardTool, call).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::ValidationFailed);
+    assert_eq!(refused.data_member("stage"), Some(&json!("input")));
+    assert_eq!(
+        refused.data_member("reason"),
+        Some(&json!("default_workspace"))
+    );
+    assert!(ws.read("a.txt").await.unwrap().is_some());
+
+    ws.fork(WorkspaceId::new("ws_2").unwrap()).await.unwrap();
+    let reopen = || OpenWorkspace {
+        run: RunId::new("run_1").unwrap(),
+        id: WorkspaceId::new("ws_2").unwrap(),
+        spec: DirWorkspaces::spec(WorkspaceKind::Disposable, &fixture.root, vec![]),
+        parent: Some(WorkspaceId::new("ws_1").unwrap()),
+        reopen: true,
+        source: None,
+    };
+    let fork = fixture.provider.open_dir(reopen()).await.unwrap();
+    let tree = fork.path().to_path_buf();
+    assert!(tree.join("a.txt").exists());
+    for _ in 0..2 {
+        let mut call = make_call(&DiscardTool, &fork, json!({})).await;
+        call.discards = Some(registry.clone());
+        let output = run_call(&DiscardTool, call).await.unwrap().value;
+        assert_eq!(output, json!({"discarded": "ws_2"}));
+    }
+    assert!(!tree.exists(), "the fork's copy is deleted");
+    assert_eq!(
+        registry.discarded(),
+        vec![WorkspaceId::new("ws_2").unwrap()]
+    );
+    let read = fork.read("a.txt").await.unwrap_err();
+    assert_eq!(read.code, ErrorCode::NotFound);
+    assert_eq!(read.data_member("workspace"), Some(&json!("ws_2")));
+    let reopened = fixture.provider.open(reopen()).await.unwrap();
+    let after = reopened.list().await.unwrap_err();
+    assert_eq!(after.code, ErrorCode::NotFound);
+    assert_eq!(after.data_member("workspace"), Some(&json!("ws_2")));
 }
 
 // ----------------------------------------------------------------------------------------

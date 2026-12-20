@@ -17,7 +17,9 @@ breaking.
 Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over four phases
 ([`docs/roadmap.md`](docs/roadmap.md), section 4). The entries marked "1.4" below are its first phase, which is
 complete: the specification and the packages that implement it (the engine, the runtime, the Go, Python and
-TypeScript bindings, the platforms and the conformance results). Revision 1.4 is unreleased.
+TypeScript bindings, the platforms and the conformance results). The entries marked "1.4 phase 2" are its
+second phase (workspaces across runs, verified diffs, retention and ownership), whose specification is written
+and whose implementation is in progress. Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
 type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
@@ -71,6 +73,51 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `budget_exceeded`, `bound` names the bound, `size` is the measured value.
 - `VERSIONING.md` records 1.4 (current revision) and the kind *worker*; `openapi.yaml` `info.version` is
   `1.4`.
+
+#### Protocol, revision 1.4, phase 2 (`protocol/`)
+
+- **Verified diffs** (section 5.6, new): the format of a diff artifact that starts with `reins-diff: ` (a
+  header with `base_revision` and `revision`, one `reins-file` line per changed path with the digests and modes
+  before and after, then git-style text and binary patches whose literals are zlib streams of stored blocks
+  only) and the apply algorithm (header, paths, body, current state, base check, apply in memory at exact hunk
+  positions, result check, confinement of paths and symbolic links, then write). Refusals are
+  `validation_failed` with `data.stage` `input`, `data.reason` `bad_format`, `bad_path`, `not_regular` or
+  `digest_mismatch` and `data.file`, or `stale_revision` with `data.paths` and `data.expected`. 61
+  self-describing fixtures under `protocol/fixtures/vdiff/` (manifest member `vdiff`), played by an applier of
+  `tools/validate.py` (check 16) and by `adapters/tools/tests/vdiff_fixtures.rs`.
+- **Revisions across runs** (10.10): equal content SHOULD get equal revision identifiers in every run of a
+  store; a tool MAY accept another run's revision and MUST then refuse one from another `root` (`not_found`,
+  `data.revision`); a linked tool MAY discard a fork, never the default workspace (`validation_failed`,
+  `data.reason` `default_workspace`); an action that names a discarded fork fails with `not_found` and
+  `data.workspace`.
+- **Retention** (10.3): a runtime MAY reclaim the workspaces of final runs and remove final runs after
+  documented periods; a removed run is `not_found`.
+- **Ownership** (4.3, 8.9, 10.3): `run_owned` carries `data.retry_after_ms`
+  (`valid/common/ErrorReply/conflict-run-owned.json`); a runtime MAY take over at once a run whose owner the
+  operating system proves ended; the `resume` description of `openapi.yaml`.
+- **Principals** (11.2): a host principal may be restricted to the runs it started (every other run is
+  `not_found`) and to listed remote workers (`denied` at `start`); `http/events/not-own-run.json`; the
+  descriptions of the host operations and of `not_found` in `openapi.yaml`.
+- **Stores** (8.3, 9): where runs are kept is a setting of the runtime process, not part of a run.
+- **Policies served by workers** (3.3, 7.2, 7.8, 9, 11.4, 11.6, 13): the worker capability `policies` and the
+  host capability `worker_policies`; the definition `WorkerPolicy` (`{"kind":"worker","worker","name"}`) as a
+  new alternative of `Policy`; `WorkerProvides.policies`, which `WorkerHelloResult` and `WorkerAnnouncement`
+  accept only with `policies` in `capabilities`; the start check (`/config/policy/worker`,
+  `/config/policy/name`); policy queries leased to remote workers; a remote worker announces the members a
+  worker capability permits only after the response lists it. Fixtures `WorkerHelloReply/policies.json`,
+  `WorkerAnnouncement/policies.json`, `Lease/policy-query.json`, `RunConfig/worker-policy.json`, two invalid
+  `RunConfig/worker-policy-*` fixtures, `WorkerAnnouncement/policies-without-capability.json` and
+  `http/announce/policies.json`; the `announce` description of `openapi.yaml`.
+- `VERSIONING.md` records phase 2 in the 1.4 entry, with why each change is not breaking; sections 14 and 15
+  of `README.md` gain the rows of these changes.
+
+#### Rust crates, 1.4 phase 2
+
+- `reins-protocol`: `HostCapability::WorkerPolicies` (`worker_policies`), `WorkerCapability::Policies`
+  (`policies`), `config::WorkerPolicy` (`worker`, `name`) with `WorkerPolicyKind`, the variant
+  `Policy::Worker`, and the member `WorkerProvides::policies`. **Struct literals and matches:** code that
+  builds a `WorkerProvides` with a struct literal must add `policies: None`, and an exhaustive `match` on
+  `Policy` needs an arm for `Policy::Worker`.
 
 #### Rust crates, 1.4 phase 1
 
@@ -170,6 +217,18 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - `workers-remote-durable-lease` uses a lease of 2 s (was 0.5 s), so a slow restart cannot outlast it; the
   description of `controller-decide-no-deadline` no longer claims to exercise a resent request.
 
+
+#### Conformance, 1.4 phase 2
+
+- Scenarios `workspaces-discard-fork` (a discarded fork is `not_found`, the default workspace cannot be
+  discarded), `recovery-kill-takeover` (the default lease, and `resume` within 3 s after a kill),
+  `http-run-scope` (a principal restricted to its own runs), `permissions-worker-policy` (a policy served by
+  a remote worker), and `permissions-host-policy-cancelled` with its HTTP variant
+  `permissions-worker-policy-cancelled` (a policy query is cancelled with its run). They have no results yet:
+  the runners play them once the packages of phase 2 are in.
+- The scenario format gains the principal `tenant` (`conformance-tenant`, a host principal with `runs` `own`)
+  and the policy rule `block`; a host that serves policies no longer has to declare `not_applicable.http`,
+  because its remote worker provides them with the worker capability `policies`.
 
 #### Protocol, revision 1.3 (`protocol/`)
 
@@ -271,6 +330,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `size` (before: `data.cause` `internal` and no reason).
 - Go, Python, TypeScript: the capabilities offered by default include `deadline`, and a remote worker
   announces `durable_leases`.
+- Protocol 1.4, phase 2: the reasons of the invalid fixtures
+  `invalid/adapter/WorkerHelloReply/provides-policies.json` and
+  `invalid/adapter/WorkerAnnouncement/provides-policies.json` now name the missing worker capability
+  `policies`; the fixtures themselves are unchanged and stay invalid. The descriptions of `CapabilityName`, and
+  of `resume`, `announce`, the host operations and `not_found` in `openapi.yaml`, change.
 - Protocol 1.4, phase 1: the invalid fixture `invalid/controller/DecideRequest/extra-member.json`, whose extra
   member was `deadline_ms`, is replaced by `unknown-member.json` (`priority`), as `VERSIONING.md` section 4
   requires when a new capability gives meaning to exactly what made a fixture invalid. The descriptions of

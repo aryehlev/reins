@@ -1,17 +1,20 @@
 //! Failure injection for stores.
 //!
 //! [`FaultyStore`] wraps a [`Store`] and breaks at one chosen persistence boundary: the n-th
-//! write (`create`, `commit` or `put_artifact`, counted from 1). With [`Fault::Fail`] the write
-//! is refused before it takes effect; with [`Fault::Crash`] it takes effect but its caller never
-//! learns so, as when a process dies between the database's commit and its reply. Either way the
-//! store then refuses every further operation, like a database connection that went away with
-//! its process. A fresh engine over the wrapped store then recovers the run (section 10.3).
+//! write (`create`, `commit`, `put_artifact`, `delete_run` or `reclaim`, counted from 1). With
+//! [`Fault::Fail`] the write is refused before it takes effect; with [`Fault::Crash`] it takes
+//! effect but its caller never learns so, as when a process dies between the database's commit
+//! and its reply. Either way the store then refuses every further operation, like a database
+//! connection that went away with its process. A fresh engine over the wrapped store then
+//! recovers the run (section 10.3).
 //!
 //! Without a fault the wrapper only counts writes, which tells a test how many boundaries a run
 //! has.
 //!
 //! [`store_suite`] is a conformance suite for store implementations: it checks every behaviour
 //! [`MemoryStore`](crate::store::MemoryStore) guarantees against any [`Store`].
+//! [`workspace_suite`] does the same for workspace providers, and [`revision_of_files`] names the
+//! revision of files without writing identifiers down.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,9 +23,27 @@ use async_trait::async_trait;
 use reins_protocol::ident::{EffectId, RunId};
 use serde_json::Value;
 
-use crate::store::{ArtifactRecord, Commit, EffectRecord, Store, StoreError, StoredRun};
+use crate::store::{ArtifactRecord, Commit, EffectRecord, Reclaimed, Store, StoreError, StoredRun};
 
 pub mod store_suite;
+pub mod workspace_suite;
+
+/// The revision identifier of files given as path and UTF-8 text, every one a regular file: what
+/// a [`MemoryWorkspace`](crate::workspace::MemoryWorkspace) with these files reports, and a
+/// directory workspace with these regular files too. Tests compare revisions with it instead of
+/// writing identifiers down.
+pub fn revision_of_files(files: &[(&str, &str)]) -> reins_protocol::ident::RevisionId {
+    let hexes: Vec<String> = files
+        .iter()
+        .map(|(_, content)| crate::hash::sha256_hex(content.as_bytes()))
+        .collect();
+    crate::workspace::tree_revision(
+        files
+            .iter()
+            .zip(&hexes)
+            .map(|((path, _), hex)| (*path, crate::workspace::TreeKind::File, hex.as_str())),
+    )
+}
 
 /// How a [`FaultyStore`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +205,24 @@ impl Store for FaultyStore {
     async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
         self.alive()?;
         self.inner.runs().await
+    }
+
+    async fn final_runs(
+        &self,
+        ended_before_ms: u64,
+        after: Option<&RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunId>, StoreError> {
+        self.alive()?;
+        self.inner.final_runs(ended_before_ms, after, limit).await
+    }
+
+    async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
+        self.write(self.inner.delete_run(run)).await
+    }
+
+    async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
+        self.write(self.inner.reclaim(pages)).await
     }
 }
 

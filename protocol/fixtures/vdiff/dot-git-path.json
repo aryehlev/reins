@@ -1,0 +1,20 @@
+{
+  "description": "A segment equal to `.git` in any ASCII letter case. Refused before anything is read.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_3d829a5e9f1973029d6ff4d2785557b65483babf332bbe8330b1ac921ffb2f04\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\".GIT/config\",\"result\":\"sha256:74d92d2fc80fb8afce7245419a61659ed64df231439f1d37fe2c3449dd2c4625\",\"result_mode\":\"100644\"}\n\ndiff --git a/.GIT/config b/.GIT/config\nnew file mode 100644\n--- /dev/null\n+++ b/.GIT/config\n@@ -0,0 +1,1 @@\n+[core]\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": ".GIT/config"
+      }
+    }
+  }
+}

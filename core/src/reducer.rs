@@ -235,6 +235,9 @@ pub enum Input {
         duration_ms: Option<u64>,
         /// Workspaces the call created (forks), numbered after the run's existing workspaces.
         forked: Vec<crate::record::WorkspaceRecord>,
+        /// Workspaces the call discarded (section 10.10, revision 1.4); their records are
+        /// marked.
+        discarded: Vec<WorkspaceId>,
     },
     /// The tool attempt failed.
     ToolFailed {
@@ -376,10 +379,23 @@ pub fn reduce(record: &RunRecord, input: Input, now_ms: u64) -> Result<Reduced, 
             revision_after,
             duration_ms,
             forked,
+            discarded,
         } => {
             for workspace in forked {
                 tx.record.counters.workspaces += 1;
                 tx.record.workspaces.push(workspace);
+            }
+            for id in &discarded {
+                if tx.record.workspace.as_ref() == Some(id) {
+                    return Err(invalid("the default workspace cannot be discarded"));
+                }
+                let workspace = tx
+                    .record
+                    .workspaces
+                    .iter_mut()
+                    .find(|workspace| &workspace.id == id)
+                    .ok_or_else(|| invalid(&format!("the run has no workspace {id}")))?;
+                workspace.discarded = true;
             }
             tx.tool_completed(value, evidence, revision_after, duration_ms)?
         }
@@ -444,6 +460,7 @@ pub fn start(new: NewRun, now_ms: u64) -> Reduced {
         signals: Vec::new(),
         requests: Vec::new(),
         result: None,
+        ended_ms: None,
     };
     let mut tx = Tx {
         record,
@@ -771,6 +788,8 @@ impl Tx {
         self.artifacts.extend(facts.artifacts.iter().cloned());
         self.record.status = status;
         self.record.phase = Phase::Ended;
+        // Once: a final run never ends again (every input to it is refused).
+        self.record.ended_ms.get_or_insert(self.now_ms);
         self.record.result = Some(FinalResult {
             output,
             diffs: facts.diffs.clone(),
@@ -1624,11 +1643,11 @@ mod tests {
                 config: serde_json::from_value(config).unwrap(),
                 controller: Name::new("c").unwrap(),
                 capabilities,
-                workspace: workspace.then(|| WorkspaceRecord {
-                    id: WorkspaceId::new("ws_1").unwrap(),
-                    spec: None,
-                    parent: None,
-                    base_revision: RevisionId::new("rev_1").unwrap(),
+                workspace: workspace.then(|| {
+                    WorkspaceRecord::new(
+                        WorkspaceId::new("ws_1").unwrap(),
+                        RevisionId::new("rev_1").unwrap(),
+                    )
                 }),
             },
             NOW,
@@ -1971,6 +1990,7 @@ mod tests {
                 revision_after: Some(RevisionId::new("rev_2").unwrap()),
                 duration_ms: None,
                 forked: Vec::new(),
+                discarded: Vec::new(),
             },
             &mut log,
         );

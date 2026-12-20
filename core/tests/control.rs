@@ -882,8 +882,9 @@ async fn evidence_for_another_revision_does_not_pass_the_gate() {
     let error = result.error.unwrap();
     assert_eq!(error.code, ErrorCode::VerificationFailed);
     assert_eq!(error.data.unwrap()["missing"], json!(["tests"]));
-    // The partial result: the candidate's diff, and no evidence (the only item is for rev_1).
-    assert_eq!(result.diffs[0].revision.as_str(), "rev_2");
+    // The partial result: the candidate's diff, and no evidence (the only item is for the
+    // revision before the patch).
+    assert_eq!(result.diffs[0].revision, shout_revision(SECOND_PATCHED));
     assert!(result.evidence.is_empty());
     let events = all_events(&engine, &run).await;
     assert_eq!(
@@ -891,7 +892,7 @@ async fn evidence_for_another_revision_does_not_pass_the_gate() {
             .iter()
             .find(|event| event["type"] == "evidence.recorded")
             .unwrap()["evidence"]["revision"],
-        "rev_1"
+        shout_revision(SHOUT).as_str()
     );
     harness.check.assert_clean();
 }
@@ -911,8 +912,8 @@ async fn with_verify_the_controller_hears_about_the_rejection_and_can_check_the_
         "only the evidence for the candidate revision"
     );
     assert_eq!(
-        result.evidence[0].revision.as_ref().unwrap().as_str(),
-        "rev_2"
+        result.evidence[0].revision.as_ref().unwrap(),
+        &shout_revision(SECOND_PATCHED)
     );
     assert_eq!(
         result.evidence[0].summary.as_deref(),

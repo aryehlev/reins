@@ -146,6 +146,37 @@ pub fn record_status(record: &Value) -> Option<RunStatus> {
         .and_then(|status| serde_json::from_value(status.clone()).ok())
 }
 
+/// The member `ended_ms` of a stored record: when the run became final (revision 1.4). `None`
+/// for a run that has not ended, and for one that ended before the member existed.
+pub fn record_ended_ms(record: &Value) -> Option<u64> {
+    record.get("ended_ms").and_then(Value::as_u64)
+}
+
+/// What [`Store::reclaim`] gave back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Reclaimed {
+    /// Pages of storage returned to the file system.
+    pub pages: u64,
+}
+
+impl Reclaimed {
+    /// `pages` pages returned.
+    pub fn new(pages: u64) -> Self {
+        Self { pages }
+    }
+}
+
+/// Whether a run may be reclaimed by retention (section 10.3, revision 1.4): it exists and is
+/// final. A sweeper asks this before it releases a run's workspaces or deletes the run. Child
+/// runs add a rule here: a run whose parent has not ended is kept.
+pub async fn eligible(store: &dyn Store, run: &RunId) -> Result<bool, StoreError> {
+    Ok(store
+        .head(run)
+        .await?
+        .is_some_and(|head| head.status.is_some_and(RunStatus::is_final)))
+}
+
 /// A run as stored.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredRun {
@@ -322,6 +353,61 @@ pub trait Store: Send + Sync {
             }
         }
         Ok(active)
+    }
+
+    /// Final runs that ended before `ended_before_ms` (their record's `ended_ms`, see
+    /// [`record_ended_ms`]), in run ID order after `after`, at most `limit`: what retention
+    /// reclaims (section 10.3, revision 1.4). A final run whose record has no `ended_ms` is
+    /// never listed. The default reads the head of every run, and the record of the final ones;
+    /// a store with an index of ended runs answers it from the index.
+    async fn final_runs(
+        &self,
+        ended_before_ms: u64,
+        after: Option<&RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunId>, StoreError> {
+        let mut runs = self.runs().await?;
+        runs.sort();
+        let mut found = Vec::new();
+        for run in runs {
+            if found.len() >= limit {
+                break;
+            }
+            if after.is_some_and(|after| run <= *after) {
+                continue;
+            }
+            let ended = self
+                .head(&run)
+                .await?
+                .is_some_and(|head| head.status.is_some_and(RunStatus::is_final));
+            if !ended {
+                continue;
+            }
+            let Some(stored) = self.load(&run).await? else {
+                continue;
+            };
+            if record_ended_ms(&stored.record).is_some_and(|ended_ms| ended_ms < ended_before_ms) {
+                found.push(run);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Delete a final run with its events, effect records and artifacts, atomically: afterwards
+    /// it is not found (section 10.3, revision 1.4). A run that is not final is refused with
+    /// [`StoreError::Rejected`] and kept; a run that does not exist is not an error, so a
+    /// deletion can be repeated. The default refuses: the store does not delete runs.
+    async fn delete_run(&self, _run: &RunId) -> Result<(), StoreError> {
+        Err(StoreError::Rejected(
+            "this store does not delete runs".into(),
+        ))
+    }
+
+    /// Return up to `pages` pages of storage that deleted runs left free to the file system.
+    /// Never changes what any run holds. The default returns nothing: a store in memory frees
+    /// what it deletes at once.
+    async fn reclaim(&self, _pages: u32) -> Result<Reclaimed, StoreError> {
+        Ok(Reclaimed::default())
     }
 }
 
@@ -590,6 +676,42 @@ impl Store for MemoryStore {
             .keys()
             .filter_map(|run| RunId::new(run).ok())
             .collect())
+    }
+
+    async fn final_runs(
+        &self,
+        ended_before_ms: u64,
+        after: Option<&RunId>,
+        limit: usize,
+    ) -> Result<Vec<RunId>, StoreError> {
+        let runs = self.lock();
+        let start = match after {
+            Some(after) => std::ops::Bound::Excluded(after.as_str()),
+            None => std::ops::Bound::Unbounded,
+        };
+        Ok(runs
+            .range::<str, _>((start, std::ops::Bound::Unbounded))
+            .filter(|(_, state)| {
+                record_status(&state.record).is_some_and(RunStatus::is_final)
+                    && record_ended_ms(&state.record)
+                        .is_some_and(|ended_ms| ended_ms < ended_before_ms)
+            })
+            .filter_map(|(run, _)| RunId::new(run).ok())
+            .take(limit)
+            .collect())
+    }
+
+    async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
+        // One lock section: the run and everything it holds go together.
+        let mut runs = self.lock();
+        let Some(state) = runs.get(run.as_str()) else {
+            return Ok(());
+        };
+        if !record_status(&state.record).is_some_and(RunStatus::is_final) {
+            return Err(StoreError::Rejected("the run is not final".into()));
+        }
+        runs.remove(run.as_str());
+        Ok(())
     }
 }
 

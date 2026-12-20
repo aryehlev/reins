@@ -83,9 +83,21 @@ fn evidence(evidence_name: &str, passed: bool, summary: &str) -> BoundEvidence {
         "effect": "run_1/1",
         "tool": "check",
         "workspace": "ws_1",
-        "revision": "rev_1"
+        "revision": revision_of(CALC)
     }))
     .unwrap()
+}
+
+/// `calc.py` as the tests' task finds it, after a wrong patch, and fixed.
+const CALC: &str = "def add(a, b):\n    return a - b\n";
+const WRONG: &str = "def add(a, b):\n    return a * b\n";
+const FIXED: &str = "def add(a, b):\n    return a + b\n";
+
+/// The revision of a workspace holding only `calc.py` with the content `calc`. Revision
+/// identifiers are digests of the content (revision 1.4), so the synthetic revisions of these
+/// tests are those of real content too.
+fn revision_of(calc: &str) -> String {
+    reins_core::testing::revision_of_files(&[("calc.py", calc)]).to_string()
 }
 
 fn tool_ok(tool: &str, value: Value) -> ControllerEvent {
@@ -345,7 +357,7 @@ fn baseline_then_edits_then_passing_checks_finish() {
     assert_eq!(tool(&action).0, "workspace.apply_patch");
     let action = driver.step(tool_ok(
         "workspace.apply_patch",
-        json!({"revision": "rev_2"}),
+        json!({"revision": revision_of(FIXED)}),
     ));
     model_args(&action);
 
@@ -937,7 +949,7 @@ fn a_rejected_finish_runs_the_missing_checks_once() {
     finish(&driver.step(said("Done.")));
     let rejected = error(ErrorCode::VerificationFailed, "evidence missing")
         .with_data("missing", json!(["python.test"]))
-        .with_data("revision", "rev_3");
+        .with_data("revision", revision_of(FIXED));
     let (tool_name, args) = tool(&driver.step(ControllerEvent::Finish {
         error: rejected.clone(),
     }));
@@ -990,11 +1002,17 @@ fn scenario() -> Vec<ControllerEvent> {
             json!({"content": "def add(a, b):\n    return a - b\n"}),
         ),
         asks(&[("t3", "workspace.apply_patch", json!({"patch": "wrong"}))]),
-        tool_ok("workspace.apply_patch", json!({"revision": "rev_2"})),
+        tool_ok(
+            "workspace.apply_patch",
+            json!({"revision": revision_of(WRONG)}),
+        ),
         said("Done."),
         check("python.test", false, "AssertionError: 0 != 5\n"),
         asks(&[("t4", "workspace.apply_patch", json!({"patch": "right"}))]),
-        tool_ok("workspace.apply_patch", json!({"revision": "rev_3"})),
+        tool_ok(
+            "workspace.apply_patch",
+            json!({"revision": revision_of(FIXED)}),
+        ),
         said("Fixed for real."),
         check("python.test", true, ""),
     ]
@@ -1066,7 +1084,7 @@ async fn the_loop_runs_through_an_engine_and_a_restarted_engine_continues() {
         false,
     )
     .then(reins_core::tool::ToolOutput::new(
-        json!({"revision": "rev_2"}),
+        json!({"revision": revision_of(FIXED)}),
     ));
     let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(read), Arc::new(patch)];
     let provider = || {
@@ -1193,7 +1211,7 @@ async fn decide_calls_recorded_from_an_engine_replay_against_a_fresh_controller(
         false,
     )
     .then(reins_core::tool::ToolOutput::new(
-        json!({"revision": "rev_2"}),
+        json!({"revision": revision_of(FIXED)}),
     ));
     let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(check), Arc::new(read), Arc::new(patch)];
     let specs: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();

@@ -12,14 +12,14 @@ default methods core's `Workspace` gained for them: `read_limited` (read part of
 
 | Module | What it is |
 |---|---|
-| `workspace` | `DirWorkspaces` (provider of `local` and `disposable` workspaces), `DirWorkspace`, `WorkspaceOptions`. |
-| `tools` | `ReadTool`, `ListTool`, `SearchTool`, `DiffTool`, `WriteTool`, `ApplyPatch`, `ForkTool`, `GitStatus`, `GitDiff`, `GitLog`, `GitShow`, `ExecTool` (`ExecRule`), `CheckTool`, `CheckList`, and `Toolbox`, which builds them together. |
+| `workspace` | `DirWorkspaces` (provider of `local` and `disposable` workspaces, with `remove_run` and `collect_garbage`), `DirWorkspace`, `WorkspaceOptions`, `GcReport`. |
+| `tools` | `ReadTool`, `ListTool`, `SearchTool`, `DiffTool`, `WriteTool`, `ApplyPatch`, `ForkTool`, `DiscardTool`, `GitStatus`, `GitDiff`, `GitLog`, `GitShow`, `ExecTool` (`ExecRule`), `CheckTool`, `CheckList`, and `Toolbox`, which builds them together. |
 | `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `ExecError`. |
 | `profiles` | `CheckProfile`, `PassRule`, `Counts`, `Detection`, `detect`, `prefix`, `parse_counts`. |
-| `verified` | `VerifiedDiff` (`check`, `apply_to`, `revert_from`), `fetch` (read a run's diff artifact from an `Engine`). |
+| `verified` | `VerifiedDiff` (`check`, `apply_to`, `revert_from`; section 5.6 of the protocol, strictly), `fetch` (read a run's diff artifact from an `Engine`). |
 | `artifacts` | `ArtifactSink`, `StoreArtifacts` (tools store full logs and diffs in the engine's store). |
 | `vdiff` | The verified diff format: produce, parse, apply (text, git extended headers, renames, modes, symbolic links, binary literals). |
-| `path`, `filter`, `objects` | Path confinement, ignore rules, the content-addressed object store. |
+| `path`, `filter`, `objects` | Path confinement, ignore rules, the content-addressed object store (partitions, use markers). |
 
 ## Wiring it into an engine
 
@@ -73,10 +73,27 @@ workspace, a scripted controller and model, `workspace.apply_patch` → `check` 
 
 ## Workspaces
 
-`DirWorkspaces` keeps its state under one directory (the *state directory*): per run, an object
-store and the manifests of the revisions it computed; per workspace, its metadata and, for
-disposable workspaces and forks, the copy. A provider over the same state directory in another
-process reopens a run's workspaces (`OpenWorkspace::reopen`), forks included. Objects, manifests
+`DirWorkspaces` keeps its state under one directory (the *state directory*): an object store
+partitioned by root, shared by the runs; per run, a marker for every revision it uses; per
+workspace, its metadata and, for disposable workspaces and forks, the copy. A provider over the
+same state directory in another process reopens a run's workspaces (`OpenWorkspace::reopen`),
+forks included.
+
+```text
+<state>/roots/<key>/objects/<xx>/<sha256 rest>   file contents, by digest
+<state>/roots/<key>/revisions/<revision>.json    manifests (path -> kind, digest, size)
+<state>/roots/<key>/lock                         the partition's lock (garbage collection)
+<state>/runs/<run>/root                          the key of the run's root
+<state>/runs/<run>/revisions/<revision>.json     use markers: the revisions the run keeps
+<state>/runs/<run>/workspaces/<id>/              meta.json, tree/ (copies), modes.json
+<state>/trash/                                   released runs on their way out
+```
+
+The key of a partition is the first 32 hexadecimal digits of the SHA-256 of the root's canonical
+path (the original directory for a disposable copy; a fork's and a workspace opened from a
+revision are their origin's; `none` without a root). Names in the state directory are percent
+encoded; a name whose encoding would exceed 255 bytes is `%%` followed by the SHA-256 of the
+identifier (64 hexadecimal digits), so long identifiers never collide with short ones. Objects, manifests
 and metadata are written to a temporary file that is flushed to disk and renamed into place, and
 the directory is flushed after the rename (Unix), so what the state directory holds survives a
 crash of the operating system or a power cut as a durable run journal does; a change of a
@@ -158,9 +175,34 @@ same timestamp tick could otherwise go unnoticed). The cache is kept in memory, 
 revision after a restart hashes every file once.
 
 **Snapshots**: every file content a workspace sees while computing a revision is stored in the
-run's object store, so `Workspace::diff` works from any revision the run has seen — including
-after a restart and across forks. This costs disk space equal to the distinct content of the run;
-`DirWorkspaces::remove_run` frees it.
+partition of its root, then the manifest, then the run's marker (in this order, each durable), so
+`Workspace::diff`, `Workspace::read_at` and `Workspace::list_entries` work from any revision the
+run has seen, or another run of the same state directory over the same root has seen —
+including after a restart and across forks. A revision of a run over another root is
+`not_found` (`data.revision`), even though it is in the state directory. Revisions stored before
+the partitions (per-run `objects/` of an older state directory) are still read. A snapshot holds
+the partition's lock shared from its first object to its marker; so do reads at a revision.
+
+**Revision sources** (`OpenWorkspace::source`, a revision of another run): the opening run checks
+that the source run (or itself) marks the revision, writes its own `root` file and marker first,
+then writes the content from the store into a temporary directory under the workspace's
+directory and renames it to `tree`; the metadata comes last. A crash at any point leaves either
+nothing the run uses or a workspace that opens again; a garbage collection in between finds the
+revision marked and keeps its objects.
+
+**Retention.** `WorkspaceProvider::discard` (and the `workspace.discard` tool) stores a tombstone
+in the workspace's metadata (the revision it had), then deletes its copy; repeating it finishes
+the removal, and the workspace then reopens as a `DiscardedWorkspace` whose operations fail with
+`not_found` and `data.workspace`. A local workspace's directory is never touched.
+`WorkspaceProvider::release_run` (`DirWorkspaces::remove_run`) renames the run's directory into
+`<state>/trash`, flushes both directories, then deletes it; what a crash leaves in the trash is
+deleted by the next provider start or the next collection. `DirWorkspaces::collect_garbage`
+(blocking) takes each partition's lock exclusively without waiting (a partition in use is
+skipped and counted in `GcReport::busy`), reads every marker of every run with the locks held,
+and deletes the manifests and objects no marker names and the temporary files of interrupted
+writes. Nothing a live run marks, and nothing a snapshot or a source open is writing, is ever
+deleted. The host decides when: the runtime releases a run when its retention period is over
+and collects afterwards.
 
 **Confinement**: paths are relative, use `/`, and are normalized; empty paths, NUL, backslashes,
 absolute paths (also `C:`), `..` that leaves the root, and paths inside `.git` fail with
@@ -202,13 +244,14 @@ says so (`internal`).
 
 | Tool | Effects | Idempotent | Isolation | Notes |
 |---|---|---|---|---|
-| `workspace.read` | `fs.read` | yes | `none` | `path`, `start_line`/`end_line`, `max_bytes` (64 KiB default, 1 MiB max). Text as UTF-8, other files base64. Returns the file's digest, usable as `base_hash`. Of a file over 16 MiB only the first 16 MiB are read (memory stays bounded): lines are counted within them, `total_lines` is left out and `truncated` is set when the selection reaches the end of what was read; the digest is still that of the whole file. |
-| `workspace.list` | `fs.read` | yes | `none` | `glob` (no `/`: file names; with `/`: whole paths, `**` crosses directories), `max_entries`. Ignore rules apply. |
+| `workspace.read` | `fs.read` | yes | `none` | `path`, `start_line`/`end_line`, `max_bytes` (64 KiB default, 1 MiB max), `revision` (read the file as it was at a revision of the workspace's root, of this run or another run of the state directory). Text as UTF-8, other files base64. Returns the file's digest, usable as `base_hash`. Of a file over 16 MiB only the first 16 MiB are read (memory stays bounded): lines are counted within them, `total_lines` is left out and `truncated` is set when the selection reaches the end of what was read; the digest is still that of the whole file. |
+| `workspace.list` | `fs.read` | yes | `none` | `glob` (no `/`: file names; with `/`: whole paths, `**` crosses directories), `max_entries`, `revision` (list a revision instead of the current content), `details` (adds `entries` with each file's `kind` — `file`, `executable` or `link` — and `size`, read from metadata or the manifest without opening any file). Ignore rules apply. With `revision` or `details` at most 100 000 files are looked at. |
 | `workspace.search` | `fs.read` | yes | `none` | `pattern` (Rust regex) or `literal`, `case_insensitive`, `glob`, `context` (0–20 lines), `max_matches`. Ignored files, binary files, files over 4 MiB (a larger file is never loaded) and paths that are not regular files (a link to a named pipe, never opened) are skipped. |
-| `workspace.diff` | `fs.read` | yes | `none` | The verified diff from `from` (default: the workspace's base revision); inline up to `max_inline_bytes`, whole as an artifact. |
+| `workspace.diff` | `fs.read` | yes | `none` | The verified diff from `from` (default: the workspace's base revision; any revision of the workspace's root, in this run or another run of the state directory); inline up to `max_inline_bytes`, whole as an artifact. |
 | `workspace.write` | `fs.write` | no | `none` | `path`, `content` (null deletes), `encoding` (`utf-8`/`base64`), `base_hash` (required: current digest, or null for a new file). |
 | `workspace.apply_patch` | `fs.write` | no | `none` | `patch`: a unified diff (plain, git format, or a verified diff). Declares `paths()` (both sides of renames) and `patch()`, so approvals bind to the base hashes. |
 | `workspace.fork` | `fs.read` | yes | `none` | Needs the engine's fork registry (`ToolCall::forks`). |
+| `workspace.discard` | `fs.write` | yes | `none` | Discards the workspace the call addresses (a fork or another workspace of the run, never its default: `validation_failed`, `data.reason` `default_workspace`). Arguments `{}`, output `{"discarded": id}`; a repeat succeeds. Needs the engine's registry (`ToolCall::discards`). |
 | `git.status`, `git.diff`, `git.log`, `git.show` | `fs.read`, `exec` | yes | `process` | Read-only; see below. |
 | `exec.run` | configurable (default `fs.read`, `fs.write`, `exec`) | no (configurable) | configurable (default `process`) | Only argument vectors an `ExecRule` allows. |
 | `check` | configurable (default `fs.read`, `exec`) | yes | configurable (default `process`) | Runs a check profile and returns evidence. |
@@ -217,6 +260,12 @@ says so (`internal`).
 Every tool has an input and an output schema (JSON Schema 2020-12); the tests validate every
 output against its schema. Arguments are re-validated by the tools, so they are safe to call
 directly.
+
+`Toolbox::tools()` offers all of them; `workspace_tools()` the `workspace.*` tools;
+`read_only_tools()` the tools that do not change the workspace (they may run commands);
+`fs_read_tools()` the four that only read its content (`workspace.read`, `list`, `search`,
+`diff`); `tools_declaring_only(&classes)` the tools whose declared effects are all among
+`classes`.
 
 **Base hashes and approvals.** `workspace.apply_patch` returns its patch from `Tool::patch` and its
 paths from `Tool::paths`, so the engine stores the patch as the approval's `patch_ref`, binds the
@@ -363,11 +412,19 @@ diff --git a/calc.py b/calc.py
 The body is what `git apply` accepts (tested in both directions, `git apply` and `git apply -R`):
 `new file mode`/`deleted file mode`/`old mode`/`new mode` headers, symbolic links (mode `120000`),
 `\ No newline at end of file`, empty files, and binary files as `GIT binary patch` literals with full
-`index` lines. `VerifiedDiff::apply_to(dir)` applies it to any directory only when every file has its
-base digest (`stale_revision` otherwise, nothing written), checks the result digests in memory before
-writing, writes atomically per file, and refuses paths that lie in `.git` or lead out of `dir`, also
-through links the diff itself creates (the rules under Confinement).
-`revert_from` undoes it.
+`index` lines. `VerifiedDiff` follows section 5.6 of the protocol exactly: `parse` reads the
+format strictly (exactly the members of the verification lines, paths in strictly increasing
+order, every line ending with a line feed, a section exactly where one is required, stored-only
+zlib literals that decode to their size), and `apply_to(dir)` runs the algorithm of that section:
+the state of each path read without following links, the base check (digest *and* mode;
+`stale_revision` with `data.paths` and `data.expected`, the diff's base revision), every hunk at
+exactly its stated position (no fuzz), the result check, and confinement of the result (no path
+beneath a file or link, link targets that stay inside `dir` and out of `.git`), all before
+anything is written; then it writes atomically per file. Every other refusal is
+`validation_failed` with `data.reason` `bad_format`, `bad_path`, `not_regular` or
+`digest_mismatch` and `data.file`. `revert_from` applies the reverse diff with the same
+algorithm. `tests/vdiff_strict.rs` plays every fixture of `protocol/fixtures/vdiff` both ways.
+`workspace.apply_patch` keeps the lenient reader below.
 
 The parser also reads plain unified diffs (with or without `a/` `b/` prefixes) and the output of
 `git diff` (renames, mode changes, `index` lines, names in git's quoted form). Copies (`copy
@@ -386,7 +443,10 @@ with `validation_failed`.
   answers from its stat cache, but that still walks the tree once per question, which is noticeable
   on very large repositories.
 * The stat cache lives in memory; the first revision after a restart rehashes every file.
-* The object store keeps every content a run has seen until `remove_run`.
+* The object store keeps every content a run has seen until the run is released (`remove_run`)
+  and a garbage collection runs; a collection skips a partition that is in use at that moment.
+* A snapshot or a read at a revision waits for a collection that holds the partition's lock, at
+  most 10 minutes (`LOCK_WAIT`), polling every 1 to 100 ms.
 * The copy of a disposable workspace or fork is not flushed file by file (that would cost one
   `fsync` per file of the repository): it survives a crash of the process, but after a crash of
   the operating system or a power cut during or shortly after the copy, a reopened copy can lack
@@ -453,6 +513,10 @@ that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder:
   links needs a privilege on Windows, and a diff that silently wrote a file instead would lie).
 * **The stat cache** keys files by size, last write time, creation time and attributes (the file index is not
   available on stable Rust); hashing catches what the key misses, as on Unix.
+* **The partition lock** of the object store is the file `<state>/roots/<key>/lock`. On Unix it is locked with
+  `File::lock_shared`/`try_lock` (`flock`, advisory); on Windows it is opened with `share_mode` (read and write
+  shared for a shared lock, nothing shared for an exclusive one), so a sharing violation means "held". Both come
+  from the standard library (Rust 1.89), without unsafe code.
 
 ## Tests
 
@@ -467,5 +531,8 @@ outcomes of the sandbox are tested.
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`. |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
+| `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly. |
+| `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between), listings that read no file, 100 000 files. |
+| `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted). |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |

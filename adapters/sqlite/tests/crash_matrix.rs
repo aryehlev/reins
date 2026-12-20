@@ -12,18 +12,28 @@
 //! In every case the result equals the result of the same run on `MemoryStore` without any fault
 //! (except call IDs, sequence numbers and time), the patch and the changelog entry happen exactly
 //! once, the log is contiguous, and every message validates.
+//!
+//! Revision 1.4 adds three things. The run is started with a mark (`Engine::start_marked`), which
+//! the create commit stores: whenever the run exists in the file its mark is there, and while it
+//! does not, the mark is not either. The lease of a dead process is taken over at once, without
+//! waiting for it to expire: the process's owner lock is free (`tests/owners.rs`). And the
+//! retention writes, `delete_run` and `reclaim`, fail and crash at their one write: a failed one
+//! changes nothing, a crashed one changes everything it would have, and the next one succeeds.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
 use reins_core::error::Error;
 use reins_core::model::ScriptedProvider;
-use reins_core::store::{MemoryStore, Store};
+use reins_core::store::{
+    ArtifactRecord, Commit, EffectRecord, LeaseChange, MemoryStore, Store, StoreError,
+};
 use reins_core::testing::{Fault, FaultyStore};
 use reins_core::time::{Clock, ManualClock};
 use reins_core::tool::{FnTool, Reconciliation, ScriptedTool, Tool, ToolCall, ToolOutput};
@@ -34,7 +44,7 @@ use reins_protocol::common::{EffectClass, IsolationLevel, RunStatus, ToolSpec};
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::events::AnyEvent;
 use reins_protocol::host::{ApprovalResponse, ResolveResponse, ResultResult, StartParams, Task};
-use reins_protocol::ident::RunId;
+use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::ErrorObject;
 use reins_sqlite::SqliteStore;
 use serde_json::{json, Map, Value};
@@ -46,8 +56,13 @@ const PATCH: &str = "--- a/shout.py\n+++ b/shout.py\n@@ -1,2 +1,4 @@\n def shout
 const PATCHED: &str =
     "def shout(text):\n    if not text:\n        return \"\"\n    return text.upper() + \"!\"\n";
 const ENTRY: &str = "- shout() returns an empty string for empty input\n";
-/// More than the engine's lease (60 s): the lease of a dead owner has expired.
+/// More than the engine's lease (60 s): the lease of a dead owner has expired. Only
+/// `MemoryStore`, which has no owner locks, needs to wait for it.
 const AFTER_LEASE_MS: u64 = 61_000;
+/// How long a dead engine's aborted tasks may take to let go of its store, in rounds of
+/// [`PAUSE`] (real time; normally none is needed).
+const ROUNDS: usize = 5_000;
+const PAUSE: Duration = Duration::from_millis(1);
 
 fn spec(value: Value) -> ToolSpec {
     serde_json::from_value(value).unwrap()
@@ -330,6 +345,43 @@ fn run_id() -> RunId {
     RunId::new("matrix").unwrap()
 }
 
+/// The mark the run is started with.
+fn mark() -> ArtifactRecord {
+    let mut mark = ArtifactRecord::json(&json!({"origin": "matrix"}));
+    mark.descriptor.reference = "x-origin".parse().unwrap();
+    mark
+}
+
+/// The marks of a run are stored with its creation (revision 1.4): whenever the run exists, its
+/// mark is there with its content, and while it does not, it is not.
+async fn marked(store: &dyn Store, run: &RunId, case: &str) {
+    let exists = store.load(run).await.unwrap().is_some();
+    let mark = mark();
+    let reference = mark.descriptor.reference.as_str();
+    match store.artifact(run, reference).await {
+        Ok(Some(found)) => {
+            assert!(exists, "{case}: the mark of a run that does not exist");
+            assert_eq!(found.content, mark.content, "{case}");
+        }
+        Ok(None) => panic!("{case}: the run exists without its mark"),
+        Err(StoreError::NotFound(_)) => assert!(!exists, "{case}: the mark cannot be read"),
+        Err(error) => panic!("{case}: {error:?}"),
+    }
+}
+
+/// Wait until every handle of a dead engine's store is gone, as when its process has exited: its
+/// tasks were aborted when it was dropped, and an aborted task lets go when the runtime next
+/// reaches it. Then its owner lock is free.
+async fn gone(store: Weak<dyn Store>, case: &str) {
+    for _ in 0..ROUNDS {
+        if store.strong_count() == 0 {
+            return;
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+    panic!("{case}: the dead engine still holds its store");
+}
+
 fn params() -> StartParams {
     let config = serde_json::from_value(json!({
         "version": 1,
@@ -450,6 +502,8 @@ struct Outcome {
     writes: usize,
     /// The file, when the run was on SQLite.
     file: Option<PathBuf>,
+    /// How often an engine took the run over from a dead one whose lease had not expired.
+    takeovers: usize,
 }
 
 /// Where a case keeps its runs: one `MemoryStore` shared by the engines of the case, or one file
@@ -478,19 +532,22 @@ async fn run_case(
 ) -> Outcome {
     let run = run_id();
     let mut first_writes = None;
+    let mut takeovers = 0;
     let mut stages: Vec<Option<(usize, Fault)>> = faults.iter().copied().map(Some).collect();
     stages.push(None);
     for (stage, fault) in stages.iter().enumerate() {
+        let case = format!("{faults:?}, engine {}", stage + 1);
         let store = backing.open().await;
+        let handle = Arc::downgrade(&store);
+        marked(store.as_ref(), &run, &case).await;
         let faulty = Arc::new(match fault {
             Some((n, fault)) => FaultyStore::new(store.clone(), *n, *fault),
             None => FaultyStore::counting(store.clone()),
         });
         let engine = deployment.engine(faulty.clone());
-        let case = format!("{faults:?}, engine {}", stage + 1);
         let alive = match store.load(&run).await.unwrap() {
             None => {
-                let started = engine.start(params()).await;
+                let started = engine.start_marked(params(), vec![mark()]).await;
                 assert_eq!(
                     started.is_err(),
                     matches!(fault, Some((1, _))),
@@ -504,11 +561,17 @@ async fn run_case(
                     .lease
                     .as_ref()
                     .is_some_and(|lease| lease.expires_at_ms > now);
-                if leased {
-                    // The dead owner's lease is in the file: nobody may execute the run yet.
-                    let owned = engine.resume(&run).await.unwrap_err();
-                    assert_eq!(code(&owned), "conflict", "{case}");
-                    deployment.clock.advance(AFTER_LEASE_MS);
+                match backing {
+                    // The dead owner's lease is in the file, unexpired, but its owner lock is
+                    // free (revision 1.4, section 10.3): the run is taken over at once.
+                    Backing::File(_) => takeovers += usize::from(leased),
+                    // Without owner locks nobody may execute the run before the lease expires.
+                    Backing::Memory(_) if leased => {
+                        let owned = engine.resume(&run).await.unwrap_err();
+                        assert_eq!(code(&owned), "conflict", "{case}");
+                        deployment.clock.advance(AFTER_LEASE_MS);
+                    }
+                    Backing::Memory(_) => {}
                 }
                 let resumed = engine.resume(&run).await;
                 assert!(resumed.is_ok() || faulty.tripped(), "{case}: {resumed:?}");
@@ -522,6 +585,8 @@ async fn run_case(
             let result = engine.result(&run, None).await.unwrap();
             let events = all_events(&engine, &run).await;
             engine.shutdown().await;
+            drop((engine, faulty, store));
+            gone(handle, &case).await;
             return Outcome {
                 result,
                 events,
@@ -530,13 +595,15 @@ async fn run_case(
                     Backing::File(path) => Some(path.clone()),
                     Backing::Memory(_) => None,
                 },
+                takeovers,
             };
         }
         if !faulty.tripped() {
             assert!(finished, "{case}");
         }
         // The process dies.
-        drop(engine);
+        drop((engine, faulty, store));
+        gone(handle, &case).await;
     }
     unreachable!()
 }
@@ -624,6 +691,23 @@ async fn file_agrees(case: &str, file: &Path, events: &[Value]) {
         "{case}: the head in the file"
     );
     assert!(store.active_runs().await.unwrap().is_empty(), "{case}");
+    marked(&store, &run, case).await;
+    assert!(
+        store.artifact(&run, "x-origin").await.unwrap().is_some(),
+        "{case}: the mark"
+    );
+    // Every engine is gone and no lease is left: opening the file swept every owner lock.
+    let locks: Vec<_> = store
+        .owners_directory()
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(locks.is_empty(), "{case}: {locks:?}");
     let effects = store.effects(&run).await.unwrap();
     let patches: Vec<_> = effects
         .iter()
@@ -675,6 +759,7 @@ async fn a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_
         run_case(&[], &deployment, &backing).await.writes
     };
     let mut tally = BTreeMap::new();
+    let mut takeovers = 0;
     for boundary in 1..=boundaries {
         for fault in [Fault::Fail, Fault::Crash] {
             let case = format!("{fault:?} at write {boundary} of {boundaries}");
@@ -686,8 +771,13 @@ async fn a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_
             );
             let outcome = run_case(&[(boundary, fault)], &deployment, &backing).await;
             check_case(&case, &outcome, &reference, &deployment, &mut tally).await;
+            takeovers += outcome.takeovers;
         }
     }
+    assert!(
+        takeovers >= boundaries,
+        "most dead engines held an unexpired lease, taken over at once: {takeovers}"
+    );
     for key in [
         "apply_patch applied",
         "apply_patch not_applied",
@@ -739,5 +829,174 @@ async fn a_recovery_that_is_itself_interrupted_changes_nothing_either() {
                 );
             }
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------ retention
+
+/// A final run with one large artifact, as the retention tests of `tests/store.rs` write it.
+async fn final_run(store: &SqliteStore, name: &str, size: usize) -> RunId {
+    let run = RunId::new(name).unwrap();
+    let commit = |expected, record: Value| Commit {
+        run: run.clone(),
+        owner: "engine_filler".into(),
+        expected_version: expected,
+        now_ms: 0,
+        record,
+        events: Vec::new(),
+        effects: Vec::new(),
+        artifacts: Vec::new(),
+        lease: LeaseChange::Keep,
+        force: false,
+    };
+    let mut first = commit(0, json!({"status": "running"}));
+    first.events = (1..=3)
+        .map(|seq| json!({"type": "custom", "run": name, "seq": seq, "name": "x"}))
+        .collect();
+    first.effects = vec![EffectRecord {
+        effect: EffectId::new(format!("{name}/0")).unwrap(),
+        revision: 0,
+        action: "tool".into(),
+        name: Some("t".into()),
+        started: None,
+        result: Some(json!({"value": 1})),
+    }];
+    first.artifacts = vec![ArtifactRecord::new(
+        reins_protocol::common::ArtifactKind::Log,
+        None,
+        (0..size)
+            .map(|index| (index * 7 + name.len()) as u8)
+            .collect(),
+    )];
+    store.create(first).await.unwrap();
+    store
+        .commit(commit(1, json!({"status": "completed", "ended_ms": 10})))
+        .await
+        .unwrap();
+    run
+}
+
+/// Everything stored of a run, or `null` when nothing is.
+async fn everything(store: &SqliteStore, run: &RunId) -> Value {
+    let Some(stored) = store.load(run).await.unwrap() else {
+        // Not a row of it is left in any table.
+        let file = rusqlite::Connection::open(store.path()).unwrap();
+        for table in ["runs", "events", "effects", "artifacts"] {
+            let rows: i64 = file
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE run = ?1"),
+                    [run.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(rows, 0, "{table}");
+        }
+        assert!(matches!(
+            store.artifact(run, "x-origin").await,
+            Err(StoreError::NotFound(_))
+        ));
+        return Value::Null;
+    };
+    let artifacts: Vec<String> = rusqlite::Connection::open(store.path())
+        .unwrap()
+        .prepare("SELECT ref FROM artifacts WHERE run = ?1 ORDER BY ref")
+        .unwrap()
+        .query_map([run.as_str()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut contents = Vec::new();
+    for reference in artifacts {
+        let artifact = store.artifact(run, &reference).await.unwrap().unwrap();
+        contents.push(json!([reference, artifact.content]));
+    }
+    json!({
+        "version": stored.version,
+        "record": stored.record,
+        "events": store.events(run, 0, usize::MAX).await.unwrap(),
+        "effects": serde_json::to_value(store.effects(run).await.unwrap()).unwrap(),
+        "artifacts": contents,
+    })
+}
+
+/// `delete_run` and `reclaim` are each one store write in one SQLite transaction (CW 7.4, BP 8.6).
+/// Failed at that write, nothing changes; crashed (the write reached the file, the caller heard
+/// an error), all of it happened; either way the next call, in a new process, succeeds, and no
+/// other run changes.
+#[tokio::test]
+async fn delete_run_and_reclaim_are_whole_or_absent_at_a_fault() {
+    let directory = TempDir::new().unwrap();
+    for fault in [Fault::Fail, Fault::Crash] {
+        let case = format!("{fault:?}");
+        let path = directory
+            .path()
+            .join(format!("retention_{fault:?}.db").to_lowercase());
+        // The matrix run, completed (with its mark), a run with 2 MiB to free, and one that stays.
+        let deployment = Deployment::new();
+        let outcome = run_case(&[], &deployment, &Backing::File(path.clone())).await;
+        assert_eq!(outcome.result.status, RunStatus::Completed);
+        let run = run_id();
+        let store = SqliteStore::open(&path).await.unwrap();
+        let filler = final_run(&store, "filler", 2 << 20).await;
+        let kept = final_run(&store, "kept", 4096).await;
+        let before = everything(&store, &run).await;
+        let kept_before = everything(&store, &kept).await;
+        assert_ne!(before, Value::Null);
+        drop(store);
+
+        // delete_run, interrupted at its write.
+        let faulty = FaultyStore::new(Arc::new(SqliteStore::open(&path).await.unwrap()), 1, fault);
+        assert!(matches!(
+            faulty.delete_run(&run).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert_eq!(faulty.writes(), 1);
+        drop(faulty);
+        let store = SqliteStore::open(&path).await.unwrap();
+        let after = everything(&store, &run).await;
+        match fault {
+            Fault::Fail => assert_eq!(after, before, "{case}: a failed delete changes nothing"),
+            Fault::Crash => assert_eq!(after, Value::Null, "{case}: a crashed delete is whole"),
+        }
+        assert_eq!(everything(&store, &kept).await, kept_before, "{case}");
+        // The next sweep deletes it (again).
+        store.delete_run(&run).await.unwrap();
+        store.delete_run(&filler).await.unwrap();
+        assert_eq!(everything(&store, &run).await, Value::Null, "{case}");
+        assert_eq!(
+            store.runs().await.unwrap(),
+            std::slice::from_ref(&kept),
+            "{case}"
+        );
+        let (mode, free) = store.vacuum_state().await.unwrap();
+        assert_eq!(mode, 2, "{case}: a new file reclaims incrementally");
+        assert!(free >= 500, "{case}: 2 MiB of free pages: {free}");
+        drop(store);
+
+        // reclaim, interrupted at its write.
+        let faulty = FaultyStore::new(Arc::new(SqliteStore::open(&path).await.unwrap()), 1, fault);
+        assert!(matches!(
+            faulty.reclaim(1_000_000).await,
+            Err(StoreError::Unavailable(_))
+        ));
+        assert_eq!(faulty.writes(), 1);
+        drop(faulty);
+        let store = SqliteStore::open(&path).await.unwrap();
+        let left = store.vacuum_state().await.unwrap().1;
+        match fault {
+            Fault::Fail => assert_eq!(left, free, "{case}: a failed reclaim frees nothing"),
+            Fault::Crash => assert_eq!(left, 0, "{case}: a crashed reclaim is whole"),
+        }
+        assert_eq!(everything(&store, &kept).await, kept_before, "{case}");
+        // The next reclaim succeeds and frees what is left.
+        let reclaimed = store.reclaim(1_000_000).await.unwrap();
+        assert_eq!(reclaimed.pages, u64::try_from(left).unwrap(), "{case}");
+        assert_eq!(store.vacuum_state().await.unwrap().1, 0, "{case}");
+        assert_eq!(everything(&store, &kept).await, kept_before, "{case}");
+        assert_eq!(
+            store.runs().await.unwrap(),
+            std::slice::from_ref(&kept),
+            "{case}"
+        );
     }
 }

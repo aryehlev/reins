@@ -1,0 +1,84 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "http-run-scope",
+  "category": "http",
+  "title": "A principal restricted to its own runs finds every other run not_found, and works with its own",
+  "description": "The principal conformance-tenant may act as a host but only on the runs it started (runs own, protocol section 11.2, revision 1.4). For the run the host started, each of its host operations fails with not_found and data.run, exactly as for a run that does not exist, also a resolve that names another identity (not_found comes before the identity check); starting a run with the same ID still answers conflict run_exists. The host's run is unaffected. The tenant starts a run of its own and reads it, and the host, which reaches every run, reads it too. The tenant's start names the remote worker conformance-host, which serves the host's controller, itself: the rewrite of a controller of kind host (conformance/README.md, The HTTP transport) is the host's, and these steps are another principal's.",
+  "spec": ["11.2", "4.3", "8.3", "8.7"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {"pipes": "Principals and the runs they reach exist only over HTTP: a pipe's host reaches every run of its runtime."},
+  "host": {
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "hello"}}},
+          {"expect": {"event": {"type": "tool", "name": "note", "value": {"noted": true}}}, "action": {"type": "finish", "output": {"noted": true}}}
+        ]
+      },
+      "done": {"decisions": [{"action": {"type": "finish", "output": {"done": true}}}]}
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": true}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "host-run",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "defer"}}
+    },
+    {"op": "await", "run": "host-run", "status": "awaiting_approval", "save": {"request": "/pending/0/id"}},
+    {"op": "events", "principal": "tenant", "run": "host-run", "after": 0, "error": {"code": "not_found", "data": {"run": "host-run"}}},
+    {"op": "result", "principal": "tenant", "run": "host-run", "error": {"code": "not_found", "data": {"run": "host-run"}}},
+    {
+      "op": "resolve",
+      "principal": "tenant",
+      "run": "host-run",
+      "request": {"$var": "request"},
+      "response": {"decision": "allow", "identity": "reviewer:42"},
+      "error": {"code": "not_found", "data": {"run": "host-run"}}
+    },
+    {"op": "resolve", "principal": "tenant", "run": "host-run", "request": {"$var": "request"}, "response": {"decision": "deny"}, "error": {"code": "not_found", "data": {"run": "host-run"}}},
+    {"op": "cancel", "principal": "tenant", "run": "host-run", "error": {"code": "not_found", "data": {"run": "host-run"}}},
+    {"op": "resume", "principal": "tenant", "run": "host-run", "error": {"code": "not_found", "data": {"run": "host-run"}}},
+    {
+      "op": "artifact",
+      "principal": "tenant",
+      "run": "host-run",
+      "ref": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "error": {"code": "not_found", "data": {"run": "host-run"}}
+    },
+    {
+      "op": "start",
+      "principal": "tenant",
+      "run": "host-run",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "worker", "worker": "conformance-host", "name": "done"}, "workers": {"conformance-host": {"kind": "remote"}}},
+      "error": {"code": "conflict", "data": {"reason": "run_exists"}}
+    },
+    {"op": "result", "run": "host-run", "expect": {"status": "awaiting_approval", "pending": [{"id": {"$var": "request"}}]}},
+    {
+      "op": "start",
+      "principal": "tenant",
+      "run": "tenant-run",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "worker", "worker": "conformance-host", "name": "done"}, "workers": {"conformance-host": {"kind": "remote"}}},
+      "expect": {"run": "tenant-run", "status": "running"}
+    },
+    {"op": "result", "principal": "tenant", "run": "tenant-run", "wait_ms": 10000, "expect": {"status": "completed", "output": {"$exact": {"done": true}}}},
+    {"op": "events", "principal": "tenant", "run": "tenant-run", "after": 0, "types": ["run.started", "step.decided", "run.completed"]},
+    {"op": "result", "run": "tenant-run", "expect": {"status": "completed"}},
+    {"op": "resolve", "run": "host-run", "request": {"$var": "request"}, "response": {"decision": "allow"}},
+    {"op": "await", "run": "host-run", "status": "completed", "expect": {"output": {"$exact": {"noted": true}}}},
+    {"op": "result", "principal": "tenant", "run": "host-run", "error": {"code": "not_found", "data": {"run": "host-run"}}}
+  ]
+}

@@ -1,0 +1,26 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "policy-worker",
+      "version": "1.4.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "policies"
+    ],
+    "provides": {
+      "policies": [
+        {
+          "name": "review",
+          "description": "Allow reads, ask before writes outside src/, deny the rest."
+        }
+      ]
+    }
+  }
+}

@@ -683,9 +683,7 @@ async fn host(
         .params
         .expect("every host operation has a params definition");
     let params = Value::Object(params);
-    let origin = Origin::Http {
-        process_workers: principal.process_workers,
-    };
+    let origin = Origin::Http(principal.caller.clone());
     let ops = &shared.ops;
     let op = match operation.name {
         "start" => HostOp::Start(Box::new(read::<StartParams>(definition, params)?)),
@@ -697,6 +695,8 @@ async fn host(
         "signal" => HostOp::Signal(read::<SignalParams>(definition, params)?),
         "resolve" => {
             let mut params: ResolveParams = read(definition, params)?;
+            // A run the principal may not name does not exist for it, whatever the identity.
+            ops.check_owner(&params.run, &origin).await?;
             let identity = identity(&mut params.response);
             match identity.as_deref() {
                 None => *identity = Some(principal.name.clone()),
@@ -752,24 +752,27 @@ async fn events(
     mut params: EventsParams,
 ) -> Result<Response<Body>, ErrorObject> {
     let (_held, busy) = wait_place(shared, principal, &mut params.wait_ms);
-    let origin = Origin::Http {
-        process_workers: principal.process_workers,
-    };
+    let origin = Origin::Http(principal.caller.clone());
     let mut limit = params.limit.unwrap_or(100);
     loop {
         let mut page = params.clone();
         page.limit = Some(limit);
         let value = if page.wait_ms.unwrap_or(0) > 0 {
-            let waiting = shared.ops.perform(HostOp::Events(page.clone()), origin);
+            let waiting = shared
+                .ops
+                .perform(HostOp::Events(page.clone()), origin.clone());
             tokio::select! {
                 value = waiting => value?,
                 () = shared.stopped() => {
                     page.wait_ms = None;
-                    shared.ops.perform(HostOp::Events(page), origin).await?
+                    shared.ops.perform(HostOp::Events(page), origin.clone()).await?
                 }
             }
         } else {
-            shared.ops.perform(HostOp::Events(page), origin).await?
+            shared
+                .ops
+                .perform(HostOp::Events(page), origin.clone())
+                .await?
         };
         let bytes = serde_json::to_vec(&value).unwrap_or_default();
         if bytes.len() > MAX_BODY_BYTES && limit > 1 {
@@ -793,11 +796,11 @@ async fn result(
     mut params: ResultParams,
 ) -> Result<Response<Body>, ErrorObject> {
     let (_held, busy) = wait_place(shared, principal, &mut params.wait_ms);
-    let origin = Origin::Http {
-        process_workers: principal.process_workers,
-    };
+    let origin = Origin::Http(principal.caller.clone());
     let value = if params.wait_ms.unwrap_or(0) > 0 {
-        let waiting = shared.ops.perform(HostOp::Result(params.clone()), origin);
+        let waiting = shared
+            .ops
+            .perform(HostOp::Result(params.clone()), origin.clone());
         tokio::select! {
             value = waiting => value?,
             () = shared.stopped() => {

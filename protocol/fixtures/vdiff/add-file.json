@@ -1,0 +1,23 @@
+{
+  "description": "A text file is created in a directory that does not exist yet.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_2ea9710552adf7f36d69f316c1214894fec43425576f81b71a3b33e9c505d2c7\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"notes/todo.txt\",\"result\":\"sha256:632176f5c9a3db16f13fbd01f16a994f0b0e36d7cc7e0217259379d12251431c\",\"result_mode\":\"100644\"}\n\ndiff --git a/notes/todo.txt b/notes/todo.txt\nnew file mode 100644\n--- /dev/null\n+++ b/notes/todo.txt\n@@ -0,0 +1,2 @@\n+buy milk\n+write tests\n",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      },
+      "notes/todo.txt": {
+        "kind": "file",
+        "content": "buy milk\nwrite tests\n"
+      }
+    }
+  }
+}

@@ -131,6 +131,7 @@ impl Fixture {
             spec,
             parent: None,
             reopen: false,
+            source: None,
         };
         promptly(&self.pipes, "opening the workspace", async move {
             provider.open_dir(request).await
@@ -165,18 +166,10 @@ impl Fixture {
                 revision: workspace.revision().await.unwrap(),
                 grants: tool.spec().effects.clone(),
             };
-            let call = ToolCall {
-                call: Id::new("call_1").unwrap(),
-                effect: Id::new("effect_1").unwrap(),
-                run: RunId::new("run_1").unwrap(),
-                tool: tool.spec().name,
-                args: args.as_object().unwrap().clone(),
-                deadline_ms: 60_000,
-                handle: Some(handle),
-                workspace: Some(workspace as Arc<dyn Workspace>),
-                base_hashes: None,
-                forks: None,
-            };
+            let mut call = ToolCall::for_test(tool.spec().name, args.as_object().unwrap().clone());
+            call.effect = Id::new("effect_1").unwrap();
+            call.handle = Some(handle);
+            call.workspace = Some(workspace as Arc<dyn Workspace>);
             tool.invoke(call, DeltaSink::discard(), CancelToken::new())
                 .await
                 .map(|output| output.value)
@@ -406,8 +399,25 @@ fn a_host_checkout_with_a_named_pipe_is_refused_at_once() {
     let (check, apply) = promptly(&pipes, "VerifiedDiff::apply_to", async move {
         (verified.check(&dir), verified.apply_to(&dir))
     });
-    assert_not_regular(&check.unwrap_err(), "notes.txt");
-    assert_not_regular(&apply.unwrap_err(), "notes.txt");
+    // Section 5.6, step 4: `data.reason` `not_regular` and `data.file`.
+    for error in [check.unwrap_err(), apply.unwrap_err()] {
+        assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+        assert_eq!(
+            error.data_member("reason"),
+            Some(&json!("not_regular")),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.data_member("file"),
+            Some(&json!("notes.txt")),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.data_member("stage"),
+            Some(&json!("input")),
+            "{error:?}"
+        );
+    }
     let kind = fs::symlink_metadata(&pipe).unwrap().file_type();
     assert!(std::os::unix::fs::FileTypeExt::is_fifo(&kind));
 }

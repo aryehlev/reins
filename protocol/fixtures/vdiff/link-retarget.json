@@ -1,0 +1,35 @@
+{
+  "description": "A symbolic link changes its target.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_6818af18e82bf7d542a2a6670f0c468b8d6e9a55d8957911a609ec2dc4783ae2\",\"revision\":\"rev_e09f1c30120f2cdaae8813dc6cf0043721ee8b667372ae118ad830d071cabf79\",\"version\":1}\nreins-file: {\"base\":\"sha256:18b7cb099a9ea3f50ba899b5ba81e0d377a5f3b16f8f6eeb8b3e58cd4692b993\",\"base_mode\":\"120000\",\"path\":\"latest\",\"result\":\"sha256:ffa0da5d885fba09d903c782713b6b098c8cf21f56a3a35d9aa920613220d2e1\",\"result_mode\":\"120000\"}\n\ndiff --git a/latest b/latest\n--- a/latest\n+++ b/latest\n@@ -1,1 +1,1 @@\n-a.txt\n\\ No newline at end of file\n+b.txt\n\\ No newline at end of file\n",
+  "produced": true,
+  "before": {
+    "a.txt": {
+      "kind": "file",
+      "content": "A\n"
+    },
+    "b.txt": {
+      "kind": "file",
+      "content": "B\n"
+    },
+    "latest": {
+      "kind": "link",
+      "target": "a.txt"
+    }
+  },
+  "expect": {
+    "after": {
+      "a.txt": {
+        "kind": "file",
+        "content": "A\n"
+      },
+      "b.txt": {
+        "kind": "file",
+        "content": "B\n"
+      },
+      "latest": {
+        "kind": "link",
+        "target": "b.txt"
+      }
+    }
+  }
+}

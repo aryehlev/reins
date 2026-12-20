@@ -96,12 +96,12 @@ async fn a_host_starts_a_task_and_receives_a_structured_result() {
     assert_eq!(result.diffs.len(), 1);
     let diff = &result.diffs[0];
     assert_eq!(
+        (diff.workspace.as_str(), &diff.base_revision, &diff.revision),
         (
-            diff.workspace.as_str(),
-            diff.base_revision.as_str(),
-            diff.revision.as_str()
-        ),
-        ("ws_1", "rev_1", "rev_2")
+            "ws_1",
+            &shout_revision(SHOUT),
+            &shout_revision(SECOND_PATCHED)
+        )
     );
     let files = diff.files.clone().unwrap();
     assert_eq!(

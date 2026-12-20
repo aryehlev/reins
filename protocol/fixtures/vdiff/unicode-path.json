@@ -1,0 +1,23 @@
+{
+  "description": "Paths with non-ASCII letters and spaces are written raw, never quoted.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_3c7b16edd0a812c63604bcb3e3e62734029687b50c89e42a0b990a4e50675f8e\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"docs/café/naïve ünïcode.md\",\"result\":\"sha256:ac68ea8c75b70bbdab368d1d15defd92dbac45088a633fe8bab3355cb895dd77\",\"result_mode\":\"100644\"}\n\ndiff --git a/docs/café/naïve ünïcode.md b/docs/café/naïve ünïcode.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/café/naïve ünïcode.md\n@@ -0,0 +1,1 @@\n+été\n",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      },
+      "docs/café/naïve ünïcode.md": {
+        "kind": "file",
+        "content": "été\n"
+      }
+    }
+  }
+}

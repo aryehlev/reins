@@ -24,6 +24,13 @@ object per line with its process ID, and answers (protocol sections 3 and 7):
 
 The worker lists the capabilities in the variable WORKER_CAPABILITIES, separated by commas (none
 when it is not set). A `cancel` notification is logged and not answered.
+
+When that list names the worker capability `policies` (revision 1.4), the worker also provides
+the policies `review` and `silent`:
+
+* `policy:review` allows the tool `pid`, defers `environment` to an approval, and denies every
+  other tool;
+* `policy:silent` never answers.
 """
 
 import json
@@ -59,6 +66,8 @@ TOOLS = [
     tool("parent_environment"),
 ]
 PROVIDES = {"tools": TOOLS, "models": [{"name": "echo"}], "controllers": [{"name": "flaky"}]}
+if "policies" in CAPABILITIES:
+    PROVIDES["policies"] = [{"name": "review"}, {"name": "silent"}]
 
 
 def log(message):
@@ -79,6 +88,15 @@ def invoke(request):
     capability = request["capability"]
     if capability == "model:echo":
         return value(request, {"args": request["args"], "options": request.get("options")})
+    if capability == "policy:silent":
+        return None
+    if capability == "policy:review":
+        tool_name = request["args"]["tool"]
+        if tool_name == "pid":
+            return value(request, {"decision": "allow", "reason": "review allows pid"})
+        if tool_name == "environment":
+            return value(request, {"decision": "defer", "reason": "review asks a person"})
+        return value(request, {"decision": "deny", "reason": "review denies " + tool_name})
     name = capability.split(":", 1)[1]
     if name == "environment":
         return value(request, dict(os.environ))

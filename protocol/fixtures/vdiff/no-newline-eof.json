@@ -1,0 +1,19 @@
+{
+  "description": "The last line changes in a file without a final line feed: both sides carry the no-newline marker.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_88a95ac7cfe3ee7ad5451b0e32fcd9e6d1b05b7ffbb3a0deba6f108e9997d9b5\",\"revision\":\"rev_efd75933e67159c0daabbcd845ddff89901d3e246fa067013c1bc00fed9c12c2\",\"version\":1}\nreins-file: {\"base\":\"sha256:bbfb79e82216bd2db1ad2c507d44ddf80aeb12f64f9562056afe93aad43154d9\",\"base_mode\":\"100644\",\"path\":\"last.txt\",\"result\":\"sha256:1897aaa62080313ab11db7b576ac8e9a5d9b1fa62018a1b4e2405f2726c7ba74\",\"result_mode\":\"100644\"}\n\ndiff --git a/last.txt b/last.txt\n--- a/last.txt\n+++ b/last.txt\n@@ -1,2 +1,2 @@\n alpha\n-beta\n\\ No newline at end of file\n+gamma\n\\ No newline at end of file\n",
+  "produced": true,
+  "before": {
+    "last.txt": {
+      "kind": "file",
+      "content": "alpha\nbeta"
+    }
+  },
+  "expect": {
+    "after": {
+      "last.txt": {
+        "kind": "file",
+        "content": "alpha\ngamma"
+      }
+    }
+  }
+}

@@ -12,15 +12,33 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use support::*;
 
+/// The recorded exchanges of `name`. The recordings name the workspace
+/// revision `rev_1`; `x_memory` names revisions by their content, so every
+/// `rev_1` becomes the revision of the untouched `shout.py`.
 fn exchange(name: &str) -> Vec<Value> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../protocol/fixtures/exchanges")
         .join(format!("{name}.jsonl"));
+    let shout = reins_core::testing::revision_of_files(&[("shout.py", SHOUT)]);
     std::fs::read_to_string(path)
         .unwrap()
         .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line| {
+            let mut value = serde_json::from_str(line).unwrap();
+            rename(&mut value, "rev_1", shout.as_str());
+            value
+        })
         .collect()
+}
+
+/// Replace every string `from` in `value` with `to`.
+fn rename(value: &mut Value, from: &str, to: &str) {
+    match value {
+        Value::String(text) if text == from => *text = to.to_owned(),
+        Value::Array(items) => items.iter_mut().for_each(|item| rename(item, from, to)),
+        Value::Object(members) => members.values_mut().for_each(|item| rename(item, from, to)),
+        _ => {}
+    }
 }
 
 fn without_op(message: &Value) -> Value {

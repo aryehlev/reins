@@ -44,7 +44,8 @@ from .config import (
 )
 from .errors import Code, Error
 from .events import EventsPage
-from .types import ArtifactChunk, ArtifactRef, Budget, ResolveResult, Response, RunResult, RunSnapshot, SignalReceipt, Task
+from .types import ArtifactChunk, ArtifactRef, Budget, DiffRef, ResolveResult, Response, RunResult, RunSnapshot, SignalReceipt, Task
+from .vdiff import VerifiedDiff
 
 __all__ = [
     "Agent",
@@ -433,6 +434,11 @@ class Run:
 
     async def read_artifact(self, ref: str) -> tuple[bytes, ArtifactRef]:
         return await self.client.read_artifact(self.id, ref)
+
+    async def verified_diff(self, ref: DiffRef) -> VerifiedDiff:
+        """The verified diff of one of the run's results (protocol section 5.6); see
+        :meth:`reins.aio.Client.verified_diff`."""
+        return await self.client.verified_diff(self.id, ref)
 
     def __repr__(self) -> str:
         return f"Run({self.id!r})"

@@ -1,0 +1,27 @@
+{
+  "operation": "events",
+  "description": "A host principal restricted to its own runs (runs: own) names a run another principal started: the answer is exactly that for a run that does not exist (section 11.2; revision 1.4).",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/run_17/events?after=0",
+    "headers": {
+      "authorization": "Bearer example-tenant-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "run run_17 does not exist",
+        "data": {
+          "run": "run_17"
+        }
+      }
+    }
+  }
+}

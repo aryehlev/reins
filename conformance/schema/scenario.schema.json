@@ -135,7 +135,7 @@
       "additionalProperties": false
     },
     "not_applicable": {
-      "description": "Transports the scenario cannot be played over, each with why. `http`: the runner does not play it over the HTTP transport of protocol section 11 (required for transports `raw` and `fake`, which have no HTTP form, and for a host that serves policies, which a remote worker cannot provide). `pipes`: a scenario of transport `runtime` that exists only over HTTP. A runner reports such a pair as `not_applicable` with the reason; it never skips a pair silently.",
+      "description": "Transports the scenario cannot be played over, each with why. `http`: the runner does not play it over the HTTP transport of protocol section 11 (required for transports `raw` and `fake`, which have no HTTP form). `pipes`: a scenario of transport `runtime` that exists only over HTTP. A runner reports such a pair as `not_applicable` with the reason; it never skips a pair silently. A host that serves policies is played over HTTP too since revision 1.4: its remote worker provides them with the worker capability `policies`, and a scenario whose `config.policy` is of kind `host` declares `http`.",
       "type": "object",
       "properties": {
         "pipes": {
@@ -311,32 +311,6 @@
     },
     {
       "if": {
-        "properties": {
-          "host": {
-            "required": [
-              "policies"
-            ]
-          }
-        },
-        "required": [
-          "host"
-        ]
-      },
-      "then": {
-        "required": [
-          "not_applicable"
-        ],
-        "properties": {
-          "not_applicable": {
-            "required": [
-              "http"
-            ]
-          }
-        }
-      }
-    },
-    {
-      "if": {
         "required": [
           "remote_workers"
         ]
@@ -429,11 +403,12 @@
       }
     },
     "Principal": {
-      "description": "Over HTTP: the step is sent with the token of another principal of the runner's endpoint instead of the host's (conformance/README.md): `unknown`, a token no principal has; `restricted`, a principal that may serve a worker but not call host operations; `limited`, a host principal without `act_for_others`. Only in scenarios that are not applicable over pipes.",
+      "description": "Over HTTP: the step is sent with the token of another principal of the runner's endpoint instead of the host's (conformance/README.md): `unknown`, a token no principal has; `restricted`, a principal that may serve a worker but not call host operations; `limited`, a host principal without `act_for_others`; `tenant`, a host principal that reaches only the runs it started (`runs` `own`, protocol section 11.2, revision 1.4). Only in scenarios that are not applicable over pipes.",
       "enum": [
         "unknown",
         "restricted",
-        "limited"
+        "limited",
+        "tenant"
       ]
     },
     "Types": {
@@ -676,7 +651,7 @@
       "additionalProperties": false
     },
     "PolicyRule": {
-      "description": "A rule of a host-served policy. The first rule whose `when` matches the policy query decides; a rule without `when` matches every query.",
+      "description": "A rule of a host-served policy. The first rule whose `when` matches the policy query decides; a rule without `when` matches every query. With `decision`, the reply is that decision; with `block`, the policy never answers: it waits until the runtime cancels the query (the runner then counts it as cancelled and replies with the error `cancelled`), at most until the query's deadline (then `deadline_exceeded`).",
       "type": "object",
       "properties": {
         "when": {
@@ -689,6 +664,10 @@
             "defer"
           ]
         },
+        "block": {
+          "description": "Never answer: wait until the query is cancelled (counted as cancelled), at most until its deadline.",
+          "const": true
+        },
         "reason": {
           "type": "string"
         },
@@ -697,9 +676,34 @@
           "minimum": 1
         }
       },
-      "required": [
-        "decision"
+      "oneOf": [
+        {
+          "required": [
+            "decision"
+          ]
+        },
+        {
+          "required": [
+            "block"
+          ]
+        }
       ],
+      "not": {
+        "anyOf": [
+          {
+            "required": [
+              "block",
+              "reason"
+            ]
+          },
+          {
+            "required": [
+              "block",
+              "deadline_ms"
+            ]
+          }
+        ]
+      },
       "additionalProperties": false
     },
     "Policy": {

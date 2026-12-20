@@ -13,6 +13,7 @@ use std::sync::Arc;
 use reins_protocol::http::{is_valid_token, UnauthorizedReason};
 use sha2::{Digest, Sha256};
 
+use crate::ops::Caller;
 use crate::settings::{HttpSettings, TokenSource};
 
 /// A principal: who a token belongs to and what it may do.
@@ -26,8 +27,9 @@ pub(crate) struct Principal {
     pub workers: BTreeSet<String>,
     /// Whether `resolve` may record another identity.
     pub act_for_others: bool,
-    /// Whether its runs may name process workers.
-    pub process_workers: bool,
+    /// What its host operations may do with runs: which runs they may name, and which workers
+    /// the runs it starts may name.
+    pub caller: Arc<Caller>,
 }
 
 /// The principals of the endpoint and the digests of their tokens.
@@ -123,7 +125,15 @@ impl Principals {
                 host: setting.host,
                 workers: setting.workers.iter().cloned().collect(),
                 act_for_others: setting.act_for_others,
-                process_workers: setting.process_workers,
+                caller: Arc::new(Caller {
+                    name: name.clone(),
+                    runs: setting.runs,
+                    remote_workers: setting
+                        .remote_workers
+                        .as_ref()
+                        .map(|names| names.iter().cloned().collect()),
+                    process_workers: setting.process_workers,
+                }),
             }));
         }
         Ok(Self {
@@ -191,6 +201,8 @@ mod tests {
                     workers: vec![],
                     act_for_others: false,
                     process_workers: false,
+                    runs: crate::settings::RunScope::All,
+                    remote_workers: None,
                 },
             );
         }

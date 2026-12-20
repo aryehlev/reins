@@ -101,6 +101,7 @@ async fn open(state: &Path, root: &Path, id: &str) -> Arc<DirWorkspace> {
             ),
             parent: None,
             reopen: false,
+            source: None,
         })
         .await
         .unwrap()

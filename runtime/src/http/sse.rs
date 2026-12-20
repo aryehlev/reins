@@ -51,6 +51,11 @@ pub(super) async fn subscribe(
         retry_after(&mut response, BUSY_RETRY_SECONDS);
         return response;
     };
+    // A run the principal may not name does not exist for it (section 11.2).
+    let origin = crate::ops::Origin::Http(principal.caller.clone());
+    if let Err(error) = shared.ops.check_owner(&run, &origin).await {
+        return error_response(error);
+    }
     let subscription = match shared.ops.engine().subscribe(&run, after).await {
         Ok(subscription) => subscription,
         Err(error) => return error_response(error.into_object()),

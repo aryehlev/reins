@@ -77,6 +77,8 @@ pub(crate) struct HostServed {
     pub policies: BTreeSet<String>,
     /// Whether the host capability `remote_workers` was negotiated.
     pub remote_workers: bool,
+    /// Whether the host capability `worker_policies` was negotiated (revision 1.4).
+    pub worker_policies: bool,
 }
 
 /// The host connection, as the resolver sees it.
@@ -262,7 +264,7 @@ impl Resolver {
         if self.host.served.get().is_none() {
             return false;
         }
-        if matches!(crate::ops::current_origin(), Some(Origin::Http { .. })) {
+        if matches!(crate::ops::current_origin(), Some(Origin::Http(_))) {
             return false;
         }
         !(info.recovering && self.started_over_http(info.run).await)
@@ -721,6 +723,42 @@ impl Extensions for Resolver {
             info.run.clone(),
             deadline_ms,
         )))
+    }
+
+    /// A policy a worker of the run serves (revision 1.4): queried on the worker's connection,
+    /// or leased to the remote worker. The worker must have negotiated the worker capability
+    /// `policies` and list the policy. A worker that stopped, or a remote worker whose
+    /// announcement no longer lists the policy, fails the query, and the policy denies.
+    async fn worker_policy(
+        &self,
+        info: RunInfo<'_>,
+        worker: &Name,
+        name: &Name,
+    ) -> Option<Arc<dyn Policy>> {
+        let opened = self.current(info.run);
+        let channel: Arc<dyn Channel> = match opened.workers.get(worker.as_str())? {
+            RunWorker::Process(handle) => {
+                if !handle.served().serves_policy(name.as_str()) {
+                    return None;
+                }
+                handle.clone()
+            }
+            RunWorker::Remote(announcement) => {
+                if !announcement.serves_policy(name.as_str()) {
+                    return None;
+                }
+                LeasedChannel::adapter(self.remote.clone(), worker.as_str())
+            }
+        };
+        Some(Arc::new(
+            RemotePolicy::new(
+                channel,
+                name.clone(),
+                info.run.clone(),
+                Self::decide_ms(info.config),
+            )
+            .resendable(),
+        ))
     }
 
     async fn close(&self, run: &RunId) {

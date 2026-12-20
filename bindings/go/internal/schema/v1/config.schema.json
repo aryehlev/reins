@@ -164,7 +164,24 @@
       "required": ["kind", "name"],
       "additionalProperties": false
     },
-    "Policy": {"oneOf": [{"$ref": "#/$defs/StaticPolicy"}, {"$ref": "#/$defs/HostPolicy"}]},
+    "WorkerPolicy": {
+      "description": "Policy served by a configured worker as adapter capability `policy:<name>` (revision 1.4). It requires the host capability `worker_policies`, and the worker the worker capability `policies`.",
+      "type": "object",
+      "properties": {
+        "kind": {"description": "Served by a worker.", "const": "worker"},
+        "worker": {
+          "description": "Key in `workers` of the worker that serves the policy.",
+          "$ref": "common.schema.json#/$defs/Name"
+        },
+        "name": {
+          "description": "Name of the policy, as the worker lists it under `provides.policies`.",
+          "$ref": "common.schema.json#/$defs/Name"
+        }
+      },
+      "required": ["kind", "worker", "name"],
+      "additionalProperties": false
+    },
+    "Policy": {"oneOf": [{"$ref": "#/$defs/StaticPolicy"}, {"$ref": "#/$defs/HostPolicy"}, {"$ref": "#/$defs/WorkerPolicy"}]},
     "Verify": {
       "description": "Verification gate.",
       "type": "object",

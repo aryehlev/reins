@@ -94,12 +94,27 @@ pub(crate) struct Announcement {
     /// Whether the worker capability `durable_leases` was negotiated: the worker listed it (the
     /// runtime always does).
     pub durable_leases: bool,
+    /// Whether the worker capability `policies` was negotiated (revision 1.4): the worker
+    /// listed it, and may list `provides.policies`.
+    pub policies: bool,
     /// What it provides.
     pub provides: WorkerProvides,
 }
 
 impl Announcement {
-    /// Whether it provides the adapter capability `capability` (`tool:<name>`, `model:<name>`).
+    /// Whether it serves the policy `name`.
+    pub(crate) fn serves_policy(&self, name: &str) -> bool {
+        self.policies
+            && self
+                .provides
+                .policies
+                .iter()
+                .flatten()
+                .any(|item| item.name.as_str() == name)
+    }
+
+    /// Whether it provides the adapter capability `capability` (`tool:<name>`, `model:<name>`,
+    /// `policy:<name>`).
     fn provides(&self, capability: &str) -> bool {
         match capability.split_once(':') {
             Some(("tool", name)) => self
@@ -114,12 +129,14 @@ impl Announcement {
                 .iter()
                 .flatten()
                 .any(|item| item.name.as_str() == name),
+            Some(("policy", name)) => self.serves_policy(name),
             _ => false,
         }
     }
 
     /// The announcement as it is stored with a run that uses it, for its recovery. The worker
-    /// capability `durable_leases` is listed with the others when it was negotiated.
+    /// capabilities `durable_leases` and `policies` are listed with the others when they were
+    /// negotiated.
     pub(crate) fn to_value(&self) -> Value {
         let mut names: Vec<String> = self
             .capabilities
@@ -129,6 +146,9 @@ impl Announcement {
             .collect();
         if self.durable_leases {
             names.push(WorkerCapability::DurableLeases.as_str().to_owned());
+        }
+        if self.policies {
+            names.push(WorkerCapability::Policies.as_str().to_owned());
         }
         json!({
             "capabilities": names,
@@ -144,6 +164,9 @@ impl Announcement {
             durable_leases: names
                 .iter()
                 .any(|name| name == WorkerCapability::DurableLeases.as_str()),
+            policies: names
+                .iter()
+                .any(|name| name == WorkerCapability::Policies.as_str()),
             capabilities: CapabilitySet::from_names(names),
             provides,
         })
@@ -637,15 +660,31 @@ impl Remote {
                 return Err(twice("models", index, item.name.as_str()));
             }
         }
+        seen.clear();
+        for (index, item) in provides.policies.iter().flatten().enumerate() {
+            if !seen.insert(item.name.as_str()) {
+                return Err(twice("policies", index, item.name.as_str()));
+            }
+        }
         let ours = supported();
         let capabilities = CapabilitySet::negotiate(&announcement.capabilities, &ours.to_names());
         // The runtime lists the worker capabilities it supports after the protocol ones.
         let mut listed = ours.to_names();
         listed.push(WorkerCapability::DurableLeases.name());
+        listed.push(WorkerCapability::Policies.name());
+        let policies = WorkerCapability::Policies.negotiated(&announcement.capabilities, &listed);
+        if provides.policies.is_some() && !policies {
+            // The schema refuses it first; the check keeps the rule where it is used.
+            return Err(ErrorObject::invalid_message(
+                "provides.policies needs the worker capability policies in capabilities",
+                Some("/provides/policies"),
+            ));
+        }
         let entry = Arc::new(Announcement {
             capabilities,
             durable_leases: WorkerCapability::DurableLeases
                 .negotiated(&announcement.capabilities, &listed),
+            policies,
             provides: announcement.provides,
         });
         let notify = {
@@ -2026,8 +2065,9 @@ mod tests {
             .is_none());
     }
 
-    /// The response to an announcement lists `durable_leases` after the protocol capabilities,
-    /// and the announcement in effect says whether the worker listed it too.
+    /// The response to an announcement lists the worker capabilities `durable_leases` and
+    /// `policies` after the protocol capabilities, and the announcement in effect says whether
+    /// the worker listed them too.
     #[test]
     fn durable_leases_are_negotiated_with_the_announcement() {
         for durable in [false, true] {
@@ -2049,25 +2089,70 @@ mod tests {
             .iter()
             .map(|name| name.as_str())
             .collect();
-        assert_eq!(names.last(), Some(&"durable_leases"), "{names:?}");
+        assert_eq!(names[names.len() - 2..], ["durable_leases", "policies"], "{names:?}");
+        assert!(!remote.announcement("w").unwrap().policies);
+    }
+
+    /// An announcement that lists `policies` may list `provides.policies`, which the worker
+    /// then serves as `policy:<name>`; without the capability it may not (revision 1.4).
+    #[test]
+    fn policies_are_negotiated_with_the_announcement() {
+        let remote = registry(Arc::new(reins_core::store::MemoryStore::new()));
+        let announcement = |capability: bool, policies: bool| -> WorkerAnnouncement {
+            let mut capabilities = vec!["model", "tool", "finish", "fail"];
+            if capability {
+                capabilities.push("policies");
+            }
+            let provides = if policies {
+                json!({"policies": [{"name": "review"}]})
+            } else {
+                json!({})
+            };
+            serde_json::from_value(json!({
+                "protocol": {"min": 1, "max": 1},
+                "worker": {"name": "test", "version": "1"},
+                "capabilities": capabilities,
+                "provides": provides
+            }))
+            .unwrap()
+        };
+        // The first announcement of the double announcement: the capability, no policy yet.
+        remote.announce("w", announcement(true, false)).unwrap();
+        let first = remote.announcement("w").unwrap();
+        assert!(first.policies);
+        assert!(!first.provides("policy:review"));
+        // The second adds the policies.
+        remote.announce("w", announcement(true, true)).unwrap();
+        let second = remote.announcement("w").unwrap();
+        assert!(second.provides("policy:review"));
+        assert!(!second.provides("policy:other"));
+        assert!(!second.provides("tool:review"));
+        // Without the capability, provides.policies is refused.
+        let error = remote.announce("v", announcement(false, true)).unwrap_err();
+        assert_eq!(error.code, reins_protocol::ErrorCode::InvalidMessage);
+        assert_eq!(error.data.unwrap()["path"], "/provides/policies");
+        assert!(remote.announcement("v").is_none());
     }
 
     #[test]
     fn announcements_survive_storage() {
-        for durable_leases in [false, true] {
+        for (durable_leases, policies) in [(false, false), (true, false), (false, true)] {
             let announcement = Announcement {
                 capabilities: CapabilitySet::from_names([
                     "model", "tool", "finish", "fail", "input",
                 ]),
                 durable_leases,
+                policies,
                 provides: serde_json::from_value(json!({"tools": [{"name": "ci.run",
                     "description": "Run CI.", "input_schema": {"type": "object"}, "effects": ["exec"],
-                    "idempotent": true}]}))
+                    "idempotent": true}], "policies": [{"name": "review"}]}))
                 .unwrap(),
             };
             let stored = Announcement::from_value(&announcement.to_value()).unwrap();
             assert_eq!(stored.capabilities, announcement.capabilities);
             assert_eq!(stored.durable_leases, durable_leases);
+            assert_eq!(stored.policies, policies);
+            assert_eq!(stored.provides("policy:review"), policies);
             assert!(stored.provides("tool:ci.run"));
             assert!(!stored.provides("model:ci.run"));
         }

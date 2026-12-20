@@ -25,15 +25,18 @@ import shutil
 import time
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Sequence
 
-from . import _http, _peer
+from . import _http, _peer, vdiff
 from .config import RunConfig
 from .errors import Code, ConnectionClosed, Error
 from .events import Event, EventsPage
 from .types import (
     ALL_CAPABILITIES,
     BASE_CAPABILITIES,
+    HOST_CAPABILITIES,
+    Capability,
     ArtifactChunk,
     ArtifactRef,
+    DiffRef,
     HelloResult,
     PeerInfo,
     ResolveResult,
@@ -178,8 +181,9 @@ def served_capabilities(controllers: Mapping[str, Any] | None) -> list[str]:
 
 
 def negotiate(offered: Sequence[str], answered: Sequence[str]) -> list[str]:
-    """The negotiated capabilities: the base ones and those both sides named."""
-    chosen = set(BASE_CAPABILITIES) | (set(offered) & set(answered))
+    """The negotiated capabilities: the base ones and those both sides named, without the host capabilities,
+    which never govern a run (section 3.3)."""
+    chosen = set(BASE_CAPABILITIES) | ((set(offered) & set(answered)) - set(HOST_CAPABILITIES))
     out: list[str] = []
     for name in list(ALL_CAPABILITIES) + list(offered):
         if name in chosen and name not in out:
@@ -383,30 +387,27 @@ async def connect_http(
     outcome is unknown, as for a lost reply). Cancelling the task that awaits a call closes its request.
 
     There is no hello for hosts over HTTP, so nothing is sent until the first call, unless ``controllers``,
-    ``tools`` or ``models`` are served: they are announced as the remote worker ``worker`` (a name the
-    token's principal may serve) before this returns, and a loop leases the requests addressed to them and
-    answers each with the same handler code as on a pipe (section 11.6). ``leases`` bounds how many are
-    handled at once. :meth:`Client.start` then turns a controller of kind ``host`` that this client serves
+    ``tools``, ``models`` or ``policies`` are served: they are announced as the remote worker ``worker`` (a
+    name the token's principal may serve) before this returns, and a loop leases the requests addressed to
+    them and answers each with the same handler code as on a pipe (section 11.6). ``leases`` bounds how many
+    are handled at once. :meth:`Client.start` then turns a controller of kind ``host`` that this client serves
     into the remote worker's, and adds ``worker`` to the configuration's ``workers`` (kind ``remote``). With
     a ``worker`` it is announced even when nothing is served; ``hello`` holds the runtime's answer.
-    ``policies`` are refused: a remote worker cannot provide them (section 11.6); use a static policy whose
-    defer rules the host answers with :meth:`Client.resolve`.
+    ``policies`` are served only when the runtime lists the worker capability ``policies`` (revision 1.4): the
+    first announcement lists the capability without them, and a second one lists them once the response lists
+    the capability. A run names such a policy ``worker_policy(worker, name)``; :meth:`Client.start` does not
+    rewrite a policy of kind ``host``, which the runtime refuses over HTTP.
 
     ``request_timeout`` bounds a request beyond the wait it asks for; ``stream_idle`` is how long an event
     stream may be silent before it is reconnected; ``reconnect_timeout`` is how long a stream keeps trying
     to reconnect; ``shutdown_timeout`` bounds how long :meth:`Client.close` waits for leased handlers.
     """
-    if policies:
-        raise ValueError(
-            "a client over HTTP cannot serve policies: a remote worker cannot provide them (protocol section "
-            "11.6); use a static policy whose defer rules the host answers with resolve"
-        )
-    handlers = _peer.Handlers.build(controllers, tools, models)
-    serving = bool(handlers.controllers or handlers.tools or handlers.models)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    serving = bool(handlers.controllers or handlers.tools or handlers.models or handlers.policies)
     if (serving or worker is not None) and (not isinstance(worker, str) or not _WORKER_NAME.fullmatch(worker)):
         raise ValueError(
-            "serving controllers, tools or models over HTTP needs worker=, a remote worker name the token's "
-            f"principal may serve; {worker!r} is not a name"
+            "serving controllers, tools, models or policies over HTTP needs worker=, a remote worker name the "
+            f"token's principal may serve; {worker!r} is not a name"
         )
     if leases < 1:
         raise ValueError("leases must be at least 1")
@@ -422,6 +423,7 @@ async def connect_http(
         handlers,
         worker=worker,
         announcement=_http.announcement(handlers, name=peer.name, version=peer.version, capabilities=offered),
+        with_policies=_http.announcement(handlers, name=peer.name, version=peer.version, capabilities=offered, policies=True),
         log=conn.log,
         leases=leases,
     )
@@ -473,11 +475,15 @@ class Client:
         self._closing: asyncio.Task[None] | None = None
         self.hello: HelloResult | None = None
         self.capabilities: list[str] = []
+        #: The host capabilities the hello negotiated (section 3.3); over HTTP every one is in effect.
+        self.host_capabilities: list[str] = []
 
     # -- lifecycle --
 
     async def _handshake(self, host: PeerInfo | None, capabilities: Sequence[str] | None, controllers: Any) -> None:
-        offered = list(capabilities) if capabilities is not None else served_capabilities(controllers)
+        # By default the host also offers the host capability worker_policies, so that its runs may name a
+        # worker policy (revision 1.4); given capabilities are offered as they are.
+        offered = list(capabilities) if capabilities is not None else served_capabilities(controllers) + [Capability.WORKER_POLICIES]
         params: dict[str, Any] = {
             "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
             "host": (host or PeerInfo("reins-python", VERSION)).to_json(),
@@ -510,6 +516,7 @@ class Client:
             raise failure
         self.hello = hello
         self.capabilities = negotiate(offered, self.hello.capabilities)
+        self.host_capabilities = [name for name in HOST_CAPABILITIES if name in offered and name in self.hello.capabilities]
 
     async def _describe(self, cause: Error) -> Error:
         """cause, with the runtime's exit and its last diagnostics, once."""
@@ -543,6 +550,11 @@ class Client:
         return self._conn.error
 
     def has_capability(self, name: str) -> bool:
+        """Whether the capability was negotiated: one of :attr:`capabilities`, or a host capability
+        (``remote_workers``, ``worker_policies``) that the hello negotiated. Over HTTP every host capability is in
+        effect (section 11.4)."""
+        if name in HOST_CAPABILITIES:
+            return isinstance(self._conn, _http.HttpConnection) or name in self.host_capabilities
         return name in self.capabilities
 
     async def close(self) -> None:
@@ -715,6 +727,16 @@ class Client:
             if chunk.next <= offset:
                 raise Error(Code.INTERNAL, "the artifact read made no progress")
             offset = chunk.next
+
+    async def verified_diff(self, run: str, ref: DiffRef) -> vdiff.VerifiedDiff:
+        """Read the verified diff of one of the run's results (a :class:`DiffRef` of ``RunResult.diffs``)
+        with :meth:`read_artifact` and parse it (protocol section 5.6). The content must have the reference's
+        digest and size when it states them, and a diff that is not empty must lead from the reference's
+        base revision to its revision; otherwise ``validation_failed`` with ``data.reason``
+        ``digest_mismatch`` or ``bad_format`` and ``data.ref``. Apply it with
+        :meth:`~reins.vdiff.VerifiedDiff.apply_to`."""
+        content, _ = await self.read_artifact(run, ref.ref)
+        return vdiff.from_artifact(content, ref)
 
     async def wait(self, run: str, timeout: float | None = None) -> RunResult:
         """Wait until the run is no longer ``running`` (final, or awaiting approval or input) and return its

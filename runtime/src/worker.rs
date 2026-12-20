@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reins_protocol::adapter::{WorkerHelloRequest, WorkerHelloResult, WorkerProvides};
-use reins_protocol::capability::{Capability, CapabilitySet};
+use reins_protocol::capability::{Capability, CapabilitySet, WorkerCapability};
 use reins_protocol::codec::{self, Disposition, LineBuffer, MessageClass, Receiver};
 use reins_protocol::common::{PeerInfo, ProtocolRange};
 use reins_protocol::config::{EnvValue, Worker};
@@ -276,8 +276,25 @@ fn is_executable(path: &Path) -> bool {
 pub(crate) struct Served {
     /// The negotiated capability set of the connection.
     pub capabilities: CapabilitySet,
+    /// Whether it may serve policies: the worker capability `policies` was negotiated in its
+    /// `hello`, or its configuration entry (`handshake: false`) lists `provides.policies`
+    /// (revision 1.4).
+    pub policies: bool,
     /// What it provides.
     pub provides: WorkerProvides,
+}
+
+impl Served {
+    /// Whether it serves the policy `name`.
+    pub(crate) fn serves_policy(&self, name: &str) -> bool {
+        self.policies
+            && self
+                .provides
+                .policies
+                .iter()
+                .flatten()
+                .any(|item| item.name.as_str() == name)
+    }
 }
 
 /// One process and its connection.
@@ -643,9 +660,12 @@ impl WorkerHandle {
                 }
             }
         } else {
+            let provides = launch.provides.clone().unwrap_or_default();
             Served {
                 capabilities: CapabilitySet::base(),
-                provides: launch.provides.clone().unwrap_or_default(),
+                // The host capability `worker_policies` governs this entry (crate::ops).
+                policies: provides.policies.is_some(),
+                provides,
             }
         };
         log.say(format_args!(
@@ -774,11 +794,14 @@ async fn hello(
     settings: &WorkerSettings,
 ) -> Result<Served, String> {
     let offered = supported();
+    // The worker capabilities the runtime supports come after the protocol ones.
+    let mut names = offered.to_names();
+    names.push(WorkerCapability::Policies.name());
     let request = WorkerHelloRequest::new(
         "hello".parse().expect("a valid identifier"),
         ProtocolRange::SUPPORTED,
         runtime_info(),
-        offered.to_names(),
+        names.clone(),
     );
     let message = serde_json::to_value(&request).map_err(|error| error.to_string())?;
     let call = match connection.peer.request("hello", false, &message, None) {
@@ -816,6 +839,7 @@ async fn hello(
     let capabilities = CapabilitySet::negotiate(&offered.to_names(), &result.capabilities);
     Ok(Served {
         capabilities,
+        policies: WorkerCapability::Policies.negotiated(&result.capabilities, &names),
         provides: result.provides,
     })
 }

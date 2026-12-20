@@ -1,0 +1,27 @@
+{
+  "description": "A link becomes a regular file: two sections of one path, a deletion then a creation.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b37624e2012c237b5a6a88041a33538b3f862012a782c505b80a6d92a9f71c8b\",\"revision\":\"rev_60e59665f43e0d7ad5b1557a4b35c070ce1e4873e72498487d43dded55192738\",\"version\":1}\nreins-file: {\"base\":\"sha256:18b7cb099a9ea3f50ba899b5ba81e0d377a5f3b16f8f6eeb8b3e58cd4692b993\",\"base_mode\":\"120000\",\"path\":\"config\",\"result\":\"sha256:52c159c121e79d90d6fb6488a4129b94a334dfcec99451f231751594db0c5a82\",\"result_mode\":\"100644\"}\n\ndiff --git a/config b/config\ndeleted file mode 120000\n--- a/config\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-a.txt\n\\ No newline at end of file\ndiff --git a/config b/config\nnew file mode 100644\n--- /dev/null\n+++ b/config\n@@ -0,0 +1,1 @@\n+key = 1\n",
+  "produced": true,
+  "before": {
+    "a.txt": {
+      "kind": "file",
+      "content": "A\n"
+    },
+    "config": {
+      "kind": "link",
+      "target": "a.txt"
+    }
+  },
+  "expect": {
+    "after": {
+      "a.txt": {
+        "kind": "file",
+        "content": "A\n"
+      },
+      "config": {
+        "kind": "file",
+        "content": "key = 1\n"
+      }
+    }
+  }
+}

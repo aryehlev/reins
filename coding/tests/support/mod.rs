@@ -35,6 +35,15 @@ pub const RIGHT_PATCH: &str = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n d
 /// The fix, from the original.
 pub const PATCH: &str = "--- a/calc.py\n+++ b/calc.py\n@@ -1,2 +1,2 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n";
 pub const FIXED: &str = "def add(a, b):\n    return a + b\n";
+/// `calc.py` after the wrong patch.
+pub const WRONG: &str = "def add(a, b):\n    return a * b\n";
+
+/// The revision of a workspace holding only `calc.py` with the content `calc`. Revision
+/// identifiers are digests of the content (revision 1.4), so the synthetic revisions of the
+/// direct `decide` tests are those of real content too.
+pub fn revision_of(calc: &str) -> String {
+    reins_core::testing::revision_of_files(&[("calc.py", calc)]).to_string()
+}
 pub const TASK: &str =
     "Make add() in calc.py add its arguments; the tests in test_calc.py must pass.";
 /// More than the engine's lease (60 s): the lease of a dead process has expired.

@@ -2,7 +2,6 @@ package worker
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,8 +47,13 @@ type Options struct {
 	Tools []reins.Tool
 	// Models the worker serves, by provider name.
 	Models map[string]reins.Model
-	// Policies cannot be served yet: the worker hello of protocol 1.4 has no policies (H1).
-	// Serve refuses a worker that has some, and ServeHTTP too.
+	// Policies the worker serves, by name (revision 1.4). They are served only when the runtime
+	// negotiates the worker capability policies: Serve lists the capability and the policies in
+	// its hello answer only when the runtime's hello offered it, and ServeHTTP announces without
+	// them first and again with them once the response lists the capability (protocol sections
+	// 7.2 and 11.6). A policy query is an invoke of policy:<name>; its context ends at the
+	// query's deadline_ms or when the runtime cancels it, and an error or no answer in time
+	// counts as deny. A run names such a policy with reins.WorkerPolicy(worker, name).
 	Policies map[string]reins.Policy
 	// Name and Version name the worker in its hello answer and its announcement; empty means
 	// DefaultName and reins.Version.
@@ -90,9 +94,6 @@ func (o Options) settled() (Options, error) {
 		o.Grace = DefaultGrace
 	case o.Grace < 0 || o.Grace > MaxGrace:
 		return o, fmt.Errorf("worker: the grace period %s is outside 0 to %s", o.Grace, MaxGrace)
-	}
-	if len(o.Policies) > 0 {
-		return o, errors.New("worker: a worker cannot provide policies: the worker hello of protocol 1.4 has no policies (H1)")
 	}
 	if o.Logf == nil {
 		name := o.Name

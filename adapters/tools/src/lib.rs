@@ -27,6 +27,7 @@ pub mod workspace;
 
 mod error;
 mod fsutil;
+mod retention;
 
 pub use artifacts::{ArtifactSink, StoreArtifacts};
 pub use exec::{Command, ExecConfig, ExecError, Executor, Output};
@@ -34,4 +35,6 @@ pub use fsutil::base64_decode;
 pub use profiles::{CheckProfile, Counts, Detection, PassRule};
 pub use tools::{CheckTool, ExecRule, ExecTool, Toolbox};
 pub use verified::{fetch, VerifiedDiff, VerifiedFile};
-pub use workspace::{DirWorkspace, DirWorkspaces, DirWorkspacesBuilder, GitMode, WorkspaceOptions};
+pub use workspace::{
+    DirWorkspace, DirWorkspaces, DirWorkspacesBuilder, GcReport, GitMode, WorkspaceOptions,
+};

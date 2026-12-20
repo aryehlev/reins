@@ -34,8 +34,10 @@ mod log;
 mod mcp;
 mod ops;
 mod peer;
+mod recovery;
 mod remote;
 mod resolver;
+mod retention;
 pub mod settings;
 mod worker;
 
@@ -45,6 +47,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reins_core::store::Store;
+use reins_core::time::{Clock, SystemClock};
 use reins_protocol::codec::LineBuffer;
 use reins_protocol::{ErrorCode, ErrorObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -118,6 +121,9 @@ pub struct RuntimeOptions {
     /// listener bound to any other address refuses to serve ([`RuntimeError::Setup`]), as
     /// `http.listen` does.
     pub http_listener: Option<HttpListener>,
+    /// The clock of the engine, the startup recovery and the retention sweeper. `None` (the
+    /// default) is the system clock; tests set a [`ManualClock`](reins_core::time::ManualClock).
+    pub clock: Option<Arc<dyn Clock>>,
 }
 
 impl std::fmt::Debug for RuntimeOptions {
@@ -128,6 +134,7 @@ impl std::fmt::Debug for RuntimeOptions {
             .field("store", &self.store.as_ref().map(|_| "Store"))
             .field("worker_launcher", &self.worker_launcher)
             .field("http_listener", &self.http_listener.is_some())
+            .field("clock", &self.clock.as_ref().map(|_| "Clock"))
             .finish()
     }
 }
@@ -140,7 +147,15 @@ impl RuntimeOptions {
             store: None,
             worker_launcher: None,
             http_listener: None,
+            clock: None,
         }
+    }
+
+    /// Measure time with `clock` (see [`RuntimeOptions::clock`]).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Serve the HTTP endpoint on `listener` (see [`RuntimeOptions::http_listener`]).
@@ -316,22 +331,15 @@ where
     drop(queue);
     let process = Process::start(options, outbox).await?;
     let log = process.log;
-    if process.recover {
-        let engine = process.ops.engine().clone();
-        tokio::spawn(async move {
-            match engine.recover_all().await {
-                Ok(runs) => log.say(format_args!(
-                    "recovered {} run(s) from the store",
-                    runs.len()
-                )),
-                Err(error) => log.say(format_args!(
-                    "recovering the runs of the store failed: {}",
-                    error.object().message
-                )),
-            }
-        });
-    }
+    // The recovery and its retries end with the process: the task is aborted before the engine
+    // shuts down.
+    let recovery = process
+        .recover
+        .then(|| tokio::spawn(process.ops.recover(log)));
     shutdown.await;
+    if let Some(recovery) = recovery {
+        recovery.abort();
+    }
     log.say(format_args!("shutting down on request"));
     process.stop_endpoint().await;
     let host = process.host.clone();
@@ -348,6 +356,8 @@ where
 struct Process {
     log: Log,
     recover: bool,
+    /// The retention sweeper, while `retention` asks for one.
+    sweeper: Option<tokio::task::JoinHandle<()>>,
     state: StateDir,
     host: Arc<HostLink>,
     resolver: Arc<Resolver>,
@@ -374,10 +384,12 @@ impl Process {
         };
         let store = match options.store {
             Some(store) => store,
-            None => builtins::open_store(&settings.store).await?,
+            None => builtins::open_store(&settings).await?,
         };
         let state = StateDir::new(settings.state_dir.as_deref())?;
-        let (builder, builtin) = builtins::engine_builder(&settings, store.clone(), &state).await?;
+        let clock = options.clock.unwrap_or_else(|| Arc::new(SystemClock));
+        let (builder, builtin, workspaces) =
+            builtins::engine_builder(&settings, store.clone(), &state).await?;
         let launcher = options
             .worker_launcher
             .filter(|_| cfg!(target_os = "linux"));
@@ -413,13 +425,29 @@ impl Process {
             .with_remote(remote.clone()),
         );
         let engine = builder
+            .clock(clock.clone())
             .extensions(resolver.clone())
             .build()
             .map_err(|error| RuntimeError::Setup(error.object().message.clone()))?;
-        let ops = Arc::new(Ops::new(Arc::new(engine), store, remote.clone()));
+        // Retention: the sweeper starts with the process and is stopped before its engine.
+        let sweeper = settings.retention.enabled().then(|| {
+            tokio::spawn(
+                retention::Sweeper::new(
+                    settings.retention,
+                    store.clone(),
+                    Arc::new(workspaces.clone()),
+                    Some(workspaces),
+                    clock.clone(),
+                    log,
+                )
+                .run(),
+            )
+        });
+        let ops = Arc::new(Ops::new(Arc::new(engine), store, remote.clone(), clock));
         let mut process = Self {
             log,
             recover: settings.recover,
+            sweeper,
             state,
             host,
             resolver,
@@ -494,7 +522,11 @@ impl Process {
 
     /// Shut the engine down, then stop the workers that are left and remove the temporary
     /// state directory.
-    async fn stop_engine(self) {
+    async fn stop_engine(mut self) {
+        if let Some(sweeper) = self.sweeper.take() {
+            sweeper.abort();
+            let _ = sweeper.await;
+        }
         self.ops.engine().shutdown().await;
         self.resolver.stop_all().await;
         drop(self.ops);

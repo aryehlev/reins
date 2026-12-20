@@ -876,6 +876,10 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
                 json!({"value": {"decision": "deny", "reason": "no rule of the scenario's policy matches"}}),
             );
         };
+        // A rule with `block` never answers on its own: like a `block` reply of a tool.
+        if rule.get("block").is_some() {
+            return blocked(shared, request, flag, kind, name, capability);
+        }
         let mut decision = json!({"decision": rule["decision"]});
         for member in ["reason", "deadline_ms"] {
             if let Some(value) = rule.get(member) {
@@ -900,18 +904,7 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
         }
     }
     if reply.get("block").is_some() {
-        let deadline = request["deadline_ms"]
-            .as_u64()
-            .unwrap_or(60_000)
-            .min(60_000);
-        if flag.wait(Duration::from_millis(deadline)) {
-            host.records.cancelled(kind, name);
-            return error_reply("cancelled", format!("{capability} was cancelled"));
-        }
-        return error_reply(
-            "deadline_exceeded",
-            format!("{capability} was not cancelled"),
-        );
+        return blocked(shared, request, flag, kind, name, capability);
     }
     if let Some(hold) = reply.get("hold").and_then(Value::as_str) {
         match host.hold(hold, flag) {
@@ -944,6 +937,32 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             error_reply("internal", problem)
         }
     }
+}
+
+/// The answer of a `block` reply or policy rule: wait until the runtime cancels the invocation
+/// (a `cancel` notification, or over HTTP a refused renewal of its lease), count a cancellation
+/// and reply with error `cancelled`; at the invocation's `deadline_ms` (at most 60 s), reply
+/// with `deadline_exceeded` instead.
+fn blocked(
+    shared: &Shared,
+    request: &Value,
+    flag: &Flag,
+    kind: &str,
+    name: &str,
+    capability: &str,
+) -> Option<Value> {
+    let deadline = request["deadline_ms"]
+        .as_u64()
+        .unwrap_or(60_000)
+        .min(60_000);
+    if flag.wait(Duration::from_millis(deadline)) {
+        shared.host.records.cancelled(kind, name);
+        return error_reply("cancelled", format!("{capability} was cancelled"));
+    }
+    error_reply(
+        "deadline_exceeded",
+        format!("{capability} was not cancelled"),
+    )
 }
 
 #[cfg(test)]

@@ -42,6 +42,28 @@ const (
 	CapDeadline = "deadline"
 )
 
+// Host capabilities (section 3.3): negotiated only in the hello of a host connection, they govern
+// what the host may send in its own requests and are never part of the set that governs a run
+// (Client.Capabilities leaves them out). Over HTTP every host capability is in effect.
+const (
+	// CapRemoteWorkers permits worker entries of kind remote (RemoteWorker) on a pipe.
+	CapRemoteWorkers = "remote_workers"
+	// CapWorkerPolicies permits a policy of kind worker (WorkerPolicy) and provides.policies in a
+	// worker entry without a handshake (revision 1.4). A host offers it unless
+	// Options.Capabilities says otherwise.
+	CapWorkerPolicies = "worker_policies"
+)
+
+// CapPolicies is the worker capability policies (section 3.3, revision 1.4): a worker lists
+// provides.policies and answers policy queries only when the runtime negotiated it. Package
+// worker and the remote worker of ConnectHTTP list it themselves when they serve policies.
+const CapPolicies = "policies"
+
+// hostCapability reports whether name is a host capability the binding knows.
+func hostCapability(name string) bool {
+	return name == CapRemoteWorkers || name == CapWorkerPolicies
+}
+
 // BaseCapabilities are always negotiated.
 var BaseCapabilities = []string{CapModel, CapTool, CapFinish, CapFail}
 

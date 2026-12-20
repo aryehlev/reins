@@ -85,13 +85,15 @@ usage: reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir
                      [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
                      [--allow-env-from NAME]... [--http ADDR] [--stdio]
                      [--http-address-file FILE] [--log]
+       reins-runtime [--settings FILE] --store sqlite:PATH --compact
        reins-runtime --help | --version
 
 Speaks the Reins protocol (JSON Lines) with one host on standard input and output.
 With --http (or http.listen in the settings) it serves the HTTP binding on a loopback address
 instead; with --stdio as well, it serves both. Principals and their tokens come from the
 settings file only. Standard output carries protocol messages only; diagnostics go to standard
-error with --log.";
+error with --log. With --compact it compacts the SQLite store file, prints its size before and
+after, and exits; no runtime may use the file meanwhile.";
 
 /// Where runs are stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -181,6 +183,160 @@ pub struct Settings {
     /// The bounds of a run's result (protocol sections 5.3, 5.4, 8.4 and 8.10, revision 1.4).
     #[serde(default)]
     pub results: ResultSettings,
+    /// What the runtime reclaims of final runs, and when (protocol section 10.3, revision 1.4):
+    /// by default nothing.
+    #[serde(default)]
+    pub retention: RetentionSettings,
+    /// Settings of an SQLite store (`store` `sqlite:<path>`); ignored with any other store.
+    #[serde(default)]
+    pub sqlite: SqliteSettings,
+}
+
+/// The longest retention period, in milliseconds: 365 days.
+pub const MAX_RETENTION_MS: u64 = 31_536_000_000;
+/// How often the retention sweeper runs, by default (milliseconds).
+pub const DEFAULT_SWEEP_INTERVAL_MS: u64 = 60_000;
+/// The bounds of `retention.sweep_interval_ms`.
+pub const SWEEP_INTERVAL_MS: std::ops::RangeInclusive<u64> = 1_000..=86_400_000;
+/// How many runs one sweep handles in each of its passes, by default.
+pub const DEFAULT_SWEEP_BATCH: usize = 100;
+/// The bounds of `retention.sweep_batch`.
+pub const SWEEP_BATCH: std::ops::RangeInclusive<usize> = 1..=10_000;
+/// How many pages of the store file a sweep that deleted runs gives back, by default (16 MiB at
+/// 4 KiB pages).
+pub const DEFAULT_RECLAIM_PAGES: u32 = 4_096;
+/// The bounds of `retention.reclaim_pages` (0 gives nothing back).
+pub const RECLAIM_PAGES: std::ops::RangeInclusive<u32> = 0..=1_048_576;
+
+/// Retention (protocol section 10.3, revision 1.4): the runtime may reclaim the workspaces of a
+/// final run, and remove a final run from its store, once it ended this long ago. Both are off
+/// by default. A sweeper runs every `sweep_interval_ms` while either period is set; a run whose
+/// workspaces are reclaimed keeps its result, events and artifacts, and a removed run is
+/// `not_found` for every operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionSettings {
+    /// Reclaim the workspaces of a final run this many milliseconds after it ended: absent
+    /// (never) by default, 0 to 31 536 000 000.
+    #[serde(default)]
+    pub workspaces_after_ms: Option<u64>,
+    /// Remove a final run from the store this many milliseconds after it ended (its workspaces
+    /// go first): absent (never) by default, 0 to 31 536 000 000, and not less than
+    /// `workspaces_after_ms` when both are set.
+    #[serde(default)]
+    pub runs_after_ms: Option<u64>,
+    /// How often the sweeper runs: 60 000 by default, 1 000 to 86 400 000.
+    #[serde(default = "default_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// How many runs one sweep handles in each pass (workspaces, runs): 100 by default, 1 to
+    /// 10 000. The sweep goes on where it stopped the next time.
+    #[serde(default = "default_sweep_batch")]
+    pub sweep_batch: usize,
+    /// How many pages of the store file a sweep that removed runs gives back to the file
+    /// system (`Store::reclaim`; SQLite files created by revision 1.4 or converted by
+    /// `--compact`): 4 096 by default, 0 to 1 048 576; 0 gives nothing back.
+    #[serde(default = "default_reclaim_pages")]
+    pub reclaim_pages: u32,
+}
+
+impl Default for RetentionSettings {
+    fn default() -> Self {
+        Self {
+            workspaces_after_ms: None,
+            runs_after_ms: None,
+            sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
+            sweep_batch: DEFAULT_SWEEP_BATCH,
+            reclaim_pages: DEFAULT_RECLAIM_PAGES,
+        }
+    }
+}
+
+fn default_sweep_interval_ms() -> u64 {
+    DEFAULT_SWEEP_INTERVAL_MS
+}
+
+fn default_sweep_batch() -> usize {
+    DEFAULT_SWEEP_BATCH
+}
+
+fn default_reclaim_pages() -> u32 {
+    DEFAULT_RECLAIM_PAGES
+}
+
+impl RetentionSettings {
+    /// Whether anything is reclaimed: the sweeper runs.
+    pub fn enabled(&self) -> bool {
+        self.workspaces_after_ms.is_some() || self.runs_after_ms.is_some()
+    }
+
+    /// Refuse a value outside its bounds, naming the setting.
+    fn check(&self) -> Result<(), String> {
+        for (path, value) in [
+            ("retention.workspaces_after_ms", self.workspaces_after_ms),
+            ("retention.runs_after_ms", self.runs_after_ms),
+        ] {
+            if let Some(value) = value.filter(|value| *value > MAX_RETENTION_MS) {
+                return Err(format!(
+                    "{path} must be between 0 and {MAX_RETENTION_MS} (milliseconds), not {value}"
+                ));
+            }
+        }
+        if let (Some(workspaces), Some(runs)) = (self.workspaces_after_ms, self.runs_after_ms) {
+            if runs < workspaces {
+                return Err(format!(
+                    "retention.runs_after_ms ({runs}) must not be less than \
+                     retention.workspaces_after_ms ({workspaces}): a run's workspaces are \
+                     reclaimed before the run"
+                ));
+            }
+        }
+        if !SWEEP_INTERVAL_MS.contains(&self.sweep_interval_ms) {
+            return Err(format!(
+                "retention.sweep_interval_ms must be between {} and {} (milliseconds), not {}",
+                SWEEP_INTERVAL_MS.start(),
+                SWEEP_INTERVAL_MS.end(),
+                self.sweep_interval_ms
+            ));
+        }
+        if !SWEEP_BATCH.contains(&self.sweep_batch) {
+            return Err(format!(
+                "retention.sweep_batch must be between {} and {} (runs), not {}",
+                SWEEP_BATCH.start(),
+                SWEEP_BATCH.end(),
+                self.sweep_batch
+            ));
+        }
+        if !RECLAIM_PAGES.contains(&self.reclaim_pages) {
+            return Err(format!(
+                "retention.reclaim_pages must be between {} and {} (pages), not {}",
+                RECLAIM_PAGES.start(),
+                RECLAIM_PAGES.end(),
+                self.reclaim_pages
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Settings of an SQLite store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqliteSettings {
+    /// Open a store file on a network or FUSE file system (NFS, SMB, sshfs, a Windows share)
+    /// instead of refusing it: `false` by default. SQLite's locks and its write-ahead log are
+    /// unsafe there when more than one host opens the file; set it only if exactly one host ever
+    /// opens the file and its locks are known to work. It never makes sharing a store between
+    /// machines safe.
+    #[serde(default)]
+    pub allow_network_filesystem: bool,
+}
+
+impl SqliteSettings {
+    /// The options of the store.
+    pub fn options(&self) -> reins_sqlite::SqliteOptions {
+        reins_sqlite::SqliteOptions::default()
+            .with_allow_network_filesystem(self.allow_network_filesystem)
+    }
 }
 
 /// The bounds of what a run's result holds, so that a `result` reply, the `run.completed` event
@@ -379,6 +535,30 @@ pub struct PrincipalSetting {
     /// user. Off by default: such a `start` fails with `denied`.
     #[serde(default)]
     pub process_workers: bool,
+    /// The runs its host operations may name: every run of the store (`"all"`, the default) or
+    /// only those it started over HTTP (`"own"`); every other run does not exist for it
+    /// (revision 1.4).
+    #[serde(default)]
+    pub runs: RunScope,
+    /// The remote workers its runs may name, at most [`MAX_PRINCIPAL_REMOTE_WORKERS`]; absent,
+    /// any. A `start` that names another fails with `denied` (revision 1.4).
+    #[serde(default)]
+    pub remote_workers: Option<Vec<String>>,
+}
+
+/// The most remote worker names `http.principals.<name>.remote_workers` lists.
+pub const MAX_PRINCIPAL_REMOTE_WORKERS: usize = 1024;
+
+/// Which runs the host operations of an HTTP principal may name
+/// (`http.principals.<name>.runs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunScope {
+    /// Every run of the store, as before revision 1.4.
+    #[default]
+    All,
+    /// Only the runs it started over HTTP: their `x-owner` mark names it.
+    Own,
 }
 
 /// Where a bearer token is: `{"file": PATH}` (the file holds the token; surrounding white space
@@ -563,6 +743,27 @@ impl HttpSettings {
                     return Err(format!(
                         "http.principals.{name}.workers: {worker} is listed twice"
                     ));
+                }
+            }
+            if let Some(remote) = &principal.remote_workers {
+                if remote.len() > MAX_PRINCIPAL_REMOTE_WORKERS {
+                    return Err(format!(
+                        "http.principals.{name}.remote_workers lists at most {MAX_PRINCIPAL_REMOTE_WORKERS} names, not {}",
+                        remote.len()
+                    ));
+                }
+                let mut names = BTreeSet::new();
+                for worker in remote {
+                    if worker.parse::<reins_protocol::ident::Name>().is_err() {
+                        return Err(format!(
+                            "http.principals.{name}.remote_workers: {worker:?} is not a worker name"
+                        ));
+                    }
+                    if !names.insert(worker) {
+                        return Err(format!(
+                            "http.principals.{name}.remote_workers: {worker} is listed twice"
+                        ));
+                    }
                 }
             }
         }
@@ -899,6 +1100,16 @@ pub enum McpScope {
 pub enum Invocation {
     /// Serve one host with these settings.
     Serve(Box<Settings>),
+    /// Compact the SQLite store file at `path` and print its size before and after
+    /// (`--compact` with `--store sqlite:PATH`): it is converted to incremental auto-vacuum, so
+    /// that `retention.reclaim_pages` can shrink it, and rewritten without free pages. Refused
+    /// while a runtime uses the file.
+    Compact {
+        /// The store file.
+        path: PathBuf,
+        /// The SQLite settings it is opened with.
+        sqlite: SqliteSettings,
+    },
     /// Print the usage.
     Help,
     /// Print the version.
@@ -925,6 +1136,8 @@ impl Settings {
     /// `--allow-env-from NAME`, which may be repeated and adds to `workers.allow_env_from`.
     /// `--http ADDR` sets `http.listen` (a port alone means `127.0.0.1:<port>`),
     /// `--http-address-file FILE` sets `http.address_file` and `--stdio` sets `http.stdio`.
+    /// `--compact` asks for [`Invocation::Compact`] of the SQLite store instead of serving; it
+    /// cannot be combined with `--http`, `--stdio` or `--recover`.
     /// `--help` and `--version` win over everything else.
     pub fn from_args<I, S>(args: I) -> Result<Invocation, String>
     where
@@ -994,6 +1207,7 @@ impl Settings {
                 | "--http-address-file"
                 | "--stdio"
                 | "--recover"
+                | "--compact"
                 | "--log" => flags.push((flag.to_owned(), value)),
                 other => return Err(format!("unknown argument {other:?}")),
             }
@@ -1007,9 +1221,21 @@ impl Settings {
             }
             None => Settings::default(),
         };
+        let compact = flags.iter().any(|(flag, _)| flag == "--compact");
+        if compact {
+            if let Some((flag, _)) = flags
+                .iter()
+                .find(|(flag, _)| matches!(flag.as_str(), "--http" | "--stdio" | "--recover"))
+            {
+                return Err(format!(
+                    "--compact cannot be combined with {flag}: it compacts the store and exits"
+                ));
+            }
+        }
         for (flag, value) in flags {
             let value = value.unwrap_or_default();
             match flag.as_str() {
+                "--compact" => {}
                 "--store" => settings.store = value.parse()?,
                 "--state-dir" => {
                     if value.is_empty() {
@@ -1068,6 +1294,17 @@ impl Settings {
             }
         }
         settings.check()?;
+        if compact {
+            return match settings.store {
+                StoreSetting::Sqlite(path) => Ok(Invocation::Compact {
+                    path,
+                    sqlite: settings.sqlite,
+                }),
+                StoreSetting::Memory => {
+                    Err("--compact needs an SQLite store: --store sqlite:PATH".to_owned())
+                }
+            };
+        }
         Ok(Invocation::Serve(Box::new(settings)))
     }
 
@@ -1104,6 +1341,7 @@ impl Settings {
             return Err("workers.hello_ms and workers.stop_ms must be positive".to_owned());
         }
         self.results.check()?;
+        self.retention.check()?;
         if let Some(checks) = &self.tools.checks {
             if !checks.is_object() {
                 return Err("tools.checks must be an object".to_owned());
@@ -1570,6 +1808,153 @@ mod tests {
         refused(serde_json::json!({"limits": {"unknown": 1}}), &[]);
         // `--stdio` alone names no principal.
         assert!(Settings::from_args(["--stdio"]).is_err());
+    }
+
+    /// `runs` and `remote_workers` of a principal (revision 1.4): defaults, values, and the
+    /// bound of 1024 distinct worker names.
+    #[test]
+    fn principal_scopes_are_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |principal: serde_json::Value| {
+            let mut ops = serde_json::json!({"tokens": [{"file": dir.path().join("ops.token")}], "host": true});
+            for (key, value) in principal.as_object().cloned().unwrap_or_default() {
+                ops[key] = value;
+            }
+            let file = http_file(dir.path(), serde_json::json!({"principals": {"ops": ops}}));
+            Settings::from_args(["--settings", file.to_str().unwrap()])
+        };
+        let principal = |principal: serde_json::Value| match load(principal).unwrap() {
+            Invocation::Serve(settings) => settings.http.unwrap().principals["ops"].clone(),
+            other => panic!("expected settings, got {other:?}"),
+        };
+        let default = principal(serde_json::json!({}));
+        assert_eq!(default.runs, RunScope::All);
+        assert_eq!(default.remote_workers, None);
+        let own = principal(serde_json::json!({"runs": "own", "remote_workers": ["ci-runner"]}));
+        assert_eq!(own.runs, RunScope::Own);
+        assert_eq!(own.remote_workers, Some(vec!["ci-runner".to_owned()]));
+        assert_eq!(principal(serde_json::json!({"runs": "all"})).runs, RunScope::All);
+        assert!(principal(serde_json::json!({"remote_workers": []}))
+            .remote_workers
+            .is_some_and(|names| names.is_empty()));
+        let most: Vec<String> = (0..MAX_PRINCIPAL_REMOTE_WORKERS)
+            .map(|index| format!("w{index}"))
+            .collect();
+        principal(serde_json::json!({"remote_workers": most}));
+        let refused = |value: serde_json::Value| {
+            let error = load(value.clone()).expect_err(&format!("{value} is refused"));
+            assert!(!error.is_empty());
+            error
+        };
+        let error = refused(serde_json::json!({"runs": "mine"}));
+        assert!(error.contains("`all` or `own`"), "{error}");
+        refused(serde_json::json!({"runs": true}));
+        let too_many: Vec<String> = (0..=MAX_PRINCIPAL_REMOTE_WORKERS)
+            .map(|index| format!("w{index}"))
+            .collect();
+        let error = refused(serde_json::json!({"remote_workers": too_many}));
+        assert!(error.contains("ops.remote_workers") && error.contains("1024"), "{error}");
+        let error = refused(serde_json::json!({"remote_workers": ["w", "w"]}));
+        assert!(error.contains("twice"), "{error}");
+        let error = refused(serde_json::json!({"remote_workers": ["a b"]}));
+        assert!(error.contains("not a worker name"), "{error}");
+    }
+
+    /// `retention.*` (protocol section 10.3, revision 1.4): defaults, bounds naming the setting,
+    /// and runs never removed before their workspaces.
+    #[test]
+    fn retention_settings_are_validated() {
+        let retention = |value: serde_json::Value| {
+            Settings::from_json(&serde_json::json!({"retention": value}).to_string())
+                .map(|settings| settings.retention)
+        };
+        let default = retention(serde_json::json!({})).unwrap();
+        assert_eq!(default, RetentionSettings::default());
+        assert!(!default.enabled());
+        assert_eq!(default.sweep_interval_ms, 60_000);
+        assert_eq!(default.sweep_batch, 100);
+        assert_eq!(default.reclaim_pages, 4_096);
+        assert_eq!(Settings::default().retention, default);
+        let full = retention(serde_json::json!({
+            "workspaces_after_ms": 0,
+            "runs_after_ms": MAX_RETENTION_MS,
+            "sweep_interval_ms": 1_000,
+            "sweep_batch": 10_000,
+            "reclaim_pages": 0
+        }))
+        .unwrap();
+        assert!(full.enabled());
+        assert_eq!(full.workspaces_after_ms, Some(0));
+        assert_eq!(full.runs_after_ms, Some(MAX_RETENTION_MS));
+        assert!(retention(serde_json::json!({"runs_after_ms": 5}))
+            .unwrap()
+            .enabled());
+        retention(serde_json::json!({"sweep_interval_ms": 86_400_000, "sweep_batch": 1, "reclaim_pages": 1_048_576}))
+            .unwrap();
+        let refused = |value: serde_json::Value, path: &str| {
+            let error = retention(value.clone()).expect_err(&format!("{value} is refused"));
+            assert!(error.contains(path), "{value}: {error}");
+        };
+        refused(
+            serde_json::json!({"workspaces_after_ms": MAX_RETENTION_MS + 1}),
+            "retention.workspaces_after_ms",
+        );
+        refused(
+            serde_json::json!({"runs_after_ms": MAX_RETENTION_MS + 1}),
+            "retention.runs_after_ms",
+        );
+        refused(
+            serde_json::json!({"workspaces_after_ms": 10, "runs_after_ms": 9}),
+            "must not be less than retention.workspaces_after_ms",
+        );
+        refused(
+            serde_json::json!({"sweep_interval_ms": 999}),
+            "retention.sweep_interval_ms",
+        );
+        refused(
+            serde_json::json!({"sweep_interval_ms": 86_400_001}),
+            "retention.sweep_interval_ms",
+        );
+        refused(serde_json::json!({"sweep_batch": 0}), "retention.sweep_batch");
+        refused(serde_json::json!({"sweep_batch": 10_001}), "retention.sweep_batch");
+        refused(
+            serde_json::json!({"reclaim_pages": 1_048_577}),
+            "retention.reclaim_pages",
+        );
+        refused(serde_json::json!({"runs_after_ms": -1}), "invalid value");
+        refused(serde_json::json!({"keep": true}), "unknown field");
+    }
+
+    /// `sqlite`: one member, `allow_network_filesystem`, off by default; `--compact` needs an
+    /// SQLite store and serves nothing.
+    #[test]
+    fn sqlite_settings_and_compact_are_parsed() {
+        let settings = Settings::from_json("{}").unwrap();
+        assert!(!settings.sqlite.allow_network_filesystem);
+        assert!(!settings.sqlite.options().allow_network_filesystem);
+        let settings =
+            Settings::from_json(r#"{"sqlite": {"allow_network_filesystem": true}}"#).unwrap();
+        assert!(settings.sqlite.options().allow_network_filesystem);
+        let error = Settings::from_json(r#"{"sqlite": {"busy_timeout_ms": 5}}"#).unwrap_err();
+        assert!(error.contains("unknown field"), "{error}");
+        assert_eq!(
+            Settings::from_args(["--store", "sqlite:/data/runs.db", "--compact"]).unwrap(),
+            Invocation::Compact {
+                path: PathBuf::from("/data/runs.db"),
+                sqlite: SqliteSettings::default(),
+            }
+        );
+        let error = Settings::from_args(["--compact"]).unwrap_err();
+        assert!(error.contains("--compact needs an SQLite store"), "{error}");
+        let error =
+            Settings::from_args(["--store", "sqlite:/x.db", "--compact", "--recover"]).unwrap_err();
+        assert!(error.contains("--compact cannot be combined with --recover"), "{error}");
+        let error =
+            Settings::from_args(["--store", "sqlite:/x.db", "--http", "0", "--compact"])
+                .unwrap_err();
+        assert!(error.contains("--http"), "{error}");
+        let error = Settings::from_args(["--compact=yes"]).unwrap_err();
+        assert!(error.contains("takes no value"), "{error}");
     }
 
     #[test]

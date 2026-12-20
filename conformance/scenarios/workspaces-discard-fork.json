@@ -1,0 +1,92 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workspaces-discard-fork",
+  "category": "results",
+  "title": "A discarded fork is gone: an action that names it fails with not_found, and the default workspace stays",
+  "description": "A host controller forks the run's disposable workspace with the built-in tool workspace.fork, then discards the fork with the built-in tool workspace.discard (protocol section 10.10, revision 1.4). A read that names the discarded fork fails with not_found and data.workspace, as for a workspace the run never had, without asking the policy; a request to discard the default workspace fails with validation_failed and data.reason default_workspace; the default workspace still reads as before, and the directory the workspace was copied from is unchanged.",
+  "spec": ["10.10", "4.3", "6.4"],
+  "capabilities": ["tool", "finish", "workspaces"],
+  "transport": "runtime",
+  "runtime": {"args": ["--state-dir", "{tmp}/state"]},
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "trial": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "workspace.fork", "args": {}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.fork", "value": {"workspace": {"$type": "string"}, "parent": {"$type": "string"}}}},
+            "action": {"type": "tool", "name": "workspace.discard", "args": {}, "workspace": {"$from": "/event/value/workspace"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.discard", "value": {"discarded": {"$type": "string"}}}},
+            "action": {"type": "tool", "name": "workspace.read", "args": {"path": "notes.txt"}, "workspace": {"$from": "/event/value/discarded"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.read", "error": {"code": "not_found", "data": {"workspace": {"$type": "string"}}}}},
+            "action": {"type": "tool", "name": "workspace.discard", "args": {}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.discard", "error": {"code": "validation_failed", "data": {"stage": "input", "reason": "default_workspace"}}}},
+            "action": {"type": "tool", "name": "workspace.read", "args": {"path": "notes.txt"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.read", "value": {"content": "old\n"}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value/content"}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "trial",
+      "task": {"input": {}, "workspace": {"kind": "disposable", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "trial"},
+        "tools": ["workspace.fork", "workspace.discard", "workspace.read"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow"}
+      }
+    },
+    {"op": "await", "run": "trial", "status": "completed", "expect": {"output": "old\n"}},
+    {"op": "files", "expect": {"repo/notes.txt": "old\n"}},
+    {
+      "op": "events",
+      "run": "trial",
+      "after": 0,
+      "note": "The read that names the discarded fork is refused before the policy is asked; the refused discard of the default workspace reaches the tool.",
+      "types": [
+        "run.started",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "tool.failed",
+        "step.decided", "policy.decided", "tool.started", "tool.failed",
+        "step.decided", "policy.decided", "tool.started", "tool.completed",
+        "step.decided", "run.completed"
+      ],
+      "save": {"fork": "/events/4/value/workspace"}
+    },
+    {
+      "op": "events",
+      "run": "trial",
+      "after": 0,
+      "note": "The fork that was discarded is the one that was created, and the refused read names it.",
+      "expect": {
+        "events": [
+          {},
+          {}, {}, {"tool": "workspace.fork"}, {"tool": "workspace.fork"},
+          {}, {}, {"tool": "workspace.discard"}, {"tool": "workspace.discard", "value": {"discarded": {"$var": "fork"}}},
+          {}, {"tool": "workspace.read", "error": {"code": "not_found", "data": {"workspace": {"$var": "fork"}}}},
+          {}, {}, {"tool": "workspace.discard"}, {"tool": "workspace.discard", "error": {"code": "validation_failed", "data": {"reason": "default_workspace"}}},
+          {}, {}, {"tool": "workspace.read"}, {"tool": "workspace.read"},
+          {}, {}
+        ]
+      }
+    },
+    {"op": "calls", "kind": "controller", "name": "trial", "expect": {"invoked": 6}}
+  ]
+}

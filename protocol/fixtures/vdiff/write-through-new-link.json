@@ -1,0 +1,20 @@
+{
+  "description": "The diff creates the link d and a file d/x.txt beneath it: a path written beneath a link of the result.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_70aa62a4c92f63ef154fa62c07e7e76a0c7128e24706823d22995ec46c75e848\",\"revision\":\"rev_69a3d9c2fddfcd54df55c714faec78ef1e9a623451ca6d04f6bc73312db6e41f\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"d\",\"result\":\"sha256:aa33996d60e89311b4d1a920dae03c6d7fa3ae1956c52662e273aad4683e577f\",\"result_mode\":\"120000\"}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"d/x.txt\",\"result\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"result_mode\":\"100644\"}\n\ndiff --git a/d b/d\nnew file mode 120000\n--- /dev/null\n+++ b/d\n@@ -0,0 +1,1 @@\n+real\n\\ No newline at end of file\ndiff --git a/d/x.txt b/d/x.txt\nnew file mode 100644\n--- /dev/null\n+++ b/d/x.txt\n@@ -0,0 +1,1 @@\n+x\n",
+  "before": {
+    "real/a.txt": {
+      "kind": "file",
+      "content": "A\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "d/x.txt"
+      }
+    }
+  }
+}

@@ -206,7 +206,7 @@ async fn a_host_that_authorizes_automatically_runs_every_call_without_a_request(
             .workspace_revision
             .as_ref()
             .map(|revision| revision.as_str()),
-        Some("rev_1")
+        Some(shout_revision(SHOUT).as_str())
     );
     assert!(
         first.patch_ref.is_some(),
@@ -341,7 +341,7 @@ async fn a_host_that_denies_every_write_leaves_the_workspace_untouched() {
     assert_eq!(file(&harness, &run, "shout.py").await.unwrap(), SHOUT);
     assert_eq!(
         workspace(&harness, &run).await.revision().await.unwrap(),
-        "rev_1"
+        shout_revision(SHOUT)
     );
     let events = all_events(&engine, &run).await;
     assert_eq!(count(&events, "tool.started"), 1, "only the read ran");

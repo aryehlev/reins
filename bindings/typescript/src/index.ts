@@ -2,7 +2,7 @@
 //
 // A host starts a reins-runtime process and drives runs over its standard input and output
 // (Client), or connects to a runtime's HTTP endpoint (Client.connectHTTP), serves controllers,
-// tools, model providers and policies on that connection (policies on a pipe only), writes
+// tools, model providers and policies on that connection (over HTTP as its remote worker), writes
 // controllers as scripts (script), and composes agents from the runtime's building blocks
 // (Agent, tools, coding). Workers, processes the runtime starts for a run, use "reins/worker".
 
@@ -33,6 +33,15 @@ export {
 } from "./script.ts";
 export { JsonNumber, type JsonObject, type JsonValue, type Tree, type TreeObject, jsonEqual, parseTree, stringify, toPlain, toTree } from "./json.ts";
 export { MAX_QUEUED_BYTES, MAX_QUEUED_EPHEMERAL, MAX_QUEUED_EVENTS, Subscription } from "./subscription.ts";
+export {
+  MAX_VERIFIED_FILE,
+  MAX_VERIFIED_LITERAL,
+  VerifiedDiff,
+  VerifiedDiffReason,
+  type VerifiedFile,
+  VerifiedMode,
+  parseVerifiedDiff,
+} from "./vdiff.ts";
 export { type HttpClientOptions, type HttpTlsOptions, segment, statusOf } from "./http.ts";
 export {
   Agent,

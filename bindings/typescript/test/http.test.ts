@@ -35,6 +35,7 @@ import {
   type ChatOutput,
   type HttpClientOptions,
   type Subscription,
+  WORKER_POLICIES,
 } from "../src/index.ts";
 import { hostRequest } from "../src/http.ts";
 import { TOKEN_ENV, TOKEN_FILE_ENV, serveHTTP } from "../src/worker.ts";
@@ -233,10 +234,15 @@ describe("HTTP with the runtime", { skip }, () => {
       (error: ReinsError) => error.code === Code.Unauthorized && error.data?.["reason"] === "not_permitted",
     );
     await assert.rejects(connectHTTP(t, server, logs, { controllers: { c: toolThenFinish } }), /options\.worker/);
-    await assert.rejects(
-      connectHTTP(t, server, logs, { worker: "ts-host", policies: { gate: () => ({ decision: "allow" }) } } as HttpClientOptions),
-      /policies cannot be served over HTTP/,
-    );
+    // Policies are served as the remote worker's (revision 1.4): they need a worker name, and with
+    // one the client connects; the runtime of this test may not list the worker capability
+    // policies, in which case they are announced once, without provides.policies.
+    const gate = () => ({ decision: "allow" });
+    await assert.rejects(connectHTTP(t, server, logs, { policies: { gate } }), /options\.worker/);
+    const policyHost = await connectHTTP(t, server, logs, { worker: "ts-host", policies: { gate } });
+    assert.ok(policyHost.hello.capabilities.length > 0);
+    assert.equal(policyHost.hasCapability(WORKER_POLICIES), true);
+    await policyHost.close();
     await assert.rejects(connectHTTP(t, server, logs, { worker: "not a name" }), /not a protocol name/);
     // A worker principal may not call host operations.
     const reader = await Client.connectHTTP(server.endpoint, server.tokens.get("reader")!, { log: logs.sink });

@@ -252,7 +252,7 @@ pub fn bound(evidence_name: &str, passed: bool, summary: &str) -> BoundEvidence 
         "effect": "run_1/1",
         "tool": "check",
         "workspace": "ws_1",
-        "revision": "rev_1"
+        "revision": super::revision_of(super::CALC)
     }))
     .unwrap()
 }

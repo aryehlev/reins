@@ -1,0 +1,1 @@
+A policy of kind worker has a member besides kind, worker and name.

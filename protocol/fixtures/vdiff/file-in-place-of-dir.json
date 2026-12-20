@@ -1,0 +1,20 @@
+{
+  "description": "The diff creates a/b.txt, but a is a regular file.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_ded43ecffffe953980a6a72bfc13dd77dd67f65530ddb7711270254a5ede70ab\",\"revision\":\"rev_472308ba8c6fe68341920649435983c0ed465e7782708f030a8899cf94bd8dc2\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"a/b.txt\",\"result\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"result_mode\":\"100644\"}\n\ndiff --git a/a/b.txt b/a/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a/b.txt\n@@ -0,0 +1,1 @@\n+x\n",
+  "before": {
+    "a": {
+      "kind": "file",
+      "content": "file\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "a/b.txt"
+      }
+    }
+  }
+}

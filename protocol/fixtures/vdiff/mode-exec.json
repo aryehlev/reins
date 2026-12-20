@@ -1,0 +1,19 @@
+{
+  "description": "Only the mode changes (100644 to 100755): old mode and new mode, no content part.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_653bb664ef987ac74523c2e2e4313efd9da31c7240b86209d2ddd89aab9183fb\",\"revision\":\"rev_96cafbbcaedc246f4c8b243c1c0efa69724be0be604d55c8b0bad266df4e4f3b\",\"version\":1}\nreins-file: {\"base\":\"sha256:299001868fb8c02fd431c336c6d058f5558c5dff5b5af5e6fe04b870a6a9cbba\",\"base_mode\":\"100644\",\"path\":\"run.sh\",\"result\":\"sha256:299001868fb8c02fd431c336c6d058f5558c5dff5b5af5e6fe04b870a6a9cbba\",\"result_mode\":\"100755\"}\n\ndiff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n",
+  "produced": true,
+  "before": {
+    "run.sh": {
+      "kind": "file",
+      "content": "#!/bin/sh\necho hi\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "run.sh": {
+        "kind": "exec",
+        "content": "#!/bin/sh\necho hi\n"
+      }
+    }
+  }
+}

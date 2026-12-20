@@ -423,3 +423,100 @@ async fn a_sqlite_store_that_cannot_be_opened_exits_with_1() {
     assert!(rest.is_empty());
     assert!(stderr.contains("cannot be opened"), "{stderr}");
 }
+
+/// The `sqlite` settings: `allow_network_filesystem` is a boolean, nothing else is known, and a
+/// store opened with it serves as usual. (A network file system cannot be mounted here; the
+/// store's own tests refuse one through a test-only probe.)
+#[tokio::test]
+async fn sqlite_settings_are_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = format!("sqlite:{}", dir.path().join("runs.db").display());
+    let file = dir.path().join("settings.json");
+    for (bad, expected) in [
+        (
+            json!({"sqlite": {"allow_network_filesystem": "yes"}}),
+            "invalid type",
+        ),
+        (json!({"sqlite": {"busy_timeout_ms": 5}}), "unknown field"),
+        (json!({"sqlite": true}), "invalid type"),
+    ] {
+        std::fs::write(&file, bad.to_string()).unwrap();
+        let (code, rest, stderr) = Process::spawn(&["--settings", file.to_str().unwrap()])
+            .finish()
+            .await;
+        assert_eq!(code, 2, "{bad}: {stderr}");
+        assert!(rest.is_empty());
+        assert!(stderr.contains(expected), "{bad}: {stderr}");
+    }
+    std::fs::write(
+        &file,
+        json!({"store": store, "sqlite": {"allow_network_filesystem": true}}).to_string(),
+    )
+    .unwrap();
+    let mut process = Process::spawn(&["--settings", file.to_str().unwrap()]);
+    one_run(&mut process).await;
+    let (code, _, stderr) = process.finish().await;
+    assert_eq!(code, 0, "{stderr}");
+}
+
+/// `--compact` rewrites the SQLite store file, prints its size before and after and exits 0; it
+/// is refused (exit status 1, `in_use`) while a runtime uses the file, and it needs an SQLite
+/// store (exit status 2).
+#[cfg(unix)]
+#[tokio::test]
+async fn compact_prints_the_sizes_and_refuses_a_store_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("runs.db");
+    let store = format!("sqlite:{}", path.display());
+    let state = dir.path().join("state");
+    let state = state.to_str().unwrap();
+    let mut process = Process::spawn(&["--store", &store, "--state-dir", state]);
+    one_run(&mut process).await;
+    let (code, _, _) = process.finish().await;
+    assert_eq!(code, 0);
+
+    let compact = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_reins-runtime"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (code, stdout, stderr) = compact(&["--store", &store, "--compact"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stderr, "");
+    let line = stdout.trim_end();
+    assert!(line.starts_with(&format!("compacted {store}: ")), "{line}");
+    let sizes: Vec<u64> = line
+        .split(' ')
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    assert_eq!(sizes.len(), 2, "{line}");
+    assert!(sizes[0] > 0 && sizes[1] > 0 && sizes[1] <= sizes[0], "{line}");
+
+    // The run survived, and a second process holding a run keeps the file in use.
+    let mut serving = Process::spawn(&["--store", &store, "--state-dir", state]);
+    serving.send(hello()).await;
+    serving.reply_to("h1").await;
+    serving.send(start("r2")).await;
+    decide_of(&mut serving, "r2").await;
+    let (code, stdout, stderr) = compact(&["--store", &store, "--compact"]);
+    assert_eq!(code, 1, "{stdout} {stderr}");
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("cannot be compacted") && stderr.contains("(in_use)"), "{stderr}");
+    serving
+        .send(json!({"v": 1, "id": "h4", "op": "result", "params": {"run": "r1"}}))
+        .await;
+    let result = serving.reply_to("h4").await;
+    assert_eq!(result["result"]["status"], "completed", "{result}");
+    let (code, _, _) = serving.finish().await;
+    assert_eq!(code, 0);
+
+    let (code, _, stderr) = compact(&["--compact"]);
+    assert_eq!(code, 2);
+    assert!(stderr.contains("needs an SQLite store"), "{stderr}");
+}

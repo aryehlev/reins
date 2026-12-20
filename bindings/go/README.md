@@ -89,6 +89,35 @@ rest again (the same bounds as the Python and TypeScript bindings). The channel 
 and `*reins.UnknownEvent` with every member for a type this version does not know. Marshalling an event writes the
 raw object unchanged.
 
+## Applying the change
+
+A completed run that changed a workspace carries one verified diff per workspace (`RunResult.Diffs`, protocol
+section 5.6): a header with the base and result revisions, one `reins-file:` line per path with the base and result
+digests and modes, then the git sections. `Run.VerifiedDiff` reads it (`ReadArtifact`, then the reference's size,
+digest and revisions) and `ApplyTo` writes it to a checkout:
+
+```go
+run, err := agent.Start(ctx, task)
+result, err := run.Wait(ctx)
+diff, err := run.VerifiedDiff(ctx, result.Diffs[0])
+if err != nil { ... }
+if err := diff.ApplyTo("/src/app"); reins.IsCode(err, reins.CodeStaleRevision) { ... }
+```
+
+`ParseVerifiedDiff(text)` checks steps 1 to 3 of section 5.6 (header, paths, body) without touching a file system;
+`Check(dir)` also checks the directory (steps 4 to 8: what is at each path, every base, every result in memory, and
+that no path goes through a file or link and no link points out of the directory) and writes nothing. `ApplyTo`
+checks the same, then writes: new content to temporary files flushed with their mode, links as temporary links, each
+renamed over its path, deletions last, directories synced; a failure part of the way leaves no temporary file, and
+the paths already written are the ones applying again reports as stale. The first failing step decides the
+refusal: `stale_revision` (`data.paths` in the diff's order, `data.expected` the base revision) when a base differs,
+otherwise `validation_failed` with `data.stage` `input` and `data.reason` `bad_format`, `bad_path` (`data.file`),
+`not_regular` (`data.file`), `digest_mismatch` (`data.file`), and for this host `too_large` (a file over
+`MaxVerifiedFile`, 1 GiB: `data.limit`, `data.size`, `data.file`) and, on Windows, `windows_name` (a path Windows
+cannot hold, checked before the directory is read) and `links_unsupported` (a diff that creates a link). On Windows a
+file reads as mode `100644`. An empty diff (no change) applies to anything. The tests play every case of
+`protocol/fixtures/vdiff`.
+
 ## Errors
 
 Protocol errors are `*reins.Error{Code, Message, Retryable, Data}`, with a `Code` constant for every registered
@@ -168,8 +197,13 @@ oldest waiting deltas are dropped (a delta is progress; the dropping is logged o
 never dropped. `Start` turns a controller of kind `host` that
 the client serves into the remote worker's and adds the worker to the configuration's `Workers` as
 `reins.RemoteWorker()` (`{"kind": "remote"}`). When the runtime restarts, the loop announces the worker again.
-There is no field for policies: a remote worker cannot provide one (section 11.6), and the runtime refuses a
-policy of kind `host` over HTTP; use a static policy whose `defer` rules the host answers with `Resolve`.
+`HTTPOptions.Policies` serves policies as the remote worker's (revision 1.4, H1): the announcement lists the
+worker capability `policies` (`reins.CapPolicies`) without `provides.policies`, and once the runtime's answer lists
+`policies` a second announcement provides them; only then are policy queries (`invoke` `policy:<name>`, leased,
+with the query's `deadline_ms`) answered, and until then they get `unsupported_capability`. Both announcements go
+again whenever the runtime asks for one. `Start` does not rewrite a policy of kind `host`, which the runtime
+refuses over HTTP: a run names the remote worker's policy with `reins.WorkerPolicy(opts.Worker, name)`. Over HTTP
+every host capability is in effect, so `HasCapability(reins.CapWorkerPolicies)` reports true.
 
 ## Workers
 
@@ -200,10 +234,16 @@ process's standard output to a private descriptor and points descriptor 1 and `o
 that a stray `fmt.Println`, C code or a child process given `os.Stdout` cannot corrupt the protocol
 (`ProtectStdout` overrides it). At the end of the input, or of `ctx`, the handlers' contexts are cancelled and
 they get `Options.Grace` (default 5 s, at most 10 min); `Serve` returns `nil`, `worker.ErrHandlersRunning` when
-one did not return in time, or the connection's fault. A worker cannot serve policies: the worker hello of
-protocol 1.4 has none (H1), so `Serve` refuses `Options.Policies`.
+one did not return in time, or the connection's fault.
 
-`ServeHTTP` takes `HTTPOptions`: the endpoint (`URL`, else `$REINS_URL`), the token (`Token`, else the file
+`Options.Policies` serves policies under the worker capability `policies` (revision 1.4, H1): the hello reply
+lists it, with `provides.policies`, only when the runtime's hello offered it, and a later hello without it
+withdraws them; a policy query before then gets `unsupported_capability`. A policy's context ends at the query's
+`deadline_ms` and on `cancel`; an error or no answer in time counts as `deny` in the runtime. A run names such a
+policy with `reins.WorkerPolicy(worker, name)`, where `worker` is the key of the worker in `Workers`.
+
+`ServeHTTP` takes `HTTPOptions` (`Options.Policies` included, announced twice as for `ConnectHTTP`, see
+[Over HTTP](#over-http)): the endpoint (`URL`, else `$REINS_URL`), the token (`Token`, else the file
 `TokenFile` or `$REINS_TOKEN_FILE` names, at most 4096 bytes and trimmed, else `$REINS_TOKEN`), the worker's name
 (`Worker`, else `$REINS_WORKER`), `Leases` (default 16, at most 1024), `RequestTimeout`, `HTTPClient` and
 `Ready`, called once the runtime accepted the announcement. It removes `REINS_TOKEN` from the environment first,
@@ -295,6 +335,12 @@ every served controller that declares its capabilities handles. So a signal to a
 `Options.Capabilities` gets exactly that set; on a wider connection a Go script ignores signals and budgets, and
 fails the run with the gate's error when a `finish` is rejected. An `Agent` refuses a connection, its own or a
 `Config.Client`, that negotiated more than a script of its loop handles.
+
+Host capabilities (`reins.CapRemoteWorkers` and `reins.CapWorkerPolicies`, section 3.3) are negotiated in the
+host hello only and never govern a run, so they are never part of `Capabilities()`. `Connect` with
+`Options.Capabilities` nil also offers `worker_policies` (revision 1.4), so that a run may name a policy a worker
+serves (`reins.WorkerPolicy(worker, name)`, `{"kind": "worker", ...}`); `HasCapability` reports a host capability
+that was offered and answered, and over HTTP every host capability.
 
 A script runs again from the start at each decision; the outcomes of its earlier actions come from a journal in the
 controller state. The journal is the one of section 6.8 of the specification, which every implementation shares
@@ -395,16 +441,18 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `subscriptions_test.go` | Subscriptions ended by the runtime, by concurrent `Close` calls (one `unsubscribe`), by an invalid notification and by the connection; ephemeral floods; a consumer that falls behind by more than the durable bounds (resubscribed, nothing lost); unknown events and members kept byte for byte; every registry code and application codes mapped to `*Error`. |
 | `handlers_test.go` | Served tools, models, policies and controllers that panic, call `runtime.Goexit`, block, ignore their deadline, are cancelled, or return bad codes, values, evidence or data; duplicate request IDs. |
 | `script_edge_test.go` | Rust and Go scripts on Unicode names, keys and values, numbers at the edges of 64 bits and doubles, deep nesting, long strings, custom events, rejected arguments, hand-written journals and the journal bound to the byte; scripts that reorder effects, change arguments, ask for fewer or more actions (`not_deterministic` at the same step in both), events that answer another action (`unexpected_event`), every call a script cannot describe (`bad_arguments` in both); Go-only misuse (panics, foreign goroutines, blocking, a script that ends its goroutine, values and schemas that are not JSON). |
+| `vdiff_fixtures_test.go`, `vdiff_test.go`, `vdiff_internal_test.go`, `vdiff_unix_test.go` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `Check` agrees with `ApplyTo`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines, unpaired surrogate escapes, `1.0` for the version, repeated members and bytes that are not UTF-8; format characters in paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); the Windows names and links refused with the Windows rules on; `Run.VerifiedDiff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`). |
 | `artifacts_test.go` | `ReadArtifact` refuses content that is not the artifact (U+FFFD in place of bytes, a short artifact, a wrong digest); a command's log that is not UTF-8, written by `exec.run`, read back byte for byte with the descriptor's size and digest, whole and in 7-byte chunks (`base64` and `utf8` chunks). |
+| `worker_policy_test.go` | `WorkerPolicy` in a run configuration (marshalled, read back, checked against the configuration schema, through an `Agent`); `Connect` offers `worker_policies` by default and `HasCapability` reports it only when the runtime answered it, never in `Capabilities()`; a given set as it is. |
 | `capabilities_test.go` | `Connect` without `Options.Capabilities` offers only what served scripts handle (no `signal`, `verify`, `budget` or `children`), and a given set as it is; a run of an agent whose loop is a script refuses a signal with `unsupported_capability` and completes; an agent refuses a given `Client`, or its own runtime asked for every capability, that negotiated more than its script handles. |
 | `wait_test.go` | `Wait` on a run that stays running, with deadlines of 45 and 120 ms, sends at most three `result` requests and returns `context.DeadlineExceeded`. |
 | `http_test.go` | `ConnectHTTP` against the runtime (`internal/httpruntime` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): a served script controller, tool and model with a run ID of `..`, event streams that end, `Unsubscribe` of ended subscriptions, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned and deadline-capped waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file; against `httptest` servers: answers outside the protocol as `ErrTransport`, a 400 `unsupported_version` as a protocol error with its data (a version mismatch over HTTP), path encoding and prefixes, `Close` cancelling requests in flight. |
 | `http_faults_test.go` | `ConnectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects to another host or port, never followed and never sent the token, also with an `HTTPClient` of the caller's; 401, 410 and 5xx answers, `Retry-After` honoured and bounded (one longer than `RequestTimeout` is not waited for), a token the server echoes redacted in errors; every call cancelled or timed out with no goroutine or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; requests in origin form. |
 | `headless_test.go` | The release test "run without a terminal": a copy of the test binary started in a new session (no controlling terminal), with standard input at end of file and an environment that holds only the runtime's path, runs a run whose tool call is deferred, answers the approval through the API and prints the structured result (Linux and macOS). |
 | `durable_leases_test.go` | The announcement of a client that serves over HTTP lists `durable_leases`, which is not among its capabilities; a reply whose post fails at the transport level four times, and a renewal that fails three times, are tried again with a delay doubling from 50 ms, the handler of a call that is not idempotent runs once and is not cancelled; a delta that fails twice is posted again, in order before the reply; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order and the dropping is logged once; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
-| `worker/worker_test.go` | `worker.Serve` on pipes: hello answered (twice) with protocol, name, version, capabilities and provides, defaults and a script's capabilities; `unsupported_version` with `received` and `supported`; hellos with an unknown or a missing member (`invalid_message` with `data.path`), without a string `id` (logged, the next request served); decide before and after hello, invoke, an unknown tool; `cancel`; the end of the input with a handler that returns and one that ignores its context (`ErrHandlersRunning` after `Grace`); the end of `ctx`; a line longer than 16 MiB (`invalid_message`, also when the input ends while a handler returns); policies, out-of-range grace periods and bad capability names refused. |
+| `worker/worker_test.go` | `worker.Serve` on pipes: hello answered (twice) with protocol, name, version, capabilities and provides, defaults and a script's capabilities; `unsupported_version` with `received` and `supported`; hellos with an unknown or a missing member (`invalid_message` with `data.path`), without a string `id` (logged, the next request served); decide before and after hello, invoke, an unknown tool; `cancel`; the end of the input with a handler that returns and one that ignores its context (`ErrHandlersRunning` after `Grace`); the end of `ctx`; a line longer than 16 MiB (`invalid_message`, also when the input ends while a handler returns); out-of-range grace periods and bad capability names refused; policies listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query's context ending at its `deadline_ms` and on `cancel`. |
 | `worker/protect_unix_test.go` | The test binary as a worker whose tool prints with `fmt.Println`, starts `sh` with `os.Stdout` and writes to descriptor 1: every line of the standard output is a protocol message, the noise is on standard error (Linux, macOS and the BSDs). |
-| `worker/http_test.go` | `worker.ServeHTTP` against an `httptest` endpoint: the token from the options, the options' file (trimmed), `$REINS_TOKEN_FILE` over `$REINS_TOKEN`, `$REINS_TOKEN`, always removed from the environment; no token, endpoint or name, a token file too long, empty, a directory or missing, out-of-range leases and policies refused before anything is sent, errors that name the file and never the token; a token file of exactly 4096 bytes; `Ready` after the announcement, never for a refused one; the end of `ctx` with a handler that returns and one that does not. |
+| `worker/http_test.go` | `worker.ServeHTTP` against an `httptest` endpoint: the token from the options, the options' file (trimmed), `$REINS_TOKEN_FILE` over `$REINS_TOKEN`, `$REINS_TOKEN`, always removed from the environment; no token, endpoint or name, a token file too long, empty, a directory or missing, out-of-range leases refused before anything is sent, errors that name the file and never the token; a token file of exactly 4096 bytes; `Ready` after the announcement, never for a refused one; the end of `ctx` with a handler that returns and one that does not; policies announced twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, and both announcements again after a `409 conflict` `hello_required`; one announcement and `unsupported_capability` for a policy lease when it does not; a leased policy query's context ending at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`. |
 | `worker/runtime_test.go` | The Go test workers (`worker/internal/testworkers`, built once) under the runtime: `texttool` serving a host script's `text.words` from `config.workers`; `controller` serving `go-words`, a script that uses `workspace.read`, a host tool and `texttool`; `remote` over HTTP with its endpoint, token file and name from the environment (the file over a `REINS_TOKEN` that is also set), ready, serving a run's tool call and exiting 0 on SIGTERM. |
 | `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
 | `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only, each scenario over its own transport and over HTTP (`ConnectHTTP`, or recorded as not applicable there with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
@@ -416,4 +464,5 @@ What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), sections "Step 5: the Go binding", "Step 6"
 (which records G5 as resolved and the binding defects fixed in step 6) and "Step 7" (G6 resolved; over HTTP, H1:
 no host-served policies). Step 8 closed H5 (the package `worker`), H2 for this binding (`durable_leases`), G4
-(controller deadlines) and G8 (the script journal of section 6.8).
+(controller deadlines), G8 (the script journal of section 6.8), P3 (`VerifiedDiff`) and the worker side of H1
+(policies served by workers and remote workers, `WorkerPolicy`).

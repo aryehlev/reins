@@ -36,8 +36,9 @@ use crate::record::{Phase, Progress, RunRecord, Started, WorkspaceRecord};
 use crate::reducer::{self, Assembled, Binding, Input};
 use crate::store::ArtifactRecord;
 use crate::time::timestamp;
-use crate::tool::{Forks, Reconciliation, ToolCall, ToolOutput};
+use crate::tool::{Discards, Forks, Reconciliation, ToolCall, ToolOutput};
 use crate::wire::MessageKind;
+use crate::workspace::DiscardedWorkspace;
 
 /// What the driver does after a step.
 pub(crate) enum Flow {
@@ -971,9 +972,24 @@ impl Inner {
             };
             let workspace = match &workspace_id {
                 Some(id) => match active.workspace(id) {
-                    Some(workspace) => Some(workspace),
-                    None => {
-                        let error = errors::not_found("workspace", "workspace", id.as_str());
+                    // A discarded workspace is refused as one the run never had (section
+                    // 10.10, revision 1.4).
+                    Some(workspace)
+                        if !cell.record.discarded(id)
+                            && !DiscardedWorkspace::is_discarded(workspace.as_ref()) =>
+                    {
+                        Some(workspace)
+                    }
+                    found => {
+                        let error = if found.is_some() || cell.record.discarded(id) {
+                            ErrorObject::new(
+                                ErrorCode::NotFound,
+                                format!("the workspace {id} was discarded"),
+                            )
+                            .with_data("workspace", id.as_str())
+                        } else {
+                            errors::not_found("workspace", "workspace", id.as_str())
+                        };
                         return self
                             .commit(active, &mut cell, Input::ToolRejected { error })
                             .await;
@@ -1094,8 +1110,21 @@ impl Inner {
                 }
                 base_hashes = Some(hashes);
             }
-            let (decision, reason, rule, deadline_ms) = match policy {
-                Some(ConfigPolicy::Host(host)) => {
+            // A host policy, or a policy a worker serves (revision 1.4): both are asked the
+            // same query, the worker's under the query ID `<effect>/policy`.
+            let served = match &policy {
+                Some(ConfigPolicy::Host(host)) => Some((
+                    host.name.as_str().to_owned(),
+                    format!("the host policy {}", host.name),
+                )),
+                Some(ConfigPolicy::Worker(worker)) => Some((
+                    super::worker_policy_key(worker),
+                    format!("the policy {} of the worker {}", worker.name, worker.worker),
+                )),
+                _ => None,
+            };
+            let (decision, reason, rule, deadline_ms) = match (served, policy) {
+                (Some((key, label)), _) => {
                     // The host policy may read the patch through `artifact` while it decides
                     // (section 7.8): store it first. Content-addressed, so storing it again with
                     // the decision changes nothing.
@@ -1128,14 +1157,15 @@ impl Inner {
                             .as_ref()
                             .map(|artifact| artifact.descriptor.reference.clone()),
                     };
-                    let policy = active.ext.policies.get(host.name.as_str()).cloned();
+                    let policy = active.ext.policies.get(key.as_str()).cloned();
                     // The query's own token: told why when the engine stops waiting (section
                     // 7.8, revision 1.4).
                     let token = active.cancel.child();
                     match policy {
+                        // Not resolved here (at recovery), or its worker is gone: deny.
                         None => (
                             PolicyDecisionKind::Deny,
-                            Some(format!("the host policy {} is not available", host.name)),
+                            Some(format!("{label} is not available")),
                             None,
                             None,
                         ),
@@ -1148,12 +1178,13 @@ impl Inner {
                                         async move { policy.decide_within(query, wait, stop).await }
                                     },
                                     token.clone(),
-                                    |message| PolicyDecision {
-                                        decision: PolicyDecisionKind::Deny,
-                                        reason: Some(format!(
-                                            "the host policy panicked: {message}"
-                                        )),
-                                        deadline_ms: None,
+                                    {
+                                        let label = label.clone();
+                                        move |message| PolicyDecision {
+                                            decision: PolicyDecisionKind::Deny,
+                                            reason: Some(format!("{label} panicked: {message}")),
+                                            deadline_ms: None,
+                                        }
                                     },
                                 ),
                                 deadline.at_ms,
@@ -1166,7 +1197,7 @@ impl Inner {
                             }
                             Raced::Deadline => (
                                 PolicyDecisionKind::Deny,
-                                Some("the host policy did not answer in time".to_owned()),
+                                Some(format!("{label} did not answer in time")),
                                 None,
                                 None,
                             ),
@@ -1174,7 +1205,7 @@ impl Inner {
                         },
                     }
                 }
-                other => {
+                (None, other) => {
                     let rules = match other {
                         Some(ConfigPolicy::Static(rules)) => rules,
                         _ => StaticPolicy {
@@ -1286,10 +1317,17 @@ impl Inner {
         let deadline = self.deadline(&cell, cell.record.tool_ms());
         let run = cell.record.run.clone();
         let next_workspace = Arc::new(AtomicU64::new(cell.record.counters.workspaces));
+        let default_workspace = cell.record.workspace.clone();
         drop(cell);
 
         let sources: HashMap<WorkspaceId, Arc<dyn crate::workspace::Workspace>> =
             super::lock(&active.workspaces).clone();
+        let discards = Discards::new(
+            run.clone(),
+            default_workspace,
+            sources.keys().cloned(),
+            self.workspaces.clone(),
+        );
         let allocate = {
             let next = next_workspace.clone();
             Arc::new(move || {
@@ -1300,18 +1338,16 @@ impl Inner {
             })
         };
         let forks = Forks::new(sources, allocate);
-        let call = ToolCall {
-            call: call_id.clone(),
-            effect: effect.clone(),
-            run: run.clone(),
-            tool: name.clone(),
-            args: args.clone(),
-            deadline_ms: deadline.ms,
-            handle: handle.clone(),
-            workspace: workspace.clone(),
-            base_hashes: progress.base_hashes.clone(),
-            forks: Some(forks.clone()),
-        };
+        let mut call = ToolCall::for_test(name.clone(), args.clone());
+        call.call = call_id.clone();
+        call.effect = effect.clone();
+        call.run = run.clone();
+        call.deadline_ms = deadline.ms;
+        call.handle = handle.clone();
+        call.workspace = workspace.clone();
+        call.base_hashes = progress.base_hashes.clone();
+        call.forks = Some(forks.clone());
+        call.discards = Some(discards.clone());
         if self.tap.is_some() {
             let mut request = InvokeRequest::new(
                 call_id.clone(),
@@ -1351,9 +1387,31 @@ impl Inner {
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
         }
+        let discarded = discards.discarded();
+        // What is left of a workspace the call discarded, whatever the call's outcome: what a
+        // recovery would open (it is dropped once the record marks it).
+        for id in &discarded {
+            let Some(gone) = active.workspace(id) else {
+                continue;
+            };
+            if DiscardedWorkspace::is_discarded(gone.as_ref()) {
+                continue;
+            }
+            let revision = match gone.revision().await {
+                Ok(revision) => revision,
+                Err(_) => gone.base_revision(),
+            };
+            let left =
+                DiscardedWorkspace::new(id.clone(), gone.kind(), gone.base_revision(), revision)
+                    .with_grants(gone.grants());
+            super::lock(&active.workspaces).insert(id.clone(), Arc::new(left));
+        }
+        // A workspace the call discarded has no revision after it.
         let revision_after = match &workspace {
-            Some(workspace) => workspace.revision().await.ok(),
-            None => None,
+            Some(workspace) if !discarded.contains(workspace.id()) => {
+                workspace.revision().await.ok()
+            }
+            _ => None,
         };
 
         let mut cell = active.cell.lock().await;
@@ -1431,13 +1489,14 @@ impl Inner {
                 let mut forked = Vec::new();
                 for created in forks.created() {
                     let id = created.workspace.id().clone();
-                    forked.push(WorkspaceRecord {
-                        id: id.clone(),
-                        spec: None,
-                        parent: Some(created.parent.clone()),
-                        base_revision: created.workspace.base_revision(),
-                    });
+                    let mut record =
+                        WorkspaceRecord::new(id.clone(), created.workspace.base_revision());
+                    record.parent = Some(created.parent.clone());
+                    forked.push(record);
                     super::lock(&active.workspaces).insert(id, created.workspace.clone());
+                }
+                for id in &discarded {
+                    super::lock(&active.workspaces).remove(id);
                 }
                 let input = Input::ToolCompleted {
                     value: output.value,
@@ -1445,6 +1504,7 @@ impl Inner {
                     revision_after,
                     duration_ms,
                     forked,
+                    discarded,
                 };
                 self.commit(active, &mut cell, input).await
             }
@@ -1575,18 +1635,14 @@ impl Inner {
         if let (Some(handle), Some(revision)) = (&mut handle, &started.revision) {
             handle.revision = revision.clone();
         }
-        let call = ToolCall {
-            call: started.call.clone(),
-            effect,
-            run,
-            tool: name.clone(),
-            args,
-            deadline_ms: deadline.ms,
-            handle,
-            workspace: workspace.clone(),
-            base_hashes,
-            forks: None,
-        };
+        let mut call = ToolCall::for_test(name.clone(), args);
+        call.call = started.call.clone();
+        call.effect = effect;
+        call.run = run;
+        call.deadline_ms = deadline.ms;
+        call.handle = handle;
+        call.workspace = workspace.clone();
+        call.base_hashes = base_hashes;
         let tool = registered.tool.clone();
         // The reconciliation's own token: it says why the engine stopped waiting (section 7.5).
         let token = active.cancel.child();

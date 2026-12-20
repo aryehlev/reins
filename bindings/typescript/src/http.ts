@@ -19,9 +19,18 @@ import { JsonNumber, type Tree, type TreeObject, isTreeObject, parseMessage, par
 import { Responder, type Served, invalid, namedItems, surrogateError } from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
 import { fireAt } from "./internal/timer.ts";
-import { type Controller, type ControllerFunction, type ModelFunction, type ModelProvider, type Tool, normalizedSpec } from "./served.ts";
+import {
+  type Controller,
+  type ControllerFunction,
+  type ModelFunction,
+  type ModelProvider,
+  type Policy,
+  type PolicyFunction,
+  type Tool,
+  normalizedSpec,
+} from "./served.ts";
 import type { Subscription } from "./subscription.ts";
-import { DURABLE_LEASES, type PeerInfo } from "./types.ts";
+import { DURABLE_LEASES, POLICIES, type PeerInfo } from "./types.ts";
 
 /** The largest body a request or an answer may hold (section 11.3). */
 export const MAX_BODY = 16 * 1024 * 1024;
@@ -107,13 +116,15 @@ export interface HttpClientOptions {
    */
   capabilities?: readonly string[];
   /**
-   * Controllers, tools and models served over the remote-worker lease protocol (section 11.6) as
-   * the remote worker named worker. There is no option for policies: a remote worker cannot
-   * provide one; use a static policy whose defer rules the host answers with resolve.
+   * Controllers, tools, models and policies served over the remote-worker lease protocol (section
+   * 11.6) as the remote worker named worker. Policies are announced in a second announcement once
+   * the runtime's answer to the first lists the worker capability policies (revision 1.4); a run
+   * names one with workerPolicy(worker, name), since start does not rewrite a host policy.
    */
   controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
   tools?: readonly Tool[];
   models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+  policies?: Readonly<Record<string, Policy | PolicyFunction>>;
   /**
    * The remote worker name the served handlers are announced as: required when anything is
    * served, and the token's principal must be allowed to serve it (the runtime's
@@ -755,7 +766,9 @@ export class HttpHost {
 
   /**
    * A controller of kind host that this client serves becomes the remote worker's, and workers
-   * names the remote worker (section 11.6).
+   * names the remote worker (section 11.6). A policy of kind host is sent as it is, and the
+   * runtime refuses it (section 11.4): a run names a policy the remote worker serves as
+   * workerPolicy(worker, name) itself.
    */
   private rewriteStart(body: Record<string, unknown>): Record<string, unknown> {
     const config = body["config"];
@@ -1125,18 +1138,28 @@ interface Held {
 }
 
 /**
- * The announcement of a remote worker (section 11.6): what it serves, without policies, and
- * `capabilities` with the worker capability durable_leases (revision 1.4), which the Leaser always
- * honours: it keeps a lease's work through a transport failure and sends the step again until the
- * lease would have expired, so a runtime that restarts restores the lease and takes the reply.
+ * The announcement of a remote worker (section 11.6): what it serves and `capabilities` with the
+ * worker capability durable_leases (revision 1.4), which the Leaser always honours: it keeps a
+ * lease's work through a transport failure and sends the step again until the lease would have
+ * expired, so a runtime that restarts restores the lease and takes the reply. With served
+ * policies it also lists the worker capability policies; provides.policies is announced only
+ * with `policies`, in the second announcement, once the runtime's answer to the first lists it.
  */
-export function announcement(served: Served, name: string, version: string, capabilities: readonly string[]): Record<string, unknown> {
+export function announcement(
+  served: Served,
+  name: string,
+  version: string,
+  capabilities: readonly string[],
+  policies = false,
+): Record<string, unknown> {
   const provides: Record<string, unknown> = {};
   if (served.controllers.size > 0) provides["controllers"] = namedItems(served.controllers);
   if (served.tools.size > 0) provides["tools"] = [...served.tools.values()].map((tool) => normalizedSpec(tool.spec));
   if (served.models.size > 0) provides["models"] = namedItems(served.models);
-  const listed = [...capabilities];
-  if (!listed.includes(DURABLE_LEASES)) listed.push(DURABLE_LEASES);
+  if (policies && served.policies.size > 0) provides["policies"] = namedItems(served.policies);
+  const listed = capabilities.filter((capability) => capability !== DURABLE_LEASES && capability !== POLICIES);
+  listed.push(DURABLE_LEASES);
+  if (served.policies.size > 0) listed.push(POLICIES);
   return { protocol: { min: 1, max: 1 }, worker: { name, version }, capabilities: listed, provides };
 }
 
@@ -1152,7 +1175,10 @@ export class Leaser {
   readonly worker: string;
   readonly path: string;
   onAnnounce: ((result: TreeObject) => void) | undefined;
+  /** The announcement, without provides.policies. */
   private readonly announcement: Record<string, unknown>;
+  /** The second announcement, with provides.policies; undefined when no policy is served. */
+  private readonly withPolicies: Record<string, unknown> | undefined;
   private readonly logSink: (message: string) => void;
   private readonly responder: Responder;
   /** By lease ID. */
@@ -1165,12 +1191,21 @@ export class Leaser {
   private stopping = false;
   private running: Promise<void> | undefined;
 
-  constructor(endpoint: Endpoint, served: Served, worker: string, announcement: Record<string, unknown>, log: (message: string) => void, leases: number) {
+  constructor(
+    endpoint: Endpoint,
+    served: Served,
+    worker: string,
+    announcement: Record<string, unknown>,
+    log: (message: string) => void,
+    leases: number,
+    withPolicies?: Record<string, unknown>,
+  ) {
     if (!Number.isSafeInteger(leases) || leases < 1) throw new TypeError("reins: leases must be a positive integer");
     this.endpoint = endpoint;
     this.worker = worker;
     this.path = "/v1/workers/" + segment(worker);
     this.announcement = announcement;
+    this.withPolicies = served.policies.size > 0 ? withPolicies : undefined;
     this.logSink = log;
     this.slots = leases;
     this.responder = new Responder(served, { write: (line) => this.route(line), closed: () => this.stopping, log: (message) => this.say(message) }, "worker");
@@ -1184,17 +1219,32 @@ export class Leaser {
     }
   }
 
-  /** Announces the worker; returns the runtime's answer (HostHelloResult). */
+  /**
+   * Announces the worker; returns the runtime's answer (HostHelloResult). With served policies
+   * the first announcement goes without provides.policies; once the answer lists the worker
+   * capability policies a second one provides them (section 11.6), and only then are policy
+   * queries answered.
+   */
   async announce(signal?: AbortSignal): Promise<TreeObject> {
+    this.responder.policiesListed = false;
+    let result = await this.announceOnce(this.announcement, signal);
+    if (this.withPolicies !== undefined && Array.isArray(result["capabilities"]) && result["capabilities"].includes(POLICIES)) {
+      result = await this.announceOnce(this.withPolicies, signal);
+      this.responder.policiesListed = true;
+    }
+    this.onAnnounce?.(result);
+    return result;
+  }
+
+  private async announceOnce(body: Record<string, unknown>, signal: AbortSignal | undefined): Promise<TreeObject> {
     const what = `POST ${this.path}/hello`;
-    const answer = await this.endpoint.send("POST", this.path + "/hello", { body: this.announcement, signal });
+    const answer = await this.endpoint.send("POST", this.path + "/hello", { body, signal });
     if (answer.status !== 200) throw new TransportError(`${what}: HTTP ${answer.status} is not an answer of announce`);
     const result = this.endpoint.result(what, answer, def("host.schema.json", "HostHelloResult"), false) as TreeObject;
     const protocol = result["protocol"];
     if (!(protocol instanceof JsonNumber && protocol.text === "1")) {
       throw new ReinsError("unsupported_version", `the runtime chose protocol version ${stringify(protocol ?? null)} for the remote worker`);
     }
-    this.onAnnounce?.(result);
     return result;
   }
 

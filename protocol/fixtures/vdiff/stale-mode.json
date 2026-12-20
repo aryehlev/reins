@@ -1,0 +1,21 @@
+{
+  "description": "The content matches the base but the mode does not (an executable file where the base is 100644): stale_revision.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_8cc7c468f14f1e1c7fe93e5eed7c3c8248d7132933bb1fa527c9064bd1dba786\",\"revision\":\"rev_0cc601e85c3ea05e95134c039e3ec3e23980fe7fbc57118a031abeb222f693b6\",\"version\":1}\nreins-file: {\"base\":\"sha256:7649802ce0c503a5cec07c36fb5dbf0cf1745587581b6f9b325c5cc9ce964abf\",\"base_mode\":\"100644\",\"path\":\"calc.py\",\"result\":\"sha256:af626eb7a9c3d865bc4d7d84f96982d7349f4931c403286d23603d85e6552442\",\"result_mode\":\"100644\"}\n\ndiff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,5 +1,5 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n \n \n def sub(a, b):\n",
+  "before": {
+    "calc.py": {
+      "kind": "exec",
+      "content": "def add(a, b):\n    return a - b\n\n\ndef sub(a, b):\n    return a - b\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "stale_revision",
+      "data": {
+        "paths": [
+          "calc.py"
+        ],
+        "expected": "rev_8cc7c468f14f1e1c7fe93e5eed7c3c8248d7132933bb1fa527c9064bd1dba786"
+      }
+    }
+  }
+}

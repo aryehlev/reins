@@ -260,9 +260,10 @@ struct Http {
 
 /// The endpoint's principals other than the host, by the scenario's name for them (`unknown`
 /// has none: its token is in no settings).
-const PRINCIPALS: [(&str, &str); 3] = [
+const PRINCIPALS: [(&str, &str); 4] = [
     ("restricted", "conformance-restricted"),
     ("limited", "conformance-limited"),
+    ("tenant", "conformance-tenant"),
     ("unknown", ""),
 ];
 
@@ -703,6 +704,7 @@ impl Runner {
                     workers: vec![http::HOST_WORKER.to_owned()],
                     act_for_others: true,
                     process_workers: true,
+                    own_runs: false,
                 },
                 Principal {
                     name: "conformance-restricted",
@@ -710,6 +712,7 @@ impl Runner {
                     workers: vec!["conformance-nobody".to_owned()],
                     act_for_others: false,
                     process_workers: false,
+                    own_runs: false,
                 },
                 Principal {
                     name: "conformance-limited",
@@ -717,6 +720,15 @@ impl Runner {
                     workers: Vec::new(),
                     act_for_others: false,
                     process_workers: false,
+                    own_runs: false,
+                },
+                Principal {
+                    name: "conformance-tenant",
+                    host: true,
+                    workers: Vec::new(),
+                    act_for_others: false,
+                    process_workers: false,
+                    own_runs: true,
                 },
             ];
             if !remote.is_empty() {
@@ -726,6 +738,7 @@ impl Runner {
                     workers: remote.clone(),
                     act_for_others: false,
                     process_workers: false,
+                    own_runs: false,
                 });
             }
             // Short leases make a served handler learn of a cancellation within half a second.

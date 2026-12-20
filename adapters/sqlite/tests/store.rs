@@ -1,6 +1,7 @@
 //! `SqliteStore` against the store conformance suite of `reins-core`, and what only a file-backed
 //! store has: reopening, the schema version, foreign and newer files, a lock held beyond the busy
-//! timeout, unreadable rows, and documents too deep to read back.
+//! timeout, unreadable rows, documents too deep to read back, and retention (revision 1.4):
+//! migration 2, an atomic `delete_run`, `reclaim` and `compact`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -207,7 +208,8 @@ async fn a_new_file_is_marked_and_versioned() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("new.db");
     let store = SqliteStore::open(&path).await.unwrap();
-    assert_eq!(store.schema_version().await.unwrap(), 1);
+    assert_eq!(store.schema_version().await.unwrap(), SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 2, "migration 2 (ended_ms) is the newest");
     drop(store);
     let connection = rusqlite::Connection::open(&path).unwrap();
     let application: i64 = connection
@@ -548,4 +550,410 @@ async fn a_dropped_operation_still_completes() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(found.map(|stored| stored.version), Some(1));
+}
+
+// ------------------------------------------------------------------------------------- retention
+
+/// The schema of version 1, as releases before revision 1.4 created it: no `ended_ms`, and no
+/// `auto_vacuum`.
+const VERSION_1: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA application_id = 1380272462;
+    CREATE TABLE meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+    CREATE TABLE runs (
+        run TEXT PRIMARY KEY NOT NULL,
+        version INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        status TEXT,
+        final INTEGER NOT NULL,
+        lease_owner TEXT,
+        lease_expires_ms INTEGER,
+        record TEXT NOT NULL
+    );
+    CREATE INDEX runs_active ON runs (run) WHERE final = 0;
+    CREATE TABLE events (run TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY (run, seq));
+    CREATE TABLE effects (run TEXT NOT NULL, effect TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY (run, effect));
+    CREATE TABLE artifacts (run TEXT NOT NULL, ref TEXT NOT NULL, descriptor TEXT NOT NULL, content BLOB NOT NULL, PRIMARY KEY (run, ref));
+    INSERT INTO meta (key, value) VALUES ('schema_version', '1');";
+
+/// A version-1 file at `path` with a completed run (`old_done`) and a running one
+/// (`old_running`).
+fn version_1_file(path: &std::path::Path) {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection.execute_batch(VERSION_1).unwrap();
+    connection
+        .execute_batch(
+            r#"INSERT INTO runs VALUES ('old_done', 1, 0, 'completed', 1, NULL, NULL, '{"status":"completed"}');
+               INSERT INTO runs VALUES ('old_running', 1, 0, 'running', 0, NULL, NULL, '{"status":"running"}');"#,
+        )
+        .unwrap();
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn ended_ms_column(path: &std::path::Path, run: &str) -> Option<i64> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT ended_ms FROM runs WHERE run = ?1", [run], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn migration_2_backfills_ended_ms_for_final_runs() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("v1.db");
+    version_1_file(&path);
+    let before = now_ms();
+    let store = SqliteStore::open(&path).await.unwrap();
+    let after = now_ms();
+    assert_eq!(store.schema_version().await.unwrap(), 2);
+    // The run that had ended gets the time of the migration (whole seconds), the running one
+    // nothing.
+    let backfilled = ended_ms_column(&path, "old_done").unwrap() as u64;
+    assert!(
+        backfilled + 1_000 > before && backfilled <= after,
+        "{before} <= {backfilled} <= {after}"
+    );
+    assert_eq!(ended_ms_column(&path, "old_running"), None);
+    // Eligible one retention period after the upgrade, never at once.
+    assert_eq!(
+        store.final_runs(u64::MAX, None, 10).await.unwrap(),
+        vec![run_id("old_done")]
+    );
+    assert!(store
+        .final_runs(before.saturating_sub(1_000), None, 10)
+        .await
+        .unwrap()
+        .is_empty());
+    // A run that ends after the upgrade has its own end time from its record.
+    store
+        .commit(commit(
+            &run_id("old_running"),
+            1,
+            json!({"status": "failed", "ended_ms": 7}),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ended_ms_column(&path, "old_running"), Some(7));
+    assert_eq!(
+        store.final_runs(8, None, 10).await.unwrap(),
+        vec![run_id("old_running")]
+    );
+    // The index answers the query.
+    let plan: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT run FROM runs WHERE final = 1 AND ended_ms <= 5 AND run > '' ORDER BY run LIMIT 3",
+            [],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("runs_ended"), "{plan}");
+}
+
+/// A final run with three events, an effect record and an artifact of `size` bytes.
+async fn final_run(store: &SqliteStore, name: &str, size: usize) {
+    let run = run_id(name);
+    let mut first = commit(&run, 0, json!({"status": "running"}), Vec::new());
+    first.events = (1..=3)
+        .map(|seq| json!({"type": "custom", "run": name, "seq": seq, "name": "x"}))
+        .collect();
+    first.effects = vec![EffectRecord {
+        effect: EffectId::new(format!("{name}/0")).unwrap(),
+        revision: 0,
+        action: "tool".into(),
+        name: Some("t".into()),
+        started: None,
+        result: Some(json!({"value": 1})),
+    }];
+    first.artifacts = vec![ArtifactRecord::new(
+        reins_protocol::common::ArtifactKind::Log,
+        None,
+        (0..size)
+            .map(|index| (index * 7 + name.len()) as u8)
+            .collect(),
+    )];
+    store.create(first).await.unwrap();
+    store
+        .commit(commit(
+            &run,
+            1,
+            json!({"status": "completed", "ended_ms": 10}),
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+}
+
+/// The size of the file after the write-ahead log was written back and truncated.
+fn checkpointed_size(path: &std::path::Path) -> u64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    std::fs::metadata(path).unwrap().len()
+}
+
+#[tokio::test]
+async fn new_files_use_incremental_auto_vacuum() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("new.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(store.vacuum_state().await.unwrap(), (2, 0));
+    let mode: i64 = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, 2, "INCREMENTAL in the file's header");
+    // Reopening keeps it, and so do several handles racing to create a file.
+    drop(store);
+    let store = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(store.vacuum_state().await.unwrap().0, 2);
+}
+
+#[tokio::test]
+async fn journal_size_limit_bounds_the_wal_of_every_connection() {
+    let directory = TempDir::new().unwrap();
+    let store = SqliteStore::open(directory.path().join("wal.db"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.journal_size_limits().await.unwrap(),
+        [reins_sqlite::JOURNAL_SIZE_LIMIT; 2]
+    );
+    assert_eq!(reins_sqlite::JOURNAL_SIZE_LIMIT, 64 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn reclaim_shrinks_the_file_after_delete_run() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("reclaim.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    for index in 0..200 {
+        final_run(&store, &format!("run_{index:03}"), 64 * 1024).await;
+    }
+    final_run(&store, "run_kept", 1024).await;
+    let full = checkpointed_size(&path);
+    assert!(full > 200 * 64 * 1024, "{full}");
+    for index in 0..200 {
+        store
+            .delete_run(&run_id(&format!("run_{index:03}")))
+            .await
+            .unwrap();
+    }
+    let (_, free) = store.vacuum_state().await.unwrap();
+    assert!(
+        free > 3_000,
+        "the deleted pages are on the free list: {free}"
+    );
+    // Bounded work: at most the pages asked for.
+    assert_eq!(store.reclaim(0).await.unwrap().pages, 0);
+    assert_eq!(store.reclaim(100).await.unwrap().pages, 100);
+    let rest = store.reclaim(1_000_000).await.unwrap().pages;
+    assert_eq!(rest as i64, free - 100);
+    assert_eq!(store.vacuum_state().await.unwrap().1, 0);
+    assert_eq!(
+        store.reclaim(1_000_000).await.unwrap().pages,
+        0,
+        "nothing left"
+    );
+    let shrunk = checkpointed_size(&path);
+    assert!(shrunk * 3 < full, "{shrunk} is not under a third of {full}");
+    // Nothing else changed.
+    assert_eq!(store.runs().await.unwrap(), vec![run_id("run_kept")]);
+    assert_eq!(
+        store
+            .events(&run_id("run_kept"), 0, 10)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn reclaim_on_an_old_file_is_a_no_op() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("old.db");
+    version_1_file(&path);
+    let store = SqliteStore::open(&path).await.unwrap();
+    for index in 0..20 {
+        final_run(&store, &format!("run_{index:02}"), 16 * 1024).await;
+    }
+    for index in 0..20 {
+        store
+            .delete_run(&run_id(&format!("run_{index:02}")))
+            .await
+            .unwrap();
+    }
+    let (mode, free) = store.vacuum_state().await.unwrap();
+    assert_eq!(mode, 0, "a version-1 file keeps auto_vacuum NONE");
+    assert!(free > 0);
+    assert_eq!(store.reclaim(1_000_000).await.unwrap().pages, 0);
+    assert_eq!(store.vacuum_state().await.unwrap(), (0, free));
+}
+
+/// Everything a run holds, as read through the store.
+async fn contents(store: &SqliteStore) -> Vec<Value> {
+    let mut all = Vec::new();
+    for run in store.runs().await.unwrap() {
+        let stored = store.load(&run).await.unwrap().unwrap();
+        let events = store.events(&run, 0, usize::MAX).await.unwrap();
+        let effects = store.effects(&run).await.unwrap();
+        let artifacts: Vec<_> = rusqlite::Connection::open(store.path())
+            .unwrap()
+            .prepare("SELECT ref FROM artifacts WHERE run = ?1 ORDER BY ref")
+            .unwrap()
+            .query_map([run.as_str()], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut contents = Vec::new();
+        for reference in artifacts {
+            let artifact = store.artifact(&run, &reference).await.unwrap().unwrap();
+            contents.push(json!([reference, artifact.content]));
+        }
+        all.push(json!({
+            "run": run.as_str(),
+            "version": stored.version,
+            "seq": stored.seq,
+            "lease": stored.lease.map(|lease| json!([lease.owner, lease.expires_at_ms])),
+            "record": stored.record,
+            "events": events,
+            "effects": serde_json::to_value(effects).unwrap(),
+            "artifacts": contents,
+        }));
+    }
+    all
+}
+
+#[tokio::test]
+async fn compact_converts_an_old_file_and_keeps_every_run() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("old.db");
+    version_1_file(&path);
+    let before = {
+        let store = SqliteStore::open(&path).await.unwrap();
+        for index in 0..40 {
+            final_run(&store, &format!("run_{index:02}"), 32 * 1024).await;
+        }
+        for index in 0..30 {
+            store
+                .delete_run(&run_id(&format!("run_{index:02}")))
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.vacuum_state().await.unwrap().0, 0);
+        contents(&store).await
+    };
+    assert_eq!(before.len(), 12, "10 final runs and the two old ones");
+    let report = SqliteStore::compact(&path, SqliteOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        report.bytes_after * 2 < report.bytes_before,
+        "{report:?}: the space of the deleted runs is given back"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), report.bytes_after);
+    let store = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(
+        contents(&store).await,
+        before,
+        "every run is kept as it was"
+    );
+    assert_eq!(store.vacuum_state().await.unwrap(), (2, 0), "converted");
+    // From now on deletions are reclaimed.
+    for index in 30..40 {
+        store
+            .delete_run(&run_id(&format!("run_{index:02}")))
+            .await
+            .unwrap();
+    }
+    assert!(store.reclaim(1_000_000).await.unwrap().pages > 0);
+    // Compacting a new file works too, and twice in a row changes nothing more.
+    drop(store);
+    let again = SqliteStore::compact(&path, SqliteOptions::default())
+        .await
+        .unwrap();
+    let third = SqliteStore::compact(&path, SqliteOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(third.bytes_before, again.bytes_after);
+    assert_eq!(third.bytes_after, again.bytes_after);
+}
+
+#[tokio::test]
+async fn compact_refuses_while_an_owner_lock_is_held() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("busy.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    let mut first = commit(
+        &run_id("run_1"),
+        0,
+        json!({"status": "running"}),
+        Vec::new(),
+    );
+    first.lease = LeaseChange::Hold { until_ms: u64::MAX };
+    store.create(first).await.unwrap();
+    let error = SqliteStore::compact(&path, SqliteOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "internal");
+    assert_eq!(reason(&error), "in_use");
+    assert!(
+        error.message.contains("a runtime is using the store"),
+        "{}",
+        error.message
+    );
+    // Once the store is closed (its process ended), compaction goes ahead and keeps the run and
+    // its lease.
+    drop(store);
+    SqliteStore::compact(&path, SqliteOptions::default())
+        .await
+        .unwrap();
+    let store = SqliteStore::open(&path).await.unwrap();
+    assert_eq!(
+        store
+            .load(&run_id("run_1"))
+            .await
+            .unwrap()
+            .unwrap()
+            .lease
+            .unwrap()
+            .owner,
+        "engine_a"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_delete_changes_nothing() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("delete.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    final_run(&store, "run_doomed", 100).await;
+    let before = contents(&store).await;
+    // The deletion fails midway, after the events and effect records, at the artifacts.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE DELETE ON artifacts BEGIN SELECT RAISE(ABORT, 'x'); END;",
+        )
+        .unwrap();
+    let error = store.delete_run(&run_id("run_doomed")).await.unwrap_err();
+    assert!(matches!(error, StoreError::Unavailable(_)), "{error:?}");
+    assert_eq!(contents(&store).await, before, "all rows or none");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER refuse;")
+        .unwrap();
+    store.delete_run(&run_id("run_doomed")).await.unwrap();
+    assert!(contents(&store).await.is_empty());
 }

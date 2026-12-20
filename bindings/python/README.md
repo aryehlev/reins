@@ -17,7 +17,7 @@ python3 -m pip install bindings/python                         # or as a package
 | `reins` | Typed messages, events and errors; `reins.Client`, a blocking wrapper of `reins.aio` for scripts; served controllers, tools, models and policies; the script controller (`Script`); the composition layer (`Agent`, `Loop`, `ToolSet`, `Run`). |
 | `reins.tools` | Names of the runtime's built-in tools, the sets `read_only()` and `editing()`, `host()`, `worker()` and `combine()` for built-in, host and worker tools, and `grants()`. |
 | `reins.coding` | The built-in coding loops: `repair()` (`coding.repair`), `review()` (`coding.review`), their options, `require()` for the verification gate, and `repo_context()` (`coding.repo`). |
-| `reins.worker` | The worker SDK: `serve(controllers=..., tools=..., models=...)` over standard input and output (section 13), `serve_http(...)` as a remote worker of an HTTP endpoint (section 11.6). |
+| `reins.worker` | The worker SDK: `serve(controllers=..., tools=..., models=..., policies=...)` over standard input and output (section 13), `serve_http(...)` as a remote worker of an HTTP endpoint (section 11.6). |
 | `reins.events`, `reins.chat`, `reins.script` | Every event class, the canonical chat shapes of model adapters, and the script controller's helpers. |
 
 ## Finding the runtime
@@ -129,6 +129,39 @@ event keeps the object it was read from in `raw`, unknown members included, and 
 unchanged. Messages are dataclasses; the members a message class does not know are kept in its `extra` and written
 back (a chat `Message` keeps its whole object in `raw`).
 
+## Applying the change
+
+A completed run that changed a workspace carries one verified diff per workspace (`RunResult.diffs`, protocol
+section 5.6): a header with the base and result revisions, one `reins-file:` line per path with the base and result
+digests and modes, then the git sections. `verified_diff` (on `reins.aio.Client`, `reins.Client` and an agent's
+`Run`) reads it with `read_artifact`, checks it against the reference's size, digest and revisions, and parses it;
+`apply_to` writes it to a checkout:
+
+```python
+result = await run.wait()
+diff = await run.verified_diff(result.diffs[0])
+try:
+    diff.apply_to("/src/app")
+except reins.Error as error:
+    if error.code == reins.Code.STALE_REVISION:
+        ...  # error.data["paths"]: the paths that are not at the diff's base
+```
+
+`reins.VerifiedDiff.parse(text)` (bytes or str) checks steps 1 to 3 of section 5.6 (header, paths, body) without
+touching a file system; `check(directory)` also checks the directory (steps 4 to 8: what is at each path, every
+base, every result in memory, and that no path goes through a file or link and no link points out of the directory)
+and writes nothing. `apply_to` checks the same, then writes: new content to temporary files flushed with their mode,
+links as temporary links, each renamed over its path, deletions last, directories synced; a failure part of the way
+leaves no temporary file, and the paths already written are the ones applying again reports as stale. The first
+failing step decides the refusal: `stale_revision` (`data.paths` in the diff's order, `data.expected` the base
+revision) when a base differs, otherwise `validation_failed` with `data.stage` `input` and `data.reason`
+`bad_format`, `bad_path` (`data.file`), `not_regular` (`data.file`), `digest_mismatch` (`data.file`), and for this
+host `too_large` (a file over `reins.vdiff.MAX_VERIFIED_FILE`, 1 GiB: `data.limit`, `data.size`, `data.file`) and,
+on Windows, `windows_name` (a path Windows cannot hold, checked before the directory is read) and
+`links_unsupported` (a diff that creates a link). On Windows a file reads as mode `100644`. An I/O error is raised
+as the `OSError` it is. An empty diff (no change) applies to anything. The Go and TypeScript bindings refuse the
+same diffs with the same reasons; the tests play every case of `protocol/fixtures/vdiff`.
+
 ## Errors
 
 Protocol errors are `reins.Error(code, message, *, retryable=None, data=None)`, an exception, with a constant for
@@ -204,9 +237,14 @@ delta is progress; the dropping is logged once per outage), and the reply is nev
 controller of kind `host` that the client serves into the remote worker's (`{"kind": "worker", "worker": ...}`)
 and adds the worker to the configuration's `workers` as `{"kind": "remote"}` (`reins.remote_worker()`); a tool or
 model the client serves is named as on a pipe. When the runtime restarts, the loop announces the worker again.
-`policies=` is refused with `ValueError`: a remote worker cannot provide a policy (section 11.6), and the runtime
-refuses a policy of kind `host` over HTTP; use a static policy whose `defer` rules the host answers with
-`resolve`. Without `worker=` nothing is announced and `hello` is `None`.
+`policies=` serves policies as the remote worker's (revision 1.4, H1): the announcement lists the worker capability
+`policies` without `provides.policies`, and once the runtime's answer lists `policies` a second announcement
+provides them; only then are policy queries (`invoke` `policy:<name>`, leased, with the query's `deadline_ms`)
+answered, and until then they get `unsupported_capability`. Both announcements go again whenever the runtime asks
+for one. `start` does not rewrite a policy of kind `host`, which the runtime refuses over HTTP: a run names the
+remote worker's policy with `reins.worker_policy(worker, name)`. Over HTTP every host capability is in effect, so
+`has_capability(reins.Capability.WORKER_POLICIES)` is true. Without `worker=` nothing is announced and `hello` is
+`None`; serving anything needs it.
 
 This is a small HTTP/1.1 client on asyncio streams, standard library only, one connection per request, rather
 than `http.client`: every request must be cancellable while it waits (a cancelled task, `close()`, a long poll
@@ -281,6 +319,12 @@ version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): 
 `capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`: no `signal`, `verify`, `budget` or `children`) removes what
 it does not handle. So a signal to a script's run fails with `unsupported_capability` instead of reaching a script
 that would drop it. `capabilities=` sets the offer exactly.
+
+Host capabilities (`reins.HOST_CAPABILITIES`: `Capability.REMOTE_WORKERS` and `Capability.WORKER_POLICIES`,
+section 3.3) are negotiated in the host hello only and never govern a run, so they are never in
+`client.capabilities`. `connect` without `capabilities=` also offers `worker_policies` (revision 1.4), so that a run
+may name a policy a worker serves (`reins.worker_policy(worker, name)`, `{"kind": "worker", ...}`);
+`has_capability` reports a host capability that was offered and answered, and over HTTP every host capability.
 
 ## Script controllers
 
@@ -445,6 +489,11 @@ needs `PYTHONPATH` there.
 every capability narrowed by its controllers, as for a host) and what it provides; a range that excludes version
 1 gets `unsupported_version`. It then serves `decide` (with or without `op`) and `invoke` requests concurrently,
 exactly as a host serves them: the same handler types, cancellation, deadlines, streamed deltas and error mapping.
+`policies=` serves policies under the worker capability `policies` (revision 1.4, H1): the hello reply lists it,
+with `provides.policies`, only when the runtime's hello offered it, and a later hello without it withdraws them; a
+policy query before then gets `unsupported_capability`. A policy query ends at its `deadline_ms`
+(`deadline_exceeded`) and on `cancel`; an error or no answer in time counts as `deny` in the runtime. A run names
+such a policy with `reins.worker_policy(worker, name)`, where `worker` is the key of the worker in `workers`.
 A line that is not a request is described on standard error and the worker goes on. Standard output carries
 protocol lines only: `serve` moves the protocol to a duplicate of file descriptor 1 and points 1 at standard error,
 so `print` and the output of subprocesses cannot corrupt the protocol (`protect_stdout=False` turns this off).
@@ -466,7 +515,8 @@ better choice, since the variable stays in the process's initial environment (`/
 `ready=` is called with the runtime's answer once the announcement was taken; an announcement that fails raises.
 The announcement lists the worker capability `durable_leases`: the worker keeps a lease's work through a transport
 failure and sends its renewal, deltas and reply again until the lease would have expired, so a call it is serving
-survives a restart of the runtime (see [above](#over-http)). It serves until SIGTERM or SIGINT, then stops leasing and cancels what is in flight as `serve` does at the end of
+survives a restart of the runtime (see [above](#over-http)). With `policies=` it announces twice, as `connect_http`
+does. It serves until SIGTERM or SIGINT, then stops leasing and cancels what is in flight as `serve` does at the end of
 its input. `serve_http_async(..., stop=event)` is the same on a running loop.
 
 ## Tests
@@ -492,6 +542,7 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_client.py` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`, the synchronous client; the release test "run without a terminal": a host program in a new session, with standard input at end of file and an empty environment, answers an approval through the API and prints the structured result. |
 | `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
 | `test_fake.py` | A fake runtime over a socket pair (`aio.attach`): lines of 16 MiB and one byte more, `unsupported_version`, `unsupported_op`, `invalid_message` with `data.path`, decide without `op`, ignored cancels and replies, connection faults, unknown event types and members, ephemeral floods, no deltas after `cancel`, handlers that raise, return bad codes, values, evidence or data, block, or ignore their deadline, duplicate request IDs, artifact reads that are not the artifact, `wait` near its deadline (one `result` request), every registry code; a served controller cancelled at the `deadline_ms` of its decide request. |
+| `test_vdiff_fixtures.py`, `test_vdiff.py` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `check` agrees with `apply_to`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines and groups, header numbers of thousands of digits, unpaired surrogate escapes (refused at step 1, also in a path step 2 would refuse), `1.0` or `true` for the version, repeated members, a mode that is a list, bytes that are not UTF-8; White_Space and format characters at the end of paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); the Windows names and links refused with the Windows rules on; `verified_diff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`) and, with the sync client, on a run that modifies, creates and deletes files in a disposable workspace, applied to a copy of its source. |
 | `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
 | `test_script_fixtures.py` | The conversations of `protocol/fixtures/journal/` replayed through `reins.Script` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, stray state members named in code point order, a journal of 70,000 entries replayed in bounded time. |
 | `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
@@ -500,7 +551,8 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
 | `test_exit.py` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to Python with a served editor and the parity worker `tests/workers/parity_worker.py`; then `coding.repair` again with a provider served by the test (part E), and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
 | `test_adversarial.py` | Cancellation (task cancel, `wait_for`) of every call without leaked tasks; exceptions without a string form and decisions or results that would not validate, answered once; `close` with calls, handlers and subscriptions in flight; the runtime killed under a subscription, a streamed model and the synchronous client; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count and by bytes, against a fake and against the runtime); subscriptions closed by either side; unknown members and codes kept; every registry code (checked against the schema) raised by a handler; handlers that swallow cancellation or return what cannot be sent; the synchronous client in a running loop; a worker (`tests/workers/adversarial_worker.py`) given malformed lines, invalid UTF-8, lone surrogates, Unicode, 16 MiB replies, cancels and a handler that never returns. |
-| `test_http.py` | The HTTP client against the runtime (`tests/http_runtime.py` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): served controller, tool and model with a run ID of `..`, event streams that end, `unsubscribe` of ended streams, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file (the worker announced again), a slow reader that loses no durable event, a remote worker served with `serve_http_async` and one in a process (`text_tool_worker.py` with `$REINS_URL`), `$REINS_TOKEN` taken out of the environment; against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, protocol errors in chunked bodies, `Retry-After`, path encoding and prefixes, `close` and cancellation closing requests in flight. |
+| `test_worker_policies.py` | Policies of `reins.worker` over `os.pipe` file descriptors: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel`; against a fake lease endpoint, `serve_http_async` announcing twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query cancelled at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled` (nothing posted); `connect_http(policies=...)` as the remote worker; `worker_policy` in a run configuration checked against the configuration schema and read back; `connect` offering `worker_policies` by default, `has_capability` for host capabilities, never in `capabilities`. |
+| `test_http.py` | The HTTP client against the runtime (`tests/http_runtime.py` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): served controller, tool and model with a run ID of `..`, event streams that end, `unsubscribe` of ended streams, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file (the worker announced again), a slow reader that loses no durable event, a remote worker served with `serve_http_async` and one in a process (`text_tool_worker.py` with `$REINS_URL`), `$REINS_TOKEN` taken out of the environment; against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, protocol errors in chunked bodies, `Retry-After`, path encoding and prefixes, `close` and cancellation closing requests in flight; `policies=` needing `worker=`, and served as the remote worker's against the runtime. |
 | `test_http_faults.py` | The HTTP client and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, `Retry-After` and `retry:` values that are huge or malformed (a `Retry-After` longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `repr` and `vars`; every call cancelled with no task or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; a lease kept through transport failures of its renewal, delta and reply, each sent again after a growing pause, with `durable_leases` in the announcement; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order, the dropping is logged once and the reply arrives; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
 | `test_conformance.py` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance_runner.py`, `conformance_patterns.py`), each scenario over its own transport and over HTTP (or recorded as not applicable there, with the scenario's reason); with `REINS_CONFORMANCE_RESULTS` set it writes `python.json` for `conformance/MATRIX.md`. |
 | `test_package.py` | The sdist and the wheel, built with `python -m build --no-isolation` from a copy with compiled caches planted in it, hold the package and its metadata and nothing else (no tests, no caches); skipped without `build` or setuptools 77 or later. |
@@ -509,10 +561,8 @@ Every line the binding sends in the tests is validated against the protocol's sc
 
 What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P3 (only Rust can apply a verified diff:
-the exit test reads the diff's text and applies nothing), P7 (a trial workspace cannot be discarded) and P8 (no
-served context builders, verifiers or observers) apply to Python as they do to Go, with H1 (no host-served
-policies over HTTP) of section "Step 7", and so do entries 1 and 2 of
+setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts), P7 (a trial workspace cannot be discarded) and P8 (no
+served context builders, verifiers or observers) apply to Python as they do to Go, and so do entries 1 and 2 of
 step 4 (a decide request carries neither the run's tool specifications nor its `verify.require`: `coding.repair`
 writes its checks and the gate from one list and checks that the tools it uses are tools of the run, and a script
 names its tools itself); S1 (no structured model call), S2 (an output cannot hold the diff) and S3 (a worker's
@@ -522,3 +572,5 @@ fixture. G4 (a decide request carries no deadline), G8 (the journal format is sp
 `core/src/script.rs`) and H2 (a lease does not survive a restart of the runtime) were resolved by protocol
 revision 1.4: the capability `deadline` ([above](#serving-controllers-tools-models-and-policies)), section 6.8
 ([Script controllers](#script-controllers)) and the worker capability `durable_leases` ([Over HTTP](#over-http)).
+Step 8 also closed P3 (`reins.vdiff`: the binding applies a verified diff itself) and the worker side of H1 (policies
+served by workers and remote workers, `worker_policy`; [Workers](#workers)).

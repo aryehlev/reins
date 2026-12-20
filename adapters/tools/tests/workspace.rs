@@ -53,6 +53,7 @@ fn request(kind: WorkspaceKind, root: &Path, options: Option<Value>) -> OpenWork
         spec,
         parent: None,
         reopen: false,
+        source: None,
     }
 }
 
@@ -595,6 +596,108 @@ async fn workspaces_reopen_after_a_restart() {
     assert!(!fixture.state.join("runs").join("run_1").exists());
 }
 
+/// C21: a run identifier whose encoding exceeds a file name (200 dots encode to 600 bytes)
+/// gets the long form, so its workspaces open, change, reopen and are released. Revert check:
+/// without the long form the open fails with a name that is too long.
+#[tokio::test]
+async fn a_run_id_of_200_dots_opens_a_workspace() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let run = RunId::new(".".repeat(200)).unwrap();
+    let id = WorkspaceId::new("/".repeat(200)).unwrap();
+    let opened = fixture
+        .provider
+        .open_dir(OpenWorkspace {
+            run: run.clone(),
+            id: id.clone(),
+            ..request(WorkspaceKind::Disposable, &fixture.root, None)
+        })
+        .await
+        .unwrap();
+    let changed = opened.write("a.txt", Some(b"b\n".to_vec())).await.unwrap();
+    let names: Vec<String> = fs::read_dir(fixture.state.join("runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert!(
+        names[0].starts_with("%%") && names[0].len() == 66,
+        "{names:?}"
+    );
+    drop(opened);
+    let provider = DirWorkspaces::new(&fixture.state).unwrap();
+    let reopened = provider
+        .open(OpenWorkspace {
+            run: run.clone(),
+            id,
+            reopen: true,
+            ..request(WorkspaceKind::Disposable, &fixture.root, None)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reopened.revision().await.unwrap(), changed);
+    provider.remove_run(&run).unwrap();
+    assert_eq!(fs::read_dir(fixture.state.join("runs")).unwrap().count(), 0);
+}
+
+/// C21: the long form `%%<sha256>` never equals a short form (`%` is always encoded), so the
+/// runs `%%<hex>` and the long run whose digest is `<hex>` keep apart.
+#[tokio::test]
+async fn long_and_short_encodings_never_collide() {
+    let fixture = make(&[("a.txt", "a\n")]);
+    let long = ".".repeat(200);
+    let digest = {
+        use sha2::Digest as _;
+        let bytes = sha2::Sha256::digest(long.as_bytes());
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let lookalike = format!("%%{digest}");
+    let mut revisions = Vec::new();
+    for (run, content) in [(&long, "long\n"), (&lookalike, "short\n")] {
+        let workspace = fixture
+            .provider
+            .open_dir(OpenWorkspace {
+                run: RunId::new(run.as_str()).unwrap(),
+                ..request(WorkspaceKind::Disposable, &fixture.root, None)
+            })
+            .await
+            .unwrap();
+        revisions.push(
+            workspace
+                .write("a.txt", Some(content.as_bytes().to_vec()))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut names: Vec<String> = fs::read_dir(fixture.state.join("runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, [format!("%%{digest}"), format!("%25%25{digest}")]);
+    for (run, revision, content) in [
+        (&long, &revisions[0], "long\n"),
+        (&lookalike, &revisions[1], "short\n"),
+    ] {
+        let reopened = DirWorkspaces::new(&fixture.state)
+            .unwrap()
+            .open(OpenWorkspace {
+                run: RunId::new(run.as_str()).unwrap(),
+                reopen: true,
+                ..request(WorkspaceKind::Disposable, &fixture.root, None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reopened.revision().await.unwrap(), *revision);
+        assert_eq!(
+            reopened.read("a.txt").await.unwrap().unwrap(),
+            content.as_bytes()
+        );
+    }
+}
+
 #[tokio::test]
 async fn other_kinds_and_bad_specs_are_refused() {
     let fixture = make(&[("a.txt", "a\n")]);
@@ -907,16 +1010,23 @@ async fn host_apply_refuses_links_that_lead_out() {
     let mut new = BTreeMap::new();
     new.insert("d1/d2/s".to_owned(), link("../.."));
     new.insert("up".to_owned(), link("d1/d2/s/.."));
-    let (text, _) = produce(&old, &new, None, None).unwrap();
+    // A verified diff names the revisions it goes between (section 5.6, format rule 2).
+    let (text, _) = produce(&old, &new, Some("rev_a"), Some("rev_b")).unwrap();
     let verified = reins_tools::VerifiedDiff::parse(&text).unwrap();
     let before = snapshot(&host);
     let error = verified.apply_to(&host).unwrap_err();
     assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(
+        error.data_member("reason").unwrap(),
+        "bad_path",
+        "{error:?}"
+    );
+    assert_eq!(error.data_member("file").unwrap(), "up", "{error:?}");
     assert_eq!(snapshot(&host), before);
     // The same links without the way out apply.
     new.remove("up");
     new.insert("up".to_owned(), link("d1/d2/s/a.txt"));
-    let (text, _) = produce(&old, &new, None, None).unwrap();
+    let (text, _) = produce(&old, &new, Some("rev_a"), Some("rev_c")).unwrap();
     let verified = reins_tools::VerifiedDiff::parse(&text).unwrap();
     verified.apply_to(&host).unwrap();
     assert_eq!(fs::read(host.join("up")).unwrap(), b"a\n");

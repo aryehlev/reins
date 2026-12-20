@@ -1,0 +1,20 @@
+{
+  "description": "The diff creates the file d, but d is a directory.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_86eb5db4787f931a73b4e2771e6b4f71cf6b1565f5e11e1c9f9208080a8336fa\",\"revision\":\"rev_bafdccc8ee104da6f85d4a151aa28d4ee1bfc1cee2bfd03c8ea230f196f4d64f\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"d\",\"result\":\"sha256:8b911a8716b94442f9ca3dff20584048536e4c2f47b8b5bb9096cbd43c3432d5\",\"result_mode\":\"100644\"}\n\ndiff --git a/d b/d\nnew file mode 100644\n--- /dev/null\n+++ b/d\n@@ -0,0 +1,1 @@\n+file\n",
+  "before": {
+    "d/x.txt": {
+      "kind": "file",
+      "content": "x\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "d"
+      }
+    }
+  }
+}

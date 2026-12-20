@@ -44,6 +44,12 @@ pub struct WorkerProvides {
     /// Model providers, invoked as `model:<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<NamedItem>>,
+    /// Policies, invoked as `policy:<name>` (revision 1.4). A `hello` result or an announcement
+    /// lists them only together with the worker capability `policies`
+    /// ([`WorkerCapability::Policies`](crate::capability::WorkerCapability::Policies)); the schema
+    /// checks that, this type does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<NamedItem>>,
 }
 
 /// Handshake, the first message the runtime sends to a worker.

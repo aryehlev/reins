@@ -920,11 +920,14 @@ class Leaser:
     handler code as on a pipe."""
 
     def __init__(self, endpoint: Endpoint, handlers: _peer.Handlers, *, worker: str, announcement: dict[str, Any],
-                 log: Callable[[str], None], leases: int = 16, reconnect_log: float = 60.0):
+                 log: Callable[[str], None], leases: int = 16, reconnect_log: float = 60.0,
+                 with_policies: dict[str, Any] | None = None):
         self.endpoint = endpoint
         self.worker = worker
         self.path = "/v1/workers/" + segment(worker)
         self.announcement = announcement
+        #: The second announcement, with ``provides.policies``, of a worker that serves policies (revision 1.4).
+        self.with_policies = with_policies if handlers.policies else None
         self._log = log
         self._slots = asyncio.Semaphore(leases)
         self._held: dict[str, _Held] = {}  # by lease ID
@@ -938,16 +941,27 @@ class Leaser:
         self._reconnect_log = reconnect_log
 
     async def announce(self) -> dict[str, Any]:
+        """Announce the worker. A worker that serves policies announces a second time, with its policies, when
+        the response lists the worker capability ``policies`` (section 11.6, revision 1.4); until then, and when
+        the runtime does not list it, a policy query is answered ``unsupported_capability``."""
+        self.served.handlers.policies_listed = False
+        result = await self._announce_once(self.announcement)
+        if self.with_policies is not None and Capability.POLICIES in (result.get("capabilities") or []):
+            result = await self._announce_once(self.with_policies)
+            self.served.handlers.policies_listed = True
+        self.hello = result
+        if self.on_announce is not None:
+            self.on_announce(result)
+        return result
+
+    async def _announce_once(self, body: dict[str, Any]) -> dict[str, Any]:
         what = f"POST {self.path}/hello"
-        answer = await self.endpoint.send("POST", self.path + "/hello", body=self.announcement)
+        answer = await self.endpoint.send("POST", self.path + "/hello", body=body)
         if answer.status != 200:
             raise TransportError(f"{what}: HTTP {answer.status} is not an answer of announce")
         result = self.endpoint.result(what, answer, ("host.schema.json", "HostHelloResult"), False)
         if result.get("protocol") != 1:
             raise Error(Code.UNSUPPORTED_VERSION, f"the runtime chose protocol version {result.get('protocol')} for the remote worker")
-        self.hello = result
-        if self.on_announce is not None:
-            self.on_announce(result)
         return result
 
     def start(self) -> None:
@@ -1164,16 +1178,20 @@ class Leaser:
         return returned
 
 
-def announcement(handlers: _peer.Handlers, *, name: str, version: str, capabilities: list[str]) -> dict[str, Any]:
+def announcement(handlers: _peer.Handlers, *, name: str, version: str, capabilities: list[str],
+                 policies: bool = False) -> dict[str, Any]:
     """The body of announce: ``capabilities`` and the worker capability ``durable_leases`` (protocol section
     11.6, revision 1.4), which the :class:`Leaser` always honours: it keeps a lease's work through a transport
     failure and sends the step again until the lease would have expired, so a runtime that restarts restores
-    the lease and takes the reply."""
+    the lease and takes the reply. A worker that serves policies also lists the worker capability ``policies``;
+    its policies are under ``provides.policies`` only with ``policies`` (the second announcement)."""
     provides = handlers.provides()
-    provides.pop("policies", None)
-    listed = list(capabilities)
-    if Capability.DURABLE_LEASES not in listed:
-        listed.append(Capability.DURABLE_LEASES)
+    if not policies:
+        provides.pop("policies", None)
+    listed = [capability for capability in capabilities if capability not in (Capability.DURABLE_LEASES, Capability.POLICIES)]
+    listed.append(Capability.DURABLE_LEASES)
+    if handlers.policies:
+        listed.append(Capability.POLICIES)
     return {
         "protocol": {"min": 1, "max": 1},
         "worker": {"name": name, "version": version},

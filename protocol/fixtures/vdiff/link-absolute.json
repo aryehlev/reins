@@ -1,0 +1,20 @@
+{
+  "description": "A created link with an absolute target.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_d52e23ff1be8fd3a2147ebc28fe67047480e074cc6150ef35af7ae4cfd660722\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"abs\",\"result\":\"sha256:7b7e873d82462e4ede4cfa5ce873291b077ec45277cf9bd3d2750179c8397475\",\"result_mode\":\"120000\"}\n\ndiff --git a/abs b/abs\nnew file mode 120000\n--- /dev/null\n+++ b/abs\n@@ -0,0 +1,1 @@\n+/etc/hostname\n\\ No newline at end of file\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "abs"
+      }
+    }
+  }
+}

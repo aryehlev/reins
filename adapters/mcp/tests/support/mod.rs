@@ -165,18 +165,11 @@ pub async fn store_with_run() -> Arc<MemoryStore> {
 
 /// A call of `tool` with `args`, as the engine makes it.
 pub fn call(tool: &McpTool, args: Value, deadline_ms: u64) -> ToolCall {
-    ToolCall {
-        call: Id::new("call_1").unwrap(),
-        effect: Id::new("effect_1").unwrap(),
-        run: run(),
-        tool: tool.spec().name,
-        args: args.as_object().unwrap().clone(),
-        deadline_ms,
-        handle: None,
-        workspace: None,
-        base_hashes: None,
-        forks: None,
-    }
+    let mut call = ToolCall::for_test(tool.spec().name, args.as_object().unwrap().clone());
+    call.effect = Id::new("effect_1").unwrap();
+    call.run = run();
+    call.deadline_ms = deadline_ms;
+    call
 }
 
 /// Invoke `tool` with `args` and a deadline of 30 seconds.

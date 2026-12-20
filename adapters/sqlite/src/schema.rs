@@ -4,8 +4,12 @@
 //! for the columns). The table `meta` holds the schema version under the key `schema_version`,
 //! and the database header's `application_id` marks the file as a Reins store. Opening a file:
 //!
-//! 1. switches it to WAL mode (a persistent property of the file);
-//! 2. in one `BEGIN IMMEDIATE` transaction, so that processes opening one file at the same time
+//! 1. for a new (empty) file, sets `PRAGMA auto_vacuum = INCREMENTAL`, so that
+//!    [`Store::reclaim`](reins_core::store::Store::reclaim) can give freed pages back. SQLite takes
+//!    the setting only before the database's first page is written, and switching to WAL mode
+//!    writes it, so this comes first. It is a header setting, not a migration;
+//! 2. switches it to WAL mode (a persistent property of the file);
+//! 3. in one `BEGIN IMMEDIATE` transaction, so that processes opening one file at the same time
 //!    take turns: checks that the file is empty or a Reins store, refuses a schema newer than
 //!    this crate knows, and applies the migrations from the stored version up to
 //!    [`SCHEMA_VERSION`].
@@ -66,6 +70,13 @@ const MIGRATIONS: &[&str] = &[
         content BLOB NOT NULL,
         PRIMARY KEY (run, ref)
     );",
+    // Version 2 (revision 1.4, retention). When a final run ended: its record's `ended_ms`, so
+    // that `final_runs` answers from an index. Runs that had already ended get the time of the
+    // migration, so they become eligible for retention one period after the upgrade, never at
+    // once.
+    "ALTER TABLE runs ADD COLUMN ended_ms INTEGER;
+    UPDATE runs SET ended_ms = CAST(strftime('%s', 'now') AS INTEGER) * 1000 WHERE final = 1;
+    CREATE INDEX runs_ended ON runs (ended_ms, run) WHERE final = 1;",
 ];
 
 /// The tables of the current schema, besides `meta`.
@@ -143,6 +154,16 @@ pub(crate) fn prepare(
 /// One attempt of [`prepare`]. A failed attempt changes nothing: the transaction rolls back.
 fn prepare_once(connection: &mut Connection, path: &Path) -> Result<(), ErrorObject> {
     let sqlite = |error: rusqlite::Error| sqlite_open_error(path, &error);
+    // A new file: incremental auto-vacuum, set before WAL mode writes the first page. On a file
+    // that has pages the setting would only take effect at a `VACUUM`, so it is not issued.
+    let pages: i64 = connection
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .map_err(sqlite)?;
+    if pages == 0 {
+        connection
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(sqlite)?;
+    }
     // Reading the mode needs no lock beyond a read; only a file that is not in WAL mode yet is
     // switched, which needs the exclusive lock.
     let mut mode: String = connection

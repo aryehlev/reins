@@ -1,0 +1,1 @@
+The announcement lists policies but not the worker capability policies, which permits them (revision 1.4).

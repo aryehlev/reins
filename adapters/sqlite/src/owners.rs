@@ -1,0 +1,357 @@
+//! Owner locks: proving that the process holding a lease has ended, so that its runs are taken
+//! over at once instead of when the lease expires (revision 1.4, specification section 10.3).
+//!
+//! Every lease names an owner, the engine that holds it. Before a store writes the first lease of
+//! an owner, it creates `<owner>.lock` in the directory `<canonical database path>.owners/` and
+//! takes an exclusive lock on it ([`std::fs::File::try_lock`]: `flock` on Unix, `LockFileEx` on
+//! Windows). It keeps the file open, and so locked, for as long as the store exists. The
+//! operating system releases the lock when the last descriptor of that open file closes: when the
+//! process ends, however it ends, or when the store is dropped, after which it writes nothing.
+//! Another store that finds a lease of that owner tries the same lock. If it can take it, the
+//! owner has ended ([`Liveness::Ended`]), and the lease counts as expired.
+//!
+//! Locks belong to the open file, not to the process, so two stores in one process never take
+//! each other's leases. The files are opened close-on-exec (the standard library's default), so
+//! child processes never inherit them.
+//!
+//! Only owners whose name is 1 to 64 characters of `a-z`, `0-9`, `_` and `-` get a file; every
+//! other owner is never taken over (its lease is honoured until it expires). Upper-case letters
+//! are excluded because Windows and macOS fold the case of file names, so two owners could share
+//! one file. The engine's owners (`engine_<16 hex digits>`) qualify.
+//!
+//! When the directory cannot be created, or a file cannot be opened, the store keeps working
+//! without the lock: such an owner's leases are honoured until they expire, as before
+//! revision 1.4.
+//!
+//! A file stays while its owner holds a lease of an active run, so that every process can prove
+//! the owner ended. A store removes its own files when it closes, unless they still hold such a
+//! lease, and opening a store removes the files of ended owners that hold none
+//! ([`Owners::sweep`]).
+
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use reins_core::store::StoreError;
+
+/// The most owners one store keeps lock files for. An engine has one owner, so this bounds the
+/// engines that share one store handle; an owner beyond it gets no file, and its leases are
+/// honoured until they expire.
+pub(crate) const MAX_HELD_OWNERS: usize = 1024;
+
+/// The most files one [`Owners::sweep`] looks at.
+pub(crate) const MAX_SWEPT_FILES: usize = 4096;
+
+/// How often [`Owners::register`] tries to lock a file that another descriptor holds: a store
+/// that checks or sweeps the file holds it for a moment.
+const LOCK_ATTEMPTS: u32 = 20;
+
+/// The longest pause between two attempts.
+const MAX_PAUSE: Duration = Duration::from_millis(20);
+
+/// What the owner lock of a lease says about its owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// Its lock is held: the owner may still commit.
+    Alive,
+    /// Its lock file exists and is free: the owner can commit nothing any more.
+    Ended,
+    /// No lock file, a name that never gets one, or an error: nothing is proven.
+    Unknown,
+}
+
+/// The owner locks of one store.
+pub(crate) struct Owners {
+    /// `<canonical database path>.owners`, or `None` (an owner then never gets a file).
+    dir: Option<PathBuf>,
+    /// The locked files of the owners this store registered.
+    held: Mutex<HashMap<String, File>>,
+}
+
+/// Whether `owner` gets a lock file: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`.
+pub(crate) fn valid_name(owner: &str) -> bool {
+    (1..=64).contains(&owner.len())
+        && owner.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
+/// The owners directory of the database file `database`, which exists.
+pub(crate) fn directory_for(database: &Path) -> Option<PathBuf> {
+    let canonical = std::fs::canonicalize(database).ok()?;
+    let mut name = canonical.file_name()?.to_os_string();
+    name.push(".owners");
+    Some(canonical.with_file_name(name))
+}
+
+fn create_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    match builder.create(dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn open_for_lock(path: &Path, create: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    if create {
+        options.create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+    }
+    options.open(path)
+}
+
+/// Whether the open file `file` is still the file at `path` (a sweep may have removed it
+/// between the open and the lock).
+#[cfg(unix)]
+fn still_linked(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::metadata(path)) {
+        (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn still_linked(_file: &File, path: &Path) -> bool {
+    path.is_file()
+}
+
+impl Owners {
+    /// The owner locks of the database file `database` (which exists). The directory is created
+    /// at the first [`register`](Self::register).
+    pub(crate) fn new(database: &Path) -> Owners {
+        Owners {
+            dir: directory_for(database),
+            held: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The directory, when owners get lock files.
+    pub(crate) fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    fn held(&self) -> MutexGuard<'_, HashMap<String, File>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn file(&self, owner: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        valid_name(owner).then(|| dir.join(format!("{owner}.lock")))
+    }
+
+    /// Lock the file of `owner` for the life of this store, before its first lease is written.
+    /// Without a directory, for a name that gets no file, or when the file cannot be created,
+    /// nothing is locked and the owner's leases are honoured until they expire. Refused with
+    /// [`StoreError::Rejected`] when another store (in this or another process) holds the lock:
+    /// two live engines must never share an owner.
+    pub(crate) fn register(&self, owner: &str) -> Result<(), StoreError> {
+        let Some(path) = self.file(owner) else {
+            return Ok(());
+        };
+        let mut held = self.held();
+        if held.contains_key(owner) || held.len() >= MAX_HELD_OWNERS {
+            return Ok(());
+        }
+        let Some(dir) = self.dir.as_deref() else {
+            return Ok(());
+        };
+        if create_dir(dir).is_err() {
+            return Ok(());
+        }
+        let mut pause = Duration::from_millis(1);
+        for _ in 0..LOCK_ATTEMPTS {
+            let Ok(file) = open_for_lock(&path, true) else {
+                return Ok(());
+            };
+            match file.try_lock() {
+                Ok(()) if still_linked(&file, &path) => {
+                    held.insert(owner.to_owned(), file);
+                    return Ok(());
+                }
+                // Removed by a sweep between the open and the lock: open it again.
+                Ok(()) => continue,
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(MAX_PAUSE);
+                }
+                Err(TryLockError::Error(_)) => return Ok(()),
+            }
+        }
+        if open_for_lock(&path, false)
+            .map(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+            .unwrap_or(false)
+        {
+            return Err(StoreError::Rejected(format!(
+                "the lease owner {owner} is in use by another store; every engine needs an owner \
+                 of its own"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the owner of a lease is alive, has ended, or cannot be told. Never creates or
+    /// removes a file.
+    pub(crate) fn ended(&self, owner: &str) -> Liveness {
+        let Some(path) = self.file(owner) else {
+            return Liveness::Unknown;
+        };
+        if self.held().contains_key(owner) {
+            return Liveness::Alive;
+        }
+        let Ok(file) = open_for_lock(&path, false) else {
+            return Liveness::Unknown;
+        };
+        match file.try_lock() {
+            // Dropping the file unlocks it.
+            Ok(()) => Liveness::Ended,
+            Err(TryLockError::WouldBlock) => Liveness::Alive,
+            Err(TryLockError::Error(_)) => Liveness::Unknown,
+        }
+    }
+
+    /// Whether a store (of this or another process) holds the lock of any owner: a runtime is
+    /// using the file. The files of this store count.
+    pub(crate) fn any_alive(&self) -> bool {
+        if !self.held().is_empty() {
+            return true;
+        }
+        self.lock_files()
+            .into_iter()
+            .any(|(owner, _)| self.ended(&owner) == Liveness::Alive)
+    }
+
+    /// The lock files of the directory with their owners, at most [`MAX_SWEPT_FILES`].
+    fn lock_files(&self) -> Vec<(String, PathBuf)> {
+        let Some(dir) = self.dir.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let owner = name.strip_suffix(".lock")?;
+                valid_name(owner).then(|| (owner.to_owned(), entry.path()))
+            })
+            .take(MAX_SWEPT_FILES)
+            .collect()
+    }
+
+    /// Remove the files of ended owners for which `leases` says they hold no lease of an active
+    /// run. The lock is held while the file is removed, so no store proves the owner alive or
+    /// ended on a file that is going away.
+    pub(crate) fn sweep(&self, leases: impl Fn(&str) -> bool) {
+        for (owner, path) in self.lock_files() {
+            if self.held().contains_key(&owner) {
+                continue;
+            }
+            let Ok(file) = open_for_lock(&path, false) else {
+                continue;
+            };
+            if file.try_lock().is_ok() && !leases(&owner) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Give up every lock of this store (it is closing). The files of owners that hold no lease
+    /// of an active run (`leases`) are removed first; the others stay, unlocked, so that other
+    /// processes can prove the owner ended and take its leases over.
+    pub(crate) fn close(&self, leases: impl Fn(&str) -> bool) {
+        let held: Vec<(String, File)> = self.held().drain().collect();
+        for (owner, file) in held {
+            if !leases(&owner) {
+                if let Some(path) = self.file(&owner) {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            drop(file);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_lower_case_names_of_at_most_64_characters_get_a_file() {
+        for name in ["engine_0123456789abcdef", "a", "x-y_z", &"a".repeat(64)] {
+            assert!(valid_name(name), "{name}");
+        }
+        for name in [
+            "",
+            &"a".repeat(65),
+            "../x",
+            "a/b",
+            "a b",
+            "Engine_A",
+            "x.lock",
+            "é",
+            "a\0b",
+            r"a\b",
+        ] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_registered_owner_is_alive_and_a_closed_one_ended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = dir.path().join("runs.db");
+        std::fs::write(&database, b"").unwrap();
+        let one = Owners::new(&database);
+        let two = Owners::new(&database);
+        assert_eq!(
+            one.dir().unwrap().file_name().unwrap(),
+            "runs.db.owners",
+            "the directory is named after the file"
+        );
+        assert_eq!(two.ended("engine_a"), Liveness::Unknown, "no file yet");
+        one.register("engine_a").unwrap();
+        assert_eq!(one.ended("engine_a"), Liveness::Alive, "its own owner");
+        assert_eq!(two.ended("engine_a"), Liveness::Alive, "another store's");
+        assert!(matches!(
+            two.register("engine_a"),
+            Err(StoreError::Rejected(_))
+        ));
+        // Closed while it still holds a lease: the file stays, unlocked.
+        one.close(|_| true);
+        assert_eq!(two.ended("engine_a"), Liveness::Ended);
+        assert_eq!(
+            two.ended("engine_a"),
+            Liveness::Ended,
+            "checking changes nothing"
+        );
+        // A sweep keeps it while the lease is there, and removes it once it is not.
+        two.sweep(|_| true);
+        assert_eq!(two.ended("engine_a"), Liveness::Ended);
+        two.sweep(|_| false);
+        assert_eq!(two.ended("engine_a"), Liveness::Unknown);
+        // Closed without a lease: the file goes.
+        two.register("engine_b").unwrap();
+        assert!(two.dir().unwrap().join("engine_b.lock").exists());
+        two.close(|_| false);
+        assert!(!two.dir().unwrap().join("engine_b.lock").exists());
+    }
+}

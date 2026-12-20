@@ -362,7 +362,9 @@ connection carries the selected version. With only version 1 in existence all of
 | `budget` | optional | Member `budget` of the decide request. |
 | `deadline` | optional | Member `deadline_ms` of the decide request. Added in revision 1.4. |
 | `remote_workers` | host | Worker entries of kind `remote` in the run configuration of `start` (sections 9 and 11.6). Added in revision 1.3. |
+| `worker_policies` | host | A policy of kind `worker` in the run configuration of `start`, and `provides.policies` in a worker entry with `handshake: false` (sections 7.8 and 9). Added in revision 1.4. |
 | `durable_leases` | worker | A lease of a call of a tool that is not idempotent survives a restart of the runtime (section 11.6). Added in revision 1.4. |
+| `policies` | worker | Member `policies` of the worker's `provides`, and policy queries (`invoke` with `capability` `policy:<name>`) to that worker (sections 7.2 and 7.8). Added in revision 1.4. |
 
 The capability set that governs a run is the one negotiated with whoever serves the run's controller: the
 worker's connection, or the host's connection for a host-provided controller. A controller built into the
@@ -377,7 +379,8 @@ and `data.capability` its name.
 
 A capability of kind *worker* (revision 1.4) is negotiated only between the runtime and a worker, by the same
 rule: in the worker's `hello` (section 7.2), or in the announcement of a remote worker and its response
-(section 11.6). It only permits something the worker sends. The runtime never offers it to a host, it is not
+(section 11.6). It governs what the runtime and that worker exchange about the worker itself: what the worker
+says it serves, and the requests the runtime may then send it. The runtime never offers it to a host, it is not
 part of the set that governs a run, and a peer that does not know it ignores it like any unknown name.
 
 Rules for the runtime:
@@ -466,14 +469,14 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `unsupported_op` | `op` | The unknown `op`. Over HTTP, the method and path that match no operation (section 11.3). |
 | `unsupported_action` | `type` | The action type. |
 | `unsupported_capability` | `capability` | The protocol capability or adapter capability name. |
-| `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). |
-| `conflict` | `reason`, `run`, `status` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. |
+| `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller`, `revision`, `workspace` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). `revision` is a revision a tool cannot reach, for example one of another run whose workspace had another `root`, and `workspace` a workspace the run does not have or has discarded (section 10.10; revision 1.4). |
+| `conflict` | `reason`, `run`, `status`, `retry_after_ms` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. `retry_after_ms`, for `run_owned`: milliseconds until the owning process's lease expires as this runtime sees it; absent when unknown (section 10.3; revision 1.4). |
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
 | `denied` | `source`, `request`, `rule`, `reason`, `path` | `policy`, `host`, `grants`, `previous` or `settings`; the request ID for `host`; the rule index for `policy`; for `settings`, `reason` is one of `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed`, `remote_worker_not_allowed`, and `path` points into the params of `start` (section 8.3; revision 1.4). |
 | `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
-| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime). |
+| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
 | `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
@@ -718,6 +721,9 @@ A diff reference describes a unified diff that turns one workspace revision into
 | `digest` | Digest | no | SHA-256 digest written as `sha256:` followed by 64 lowercase hexadecimal digits. |
 | `files` | array of FileChange | no | The files the diff touches. It is omitted when the list is longer than the runtime's limit; the diff artifact always lists the files (revision 1.4). |
 
+A diff artifact that starts with a `reins-diff: ` line is a *verified diff*: section 5.6 defines its format and
+how a host applies it (revision 1.4).
+
 Where an event has a member for a payload (`args`, `value`) it also has a sibling `args_ref` or `value_ref`.
 The runtime MUST NOT inline a payload whose serialized form exceeds 65 536 bytes in an event; it stores the JSON
 as an artifact of kind `json` and sets the `_ref` member instead. It MAY do the same for smaller payloads. At
@@ -778,6 +784,169 @@ Section 10.10 defines workspaces, revisions and grants.
     "fs.read",
     "exec"
   ]
+}
+```
+
+### 5.6 Verified diffs
+
+A diff artifact (section 5.4) whose first line starts with `reins-diff: ` is a *verified diff* (revision 1.4).
+It is a git-style unified diff preceded by verification lines, which state for every path the diff changes the
+digest and mode of the path before and after. A host can therefore apply it to a copy of the workspace's origin
+and know that it got exactly the content the run produced, or that it got nothing. A runtime that writes this
+header MUST produce exactly the format below. A host MAY apply such a diff with the algorithm below. An applier
+MUST NOT apply a diff partially: it writes nothing unless every check passes. Two implementations of the
+algorithm play every fixture under [`fixtures/vdiff/`](fixtures/vdiff): the producer and applier of the Rust
+crate `reins-tools` (`VerifiedDiff`), and an applier over a tree held in memory in `tools/validate.py`
+(`vdiff_apply`).
+
+**Format.**
+
+1. The text is UTF-8, and every line, the last one included, ends with a line feed (U+000A). The empty text
+   (no bytes at all) is the verified diff of no change; applying it changes nothing.
+2. Line 1 is `reins-diff: ` followed by a JSON object with exactly the members `version` (the number `1`),
+   `base_revision` and `revision` (RevisionId): the revision the diff applies to and the revision it produces.
+3. Then one line per changed path: `reins-file: ` followed by a JSON object with exactly these members:
+   * `path`: the path, relative to the workspace root, with `/` between segments;
+   * `base` and `result`: the Digest of the path's content before and after, or `null` when the path is absent;
+   * `base_mode` and `result_mode`: `"100644"` (a regular file), `"100755"` (a regular file whose owner may
+     execute it), `"120000"` (a symbolic link) or `null` when the path is absent.
+
+   A digest and its mode are `null` together. `base` `null` means the diff creates the path, `result` `null`
+   means it deletes it; the two sides are never both `null` and never equal. The content of a symbolic link is
+   its target, so its digest is the SHA-256 of the target bytes. There is at least one line, and the lines are
+   in strictly increasing order of the UTF-8 bytes of `path`, so no path appears twice. The producer writes
+   both JSON objects without white space and with their members sorted by name, as in the example below; an
+   applier accepts any member order and any white space JSON allows, but no repeated member.
+4. Then one empty line, then one *section* per changed path, in the same order. A path that changes between a
+   file and a symbolic link has two sections, the deletion of the old one and then the creation of the new
+   one, and one `reins-file` line. A section is:
+   1. `diff --git a/P b/P`, where P is the path exactly as in `path`, neither quoted nor escaped;
+   2. the mode lines: `new file mode M` for a creation, `deleted file mode M` for a deletion, or `old mode M1`
+      followed by `new mode M2` when the mode changes, with the modes of the `reins-file` line; nothing when
+      the mode stays;
+   3. a content part, present exactly when the content before (empty for a creation) differs from the content
+      after (empty for a deletion), in one of two forms:
+      * a *text patch*: `--- a/P` (`--- /dev/null` for a creation), `+++ b/P` (`+++ /dev/null` for a deletion),
+        then one or more hunks. A hunk starts with the line `@@ -a,b +c,d @@`, all four numbers decimal without
+        leading zeros, followed by the hunk's lines in order: `b` lines of the old content (those that start
+        with a space, kept, and those that start with `-`, removed) and `d` lines of the new content (those
+        that start with a space and those that start with `+`, added), each with its first character removed.
+        The line `\ No newline at end of file` follows the last line of a side whose content does not end with
+        a line feed. Old lines are counted from 1; `a` is the first old line the hunk covers, or, when `b` is 0,
+        the line after which it inserts (0 for the start). The producer writes three lines of context;
+      * a *binary patch*: `index H1..H2`, followed by a space and the mode when the path exists on both sides
+        with the same mode; `GIT binary patch`; `literal n`, the lines of the content after and an empty line;
+        `literal m`, the lines of the content before and an empty line. H1 and H2 are 40 lowercase hexadecimal
+        digits; the producer writes the git blob identifiers of the two contents, and 40 zeros for an absent
+        side. Appliers do not check them.
+5. **Binary literals.** `n` is the size of the content in bytes, at most 1 073 741 824 (1 GiB). The lines that
+   follow hold a zlib stream ([RFC 1950](https://www.rfc-editor.org/rfc/rfc1950), without a preset dictionary)
+   made of **stored blocks only** (block type 00 of [RFC 1951](https://www.rfc-editor.org/rfc/rfc1951)), in
+   git's base85. Each line starts with a length character, `A` to `Z` for 1 to 26 bytes and `a` to `z` for 27
+   to 52 bytes, followed by one group of five characters for every four bytes, rounded up. A group is a
+   big-endian 32-bit number written in base 85, most significant digit first, with the digits
+   ``0-9 A-Z a-z ! # $ % & ( ) * + - ; < = > ? @ ^ _ ` { | } ~`` (in this order, 85 in all); the bytes past the
+   line's length are dropped. The stream decodes to exactly `n` bytes, and its Adler-32 checksum matches. The
+   producer writes 52 bytes per line and blocks of at most 65 535 bytes, with the zlib header bytes 0x78 0x01.
+6. **Text or binary.** The producer writes a content part as a binary patch when the content on either side
+   contains a NUL byte or is not valid UTF-8, and as a text patch otherwise; a symbolic link's target is a text
+   of one line without a final line feed. An applier accepts either form for any content.
+
+Every refusal of the algorithm below, apart from `stale_revision` in step 5, is `validation_failed` with
+`data.stage` `input`, `data.reason` `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, and
+`data.file` the path concerned when the step names one (section 4.3). The steps run in order and the first one
+that fails decides the error.
+
+**Apply algorithm.** An applier applies a verified diff to a directory, the *root*. The root itself may be a
+symbolic link; it is resolved once.
+
+1. **Header.** The text follows format rules 1 to 3: it ends with a line feed; line 1 is a `reins-diff` line
+   with exactly its members, `version` 1 and two RevisionIds; each `reins-file` line has exactly its members,
+   digests and modes that are null together, sides that are not both null and not equal, and paths in strictly
+   increasing order; there is at least one `reins-file` line; and they are followed by an empty line.
+   Otherwise: `bad_format`.
+2. **Paths.** The first path, in order, that breaks one of these rules gives `bad_path` with `data.file`. A
+   path must not:
+   * be empty;
+   * start with `/`, or with an ASCII letter followed by `:`;
+   * contain a control character (Unicode general category Cc), U+2028, U+2029 or a backslash;
+   * end with a character of the Unicode property White_Space;
+   * have an empty, `.` or `..` segment;
+   * have a segment equal to `.git`, compared ASCII-case-insensitively.
+3. **Body.** The sections follow format rules 4 and 5: exactly the lines described, in order; mode lines that
+   name the modes of the `reins-file` line; a content part exactly where one is required; hunk headers whose
+   counts match their lines, a hunk with `b` greater than 0 that starts at a line greater than 0, and at most
+   one `\ No newline at end of file` marker per side, after the side's last line; binary literals that decode
+   to their size; and no line after the last section. Otherwise: `bad_format`.
+4. **Current state.** The applier reads the state of each path without following symbolic links: absent, a
+   regular file (mode `100755` when its owner-execute bit is set, otherwise `100644`, and its content), or a
+   symbolic link (mode `120000`, and its target bytes). A proper prefix of the path that is a file or a
+   symbolic link, or a directory at the path, gives `bad_path` with `data.file`. Any other kind of file at the
+   path (a pipe, a socket, a device) gives `not_regular` with `data.file`.
+5. **Base check.** Each path's state, its digest and mode or its absence, must equal `base` and `base_mode`.
+   If any path differs the diff is refused with `stale_revision`, `data.paths` listing every path that
+   differs in the order of the `reins-file` lines and `data.expected` set to `base_revision`.
+6. **Apply in memory.** For each section in order, the applier computes the content after from the content
+   before (empty when the path is absent):
+   * A text patch: the content is split into lines at line feeds only, a final line feed ending the last line
+     rather than starting an empty one (empty content has no lines). Hunks apply in order and do not overlap.
+     The old lines of a hunk (those that start with a space or `-`) MUST equal, byte for byte, the lines of
+     the content at exactly the hunk's position `a`: there is no fuzz and no search for another position. `c`
+     is not checked. A hunk with `b` greater than 0 that ends at the last line carries an old-side marker
+     exactly when the content does not end with a line feed; an old-side marker on any other hunk, and a
+     new-side marker on a hunk that does not reach the end of the content, are refused. The content after ends
+     with a line feed, when it is not empty, unless the hunk that reaches the end of the content carries a
+     new-side marker; when no hunk reaches the end, it keeps the old content's final line feed or its absence.
+   * A binary patch: the content after is the first literal. The second literal MUST equal the content before.
+   * A deletion MUST leave empty content.
+
+   Any failure: `bad_format`.
+7. **Result check.** Each path's new state must equal `result` and `result_mode`. The first path that differs
+   gives `digest_mismatch` with `data.file`.
+8. **Confinement.** The *after-tree* is the current tree with the new states. For each path the diff creates or
+   changes, in order: no proper prefix of the path may be a file or a symbolic link of the after-tree, and a
+   symbolic link it writes must have a target that is valid UTF-8, is not empty, does not start with `/`, and,
+   resolved lexically from the link's directory (empty and `.` segments skipped, `..` removing one segment),
+   never goes above the root and has no segment equal to `.git` (ASCII-case-insensitively). Otherwise:
+   `bad_path` with `data.file`.
+9. **Write.** Only now does the applier write: it creates missing parent directories, writes each new file to
+   a temporary file in its directory with mode exactly 0644 or 0755 and flushes it, creates each new symbolic
+   link as a temporary link, renames each temporary into place, deletes the deleted paths last and syncs the
+   directories it touched. It MAY remove directories that deletions leave empty; the fixtures compare files
+   and symbolic links only.
+
+Each path is replaced atomically, the diff as a whole is not: a crash during step 9 can leave some paths written
+and others not. Applying the same diff again then fails in step 5, naming the paths already written, and writes
+nothing. A host that needs all or nothing applies the diff to a copy and swaps it in.
+
+**Fixtures.** Each file under [`fixtures/vdiff/`](fixtures/vdiff) is self-describing, so that every applier can
+play it: `description`; `diff`, the exact text; `before`, the tree the diff is applied to; `expect`, either
+`{"after": tree}`, the complete tree afterwards, or `{"error": {"code", "data"}}`, the code and the members of
+`data` that must be present with these values; and `produced: true` when the text is exactly what the producer
+writes for `before` and the expected tree. A tree maps a path to `{"kind": "file" | "exec", "content"}` (or
+`"content_base64"` for content that is not UTF-8) or to `{"kind": "link", "target"}`. A fixture that expects an
+error also expects the directory to be unchanged. `MANIFEST.json` lists each with its outcome (member `vdiff`).
+
+<!-- fixture: fixtures/vdiff/modify-text.json -->
+```json
+{
+  "description": "One line of a text file changes; one hunk with three lines of context.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_8cc7c468f14f1e1c7fe93e5eed7c3c8248d7132933bb1fa527c9064bd1dba786\",\"revision\":\"rev_0cc601e85c3ea05e95134c039e3ec3e23980fe7fbc57118a031abeb222f693b6\",\"version\":1}\nreins-file: {\"base\":\"sha256:7649802ce0c503a5cec07c36fb5dbf0cf1745587581b6f9b325c5cc9ce964abf\",\"base_mode\":\"100644\",\"path\":\"calc.py\",\"result\":\"sha256:af626eb7a9c3d865bc4d7d84f96982d7349f4931c403286d23603d85e6552442\",\"result_mode\":\"100644\"}\n\ndiff --git a/calc.py b/calc.py\n--- a/calc.py\n+++ b/calc.py\n@@ -1,5 +1,5 @@\n def add(a, b):\n-    return a - b\n+    return a + b\n \n \n def sub(a, b):\n",
+  "produced": true,
+  "before": {
+    "calc.py": {
+      "kind": "file",
+      "content": "def add(a, b):\n    return a - b\n\n\ndef sub(a, b):\n    return a - b\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "calc.py": {
+        "kind": "file",
+        "content": "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n"
+      }
+    }
+  }
 }
 ```
 
@@ -1490,6 +1659,7 @@ Reply:
 | `controllers` | `{name, description?}` | `decide` with `controller` set to the name when the worker provides more than one |
 | `tools` | tool specifications (section 5.2) | `invoke` with `capability` `tool:<name>` |
 | `models` | `{name, description?}` | `invoke` with `capability` `model:<name>`; the name is what `config.models.<role>.provider` refers to |
+| `policies` | `{name, description?}` | `invoke` with `capability` `policy:<name>` (section 7.8); only with the worker capability `policies` (revision 1.4) |
 
 <!-- fixture: fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json -->
 ```json
@@ -1880,8 +2050,13 @@ The reply's `value` is a `PolicyDecision`:
 | `reason` | string | no | Why, for people. Reported in `policy.decided`. |
 | `deadline_ms` | integer ≥ 1 | no | With `defer`: milliseconds after which the approval request expires. |
 
-If the reply is an error, is invalid or does not arrive within its deadline, the decision is `deny`. A policy
-decides; it cannot widen the grants of the run.
+A worker can serve the policy instead (`config.policy` is `{"kind":"worker","worker":…,"name":…}`, host
+capability `worker_policies`, worker capability `policies`): the runtime sends it the same `invoke`, on the
+worker's connection or, for a remote worker, as a lease (section 11.6). A policy query has no effect, so a
+query that was interrupted is simply asked again. Revision 1.4.
+
+If the reply is an error, is invalid or does not arrive within its deadline, or the worker is gone, the
+decision is `deny`. A policy decides; it cannot widen the grants of the run.
 
 The `deadline_ms` of a policy query is the time the runtime waits for the decision; it can be shorter than
 `config.deadlines.decide_ms` when the run's `max_elapsed_ms` leaves less. When the runtime stops waiting (the
@@ -2098,6 +2273,9 @@ A task:
 `config` is the run configuration of section 9. The runtime validates it completely before creating the run,
 persists it with the run, and never changes it afterwards.
 
+Where runs are kept is a setting of the runtime process, not part of a run: a host that needs runs kept
+elsewhere uses a runtime with that store (revision 1.4).
+
 Result:
 
 <!-- members: schema/host.schema.json#/$defs/RunSnapshot -->
@@ -2109,7 +2287,7 @@ Result:
 
 Errors: `conflict` when `run` names an existing run (`data.reason` `run_exists`); `validation_failed` with
 `data.stage` `config` when the configuration refers to something that does not exist (an unknown controller,
-worker, tool or provider, a tool name provided twice) or when the workspace cannot be opened;
+worker, tool, provider or worker policy, a tool name provided twice) or when the workspace cannot be opened;
 `isolation_unavailable` when the workspace kind is not available; `denied` with `data.source` `settings` when
 the runtime's settings do not allow the configuration (a model endpoint, a credential variable, a copied
 environment variable, process workers or a remote worker; section 11.2); nothing is created. `data.reason`
@@ -2352,7 +2530,9 @@ nothing and returns that state.
 Result: a run snapshot. `resume` makes a stored run active in this runtime process and continues it
 (section 10.3). It is idempotent: for a run that is already active, or in a final state, it changes nothing
 and returns the current snapshot. It fails with `conflict` (`data.reason` `run_owned`) when another live
-process owns the run.
+process owns the run. That error carries `data.retry_after_ms` when the runtime knows when the owner's lease
+expires: a host may call `resume` again after that long (revision 1.4). A runtime that can prove the owner has
+ended takes the run over at once instead (section 10.3).
 
 ### 8.10 result
 
@@ -2691,6 +2871,9 @@ And one that uses every binding member:
 `start` takes a versioned configuration document. It is persisted with the run, so a run can be resumed by a
 process that was started differently. Schema: [`config.schema.json`](schema/config.schema.json).
 
+Where runs are kept is a setting of the runtime process, not part of a run: a host that needs runs kept
+elsewhere uses a runtime with that store. `RunConfig` therefore has no member that names a store.
+
 <!-- members: schema/config.schema.json#/$defs/RunConfig -->
 | Member | Type | Required | Meaning |
 |---|---|---|---|
@@ -2779,7 +2962,12 @@ runtime starts nothing and passes no environment, and what it provides comes fro
 It requires the host capability `remote_workers` (section 3.3), which is always in effect over HTTP. Revision
 1.3 added `kind`; an entry without it is a process worker, as before.
 
-**`policy`** is either a static policy evaluated by the runtime or a reference to a policy served by the host.
+An entry with `handshake: false` lists what the worker serves in `provides`. `provides.policies` there requires
+the host capability `worker_policies` instead of the worker capability `policies`, which such a worker cannot
+negotiate (revision 1.4).
+
+**`policy`** is either a static policy evaluated by the runtime, or a reference to a policy served by the host
+or by a worker.
 
 <!-- members: schema/config.schema.json#/$defs/StaticPolicy -->
 | Member | Type | Required | Meaning |
@@ -2796,8 +2984,21 @@ It requires the host capability `remote_workers` (section 3.3), which is always 
 | `decision` | PolicyDecisionKind | yes | Outcome of a policy evaluation. |
 | `deadline_ms` | integer ≥ 1 | no | With `defer`: milliseconds after which the approval request expires. |
 
-A host policy is `{"kind": "host", "name": <name>}`. Section 10.4 defines evaluation. When `policy` is absent
-the policy is `{"default": "deny"}`: no tool runs.
+A host policy is `{"kind": "host", "name": <name>}`. A worker policy (revision 1.4) names a policy that a
+configured worker serves; it requires the host capability `worker_policies` (section 3.3), which is in effect
+over HTTP:
+
+<!-- members: schema/config.schema.json#/$defs/WorkerPolicy -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `kind` | `"worker"` | yes | Served by a worker. |
+| `worker` | Name | yes | Key in `workers` of the worker that serves the policy. |
+| `name` | Name | yes | Name of the policy, as the worker lists it under `provides.policies`. |
+
+At `start` the worker must exist and provide the policy, after its `hello` or announcement; otherwise the start
+fails with `validation_failed`, `data.stage` `config` and `data.path` `/config/policy/worker` or
+`/config/policy/name`. Section 10.4 defines evaluation. When `policy` is absent the policy is
+`{"default": "deny"}`: no tool runs.
 
 **`verify`**: `{"require": [<evidence name>, …]}`. Section 10.9.
 
@@ -3060,7 +3261,15 @@ work on a stored run without recovering it. A runtime MAY recover the non-final 
 starts. Every recovery appends `run.resumed`.
 
 At most one runtime process may be active for a run. A runtime MUST NOT execute effects of a run that another
-live process owns; `resume` fails with `conflict` in that case.
+live process owns; `resume` fails with `conflict` in that case (`data.reason` `run_owned`, section 8.9). A lease
+ends when it expires or is released. A runtime MAY also treat the lease of a process as released when the
+operating system guarantees that the process has ended: for example, the process took an exclusive file lock
+before its first lease write, and that lock is now free. A lease whose owner's state cannot be determined is
+honoured until it expires (revision 1.4).
+
+**Retention** (revision 1.4). A runtime MAY reclaim the workspaces of a final run, and MAY remove a final run
+from its store, after retention periods that it documents. Reclaiming workspaces does not change the run's
+result, events or artifacts. A removed run is `not_found` for every operation, as if it had never existed.
 
 Obligations of the other parties:
 
@@ -3262,6 +3471,11 @@ A run may have a *default workspace*, given by `task.workspace`:
 * A workspace has an identifier and, at every moment, a *revision*: an opaque identifier of its content state.
   Within a run, **equal revision identifiers MUST denote identical content**, across all workspaces of the
   run. Whenever content changes, the revision changes.
+* Within one store, a runtime SHOULD give equal content equal revision identifiers in every run, so that hosts
+  and tools can compare revisions across runs; the reference runtime does (revision 1.4).
+* A tool MAY accept a revision produced in another run of the same store. It MUST then refuse a revision whose
+  workspace did not have the same `root`, with `not_found` and `data.revision`, so that a run reaches another
+  run's content only when both worked on the same directory (revision 1.4).
 * The runtime changes a workspace only through tools. Content of a `local` workspace can also change behind
   its back; the runtime detects that at the latest when it verifies a binding or the base hashes of a patch.
 * A diff is applied or reverted only after the base hash of every file it touches was checked. A mismatch is
@@ -3271,6 +3485,10 @@ A run may have a *default workspace*, given by `task.workspace`:
   identifier of the new workspace in its value, and a controller addresses the workspace with the `workspace`
   member of `tool` and `finish`, which requires the capability `workspaces`. In version 1 only tools linked
   into the runtime can create workspaces.
+* A linked tool MAY discard a fork of the run, removing its content. The default workspace is never
+  discarded: a tool asked to discard it fails with `validation_failed`, `data.stage` `input` and `data.reason`
+  `default_workspace`. An action that names a discarded workspace fails with `not_found` and `data.workspace`,
+  as for a workspace the run never had (revision 1.4).
 * An adapter receives a workspace as a *handle* (section 5.5) for the duration of one call. Its `grants` are
   the classes that the call may cause on that workspace: the intersection of `config.grants`, the workspace's
   grants and the tool's declaration.
@@ -3390,13 +3608,25 @@ configuration, so no request can create, widen or reveal them. Each principal ha
   request. Several tokens per principal allow rotation;
 * the **host** role, which permits every host operation (section 11.4), or not;
 * a list of **remote worker names** (section 11.6) the principal may announce and lease as, possibly empty;
-* whether it may **act for others** in `resolve` (below). Absent means no.
+* whether it may **act for others** in `resolve` (below). Absent means no;
+* whether, as a host, it reaches **every run** or only the **runs it started** (below; revision 1.4). Absent
+  means every run;
+* the **remote workers its runs may name** (below; revision 1.4). Absent means any.
 
-A principal may be a host, a remote worker, or both. Version 1 has no per-run ownership: a host principal may
-operate on every run of the runtime's store. A deployment that needs separate tenants runs one runtime, with
-its own store, per tenant. A host principal has the authority of a pipe host: a run configuration it starts can
-name process workers, which run programs as the runtime's user. The settings MAY restrict what an HTTP host may
-configure; a `start` they do not allow fails with `denied` before a run is created.
+A principal may be a host, a remote worker, or both. A host principal has the authority of a pipe host: a run
+configuration it starts can name process workers, which run programs as the runtime's user. The settings MAY
+restrict what an HTTP host may configure; a `start` they do not allow fails with `denied` before a run is
+created.
+
+A runtime records which principal started each run over HTTP. By default a host principal may operate on
+every run of the runtime's store. The settings MAY restrict a host principal to the runs it started: for it,
+every other run (one another principal started, one started on a pipe or before revision 1.4) does not exist,
+and an operation that names it fails with `not_found`, exactly as for an unknown run. The settings MAY also
+restrict which remote workers the runs of a principal may name; a `start` they do not allow fails with `denied`
+(section 8.3). Separate tenants can share one runtime this way, but the runtime process, its user and its store
+stay shared: a principal that may name process workers can still reach everything the runtime's user can, so a
+tenant's principal does not get `process_workers` (revision 1.4). A `start` with a host-chosen `run` that
+exists still answers `conflict` (`run_exists`), which reveals only that the identifier is taken.
 
 Rules for tokens:
 
@@ -3552,7 +3782,9 @@ provide them. An HTTP host obtains
 * controllers, tools and models from **remote workers** (section 11.6), which may be programs the host runs
   itself, next to its HTTP client, or from process workers and the runtime's built-in set;
 * policy decisions from a static policy: a rule with the decision `defer` turns a call into an approval
-  request, which the host answers with `resolve`.
+  request, which the host answers with `resolve`;
+* policy decisions from a policy of kind `worker` (section 9; revision 1.4): a host serves its policy through a
+  remote worker instead, which provides it with the worker capability `policies` (section 11.6).
 
 A run started on a pipe with host-served extensions can be read, followed and cancelled over HTTP. An operation
 that recovers it over HTTP (`resume`, and `resolve` or `signal` for a run that is not active, section 10.3)
@@ -3657,8 +3889,8 @@ that name, for example `"workers": {"ci-runner": {"kind": "remote"}}`. The entry
 remote worker has no command, receives no environment from the runtime, and states what it provides in its
 announcement. Such an entry requires the host capability `remote_workers` (section 3.3); over HTTP it is
 always in effect. When the run is started, an announcement of that name MUST be in effect, and what the run
-names from the worker (its controller, tools and models) is checked against it as for a process worker; a
-`start` without one fails with `validation_failed`, `data.stage` `config` and `data.path`
+names from the worker (its controller, tools, models and policy) is checked against it as for a process
+worker; a `start` without one fails with `validation_failed`, `data.stage` `config` and `data.path`
 `/config/workers/<name>`. Remote workers connect to the runtime process that serves the HTTP endpoint, and
 requests of runs active in that process are offered there only.
 
@@ -3681,7 +3913,13 @@ requests of runs active in that process are offered there only.
 * An announcement is in effect from its response until it is replaced by the next announcement of the same
   name or the runtime process stops. Announcing again is harmless, so a worker announces whenever it starts
   and whenever `lease` answers `conflict` with `data.reason` `hello_required`. Every instance that serves one
-  name MUST announce the same `capabilities` and `provides`; the latest announcement wins.
+  name MUST announce the same `capabilities` and `provides`, apart from the members described next; the latest
+  announcement wins.
+* **Members that a worker capability permits** (revision 1.4). A worker first announces without the members
+  that worker capabilities permit. When the response lists a capability, it announces again with those
+  members. Two announcements of one worker may differ only in such members. In revision 1.4 the one such member
+  is `provides.policies` (worker capability `policies`). A runtime that does not list the capability never
+  receives the members, and the worker cannot serve them there.
 * A request is formed under the announcement in effect when it is leased, and its reply is checked against the
   negotiated set of that announcement. The runtime leases a `decide` request only under an announcement that
   negotiated every capability of the run's set (section 3.3); otherwise the request fails, and the run fails
@@ -3723,8 +3961,8 @@ requests of runs active in that process are offered there only.
 * Without an announcement of `{worker}` in effect, `lease` fails with `conflict`, `data.reason`
   `hello_required`.
 * Every request addressed to a remote worker name (a `decide` request for a controller it provides, an
-  `invoke` for a tool or model it provides) waits in one queue per name, oldest first. A request whose lease
-  expired goes back to the front.
+  `invoke` for a tool, model or policy it provides) waits in one queue per name, oldest first. A request whose
+  lease expired goes back to the front.
 * When a request is queued, the response is a `Lease` at once. Otherwise the server waits up to `wait_ms`
   (capped as for `events`, section 11.4) for one, and answers 204 without a body when the wait is over.
   A principal that has reached its limit of concurrent waits or of leases held (section 11.7) receives 204 at
@@ -3869,7 +4107,8 @@ its next `renew`, `delta` or `reply`.
 **What a remote worker is trusted with.** A principal that may serve a worker name receives every request of
 every run that names it: task input, controller state and tool arguments. Workspace handles in an `invoke`
 name paths on the runtime's machine, so a remote tool that uses them must run where those paths are
-reachable. A remote worker cannot provide policies.
+reachable. A remote worker provides policies only with the worker capability `policies` (revision 1.4). A
+policy query is leased as an `invoke` request; it has no effect, so one whose lease expired is leased again.
 
 ### 11.7 Limits
 
@@ -4002,6 +4241,13 @@ odd line, compare the reply with the following even line as JSON values.
 5. replies `unsupported_capability` to an `invoke` that names something it does not provide;
 6. keeps standard output for protocol lines and writes diagnostics to standard error.
 
+**A policy worker** (revision 1.4) additionally:
+
+1. lists the worker capability `policies` in its `hello` reply only when the runtime's `hello` offered it, and
+   then lists its policies under `provides.policies` (section 7.2);
+2. answers `invoke` for `policy:<name>` with a `PolicyDecision` as `value` (section 7.8), within the request's
+   `deadline_ms`; an error, or no answer in time, counts as `deny`.
+
 A worker that has passed these points and validates what it sends against the schemas interoperates with a
 conforming runtime. No knowledge of the runtime's implementation, and no Reins package, is required.
 
@@ -4026,7 +4272,9 @@ conforming runtime. No knowledge of the runtime's implementation, and no Reins p
             not a protocol answer:                                   send the same reply again, until the
                                                                      lease would have expired
 
-Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{lease}` are percent-encoded.
+Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{lease}` are percent-encoded. A
+remote worker that serves policies announces without `provides.policies` first, listing `policies` in
+`capabilities`, and announces again with its policies when the response lists `policies` (section 11.6).
 
 ## 14. Schemas, fixtures and validation
 
@@ -4043,7 +4291,8 @@ Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{leas
 | [`openapi.yaml`](openapi.yaml) | the HTTP binding of section 11 as an OpenAPI 3.1.1 document |
 | [`fixtures/http/`](fixtures/http) | HTTP request and response pairs for every operation of section 11 |
 | [`fixtures/journal/`](fixtures/journal) | conversations with a script controller running `journal-echo`, and the journal's argument digests (section 6.8) |
-| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures, the journal fixtures and the examples in this document |
+| [`fixtures/vdiff/`](fixtures/vdiff) | verified diffs with the tree they apply to and the expected tree or error (section 5.6; MANIFEST member `vdiff`) |
+| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures, the journal fixtures, the examples in this document, and plays every verified-diff fixture through an applier of its own (section 5.6) |
 | [`tools/journal_fixtures.py`](tools/journal_fixtures.py) | writes `fixtures/journal/` (section 6.8.8); `--check` reports files that would change |
 
 The schemas are JSON Schema draft 2020-12. Each has an `$id` under
@@ -4151,9 +4400,9 @@ follows. Each is normative where it is stated above; the list is an index.
 | `finish` may omit `output`. An error reply from a controller fails the run. A reply with an unknown `id` rejects all decide requests in flight on that connection. | 6.4, 6.5 |
 | `invoke` carries `effect` (stable across attempts) and, for models, `options` `{role, model?, options?}`. | 7.3, 7.7 |
 | Two reference controllers, `one-pass` and `repair`, are defined so that recorded exchanges can test a controller in any language. | 6.7 |
-| `context`, `verifier` and `observer` adapters are not reachable over the wire in version 1. Workers provide controllers, tools and models; only hosts provide policies. | 7 |
+| `context`, `verifier` and `observer` adapters are not reachable over the wire in version 1. Workers provide controllers, tools and models, and, with the worker capability `policies`, policies (revision 1.4). | 7 |
 | The shape of `ChatDelta`. A model adapter omits optional chat members that its provider does not accept. | 7.7 |
-| A policy query and decision are defined for host policies; failure to answer means `deny`. | 7.8 |
+| A policy query and decision are defined for host and worker policies; failure to answer means `deny`. | 7.8 |
 | `resolve`: an equal response to a resolved request is `already_resolved`; a different one is `request_not_pending` with `data.state` `resolved`. | 8.7 |
 | `result` with `wait_ms` returns when the run leaves `running`. `end` is sent only when a run in a final state has been delivered completely. | 8.5, 8.10 |
 | `artifact` reads byte ranges, never splits a UTF-8 sequence, and returns a text chunk that is not valid UTF-8 as `base64`. | 8.11 |
@@ -4175,7 +4424,7 @@ follows. Each is normative where it is stated above; the list is an index.
 | Principals and bearer tokens are runtime settings, never on the wire; which principal may host and which remote worker names it may serve. | 11.2 |
 | The order in which an HTTP request is examined; percent-encoding of path parameters; query syntax; an empty `POST` body means `{}`; media types; what a non-protocol answer means. | 11.3 |
 | A path parameter made only of dots is percent-encoded completely, and a server never removes dot segments. | 11.3 |
-| Host-served extensions do not exist over HTTP; HTTP hosts use remote workers and static policies with `defer`. Every host capability is in effect over HTTP. | 11.4, 3.3 |
+| Host-served extensions do not exist over HTTP; HTTP hosts use remote workers, worker policies and static policies with `defer`. Every host capability is in effect over HTTP. | 11.4, 3.3 |
 | SSE: selection by `Accept`, `Last-Event-ID` before `after`, heartbeats every 15 s, no `end` message, slow readers are disconnected and resume from the log. | 11.5 |
 | Remote workers: `workers` entries of kind `remote` (host capability `remote_workers`); announcements live in memory, the latest wins; leasing is writing; lease states and the order of checks; duplicate and late replies; expiry, cancellation and restarts. | 9, 11.6 |
 | Call IDs are unique within a run only; a leased `invoke` carries the call ID, the host connection's `invoke` an `id` of its own; how a remote worker treats every answer it can receive. | 7.3, 8.12, 11.6 |
@@ -4191,3 +4440,11 @@ follows. Each is normative where it is stated above; the list is an index.
 | An in-call `unknown_outcome` is reconciled at once and `not_applied` does not execute again; exactly-once execution can be audited from the event log alone (revision 1.4). | 10.3 |
 | With the worker capability `durable_leases`, a lease of a call of a tool that is not idempotent survives a restart of the runtime, and its reply decides the reconciliation (revision 1.4). | 11.6 |
 | Free-form values have a floor of 100 levels of nesting (`state` 112), messages add at most 16, and a deeper value is refused where it enters; an adapter's error whose `data` is too deep keeps the adapter's failure code, and a `delta` too deep may be dropped (revision 1.4). | 2.5, 4.3, 12 |
+| A verified diff states the digest and mode of every path before and after; binary literals are zlib streams of stored blocks only; an applier checks everything before it writes anything, applies hunks at their exact positions, and refuses paths and links that leave the root or touch `.git` (revision 1.4). | 5.6 |
+| Within one store, equal content SHOULD get equal revision identifiers in every run; a tool may accept another run's revision only from a workspace with the same `root` (revision 1.4). | 10.10 |
+| A linked tool may discard a fork, never the default workspace; a discarded workspace is `not_found` (revision 1.4). | 10.10 |
+| A runtime may reclaim a final run's workspaces and remove final runs after documented retention periods; a removed run is `not_found` (revision 1.4). | 10.3 |
+| A lease whose owner is proven ended may be taken over at once; `run_owned` carries `retry_after_ms` (revision 1.4). | 4.3, 8.9, 10.3 |
+| An HTTP run records its principal; the settings may restrict a principal to its own runs (others are `not_found`) and to listed remote workers (revision 1.4). | 11.2 |
+| Where runs are kept is a setting of the runtime process, not part of a run (revision 1.4). | 8.3, 9 |
+| Policies served by workers: worker capability `policies`, host capability `worker_policies`, `{"kind": "worker"}` policies; a worker announces the members a worker capability permits only after the response lists it (revision 1.4). | 3.3, 7.2, 7.8, 9, 11.6 |

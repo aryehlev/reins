@@ -21,10 +21,12 @@ import {
 } from "./config.ts";
 import type { Controller, ModelProvider, Policy, Tool } from "./served.ts";
 import type { Subscription } from "./subscription.ts";
+import type { VerifiedDiff } from "./vdiff.ts";
 import type {
   ArtifactChunk,
   ArtifactRef,
   Budget,
+  DiffRef,
   ResolveResult,
   Response,
   RunResult,
@@ -484,6 +486,11 @@ export class Run {
   /** Reads a whole artifact of the run, checked against its descriptor. */
   readArtifact(ref: string, options: CallOptions = {}): Promise<{ content: Uint8Array; artifact: ArtifactRef }> {
     return this.client.readArtifact(this.id, ref, options);
+  }
+
+  /** Reads and parses the verified diff of one of the run's results; see Client.verifiedDiff. */
+  verifiedDiff(ref: DiffRef, options: CallOptions = {}): Promise<VerifiedDiff> {
+    return this.client.verifiedDiff(this.id, ref, options);
   }
 }
 

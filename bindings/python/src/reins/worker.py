@@ -1,5 +1,5 @@
-"""The worker SDK: serve controllers, tools and models from a worker process that the runtime starts (a
-``workers`` entry of the run configuration) and talks to over standard input and output (protocol
+"""The worker SDK: serve controllers, tools, models and policies from a worker process that the runtime starts
+(a ``workers`` entry of the run configuration) and talks to over standard input and output (protocol
 section 13), or from a remote worker that leases its requests from a runtime's HTTP endpoint (section
 11.6, :func:`serve_http`)::
 
@@ -41,7 +41,7 @@ from typing import Any, Callable, Mapping, Sequence
 from . import _http, _peer
 from .aio import _WORKER_NAME, VERSION, served_capabilities
 from .errors import Code, Error
-from .types import HelloResult
+from .types import Capability, HelloResult
 
 __all__ = ["serve", "serve_async", "serve_http", "serve_http_async", "URL_ENV", "TOKEN_FILE_ENV", "TOKEN_ENV", "WORKER_ENV"]
 
@@ -59,6 +59,12 @@ PROTOCOL_VERSION = 1
 
 
 def _hello_result(name: str, version: str, capabilities: Sequence[str], handlers: _peer.Handlers) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """The answer to the runtime's hello. A worker that serves policies lists the worker capability ``policies``
+    and its policies only when the runtime's hello offered the capability (sections 7.2 and 13, revision 1.4);
+    otherwise it does not provide them on this connection, and a policy query is answered
+    ``unsupported_capability``."""
+    static = [capability for capability in capabilities if capability != Capability.POLICIES]
+
     def on_hello(message: dict[str, Any]) -> dict[str, Any]:
         offered = message.get("protocol") or {}
         low, high = offered.get("min", 1), offered.get("max", 1)
@@ -68,11 +74,14 @@ def _hello_result(name: str, version: str, capabilities: Sequence[str], handlers
                 f"this worker speaks protocol {PROTOCOL_VERSION}, not {low} to {high}",
                 data={"received": offered, "supported": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION}},
             )
+        runtime_capabilities = message.get("capabilities")
+        listed = bool(handlers.policies) and isinstance(runtime_capabilities, list) and Capability.POLICIES in runtime_capabilities
+        handlers.policies_listed = listed
         return {
             "protocol": PROTOCOL_VERSION,
             "worker": {"name": name, "version": version},
-            "capabilities": list(capabilities),
-            "provides": handlers.provides(),
+            "capabilities": static + [Capability.POLICIES] if listed else list(static),
+            "provides": handlers.provides(listed),
         }
 
     return on_hello
@@ -83,6 +92,7 @@ async def serve_async(
     controllers: Mapping[str, Any] | None = None,
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -94,7 +104,7 @@ async def serve_async(
     """Serve on the file descriptors until read_fd ends. Returns whether every handler stopped within grace
     seconds of the end: coroutine handlers are cancelled (one may ignore its cancellation), plain functions
     see ``call.cancelled`` set and may return, but a thread cannot be stopped."""
-    handlers = _peer.Handlers.build(controllers, tools, models, None)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies)
     if capabilities is None:
         capabilities = served_capabilities(controllers)
     if log is None:
@@ -126,6 +136,7 @@ def serve(
     controllers: Mapping[str, Any] | None = None,
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -133,8 +144,15 @@ def serve(
     protect_stdout: bool = True,
 ) -> None:
     """Serve controllers (a mapping of names to controllers, :class:`reins.Script` included), tools (a list
-    of :class:`reins.Tool`) and models (a mapping of provider names to model providers) on standard input
-    and output until standard input ends.
+    of :class:`reins.Tool`), models (a mapping of provider names to model providers) and policies (a mapping
+    of names to policies: an object with ``decide(query)`` or a callable, returning a
+    :class:`reins.PolicyDecision`) on standard input and output until standard input ends.
+
+    Policies (revision 1.4) are served only when the runtime negotiates the worker capability ``policies``:
+    the worker lists the capability and its policies in its ``hello`` answer only when the runtime's ``hello``
+    offered it (protocol sections 7.2 and 13). A policy query is an ``invoke`` of ``policy:<name>``; the
+    handler is cancelled at the query's ``deadline_ms`` or when the runtime cancels it, and an error or no
+    answer in time counts as deny. A run names such a policy with :func:`reins.worker_policy`.
 
     ``capabilities`` are those the worker answers in ``hello``; by default every capability of version 1,
     narrowed by the served controllers that declare theirs (a script does). With ``protect_stdout`` the
@@ -158,6 +176,7 @@ def serve(
                 controllers=controllers,
                 tools=tools,
                 models=models,
+                policies=policies,
                 name=name,
                 version=version,
                 capabilities=capabilities,
@@ -209,6 +228,7 @@ async def serve_http_async(
     controllers: Mapping[str, Any] | None = None,
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -220,8 +240,8 @@ async def serve_http_async(
     stop: asyncio.Event | None = None,
     grace: float = 5.0,
 ) -> bool:
-    """Serve controllers, tools and models as the remote worker ``worker`` of the runtime's HTTP endpoint
-    ``url`` (protocol section 11.6) until ``stop`` is set (or the task is cancelled).
+    """Serve controllers, tools, models and policies as the remote worker ``worker`` of the runtime's HTTP
+    endpoint ``url`` (protocol section 11.6) until ``stop`` is set (or the task is cancelled).
 
     The endpoint, token and worker name come from the arguments, else from ``$REINS_URL``, the file named by
     ``token_file`` or ``$REINS_TOKEN_FILE`` (or ``$REINS_TOKEN``) and ``$REINS_WORKER``. The token's
@@ -231,11 +251,16 @@ async def serve_http_async(
     answer); an announcement that fails raises. Afterwards a failing endpoint is retried, the announcement is
     repeated when the runtime asks for it (a restart), and at most ``leases`` requests are handled at once.
 
+    Policies (revision 1.4) are announced only when the runtime lists the worker capability ``policies``: the
+    first announcement lists the capability without them, and a second one lists them once the response lists
+    the capability; the pair is repeated whenever the runtime asks for an announcement. A policy query is a
+    leased ``invoke`` of ``policy:<name>``, served as :func:`serve` serves it.
+
     Returns whether every handler stopped within ``grace`` seconds of the stop, as :func:`serve_async`
-    does. Policies cannot be served: a remote worker cannot provide them.
+    does.
     """
     url, token, worker = _http_settings(url, token, token_file, worker)
-    handlers = _peer.Handlers.build(controllers, tools, models, None)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies)
     if capabilities is None:
         capabilities = served_capabilities(controllers)
     if log is None:
@@ -251,6 +276,7 @@ async def serve_http_async(
         handlers,
         worker=worker,
         announcement=_http.announcement(handlers, name=name, version=version, capabilities=list(capabilities)),
+        with_policies=_http.announcement(handlers, name=name, version=version, capabilities=list(capabilities), policies=True),
         log=log,
         leases=leases,
     )
@@ -280,6 +306,7 @@ def serve_http(
     controllers: Mapping[str, Any] | None = None,
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
+    policies: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -308,6 +335,7 @@ def serve_http(
                 controllers=controllers,
                 tools=tools,
                 models=models,
+                policies=policies,
                 name=name,
                 version=version,
                 capabilities=capabilities,

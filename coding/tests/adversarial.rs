@@ -608,7 +608,7 @@ fn a_refusal_in_the_middle_of_the_work_stops_everything() {
     )]));
     driver.step(tool_ok(
         "workspace.apply_patch",
-        json!({"revision": "rev_2"}),
+        json!({"revision": revision_of(FIXED)}),
     ));
     // A refusal that also proposes calls: none of them runs.
     let action = driver.step(model_event(

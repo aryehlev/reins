@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "controller": {
+    "kind": "builtin",
+    "name": "repair"
+  },
+  "tools": [
+    "workspace.read",
+    "workspace.write"
+  ],
+  "grants": [
+    "fs.read",
+    "fs.write"
+  ],
+  "workers": {
+    "reviewer": {
+      "command": [
+        "python3",
+        "-m",
+        "reviewer"
+      ]
+    }
+  },
+  "policy": {
+    "kind": "worker",
+    "worker": "reviewer",
+    "name": "review"
+  }
+}

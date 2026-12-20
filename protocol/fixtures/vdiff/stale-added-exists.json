@@ -1,0 +1,25 @@
+{
+  "description": "The diff creates new.txt (base null), but it already exists: stale_revision.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_135d59b56f5075a86b7738052ea422d636da2a02a60f9c533c179e9c21b54bb0\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"new.txt\",\"result\":\"sha256:7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c\",\"result_mode\":\"100644\"}\n\ndiff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,1 @@\n+new\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    },
+    "new.txt": {
+      "kind": "file",
+      "content": "already here\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "stale_revision",
+      "data": {
+        "paths": [
+          "new.txt"
+        ],
+        "expected": "rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb"
+      }
+    }
+  }
+}

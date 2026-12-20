@@ -395,6 +395,10 @@ string_enum! {
         /// Worker entries of kind `remote` in the run configuration of `start` (sections 9 and
         /// 11.6).
         RemoteWorkers = "remote_workers",
+        /// A policy of kind `worker` in the run configuration of `start`, and
+        /// `provides.policies` in a worker entry with `handshake: false` (sections 7.8 and 9;
+        /// revision 1.4).
+        WorkerPolicies = "worker_policies",
     }
 }
 
@@ -435,6 +439,9 @@ string_enum! {
         /// A lease of a call of a tool that is not idempotent survives a restart of the runtime
         /// (section 11.6).
         DurableLeases = "durable_leases",
+        /// Member `policies` of the worker's `provides`, and policy queries (`invoke` with
+        /// `capability` `policy:<name>`) to that worker (sections 7.2 and 7.8; revision 1.4).
+        Policies = "policies",
     }
 }
 
@@ -492,6 +499,10 @@ mod tests {
             serde_json::to_value(HostCapability::RemoteWorkers).unwrap(),
             json!("remote_workers")
         );
+        assert_eq!(
+            serde_json::from_value::<HostCapability>(json!("worker_policies")).unwrap(),
+            HostCapability::WorkerPolicies
+        );
         assert!(serde_json::from_value::<HostCapability>(json!("workers")).is_err());
     }
 
@@ -516,6 +527,12 @@ mod tests {
             serde_json::to_value(WorkerCapability::DurableLeases).unwrap(),
             json!("durable_leases")
         );
+        assert_eq!(
+            serde_json::to_value(WorkerCapability::Policies).unwrap(),
+            json!("policies")
+        );
+        assert!(WorkerCapability::Policies.negotiated(&["policies"], &["model", "policies"]));
+        assert!(!WorkerCapability::Policies.negotiated(&["policies"], &["model"]));
     }
 
     #[test]

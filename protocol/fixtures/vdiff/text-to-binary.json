@@ -1,0 +1,19 @@
+{
+  "description": "A text file gets a NUL byte, so the section is written as a binary patch; the index line names the mode.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_a59e3ac170c0a40915f621addd058fe793b5c5084f7f64eade506caae23217de\",\"revision\":\"rev_3b32438fa17758704a6e7a12e46bc682fdee7914708bf2f9378adda49d02af3d\",\"version\":1}\nreins-file: {\"base\":\"sha256:c30a92f9ef889c07c781a7cf99f5b71415d4d1289e84473d1b9e6f01feffc62d\",\"base_mode\":\"100644\",\"path\":\"data.txt\",\"result\":\"sha256:4195234c7d7e07469a7179062aebbb5e667bff69fc81bc68ee47645404958724\",\"result_mode\":\"100644\"}\n\ndiff --git a/data.txt b/data.txt\nindex a52e2823ab22876462faf960368fd3e369817c24..e595d0929074fd75a0bb38d23bd0f0af7463ce84 100644\nGIT binary patch\nliteral 11\nVcmV+m0QCQGY+-3`0CZ(|bP5>w1LObz\n\nliteral 11\nVcmV+m0QCQGY+-3`AarGTbP5@`1Oxy8\n\n",
+  "produced": true,
+  "before": {
+    "data.txt": {
+      "kind": "file",
+      "content": "plain text\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "data.txt": {
+        "kind": "file",
+        "content_base64": "cGxhaW4AdGV4dAo="
+      }
+    }
+  }
+}

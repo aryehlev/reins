@@ -1,0 +1,23 @@
+{
+  "description": "The only file of a directory is deleted; fixtures compare files and links only, so removing the empty directory is optional.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_9ceed768e99d117f68f35ec6db28e640fd80a989aacdae0051e3b88788a63545\",\"revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"version\":1}\nreins-file: {\"base\":\"sha256:321b4285d2fec34a6dc5b6fdb1ab9ee46b1a3129c83e52a00a713a38bac0fe00\",\"base_mode\":\"100644\",\"path\":\"dir/only.txt\",\"result\":null,\"result_mode\":null}\n\ndiff --git a/dir/only.txt b/dir/only.txt\ndeleted file mode 100644\n--- a/dir/only.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-only\n",
+  "produced": true,
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    },
+    "dir/only.txt": {
+      "kind": "file",
+      "content": "only\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "README.md": {
+        "kind": "file",
+        "content": "# Notes\n"
+      }
+    }
+  }
+}

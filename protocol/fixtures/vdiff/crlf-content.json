@@ -1,0 +1,19 @@
+{
+  "description": "Lines end with CR LF; lines are split on LF only, so the CR is part of each line.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_90221e17bf01852862aa23e3d9bcbdc196bcd27ec602f614ee1eba7db2d7a6ae\",\"revision\":\"rev_1ef69a9f51a79df8e96447e274002723a9e6df46369594ac5fbebbf53266dc95\",\"version\":1}\nreins-file: {\"base\":\"sha256:9fc4c6bdc7e5374b75e38fa9e1097577399bb74f1ccc33b1712d53a26d02c09a\",\"base_mode\":\"100644\",\"path\":\"win.txt\",\"result\":\"sha256:dca60fe3c6ac57aecd495a5cfb482a2214df890b792d8cb9ead6f0aef6502558\",\"result_mode\":\"100644\"}\n\ndiff --git a/win.txt b/win.txt\n--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n one\r\n-two\r\n+TWO\r\n three\r\n",
+  "produced": true,
+  "before": {
+    "win.txt": {
+      "kind": "file",
+      "content": "one\r\ntwo\r\nthree\r\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "win.txt": {
+        "kind": "file",
+        "content": "one\r\nTWO\r\nthree\r\n"
+      }
+    }
+  }
+}

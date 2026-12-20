@@ -1,0 +1,20 @@
+{
+  "description": "An absolute path. Refused before anything is read.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_96bf1e1a6e25f3c2bec2979515c07dad2b31f5406ba7d4011e8e8b5485b4ef5f\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"/etc/reins-test\",\"result\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"result_mode\":\"100644\"}\n\ndiff --git a//etc/reins-test b//etc/reins-test\nnew file mode 100644\n--- /dev/null\n+++ b//etc/reins-test\n@@ -0,0 +1,1 @@\n+x\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "/etc/reins-test"
+      }
+    }
+  }
+}

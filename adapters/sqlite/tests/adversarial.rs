@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use reins_core::store::{ArtifactRecord, Commit, EffectRecord, LeaseChange, Store, StoreError};
 use reins_protocol::common::ArtifactKind;
 use reins_protocol::ident::{EffectId, RunId};
-use reins_sqlite::{SqliteOptions, SqliteStore};
+use reins_sqlite::{FsKind, SqliteOptions, SqliteStore};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -670,4 +670,112 @@ async fn very_many_events_stay_ordered_and_pageable() {
         10
     );
     assert!(store.events(&run, u64::MAX, 10).await.unwrap().is_empty());
+}
+
+// ------------------------------------------------------------------------ network file systems
+
+fn on_nfs(_directory: &Path) -> FsKind {
+    FsKind::Network("nfs")
+}
+
+fn on_something_unknown(_directory: &Path) -> FsKind {
+    FsKind::Unknown
+}
+
+/// SQLite's locks and its shared-memory WAL index do not work across hosts: a file on a network
+/// file system is refused before anything is created, unless the operator says that exactly one
+/// host ever opens it.
+#[tokio::test]
+async fn a_store_on_a_network_filesystem_is_refused() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("shared.db");
+    let error = SqliteStore::open_with(
+        &path,
+        SqliteOptions::default().with_filesystem_probe(on_nfs),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, reins_protocol::ErrorCode::Internal, "{error:?}");
+    assert_eq!(reason(&error), "network_filesystem");
+    assert_eq!(error.data_member("filesystem"), Some(&json!("nfs")));
+    assert!(!error.is_retryable());
+    assert!(
+        error.message.contains("allow_network_filesystem"),
+        "{}",
+        error.message
+    );
+    assert!(!path.exists(), "nothing was created");
+    assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+
+    // An existing file is refused just the same, and left as it was.
+    drop(SqliteStore::open(&path).await.unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let error = SqliteStore::open_with(
+        &path,
+        SqliteOptions::default().with_filesystem_probe(on_nfs),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(reason(&error), "network_filesystem");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
+#[tokio::test]
+async fn allow_network_filesystem_opens_it() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("single_host.db");
+    let store = SqliteStore::open_with(
+        &path,
+        SqliteOptions::default()
+            .with_filesystem_probe(on_nfs)
+            .with_allow_network_filesystem(true),
+    )
+    .await
+    .unwrap();
+    let run = run_id("run_1");
+    store
+        .create(commit(&run, 0, "engine_one", Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(store.runs().await.unwrap(), [run]);
+}
+
+/// What cannot be identified is not refused: the check guards against a known hazard, it does
+/// not demand proof of safety.
+#[tokio::test]
+async fn an_unknown_filesystem_is_allowed() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("unknown.db");
+    SqliteStore::open_with(
+        &path,
+        SqliteOptions::default().with_filesystem_probe(on_something_unknown),
+    )
+    .await
+    .unwrap();
+    assert!(path.exists());
+}
+
+/// The real probe: the test's own temporary directory and, where there is one, a RAM disk are
+/// local.
+#[tokio::test]
+async fn tmpfs_and_the_test_disk_are_local() {
+    let directory = TempDir::new().unwrap();
+    let kind = reins_sqlite::fs::filesystem(directory.path());
+    assert!(!matches!(kind, FsKind::Network(_)), "{kind:?}");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(kind, FsKind::Local, "the test disk is identified");
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            assert_eq!(reins_sqlite::fs::filesystem(shm), FsKind::Local);
+        }
+        assert_eq!(
+            reins_sqlite::fs::filesystem(Path::new("/proc")),
+            FsKind::Local
+        );
+    }
+    // The default probe opens a store there.
+    SqliteStore::open(&directory.path().join("local.db"))
+        .await
+        .unwrap();
 }

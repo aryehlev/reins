@@ -1,0 +1,19 @@
+{
+  "description": "Spaces inside a path are written raw in the section header and the ---/+++ lines.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_8f59311b74f8b1ba8ac14233f544045e4088cf9f0496cd989c6c86673d208777\",\"revision\":\"rev_591b5ea8aaae6ec21ff270ce95e513b27428f436bb8989318aedf36902bba292\",\"version\":1}\nreins-file: {\"base\":\"sha256:2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806\",\"base_mode\":\"100644\",\"path\":\"my notes/to do.txt\",\"result\":\"sha256:c3f9c8c283a2b1f2f1896f27a01cbe3cddc0c9d93f752e4639035a0f5b36f6e8\",\"result_mode\":\"100644\"}\n\ndiff --git a/my notes/to do.txt b/my notes/to do.txt\n--- a/my notes/to do.txt\n+++ b/my notes/to do.txt\n@@ -1,1 +1,2 @@\n one\n+two\n",
+  "produced": true,
+  "before": {
+    "my notes/to do.txt": {
+      "kind": "file",
+      "content": "one\n"
+    }
+  },
+  "expect": {
+    "after": {
+      "my notes/to do.txt": {
+        "kind": "file",
+        "content": "one\ntwo\n"
+      }
+    }
+  }
+}
