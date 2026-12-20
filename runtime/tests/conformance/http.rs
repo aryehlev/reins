@@ -852,6 +852,9 @@ struct Shared {
     sockets: Sockets,
     stopping: AtomicBool,
     announcement: Mutex<Option<Value>>,
+    /// The host's policies (`provides.policies` of its `hello`), which the remote worker serves
+    /// with the worker capability `policies`: sent in the second announcement only.
+    policies: Mutex<Option<Value>>,
     leasing: AtomicBool,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
     next_sub: AtomicU64,
@@ -889,6 +892,7 @@ impl Bridge {
             sockets: Sockets::default(),
             stopping: AtomicBool::new(false),
             announcement: Mutex::new(None),
+            policies: Mutex::new(None),
             leasing: AtomicBool::new(false),
             streams: Mutex::default(),
             next_sub: AtomicU64::new(0),
@@ -1162,7 +1166,13 @@ fn announce(shared: &Shared) -> Result<Value, CallError> {
     let target = format!("/v1/workers/{}/hello", segment(&worker));
     let post = |announcement: &Value| {
         shared
-            .call(&shared.sockets, "POST", target.clone(), Some(announcement), 0)?
+            .call(
+                &shared.sockets,
+                "POST",
+                target.clone(),
+                Some(announcement),
+                0,
+            )?
             .0
             .ok_or_else(|| CallError::Broken("announce: HTTP 204".into()))
     };

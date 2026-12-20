@@ -35,7 +35,12 @@ pub(crate) const RETRY_MARGIN_MS: u64 = DEFAULT_WATCH_MS;
 
 /// Recover the runs of the store at startup, then retry, once each, the runs another process
 /// held, when their leases lapse. Returns when every retry is done.
-pub(crate) async fn recover(engine: Arc<Engine>, store: Arc<dyn Store>, clock: Arc<dyn Clock>, log: Log) {
+pub(crate) async fn recover(
+    engine: Arc<Engine>,
+    store: Arc<dyn Store>,
+    clock: Arc<dyn Clock>,
+    log: Log,
+) {
     let resumed = match engine.recover_all().await {
         Ok(runs) => runs,
         Err(error) => {
@@ -87,7 +92,9 @@ pub(crate) async fn recover(engine: Arc<Engine>, store: Arc<dyn Store>, clock: A
             _ => continue,
         }
         match engine.resume(&run).await {
-            Ok(_) => log.say(format_args!("recovered the run {run} after its lease lapsed")),
+            Ok(_) => log.say(format_args!(
+                "recovered the run {run} after its lease lapsed"
+            )),
             Err(error) => log.say(format_args!(
                 "recovering the run {run} failed: {}",
                 error.object().message
@@ -98,7 +105,11 @@ pub(crate) async fn recover(engine: Arc<Engine>, store: Arc<dyn Store>, clock: A
 
 /// The active runs of the store that `recover_all` did not resume because another owner holds
 /// their lease, each with that lease, in the order their leases lapse.
-async fn held_elsewhere(engine: &Engine, store: &dyn Store, resumed: &[RunId]) -> Vec<(RunId, Lease)> {
+async fn held_elsewhere(
+    engine: &Engine,
+    store: &dyn Store,
+    resumed: &[RunId],
+) -> Vec<(RunId, Lease)> {
     let Ok(active) = store.active_runs().await else {
         return Vec::new();
     };

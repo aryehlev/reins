@@ -216,7 +216,10 @@ describe("composition", () => {
 
   test("tool sets, the built-in tools and loops", () => {
     assert.deepEqual(tools.builtins(), [...tools.builtins()].sort());
-    assert.equal(tools.builtins().length, 14);
+    assert.equal(tools.builtins().length, 15);
+    // workspace.discard (protocol revision 1.4) writes: a set with it grants fs.write.
+    assert.ok(tools.DISCARD === "workspace.discard" && tools.isBuiltin(tools.DISCARD));
+    assert.deepEqual(tools.grants(tools.builtin(tools.FORK, tools.DISCARD)), ["fs.read", "fs.write"]);
     assert.ok(tools.isBuiltin(tools.EXEC_RUN) && !tools.isBuiltin("lint"));
     assert.deepEqual(tools.effects(tools.EXEC_RUN), ["fs.read", "fs.write", "exec"]);
     assert.deepEqual(tools.effects("lint"), []);

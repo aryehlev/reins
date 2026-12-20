@@ -1001,6 +1001,32 @@ mod tests {
         }
     }
 
+    /// Review finding S8P2-SPEC-01: every name a walk lets into a tree
+    /// ([`crate::path::representable`], with `.git` aliases left out by the walk) passes step 2,
+    /// so the producer never writes a path that the appliers refuse with `bad_path`.
+    #[test]
+    fn representable_names_pass_step_2() {
+        for name in [
+            "a",
+            "c:notes.txt",
+            "Z:",
+            "c:dir/x",
+            "dir/c:x",
+            "ab:c",
+            "a\\b",
+            "a\u{85}",
+            "a\u{2028}",
+            "a\u{3000}",
+            "a ",
+            "na\u{ef}ve/\u{65e5}.txt",
+        ] {
+            if crate::path::representable(name) && !crate::path::in_git_dir(name) {
+                assert_eq!(path_problem(name), None, "{name:?}");
+            }
+        }
+        assert!(!crate::path::representable("c:notes.txt"));
+    }
+
     #[test]
     fn link_targets_stay_inside() {
         assert_eq!(link_problem("a/b", b"../c"), None);

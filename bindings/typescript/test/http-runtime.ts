@@ -19,6 +19,8 @@ export interface Principal {
   workers?: string[];
   actForOthers?: boolean;
   processWorkers?: boolean;
+  /** The run scope (protocol section 11.2, revision 1.4): absent means every run, "own" the runs it started. */
+  runs?: "all" | "own";
 }
 
 /** Options of an HttpRuntime. */
@@ -93,6 +95,7 @@ export class HttpRuntime {
       if (principal.workers !== undefined && principal.workers.length > 0) entry["workers"] = principal.workers;
       if (principal.actForOthers === true) entry["act_for_others"] = true;
       if (principal.processWorkers === true) entry["process_workers"] = true;
+      if (principal.runs !== undefined) entry["runs"] = principal.runs;
       principals[principal.name] = entry;
     }
     const settings = { http: { principals, ...this.options.http }, ...this.options.settings };

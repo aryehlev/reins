@@ -66,8 +66,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use reins_core::store::{
-    record_ended_ms, record_status, ArtifactRecord, Commit, EffectRecord, Lease, LeaseChange,
-    Reclaimed, RunHead, Store, StoreError, StoredRun,
+    record_ended_ms, record_status, ArtifactRecord, Commit, EffectRecord, FinalRuns, Lease,
+    LeaseChange, Reclaimed, RunHead, Store, StoreError, StoredRun,
 };
 use reins_protocol::common::{ArtifactRef, RunStatus};
 use reins_protocol::ident::{EffectId, RunId};
@@ -278,9 +278,17 @@ impl SqliteStore {
     }
 
     fn open_blocking(path: PathBuf, options: SqliteOptions) -> Result<SqliteStore, ErrorObject> {
-        // Before anything is created: a refused file is not created.
+        // Before anything is created: a refused file is not created. The directory is the one of
+        // the file SQLite opens, after the symbolic links at `path` (on Windows also the one of
+        // `path`).
         if !options.allow_network_filesystem {
-            if let FsKind::Network(name) = (options.filesystem_probe.0)(fs::directory_of(&path)) {
+            let network = fs::store_directories(&path)
+                .iter()
+                .find_map(|directory| match (options.filesystem_probe.0)(directory) {
+                    FsKind::Network(name) => Some(name),
+                    FsKind::Local | FsKind::Unknown => None,
+                });
+            if let Some(name) = network {
                 return Err(schema::open_error(
                     &path,
                     "network_filesystem",
@@ -1282,24 +1290,26 @@ impl Store for SqliteStore {
         ended_before_ms: u64,
         after: Option<&RunId>,
         limit: usize,
-    ) -> Result<Vec<RunId>, StoreError> {
+    ) -> Result<FinalRuns, StoreError> {
         if limit == 0 || ended_before_ms == 0 {
-            return Ok(Vec::new());
+            return Ok(FinalRuns::default());
         }
         // `ended_ms` is stored clamped to i64::MAX; compare with the last millisecond included.
         let last = bound(ended_before_ms - 1);
         let after = after.map(|run| run.as_str().to_owned()).unwrap_or_default();
-        self.blocking(move |inner| {
-            inner.read(|connection| {
-                run_ids(
-                    connection,
-                    "SELECT run FROM runs WHERE final = 1 AND ended_ms <= ?1 AND run > ?2
-                     ORDER BY run LIMIT ?3",
-                    params![last, after, bound(limit)],
-                )
+        let runs = self
+            .blocking(move |inner| {
+                inner.read(|connection| {
+                    run_ids(
+                        connection,
+                        "SELECT run FROM runs WHERE final = 1 AND ended_ms <= ?1 AND run > ?2
+                         ORDER BY run LIMIT ?3",
+                        params![last, after, bound(limit)],
+                    )
+                })
             })
-        })
-        .await
+            .await?;
+        Ok(FinalRuns::of(runs, limit))
     }
 
     /// One transaction: the run's events, effect records, artifacts and row go together, or

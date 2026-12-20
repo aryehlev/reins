@@ -144,7 +144,8 @@ async fn the_runtime_reclaims_workspaces_then_deletes_runs() {
     assert_eq!(host.ok("result", json!({"run": "old"})).await, result);
     assert_eq!(host.events("old").await, events);
     let diff = result["diffs"][0]["ref"].as_str().unwrap().to_owned();
-    host.ok("artifact", json!({"run": "old", "ref": diff})).await;
+    host.ok("artifact", json!({"run": "old", "ref": diff}))
+        .await;
 
     // Then the run itself.
     clock.advance(4_500);
@@ -194,8 +195,12 @@ async fn a_deleted_run_is_not_found_on_both_transports() {
     host.ok("start", start_params("gone", json!({}), config, None))
         .await;
     let decide = host.next_request().await;
-    host.decide(&decide, json!({}), json!({"type": "finish", "output": "done"}))
-        .await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
     assert_eq!(host.settle("gone").await["status"], "completed");
     clock.advance(1_000);
     eventually("gone deleted", || async {
@@ -231,7 +236,12 @@ async fn a_deleted_run_is_not_found_on_both_transports() {
         ("GET", "/v1/runs/gone/events?after=0", None, false),
         ("GET", "/v1/runs/gone/events?after=0", None, true),
         ("GET", "/v1/runs/gone/artifacts/x-origin", None, false),
-        ("POST", "/v1/runs/gone/signal", Some(json!({"input": {}})), false),
+        (
+            "POST",
+            "/v1/runs/gone/signal",
+            Some(json!({"input": {}})),
+            false,
+        ),
         ("POST", "/v1/runs/gone/cancel", Some(json!({})), false),
         ("POST", "/v1/runs/gone/resume", Some(json!({})), false),
     ];
@@ -287,15 +297,23 @@ async fn sweeper_reclaims_space_after_deleting_runs() {
         host.ok("start", start_params(&run, json!({}), config.clone(), None))
             .await;
         let decide = host.next_request().await;
-        host.decide(&decide, json!({}), json!({"type": "finish", "output": output}))
-            .await;
+        host.decide(
+            &decide,
+            json!({}),
+            json!({"type": "finish", "output": output}),
+        )
+        .await;
         assert_eq!(host.settle(&run).await["status"], "completed");
     }
     let size = |path: &Path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
     let wal = dir.path().join("runs.db-wal");
     let before = size(&path) + size(&wal);
     assert!(before > 2 * 1024 * 1024, "{before}");
-    assert_eq!(store.vacuum_state().await.unwrap().0, 2, "incremental auto-vacuum");
+    assert_eq!(
+        store.vacuum_state().await.unwrap().0,
+        2,
+        "incremental auto-vacuum"
+    );
 
     clock.advance(1_000);
     eventually("every run deleted", || async {

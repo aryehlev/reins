@@ -205,7 +205,10 @@ impl Ops {
         if let Some(run) = &run {
             self.check_owner(run, &origin).await?;
         }
-        match (with_origin(origin.clone(), self.dispatch(op, origin)).await, run) {
+        match (
+            with_origin(origin.clone(), self.dispatch(op, origin)).await,
+            run,
+        ) {
             (Err(error), Some(run)) => Err(recovery::owned_hint(
                 &self.engine,
                 self.store.as_ref(),
@@ -221,7 +224,11 @@ impl Ops {
     /// Whether `origin` may name `run`: always, unless it is an HTTP principal restricted to
     /// its own runs and the run's owner mark does not name it. A run it may not name does not
     /// exist for it, so the error is the one of an unknown run (section 11.2).
-    pub(crate) async fn check_owner(&self, run: &RunId, origin: &Origin) -> Result<(), ErrorObject> {
+    pub(crate) async fn check_owner(
+        &self,
+        run: &RunId,
+        origin: &Origin,
+    ) -> Result<(), ErrorObject> {
         let Origin::Http(caller) = origin else {
             return Ok(());
         };

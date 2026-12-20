@@ -26,6 +26,9 @@ type Principal struct {
 	Workers        []string
 	ActForOthers   bool
 	ProcessWorkers bool
+	// Runs is the principal's run scope (protocol section 11.2, revision 1.4): "" leaves the
+	// setting out (every run), "own" limits the principal to the runs it started.
+	Runs string
 }
 
 // Options configure the runtime.
@@ -93,6 +96,9 @@ func Start(opts Options) (*Server, error) {
 		}
 		if principal.ProcessWorkers {
 			entry["process_workers"] = true
+		}
+		if principal.Runs != "" {
+			entry["runs"] = principal.Runs
 		}
 		principals[principal.Name] = entry
 	}

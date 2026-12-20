@@ -1,7 +1,9 @@
 //! The HTTP fixtures of `protocol/fixtures/http` that need no earlier state, replayed against a
 //! fresh runtime: the status, the headers the fixture lists, the error code and every member of
 //! `error.data` the fixture shows. The fixtures that need a run, a request or a lease are
-//! exercised by the scenarios of `tests/http.rs` and `tests/remote_workers.rs`.
+//! exercised by the scenarios of `tests/http.rs` and `tests/remote_workers.rs`, except
+//! `events/not-own-run` and `announce/policies` (revision 1.4), which are replayed here after the
+//! run or the announcement they need.
 
 mod support;
 
@@ -64,21 +66,31 @@ fn contains(actual: &Value, expected: &Value) -> bool {
 }
 
 async fn replay(server: &Server, name: &str) {
+    replay_with(server, name, &[]).await;
+}
+
+/// [`replay`], with the `Authorization` values of `tokens` (the fixture's, then the test's) for
+/// principals other than the default ones.
+async fn replay_with(server: &Server, name: &str, tokens: &[(&str, String)]) {
     let fixture = fixture(name);
     let request = &fixture["request"];
     let mut headers: Vec<(String, String)> = Vec::new();
     for (header, value) in request["headers"].as_object().cloned().unwrap_or_default() {
         let value = value.as_str().unwrap().to_owned();
-        let value = match value.as_str() {
-            "Bearer example-host-token-not-a-real-secret" => server.host_auth(),
-            "Bearer example-worker-token-not-a-real-secret" => server.worker_auth(),
-            // A token of a valid form that no principal has.
-            "Bearer example-revoked-token-not-a-real-secret" => {
-                format!("Bearer {}", support::http::fake_token("revoked"))
-            }
-            other => {
-                assert!(!other.starts_with("Bearer"), "{name}: an unknown token");
-                other.to_owned()
+        let value = if let Some((_, auth)) = tokens.iter().find(|(token, _)| *token == value) {
+            auth.clone()
+        } else {
+            match value.as_str() {
+                "Bearer example-host-token-not-a-real-secret" => server.host_auth(),
+                "Bearer example-worker-token-not-a-real-secret" => server.worker_auth(),
+                // A token of a valid form that no principal has.
+                "Bearer example-revoked-token-not-a-real-secret" => {
+                    format!("Bearer {}", support::http::fake_token("revoked"))
+                }
+                other => {
+                    assert!(!other.starts_with("Bearer"), "{name}: an unknown token");
+                    other.to_owned()
+                }
             }
         };
         headers.push((header, value));
@@ -150,7 +162,7 @@ async fn replay(server: &Server, name: &str) {
                 assert!(!text.contains(token), "{name}: the error repeats the token");
             }
         }
-    } else if name == "announce/accepted" {
+    } else if name.starts_with("announce/") {
         assert_eq!(actual["protocol"], body["protocol"], "{name}");
         // The runtime's name is the one its pipe `hello` gives; the fixture's is illustrative.
         assert!(actual["runtime"]["name"].is_string(), "{name}");
@@ -160,6 +172,17 @@ async fn replay(server: &Server, name: &str) {
                 capabilities.contains(&&json!(capability)),
                 "{name}: {actual}"
             );
+        }
+        // The worker capabilities the fixture's response lists, which permit members of the
+        // next announcement (section 11.6, revision 1.4), are listed too.
+        let listed = body["capabilities"].as_array().cloned().unwrap_or_default();
+        for capability in ["durable_leases", "policies"] {
+            if listed.contains(&json!(capability)) {
+                assert!(
+                    capabilities.contains(&&json!(capability)),
+                    "{name}: {actual}"
+                );
+            }
         }
     }
 }
@@ -175,6 +198,67 @@ async fn the_fixtures_that_need_no_state_are_answered_as_shown() {
     for name in STATELESS {
         replay(&server, name).await;
     }
+    server.stop().await;
+}
+
+/// `events/not-own-run` (revision 1.4): the run `run_17`, started by the principal `host`, as
+/// the principal `tenant`, whose settings say `"runs": "own"`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_another_principal_started_is_answered_as_the_fixture_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = support::http::fake_token("tenant");
+    let file = dir.path().join("tenant.token");
+    std::fs::write(&file, &token).unwrap();
+    let server = Server::with(
+        json!({"principals": {
+            "tenant": {"tokens": [{"file": file}], "host": true, "runs": "own"}
+        }}),
+        json!({}),
+    )
+    .await;
+    server.announce(support::http::worker_provides()).await;
+    let started = server
+        .post("/v1/runs", support::http::remote_run("run_17", false))
+        .await;
+    assert_eq!(started.status, 200, "{:?}", started.json());
+    replay_with(
+        &server,
+        "events/not-own-run",
+        &[(
+            "Bearer example-tenant-token-not-a-real-secret",
+            format!("Bearer {token}"),
+        )],
+    )
+    .await;
+    server.stop().await;
+}
+
+/// `announce/policies` (revision 1.4) is the second announcement of its worker: the first, the
+/// fixture's request without `provides.policies`, is answered with the worker capability
+/// `policies`, which permits the member.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_announcement_of_a_worker_that_serves_a_policy_is_answered_as_shown() {
+    let server = Server::start().await;
+    let fixture = fixture("announce/policies");
+    let mut first = fixture["request"]["body"].clone();
+    first["provides"]
+        .as_object_mut()
+        .unwrap()
+        .remove("policies")
+        .expect("the fixture provides policies");
+    let reply = server
+        .worker_post(fixture["request"]["target"].as_str().unwrap(), Some(first))
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    assert!(
+        reply.json()["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("policies")),
+        "{:?}",
+        reply.json()
+    );
+    replay(&server, "announce/policies").await;
     server.stop().await;
 }
 

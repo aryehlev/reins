@@ -789,7 +789,14 @@ async fn a_worker_that_exits_mid_call_reconciles_unknown_in_call() {
 /// `hello` as the driver, with the host capability `worker_policies` (revision 1.4).
 async fn hello_with_worker_policies(host: &Host) {
     host.hello_with(
-        json!(["model", "tool", "finish", "fail", "input", "worker_policies"]),
+        json!([
+            "model",
+            "tool",
+            "finish",
+            "fail",
+            "input",
+            "worker_policies"
+        ]),
         json!({"controllers": [{"name": "driver"}]}),
     )
     .await;

@@ -135,7 +135,8 @@ Unknown options fail with `validation_failed` (stage `config`).
 
 **Content** is every regular file and symbolic link the ignore rules admit, plus the files in
 `keep`; `.git` never counts. Directories count only through their files. Entries whose names
-cannot be represented exactly (not UTF-8, control characters, backslashes, trailing whitespace)
+cannot be represented exactly (not UTF-8, control characters, backslashes, trailing whitespace, or
+a first name such as `c:notes.txt` that a verified diff's applier reads as a drive prefix)
 and special files (named pipes, sockets, devices) are skipped; `DirWorkspace::skipped()` lists what
 the last scan skipped.
 
@@ -195,14 +196,21 @@ in the workspace's metadata (the revision it had), then deletes its copy; repeat
 the removal, and the workspace then reopens as a `DiscardedWorkspace` whose operations fail with
 `not_found` and `data.workspace`. A local workspace's directory is never touched.
 `WorkspaceProvider::release_run` (`DirWorkspaces::remove_run`) renames the run's directory into
-`<state>/trash`, flushes both directories, then deletes it; what a crash leaves in the trash is
-deleted by the next provider start or the next collection. `DirWorkspaces::collect_garbage`
-(blocking) takes each partition's lock exclusively without waiting (a partition in use is
-skipped and counted in `GcReport::busy`), reads every marker of every run with the locks held,
-and deletes the manifests and objects no marker names and the temporary files of interrupted
-writes. Nothing a live run marks, and nothing a snapshot or a source open is writing, is ever
-deleted. The host decides when: the runtime releases a run when its retention period is over
-and collects afterwards.
+`<state>/trash`, flushes both directories, then deletes it (`Ok(true)`; `Ok(false)` when the run
+had nothing left to release); what a crash leaves in the trash is deleted by the next provider
+start or the next collection. `DirWorkspaces::collect_garbage` (blocking) first reads every
+marker of every run with no lock held (a marker is named by its revision, whose identifier is
+the digest of its content, so what it names never changes), then takes the partitions one at a
+time: it takes a partition's lock exclusively without waiting (a partition in use is skipped and
+counted in `GcReport::busy`), reads the markers written since, deletes the manifests and objects
+no marker names and the temporary files of interrupted writes, and releases the lock before the
+next partition. A snapshot therefore waits at most for the deletions of its own partition, never
+for the reading of the markers. Nothing a live run marks, and nothing a snapshot or a source
+open is writing, is ever deleted. `DirWorkspaces::collect_garbage_if_pending` collects only when
+the provider may have garbage: after it starts (what crashes and other processes left), after a
+`remove_run` that removed something, and after a collection that failed or found a partition
+busy. The host decides when: the runtime releases a run when its retention period is over and
+collects (through `collect_garbage_if_pending`) in the same sweep.
 
 **Confinement**: paths are relative, use `/`, and are normalized; empty paths, NUL, backslashes,
 absolute paths (also `C:`), `..` that leaves the root, and paths inside `.git` fail with
@@ -445,8 +453,12 @@ with `validation_failed`.
 * The stat cache lives in memory; the first revision after a restart rehashes every file.
 * The object store keeps every content a run has seen until the run is released (`remove_run`)
   and a garbage collection runs; a collection skips a partition that is in use at that moment.
-* A snapshot or a read at a revision waits for a collection that holds the partition's lock, at
-  most 10 minutes (`LOCK_WAIT`), polling every 1 to 100 ms.
+* A snapshot or a read at a revision waits for a collection that holds the partition's lock
+  (only while that one partition is swept), at most 10 minutes (`LOCK_WAIT`), polling every 1 to
+  100 ms.
+* A collection reads every marker of every run once (without a lock); a state directory with
+  many retained runs and large repositories makes that long, which is why a sweeper collects only
+  after a release (`collect_garbage_if_pending`).
 * The copy of a disposable workspace or fork is not flushed file by file (that would cost one
   `fsync` per file of the repository): it survives a crash of the process, but after a crash of
   the operating system or a power cut during or shortly after the copy, a reopened copy can lack
@@ -533,6 +545,6 @@ outcomes of the sandbox are tested.
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly. |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between), listings that read no file, 100 000 files. |
-| `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted). |
+| `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage). |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |

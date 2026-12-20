@@ -180,8 +180,9 @@ func vdiffFileError(reason, path, why string) *Error {
 
 // ParseVerifiedDiff checks a verified diff's text: its header lines, its paths and its body
 // (steps 1 to 3 of section 5.6). A refusal is an *Error with code validation_failed,
-// data.stage "input" and data.reason "bad_format", or "bad_path" with data.file. The empty text
-// is the diff of no change.
+// data.stage "input" and data.reason "bad_format", or "bad_path" with data.file. Besides .git,
+// step 2 refuses every segment NTFS or HFS+ reads as .git (GIT~1, .git., .git:x, .g\u200cit),
+// on every platform, as reins-tools does. The empty text is the diff of no change.
 func ParseVerifiedDiff(text []byte) (*VerifiedDiff, error) {
 	if len(text) == 0 {
 		return &VerifiedDiff{parsed: true}, nil
@@ -380,8 +381,8 @@ func vdiffPathProblem(path string) string {
 		if segment == "" || segment == "." || segment == ".." {
 			return "has an empty, `.` or `..` segment"
 		}
-		if isDotGit(segment) {
-			return "has a `.git` segment"
+		if isGitAlias(segment) {
+			return "has a `.git` segment, or one that NTFS or HFS+ reads as `.git`"
 		}
 	}
 	return ""
@@ -391,10 +392,50 @@ func isASCIILetter(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z'
 }
 
-// isDotGit reports whether a segment is .git in any ASCII letter case.
-func isDotGit(segment string) bool {
-	return len(segment) == 4 && segment[0] == '.' && strings.EqualFold(segment[1:], "git") &&
-		segment[1] < utf8.RuneSelf && segment[2] < utf8.RuneSelf && segment[3] < utf8.RuneSelf
+// isGitAlias reports whether a segment is .git, or a name NTFS or HFS+ reads as .git, as
+// reins-tools' is_git_alias and git's is_ntfs_dotgit and is_hfs_dotgit decide: .git in any
+// ASCII letter case once the code points HFS+ ignores (U+200C-U+200F, U+202A-U+202E,
+// U+206A-U+206F, U+FEFF) are removed, everything from the first ":" (an NTFS alternate data
+// stream) is cut and trailing dots and spaces (which Win32 drops) are trimmed; or the 8.3 short
+// name "git~" followed by digits. Every platform refuses them, because a checkout written on
+// one may be read on another.
+func isGitAlias(segment string) bool {
+	visible := strings.Map(func(r rune) rune {
+		if r >= 0x200C && r <= 0x200F || r >= 0x202A && r <= 0x202E || r >= 0x206A && r <= 0x206F || r == 0xFEFF {
+			return -1
+		}
+		return r
+	}, segment)
+	stream, _, _ := strings.Cut(visible, ":")
+	trimmed := strings.TrimRight(stream, ". ")
+	// Byte-wise ASCII case folding: a non-ASCII letter never matches.
+	ascii := func(text, lower string) bool {
+		if len(text) != len(lower) {
+			return false
+		}
+		for i := range len(text) {
+			b := text[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lower[i] {
+				return false
+			}
+		}
+		return true
+	}
+	if ascii(trimmed, ".git") {
+		return true
+	}
+	if len(trimmed) <= 4 || !ascii(trimmed[:4], "git~") {
+		return false
+	}
+	for i := 4; i < len(trimmed); i++ {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // vdiffReader reads the lines of a diff's body in order.
@@ -836,10 +877,14 @@ func sameState(a, b *vdiffState) bool {
 }
 
 // vdiffLinkProblem is why the target of a link the diff writes leaves the root or names .git
-// (section 5.6, step 8); empty when it does not.
+// (or an alias of it, isGitAlias), or cannot be a link's target at all (a NUL byte); empty when
+// it does not (section 5.6, step 8).
 func vdiffLinkProblem(path string, target []byte) string {
 	if !utf8.Valid(target) {
 		return "would become a link whose target is not UTF-8"
+	}
+	if bytes.IndexByte(target, 0) >= 0 {
+		return "would become a link whose target contains a NUL byte"
 	}
 	text := string(target)
 	if text == "" || strings.HasPrefix(text, "/") {
@@ -855,7 +900,7 @@ func vdiffLinkProblem(path string, target []byte) string {
 				return "would become a link that leads outside the directory"
 			}
 			resolved = resolved[:len(resolved)-1]
-		case isDotGit(segment):
+		case isGitAlias(segment):
 			return "would become a link into .git"
 		default:
 			resolved = append(resolved, segment)
@@ -891,16 +936,18 @@ func (d *VerifiedDiff) Check(dir string) error {
 //   - a patch that does not apply exactly, "bad_format"; a result that does not have its stated
 //     digest and mode, "digest_mismatch" with data.file;
 //   - a path written beneath a symbolic link of the result, or a link whose target leaves the
-//     root or names .git, "bad_path";
+//     root, names .git or a name NTFS or HFS+ reads as .git, or contains a NUL byte, "bad_path";
 //   - on Windows, a symbolic link the diff would create, "links_unsupported", and a path that
 //     cannot be a Windows file name, "windows_name", both with data.file.
 //
 // Then each new file is written to a temporary file in its directory (mode exactly 0644 or
 // 0755) and flushed, each link created as a temporary link, every temporary renamed into place,
 // deleted paths removed last (with the directories that leaves empty) and the directories
-// synced. Each path is replaced atomically, the diff as a whole is not: after an interruption,
-// applying it again fails with stale_revision naming the paths already written. An I/O error
-// is returned as it is.
+// synced. Just before each of these writes the directories above its path are checked again:
+// one that another process replaced by a symbolic link or a file meanwhile stops the
+// application there with "bad_path", so that no write goes through it. Each path is replaced
+// atomically, the diff as a whole is not: after an interruption, applying it again fails with
+// stale_revision naming the paths already written. An I/O error is returned as it is.
 func (d *VerifiedDiff) ApplyTo(dir string) error {
 	plan, err := d.prepare(dir)
 	if err != nil || plan == nil {
@@ -1103,10 +1150,35 @@ func windowsNameProblem(path string) string {
 	return ""
 }
 
+// vdiffChain checks, immediately before a write, that root and the first depth segments of
+// path under it are still directories and not symbolic links: step 4 checked them, but another
+// process may have replaced one since, and a write through the link would land wherever it
+// leads (outside the root, or in .git). Otherwise: bad_path with data.file. Like reins-tools'
+// host applier, which resolves each directory again before it writes, this narrows the window
+// to the moment between the check and the system call; without openat, which the Go standard
+// library does not offer for every write here, it cannot close it.
+func vdiffChain(root, path string, depth int) error {
+	at := root
+	parts := strings.Split(path, "/")
+	for i := 0; ; i++ {
+		info, err := os.Lstat(at)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if err != nil || !info.IsDir() {
+			return vdiffFileError(ReasonBadPath, path, "lies beneath a directory that was replaced (by a link, a file or nothing) while the diff was written")
+		}
+		if i == depth {
+			return nil
+		}
+		at = filepath.Join(at, parts[i])
+	}
+}
+
 // write performs step 9.
 func (p *vdiffPlan) write() error {
 	type temporary struct {
-		name, target string
+		name, target, path string
 	}
 	var temporaries []temporary
 	var created []string // directories this application created, outermost first
@@ -1126,22 +1198,32 @@ func (p *vdiffPlan) write() error {
 		}
 		target := filepath.Join(p.root, filepath.FromSlash(entry.path))
 		parent := filepath.Dir(target)
-		made, err := vdiffMkdirs(p.root, parent)
+		made, err := vdiffMkdirs(p.root, entry.path)
 		created = append(created, made...)
 		if err != nil {
 			cleanup()
 			return err
 		}
 		touched[parent] = true
-		name, err := vdiffTemporary(parent, node)
+		err = vdiffHook("temporary", parent)
+		if err == nil {
+			err = vdiffChain(p.root, entry.path, strings.Count(entry.path, "/"))
+		}
+		var name string
+		if err == nil {
+			name, err = vdiffTemporary(parent, node)
+		}
 		if err != nil {
 			cleanup()
 			return err
 		}
-		temporaries = append(temporaries, temporary{name: name, target: target})
+		temporaries = append(temporaries, temporary{name: name, target: target, path: entry.path})
 	}
 	for i, t := range temporaries {
 		err := vdiffHook("rename", t.target)
+		if err == nil {
+			err = vdiffChain(p.root, t.path, strings.Count(t.path, "/"))
+		}
 		if err == nil {
 			err = os.Rename(t.name, t.target)
 		}
@@ -1161,13 +1243,17 @@ func (p *vdiffPlan) write() error {
 		if err := vdiffHook("remove", target); err != nil {
 			return err
 		}
+		depth := strings.Count(entry.path, "/")
+		if err := vdiffChain(p.root, entry.path, depth); err != nil {
+			return err
+		}
 		if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		// Directories the deletion leaves empty go too, up to (not including) the root; the
 		// first one that stays is synced.
 		parent := filepath.Dir(target)
-		for parent != p.root && len(parent) > len(p.root) && os.Remove(parent) == nil {
+		for ; depth > 0 && vdiffChain(p.root, entry.path, depth-1) == nil && os.Remove(parent) == nil; depth-- {
 			parent = filepath.Dir(parent)
 		}
 		touched[parent] = true
@@ -1195,36 +1281,41 @@ func vdiffHook(kind, path string) error {
 	return vdiffWriteHook(kind, path)
 }
 
-// vdiffMkdirs creates dir and its missing parents below root (mode 0755) and returns those it
-// created, outermost first.
-func vdiffMkdirs(root, dir string) ([]string, error) {
-	var missing []string
-	for at := dir; at != root && len(at) > len(root); at = filepath.Dir(at) {
-		if _, err := os.Lstat(at); err == nil {
-			break
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return nil, err
-		}
-		missing = append(missing, at)
-	}
+// vdiffMkdirs creates the missing directories above path below root (mode 0755) and returns
+// those it created, outermost first. Each one that exists must be a directory, and each one
+// above a directory it creates is checked again just before (vdiffChain).
+func vdiffMkdirs(root, path string) ([]string, error) {
+	parts := strings.Split(path, "/")
 	var created []string
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := vdiffHook("mkdir", missing[i]); err != nil {
+	at := root
+	for depth := 1; depth < len(parts); depth++ {
+		at = filepath.Join(at, parts[depth-1])
+		info, err := os.Lstat(at)
+		if err == nil {
+			if !info.IsDir() {
+				return created, vdiffFileError(ReasonBadPath, path, "lies beneath a directory that was replaced (by a link or a file) while the diff was written")
+			}
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
 			return created, err
 		}
-		if err := os.Mkdir(missing[i], 0o755); err != nil {
+		if err := vdiffHook("mkdir", at); err != nil {
 			return created, err
 		}
-		created = append(created, missing[i])
+		if err := vdiffChain(root, path, depth-1); err != nil {
+			return created, err
+		}
+		if err := os.Mkdir(at, 0o755); err != nil {
+			return created, err
+		}
+		created = append(created, at)
 	}
 	return created, nil
 }
 
 // vdiffTemporary writes node to a new temporary file or link in dir and returns its name.
 func vdiffTemporary(dir string, node *vdiffNode) (string, error) {
-	if err := vdiffHook("temporary", dir); err != nil {
-		return "", err
-	}
 	if node.mode == ModeLink {
 		for attempt := 0; ; attempt++ {
 			var random [8]byte

@@ -359,8 +359,13 @@ func TestSubscriptionsCloseAndAbandon(t *testing.T) {
 			t.Fatal(ctx.Err())
 		}
 	}
-	if sub.Cursor() != waiting.Pending[0].Seq {
-		t.Fatalf("cursor %d", sub.Cursor())
+	// The cursor counts an event once its handoff completed, which the subscription records
+	// right after the receive: it may lag the receive for a moment, never run ahead of it.
+	for cursor := sub.Cursor(); cursor != waiting.Pending[0].Seq; cursor = sub.Cursor() {
+		if cursor > waiting.Pending[0].Seq || ctx.Err() != nil {
+			t.Fatalf("cursor %d, want %d", cursor, waiting.Pending[0].Seq)
+		}
+		time.Sleep(time.Millisecond)
 	}
 	if err := sub.Close(); err != nil {
 		t.Fatal(err)

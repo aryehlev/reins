@@ -16,9 +16,9 @@ from .config import Worker
 from .types import Effect
 
 __all__ = [
-    "READ", "LIST", "SEARCH", "DIFF", "WRITE", "APPLY_PATCH", "FORK", "GIT_STATUS", "GIT_DIFF", "GIT_LOG",
-    "GIT_SHOW", "CHECK", "CHECK_LIST", "EXEC_RUN", "ToolSet", "builtins", "is_builtin", "effects", "builtin",
-    "read_only", "editing", "host", "worker", "combine", "grants",
+    "READ", "LIST", "SEARCH", "DIFF", "WRITE", "APPLY_PATCH", "FORK", "DISCARD", "GIT_STATUS", "GIT_DIFF",
+    "GIT_LOG", "GIT_SHOW", "CHECK", "CHECK_LIST", "EXEC_RUN", "ToolSet", "builtins", "is_builtin", "effects",
+    "builtin", "read_only", "editing", "host", "worker", "combine", "grants",
 ]
 
 #: Reads a file of the workspace (fs.read).
@@ -35,6 +35,9 @@ WRITE = "workspace.write"
 APPLY_PATCH = "workspace.apply_patch"
 #: Forks the workspace into a new one (fs.read).
 FORK = "workspace.fork"
+#: Discards the workspace it runs in, a fork or another workspace that is not the run's default; a later use of
+#: it is not_found (fs.write; protocol revision 1.4).
+DISCARD = "workspace.discard"
 #: git status of the workspace (fs.read, exec).
 GIT_STATUS = "git.status"
 #: git diff (fs.read, exec).
@@ -58,6 +61,7 @@ _EFFECTS: dict[str, tuple[str, ...]] = {
     WRITE: (Effect.FS_WRITE,),
     APPLY_PATCH: (Effect.FS_WRITE,),
     FORK: (Effect.FS_READ,),
+    DISCARD: (Effect.FS_WRITE,),
     GIT_STATUS: (Effect.FS_READ, Effect.EXEC),
     GIT_DIFF: (Effect.FS_READ, Effect.EXEC),
     GIT_LOG: (Effect.FS_READ, Effect.EXEC),

@@ -291,7 +291,16 @@ async fn a_pipe_host_sees_the_runs_of_a_principal_limited_to_its_own() {
     let get = |target: &'static str| {
         let auth = mixed.host_auth.clone();
         let address = mixed.address;
-        async move { send(address, "GET", target, &[("Authorization", auth.as_str())], None).await }
+        async move {
+            send(
+                address,
+                "GET",
+                target,
+                &[("Authorization", auth.as_str())],
+                None,
+            )
+            .await
+        }
     };
     assert_eq!(get("/v1/runs/h1/result").await.status, 200);
     let theirs = get("/v1/runs/p1/result").await;

@@ -1671,7 +1671,12 @@ async fn a_remote_worker_serves_the_policy_over_leases() {
         decide["request"]["event"]["error"]["code"], "denied",
         "{decide}"
     );
-    let reply = answer(&server, &decide, json!({"type": "finish", "output": "done"})).await;
+    let reply = answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
     assert_eq!(reply.status, 200, "{:?}", reply.json());
     assert_eq!(server.settle("r1").await["status"], "completed");
     server.stop().await;

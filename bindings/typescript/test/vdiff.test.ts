@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 
@@ -248,6 +248,120 @@ describe("an application interrupted at each of its writes", { skip: posixOnly }
       checkError(await rejection(diff.check(root)), "stale_revision", { paths: written, expected: "rev_a" });
       checkError(await rejection(diff.applyTo(root)), "stale_revision", { paths: written, expected: "rev_a" });
       assert.deepEqual(snapshot(root), before, "a refused application changed the directory");
+    });
+  }
+});
+
+function createLink(path: string, target: string): string {
+  return `diff --git a/${path} b/${path}\nnew file mode 120000\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,1 @@\n+${target}\n\\ No newline at end of file\n`;
+}
+
+// A segment NTFS or HFS+ reads as .git (an 8.3 short name, an ignorable code point, a trailing
+// dot or space, an alternate data stream) is refused like .git, on every platform, as a path
+// (step 2) and inside a link's target (step 8), as reins-tools refuses it; names that only look
+// alike apply. Revert check: with the ASCII-only .git comparison these parse and apply.
+describe("aliases of .git", () => {
+  for (const path of [
+    "GIT~1/hooks/pre-commit",
+    "sub/git~12/config",
+    ".g\u200cit/hooks/pre-commit",
+    ".\ufeffgit/config",
+    "\u206a.GiT\u202e/config",
+    ".git./hooks/x",
+    ".git. ./x",
+    ".git:stream/x",
+    ".GIT::$INDEX_ALLOCATION/x",
+  ]) {
+    test(`the path ${JSON.stringify(path)} is refused`, () => {
+      checkError(parseRefusal(build([[path, null, "evil\n"]], createText(path, "evil"))), "validation_failed", {
+        stage: "input",
+        reason: "bad_path",
+        file: path,
+      });
+    });
+  }
+  for (const target of ["GIT~1/hooks", "x/../.g\u200dit/config", ".git./config", "sub/.Git:x/y", "git~3"]) {
+    test(`the link target ${JSON.stringify(target)} is refused`, { skip: posixOnly }, async (t) => {
+      const root = tempDir(t, "reins-ts-vdiff-");
+      const diff = VerifiedDiff.parse(build([["l", null, target, undefined, VerifiedMode.Link]], createLink("l", target)));
+      checkError(await rejection(diff.applyTo(root)), "validation_failed", { stage: "input", reason: "bad_path", file: "l" });
+      assert.deepEqual(snapshot(root), {});
+    });
+  }
+  for (const path of [".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"]) {
+    test(`${JSON.stringify(path)} only looks alike and applies`, async (t) => {
+      const root = tempDir(t, "reins-ts-vdiff-");
+      await VerifiedDiff.parse(build([[path, null, "x\n"]], createText(path, "x"))).applyTo(root);
+      assert.deepEqual(readTree(root), { [path]: ["file", hex("x\n")] });
+    });
+  }
+});
+
+// A link target with a NUL byte cannot be written: step 8 refuses it as bad_path with data.file,
+// a ReinsError like every other refusal, and nothing is written. Revert check: without the NUL
+// rule applyTo rejects with the TypeError (ERR_INVALID_ARG_VALUE) of fs.symlink.
+test("a NUL in a link target is bad_path", async (t) => {
+  const root = tempDir(t, "reins-ts-vdiff-");
+  const target = "a\u0000b";
+  const diff = VerifiedDiff.parse(build([["l", null, target, undefined, VerifiedMode.Link]], createLink("l", target)));
+  const data = { stage: "input", reason: "bad_path", file: "l" };
+  checkError(await rejection(diff.check(root)), "validation_failed", data);
+  checkError(await rejection(diff.applyTo(root)), "validation_failed", data);
+  assert.deepEqual(snapshot(root), {});
+});
+
+// A directory of the diff replaced by a symbolic link to a directory outside the root while the
+// diff is written (by another process, here by the write hook just before each kind of write) is
+// refused with bad_path at that write: nothing is created, renamed or deleted outside the root.
+// Revert check: without checkChain the file lands (or is deleted) outside the root.
+describe("each write checks the directories above its path again", { skip: posixOnly }, () => {
+  const modify = build([["src/a.txt", "one\n", "ONE\n"]], "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n");
+  const create = build(
+    [["src/new/b.txt", null, "b\n"]],
+    "diff --git a/src/new/b.txt b/src/new/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/new/b.txt\n@@ -0,0 +1,1 @@\n+b\n",
+  );
+  const remove = build(
+    [["src/gone.txt", "bye\n", null]],
+    "diff --git a/src/gone.txt b/src/gone.txt\ndeleted file mode 100644\n--- a/src/gone.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n",
+  );
+  const cases: [kind: string, name: string, text: string, file: string][] = [
+    ["mkdir", "create", create, "src/new/b.txt"],
+    ["temporary", "modify", modify, "src/a.txt"],
+    ["temporary", "create", create, "src/new/b.txt"],
+    ["rename", "modify", modify, "src/a.txt"],
+    ["rename", "create", create, "src/new/b.txt"],
+    ["remove", "delete", remove, "src/gone.txt"],
+  ];
+  for (const [kind, name, text, file] of cases) {
+    test(`${kind}-${name}`, async (t) => {
+      const base = tempDir(t, "reins-ts-vdiff-");
+      const root = join(base, "root");
+      const outside = join(base, "outside");
+      mkdirSync(join(root, "src"), { recursive: true });
+      mkdirSync(outside);
+      writeFileSync(join(root, "src", "a.txt"), "one\n");
+      writeFileSync(join(root, "src", "gone.txt"), "bye\n");
+      const moved = join(outside, "moved");
+      let swapped = false;
+      internals.writeHook = (write) => {
+        if (write === kind && !swapped) {
+          swapped = true;
+          renameSync(join(root, "src"), moved);
+          symlinkSync(moved, join(root, "src"));
+        }
+      };
+      t.after(() => (internals.writeHook = undefined));
+      let error: unknown;
+      try {
+        await VerifiedDiff.parse(text).applyTo(root);
+      } catch (caught) {
+        error = caught;
+      }
+      internals.writeHook = undefined;
+      assert.ok(swapped, `no ${kind} write`);
+      // Outside the root: the directory as it was moved there, untouched.
+      assert.deepEqual(snapshot(outside), { moved: "dir", "moved/a.txt": "one\n", "moved/gone.txt": "bye\n" }, String(error));
+      checkError(error, "validation_failed", { stage: "input", reason: "bad_path", file });
     });
   }
 });

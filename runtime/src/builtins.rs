@@ -90,21 +90,23 @@ impl Drop for StateDir {
 pub(crate) async fn open_store(settings: &Settings) -> Result<Arc<dyn Store>, RuntimeError> {
     match &settings.store {
         StoreSetting::Memory => Ok(Arc::new(MemoryStore::new())),
-        StoreSetting::Sqlite(path) => reins_sqlite::SqliteStore::open_with(path.clone(), settings.sqlite.options())
-            .await
-            .map(|store| Arc::new(store) as Arc<dyn Store>)
-            .map_err(|error| {
-                let reason = error
-                    .data_member("reason")
-                    .and_then(|reason| reason.as_str())
-                    .map(|reason| format!(" ({reason})"))
-                    .unwrap_or_default();
-                RuntimeError::Setup(format!(
-                    "the store sqlite:{} cannot be opened: {}{reason}",
-                    path.display(),
-                    error.message
-                ))
-            }),
+        StoreSetting::Sqlite(path) => {
+            reins_sqlite::SqliteStore::open_with(path.clone(), settings.sqlite.options())
+                .await
+                .map(|store| Arc::new(store) as Arc<dyn Store>)
+                .map_err(|error| {
+                    let reason = error
+                        .data_member("reason")
+                        .and_then(|reason| reason.as_str())
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    RuntimeError::Setup(format!(
+                        "the store sqlite:{} cannot be opened: {}{reason}",
+                        path.display(),
+                        error.message
+                    ))
+                })
+        }
     }
 }
 

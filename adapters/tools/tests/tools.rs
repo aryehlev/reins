@@ -1269,6 +1269,53 @@ async fn git_tools_without_git() {
 // exec.run
 // ----------------------------------------------------------------------------------------
 
+/// Review finding S8P2-SPEC-01: a root name such as `c:x` is legal on Linux and macOS, but every
+/// verified-diff applier refuses it as a drive prefix (section 5.6 step 2). A command that
+/// creates one, or an origin that holds one, must not make the run's diff unappliable: the walk
+/// leaves the name out (like a name with a backslash), and the rest of the change applies.
+#[cfg(unix)]
+#[tokio::test]
+async fn names_like_drive_prefixes_stay_out_of_the_run_diff() {
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[("a.txt", b"a\n"), ("d:notes.txt", b"origin\n")],
+    )
+    .await;
+    let ws = &fixture.workspace;
+    let base = ws.base_revision();
+    let tool = ExecTool::new(
+        Arc::new(Executor::new()),
+        vec![ExecRule::prefix(&["sh", "-c"])],
+    );
+    let ran = invoke(
+        &tool,
+        ws,
+        json!({"argv": ["sh", "-c", "printf new > c:x; printf 'A\\n' > a.txt; mkdir -p dir; printf ok > dir/c:y"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ran["exit_code"], 0, "{ran}");
+    assert!(ws.path().join("c:x").exists());
+    let diff = ws.diff(&base).await.unwrap();
+    let paths: Vec<&str> = diff.files.iter().map(|file| file.path.as_str()).collect();
+    assert_eq!(paths, ["a.txt", "dir/c:y"], "{}", diff.text);
+    let mut skipped = ws.skipped();
+    skipped.sort();
+    assert_eq!(skipped, ["c:x", "d:notes.txt"]);
+    // The disposable copy still holds the origin's odd name, as it holds other skipped names.
+    assert_eq!(fs::read(ws.path().join("d:notes.txt")).unwrap(), b"origin\n");
+
+    // The run's diff applies to a copy of the origin.
+    let target = fixture._dir.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("a.txt"), "a\n").unwrap();
+    let verified = reins_tools::VerifiedDiff::parse(&diff.text).unwrap();
+    verified.apply_to(&target).unwrap();
+    assert_eq!(fs::read(target.join("a.txt")).unwrap(), b"A\n");
+    assert_eq!(fs::read(target.join("dir/c:y")).unwrap(), b"ok");
+    assert!(!target.join("c:x").exists());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn exec_run_runs_only_allowlisted_commands() {

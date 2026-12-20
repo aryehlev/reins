@@ -472,9 +472,12 @@ pub trait WorkspaceProvider: Send + Sync {
 
     /// Release every workspace of a run that has ended, when its retention period is over
     /// (section 10.3, revision 1.4). It never changes the run's result, events or artifacts,
-    /// and releasing a released run succeeds. The default keeps everything.
-    async fn release_run(&self, _run: &RunId) -> Result<(), ErrorObject> {
-        Ok(())
+    /// and releasing a released run succeeds. `Ok(true)` when the provider held something of
+    /// the run and let it go, `Ok(false)` when there was nothing to release (a repeat, or a run
+    /// without workspaces here), so that a sweeper counts and reports only real work. The
+    /// default keeps everything and returns `Ok(false)`.
+    async fn release_run(&self, _run: &RunId) -> Result<bool, ErrorObject> {
+        Ok(false)
     }
 }
 
@@ -660,11 +663,14 @@ impl Revisions {
     }
 
     /// `run` uses no revision any more: forget the snapshots no other run uses.
-    fn release(&mut self, run: &RunId) {
+    /// Forget that `run` uses any snapshot; whether it used one.
+    fn release(&mut self, run: &RunId) -> bool {
+        let mut used = false;
         self.snapshots.retain(|_, snapshot| {
-            snapshot.runs.remove(run);
+            used |= snapshot.runs.remove(run);
             !snapshot.runs.is_empty()
         });
+        used
     }
 }
 
@@ -1032,12 +1038,13 @@ impl MemoryWorkspaces {
     }
 
     /// Forget every workspace of a run, and every revision no other run uses.
-    pub fn remove_run(&self, run: &RunId) {
+    pub fn remove_run(&self, run: &RunId) -> bool {
         let removed = lock(&self.runs).remove(run);
+        let had = removed.is_some();
         if let Some(entry) = removed {
             lock(&entry.family.members).clear();
         }
-        lock(&self.revisions).release(run);
+        lock(&self.revisions).release(run) || had
     }
 
     /// Make the next [`discard`](WorkspaceProvider::discard) stop after its tombstone, as if
@@ -1206,9 +1213,8 @@ impl WorkspaceProvider for MemoryWorkspaces {
         Ok(())
     }
 
-    async fn release_run(&self, run: &RunId) -> Result<(), ErrorObject> {
-        self.remove_run(run);
-        Ok(())
+    async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
+        Ok(self.remove_run(run))
     }
 }
 
@@ -1738,8 +1744,9 @@ mod tests {
             shared.clone(),
         ));
         let opener = provider.open(request).await.unwrap();
-        provider.release_run(&run("run_a")).await.unwrap();
-        provider.release_run(&run("run_a")).await.unwrap();
+        assert!(provider.release_run(&run("run_a")).await.unwrap());
+        // A repeat has nothing to release.
+        assert!(!provider.release_run(&run("run_a")).await.unwrap());
         assert!(provider.get(&run("run_a"), &ws("ws_1")).is_none());
         // The revision the opener uses stays; the source's own later revision is gone.
         assert!(opener
@@ -1840,6 +1847,6 @@ mod tests {
         }
         let error = Plain.discard(&run("r"), &ws("ws_2")).await.unwrap_err();
         assert_eq!(error.code, ErrorCode::ToolFailed);
-        Plain.release_run(&run("r")).await.unwrap();
+        assert!(!Plain.release_run(&run("r")).await.unwrap());
     }
 }

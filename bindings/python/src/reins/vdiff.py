@@ -175,8 +175,24 @@ def _side(entry: dict[str, Any], digest_key: str, mode_key: str) -> _State | Non
     return (digest, mode)
 
 
-def _is_dot_git(segment: str) -> bool:
-    return len(segment) == 4 and segment.isascii() and segment.lower() == ".git"
+# The code points HFS+ ignores in names (git's is_hfs_dotgit list).
+_HFS_IGNORABLE = re.compile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
+
+
+def _is_git_alias(segment: str) -> bool:
+    """Whether a segment is .git, or a name NTFS or HFS+ reads as .git, as reins-tools' is_git_alias and git's
+    is_ntfs_dotgit and is_hfs_dotgit decide: .git in any ASCII letter case once the code points HFS+ ignores
+    (U+200C-U+200F, U+202A-U+202E, U+206A-U+206F, U+FEFF) are removed, everything from the first ":" (an NTFS
+    alternate data stream) is cut and trailing dots and spaces (which Win32 drops) are trimmed; or the 8.3 short
+    name "git~" followed by digits. Every platform refuses them, because a checkout written on one may be read
+    on another."""
+    trimmed = _HFS_IGNORABLE.sub("", segment).split(":", 1)[0].rstrip(". ")
+    if not trimmed.isascii():
+        return False
+    lowered = trimmed.lower()
+    if lowered == ".git":
+        return True
+    return len(lowered) > 4 and lowered.startswith("git~") and all("0" <= c <= "9" for c in lowered[4:])
 
 
 def _path_problem(path: str) -> str | None:
@@ -192,8 +208,8 @@ def _path_problem(path: str) -> str | None:
     for segment in path.split("/"):
         if segment in ("", ".", ".."):
             return "has an empty, `.` or `..` segment"
-        if _is_dot_git(segment):
-            return "has a `.git` segment"
+        if _is_git_alias(segment):
+            return "has a `.git` segment, or one that NTFS or HFS+ reads as `.git`"
     return None
 
 
@@ -449,11 +465,14 @@ def _state(node: _Node | None) -> _State | None:
 
 
 def _link_problem(path: str, target: bytes) -> str | None:
-    """Why the target of a link the diff writes leaves the root or names .git (step 8); None when not."""
+    """Why the target of a link the diff writes leaves the root or names .git (or an alias of it,
+    :func:`_is_git_alias`), or cannot be a link's target at all (a NUL byte); None when not (step 8)."""
     try:
         text = target.decode("utf-8")
     except UnicodeDecodeError:
         return "would become a link whose target is not UTF-8"
+    if "\x00" in text:
+        return "would become a link whose target contains a NUL byte"
     if not text or text.startswith("/"):
         return "would become a link with an empty or absolute target"
     resolved = path.split("/")[:-1]
@@ -465,7 +484,7 @@ def _link_problem(path: str, target: bytes) -> str | None:
                 return "would become a link that leads outside the directory"
             resolved.pop()
             continue
-        if _is_dot_git(segment):
+        if _is_git_alias(segment):
             return "would become a link into .git"
         resolved.append(segment)
     return None
@@ -512,8 +531,9 @@ class VerifiedDiff:
     def parse(cls, text: Union[bytes, str]) -> "VerifiedDiff":
         """Check a verified diff's text: its header lines, its paths and its body (steps 1 to 3 of section
         5.6). A refusal is an :class:`~reins.Error` with code ``validation_failed``, ``data.stage``
-        ``input`` and ``data.reason`` ``bad_format``, or ``bad_path`` with ``data.file``. The empty text is
-        the diff of no change."""
+        ``input`` and ``data.reason`` ``bad_format``, or ``bad_path`` with ``data.file``. Besides ``.git``,
+        step 2 refuses every segment NTFS or HFS+ reads as ``.git`` (``GIT~1``, ``.git.``, ``.git:x``,
+        ``.g\u200cit``), on every platform, as reins-tools does. The empty text is the diff of no change."""
         if isinstance(text, str):
             try:
                 raw = text.encode("utf-8")
@@ -588,17 +608,19 @@ class VerifiedDiff:
           (every such path, in the order of the diff) and ``data.expected`` (``base_revision``);
         * a patch that does not apply exactly, ``bad_format``; a result that does not have its stated digest
           and mode, ``digest_mismatch`` with ``data.file``;
-        * a path written beneath a symbolic link of the result, or a link whose target leaves the root or
-          names ``.git``, ``bad_path``;
+        * a path written beneath a symbolic link of the result, or a link whose target leaves the root, names
+          ``.git`` or a name NTFS or HFS+ reads as ``.git``, or contains a NUL byte, ``bad_path``;
         * on Windows, a symbolic link the diff would create, ``links_unsupported``, and a path that cannot
           be a Windows file name, ``windows_name``, both with ``data.file``.
 
         Then each new file is written to a temporary file in its directory (mode exactly 0644 or 0755) and
         flushed, each link created as a temporary link, every temporary renamed into place, deleted paths
-        removed last (with the directories that leaves empty) and the directories synced. Each path is
-        replaced atomically, the diff as a whole is not: after an interruption, applying it again fails with
-        ``stale_revision`` naming the paths already written. An I/O error is raised as it is
-        (:class:`OSError`)."""
+        removed last (with the directories that leaves empty) and the directories synced. Just before each of
+        these writes the directories above its path are checked again: one that another process replaced by a
+        symbolic link or a file meanwhile stops the application there with ``bad_path``, so that no write goes
+        through it. Each path is replaced atomically, the diff as a whole is not: after an interruption,
+        applying it again fails with ``stale_revision`` naming the paths already written. An I/O error is raised
+        as it is (:class:`OSError`)."""
         plan = self._prepare(directory)
         if plan is not None:
             plan.write()
@@ -719,6 +741,30 @@ def _hook(kind: str, path: str) -> None:
         _write_hook(kind, path)
 
 
+def _chain(root: str, path: str, depth: int) -> None:
+    """Check, immediately before a write, that root and the first depth segments of path under it are still
+    directories and not symbolic links: step 4 checked them, but another process may have replaced one since,
+    and a write through the link would land wherever it leads (outside the root, or in .git). Otherwise:
+    bad_path with data.file. Like reins-tools' host applier, which resolves each directory again before it
+    writes, this narrows the window to the moment between the check and the system call; it does not close
+    it."""
+    parts = path.split("/")
+    at = root
+    for index in range(depth + 1):
+        try:
+            info = os.lstat(at)
+        except FileNotFoundError:
+            info = None
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            raise _file_error(
+                REASON_BAD_PATH,
+                path,
+                "lies beneath a directory that was replaced (by a link, a file or nothing) while the diff was written",
+            )
+        if index < depth:
+            at = os.path.join(at, parts[index])
+
+
 class _Plan:
     """What apply_to writes once every check passed (step 9)."""
 
@@ -726,11 +772,11 @@ class _Plan:
         self.root, self.entries, self.updated = root, entries, updated
 
     def write(self) -> None:
-        temporaries: list[tuple[str, str]] = []  # (temporary, target)
+        temporaries: list[tuple[str, str, str]] = []  # (temporary, target, path)
         created: list[str] = []  # directories this application created, outermost first
 
         def cleanup() -> None:
-            for name, _ in temporaries:
+            for name, _, _ in temporaries:
                 try:
                     os.unlink(name)
                 except OSError:
@@ -748,15 +794,18 @@ class _Plan:
                     continue
                 target = os.path.join(self.root, *entry.path.split("/"))
                 parent = os.path.dirname(target)
-                self._mkdirs(parent, created)
+                self._mkdirs(entry.path, created)
                 touched.add(parent)
-                temporaries.append((_temporary(parent, node), target))
+                _hook("temporary", parent)
+                _chain(self.root, entry.path, entry.path.count("/"))
+                temporaries.append((_temporary(parent, node), target, entry.path))
         except BaseException:
             cleanup()
             raise
-        for index, (name, target) in enumerate(temporaries):
+        for index, (name, target, path) in enumerate(temporaries):
             try:
                 _hook("rename", target)
+                _chain(self.root, path, path.count("/"))
                 os.replace(name, target)
             except BaseException:
                 # The temporaries not renamed yet go; a directory that now holds a renamed path is not
@@ -769,6 +818,8 @@ class _Plan:
                 continue
             target = os.path.join(self.root, *entry.path.split("/"))
             _hook("remove", target)
+            depth = entry.path.count("/")
+            _chain(self.root, entry.path, depth)
             try:
                 os.unlink(target)
             except FileNotFoundError:
@@ -776,38 +827,48 @@ class _Plan:
             # Directories the deletion leaves empty go too, up to (not including) the root; the first one
             # that stays is synced.
             parent = os.path.dirname(target)
-            while parent != self.root and len(parent) > len(self.root):
+            while depth > 0:
                 try:
+                    _chain(self.root, entry.path, depth - 1)
                     os.rmdir(parent)
-                except OSError:
+                except (OSError, Error):
                     break
                 parent = os.path.dirname(parent)
+                depth -= 1
             touched.add(parent)
         if os.name == "nt":
             return  # directories cannot be flushed there
         for directory in sorted(touched):
             _sync_dir(directory)
 
-    def _mkdirs(self, directory: str, created: list[str]) -> None:
-        """Create directory and its missing parents below the root (mode 0755), recording each."""
-        missing = []
-        at = directory
-        while at != self.root and len(at) > len(self.root):
+    def _mkdirs(self, path: str, created: list[str]) -> None:
+        """Create the missing directories above path below the root (mode 0755), outermost first, recording
+        each. Each one that exists must be a directory, and each one above a directory it creates is checked
+        again just before (:func:`_chain`)."""
+        parts = path.split("/")
+        at = self.root
+        for depth in range(1, len(parts)):
+            at = os.path.join(at, parts[depth - 1])
             try:
-                os.lstat(at)
-                break
+                info = os.lstat(at)
             except FileNotFoundError:
-                missing.append(at)
-            at = os.path.dirname(at)
-        for path in reversed(missing):
-            _hook("mkdir", path)
-            os.mkdir(path, 0o755)
-            created.append(path)
+                info = None
+            if info is not None:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise _file_error(
+                        REASON_BAD_PATH,
+                        path,
+                        "lies beneath a directory that was replaced (by a link or a file) while the diff was written",
+                    )
+                continue
+            _hook("mkdir", at)
+            _chain(self.root, path, depth - 1)
+            os.mkdir(at, 0o755)
+            created.append(at)
 
 
 def _temporary(directory: str, node: _Node) -> str:
     """Write node to a new temporary file or link in directory; its name."""
-    _hook("temporary", directory)
     mode, content = node
     if mode == MODE_LINK:
         target = content.decode("utf-8")

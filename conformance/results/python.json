@@ -115,6 +115,19 @@
       "transport": "pipes"
     },
     {
+      "digest": "b87c814d2b3444db09e8944c8c60ac29091a36f85bf957e378351d11dbac7dc3",
+      "name": "http-run-scope",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Principals and the runs they reach exist only over HTTP: a pipe's host reaches every run of its runtime.",
+      "digest": "b87c814d2b3444db09e8944c8c60ac29091a36f85bf957e378351d11dbac7dc3",
+      "name": "http-run-scope",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
       "digest": "dadc301aaa04930ac16d938a24b65ea481adb969e6d6dd7bb193ad09b37f5221",
       "name": "http-start-denied-settings",
       "outcome": "passed",
@@ -332,6 +345,19 @@
       "transport": "pipes"
     },
     {
+      "detail": "The policy is of kind host, which only a host connection serves; permissions-worker-policy-cancelled plays the same over HTTP with a policy of kind worker.",
+      "digest": "7e53054a8ff18e4f721fbe8d57ed0c9b96058b37de60cf2a5ad8362058399710",
+      "name": "permissions-host-policy-cancelled",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "7e53054a8ff18e4f721fbe8d57ed0c9b96058b37de60cf2a5ad8362058399710",
+      "name": "permissions-host-policy-cancelled",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "5d6728e3e85105ed1704fbc881fafbad33ea2a63026ee5f75c20d3aa616b4885",
       "name": "permissions-isolation-unavailable",
       "outcome": "passed",
@@ -392,6 +418,32 @@
       "transport": "pipes"
     },
     {
+      "digest": "639c4ce8736ffa627096c1c543437f9df6d5d76d7842b1ce0e5fe8f610dff6e8",
+      "name": "permissions-worker-policy",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "On a pipe the host serves its policy itself, as a policy of kind host; a policy of kind worker served by the host's remote worker exists only over HTTP.",
+      "digest": "639c4ce8736ffa627096c1c543437f9df6d5d76d7842b1ce0e5fe8f610dff6e8",
+      "name": "permissions-worker-policy",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
+      "digest": "e0a089eda64015531c87201e5ffebbc0c61ea488bd54ed0dcf5c5b018f56f596",
+      "name": "permissions-worker-policy-cancelled",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "On a pipe the host serves its policy itself, as a policy of kind host: that is permissions-host-policy-cancelled.",
+      "digest": "e0a089eda64015531c87201e5ffebbc0c61ea488bd54ed0dcf5c5b018f56f596",
+      "name": "permissions-worker-policy-cancelled",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
       "digest": "d1e1b2624baabb27569db6052404b7f52aa0ece0c5244a386f7c2f4e20468580",
       "name": "recovery-close-awaiting-input",
       "outcome": "passed",
@@ -424,6 +476,18 @@
     {
       "digest": "566c8d555dfd603bf166a8d4d92c8a9afd823434e52a0fa588761f8ba758f333",
       "name": "recovery-kill-during-tool",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "adcf05d8ccb96022e7568d7aa0f5bb3adc48b583b5fa9550c8acf3926fab66a1",
+      "name": "recovery-kill-takeover",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "adcf05d8ccb96022e7568d7aa0f5bb3adc48b583b5fa9550c8acf3926fab66a1",
+      "name": "recovery-kill-takeover",
       "outcome": "passed",
       "transport": "pipes"
     },
@@ -709,6 +773,18 @@
     {
       "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "7c89b3c0c2a4468a9f9005e564d8138d5fa1bf6b914ab259da80de95bbc3bfdb",
+      "name": "workspaces-discard-fork",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "7c89b3c0c2a4468a9f9005e564d8138d5fa1bf6b914ab259da80de95bbc3bfdb",
+      "name": "workspaces-discard-fork",
       "outcome": "passed",
       "transport": "pipes"
     }

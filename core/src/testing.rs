@@ -23,7 +23,9 @@ use async_trait::async_trait;
 use reins_protocol::ident::{EffectId, RunId};
 use serde_json::Value;
 
-use crate::store::{ArtifactRecord, Commit, EffectRecord, Reclaimed, Store, StoreError, StoredRun};
+use crate::store::{
+    ArtifactRecord, Commit, EffectRecord, FinalRuns, Reclaimed, Store, StoreError, StoredRun,
+};
 
 pub mod store_suite;
 pub mod workspace_suite;
@@ -212,7 +214,7 @@ impl Store for FaultyStore {
         ended_before_ms: u64,
         after: Option<&RunId>,
         limit: usize,
-    ) -> Result<Vec<RunId>, StoreError> {
+    ) -> Result<FinalRuns, StoreError> {
         self.alive()?;
         self.inner.final_runs(ended_before_ms, after, limit).await
     }

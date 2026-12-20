@@ -778,9 +778,11 @@ class Connection:
                 self.send_error(msg_id, invalid(f"the policy query cannot be read: {exc}", "/args"))
                 return
             query.run = message["run"]
+            query.deadline = deadline
             method = policy_method(policy)
 
             async def run_policy(entry: _Inbound) -> dict[str, Any]:
+                query.cancelled = entry.cancelled
                 decision = await call_handler(method, query)
                 if isinstance(decision, str):
                     decision = PolicyDecision(decision)

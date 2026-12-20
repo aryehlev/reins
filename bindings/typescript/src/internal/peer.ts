@@ -439,7 +439,7 @@ export class Responder {
         if (served === undefined || (this.role === "worker" && !this.policiesListed)) return unsupported();
         const query = (isTreeObject(args) ? args : {}) as Record<string, unknown>;
         this.serve(id, deadline, "internal", `the policy ${name}`, async (signal) => {
-          const decision = await served.decide({ ...(query as object), run, signal } as PolicyQuery);
+          const decision = await served.decide({ ...(query as object), run, deadline, signal } as PolicyQuery);
           const reply = replyHead(id);
           reply["value"] = toTree(decision);
           return reply;

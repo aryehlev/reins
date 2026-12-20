@@ -56,7 +56,12 @@ FINAL = ("completed", "failed", "cancelled")
 HOST_WORKER = "conformance-host"
 #: The endpoint's principals other than the host, by the scenario's name for them ("unknown" has none: its
 #: token is in no settings).
-PRINCIPALS = {"restricted": "conformance-restricted", "limited": "conformance-limited", "unknown": ""}
+PRINCIPALS = {
+    "restricted": "conformance-restricted",
+    "limited": "conformance-limited",
+    "tenant": "conformance-tenant",
+    "unknown": "",
+}
 
 
 def timeout_of(step: dict[str, Any]) -> float:
@@ -335,15 +340,7 @@ class Host:
             except ScenarioError as exc:
                 self.problem(f"{kind} {name}: {exc}")
         if reply.get("block"):
-            try:
-                await asyncio.sleep(min(60.0, max(0.0, call.remaining())))
-            except asyncio.CancelledError:
-                # The binding cancels the handler for the runtime's cancel notification (call.cancelled is
-                # then set), for the deadline, and when the connection ends.
-                if call.cancelled.is_set():
-                    self.count_cancel(kind, name)
-                raise
-            raise reins.Error(reins.Code.DEADLINE_EXCEEDED, f"{kind} {name} was not cancelled")
+            await self._block(kind, name, call)
         if isinstance(reply.get("hold"), str):
             # Over HTTP the invocation is a lease of the host's remote worker, which keeps it (and this
             # handler) alive while it waits, across a restart of the runtime too (durable_leases).
@@ -364,6 +361,19 @@ class Host:
             raise reins.Error(reins.Code.INTERNAL, str(exc)) from None
         evidence = [reins.Evidence.from_json(item) for item in reply.get("evidence", [])]
         return value, evidence
+
+    async def _block(self, kind: str, name: str, call: Any) -> None:
+        """Never answer: wait until the call is cancelled (counted) or its deadline passes, at most 60 s."""
+        remaining = call.remaining()
+        try:
+            await asyncio.sleep(min(60.0, 60.0 if remaining is None else remaining))
+        except asyncio.CancelledError:
+            # The binding cancels the handler for the runtime's cancel notification (call.cancelled is then
+            # set), for the deadline, and when the connection ends.
+            if call.cancelled.is_set():
+                self.count_cancel(kind, name)
+            raise
+        raise reins.Error(reins.Code.DEADLINE_EXCEEDED, f"{kind} {name} was not cancelled")
 
     def _tool(self, name: str, spec: dict[str, Any]) -> Callable[..., Any]:
         async def invoke(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
@@ -394,6 +404,10 @@ class Host:
             for rule in rules:
                 if "when" in rule and check(rule["when"], request) is not None:
                     continue
+                if rule.get("block"):
+                    # A rule with block never answers: it waits for the runtime's cancel (counted) or for the
+                    # query's deadline, as a block reply of a tool does.
+                    await self._block("policy", name, query)
                 return reins.PolicyDecision(rule["decision"], rule.get("reason"), rule.get("deadline_ms"))
             return reins.policy_deny("no rule of the scenario's policy matches")
 
@@ -841,9 +855,9 @@ class Runner:
         if self.server is None:
             await self.start_server()
         assert self.server is not None
+        # The remote worker serves the host's policies too: it announces them a second time once the response
+        # lists the worker capability policies (protocol section 11.6, revision 1.4).
         options = self.host.options()
-        if options.get("policies"):
-            raise Problem("the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http")
         return await asyncio.wait_for(
             aio.connect_http(self.server.endpoint, self.server.tokens["conformance-host"], worker=HOST_WORKER, **options),
             CALL_TIMEOUT,
@@ -856,6 +870,7 @@ class Runner:
             Principal("conformance-host", host=True, workers=[HOST_WORKER], act_for_others=True, process_workers=True),
             Principal("conformance-restricted", workers=["conformance-nobody"]),
             Principal("conformance-limited", host=True),
+            Principal("conformance-tenant", host=True, runs="own"),
         ]
         if remote:
             principals.append(Principal("conformance-workers", workers=remote))

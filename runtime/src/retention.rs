@@ -12,8 +12,10 @@
 //!    sweeper finds runs through the store, so a crash between the two leaves a run that the next
 //!    sweep finds again;
 //! 3. the objects and manifests no run uses any more are collected
-//!    ([`DirWorkspaces::collect_garbage`], which empties the trash too); a partition busy with a
-//!    snapshot is collected by a later sweep;
+//!    ([`DirWorkspaces::collect_garbage_if_pending`], which empties the trash too), but only when
+//!    there can be something to collect: at the first sweep (what a crash or another process
+//!    left), after a sweep that released a run's workspaces, and after a collection that found a
+//!    partition busy with a snapshot or failed. A sweep that released nothing reads no marker;
 //! 4. after a sweep that deleted a run, up to `reclaim_pages` pages of the store file are given
 //!    back to the file system ([`Store::reclaim`]).
 //!
@@ -37,7 +39,8 @@ use crate::settings::RetentionSettings;
 /// What one sweep did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SweepReport {
-    /// Runs whose workspaces were released (repeats included: a release can be repeated).
+    /// Runs whose workspaces were released: only runs the provider still held something of
+    /// (a repeated release of a released run is not counted).
     pub released: usize,
     /// Runs deleted from the store.
     pub deleted: usize,
@@ -47,6 +50,13 @@ pub(crate) struct SweepReport {
     pub collected: usize,
     /// Partitions the garbage collection found busy (tried again by the next sweep).
     pub busy: usize,
+}
+
+impl SweepReport {
+    /// Whether the sweep changed anything (what is worth a line in the log).
+    fn changed(&self) -> bool {
+        self.released > 0 || self.deleted > 0 || self.reclaimed > 0 || self.collected > 0
+    }
 }
 
 /// The retention sweeper of one runtime process.
@@ -92,7 +102,7 @@ impl Sweeper {
         loop {
             let started = self.clock.now_ms();
             let report = self.sweep().await;
-            if report != SweepReport::default() {
+            if report.changed() {
                 self.log.say(format_args!(
                     "retention: released the workspaces of {} run(s), deleted {} run(s), \
                      collected {} object(s) and manifest(s), gave back {} page(s)",
@@ -115,7 +125,7 @@ impl Sweeper {
             let (runs, next) = self.batch(now.saturating_sub(after_ms), cursor).await;
             self.workspaces_after = next;
             for run in runs {
-                if self.release(&run).await {
+                if self.release(&run).await == Some(true) {
                     report.released += 1;
                 }
             }
@@ -126,10 +136,11 @@ impl Sweeper {
             self.runs_after = next;
             for run in runs {
                 // Workspaces first: the run is how the sweeper finds them.
-                if !self.release(&run).await {
-                    continue;
+                match self.release(&run).await {
+                    None => continue,
+                    Some(true) => report.released += 1,
+                    Some(false) => {}
                 }
-                report.released += 1;
                 match self.store.delete_run(&run).await {
                     Ok(()) => report.deleted += 1,
                     Err(error) => self.log.say(format_args!(
@@ -139,8 +150,11 @@ impl Sweeper {
             }
         }
         if let Some(garbage) = self.garbage.clone() {
-            match tokio::task::spawn_blocking(move || garbage.collect_garbage()).await {
-                Ok(Ok(gc)) => {
+            // Only when something may be garbage: a release (here or by the engine's provider,
+            // which is the same), the first sweep, or a collection to be tried again.
+            match tokio::task::spawn_blocking(move || garbage.collect_garbage_if_pending()).await {
+                Ok(Ok(None)) => {}
+                Ok(Ok(Some(gc))) => {
                     report.collected = gc.objects + gc.manifests;
                     report.busy = gc.busy;
                 }
@@ -176,14 +190,9 @@ impl Sweeper {
             .final_runs(ended_before_ms, cursor.as_ref(), limit)
             .await
         {
-            Ok(runs) => {
-                let next = if runs.len() < limit {
-                    None
-                } else {
-                    runs.last().cloned()
-                };
-                (runs, next)
-            }
+            // A store without an index of end times looks at a bounded number of runs per page:
+            // its page can be short while the listing goes on, so the cursor is the page's own.
+            Ok(page) => (page.runs, page.next),
             Err(error) => {
                 self.log.say(format_args!(
                     "retention: listing the final runs failed: {error}"
@@ -193,27 +202,29 @@ impl Sweeper {
         }
     }
 
-    /// Release the workspaces of `run` when it is eligible. Whether it was.
-    async fn release(&self, run: &RunId) -> bool {
+    /// Release the workspaces of `run` when it is eligible: `None` when it is not (or the
+    /// release failed), `Some(true)` when the provider released something, `Some(false)` when
+    /// it had nothing left of the run (released by an earlier sweep).
+    async fn release(&self, run: &RunId) -> Option<bool> {
         match store::eligible(self.store.as_ref(), run).await {
             Ok(true) => {}
-            Ok(false) => return false,
-            Err(StoreError::NotFound(_)) => return false,
+            Ok(false) => return None,
+            Err(StoreError::NotFound(_)) => return None,
             Err(error) => {
                 self.log.say(format_args!(
                     "retention: reading the run {run} failed: {error}"
                 ));
-                return false;
+                return None;
             }
         }
         match self.workspaces.release_run(run).await {
-            Ok(()) => true,
+            Ok(released) => Some(released),
             Err(error) => {
                 self.log.say(format_args!(
                     "retention: releasing the workspaces of the run {run} failed: {}",
                     error.message
                 ));
-                false
+                None
             }
         }
     }
@@ -243,6 +254,9 @@ mod tests {
         inner: MemoryStore,
         refuse_delete: AtomicBool,
         reclaims: Mutex<Vec<u32>>,
+        /// Answer `final_runs` with pages of at most one run that go on, as a store without an
+        /// index of end times may.
+        short_pages: AtomicBool,
     }
 
     #[async_trait]
@@ -308,7 +322,11 @@ mod tests {
             ended_before_ms: u64,
             after: Option<&RunId>,
             limit: usize,
-        ) -> Result<Vec<RunId>, StoreError> {
+        ) -> Result<store::FinalRuns, StoreError> {
+            if self.short_pages.load(Ordering::SeqCst) {
+                let page = self.inner.final_runs(ended_before_ms, after, 1).await?;
+                return Ok(store::FinalRuns::new(page.runs, page.next));
+            }
             self.inner.final_runs(ended_before_ms, after, limit).await
         }
         async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
@@ -328,6 +346,8 @@ mod tests {
     struct Releases {
         store: Arc<Probe>,
         released: Mutex<Vec<String>>,
+        /// Every run released so far (a later release of one has nothing to release).
+        done: Mutex<Vec<String>>,
         orphaned: AtomicUsize,
     }
 
@@ -337,12 +357,16 @@ mod tests {
             Err(reins_core::error::errors::internal("no workspaces here"))
         }
 
-        async fn release_run(&self, run: &RunId) -> Result<(), ErrorObject> {
+        async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
             if self.store.head(run).await.unwrap().is_none() {
                 self.orphaned.fetch_add(1, Ordering::SeqCst);
             }
-            self.released.lock().unwrap().push(run.to_string());
-            Ok(())
+            let mut released = self.released.lock().unwrap();
+            // Like a provider: a run is held until its first release.
+            let first = !self.done.lock().unwrap().contains(&run.to_string());
+            self.done.lock().unwrap().push(run.to_string());
+            released.push(run.to_string());
+            Ok(first)
         }
     }
 
@@ -387,6 +411,7 @@ mod tests {
         let releases = Arc::new(Releases {
             store: store.clone(),
             released: Mutex::default(),
+            done: Mutex::default(),
             orphaned: AtomicUsize::new(0),
         });
         let sweeper = Sweeper::new(
@@ -418,7 +443,8 @@ mod tests {
         // At 10 000: `old` ended more than 5 s ago, its workspaces go, then the run.
         let report = sweeper.sweep().await;
         assert_eq!(releases.take(), ["old", "old"]);
-        assert_eq!((report.released, report.deleted), (2, 1));
+        // The second release of `old` (by the runs pass) had nothing left to release.
+        assert_eq!((report.released, report.deleted), (1, 1));
         assert!(!exists(&store, "old").await);
         assert!(exists(&store, "recent").await);
         assert_eq!(*store.reclaims.lock().unwrap(), [4_096]);
@@ -496,10 +522,137 @@ mod tests {
         assert_eq!((report.released, report.deleted), (1, 0));
         assert!(exists(&store, "old").await);
         let report = sweeper.sweep().await;
-        assert_eq!((report.released, report.deleted), (1, 1));
+        assert_eq!((report.released, report.deleted), (0, 1));
         assert_eq!(releases.take(), ["old", "old"]);
         assert!(!exists(&store, "old").await);
         // reclaim_pages 0: nothing is given back.
         assert!(store.reclaims.lock().unwrap().is_empty());
+    }
+
+    /// Review finding S8P2-ROBUST-05: the workspace pass lists the same old runs again at every
+    /// cycle, and counted every repeated release, so the log said "released the workspaces of
+    /// 1 run(s)" every sweep for ever. Only a release that let something go counts now, and a
+    /// sweep that changed nothing is not logged. Revert check: counting every eligible run
+    /// gives 1 at every sweep.
+    #[tokio::test]
+    async fn a_released_run_is_not_counted_or_logged_again() {
+        let store = Arc::new(Probe::default());
+        run(&store, "old", "completed", Some(1)).await;
+        let clock = Arc::new(ManualClock::new(10_000));
+        let settings = RetentionSettings {
+            workspaces_after_ms: Some(1_000),
+            ..RetentionSettings::default()
+        };
+        let (mut sweeper, releases) = sweeper(settings, &store, &clock);
+        let first = sweeper.sweep().await;
+        assert_eq!(first.released, 1);
+        assert!(first.changed());
+        for _ in 0..3 {
+            clock.advance(60_000);
+            let again = sweeper.sweep().await;
+            assert_eq!(again, SweepReport::default());
+            assert!(!again.changed(), "{again:?}");
+        }
+        // The pass did ask (a release can be repeated), it just had nothing to do.
+        assert_eq!(releases.take(), ["old", "old", "old", "old"]);
+        assert!(exists(&store, "old").await);
+    }
+
+    /// Review finding S8P2-ROBUST-02: every sweep collected the object store, reading every
+    /// marker of every run, even when nothing had been released. Now the first sweep collects
+    /// (what a crash left), a sweep that releases nothing does not, and the sweep after a
+    /// release does. Revert check: collecting at every sweep deletes the orphan at the second.
+    #[tokio::test]
+    async fn the_object_store_is_collected_only_after_a_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        let workspaces = DirWorkspaces::new(dir.path().join("state")).unwrap();
+        let opened = workspaces
+            .open_dir(OpenWorkspace::new(
+                "old".parse().unwrap(),
+                "ws_1".parse().unwrap(),
+                DirWorkspaces::spec(
+                    reins_protocol::common::WorkspaceKind::Disposable,
+                    &root,
+                    vec![reins_protocol::common::EffectClass::FsRead],
+                ),
+            ))
+            .await
+            .unwrap();
+        let partition = workspaces
+            .state_dir()
+            .join("roots")
+            .join(opened.root_key());
+        let orphan = partition.join(format!("objects/ff/{}", "f".repeat(62)));
+        drop(opened);
+
+        let store = Arc::new(Probe::default());
+        let clock = Arc::new(ManualClock::new(10_000));
+        let settings = RetentionSettings {
+            workspaces_after_ms: Some(1_000),
+            ..RetentionSettings::default()
+        };
+        let mut sweeper = Sweeper::new(
+            settings,
+            store.clone(),
+            Arc::new(workspaces.clone()),
+            Some(workspaces.clone()),
+            clock.clone(),
+            Log::new(false),
+        );
+        let plant = || {
+            std::fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+            std::fs::write(&orphan, "orphan").unwrap();
+        };
+        // The first sweep collects.
+        plant();
+        let first = sweeper.sweep().await;
+        assert_eq!(first.collected, 1, "{first:?}");
+        // Nothing released: the store is not read again, and what another process left waits.
+        plant();
+        clock.advance(60_000);
+        let idle = sweeper.sweep().await;
+        assert_eq!(idle, SweepReport::default());
+        assert!(orphan.exists());
+        // The run ends and its workspaces are released: the same sweep collects.
+        run(&store, "old", "completed", Some(1)).await;
+        clock.advance(60_000);
+        let released = sweeper.sweep().await;
+        assert_eq!(released.released, 1, "{released:?}");
+        assert!(released.collected >= 1, "{released:?}");
+        assert!(!orphan.exists());
+        clock.advance(60_000);
+        assert_eq!(sweeper.sweep().await, SweepReport::default());
+    }
+
+    /// Review finding S8P2-ROBUST-07: a store without an index of end times answers with pages
+    /// shorter than the batch that still go on; the sweeper follows the page's cursor instead
+    /// of starting again from the first run whenever a page is short. Revert check: with the
+    /// cursor derived from the page's length, the sweeper releases `r1` again and again and never
+    /// gets to `r2` and `r3`.
+    #[tokio::test]
+    async fn the_cursor_follows_pages_shorter_than_the_batch() {
+        let store = Arc::new(Probe::default());
+        store.short_pages.store(true, Ordering::SeqCst);
+        for name in ["r1", "r2", "r3"] {
+            run(&store, name, "completed", Some(1)).await;
+        }
+        let clock = Arc::new(ManualClock::new(10_000));
+        let settings = RetentionSettings {
+            workspaces_after_ms: Some(0),
+            sweep_batch: 2,
+            ..RetentionSettings::default()
+        };
+        let (mut sweeper, releases) = sweeper(settings, &store, &clock);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            sweeper.sweep().await;
+            seen.push(releases.take());
+        }
+        // The page after `r3` is empty and ends the listing; the next sweep starts again.
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(seen, [vec!["r1"], vec!["r2"], vec!["r3"], none, vec!["r1"]]);
     }
 }

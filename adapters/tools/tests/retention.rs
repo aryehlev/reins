@@ -324,11 +324,13 @@ async fn release_run_moves_to_trash_then_deletes() {
         .unwrap();
     assert!(kept.diff(&theirs).await.is_ok());
 
-    provider.release_run(&run("run_a")).await.unwrap();
+    assert!(provider.release_run(&run("run_a")).await.unwrap());
     assert!(!fixture.run_dir("run_a").exists());
     assert!(fixture.trash().is_empty(), "{:?}", fixture.trash());
-    // Releasing a released run succeeds.
-    provider.release_run(&run("run_a")).await.unwrap();
+    // Releasing a released run succeeds, and says there was nothing left to release
+    // (review finding S8P2-ROBUST-05: a sweeper counted repeats as releases).
+    assert!(!provider.release_run(&run("run_a")).await.unwrap());
+    assert!(!provider.release_run(&run("never_opened")).await.unwrap());
 
     let report = provider.collect_garbage().unwrap();
     assert_eq!(report.partitions, 1, "{report:?}");
@@ -623,4 +625,173 @@ async fn gc_interrupted_at_each_deletion_deletes_the_rest() {
         assert_eq!(fixture.store(), expected, "write {index}");
         assert!(kept.diff(&base).await.unwrap().text.contains("+b"));
     }
+}
+
+/// Two runs over two roots, so that the store has two partitions, each with an orphan object
+/// (so that the collection of each has something to delete).
+async fn two_partitions(fixture: &Fixture) -> [(Arc<DirWorkspace>, PathBuf); 2] {
+    let other = fixture._dir.path().join("repo2");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("c.txt"), "sea\n").unwrap();
+    let other = fs::canonicalize(&other).unwrap();
+    let provider = fixture.provider();
+    let first = fixture
+        .open(&provider, WorkspaceKind::Disposable, "run_a")
+        .await;
+    let second = provider
+        .open_dir(OpenWorkspace::new(
+            run("run_b"),
+            ws("ws_1"),
+            DirWorkspaces::spec(
+                WorkspaceKind::Disposable,
+                &other,
+                vec![EffectClass::FsRead, EffectClass::FsWrite],
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_ne!(first.root_key(), second.root_key());
+    [first, second].map(|workspace| {
+        let partition = fixture.state.join("roots").join(workspace.root_key());
+        let orphan = partition.join("objects/ff/".to_owned() + &"f".repeat(62));
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, "orphan").unwrap();
+        (workspace, partition)
+    })
+}
+
+/// Whether another process holds the lock of `partition` exclusively.
+fn held(partition: &Path) -> bool {
+    let file = fs::File::open(partition.join("lock")).unwrap();
+    match file.try_lock_shared() {
+        Ok(()) => false,
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(fs::TryLockError::Error(error)) => panic!("{error}"),
+    }
+}
+
+/// Review finding S8P2-ROBUST-02: a collection locked every partition before it read every
+/// marker of every run, and held them all while it swept, so a snapshot of any run waited for
+/// the whole collection. Now the markers are read with no lock held, and a partition is locked
+/// only while it is swept: while one partition is swept, the other one is free. Revert check:
+/// with all partitions locked first, both are held at the first deletion.
+#[tokio::test]
+async fn gc_locks_one_partition_at_a_time() {
+    let fixture = Fixture::new();
+    let pair = two_partitions(&fixture).await;
+    let partitions: Vec<PathBuf> = pair.iter().map(|(_, partition)| partition.clone()).collect();
+    let hook = FailAfter::counting();
+    let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let record = seen.clone();
+    hook.observe(move |_, point| {
+        if point.starts_with("gc_") {
+            let count = partitions.iter().filter(|partition| held(partition)).count();
+            record.lock().unwrap().push(count);
+        }
+    });
+    let report = fixture.failing(&hook).collect_garbage().unwrap();
+    assert_eq!((report.partitions, report.objects), (2, 2), "{report:?}");
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|count| *count == 1), "held at each deletion: {seen:?}");
+    // And no lock is left behind.
+    assert!(pair.iter().all(|(_, partition)| !held(partition)));
+}
+
+/// A snapshot of one partition taken while another partition is swept (so after the markers
+/// were read) stores objects and a marker the first reading did not see; the collection reads
+/// the new marker when it locks that partition, and deletes nothing the snapshot stored.
+/// Revert check: without the second reading under the lock, the fresh object and manifest are
+/// deleted and the revision cannot be read.
+#[tokio::test]
+async fn gc_keeps_what_a_snapshot_stored_after_the_markers_were_read() {
+    let fixture = Fixture::new();
+    // Workspaces of a provider without the seam: the snapshot below is another process's.
+    let workspaces: Vec<(Arc<DirWorkspace>, PathBuf)> = two_partitions(&fixture).await.into();
+    let fresh: Arc<Mutex<Option<(usize, reins_protocol::ident::RevisionId)>>> = Arc::default();
+    let hook = FailAfter::counting();
+    let (slot, targets) = (fresh.clone(), workspaces.clone());
+    hook.observe(move |_, point| {
+        if !point.starts_with("gc_") || slot.lock().unwrap().is_some() {
+            return;
+        }
+        // The partition not being swept now.
+        let index = targets
+            .iter()
+            .position(|(_, partition)| !held(partition))
+            .expect("one partition is free");
+        let workspace = targets[index].0.clone();
+        let revision = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(workspace.write("fresh.txt", Some(b"stored during gc\n".to_vec())))
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        *slot.lock().unwrap() = Some((index, revision));
+    });
+    let provider = fixture.failing(&hook);
+    let report = std::thread::spawn(move || provider.collect_garbage().unwrap())
+        .join()
+        .unwrap();
+    assert_eq!((report.partitions, report.busy), (2, 0), "{report:?}");
+    let (index, revision) = fresh.lock().unwrap().clone().expect("a snapshot ran");
+    let reader = &workspaces[index].0;
+    assert_eq!(
+        reader.read_at(&revision, "fresh.txt", 100).await.unwrap(),
+        Some((b"stored during gc\n".to_vec(), 17))
+    );
+    assert!(reader.diff(&revision).await.is_ok());
+    // The orphans of both partitions went.
+    assert_eq!(report.objects, 2, "{report:?}");
+}
+
+/// Review finding S8P2-ROBUST-02: a sweeper collected every minute even when nothing was
+/// released. `collect_garbage_if_pending` collects only when this provider may have garbage:
+/// once after it starts, after a release, and again after a collection that found a partition
+/// busy. Revert check: collecting unconditionally deletes the orphan below at the second call.
+#[tokio::test]
+async fn gc_runs_only_when_something_may_be_garbage() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let workspace = fixture
+        .open(&provider, WorkspaceKind::Disposable, "run_a")
+        .await;
+    workspace
+        .write("a.txt", Some(b"changed\n".to_vec()))
+        .await
+        .unwrap();
+    // From the start: what a crash or another process left.
+    assert!(provider.collect_garbage_if_pending().unwrap().is_some());
+    // Nothing released since: nothing is read.
+    let partition = fixture.state.join("roots").join(workspace.root_key());
+    let orphan = partition.join("objects/ff/".to_owned() + &"f".repeat(62));
+    fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+    fs::write(&orphan, "orphan").unwrap();
+    assert_eq!(provider.collect_garbage_if_pending().unwrap(), None);
+    assert!(orphan.exists());
+    // A busy partition keeps the collection pending.
+    let other = fixture
+        .open(&provider, WorkspaceKind::Disposable, "run_b")
+        .await;
+    assert!(provider.remove_run(&run("run_b")).unwrap());
+    drop(other);
+    let holder = fs::File::open(partition.join("lock")).unwrap();
+    holder.lock_shared().unwrap();
+    let busy = provider.collect_garbage_if_pending().unwrap().unwrap();
+    assert_eq!(busy.busy, 1, "{busy:?}");
+    drop(holder);
+    let report = provider.collect_garbage_if_pending().unwrap().unwrap();
+    assert_eq!((report.partitions, report.busy), (1, 0), "{report:?}");
+    assert!(report.objects >= 1, "{report:?}");
+    assert!(!orphan.exists());
+    assert_eq!(provider.collect_garbage_if_pending().unwrap(), None);
+    // A repeated release has nothing to release, and leaves nothing pending.
+    assert!(!provider.remove_run(&run("run_b")).unwrap());
+    assert_eq!(provider.collect_garbage_if_pending().unwrap(), None);
+    // The run's revisions are still readable.
+    assert!(workspace.diff(&workspace.base_revision()).await.is_ok());
 }

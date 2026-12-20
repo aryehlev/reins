@@ -56,6 +56,9 @@ def test_the_composed_configuration_of_the_plans_sketch() -> None:
     assert value["context"] == {"builder": "coding.repo", "options": {"repo_context": {"max_entries": 200, "rules": ["AGENTS.md"]}}}
     assert tools.grants(tools.combine(tools.read_only(), tools.host(lint_tool))) == ["exec", "fs.read"]
     assert tools.builtins()[0] == "check" and tools.is_builtin(tools.EXEC_RUN) and tools.effects(tools.WRITE) == ["fs.write"]
+    # workspace.discard (protocol revision 1.4) writes: a set with it grants fs.write.
+    assert len(tools.builtins()) == 15 and tools.DISCARD == "workspace.discard" and tools.is_builtin(tools.DISCARD)
+    assert tools.grants(tools.builtin(tools.FORK, tools.DISCARD)) == ["fs.read", "fs.write"]
 
 
 @pytest.mark.parametrize(

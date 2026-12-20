@@ -118,7 +118,10 @@ func (s *Subscription) Err() error {
 }
 
 // Cursor is the seq of the last durable event handed to the consumer (the cursor passed to
-// Subscribe before any). Pass it to Subscribe or Events to continue without loss.
+// Subscribe before any). Pass it to Subscribe or Events to continue without loss. An event
+// counts once its handoff completed, which the subscription records right after the consumer
+// received it: a call right after a receive may still return the seq before that event, never
+// one after it. After Close returns, or once Events is closed, it no longer changes.
 func (s *Subscription) Cursor() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()

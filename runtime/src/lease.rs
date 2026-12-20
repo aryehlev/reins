@@ -2089,7 +2089,11 @@ mod tests {
             .iter()
             .map(|name| name.as_str())
             .collect();
-        assert_eq!(names[names.len() - 2..], ["durable_leases", "policies"], "{names:?}");
+        assert_eq!(
+            names[names.len() - 2..],
+            ["durable_leases", "policies"],
+            "{names:?}"
+        );
         assert!(!remote.announcement("w").unwrap().policies);
     }
 

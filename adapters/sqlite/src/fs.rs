@@ -4,7 +4,8 @@
 //! (`<file>-shm`) that is coherent only between processes on one host, and the byte-range locks
 //! SQLite takes are advisory and implemented inconsistently by NFS and SMB. The result is silent
 //! corruption, not an error, so [`SqliteStore::open`](crate::SqliteStore::open) checks the
-//! directory of the file first and refuses the known-dangerous kinds, unless
+//! directory of the file first (of the file a symbolic link at the store path names, as SQLite
+//! follows it) and refuses the known-dangerous kinds, unless
 //! [`SqliteOptions::allow_network_filesystem`](crate::SqliteOptions::allow_network_filesystem) is
 //! set.
 //!
@@ -15,7 +16,7 @@
 //! [`FsKind::Local`]; a probe that fails is [`FsKind::Unknown`], which is allowed: detection must
 //! never make a store unusable on an exotic but local file system.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the file system of a store's directory is, as far as the platform tells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +156,50 @@ pub(crate) fn directory_of(path: &Path) -> &Path {
     }
 }
 
+/// The most symbolic links [`store_directory`] follows from the store path, as many as Linux
+/// follows in one path lookup. A longer chain is left where it stops: SQLite cannot open it.
+pub(crate) const MAX_LINKS: usize = 40;
+
+/// The directories whose file systems decide for the store path `path`: the one that holds the
+/// file the symbolic links at `path` name ([`store_directory`]) and, on Windows, also the one of
+/// `path` itself. SQLite's Unix VFS follows the links and keeps `-wal` and `-shm` next to the
+/// database file; the Windows VFS leaves them next to the link while the system opens the file
+/// the link names.
+pub(crate) fn store_directories(path: &Path) -> Vec<PathBuf> {
+    let resolved = store_directory(path);
+    let mut directories = Vec::with_capacity(2);
+    if cfg!(windows) && directory_of(path) != resolved.as_path() {
+        directories.push(directory_of(path).to_path_buf());
+    }
+    directories.push(resolved);
+    directories
+}
+
+/// The directory that holds the file SQLite opens for the store path `path`. SQLite follows a
+/// symbolic link at `path` (and a chain of them) and keeps the database, its `-wal` and its `-shm`
+/// next to the file the link names, so that directory decides, not the one of the link: a link on
+/// a local disk to a file on a network file system is that network file system. A link whose
+/// target does not exist yet is followed too, as SQLite creates the target. The links of the
+/// directories on the way are resolved by [`filesystem`], which canonicalizes the directory.
+pub(crate) fn store_directory(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let is_link = std::fs::symlink_metadata(&current)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            break;
+        }
+        let Ok(target) = std::fs::read_link(&current) else {
+            break;
+        };
+        // A relative target is relative to the directory of the link (`join` keeps an absolute
+        // one as it is).
+        current = directory_of(&current).join(target);
+    }
+    directory_of(&current).to_path_buf()
+}
+
 /// A function that tells the file system of a directory. The default is [`filesystem`]; tests
 /// substitute one through [`SqliteOptions::with_filesystem_probe`](crate::SqliteOptions).
 #[doc(hidden)]
@@ -262,6 +307,30 @@ mod tests {
         assert_eq!(directory_of(Path::new("runs.db")), Path::new("."));
         assert_eq!(directory_of(Path::new("a/runs.db")), Path::new("a"));
         assert_eq!(directory_of(Path::new("/runs.db")), Path::new("/"));
+    }
+
+    /// The links at the store path are followed (relative to the link's directory, absolute,
+    /// chained, dangling); a loop stops after [`MAX_LINKS`] hops.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_directory_follows_the_links_at_the_store_path() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::TempDir::new().unwrap();
+        let (here, there) = (base.path().join("here"), base.path().join("there"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        assert_eq!(store_directory(&here.join("plain.db")), here);
+        symlink("../there/a.db", here.join("relative.db")).unwrap();
+        assert_eq!(
+            store_directory(&here.join("relative.db")),
+            here.join("../there")
+        );
+        symlink(there.join("b.db"), here.join("absolute.db")).unwrap();
+        assert_eq!(store_directory(&here.join("absolute.db")), there);
+        symlink("absolute.db", here.join("chain.db")).unwrap();
+        assert_eq!(store_directory(&here.join("chain.db")), there);
+        symlink("loop.db", here.join("loop.db")).unwrap();
+        assert_eq!(store_directory(&here.join("loop.db")), here);
     }
 
     #[test]

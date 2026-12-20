@@ -753,7 +753,7 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 		}
 		return result(client.Cancel(ctx, run, options...))
 	case "resume":
-		return r.resume(run, step)
+		return r.resume(client, run, step)
 	case "result":
 		var options []reins.CallOption
 		if wait, ok := step["wait_ms"]; ok {
@@ -903,7 +903,9 @@ collected:
 	return outcome{value: map[string]any{"events": durable, "ephemeral": ephemeral, "ended": ended}}, nil
 }
 
-func (r *runner) resume(run string, step map[string]any) (outcome, error) {
+// resume resumes the run through the step's client (the host's, or its principal's), retrying a
+// conflict run_owned until retry_ms has passed.
+func (r *runner) resume(client *reins.Client, run string, step map[string]any) (outcome, error) {
 	retry := time.Duration(0)
 	if value, ok := step["retry_ms"]; ok {
 		ms, _ := asInt(value)
@@ -912,7 +914,7 @@ func (r *runner) resume(run string, step map[string]any) (outcome, error) {
 	deadline := time.Now().Add(retry)
 	for {
 		ctx, cancel := callContext()
-		snapshot, err := r.client.Resume(ctx, run)
+		snapshot, err := client.Resume(ctx, run)
 		cancel()
 		var failure *reins.Error
 		owned := errors.As(err, &failure) && failure.Code == reins.CodeConflict && failure.DataString("reason") == "run_owned"

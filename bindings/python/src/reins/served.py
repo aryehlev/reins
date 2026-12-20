@@ -503,6 +503,17 @@ class PolicyQuery(Record):
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
     #: The run that asks; not a member of the query.
     run: str = field(default="", metadata={"skip": True})
+    #: When the runtime stops waiting for the decision, on the :func:`time.monotonic` clock: the invocation's
+    #: ``deadline_ms`` after it arrived; None for a query built by hand. Not a member of the query. A served
+    #: policy's task is cancelled then, and the query is answered ``deadline_exceeded`` (which denies).
+    deadline: float | None = field(default=None, compare=False, metadata={"skip": True})
+    #: Set when the runtime cancels the query (section 7.8) or its deadline passes, as for a tool call. Not a
+    #: member of the query.
+    cancelled: threading.Event = field(default_factory=threading.Event, repr=False, compare=False, metadata={"skip": True})
+
+    def remaining(self) -> float | None:
+        """Seconds left before the deadline (never negative), or None without one."""
+        return None if self.deadline is None else max(0.0, self.deadline - time.monotonic())
 
 
 @dataclass

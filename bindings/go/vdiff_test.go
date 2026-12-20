@@ -224,3 +224,62 @@ func TestRunVerifiedDiff(t *testing.T) {
 		})
 	}
 }
+
+// createLink is the section that creates a link at path whose target is target.
+func createLink(path, target string) string {
+	return "diff --git a/" + path + " b/" + path + "\nnew file mode 120000\n--- /dev/null\n+++ b/" + path +
+		"\n@@ -0,0 +1,1 @@\n+" + target + "\n\\ No newline at end of file\n"
+}
+
+// A segment that NTFS or HFS+ reads as .git (an 8.3 short name, an ignorable code point, a
+// trailing dot or space, an alternate data stream) is refused like .git, on every platform, as
+// a path (step 2) and inside a link's target (step 8), as reins-tools refuses it; names that
+// only look alike apply. Revert check: with the ASCII-only .git comparison, GIT~1/hooks/pre-commit
+// and the other aliases apply.
+func TestVerifiedDiffRefusesGitAliases(t *testing.T) {
+	for _, path := range []string{
+		"GIT~1/hooks/pre-commit", "sub/git~12/config", ".g\u200cit/hooks/pre-commit", ".\ufeffgit/config",
+		"\u206a.GiT\u202e/config", ".git./hooks/x", ".git. ./x", ".git:stream/x", ".GIT::$INDEX_ALLOCATION/x",
+	} {
+		t.Run("path "+path, func(t *testing.T) {
+			_, err := reins.ParseVerifiedDiff(buildDiff(t, []diffLine{{path: path, result: text("evil\n")}}, createText(path, "evil")))
+			checkVdiffError(t, err, "validation_failed", map[string]any{"stage": "input", "reason": "bad_path", "file": path})
+		})
+	}
+	if runtime.GOOS == "windows" {
+		return // no links there
+	}
+	for _, target := range []string{"GIT~1/hooks", "x/../.g\u200dit/config", ".git./config", "sub/.Git:x/y", "git~3"} {
+		t.Run("link "+target, func(t *testing.T) {
+			root := t.TempDir()
+			diff := mustParse(t, buildDiff(t, []diffLine{{path: "l", result: text(target), resultMode: reins.ModeLink}}, createLink("l", target)))
+			checkVdiffError(t, diff.ApplyTo(root), "validation_failed", map[string]any{"stage": "input", "reason": "bad_path", "file": "l"})
+			if got := readVdiffTree(t, root); len(got) != 0 {
+				t.Fatalf("the directory changed: %v", got)
+			}
+		})
+	}
+	for _, path := range []string{".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"} {
+		t.Run("applies "+path, func(t *testing.T) {
+			root := t.TempDir()
+			if err := mustParse(t, buildDiff(t, []diffLine{{path: path, result: text("x\n")}}, createText(path, "x"))).ApplyTo(root); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// A link target with a NUL byte cannot be written: step 8 refuses it as bad_path with data.file,
+// a protocol error like every other refusal, and nothing is written. Revert check: without the
+// NUL rule the error is the *os.LinkError of the symlink call.
+func TestVerifiedDiffRefusesANulInALinkTarget(t *testing.T) {
+	root := t.TempDir()
+	target := "a\x00b"
+	diff := mustParse(t, buildDiff(t, []diffLine{{path: "l", result: text(target), resultMode: reins.ModeLink}}, createLink("l", target)))
+	data := map[string]any{"stage": "input", "reason": "bad_path", "file": "l"}
+	checkVdiffError(t, diff.Check(root), "validation_failed", data)
+	checkVdiffError(t, diff.ApplyTo(root), "validation_failed", data)
+	if got := readVdiffTree(t, root); len(got) != 0 {
+		t.Fatalf("the directory changed: %v", got)
+	}
+}

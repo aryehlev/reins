@@ -98,6 +98,7 @@ async fn final_runs(harness: &Harness, before: u64) -> Vec<String> {
         .final_runs(before, None, 10)
         .await
         .unwrap()
+        .runs
         .iter()
         .map(ToString::to_string)
         .collect()
@@ -176,12 +177,13 @@ async fn released_workspaces_keep_the_result_and_a_deleted_run_is_gone() {
     // Another process releases the workspaces: the result and the events stay.
     let second = engine(&harness);
     let workspaces: Arc<dyn WorkspaceProvider> = harness.workspaces.clone();
-    workspaces.release_run(&run).await.unwrap();
+    assert!(workspaces.release_run(&run).await.unwrap());
     assert!(harness
         .workspaces
         .get(&run, &"ws_1".parse().unwrap())
         .is_none());
-    workspaces.release_run(&run).await.unwrap();
+    // A repeat succeeds and reports that there was nothing left to release.
+    assert!(!workspaces.release_run(&run).await.unwrap());
     assert_eq!(second.result(&run, None).await.unwrap(), result);
     assert_eq!(all_events(&second, &run).await, events);
 

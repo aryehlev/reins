@@ -69,7 +69,12 @@ const HOST_WORKER = "conformance-host";
  * The endpoint's principals other than the host, by the scenario's name for them ("unknown" has
  * none: its token is in no settings).
  */
-const PRINCIPALS: Readonly<Record<string, string>> = { restricted: "conformance-restricted", limited: "conformance-limited", unknown: "" };
+const PRINCIPALS: Readonly<Record<string, string>> = {
+  restricted: "conformance-restricted",
+  limited: "conformance-limited",
+  tenant: "conformance-tenant",
+  unknown: "",
+};
 /** Bounds every host operation. */
 const CALL_TIMEOUT_MS = 30_000;
 /** The longest the build of the Go test workers may take. */
@@ -377,7 +382,7 @@ export class Host {
     }
     const policies = this.section("policies");
     if (Object.keys(policies).length > 0) {
-      const served: Record<string, { decide: (query: PolicyQuery) => PolicyDecision }> = {};
+      const served: Record<string, { decide: (query: PolicyQuery) => Promise<PolicyDecision> }> = {};
       for (const name of Object.keys(policies).sort()) {
         const spec = policies[name] as JsonMap;
         served[name] = { decide: (query: PolicyQuery) => this.policy(name, spec, query) };
@@ -513,7 +518,7 @@ export class Host {
     return value;
   }
 
-  private policy(name: string, spec: JsonMap, query: PolicyQuery): PolicyDecision {
+  private async policy(name: string, spec: JsonMap, query: PolicyQuery): Promise<PolicyDecision> {
     const request: JsonMap = { effect: query.effect, tool: query.tool, args: wire(query.args), args_hash: query.args_hash, effects: wire(query.effects) };
     for (const member of ["workspace", "workspace_revision", "paths", "patch_ref"] as const) {
       if (query[member] !== undefined) request[member] = wire(query[member]);
@@ -521,6 +526,12 @@ export class Host {
     this.invoked("policy", name, request);
     for (const rule of (spec["rules"] as JsonMap[]) ?? []) {
       if (rule["when"] !== undefined && check(rule["when"], request) !== undefined) continue;
+      if (rule["block"] === true) {
+        // A rule with block never answers: it waits for the runtime's cancel (counted) or for the
+        // query's deadline, as a block reply of a tool does.
+        const call = { signal: query.signal, deadline: query.deadline ?? Date.now() + 60_000 };
+        await this.answer("policy", name, { block: true }, request, call, () => undefined);
+      }
       const decision: PolicyDecision = { decision: String(rule["decision"]) };
       if (typeof rule["reason"] === "string") decision.reason = rule["reason"];
       if (typeof rule["deadline_ms"] === "number") decision.deadline_ms = rule["deadline_ms"];
@@ -1042,14 +1053,14 @@ class Runner {
     if (this.server === undefined) await this.startServer();
     const server = this.server!;
     const served = this.host.options();
-    if (served.policies !== undefined) {
-      throw new Problem("the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http");
-    }
     const options: HttpClientOptions = { worker: HOST_WORKER };
     if (served.capabilities !== undefined) options.capabilities = served.capabilities;
     if (served.controllers !== undefined) options.controllers = served.controllers;
     if (served.tools !== undefined) options.tools = served.tools;
     if (served.models !== undefined) options.models = served.models;
+    // The remote worker serves the host's policies too: it announces them a second time once the
+    // response lists the worker capability policies (protocol section 11.6, revision 1.4).
+    if (served.policies !== undefined) options.policies = served.policies;
     return within(Client.connectHTTP(server.endpoint, server.tokens.get("conformance-host")!, options), CALL_TIMEOUT_MS, "connecting");
   }
 
@@ -1060,6 +1071,7 @@ class Runner {
       { name: "conformance-host", host: true, workers: [HOST_WORKER], actForOthers: true, processWorkers: true },
       { name: "conformance-restricted", workers: ["conformance-nobody"] },
       { name: "conformance-limited", host: true },
+      { name: "conformance-tenant", host: true, runs: "own" },
     ];
     if (remote.length > 0) principals.push({ name: "conformance-workers", workers: remote });
     const server = new HttpRuntime({

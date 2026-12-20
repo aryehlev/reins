@@ -296,7 +296,7 @@ impl Store for Bent {
         ended_before_ms: u64,
         after: Option<&reins_protocol::ident::RunId>,
         limit: usize,
-    ) -> Result<Vec<reins_protocol::ident::RunId>, reins_core::store::StoreError> {
+    ) -> Result<reins_core::store::FinalRuns, reins_core::store::StoreError> {
         let bound = match self.bend {
             Bend::Unbounded => u64::MAX,
             Bend::Hoarding => ended_before_ms,

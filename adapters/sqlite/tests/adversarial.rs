@@ -740,6 +740,73 @@ async fn allow_network_filesystem_opens_it() {
     assert_eq!(store.runs().await.unwrap(), [run]);
 }
 
+/// A probe for which every directory inside one named `remote_share` is on NFS.
+fn nfs_inside_remote_share(directory: &Path) -> FsKind {
+    if directory
+        .components()
+        .any(|component| component.as_os_str() == "remote_share")
+    {
+        FsKind::Network("nfs")
+    } else {
+        FsKind::Local
+    }
+}
+
+/// Review finding S8P2-ROBUST-03: SQLite follows a symbolic link at the store path and keeps the
+/// database, its `-wal` and its `-shm` next to the file the link names, so that file's directory
+/// decides. A link on a local disk to a file on NFS is refused like the file itself, whether the
+/// target exists yet or not and through a chain of links; a link the other way is allowed.
+/// Revert check: with the directory of the link probed, every link below opens.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_to_a_file_on_a_network_filesystem_is_refused() {
+    use std::os::unix::fs::symlink;
+    let directory = TempDir::new().unwrap();
+    let local = directory.path().join("local");
+    let share = directory.path().join("remote_share");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::create_dir(&share).unwrap();
+    let options = || SqliteOptions::default().with_filesystem_probe(nfs_inside_remote_share);
+    let refused = |result: Result<SqliteStore, reins_protocol::ErrorObject>| match result {
+        Ok(_) => panic!("a store on the share was opened"),
+        Err(error) => {
+            assert_eq!(reason(&error), "network_filesystem", "{error:?}");
+            assert_eq!(error.data_member("filesystem"), Some(&json!("nfs")));
+        }
+    };
+
+    // A relative link whose target does not exist yet: SQLite would create it on the share.
+    let dangling = local.join("new.db");
+    symlink("../remote_share/new.db", &dangling).unwrap();
+    refused(SqliteStore::open_with(&dangling, options()).await);
+    assert_eq!(
+        std::fs::read_dir(&share).unwrap().count(),
+        0,
+        "nothing was created"
+    );
+
+    // An absolute link to an existing store on the share, and a chain of two links to it.
+    let existing = share.join("runs.db");
+    drop(
+        SqliteStore::open_with(&existing, options().with_allow_network_filesystem(true))
+            .await
+            .unwrap(),
+    );
+    let absolute = local.join("runs.db");
+    symlink(&existing, &absolute).unwrap();
+    refused(SqliteStore::open_with(&absolute, options()).await);
+    let chained = local.join("chained.db");
+    symlink("runs.db", &chained).unwrap();
+    refused(SqliteStore::open_with(&chained, options()).await);
+
+    // A directory link on the way is resolved by the real probe's canonicalization; the file
+    // itself decides here.
+    let back = share.join("back.db");
+    symlink(local.join("local.db"), &back).unwrap();
+    SqliteStore::open_with(&back, options()).await.unwrap();
+    assert!(local.join("local.db").exists());
+}
+
 /// What cannot be identified is not refused: the check guards against a known hazard, it does
 /// not demand proof of safety.
 #[tokio::test]

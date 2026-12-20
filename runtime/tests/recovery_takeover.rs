@@ -84,8 +84,12 @@ async fn a_run_held_by_an_owner_of_unknown_state_is_recovered_once_its_lease_lap
     let decide = host.next_request().await;
     assert_eq!(decide["op"], "decide");
     assert_eq!(decide["run"], "r1");
-    host.decide(&decide, json!({}), json!({"type": "finish", "output": "late"}))
-        .await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "late"}),
+    )
+    .await;
     assert_eq!(host.settle("r1").await["status"], "completed");
     let types = Host::types(&host.events("r1").await);
     assert_eq!(
@@ -141,7 +145,12 @@ async fn a_run_another_process_took_meanwhile_is_left_to_it() {
     clock.advance(LEASE_MS);
     let run: RunId = "r1".parse().unwrap();
     store
-        .acquire(&run, "engine_other", now + LEASE_MS, now + LEASE_MS + 60_000)
+        .acquire(
+            &run,
+            "engine_other",
+            now + LEASE_MS,
+            now + LEASE_MS + 60_000,
+        )
         .await
         .unwrap();
     clock.advance(MARGIN_MS);
@@ -252,7 +261,9 @@ mod binary {
         }
 
         async fn next(&mut self) -> Value {
-            self.next_within(WAIT).await.expect("a line from the runtime")
+            self.next_within(WAIT)
+                .await
+                .expect("a line from the runtime")
         }
 
         /// The next request of the runtime about `run` (a decide or an invoke), if one comes
@@ -262,9 +273,7 @@ mod binary {
             loop {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let message = self.next_within(left).await?;
-                if message.get("op").is_some()
-                    && message["op"] != "event"
-                    && message["run"] == run
+                if message.get("op").is_some() && message["op"] != "event" && message["run"] == run
                 {
                     return Some(message);
                 }

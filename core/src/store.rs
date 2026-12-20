@@ -152,6 +152,36 @@ pub fn record_ended_ms(record: &Value) -> Option<u64> {
     record.get("ended_ms").and_then(Value::as_u64)
 }
 
+/// One page of [`Store::final_runs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FinalRuns {
+    /// Final runs that ended before the bound, in run ID order, after the cursor.
+    pub runs: Vec<RunId>,
+    /// Where the listing goes on: the `after` of the next page. `None` when this page reached
+    /// the last run. A page can hold fewer runs than the limit, even none, and still go on (a
+    /// store without an index of end times looks at a bounded number of runs per page).
+    pub next: Option<RunId>,
+}
+
+impl FinalRuns {
+    /// A page of `runs` that goes on after `next`.
+    pub fn new(runs: Vec<RunId>, next: Option<RunId>) -> Self {
+        Self { runs, next }
+    }
+
+    /// A page of an indexed listing asked for at most `limit` runs: a full page goes on after
+    /// its last run, a shorter one is the last.
+    pub fn of(runs: Vec<RunId>, limit: usize) -> Self {
+        let next = if limit > 0 && runs.len() >= limit {
+            runs.last().cloned()
+        } else {
+            None
+        };
+        Self { runs, next }
+    }
+}
+
 /// What [`Store::reclaim`] gave back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -356,41 +386,48 @@ pub trait Store: Send + Sync {
     }
 
     /// Final runs that ended before `ended_before_ms` (their record's `ended_ms`, see
-    /// [`record_ended_ms`]), in run ID order after `after`, at most `limit`: what retention
-    /// reclaims (section 10.3, revision 1.4). A final run whose record has no `ended_ms` is
-    /// never listed. The default reads the head of every run, and the record of the final ones;
-    /// a store with an index of ended runs answers it from the index.
+    /// [`record_ended_ms`]), in run ID order after `after`, at most `limit`, and where the
+    /// listing goes on ([`FinalRuns::next`]): what retention reclaims (section 10.3, revision
+    /// 1.4). A final run whose record has no `ended_ms` is never listed. Following `next` from
+    /// `None` until it is `None` lists every run that qualified throughout.
+    ///
+    /// A store used with retention should answer from an index of end times, reading O(`limit`)
+    /// runs per page (as SQLite and [`MemoryStore`] do). The default has no index: it lists
+    /// `runs()` and reads the head, and the record when final, of at most `limit` runs after
+    /// `after`, so one page costs at most `limit` heads and `limit` records however many runs
+    /// the store holds, and a page can be short or empty while `next` goes on.
     async fn final_runs(
         &self,
         ended_before_ms: u64,
         after: Option<&RunId>,
         limit: usize,
-    ) -> Result<Vec<RunId>, StoreError> {
+    ) -> Result<FinalRuns, StoreError> {
+        if limit == 0 {
+            return Ok(FinalRuns::default());
+        }
         let mut runs = self.runs().await?;
+        runs.retain(|run| after.is_none_or(|after| run > after));
         runs.sort();
+        let more = runs.len() > limit;
+        runs.truncate(limit);
         let mut found = Vec::new();
-        for run in runs {
-            if found.len() >= limit {
-                break;
-            }
-            if after.is_some_and(|after| run <= *after) {
-                continue;
-            }
+        for run in &runs {
             let ended = self
-                .head(&run)
+                .head(run)
                 .await?
                 .is_some_and(|head| head.status.is_some_and(RunStatus::is_final));
             if !ended {
                 continue;
             }
-            let Some(stored) = self.load(&run).await? else {
+            let Some(stored) = self.load(run).await? else {
                 continue;
             };
             if record_ended_ms(&stored.record).is_some_and(|ended_ms| ended_ms < ended_before_ms) {
-                found.push(run);
+                found.push(run.clone());
             }
         }
-        Ok(found)
+        let next = if more { runs.pop() } else { None };
+        Ok(FinalRuns::new(found, next))
     }
 
     /// Delete a final run with its events, effect records and artifacts, atomically: afterwards
@@ -683,13 +720,13 @@ impl Store for MemoryStore {
         ended_before_ms: u64,
         after: Option<&RunId>,
         limit: usize,
-    ) -> Result<Vec<RunId>, StoreError> {
+    ) -> Result<FinalRuns, StoreError> {
         let runs = self.lock();
         let start = match after {
             Some(after) => std::ops::Bound::Excluded(after.as_str()),
             None => std::ops::Bound::Unbounded,
         };
-        Ok(runs
+        let found = runs
             .range::<str, _>((start, std::ops::Bound::Unbounded))
             .filter(|(_, state)| {
                 record_status(&state.record).is_some_and(RunStatus::is_final)
@@ -698,7 +735,8 @@ impl Store for MemoryStore {
             })
             .filter_map(|(run, _)| RunId::new(run).ok())
             .take(limit)
-            .collect())
+            .collect();
+        Ok(FinalRuns::of(found, limit))
     }
 
     async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
@@ -843,5 +881,121 @@ mod tests {
         );
         store.release(&run(), "b").await.unwrap();
         assert_eq!(store.load(&run()).await.unwrap().unwrap().lease, None);
+    }
+
+    /// A store without an index of end times: every method but `final_runs` goes to a memory
+    /// store, `final_runs` is the trait's default, and reads are counted.
+    #[derive(Default)]
+    struct Unindexed {
+        inner: MemoryStore,
+        loads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Store for Unindexed {
+        async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
+            self.inner.create(commit).await
+        }
+        async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
+            self.loads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.load(run).await
+        }
+        async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
+            self.inner.commit(commit).await
+        }
+        async fn events(
+            &self,
+            run: &RunId,
+            after: u64,
+            limit: usize,
+        ) -> Result<Vec<Value>, StoreError> {
+            self.inner.events(run, after, limit).await
+        }
+        async fn effect(
+            &self,
+            run: &RunId,
+            effect: &EffectId,
+        ) -> Result<Option<EffectRecord>, StoreError> {
+            self.inner.effect(run, effect).await
+        }
+        async fn artifact(
+            &self,
+            run: &RunId,
+            reference: &str,
+        ) -> Result<Option<ArtifactRecord>, StoreError> {
+            self.inner.artifact(run, reference).await
+        }
+        async fn put_artifact(
+            &self,
+            run: &RunId,
+            artifact: ArtifactRecord,
+        ) -> Result<(), StoreError> {
+            self.inner.put_artifact(run, artifact).await
+        }
+        async fn acquire(
+            &self,
+            run: &RunId,
+            owner: &str,
+            now_ms: u64,
+            until_ms: u64,
+        ) -> Result<u64, StoreError> {
+            self.inner.acquire(run, owner, now_ms, until_ms).await
+        }
+        async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
+            self.inner.release(run, owner).await
+        }
+        async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
+            self.inner.runs().await
+        }
+    }
+
+    /// Review finding S8P2-ROBUST-07: the default `final_runs` read the head and the record of
+    /// every run on every call when few runs qualified (here none of 200, all ended recently),
+    /// whatever the limit. Now one page reads at most `limit` heads and `limit` records, pages
+    /// that go on carry a cursor, and following it lists what an indexed store lists. Revert
+    /// check: the old default reads 400 records for the first page.
+    #[tokio::test]
+    async fn the_default_final_runs_reads_a_bounded_number_of_runs_per_page() {
+        let store = Unindexed::default();
+        for index in 0..200u64 {
+            let ended = if index == 150 { 5 } else { 1_000 + index };
+            store
+                .create(Commit {
+                    run: RunId::new(format!("run_{index:03}")).unwrap(),
+                    expected_version: 0,
+                    record: json!({"status": "completed", "ended_ms": ended}),
+                    lease: LeaseChange::Release,
+                    events: Vec::new(),
+                    ..commit(0, Vec::new())
+                })
+                .await
+                .unwrap();
+        }
+        let loads = || store.loads.load(std::sync::atomic::Ordering::SeqCst);
+        let first = store.final_runs(500, None, 10).await.unwrap();
+        // A head (a load, by default) and a record per run looked at.
+        assert!(loads() <= 20, "{} reads for a page of 10", loads());
+        assert!(first.runs.is_empty());
+        assert_eq!(first.next, Some(RunId::new("run_009").unwrap()));
+        // Following the cursor finds the one run that qualifies, and the listing ends.
+        let (mut found, mut after, mut pages) = (Vec::new(), None, 0);
+        loop {
+            let before = loads();
+            let page = store.final_runs(500, after.as_ref(), 10).await.unwrap();
+            assert!(loads() - before <= 20);
+            pages += 1;
+            found.extend(page.runs);
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(found, [RunId::new("run_150").unwrap()]);
+        assert_eq!(pages, 20);
+        // The indexed memory store answers the same, in one page.
+        let indexed = store.inner.final_runs(500, None, 10).await.unwrap();
+        assert_eq!(indexed, FinalRuns::new(found, None));
+        assert_eq!(store.final_runs(500, None, 0).await.unwrap(), FinalRuns::default());
     }
 }

@@ -624,13 +624,14 @@ async fn migration_2_backfills_ended_ms_for_final_runs() {
     assert_eq!(ended_ms_column(&path, "old_running"), None);
     // Eligible one retention period after the upgrade, never at once.
     assert_eq!(
-        store.final_runs(u64::MAX, None, 10).await.unwrap(),
+        store.final_runs(u64::MAX, None, 10).await.unwrap().runs,
         vec![run_id("old_done")]
     );
     assert!(store
         .final_runs(before.saturating_sub(1_000), None, 10)
         .await
         .unwrap()
+        .runs
         .is_empty());
     // A run that ends after the upgrade has its own end time from its record.
     store
@@ -644,7 +645,7 @@ async fn migration_2_backfills_ended_ms_for_final_runs() {
         .unwrap();
     assert_eq!(ended_ms_column(&path, "old_running"), Some(7));
     assert_eq!(
-        store.final_runs(8, None, 10).await.unwrap(),
+        store.final_runs(8, None, 10).await.unwrap().runs,
         vec![run_id("old_running")]
     );
     // The index answers the query.

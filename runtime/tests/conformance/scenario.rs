@@ -763,14 +763,10 @@ impl Runner {
     /// The host over HTTP: a [`Bridge`] for the host's token, announcing what the host serves as
     /// the remote worker `conformance-host` when the peer says hello.
     fn connect_http(&mut self) -> Result<Conn, CallError> {
+        // The host's policies are served by its remote worker with the worker capability
+        // `policies` and the double announcement of section 11.6 (revision 1.4): see
+        // `http::Bridge`. A policy of kind `host` is not rewritten.
         let params = self.host.hello_params();
-        if params["provides"].get("policies").is_some() {
-            return Err(CallError::Broken(
-                "the host serves policies, which a remote worker cannot provide; the scenario \
-                 must declare not_applicable.http"
-                    .into(),
-            ));
-        }
         let controllers: Vec<String> = params["provides"]["controllers"]
             .as_array()
             .map(|list| {

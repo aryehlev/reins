@@ -337,6 +337,12 @@ export interface PolicyQuery {
   workspace_revision?: string;
   paths?: string[];
   patch_ref?: string;
+  /**
+   * When the runtime stops waiting for the decision (milliseconds since the epoch): the
+   * invocation's deadline_ms after it arrived. An answer after it is not used, and the query denies.
+   */
+  deadline?: number;
+  /** Aborted on a cancel notification (section 7.8), at the deadline, and when the client closes. */
   signal: AbortSignal;
 }
 

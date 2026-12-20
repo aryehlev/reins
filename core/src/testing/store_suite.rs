@@ -1563,11 +1563,45 @@ fn texts(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 
+/// Every final run that ended before `before`, page after page of at most `limit` runs: each
+/// page in run ID order after the cursor, the pages in order, and the listing ending.
+async fn all_final_runs(store: &dyn Store, before: u64, limit: usize) -> Result<Vec<String>, String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut after: Option<RunId> = None;
+    // A listing of the runs of this suite never needs more pages than there are runs plus one.
+    for _ in 0..64 {
+        let page = ok(store.final_runs(before, after.as_ref(), limit).await, "final_runs")?;
+        if page.runs.len() > limit {
+            return Err(format!("a page of {} runs for a limit of {limit}", page.runs.len()));
+        }
+        for run in &page.runs {
+            if after.as_ref().is_some_and(|after| run <= after)
+                || found.last().is_some_and(|last| run.as_str() <= last.as_str())
+            {
+                return Err(format!("{run} out of order after {after:?}"));
+            }
+            found.push(run.as_str().to_owned());
+        }
+        match page.next {
+            None => return Ok(found),
+            Some(next) => {
+                if after.as_ref().is_some_and(|after| next <= *after)
+                    || page.runs.last().is_some_and(|last| next < *last)
+                {
+                    return Err(format!("the cursor {next} does not go on after {after:?}"));
+                }
+                after = Some(next);
+            }
+        }
+    }
+    Err("the listing of final runs never ends".to_owned())
+}
+
 async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
     let store = subject.store.as_ref();
     same(
-        &ok(store.final_runs(u64::MAX, None, 10).await, "final_runs")?,
-        &Vec::new(),
+        &all_final_runs(store, u64::MAX, 10).await?,
+        &Vec::<String>::new(),
         "final runs of an empty store",
     )?;
     let runs = [
@@ -1591,52 +1625,46 @@ async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
             "create",
         )?;
     }
-    let listed = |before: u64, after: Option<&'static str>, limit: usize| {
-        let after = after.map(run_id);
-        async move {
-            ok(
-                store.final_runs(before, after.as_ref(), limit).await,
-                "final_runs",
-            )
-            .map(|runs| names(&runs))
-        }
-    };
+    // Every page size lists the same runs; a store with an index fills its pages (the first
+    // page of two is run_a and run_b), one without may return shorter pages that go on.
+    let listed = |before: u64, limit: usize| async move { all_final_runs(store, before, limit).await };
+    for limit in [1, 2, 3, 10] {
+        same(
+            &listed(400, limit).await?,
+            &texts(&["run_a", "run_b", "run_d"]),
+            &format!("final runs that ended before 400, in run ID order, pages of {limit}"),
+        )?;
+        same(
+            &listed(300, limit).await?,
+            &texts(&["run_a", "run_d"]),
+            "ended_ms must be strictly before the bound",
+        )?;
+        same(
+            &listed(0, limit).await?,
+            &Vec::<String>::new(),
+            "nothing ended before 0",
+        )?;
+        same(
+            &listed(u64::MAX, limit).await?,
+            &texts(&["run_a", "run_b", "run_d", "run_f"]),
+            "every final run with an end time",
+        )?;
+    }
+    let first = ok(store.final_runs(400, None, 2).await, "final_runs")?;
     same(
-        &listed(400, None, 10).await?,
-        &texts(&["run_a", "run_b", "run_d"]),
-        "final runs that ended before 400, in run ID order",
-    )?;
-    same(
-        &listed(300, None, 10).await?,
-        &texts(&["run_a", "run_d"]),
-        "ended_ms must be strictly before the bound",
-    )?;
-    same(
-        &listed(400, None, 2).await?,
+        &names(&first.runs),
         &texts(&["run_a", "run_b"]),
         "the first page of two",
     )?;
-    same(
-        &listed(400, Some("run_b"), 2).await?,
-        &texts(&["run_d"]),
-        "the page after run_b",
+    same(&first.next, &Some(run_id("run_b")), "the first page goes on")?;
+    let last = ok(
+        store.final_runs(400, Some(&run_id("run_g")), 2).await,
+        "final_runs",
     )?;
-    same(
-        &listed(400, Some("run_d"), 2).await?,
-        &Vec::new(),
-        "the page after the last",
-    )?;
-    same(&listed(400, None, 0).await?, &Vec::new(), "a limit of 0")?;
-    same(
-        &listed(0, None, 10).await?,
-        &Vec::new(),
-        "nothing ended before 0",
-    )?;
-    same(
-        &listed(u64::MAX, None, 10).await?,
-        &texts(&["run_a", "run_b", "run_d", "run_f"]),
-        "every final run with an end time",
-    )?;
+    same(&last.runs, &Vec::new(), "the page after the last run")?;
+    same(&last.next, &None, "the page after the last run ends the listing")?;
+    let none = ok(store.final_runs(400, None, 0).await, "final_runs")?;
+    same(&none.runs, &Vec::new(), "a limit of 0")?;
     // A run that becomes final is listed from then on.
     ok(
         store
@@ -1645,15 +1673,12 @@ async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
         "commit",
     )?;
     same(
-        &listed(400, None, 10).await?,
+        &listed(400, 10).await?,
         &texts(&["run_a", "run_b", "run_c", "run_d"]),
         "after run_c ended",
     )?;
     same(
-        &names(&ok(
-            subject.other.final_runs(400, None, 10).await,
-            "final_runs",
-        )?),
+        &all_final_runs(subject.other.as_ref(), 400, 10).await?,
         &texts(&["run_a", "run_b", "run_c", "run_d"]),
         "final runs through the other handle",
     )?;
@@ -1771,10 +1796,7 @@ async fn delete_run_removes_everything_of_a_final_run(subject: Subject) -> Outco
             "runs after the deletion",
         )?;
         same(
-            &names(&ok(
-                handle.final_runs(u64::MAX, None, 10).await,
-                "final_runs",
-            )?),
+            &all_final_runs(handle, u64::MAX, 10).await?,
             &texts(&["run_kept"]),
             "final runs after the deletion",
         )?;
@@ -1940,10 +1962,7 @@ async fn reclaim_keeps_every_run(subject: Subject) -> Outcome {
         same(&after, &before, &format!("{run} after reclaim"))?;
     }
     same(
-        &names(&ok(
-            subject.other.final_runs(u64::MAX, None, 10).await,
-            "final_runs",
-        )?),
+        &all_final_runs(subject.other.as_ref(), u64::MAX, 10).await?,
         &if supported {
             texts(&["run_r1", "run_r3"])
         } else {

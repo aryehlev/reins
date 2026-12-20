@@ -89,7 +89,12 @@ fn routes(run: &str, request: &str) -> Vec<(&'static str, String, Option<Value>,
         ("GET", format!("/v1/runs/{run}/events?after=0"), None, false),
         ("GET", format!("/v1/runs/{run}/events?after=0"), None, true),
         ("GET", format!("/v1/runs/{run}/result"), None, false),
-        ("GET", format!("/v1/runs/{run}/artifacts/x-owner"), None, false),
+        (
+            "GET",
+            format!("/v1/runs/{run}/artifacts/x-owner"),
+            None,
+            false,
+        ),
         (
             "POST",
             format!("/v1/runs/{run}/signal"),
@@ -108,7 +113,12 @@ fn routes(run: &str, request: &str) -> Vec<(&'static str, String, Option<Value>,
             Some(json!({"reason": "not yours"})),
             false,
         ),
-        ("POST", format!("/v1/runs/{run}/resume"), Some(json!({})), false),
+        (
+            "POST",
+            format!("/v1/runs/{run}/resume"),
+            Some(json!({})),
+            false,
+        ),
     ]
 }
 
@@ -131,7 +141,14 @@ async fn route(
 /// Start the remote run `run` as `auth`, lease its first decision and call `ci.run`, which the
 /// policy defers to an approval; returns the approval request.
 async fn run_with_approval(server: &Server, auth: &str, run: &str) -> String {
-    let started = call(server, auth, "POST", "/v1/runs", Some(remote_run(run, true))).await;
+    let started = call(
+        server,
+        auth,
+        "POST",
+        "/v1/runs",
+        Some(remote_run(run, true)),
+    )
+    .await;
     assert_eq!(started.status, 200, "{:?}", started.json());
     let lease = server.leased().await;
     let request = &lease["request"];
@@ -171,7 +188,14 @@ async fn a_principal_limited_to_its_own_runs_finds_every_other_run_missing() {
     {
         let theirs = route(&server, &bob, known).await;
         let missing = route(&server, &bob, unknown).await;
-        assert_eq!(theirs.status, 404, "{} {}: {:?}", known.0, known.1, theirs.json());
+        assert_eq!(
+            theirs.status,
+            404,
+            "{} {}: {:?}",
+            known.0,
+            known.1,
+            theirs.json()
+        );
         assert_eq!(theirs.code(), "not_found", "{}", known.1);
         assert_eq!(theirs.data(), json!({"run": "a1"}), "{}", known.1);
         assert_eq!(missing.status, 404, "{}", unknown.1);
@@ -189,13 +213,27 @@ async fn a_principal_limited_to_its_own_runs_finds_every_other_run_missing() {
     let result = server.settle("a1").await;
     assert_eq!(result["status"], "awaiting_approval", "{result}");
     // A start with Alice's run ID reveals that the ID is taken, and changes nothing.
-    let taken = call(&server, &bob, "POST", "/v1/runs", Some(remote_run("a1", false))).await;
+    let taken = call(
+        &server,
+        &bob,
+        "POST",
+        "/v1/runs",
+        Some(remote_run("a1", false)),
+    )
+    .await;
     assert_eq!((taken.status, taken.code()), (409, "conflict".into()));
     assert_eq!(taken.data()["reason"], "run_exists");
     assert_eq!(server.settle("a1").await, result);
 
     // Alice reaches her run on every route; so does the principal that may name every run.
-    let owner = call(&server, &alice, "GET", "/v1/runs/a1/artifacts/x-owner", None).await;
+    let owner = call(
+        &server,
+        &alice,
+        "GET",
+        "/v1/runs/a1/artifacts/x-owner",
+        None,
+    )
+    .await;
     assert_eq!(owner.status, 200, "{:?}", owner.json());
     assert_eq!(owner.json()["encoding"], "utf8", "{:?}", owner.json());
     let content: Value = serde_json::from_str(owner.json()["content"].as_str().unwrap()).unwrap();
@@ -209,7 +247,11 @@ async fn a_principal_limited_to_its_own_runs_finds_every_other_run_missing() {
                 continue;
             }
             let reply = route(&server, host, known).await;
-            assert_eq!(reply.status, 200, "{} {}: {:?}", known.0, known.1, reply.body);
+            assert_eq!(
+                reply.status, 200,
+                "{} {}: {:?}",
+                known.0, known.1, reply.body
+            );
         }
     }
     let signal = call(
@@ -232,7 +274,14 @@ async fn a_principal_limited_to_its_own_runs_finds_every_other_run_missing() {
     assert_eq!(resolved.status, 200, "{:?}", resolved.json());
 
     // Bob's own run is his, and missing for Alice.
-    let started = call(&server, &bob, "POST", "/v1/runs", Some(remote_run("b1", false))).await;
+    let started = call(
+        &server,
+        &bob,
+        "POST",
+        "/v1/runs",
+        Some(remote_run("b1", false)),
+    )
+    .await;
     assert_eq!(started.status, 200, "{:?}", started.json());
     let mine = call(&server, &bob, "GET", "/v1/runs/b1/result", None).await;
     assert_eq!(mine.status, 200, "{:?}", mine.json());
@@ -433,14 +482,19 @@ async fn a_run_from_before_owner_marks_is_invisible_to_restricted_principals() {
     let store = Recording::new(true);
     let shared: Arc<dyn Store> = store.clone();
     let http = json!({"principals": {"alice": tenants.principal("alice", json!({"runs": "own"}))}});
-    let server = Server::with_options(http, json!({}), move |options| {
-        options.with_store(shared)
-    })
-    .await;
+    let server =
+        Server::with_options(http, json!({}), move |options| options.with_store(shared)).await;
     server.announce(worker_provides()).await;
     // Alice starts it, but the store keeps no owner, as for a run of revision 1.3.
     let alice = tenants.auth("alice");
-    let started = call(&server, &alice, "POST", "/v1/runs", Some(remote_run("old", false))).await;
+    let started = call(
+        &server,
+        &alice,
+        "POST",
+        "/v1/runs",
+        Some(remote_run("old", false)),
+    )
+    .await;
     assert_eq!(started.status, 200, "{:?}", started.json());
     for target in [
         "/v1/runs/old/result",

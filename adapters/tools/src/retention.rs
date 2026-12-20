@@ -4,21 +4,27 @@
 //! * **Release.** A run's directory is renamed into `<state>/trash` (atomic, both directories
 //!   flushed), then removed. A removal a crash interrupted is finished by the next start of a
 //!   provider or the next collection, which empty the trash first.
-//! * **Collection.** For every partition `<state>/roots/<rk>` whose lock it can take exclusively
-//!   (a partition held by a snapshot or a read is skipped and counted busy), it reads every use
-//!   marker of every run (`<state>/runs/*/revisions/*.json`) after taking the locks, then deletes
-//!   the manifests no marker names, the objects no marker names and the temporary files of
-//!   interrupted writes. Writers hold the shared lock from their first object to their marker,
-//!   so nothing a live run or a source open uses is ever deleted. A crash during the deletions
+//! * **Collection.** First, holding no lock, it reads every use marker of every run
+//!   (`<state>/runs/*/revisions/*.json`) once. A marker is named by its revision, and a revision
+//!   identifier is the digest of its content, so a marker of a given name always names the same
+//!   manifest and objects: what was read stays true. Then it takes the partitions
+//!   `<state>/roots/<rk>` one at a time: with a partition's lock held exclusively (a partition held
+//!   by a snapshot or a read is skipped and counted busy), it lists the markers again, reads only
+//!   those whose names it has not seen (written since), and deletes from that partition the
+//!   manifests no marker names, the objects no marker names and the temporary files of
+//!   interrupted writes; then it releases the lock before the next partition. Writers hold the
+//!   shared lock from their first object to their marker, so nothing a live run or a source open
+//!   uses is ever deleted, and a snapshot of one partition waits at most for the collection of
+//!   that one partition, never for the reading of the markers. A crash during the deletions
 //!   leaves some orphans, which the next collection deletes.
 
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::filter::TEMP_PREFIX;
-use crate::fsutil::{self, FileLock, LockKind};
+use crate::fsutil::{self, LockKind};
 use crate::objects::{self, FailAfter, LOCK_FILE};
 
 /// The directory of a state directory that holds the partitions of the object store.
@@ -85,11 +91,11 @@ pub(crate) fn empty_trash(state: &Path) -> usize {
     removed
 }
 
-/// Move the directory `dir` of a run into the trash, then remove it. `Ok` when there is no
-/// such directory.
-pub(crate) fn release(state: &Path, dir: &Path, hook: Option<&FailAfter>) -> io::Result<()> {
+/// Move the directory `dir` of a run into the trash, then remove it. `Ok(true)` when it was
+/// moved, `Ok(false)` when there is no such directory (nothing to release).
+pub(crate) fn release(state: &Path, dir: &Path, hook: Option<&FailAfter>) -> io::Result<bool> {
     match fs::symlink_metadata(dir) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
         Ok(_) => {}
     }
@@ -106,8 +112,8 @@ pub(crate) fn release(state: &Path, dir: &Path, hook: Option<&FailAfter>) -> io:
     objects::before(hook, "trash_remove")?;
     match fsutil::remove_tree(&entry) {
         // Another process emptied the trash meanwhile.
-        Err(_) if !entry.exists() => Ok(()),
-        other => other,
+        Err(_) if !entry.exists() => Ok(true),
+        other => other.map(|()| true),
     }
 }
 
@@ -126,43 +132,51 @@ pub(crate) fn collect(state: &Path, hook: Option<&FailAfter>) -> io::Result<GcRe
         trash: empty_trash(state),
         ..GcReport::default()
     };
-    let mut held: Vec<(PathBuf, FileLock)> = Vec::new();
     let entries = match fs::read_dir(state.join(ROOTS_DIR)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
         other => other?,
     };
+    let mut partitions = Vec::new();
     for entry in entries {
         let entry = entry?;
         let is_partition =
             entry.file_type()?.is_dir() && entry.file_name().to_str().is_some_and(valid_root_key);
-        if !is_partition {
-            continue;
-        }
-        match fsutil::try_lock_file(&entry.path().join(LOCK_FILE), LockKind::Exclusive) {
-            Ok(Some(lock)) => held.push((entry.path(), lock)),
-            // Held by a snapshot or a read, or locks are not available on this file system:
-            // nothing is deleted there.
-            Ok(None) | Err(_) => report.busy += 1,
+        if is_partition {
+            partitions.push(entry.path());
         }
     }
-    if held.is_empty() {
+    if partitions.is_empty() {
         return Ok(report);
     }
-    // Only now, with the locks held: a marker written before them is seen, and no writer of a
-    // held partition can write one until they are released.
-    let live = live(state)?;
-    for (partition, _lock) in &held {
-        sweep(partition, &live, hook, &mut report)?;
+    // Every marker, read with no lock held: the long part of a collection never makes a
+    // snapshot wait.
+    let mut live = Live::default();
+    read_markers(state, &mut live)?;
+    for partition in partitions {
+        let _lock = match fsutil::try_lock_file(&partition.join(LOCK_FILE), LockKind::Exclusive) {
+            Ok(Some(lock)) => lock,
+            // Held by a snapshot or a read, or locks are not available on this file system:
+            // nothing is deleted there.
+            Ok(None) | Err(_) => {
+                report.busy += 1;
+                continue;
+            }
+        };
+        // Only now, with the lock held: a marker written before it is seen, and no writer of
+        // this partition can write one until it is released. Markers already read are not read
+        // again (a name always names the same manifest).
+        read_markers(state, &mut live)?;
+        sweep(&partition, &live, hook, &mut report)?;
         report.partitions += 1;
     }
     Ok(report)
 }
 
-/// The manifests and objects the markers of every run name.
-fn live(state: &Path) -> io::Result<Live> {
-    let mut live = Live::default();
+/// Add to `live` what the markers of every run name, reading only the markers whose names it
+/// does not hold yet.
+fn read_markers(state: &Path, live: &mut Live) -> io::Result<()> {
     let runs = match fs::read_dir(state.join(RUNS_DIR)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(live),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
     for run in runs {
@@ -181,7 +195,10 @@ fn live(state: &Path) -> io::Result<Live> {
                 Err(error) => return Err(error),
             };
             let name = marker.file_name().to_string_lossy().into_owned();
-            if name.starts_with(TEMP_PREFIX) || !name.ends_with(".json") {
+            if name.starts_with(TEMP_PREFIX)
+                || !name.ends_with(".json")
+                || live.manifests.contains(&name)
+            {
                 continue;
             }
             let manifest = objects::read_manifest(&marker.path(), None).map_err(|error| {
@@ -200,7 +217,7 @@ fn live(state: &Path) -> io::Result<Live> {
             }
         }
     }
-    Ok(live)
+    Ok(())
 }
 
 /// Delete what no marker names from one partition, manifests first.

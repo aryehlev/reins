@@ -74,6 +74,7 @@ reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir DIR]
               [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
               [--allow-env-from NAME]... [--http ADDR] [--stdio]
               [--http-address-file FILE] [--log]
+reins-runtime [--settings FILE] --store sqlite:PATH --compact
 reins-runtime --help | --version
 ```
 
@@ -92,6 +93,7 @@ reins-runtime --help | --version
 | `--stdio` | `http.stdio: true` | Serve the pipe on standard input and output as well as HTTP. |
 | `--http-address-file FILE` | `http.address_file` | Write the address the endpoint listens on to `FILE` (`127.0.0.1:41234` and a line feed, written atomically) once it listens; removed at shutdown. |
 | `--log` | `log: true` | Diagnostics on standard error. |
+| `--compact` | | Compact the SQLite store file the settings name (`--store sqlite:PATH` or `store`) (`SqliteStore::compact`: it also turns on the page reclaiming that `retention.reclaim_pages` uses, for a file created before revision 1.4), print `compacted sqlite:<path>: <n> bytes before, <m> bytes after` and exit with 0. No runtime may use the file meanwhile: a file in use is not compacted (`(in_use)`, exit status 1). Not with `--http`, `--stdio` or `--recover`; only `sqlite` settings of the settings file apply. |
 | `--help`, `-h` / `--version` | | Print the usage / `reins-runtime <version>` and exit with 0. |
 
 `--flag=value` works as well as `--flag value`. Unknown flags, a missing value, a value for a flag that takes none,
@@ -108,6 +110,8 @@ A settings file is one JSON object; unknown members are refused, everything is o
   "recover": true,
   "lease_ms": 30000,
   "log": false,
+  "sqlite": {"allow_network_filesystem": false},
+  "retention": {"workspaces_after_ms": 604800000, "runs_after_ms": 2592000000},
   "tools": {
     "checks": {"detect": "base", "timeout_ms": 600000},
     "exec": [{"argv": ["cargo", "fmt", "--check"]}, {"argv": ["cargo", "test"], "extra_args": true}]
@@ -138,7 +142,8 @@ A settings file is one JSON object; unknown members are refused, everything is o
     "principals": {
       "ci": {"tokens": [{"file": "/etc/reins/ci.token"}], "host": true},
       "desk": {"tokens": [{"env": "REINS_DESK_TOKEN"}], "host": true, "act_for_others": true},
-      "runner": {"tokens": [{"file": "/etc/reins/runner.token"}], "workers": ["ci-runner"]}
+      "runner": {"tokens": [{"file": "/etc/reins/runner.token"}], "workers": ["ci-runner"]},
+      "team-a": {"tokens": [{"file": "/etc/reins/team-a.token"}], "host": true, "runs": "own", "remote_workers": ["ci-runner"]}
     },
     "cors": {"origins": ["https://console.example"]},
     "limits": {"connections": 256, "streams_per_principal": 16}
@@ -150,9 +155,15 @@ A settings file is one JSON object; unknown members are refused, everything is o
 |---|---|---|---|
 | `store` | `"memory"` or `"sqlite:<path>"` | `"memory"` | `memory`: runs end with the process. `sqlite:<path>`: the durable store of [`reins-sqlite`](../adapters/sqlite) in that file (created if missing; its directory must exist), shared by every runtime process that opens it. A file that cannot be opened exits with 1 and names the reason (`schema_too_new`, `not_a_reins_store`, ...). |
 | `state_dir` | path | a private temporary directory | Where `DirWorkspaces` keeps its state (`<state_dir>/workspaces`: object stores, revision manifests, disposable copies). Created if missing and never removed. Without it the runtime uses a fresh directory under the system's temporary directory (mode 0700), removed when the runtime stops, so workspaces do not survive the process: **set it whenever runs must be recovered by another process.** |
-| `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). |
+| `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3), and, once each, every run another process held at that moment, when its lease lapses ([Lifecycle and recovery](#lifecycle-and-recovery)). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). |
 | `lease_ms` | integer > 0 | the engine's (60000) | The ownership lease of active runs. A process that crashes keeps its runs leased for at most this long. |
 | `log` | bool | `false` | Diagnostics and the workers' standard error on standard error. |
+| `sqlite.allow_network_filesystem` | bool | `false` | Open a SQLite store file on a network or FUSE file system (NFS, SMB, sshfs, a Windows share) instead of refusing it (exit status 1, `network_filesystem`). SQLite's locks and its write-ahead log are unsafe there when more than one host opens the file: set it only when exactly one host ever opens the file and its locks are known to work. It never makes sharing a store between machines safe. |
+| `retention.workspaces_after_ms` | integer, 0 to 31536000000 | absent (never) | Reclaim the workspaces of a final run this long after it ended (section 10.3, revision 1.4). The run keeps its result, events and artifacts; workspace objects it shares with other runs are collected only once no run uses them. |
+| `retention.runs_after_ms` | integer, 0 to 31536000000, not less than `workspaces_after_ms` | absent (never) | Remove a final run from the store this long after it ended, its workspaces first; a removed run is `not_found` for every operation, on both transports. |
+| `retention.sweep_interval_ms` | integer, 1000 to 86400000 | `60000` | How often the sweeper runs while either period is set. |
+| `retention.sweep_batch` | integer, 1 to 10000 | `100` | How many runs one sweep handles in each pass (workspaces, runs); the next sweep goes on where it stopped. |
+| `retention.reclaim_pages` | integer, 0 to 1048576 | `4096` | How many free pages of the store file a sweep that removed runs gives back to the file system (`Store::reclaim`; SQLite files created by revision 1.4 or converted by `--compact`). 0 gives nothing back. |
 | `results.result_bytes` | integer, 1048576 to 16711680 | `16711680` (16 MiB less 64 KiB) | The largest result of a run (`RunResult` as `result` returns it), which is also the largest page of `events`. A `finish` whose result would be larger fails the run with `controller_failed`, `data.reason` `result_too_large` (`data.limit`, `data.size`, `data.bound` `results.result_bytes`); so does a `fail` action or a controller's error reply whose `run.failed` or result would be larger, with the controller's error, without its `data`, as `data.cause`. The default keeps every `result` reply, final event and page of `events` within the 16 MiB line limit on both transports. |
 | `results.evidence_item_bytes` | integer, 1024 to 1048576 | `262144` | The largest evidence item a tool may return; a larger one fails the call with `validation_failed`, `data.reason` `evidence_limit`. |
 | `results.revision_evidence_bytes` | integer, 65536 to 8388608 | `4194304` | The most evidence one revision of a workspace may collect. |
@@ -187,6 +198,8 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `http.principals.<p>.workers` | array of worker names | `[]` | The worker names it may announce and serve. |
 | `http.principals.<p>.act_for_others` | bool | `false` | May `resolve` naming another `identity` (logged with the principal's name). |
 | `http.principals.<p>.process_workers` | bool | `false` | May `start` runs whose `config.workers` start processes; otherwise such a `start` fails with `denied`, `data.source` `settings`, `data.reason` `process_workers_not_allowed` and `data.path` `/config/workers/<worker>`. |
+| `http.principals.<p>.runs` | `"all"` or `"own"` | `"all"` | The runs its host operations may name (section 11.2, revision 1.4): every run of the store, or only those it started over HTTP. With `"own"`, any other run does not exist for it: every route that names one answers exactly as for an unknown run (`not_found`, `data.run`), `resolve` included, before the identity is looked at. |
+| `http.principals.<p>.remote_workers` | array of at most 1024 unique worker names | absent (any) | The remote workers its runs may name; a `start` that names another fails with `denied`, `data.source` `settings`, `data.reason` `remote_worker_not_allowed`, `data.path` `/config/workers/<worker>`. |
 | `http.cors.origins` | non-empty array of origins | absent | Send CORS headers to these origins (exactly, such as `https://console.example`) and answer their preflights. Absent: no CORS headers at all, and `OPTIONS` is `unsupported_op`. |
 | `http.max_wait_ms` | integer ≥ 30000 | `60000` | The cap on `wait_ms` of `events`, `result` and `lease`. |
 | `http.lease_ms` | integer > 0 | `30000` | `expires_in_ms` of every lease. The protocol asks for at least 10000; smaller values are for tests. |
@@ -331,6 +344,14 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   worker that does not answer within `workers.hello_ms`, refuses, or exits fails `start` with
   `validation_failed`, `data.path` `/config/workers/<name>`. Without a handshake the connection has the base capabilities
   and the worker serves what the configuration's `provides` says.
+* **Policies** (revision 1.4). A worker whose `hello` result lists the worker capability `policies` may provide
+  policies (`provides.policies`); a worker entry with `handshake: false` may list them in its `provides`. A run
+  uses one as `{"kind": "worker", "worker": <name>, "name": <policy>}`, which needs the host capability
+  `worker_policies` on a pipe (always offered; a host that does not negotiate it gets `unsupported_capability`,
+  `data.capability` `worker_policies`, at `/config/policy` or `/config/workers/<name>/provides/policies`). A
+  policy the worker does not provide fails `start` with `validation_failed` at `/config/policy/name`. Queries are
+  `invoke` `policy:<name>` with the `PolicyQuery` as `args` and the `id` `<effect>/policy`, sent again after a
+  restart of the worker; a query that fails or is not answered within the engine's wait denies.
 * **Requests.** `decide` for a worker controller (`controller` member when the worker provides more than one),
   `invoke` for its tools and models with the bare call ID as `id` (a worker connection serves one run), `cancel`
   notifications on deadlines and cancellation, the same reply checks, late and mismatched handling as on the host
@@ -416,7 +437,8 @@ A run's controller, tools, model providers and policies are resolved per run (`r
 * kind `host`: the host's `provides.controllers`; kind `worker`: the named worker's;
 * tools and model providers: the host's `provides`, the run's workers', and the built-ins; tools also from the
   MCP servers of the settings (`mcp.<server>.<tool>`);
-* policies of kind `host`: the host's `provides.policies` (workers provide none in version 1).
+* policies of kind `host`: the host's `provides.policies`; of kind `worker` (revision 1.4): the named worker's
+  `provides.policies`, a process worker's or a remote worker's.
 
 A name the run refers to that two of these sources provide refuses `start` with `validation_failed`, stage
 `config`, `data.path` at the reference (`/config/tools/<i>`, `/config/models/<role>/provider`,
@@ -480,8 +502,9 @@ starts or recovers (section 11.4): a run that an HTTP operation starts or recove
 started over HTTP carries the artifact `x-origin` (`{"origin":"http"}`) so that no later recovery, the pipe
 host's included, serves it either. A tool or model only the pipe host provides is then unknown to the run
 (`validation_failed`, stage `config`, at `start`), and a name that the pipe host and a worker both provide is the
-worker's. When the mark cannot be stored the run is cancelled at once (logged), rather than left to a recovery
-that could serve it what the pipe host provides.
+worker's. The mark is part of the commit that creates the run (`Engine::start_marked`, revision 1.4), with
+`x-owner` (`{"principal": <name>}`, the principal that started it) and the announcement of each remote worker it
+names: no run exists without them.
 
 * **Routes** are those of section 11.4: `POST /v1/runs` (`start`), `GET /v1/runs/{run}/events` (`events`, or
   `subscribe` with `Accept: text/event-stream`), `POST .../signal`, `.../requests/{request}/resolve`,
@@ -513,6 +536,12 @@ that could serve it what the pipe host provides.
   or the body is no credential. Failures are 401 with `data.reason` `token_missing`, `token_invalid`,
   `not_permitted` or `identity_not_allowed` and `WWW-Authenticate: Bearer realm="reins"` (with `error=` as
   section 11.2 lists). No answer, log line, event or stored record repeats a token or the header.
+* **Runs of a principal** (revision 1.4). A principal with `"runs": "own"` names only the runs whose `x-owner`
+  mark names it: on every route that names any other run (`events`, `subscribe`, `signal`, `resolve`, `cancel`,
+  `resume`, `result`, `artifact`) the answer is the one for an unknown run, byte for byte. A run started on the pipe,
+  or before revision 1.4, has no owner mark and so belongs to no such principal; the pipe host and principals with
+  `"runs": "all"` reach every run. A `start` with the ID of a run it cannot name still fails with `conflict`
+  `run_exists`, and changes nothing.
 * **`resolve` records the principal.** A response without `identity` is recorded with the principal's name, one
   with the principal's own name as it is; one that names someone else is refused with `identity_not_allowed`
   unless the principal has `act_for_others`, and is then logged with the principal next to it.
@@ -541,8 +570,11 @@ that could serve it what the pipe host provides.
 **Threat model.** The endpoint is plain HTTP on loopback: TLS, other machines and any network exposure are a
 reverse proxy's job (on the same machine, forwarding to the loopback address); the runtime refuses to listen
 anywhere else rather than offer an unencrypted bearer-token endpoint. Whoever holds a host token has the
-authority of a pipe host over every run in the store (section 11.2: no per-run ownership; one runtime and store
-per tenant), except for starting process workers unless `process_workers` says so. That exception is no
+authority of a pipe host over every run in the store, unless its `runs` is `"own"` (then over the runs it started
+over HTTP only), and over starting process workers only if `process_workers` says so. `runs` and `remote_workers`
+separate what principals see and start; they do not separate what runs can do on the machine (the built-in tools
+below run as the runtime's user for every principal), so tenants that must not reach each other's files still get
+a runtime and a store each. That exception is no
 sandbox: without it a host token still runs programs on this machine through the built-in tools, as a pipe host
 does: `check` (by default the test command found from a workspace's marker files, such as the `test` script of a
 `package.json` the run itself may write) and `exec.run` when `tools.exec` lists commands, under the isolation
@@ -576,14 +608,23 @@ its environment: it holds only what the requests carry.
 
 * **Announce.** `POST /v1/workers/{worker}/hello` with a `WorkerAnnouncement` makes the announcement in effect for
   the name until the next one or the end of the process. The answer is the runtime's version and the capabilities
-  it supports for workers, `deadline` and the worker capability `durable_leases` among them; the set a run of the
-  worker uses is the base set plus what both name. A name listed
+  it supports for workers, `deadline` and the worker capabilities `durable_leases` and `policies` (listed last)
+  among them; the set a run of the worker uses is the base set plus what both name. A name listed
   twice in one list of `provides` is `invalid_message` at the second one.
+* **Policies served by remote workers** (revision 1.4). An announcement may list `provides.policies` only when its
+  `capabilities` list `policies` (else `invalid_message` at `/provides/policies`). A worker that serves a policy
+  therefore announces twice: first with `policies` in `capabilities` and without `provides.policies`, then, when
+  the answer lists `policies`, again with the same members and `provides.policies`; the second replaces the first.
+  A policy of kind `worker` naming a remote worker is queried by leasing an `invoke` of `policy:<name>` whose
+  `args` are the `PolicyQuery` and whose `id` is `<effect>/policy`; it is sent again after an expired lease (a
+  query has no effect of its own), and the run's `deadlines.decide_ms` bounds it. A query the worker does not
+  answer in time, an error reply, or an announcement in effect that no longer lists the policy denies.
 * **Start.** A remote entry needs the host capability `remote_workers`: always there over HTTP, negotiated on the
   pipe only when this process serves HTTP too (otherwise `start` fails with `unsupported_capability`). At `start`
   the announcement must be in effect (else `validation_failed` at `/config/workers/<name>`); it is stored with
-  the run (`x-remote-worker/<name>`), so that a process that recovers the run can build it before the worker
-  announced there.
+  the run (`x-remote-worker/<name>`, in the commit that creates the run, revision 1.4), so that a process that
+  recovers the run can build it before the worker announced there. A policy of kind `worker` needs the worker to
+  provide it (`validation_failed` at `/config/policy/name` otherwise).
 * **Lease.** `POST /v1/workers/{worker}/lease` with `{"wait_ms": n}` takes the oldest request queued for the
   name (decides, tool calls and model calls of every run, first in, first out; a request whose lease expired goes
   back to the front with its `id`), or waits; 204 when there is none (with `Retry-After: 1` when the principal's
@@ -667,6 +708,29 @@ its environment: it holds only what the requests carry.
   directory, which must therefore be the same (and durable) for every process that recovers a run. Its objects,
   manifests and metadata are flushed to disk with their directories; the copy of a disposable workspace is not
   flushed file by file, so after a power cut it can differ from its base revision ([reins-tools](../adapters/tools)).
+* **Takeover** (section 10.3, revision 1.4). A run whose lease another process holds is skipped by the startup
+  recovery. On SQLite, each process holds a lock on a file of its own next to the store (`<store>.owners/`), which
+  the operating system releases when the process ends, however it ends: a run whose owner has ended is taken over
+  at once, without waiting for its lease. Where the owner's state cannot be known (another store, or the owner
+  locks gone), the lease is honoured until it expires: with `recover`, the runtime notes each run held elsewhere at
+  startup, waits until its lease lapses (plus the engine's watch interval), reads the run again and recovers it
+  once, unless the owner renewed its lease meanwhile or another process took the run. The work is bounded by the
+  runs active at startup, one retry each, in one task that ends with the process.
+* **`retry_after_ms`.** `conflict` `run_owned` (an operation on a run another process holds) carries
+  `data.retry_after_ms`: the milliseconds until that lease expires, 0 when it already has (section 8.9).
+* **Retention** (section 10.3, revision 1.4). With `retention.workspaces_after_ms` or `retention.runs_after_ms`
+  set, a sweeper runs every `retention.sweep_interval_ms`: it releases the workspaces of final runs that ended
+  long enough ago (`WorkspaceProvider::release_run`), removes the runs due for removal after releasing their
+  workspaces (`Store::delete_run`), collects the workspace objects nothing uses any more
+  (`DirWorkspaces::collect_garbage_if_pending`, off the async threads: at the first sweep, after a sweep that
+  released workspaces, and after a collection that found a partition busy; a sweep that released nothing reads
+  no marker), and, when it removed runs, gives up to
+  `retention.reclaim_pages` free pages of the store file back (`Store::reclaim`). Each pass handles at most
+  `retention.sweep_batch` runs and goes on where it stopped the next time; a sweep interrupted between releasing a
+  run's workspaces and removing the run is finished by the next. A run the store does not let go of (a hook of
+  the store says it is still needed, `reins_core::store::eligible`) is skipped. The log has a line only for a
+  sweep that changed something: a run whose workspaces an earlier sweep released is asked again (the pass
+  starts over from the first run), but is not counted again.
 
 ## Public API
 
@@ -675,11 +739,11 @@ its environment: it holds only what the requests carry.
 | `serve(reader, writer, RuntimeOptions) -> Result<(), RuntimeError>` | Serve one host connection until the end of input, then shut down cleanly. `reader: AsyncRead`, `writer: AsyncWrite`, both `Unpin + Send + 'static`. |
 | `serve_until(reader, writer, RuntimeOptions, shutdown)` | The same, also stopping when `shutdown` (a `Future<Output = ()>`) completes. With `http` in the settings it serves the HTTP endpoint next to the pipe. |
 | `serve_http_until(RuntimeOptions, shutdown)` | Serve the HTTP endpoint alone (`http` must be set) until `shutdown` completes; with `recover`, recover the store's runs at start. |
-| `RuntimeOptions { settings, store, worker_launcher, http_listener }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)`, `.with_http_listener(std::net::TcpListener)` | What `serve` needs; `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly); `http_listener` (an `HttpListener`) is a socket, already bound to a loopback address, to serve the endpoint on instead of binding `http.listen` (a listener on any other address is refused with `RuntimeError::Setup`, as `http.listen` is). |
+| `RuntimeOptions { settings, store, worker_launcher, http_listener, clock }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)`, `.with_http_listener(std::net::TcpListener)`, `.with_clock(Arc<dyn Clock>)` | What `serve` needs; `clock` is the clock of the engine, the startup recovery and the retention sweeper (the system clock by default; tests use a `ManualClock`); `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly); `http_listener` (an `HttpListener`) is a socket, already bound to a loopback address, to serve the endpoint on instead of binding `http.listen` (a listener on any other address is refused with `RuntimeError::Setup`, as `http.listen` is). |
 | `LAUNCH_WORKER`, `launch_worker(args) -> String` (Linux) | The launcher's side: a program whose first argument is `--launch-worker` passes the rest to `launch_worker`, which sets `PR_SET_PDEATHSIG` and executes the worker, returning only the reason it could not. |
 | `RuntimeError::Setup(String)` | The runtime could not be set up. |
-| `Settings`, `StoreSetting`, `HttpSettings`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope, PrincipalSetting, TokenSource, CorsSettings, HttpLimits}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
-| `Invocation::{Serve, Help, Version}` | What a command line asks for. |
+| `Settings`, `StoreSetting`, `HttpSettings`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope, PrincipalSetting, RunScope, TokenSource, CorsSettings, HttpLimits, RetentionSettings, SqliteSettings}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
+| `Invocation::{Serve, Compact { path, sqlite }, Help, Version}` | What a command line asks for. |
 | `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS, DEFAULT_HTTP_LISTEN, DEFAULT_HTTP_MAX_WAIT_MS, DEFAULT_HTTP_LEASE_MS}` | The usage text and defaults. |
 | `builtins::REPO_CONTEXT` | `"coding.repo"`. |
 
@@ -692,7 +756,7 @@ writes to a host, and every message the test worker receives, is validated again
 |---|---|
 | `tests/host.rs` | `hello` (versions, capabilities, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
 | `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
-| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping. |
+| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping; policies served by a process worker (revision 1.4): a query answered by the worker, one it does not answer (denied), a policy it does not provide (`validation_failed` at `start`), and a pipe host without `worker_policies` (`unsupported_capability`). |
 | `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the worker launcher, refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable). |
 | `tests/mcp_adversarial.rs` | MCP servers against hostile settings and servers (also `hostile_server.py`): a tool whose effects the settings do not declare is denied with every grant and no policy, with rules for some effect classes, with every class allowed but one, with a rule for another tool, with a path rule, without a workspace, one grant short, when the run does not name it, and when the host is asked and says no; it runs only under a rule naming it (the server's records prove nothing else reached it); two servers with the same tool names and dotted names stay apart; the binary (through its launcher) gives a server the environment baseline and its `env` only, not the runtime's other variables; servers that crash in a call and then while starting again; a refused `start`, a cancelled and a failed run stop the servers they started; a runtime that stops with a call in flight, or while a server is starting, stops promptly and leaves no process behind. |
 | `tests/final_reads.rs` | `events` on a completed, failed or cancelled run returns at once whatever its `wait_ms`, at, beyond and before the last event; a run that is not final still waits. |
@@ -705,15 +769,18 @@ writes to a host, and every message the test worker receives, is validated again
 | `tests/adversarial_served.rs` | Host-served extensions: a reply sent twice (mismatched; the tool counts once), replies of the wrong kind or form, replies racing `cancel`, a `cancel` from another connection followed by a late reply, recovery on a connection without the controller, replies, stream items and decisions with an unpaired surrogate escape (only their request fails). |
 | `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
 | `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL (Linux). |
-| `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, and a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third. |
+| `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third, `sqlite` settings checked, and `--compact` (the sizes printed; a store in use refused with exit status 1). |
 | `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability; a listener handed over on an address that is not loopback refused; a `start` the settings do not allow is `denied` with `data.source` `settings`. |
 | `tests/http_hardening.rs` | Attacks on the endpoint: clients that send requests and never read (every connection taken, then freed after `write_stall_ms`); smuggling (CL.TE, TE.CL, doubled, signed and oversized lengths, codings other than chunked, chunk-size overflow, folded headers, chunked HTTP/1.0); pipelining and HTTP/1.0; every route with missing, malformed, oversized, doubled and non-UTF-8 `Authorization`, a token of the other role and of another worker name, no token echoed; run, request and artifact IDs with encoded slashes, dots and other bytes; content types and codings; a task input nested 100 levels (accepted) and 101 and 126 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100), bodies deeper than 128 levels (`invalid_message` at the first value too deep, no `data.reason`); nesting to the limit, recovered after a restart on SQLite; `Last-Event-ID` that is garbage, of another run or ahead of the log; streams and leases whose client left; an event stream nobody reads (its connection freed after `write_stall_ms`); no answer over 16 MiB; a shutdown during stalled writers, an unread stream, waiting and held leases, a long poll, and a head and a body that never end. |
 | `tests/lease_hardening.rs` | Lease races: a reply at the instant of the expiry (answered once, or expired and answered by the next lease), concurrent replies to one lease, workers racing for requests, replies under another worker's name, the bound on leases in total, renewals racing the expiry of a call that is not idempotent (never leased twice), a request too large for a `Lease` (failed, never leased), a `cancel` racing a reply and a renewal, and a restart on SQLite with a call of a tool that is not idempotent leased and an event stream open (the call is not leased again, its outcome is unknown, the old lease is `unknown`, and the stream resumed with `Last-Event-ID` repeats and misses nothing). |
-| `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed. |
+| `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed; and, after the state they need, `events/not-own-run` (a run another principal started, as a principal with `"runs": "own"`) and `announce/policies` (the second announcement of a worker that serves a policy). |
 | `tests/http_process.rs` | The binary over HTTP (Unix): a run on SQLite waiting for approval, the runtime killed with SIGKILL and restarted with `--recover` on the same file; the client resolves the request, the remote worker announces again and the run completes; SIGTERM, the address file removed, no token in any file; bad settings stop the runtime before it listens without showing a token; with `log` on, tokens misused every way (the other role, nearly right, another scheme, two spaces, in the query, doubled), a resolution for another identity, a mismatched reply and an expired lease leave no token or `Bearer` in the log or the events; a worker name and version with line feeds, an escape sequence and a bidirectional override reach the log escaped, on one line. |
-| `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, and a run whose mark cannot be stored is cancelled. |
+| `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, and the pipe host reaches the runs of a principal limited to its own. |
 | `tests/lease_restart.rs` | Durable leases across a restart on SQLite (two runtime processes on one file): a lease renewed after the restart, a delta, a reply that is applied (`effect.reconciled` `applied`, `tool.completed`) and its duplicate `answered`; a reply that arrives before the run is recovered; a lease without `durable_leases` (`unknown`); a restored lease that expires or is answered with an error (`unknown`); the bound `leases_total` on restored leases; another principal's steps on a restored lease (410 `unknown`); a run cancelled after the restart (409 `cancelled`, its place given back); renewals capped at the tool deadline; ended restored leases forgotten unless their reply may still be taken; a restored lease closed at the reconciliation's deadline (504 `deadline_exceeded`); crash cases with the store fault injector (`reins_core::testing::FaultyStore`): a crash once the `x-lease` mark is stored and before the `Lease` reaches the worker (`unknown`, never leased again, with and without `durable_leases`), and a crash at the commit of `tool.completed` after the worker's reply was acknowledged (`unknown` when the commit is lost, `applied` once when it took effect; never leased again). |
-| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown. |
+| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown; policies served by a remote worker (revision 1.4): the double announcement, `provides.policies` without the capability refused, and policy queries leased as `invoke` `policy:<name>` (denied once the worker announces again without the policy). |
+| `tests/http_tenants.rs` | Run-scoped principals (revision 1.4): a principal with `"runs": "own"` finds every other run missing on every route that names a run, answered byte for byte as an unknown run, while its own runs and those of principals with `"runs": "all"` are reached; `resolve` checks the run before the identity; a run without an owner mark (started on a pipe or before revision 1.4) is missing for it; the origin, owner and announcement marks are part of the commit that creates the run; `remote_workers` denies a `start` naming another worker. |
+| `tests/recovery_takeover.rs` | Startup recovery and takeover (revision 1.4): with a manual clock, a run held by an owner of unknown state is recovered once its lease lapses, a run whose owner renews its lease or that another process took is left alone, and `run_owned` carries `retry_after_ms`; the binary on SQLite (Unix): a runtime killed with SIGKILL has its run taken over at once by a second process with `--recover`, wherever the tool step was killed, and without the owner locks the lease is honoured. |
+| `tests/retention.rs` | Retention (revision 1.4): the sweeper releases the workspaces of final runs, then removes the runs; a removed run is `not_found` on both transports; a sweep that removed runs gives pages of the SQLite file back. The sweeper's passes, cursor and an interrupted sweep are unit tests in `src/retention.rs`. |
 
 The worker tests use `python3` and skip a language whose interpreter (`node` 22.6 or later, `perl`, `jq`) is not on
 `PATH`, saying so on standard error.
@@ -725,16 +792,21 @@ The worker tests use `python3` and skip a language whose interpreter (`node` 22.
 * Remote workers' announcements, queues and leases are not durable: a restart forgets them (section 11.6), except
   the durable leases of calls of tools that are not idempotent. A restored lease holds a place of its principal's
   `leases_per_principal` until it ends, so a principal can briefly hold more than that after a restart (never
-  more than `leases_total` in all). The announcement a run was started with is stored with the run; a process that crashes between `start` and storing
-  it, or a store that fails to take it (logged), leaves the run unrecoverable before its workers announce again
-  (`internal`).
+  more than `leases_total` in all). The announcement a run was started with is stored with the run, in the commit
+  that creates it; only when a run names more remote workers than fit in that commit (64 marks, 64 KiB each) are
+  the others stored right after it, and a process that crashes in between, or a store that fails to take them
+  (logged), leaves the run unrecoverable before those workers announce again (`internal`).
 * `http.lease_ms` may be set below the 10 s section 11.6 recommends; small values are for tests.
 * Workers are per run: two runs naming the same command get two processes. MCP servers are shared unless their
   `scope` is `run`.
 * MCP servers are reached over stdio only (no Streamable HTTP), and the client declares no capabilities: servers
   that ask for sampling, elicitation or roots get `method not found`, and a result that needs more input
   (`input_required`) fails the call with `tool_failed`.
-* Policies cannot be served by workers in version 1 (section 11.6).
+* Policies are served by workers only with the worker capability `policies` (revision 1.4); a remote worker
+  announces twice to serve them (section 11.6).
+* Retention removes what the store and the state directory hold for a run; it does not reach copies a host made
+  (artifacts it downloaded, diffs it applied). The sweeper runs in every process that has the settings: on a store
+  shared by several processes, set them in one.
 * `children` is not offered: the engine does not implement child runs yet.
 * The gaps found while building the runtime are listed in
   [docs/missing-primitives.md](../docs/missing-primitives.md#step-5-reins-runtime).

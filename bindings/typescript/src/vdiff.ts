@@ -176,8 +176,22 @@ function side(entry: TreeObject, digestKey: string, modeKey: string): State | nu
   return { digest, mode };
 }
 
-function isDotGit(segment: string): boolean {
-  return segment.length === 4 && ASCII.test(segment) && segment.toLowerCase() === ".git";
+// The code points HFS+ ignores in names (git's is_hfs_dotgit list).
+const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
+/**
+ * Whether a segment is .git, or a name NTFS or HFS+ reads as .git, as reins-tools' is_git_alias
+ * and git's is_ntfs_dotgit and is_hfs_dotgit decide: .git in any ASCII letter case once the code
+ * points HFS+ ignores (U+200C-U+200F, U+202A-U+202E, U+206A-U+206F, U+FEFF) are removed,
+ * everything from the first ":" (an NTFS alternate data stream) is cut and trailing dots and
+ * spaces (which Win32 drops) are trimmed; or the 8.3 short name "git~" followed by digits. Every
+ * platform refuses them, because a checkout written on one may be read on another.
+ */
+function isGitAlias(segment: string): boolean {
+  const trimmed = segment.replace(HFS_IGNORABLE, "").split(":", 1)[0]!.replace(/[. ]+$/, "");
+  if (!ASCII.test(trimmed)) return false;
+  const lowered = trimmed.toLowerCase();
+  return lowered === ".git" || /^git~[0-9]+$/.test(lowered);
 }
 
 function isAsciiLetter(character: string): boolean {
@@ -193,7 +207,7 @@ function pathProblem(path: string): string | undefined {
   if (WHITE_SPACE.has(path[path.length - 1]!)) return "ends with white space";
   for (const segment of path.split("/")) {
     if (segment === "" || segment === "." || segment === "..") return "has an empty, `.` or `..` segment";
-    if (isDotGit(segment)) return "has a `.git` segment";
+    if (isGitAlias(segment)) return "has a `.git` segment, or one that NTFS or HFS+ reads as `.git`";
   }
   return undefined;
 }
@@ -508,7 +522,10 @@ function applySections(node: VNode | null, sections: Section[]): VNode | null {
   return node;
 }
 
-/** Why the target of a link the diff writes leaves the root or names .git (step 8). */
+/**
+ * Why the target of a link the diff writes leaves the root or names .git (or an alias of it,
+ * isGitAlias), or cannot be a link's target at all (a NUL byte); undefined when not (step 8).
+ */
 function linkProblem(path: string, target: Uint8Array): string | undefined {
   let text: string;
   try {
@@ -516,6 +533,7 @@ function linkProblem(path: string, target: Uint8Array): string | undefined {
   } catch {
     return "would become a link whose target is not UTF-8";
   }
+  if (target.includes(0)) return "would become a link whose target contains a NUL byte";
   if (text === "" || text.startsWith("/")) return "would become a link with an empty or absolute target";
   const resolved = path.split("/").slice(0, -1);
   for (const segment of text.split("/")) {
@@ -525,7 +543,7 @@ function linkProblem(path: string, target: Uint8Array): string | undefined {
       resolved.pop();
       continue;
     }
-    if (isDotGit(segment)) return "would become a link into .git";
+    if (isGitAlias(segment)) return "would become a link into .git";
     resolved.push(segment);
   }
   return undefined;
@@ -600,9 +618,39 @@ function hook(kind: string, path: string): void {
   internals.writeHook?.(kind, path);
 }
 
+/**
+ * Checks, immediately before a write, that root and the first depth segments of path under it are
+ * still directories and not symbolic links: step 4 checked them, but another process may have
+ * replaced one since, and a write through the link would land wherever it leads (outside the root,
+ * or in .git). Otherwise: bad_path with data.file. Like reins-tools' host applier, which resolves
+ * each directory again before it writes, this narrows the window to the moment between the check
+ * and the system call; without openat, which Node does not offer, it cannot close it.
+ */
+async function checkChain(root: string, path: string, depth: number): Promise<void> {
+  const parts = path.split("/");
+  let at = root;
+  for (let index = 0; ; index++) {
+    let info;
+    try {
+      info = await fs.lstat(at);
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+    }
+    if (info === undefined || !info.isDirectory()) {
+      throw fileError(VerifiedDiffReason.BadPath, path, "lies beneath a directory that was replaced (by a link, a file or nothing) while the diff was written");
+    }
+    if (index === depth) return;
+    at = nodePath.join(at, parts[index]!);
+  }
+}
+
+/** The number of directories above a path of the diff. */
+function depthOf(path: string): number {
+  return path.split("/").length - 1;
+}
+
 /** Writes node to a new temporary file or link in directory and returns its name. */
 async function writeTemporary(directory: string, node: VNode): Promise<string> {
-  hook("temporary", directory);
   for (let attempt = 0; ; attempt++) {
     const name = nodePath.join(directory, TEMP_PREFIX + randomBytes(8).toString("hex"));
     try {
@@ -669,7 +717,7 @@ class Plan {
   }
 
   async write(): Promise<void> {
-    let temporaries: { name: string; target: string }[] = [];
+    let temporaries: { name: string; target: string; path: string }[] = [];
     const created: string[] = []; // directories this application created, outermost first
     const cleanup = async () => {
       for (const { name } of temporaries) await fs.unlink(name).catch(() => undefined);
@@ -682,17 +730,20 @@ class Plan {
         if (node === null) continue;
         const target = nodePath.join(this.root, ...entry.path.split("/"));
         const parent = nodePath.dirname(target);
-        await this.mkdirs(parent, created);
+        await this.mkdirs(entry.path, created);
         touched.add(parent);
-        temporaries.push({ name: await writeTemporary(parent, node), target });
+        hook("temporary", parent);
+        await checkChain(this.root, entry.path, depthOf(entry.path));
+        temporaries.push({ name: await writeTemporary(parent, node), target, path: entry.path });
       }
     } catch (error) {
       await cleanup();
       throw error;
     }
-    for (const [index, { name, target }] of temporaries.entries()) {
+    for (const [index, { name, target, path }] of temporaries.entries()) {
       try {
         hook("rename", target);
+        await checkChain(this.root, path, depthOf(path));
         await fs.rename(name, target);
       } catch (error) {
         // The temporaries not renamed yet go; a directory that now holds a renamed path is not
@@ -706,6 +757,8 @@ class Plan {
       if (this.updated[index] !== null) continue;
       const target = nodePath.join(this.root, ...entry.path.split("/"));
       hook("remove", target);
+      let depth = depthOf(entry.path);
+      await checkChain(this.root, entry.path, depth);
       try {
         await fs.unlink(target);
       } catch (error) {
@@ -714,8 +767,9 @@ class Plan {
       // Directories the deletion leaves empty go too, up to (not including) the root; the first
       // one that stays is synced.
       let parent = nodePath.dirname(target);
-      while (parent !== this.root && parent.length > this.root.length) {
+      for (; depth > 0; depth--) {
         try {
+          await checkChain(this.root, entry.path, depth - 1);
           await fs.rmdir(parent);
         } catch {
           break;
@@ -728,22 +782,32 @@ class Plan {
     for (const directory of [...touched].sort()) await syncDirectory(directory);
   }
 
-  /** Creates directory and its missing parents below the root (mode 0755), recording each. */
-  async mkdirs(directory: string, created: string[]): Promise<void> {
-    const missing: string[] = [];
-    for (let at = directory; at !== this.root && at.length > this.root.length; at = nodePath.dirname(at)) {
+  /**
+   * Creates the missing directories above path below the root (mode 0755), outermost first,
+   * recording each. Each one that exists must be a directory, and each one above a directory it
+   * creates is checked again just before (checkChain).
+   */
+  async mkdirs(path: string, created: string[]): Promise<void> {
+    const parts = path.split("/");
+    let at = this.root;
+    for (let depth = 1; depth < parts.length; depth++) {
+      at = nodePath.join(at, parts[depth - 1]!);
+      let info;
       try {
-        await fs.lstat(at);
-        break;
+        info = await fs.lstat(at);
       } catch (error) {
         if (errorCode(error) !== "ENOENT") throw error;
-        missing.push(at);
       }
-    }
-    for (const path of missing.reverse()) {
-      hook("mkdir", path);
-      await fs.mkdir(path, 0o755);
-      created.push(path);
+      if (info !== undefined) {
+        if (!info.isDirectory()) {
+          throw fileError(VerifiedDiffReason.BadPath, path, "lies beneath a directory that was replaced (by a link or a file) while the diff was written");
+        }
+        continue;
+      }
+      hook("mkdir", at);
+      await checkChain(this.root, path, depth - 1);
+      await fs.mkdir(at, 0o755);
+      created.push(at);
     }
   }
 }
@@ -784,8 +848,9 @@ export class VerifiedDiff {
   /**
    * Checks a verified diff's text: its header lines, its paths and its body (steps 1 to 3 of
    * section 5.6). A refusal is a ReinsError with code validation_failed, data.stage "input" and
-   * data.reason "bad_format", or "bad_path" with data.file. The empty text is the diff of no
-   * change.
+   * data.reason "bad_format", or "bad_path" with data.file. Besides .git, step 2 refuses every
+   * segment NTFS or HFS+ reads as .git (GIT~1, .git., .git:x, .g\u200cit), on every platform, as
+   * reins-tools does. The empty text is the diff of no change.
    */
   static parse(text: Uint8Array | string): VerifiedDiff {
     let decoded: string;
@@ -863,17 +928,19 @@ export class VerifiedDiff {
    *   such path, in the order of the diff) and data.expected (baseRevision);
    * - a patch that does not apply exactly, "bad_format"; a result that does not have its stated
    *   digest and mode, "digest_mismatch" with data.file;
-   * - a path written beneath a symbolic link of the result, or a link whose target leaves the root
-   *   or names .git, "bad_path";
+   * - a path written beneath a symbolic link of the result, or a link whose target leaves the root,
+   *   names .git or a name NTFS or HFS+ reads as .git, or contains a NUL byte, "bad_path";
    * - on Windows, a symbolic link the diff would create, "links_unsupported", and a path that
    *   cannot be a Windows file name, "windows_name", both with data.file.
    *
    * Then each new file is written to a temporary file in its directory (mode exactly 0644 or
    * 0755) and flushed, each link created as a temporary link, every temporary renamed into place,
    * deleted paths removed last (with the directories that leaves empty) and the directories
-   * synced. Each path is replaced atomically, the diff as a whole is not: after an interruption,
-   * applying it again fails with stale_revision naming the paths already written. An I/O error
-   * rejects as the Node error it is.
+   * synced. Just before each of these writes the directories above its path are checked again:
+   * one that another process replaced by a symbolic link or a file meanwhile stops the application
+   * there with "bad_path", so that no write goes through it. Each path is replaced atomically, the
+   * diff as a whole is not: after an interruption, applying it again fails with stale_revision
+   * naming the paths already written. An I/O error rejects as the Node error it is.
    */
   async applyTo(directory: string): Promise<void> {
     const plan = await this.#prepare(directory);

@@ -425,7 +425,7 @@ impl WorkspaceProvider for SuiteProvider {
         self.inner.discard(run, id).await
     }
 
-    async fn release_run(&self, run: &RunId) -> Result<(), ErrorObject> {
+    async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
         self.inner.release_run(run).await
     }
 }

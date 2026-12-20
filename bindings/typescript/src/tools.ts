@@ -25,6 +25,11 @@ export const WRITE = "workspace.write";
 export const APPLY_PATCH = "workspace.apply_patch";
 /** Forks the workspace into a new one (fs.read). */
 export const FORK = "workspace.fork";
+/**
+ * Discards the workspace it runs in, a fork or another workspace that is not the run's default; a
+ * later use of it is not_found (fs.write; protocol revision 1.4).
+ */
+export const DISCARD = "workspace.discard";
 /** git status of the workspace (fs.read, exec). */
 export const GIT_STATUS = "git.status";
 /** git diff (fs.read, exec). */
@@ -48,6 +53,7 @@ const EFFECTS: ReadonlyMap<string, readonly string[]> = new Map([
   [WRITE, [Effect.FSWrite]],
   [APPLY_PATCH, [Effect.FSWrite]],
   [FORK, [Effect.FSRead]],
+  [DISCARD, [Effect.FSWrite]],
   [GIT_STATUS, [Effect.FSRead, Effect.Exec]],
   [GIT_DIFF, [Effect.FSRead, Effect.Exec]],
   [GIT_LOG, [Effect.FSRead, Effect.Exec]],

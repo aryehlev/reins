@@ -32,6 +32,9 @@ const (
 	ApplyPatch = "workspace.apply_patch"
 	// Fork forks the workspace into a new one (fs.read).
 	Fork = "workspace.fork"
+	// Discard discards the workspace it runs in, a fork or another workspace that is not the
+	// run's default; a later use of it is not_found (fs.write; protocol revision 1.4).
+	Discard = "workspace.discard"
 	// GitStatus is git status of the workspace (fs.read, exec).
 	GitStatus = "git.status"
 	// GitDiff is git diff (fs.read, exec).
@@ -57,6 +60,7 @@ var effects = map[string][]string{
 	Write:      {reins.EffectFSWrite},
 	ApplyPatch: {reins.EffectFSWrite},
 	Fork:       {reins.EffectFSRead},
+	Discard:    {reins.EffectFSWrite},
 	GitStatus:  {reins.EffectFSRead, reins.EffectExec},
 	GitDiff:    {reins.EffectFSRead, reins.EffectExec},
 	GitLog:     {reins.EffectFSRead, reins.EffectExec},

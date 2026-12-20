@@ -54,6 +54,7 @@ use std::fs;
 use std::io;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -1270,6 +1271,10 @@ struct Shared {
     platform: PlatformRules,
     /// The test seam that counts and fails writes to the state directory.
     hook: Option<FailAfter>,
+    /// Whether a garbage collection may find something to delete: from the start (what crashes
+    /// and other processes left), after every release of a run, and after a collection that
+    /// failed or found a partition busy.
+    garbage: AtomicBool,
 }
 
 /// The key of the partition of the object store used by the workspaces over the canonical
@@ -1679,6 +1684,7 @@ impl DirWorkspacesBuilder {
                 git_timeout: self.git_timeout,
                 platform: self.platform,
                 hook: self.hook,
+                garbage: AtomicBool::new(true),
             }),
         })
     }
@@ -1719,22 +1725,48 @@ impl DirWorkspaces {
     /// [`WorkspaceProvider::release_run`] does): its directory is moved into the trash, then
     /// removed. The root of a `local` workspace is never touched. The objects and manifests the
     /// run used stay in their partition until [`collect_garbage`](Self::collect_garbage) finds
-    /// no other run using them. Releasing a released run succeeds.
-    pub fn remove_run(&self, run: &RunId) -> io::Result<()> {
+    /// no other run using them. Releasing a released run succeeds. `Ok(true)` when the run had a
+    /// directory here, `Ok(false)` when there was nothing to release.
+    pub fn remove_run(&self, run: &RunId) -> io::Result<bool> {
         lock(&self.shared.open).retain(|(owner, _), _| owner != run.as_str());
-        retention::release(
+        let released = retention::release(
             &self.shared.state,
             &self.shared.run_dir(run),
             self.shared.hook.as_ref(),
-        )
+        );
+        // After the release, so that a collection that starts later sees its markers gone.
+        if !matches!(released, Ok(false)) {
+            self.shared.garbage.store(true, Ordering::SeqCst);
+        }
+        released
     }
 
     /// Delete the objects and manifests no run uses any more, and empty the trash. A partition
     /// a snapshot or a read holds at the time is skipped ([`GcReport::busy`]); nothing a live
-    /// run uses is ever deleted. Blocking: from async code call it through
-    /// `tokio::task::spawn_blocking`.
+    /// run uses is ever deleted. The markers are read with no lock held, and each partition is
+    /// locked only while it is swept, so a snapshot waits at most for one partition. Blocking:
+    /// from async code call it through `tokio::task::spawn_blocking`.
     pub fn collect_garbage(&self) -> io::Result<GcReport> {
-        retention::collect(&self.shared.state, self.shared.hook.as_ref())
+        self.shared.garbage.store(false, Ordering::SeqCst);
+        let report = retention::collect(&self.shared.state, self.shared.hook.as_ref());
+        if report.as_ref().map_or(true, |report| report.busy > 0) {
+            self.shared.garbage.store(true, Ordering::SeqCst);
+        }
+        report
+    }
+
+    /// [`collect_garbage`](Self::collect_garbage) when this provider may have garbage to
+    /// collect, `Ok(None)` otherwise: a provider has some from its creation (what crashes and
+    /// other processes left), after each [`remove_run`](Self::remove_run) that removed
+    /// something, and after a collection that failed or found a partition busy. What a run
+    /// released by another process sharing the state directory leaves is collected by that
+    /// process, or here after the next release or restart. A sweeper calls this, so that a
+    /// state directory where nothing was released is not read again and again.
+    pub fn collect_garbage_if_pending(&self) -> io::Result<Option<GcReport>> {
+        if !self.shared.garbage.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.collect_garbage().map(Some)
     }
 
     /// A specification for a workspace of `kind` (`local` or `disposable`) over `root`.
@@ -2230,15 +2262,17 @@ impl WorkspaceProvider for DirWorkspaces {
         }
     }
 
-    async fn release_run(&self, run: &RunId) -> Result<(), ErrorObject> {
+    async fn release_run(&self, run: &RunId) -> Result<bool, ErrorObject> {
+        let mut released = false;
         if let Some(fallback) = &self.shared.fallback {
-            fallback.release_run(run).await?;
+            released = fallback.release_run(run).await?;
         }
         let (provider, run) = (self.clone(), run.clone());
-        tokio::task::spawn_blocking(move || provider.remove_run(&run))
+        let here = tokio::task::spawn_blocking(move || provider.remove_run(&run))
             .await
             .map_err(|error| errors::internal(format!("releasing a run failed: {error}")))?
-            .map_err(io_error("releasing a run"))
+            .map_err(io_error("releasing a run"))?;
+        Ok(released || here)
     }
 }
 

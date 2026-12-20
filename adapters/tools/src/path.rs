@@ -35,9 +35,14 @@ use std::path::{Component, Path, PathBuf};
 
 /// Whether a workspace-relative path (already split on `/`) can be carried by a unified diff
 /// and by the protocol: valid UTF-8 (guaranteed by `&str`), no control characters, no
-/// backslash, and no trailing white space (diff headers lose it).
+/// backslash, no trailing white space (diff headers lose it), and no first segment that starts
+/// with an ASCII letter and `:` (`c:notes.txt`), which a verified diff's applier reads as a drive
+/// prefix and refuses (specification section 5.6, apply step 2). Such a name is legal on Linux
+/// and macOS, so a walk meets it and leaves it out like a name with a backslash.
 pub fn representable(path: &str) -> bool {
+    let bytes = path.as_bytes();
     !path.is_empty()
+        && !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
         && !path
             .chars()
             .any(|c| c.is_control() || c == '\\' || c == '\u{2028}' || c == '\u{2029}')
@@ -623,6 +628,20 @@ mod tests {
         assert!(in_git_dir(".git/config"));
         assert!(in_git_dir("sub/.GIT/hooks/pre-commit"));
         assert!(!in_git_dir(".github/workflows/ci.yml"));
+    }
+
+    /// Review finding S8P2-SPEC-01: a root name such as `c:notes.txt` is legal on Linux, but
+    /// every verified-diff applier refuses it as a drive prefix (section 5.6 step 2), so the walk
+    /// must not let it into a tree. A colon later in the path, or after a longer first part, is
+    /// fine.
+    #[test]
+    fn drive_like_first_segments_are_not_representable() {
+        for bad in ["c:notes.txt", "Z:", "c:dir/file.txt", "a:b"] {
+            assert!(!representable(bad), "{bad:?}");
+        }
+        for good in ["dir/c:notes.txt", "ab:c", "1:x", ":x", "notes:c"] {
+            assert!(representable(good), "{good:?}");
+        }
     }
 
     /// WIN-TOOLS: names Win32 rewrites or opens as devices are refused by the Windows rules, and

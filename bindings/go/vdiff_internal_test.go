@@ -226,3 +226,71 @@ func TestVerifiedDiffWindowsRules(t *testing.T) {
 		}
 	}
 }
+
+// A directory of the diff replaced by a symbolic link to a directory outside the root while the
+// diff is written (by another process, here by the write hook just before each kind of write)
+// is refused with bad_path at that write: nothing is created, renamed or deleted outside the
+// root. Revert check: without vdiffChain the file lands (or is deleted) outside the root.
+func TestVerifiedDiffWriteRechecksTheDirectories(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links")
+	}
+	modify := internalDiff(t, [][5]*string{{s("src/a.txt"), s("one\n"), s("ONE\n"), nil, nil}},
+		"diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n")
+	create := internalDiff(t, [][5]*string{{s("src/new/b.txt"), nil, s("b\n"), nil, nil}},
+		"diff --git a/src/new/b.txt b/src/new/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/new/b.txt\n@@ -0,0 +1,1 @@\n+b\n")
+	remove := internalDiff(t, [][5]*string{{s("src/gone.txt"), s("bye\n"), nil, nil, nil}},
+		"diff --git a/src/gone.txt b/src/gone.txt\ndeleted file mode 100644\n--- a/src/gone.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-bye\n")
+	for _, c := range []struct {
+		kind string
+		diff *VerifiedDiff
+		file string
+	}{
+		{"mkdir", create, "src/new/b.txt"},
+		{"temporary", modify, "src/a.txt"},
+		{"temporary", create, "src/new/b.txt"},
+		{"rename", modify, "src/a.txt"},
+		{"rename", create, "src/new/b.txt"},
+		{"remove", remove, "src/gone.txt"},
+	} {
+		t.Run(c.kind+" "+c.file, func(t *testing.T) {
+			root, outside := t.TempDir(), t.TempDir()
+			src := filepath.Join(root, "src")
+			if err := os.Mkdir(src, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range map[string]string{"a.txt": "one\n", "gone.txt": "bye\n"} {
+				if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			moved := filepath.Join(outside, "moved")
+			swapped := false
+			vdiffWriteHook = func(kind, _ string) error {
+				if kind == c.kind && !swapped {
+					swapped = true
+					if err := os.Rename(src, moved); err != nil {
+						return err
+					}
+					return os.Symlink(moved, src)
+				}
+				return nil
+			}
+			defer func() { vdiffWriteHook = nil }()
+			err := c.diff.ApplyTo(root)
+			vdiffWriteHook = nil
+			if !swapped {
+				t.Fatalf("no %s write", c.kind)
+			}
+			// Outside the root: the directory as it was moved there, untouched.
+			if got, want := snapshot(t, outside), map[string]string{"moved": "dir", "moved/a.txt": "one\n", "moved/gone.txt": "bye\n"}; !reflect.DeepEqual(got, want) {
+				t.Fatalf("outside the root (error %v):\n got %v\nwant %v", err, got, want)
+			}
+			var failure *Error
+			if !errors.As(err, &failure) || failure.Code != CodeValidationFailed ||
+				failure.Data["reason"] != ReasonBadPath || failure.Data["file"] != c.file {
+				t.Fatalf("got %v, want validation_failed bad_path for %s", err, c.file)
+			}
+		})
+	}
+}

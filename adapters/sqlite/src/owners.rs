@@ -19,9 +19,11 @@
 //! are excluded because Windows and macOS fold the case of file names, so two owners could share
 //! one file. The engine's owners (`engine_<16 hex digits>`) qualify.
 //!
-//! When the directory cannot be created, or a file cannot be opened, the store keeps working
-//! without the lock: such an owner's leases are honoured until they expire, as before
-//! revision 1.4.
+//! When the directory cannot be created, or a file cannot be opened or locked, the store keeps
+//! working without the lock: such an owner's leases are honoured until they expire, as before
+//! revision 1.4. An unlocked file of that owner would tell every other store that the owner has
+//! ended, so the store first removes a file of that owner that is there; when it can neither lock
+//! nor remove a file it can open, the lease is refused ([`StoreError::Unavailable`]).
 //!
 //! A file stays while its owner holds a lease of an active run, so that every process can prove
 //! the owner ended. A store removes its own files when it closes, unless they still hold such a
@@ -68,6 +70,34 @@ pub(crate) struct Owners {
     dir: Option<PathBuf>,
     /// The locked files of the owners this store registered.
     held: Mutex<HashMap<String, File>>,
+    /// What the next lock attempts of [`register`](Self::register) do instead of what the file
+    /// system says.
+    #[cfg(test)]
+    faults: Mutex<std::collections::VecDeque<Fault>>,
+}
+
+/// What a test makes one lock attempt of [`Owners::register`] do.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// The file cannot be opened (or created).
+    OpenFails,
+    /// The file is opened (and created), and locking it fails with an error.
+    LockFails,
+    /// The file is opened (and created), and its lock is held by another descriptor.
+    Busy,
+}
+
+/// The outcome of one attempt to lock the file of an owner.
+enum Attempt {
+    /// Locked, and still the file at the path.
+    Held(File),
+    /// Locked, but removed from the path between the open and the lock (by a sweep).
+    Unlinked,
+    /// Another descriptor holds the lock.
+    Busy,
+    /// The file could not be opened or locked.
+    Failed,
 }
 
 /// Whether `owner` gets a lock file: 1 to 64 characters of `a-z`, `0-9`, `_` and `-`.
@@ -133,6 +163,26 @@ fn still_linked(_file: &File, path: &Path) -> bool {
     path.is_file()
 }
 
+/// Go on without the lock of `owner`, whose file is `path`: its leases are then honoured until
+/// they expire, which holds only while no unlocked file of the owner is there (it would prove to
+/// every other store that the owner ended). Such a file, left by an earlier store of the owner or
+/// just created by the failed attempt, is removed. Refused with [`StoreError::Unavailable`] when
+/// it can be opened but not removed.
+fn without_lock(path: &Path, owner: &str) -> Result<(), StoreError> {
+    let error = match std::fs::remove_file(path) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => error,
+    };
+    // A path that cannot be opened proves nothing to anyone (a directory, a missing directory).
+    if open_for_lock(path, false).is_err() {
+        return Ok(());
+    }
+    Err(StoreError::Unavailable(format!(
+        "the owner lock file of {owner} can be neither locked nor removed: {error}"
+    )))
+}
+
 impl Owners {
     /// The owner locks of the database file `database` (which exists). The directory is created
     /// at the first [`register`](Self::register).
@@ -140,6 +190,8 @@ impl Owners {
         Owners {
             dir: directory_for(database),
             held: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            faults: Mutex::new(std::collections::VecDeque::new()),
         }
     }
 
@@ -158,8 +210,9 @@ impl Owners {
     }
 
     /// Lock the file of `owner` for the life of this store, before its first lease is written.
-    /// Without a directory, for a name that gets no file, or when the file cannot be created,
-    /// nothing is locked and the owner's leases are honoured until they expire. Refused with
+    /// Without a directory, for a name that gets no file, or when the file cannot be created or
+    /// locked, nothing is locked and the owner's leases are honoured until they expire; a file of
+    /// the owner that is left is removed then ([`without_lock`]). Refused with
     /// [`StoreError::Rejected`] when another store (in this or another process) holds the lock:
     /// two live engines must never share an owner.
     pub(crate) fn register(&self, owner: &str) -> Result<(), StoreError> {
@@ -167,44 +220,84 @@ impl Owners {
             return Ok(());
         };
         let mut held = self.held();
-        if held.contains_key(owner) || held.len() >= MAX_HELD_OWNERS {
+        if held.contains_key(owner) {
             return Ok(());
+        }
+        if held.len() >= MAX_HELD_OWNERS {
+            return without_lock(&path, owner);
         }
         let Some(dir) = self.dir.as_deref() else {
             return Ok(());
         };
         if create_dir(dir).is_err() {
-            return Ok(());
+            return without_lock(&path, owner);
         }
         let mut pause = Duration::from_millis(1);
-        for _ in 0..LOCK_ATTEMPTS {
-            let Ok(file) = open_for_lock(&path, true) else {
-                return Ok(());
-            };
-            match file.try_lock() {
-                Ok(()) if still_linked(&file, &path) => {
+        for attempt in 0..=LOCK_ATTEMPTS {
+            match self.attempt(&path) {
+                Attempt::Held(file) => {
                     held.insert(owner.to_owned(), file);
                     return Ok(());
                 }
                 // Removed by a sweep between the open and the lock: open it again.
-                Ok(()) => continue,
-                Err(TryLockError::WouldBlock) => {
+                Attempt::Unlinked => {}
+                // Held through every attempt: by another store, not by a check or a sweep, which
+                // hold it for a moment.
+                Attempt::Busy if attempt == LOCK_ATTEMPTS => {
+                    return Err(StoreError::Rejected(format!(
+                        "the lease owner {owner} is in use by another store; every engine needs \
+                         an owner of its own"
+                    )));
+                }
+                Attempt::Busy => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(MAX_PAUSE);
                 }
-                Err(TryLockError::Error(_)) => return Ok(()),
+                Attempt::Failed => return without_lock(&path, owner),
             }
         }
-        if open_for_lock(&path, false)
-            .map(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
-            .unwrap_or(false)
-        {
-            return Err(StoreError::Rejected(format!(
-                "the lease owner {owner} is in use by another store; every engine needs an owner \
-                 of its own"
-            )));
+        // Removed under every attempt.
+        without_lock(&path, owner)
+    }
+
+    /// One attempt to open (creating it) and lock the file `path`.
+    fn attempt(&self, path: &Path) -> Attempt {
+        #[cfg(test)]
+        let fault = self
+            .faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        #[cfg(test)]
+        if fault == Some(Fault::OpenFails) {
+            return Attempt::Failed;
         }
-        Ok(())
+        let Ok(file) = open_for_lock(path, true) else {
+            return Attempt::Failed;
+        };
+        let locked = file.try_lock();
+        // Dropping the file gives up a lock taken here.
+        #[cfg(test)]
+        let locked = match fault {
+            Some(Fault::LockFails) => Err(TryLockError::Error(std::io::Error::other("injected"))),
+            Some(Fault::Busy) => Err(TryLockError::WouldBlock),
+            Some(Fault::OpenFails) | None => locked,
+        };
+        match locked {
+            Ok(()) if still_linked(&file, path) => Attempt::Held(file),
+            Ok(()) => Attempt::Unlinked,
+            Err(TryLockError::WouldBlock) => Attempt::Busy,
+            Err(TryLockError::Error(_)) => Attempt::Failed,
+        }
+    }
+
+    /// Make the next lock attempts of [`register`](Self::register) do `faults`, in order.
+    #[cfg(test)]
+    fn inject(&self, faults: &[Fault]) {
+        self.faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(faults.iter().copied());
     }
 
     /// Whether the owner of a lease is alive, has ended, or cannot be told. Never creates or

@@ -390,3 +390,121 @@ def test_the_sync_client_applies_a_runs_diff(runtime: str, tmp_path: Path) -> No
     assert read_tree(copy) == {"keep.txt": ("file", b"keep\n"), "notes.txt": ("file", b"one\nTWO\n"), "sub/new.txt": ("file", b"new\n")}
     assert read_tree(source) == {"keep.txt": ("file", b"keep\n"), "notes.txt": ("file", b"one\ntwo\n"), "old.txt": ("file", b"old\n")}
     check_error(refusal(diff.apply_to, copy), "stale_revision", {"paths": ["notes.txt", "old.txt", "sub/new.txt"]})
+
+
+def create_link(path: str, target: str) -> str:
+    return (
+        f"diff --git a/{path} b/{path}\nnew file mode 120000\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{target}\n"
+        "\\ No newline at end of file\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "GIT~1/hooks/pre-commit",
+        "sub/git~12/config",
+        ".g\u200cit/hooks/pre-commit",
+        ".\ufeffgit/config",
+        "\u206a.GiT\u202e/config",
+        ".git./hooks/x",
+        ".git. ./x",
+        ".git:stream/x",
+        ".GIT::$INDEX_ALLOCATION/x",
+    ],
+)
+def test_git_aliases_are_refused_as_paths(path: str) -> None:
+    """A segment NTFS or HFS+ reads as .git (an 8.3 short name, an ignorable code point, a trailing dot or
+    space, an alternate data stream) is refused like .git at step 2, on every platform, as reins-tools refuses
+    it. Revert check: with the ASCII-only .git comparison these parse and apply."""
+    error = refusal(VerifiedDiff.parse, build([(path, None, "evil\n")], create_text(path, "evil")))
+    check_error(error, "validation_failed", {"stage": "input", "reason": "bad_path", "file": path})
+
+
+@posix_only
+@pytest.mark.parametrize("target", ["GIT~1/hooks", "x/../.g\u200dit/config", ".git./config", "sub/.Git:x/y", "git~3"])
+def test_git_aliases_are_refused_as_link_targets(target: str, tmp_path: Path) -> None:
+    """A link whose target names an alias of .git is refused at step 8, as reins-tools refuses it."""
+    diff = VerifiedDiff.parse(build([("l", None, target, None, MODE_LINK)], create_link("l", target)))
+    check_error(refusal(diff.apply_to, tmp_path), "validation_failed", {"stage": "input", "reason": "bad_path", "file": "l"})
+    assert snapshot(tmp_path) == {}
+
+
+@pytest.mark.parametrize("path", [".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"])
+def test_names_that_only_look_like_git_apply(path: str, tmp_path: Path) -> None:
+    VerifiedDiff.parse(build([(path, None, "x\n")], create_text(path, "x"))).apply_to(tmp_path)
+    assert read_tree(tmp_path) == {path: ("file", b"x\n")}
+
+
+def test_a_nul_in_a_link_target_is_bad_path(tmp_path: Path) -> None:
+    """A link target with a NUL byte cannot be written: step 8 refuses it as bad_path with data.file, a
+    protocol error like every other refusal, and nothing is written. Revert check: without the NUL rule
+    apply_to raises the ValueError of os.symlink (and check passes)."""
+    target = "a\x00b"
+    diff = VerifiedDiff.parse(build([("l", None, target, None, MODE_LINK)], create_link("l", target)))
+    for call in (diff.check, diff.apply_to):
+        check_error(refusal(call, tmp_path), "validation_failed", {"stage": "input", "reason": "bad_path", "file": "l"})
+    assert snapshot(tmp_path) == {}
+
+
+RECHECKED_MODIFY = build(
+    [("src/a.txt", "one\n", "ONE\n")],
+    "diff --git a/src/a.txt b/src/a.txt\n--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,1 +1,1 @@\n-one\n+ONE\n",
+)
+RECHECKED_CREATE = build(
+    [("src/new/b.txt", None, "b\n")],
+    "diff --git a/src/new/b.txt b/src/new/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/src/new/b.txt\n"
+    "@@ -0,0 +1,1 @@\n+b\n",
+)
+RECHECKED_REMOVE = build(
+    [("src/gone.txt", "bye\n", None)],
+    "diff --git a/src/gone.txt b/src/gone.txt\ndeleted file mode 100644\n--- a/src/gone.txt\n+++ /dev/null\n"
+    "@@ -1,1 +0,0 @@\n-bye\n",
+)
+
+
+@posix_only
+@pytest.mark.parametrize(
+    "kind, text, file",
+    [
+        pytest.param("mkdir", RECHECKED_CREATE, "src/new/b.txt", id="mkdir-create"),
+        pytest.param("temporary", RECHECKED_MODIFY, "src/a.txt", id="temporary-modify"),
+        pytest.param("temporary", RECHECKED_CREATE, "src/new/b.txt", id="temporary-create"),
+        pytest.param("rename", RECHECKED_MODIFY, "src/a.txt", id="rename-modify"),
+        pytest.param("rename", RECHECKED_CREATE, "src/new/b.txt", id="rename-create"),
+        pytest.param("remove", RECHECKED_REMOVE, "src/gone.txt", id="remove-delete"),
+    ],
+)
+def test_each_write_rechecks_the_directories(
+    kind: str, text: bytes, file: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory of the diff replaced by a symbolic link to a directory outside the root while the diff is
+    written (by another process, here by the write hook just before each kind of write) is refused with
+    bad_path at that write: nothing is created, renamed or deleted outside the root. Revert check: without
+    _chain the file lands (or is deleted) outside the root."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    (root / "src").mkdir(parents=True)
+    outside.mkdir()
+    (root / "src" / "a.txt").write_text("one\n")
+    (root / "src" / "gone.txt").write_text("bye\n")
+    moved = outside / "moved"
+    swapped = []
+
+    def hook(write: str, path: str) -> None:
+        if write == kind and not swapped:
+            swapped.append(path)
+            os.rename(root / "src", moved)
+            os.symlink(moved, root / "src")
+
+    diff = VerifiedDiff.parse(text)
+    monkeypatch.setattr(vdiff, "_write_hook", hook)
+    try:
+        diff.apply_to(root)
+        error = None
+    except reins.Error as caught:
+        error = caught
+    monkeypatch.setattr(vdiff, "_write_hook", None)
+    assert swapped, f"no {kind} write"
+    # Outside the root: the directory as it was moved there, untouched.
+    assert snapshot(outside) == {"moved": "dir", "moved/a.txt": "one\n", "moved/gone.txt": "bye\n"}, error
+    check_error(error, "validation_failed", {"stage": "input", "reason": "bad_path", "file": file})

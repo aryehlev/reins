@@ -1833,7 +1833,10 @@ mod tests {
         let own = principal(serde_json::json!({"runs": "own", "remote_workers": ["ci-runner"]}));
         assert_eq!(own.runs, RunScope::Own);
         assert_eq!(own.remote_workers, Some(vec!["ci-runner".to_owned()]));
-        assert_eq!(principal(serde_json::json!({"runs": "all"})).runs, RunScope::All);
+        assert_eq!(
+            principal(serde_json::json!({"runs": "all"})).runs,
+            RunScope::All
+        );
         assert!(principal(serde_json::json!({"remote_workers": []}))
             .remote_workers
             .is_some_and(|names| names.is_empty()));
@@ -1853,7 +1856,10 @@ mod tests {
             .map(|index| format!("w{index}"))
             .collect();
         let error = refused(serde_json::json!({"remote_workers": too_many}));
-        assert!(error.contains("ops.remote_workers") && error.contains("1024"), "{error}");
+        assert!(
+            error.contains("ops.remote_workers") && error.contains("1024"),
+            "{error}"
+        );
         let error = refused(serde_json::json!({"remote_workers": ["w", "w"]}));
         assert!(error.contains("twice"), "{error}");
         let error = refused(serde_json::json!({"remote_workers": ["a b"]}));
@@ -1915,8 +1921,14 @@ mod tests {
             serde_json::json!({"sweep_interval_ms": 86_400_001}),
             "retention.sweep_interval_ms",
         );
-        refused(serde_json::json!({"sweep_batch": 0}), "retention.sweep_batch");
-        refused(serde_json::json!({"sweep_batch": 10_001}), "retention.sweep_batch");
+        refused(
+            serde_json::json!({"sweep_batch": 0}),
+            "retention.sweep_batch",
+        );
+        refused(
+            serde_json::json!({"sweep_batch": 10_001}),
+            "retention.sweep_batch",
+        );
         refused(
             serde_json::json!({"reclaim_pages": 1_048_577}),
             "retention.reclaim_pages",
@@ -1948,10 +1960,12 @@ mod tests {
         assert!(error.contains("--compact needs an SQLite store"), "{error}");
         let error =
             Settings::from_args(["--store", "sqlite:/x.db", "--compact", "--recover"]).unwrap_err();
-        assert!(error.contains("--compact cannot be combined with --recover"), "{error}");
-        let error =
-            Settings::from_args(["--store", "sqlite:/x.db", "--http", "0", "--compact"])
-                .unwrap_err();
+        assert!(
+            error.contains("--compact cannot be combined with --recover"),
+            "{error}"
+        );
+        let error = Settings::from_args(["--store", "sqlite:/x.db", "--http", "0", "--compact"])
+            .unwrap_err();
         assert!(error.contains("--http"), "{error}");
         let error = Settings::from_args(["--compact=yes"]).unwrap_err();
         assert!(error.contains("takes no value"), "{error}");

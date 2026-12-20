@@ -496,7 +496,10 @@ async fn compact_prints_the_sizes_and_refuses_a_store_in_use() {
         .filter_map(|word| word.parse().ok())
         .collect();
     assert_eq!(sizes.len(), 2, "{line}");
-    assert!(sizes[0] > 0 && sizes[1] > 0 && sizes[1] <= sizes[0], "{line}");
+    assert!(
+        sizes[0] > 0 && sizes[1] > 0 && sizes[1] <= sizes[0],
+        "{line}"
+    );
 
     // The run survived, and a second process holding a run keeps the file in use.
     let mut serving = Process::spawn(&["--store", &store, "--state-dir", state]);
@@ -507,7 +510,10 @@ async fn compact_prints_the_sizes_and_refuses_a_store_in_use() {
     let (code, stdout, stderr) = compact(&["--store", &store, "--compact"]);
     assert_eq!(code, 1, "{stdout} {stderr}");
     assert!(stdout.is_empty());
-    assert!(stderr.contains("cannot be compacted") && stderr.contains("(in_use)"), "{stderr}");
+    assert!(
+        stderr.contains("cannot be compacted") && stderr.contains("(in_use)"),
+        "{stderr}"
+    );
     serving
         .send(json!({"v": 1, "id": "h4", "op": "result", "params": {"run": "r1"}}))
         .await;

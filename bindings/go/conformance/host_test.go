@@ -418,6 +418,12 @@ func (h *host) policy(name string, spec map[string]any) reins.Policy {
 			if when, ok := rule["when"]; ok && check(when, request, true, "") != nil {
 				continue
 			}
+			if _, ok := rule["block"]; ok {
+				// A rule with block never answers: it waits for the runtime's cancel (counted)
+				// or for the query's deadline, as a block reply of a tool does.
+				_, _, err := h.answer(ctx, "policy", name, map[string]any{"block": true}, request, func(any) {})
+				return reins.PolicyDecision{}, err
+			}
 			decision := reins.PolicyDecision{Decision: fmt.Sprint(rule["decision"])}
 			if reason, ok := rule["reason"].(string); ok {
 				decision.Reason = reason

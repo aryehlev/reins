@@ -26,6 +26,9 @@ class Principal:
     workers: Sequence[str] = ()
     act_for_others: bool = False
     process_workers: bool = False
+    #: The run scope (protocol section 11.2, revision 1.4): None leaves the setting out (every run), "own"
+    #: limits the principal to the runs it started.
+    runs: str | None = None
 
 
 @dataclass
@@ -65,6 +68,8 @@ class HttpRuntime:
                 entry["act_for_others"] = True
             if principal.process_workers:
                 entry["process_workers"] = True
+            if principal.runs is not None:
+                entry["runs"] = principal.runs
             principals[principal.name] = entry
         settings = {"http": {"principals": principals, **self.http}, **self.settings}
         path = self.dir / "settings.json"

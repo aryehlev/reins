@@ -31,6 +31,7 @@ const hostWorker = "conformance-host"
 var principalNames = map[string]string{
 	"restricted": "conformance-restricted",
 	"limited":    "conformance-limited",
+	"tenant":     "conformance-tenant",
 	"unknown":    "",
 }
 
@@ -44,9 +45,6 @@ func (r *runner) connectHTTP() (*reins.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(opts.Policies) > 0 {
-		return nil, errors.New("the host serves policies, which a remote worker cannot provide; the scenario must declare not_applicable.http")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 	return reins.ConnectHTTP(ctx, r.server.Endpoint, r.server.Tokens["conformance-host"], reins.HTTPOptions{
@@ -54,7 +52,10 @@ func (r *runner) connectHTTP() (*reins.Client, error) {
 		Controllers:  opts.Controllers,
 		Tools:        opts.Tools,
 		Models:       opts.Models,
-		Worker:       hostWorker,
+		// The remote worker serves the host's policies too: it announces them a second time once
+		// the response lists the worker capability policies (protocol section 11.6, revision 1.4).
+		Policies: opts.Policies,
+		Worker:   hostWorker,
 	})
 }
 
@@ -70,6 +71,7 @@ func (r *runner) startServer() error {
 		{Name: "conformance-host", Host: true, Workers: []string{hostWorker}, ActForOthers: true, ProcessWorkers: true},
 		{Name: "conformance-restricted", Workers: []string{"conformance-nobody"}},
 		{Name: "conformance-limited", Host: true},
+		{Name: "conformance-tenant", Host: true, Runs: "own"},
 	}
 	if len(remote) > 0 {
 		principals = append(principals, httpruntime.Principal{Name: "conformance-workers", Workers: remote})
