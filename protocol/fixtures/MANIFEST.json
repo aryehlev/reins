@@ -4789,7 +4789,7 @@
     "fixtures/http/announce/provides-policies.json": {
       "operation": "announce",
       "status": 400,
-      "sha256": "bd0873282d86955c1879c33a917795381662d4cc6d06b0fb83906c59e8ef11fa"
+      "sha256": "278cfe3ef2d4f239d7823ee77dd85d3dc083d9829de2660a17cc7da58d1f0cdd"
     },
     "fixtures/http/announce/version-mismatch.json": {
       "operation": "announce",
@@ -5436,6 +5436,26 @@
       "expect": "applies",
       "sha256": "1b82436af736f8b167dd6e065405ff3b0861656c6e8a12bfaf588bb7b166d013"
     },
+    "fixtures/vdiff/git-ignorable-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "d399df6566c0c8e5f16abbc4279e378886fbbe0057098dbaad72be5e9a7e3f88"
+    },
+    "fixtures/vdiff/git-short-name-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "86c814f351b6ae760c51c7ee5aad8180f6c5d6ab5a6cb76173cf13af2632cf7c"
+    },
+    "fixtures/vdiff/git-stream-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "47b0cb66563075f11c894d32de0db8b4ffe2854366fff6736c5fef40dccff038"
+    },
+    "fixtures/vdiff/git-trailing-dot-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "2bc63e51335a6fa2ee1fbee4e346998699a38eba7fedc792ae0959eefa4dae92"
+    },
     "fixtures/vdiff/header-extra-member.json": {
       "expect": "validation_failed",
       "reason": "bad_format",
@@ -5460,9 +5480,19 @@
       "expect": "applies",
       "sha256": "2d16926b1da8c2f0af427f8422e04e8689abfd9577041f545d59d5ad1b259071"
     },
+    "fixtures/vdiff/link-target-nul.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "5fbc6e9f48b01a4b88bc793474b7bd0ff397339e174f703d48d9c30b2f72b170"
+    },
     "fixtures/vdiff/link-to-file.json": {
       "expect": "applies",
       "sha256": "b5338c61ccab3998404518a5b52d3949bfd0ea54e60f6c21e83cc1af2accc925"
+    },
+    "fixtures/vdiff/link-to-git-alias.json": {
+      "expect": "validation_failed",
+      "reason": "bad_path",
+      "sha256": "ce430219b8a82ffe5d8b424f1ae2f54386af84b9bfe26633c45c4ed8d05c82a0"
     },
     "fixtures/vdiff/literal-size-mismatch.json": {
       "expect": "validation_failed",
@@ -5481,6 +5511,11 @@
     "fixtures/vdiff/mode-exec.json": {
       "expect": "applies",
       "sha256": "932d85fd7ee0771b72be1840a3440210fbe7346b720e087bdbb3979cedf17819"
+    },
+    "fixtures/vdiff/mode-not-string.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "444edb33cba665e40afcfaa6d469bd8a258856981a1a4d146b69abfa560e18d1"
     },
     "fixtures/vdiff/modify-text.json": {
       "expect": "applies",
@@ -5541,6 +5576,11 @@
     "fixtures/vdiff/stale-several.json": {
       "expect": "stale_revision",
       "sha256": "ae429764eefdd47ee44d007875ff66da2047b4843e9d860797c72b0027907d46"
+    },
+    "fixtures/vdiff/surrogate-path.json": {
+      "expect": "validation_failed",
+      "reason": "bad_format",
+      "sha256": "014c8c097ab6de8523576125386404ce1d6c3ec1f87ad0847b2eebd9668178bd"
     },
     "fixtures/vdiff/tab-path.json": {
       "expect": "validation_failed",

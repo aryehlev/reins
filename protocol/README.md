@@ -469,14 +469,14 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `unsupported_op` | `op` | The unknown `op`. Over HTTP, the method and path that match no operation (section 11.3). |
 | `unsupported_action` | `type` | The action type. |
 | `unsupported_capability` | `capability` | The protocol capability or adapter capability name. |
-| `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller`, `revision`, `workspace` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). `revision` is a revision a tool cannot reach, for example one of another run whose workspace had another `root`, and `workspace` a workspace the run does not have or has discarded (section 10.10; revision 1.4). |
+| `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller`, `revision`, `workspace` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). `revision` is a revision a tool cannot reach, for example one of another run whose workspace had another `root`, and `workspace` a workspace that a `tool` action names and the run does not have or has discarded (section 10.10; revision 1.4). |
 | `conflict` | `reason`, `run`, `status`, `retry_after_ms` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. `retry_after_ms`, for `run_owned`: milliseconds until the owning process's lease expires as this runtime sees it; absent when unknown (section 10.3; revision 1.4). |
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
 | `denied` | `source`, `request`, `rule`, `reason`, `path` | `policy`, `host`, `grants`, `previous` or `settings`; the request ID for `host`; the rule index for `policy`; for `settings`, `reason` is one of `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed`, `remote_worker_not_allowed`, and `path` points into the params of `start` (section 8.3; revision 1.4). |
 | `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
-| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). |
+| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, or with a reason of its own for a limit of its own or of its platform (the appliers of this repository use `too_large` with `limit` and `size`, `links_unsupported` and `windows_name`), and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
 | `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
@@ -857,14 +857,25 @@ Every refusal of the algorithm below, apart from `stale_revision` in step 5, is 
 `data.file` the path concerned when the step names one (section 4.3). The steps run in order and the first one
 that fails decides the error.
 
+An applier MAY also refuse, before it writes anything, a diff that it or the platform it runs on cannot apply:
+with `validation_failed`, `data.stage` `input`, `data.file` the path concerned and a `data.reason` of its own,
+which a host treats like the four above (revision 1.4). The appliers of the Go, Python and TypeScript bindings
+read at most 1 GiB of a file at a path of the diff and refuse a larger one with `too_large`, `data.limit` and
+`data.size`. On Windows the appliers of this repository that write files refuse a diff that creates a symbolic
+link with `links_unsupported`, and those of the bindings refuse a path that cannot be a Windows file name with
+`windows_name`, which `reins-tools` refuses as `bad_path`. Windows has no owner-execute bit, so these appliers
+read every regular file there as mode `100644` in step 4: a diff whose `base_mode` is `100755` is stale there,
+and a file it writes with mode `100755` reads back as `100644`.
+
 **Apply algorithm.** An applier applies a verified diff to a directory, the *root*. The root itself may be a
 symbolic link; it is resolved once.
 
 1. **Header.** The text follows format rules 1 to 3: it ends with a line feed; line 1 is a `reins-diff` line
    with exactly its members, `version` 1 and two RevisionIds; each `reins-file` line has exactly its members,
-   digests and modes that are null together, sides that are not both null and not equal, and paths in strictly
-   increasing order; there is at least one `reins-file` line; and they are followed by an empty line.
-   Otherwise: `bad_format`.
+   a path that is a string, digests that are Digests and modes that are one of the three strings of rule 3,
+   null together, sides that are not both null and not equal, and paths in strictly increasing order; no string
+   of either line holds the escape of an unpaired surrogate (such as `\ud800`), which no UTF-8 text can hold;
+   there is at least one `reins-file` line; and they are followed by an empty line. Otherwise: `bad_format`.
 2. **Paths.** The first path, in order, that breaks one of these rules gives `bad_path` with `data.file`. A
    path must not:
    * be empty;
@@ -872,7 +883,11 @@ symbolic link; it is resolved once.
    * contain a control character (Unicode general category Cc), U+2028, U+2029 or a backslash;
    * end with a character of the Unicode property White_Space;
    * have an empty, `.` or `..` segment;
-   * have a segment equal to `.git`, compared ASCII-case-insensitively.
+   * have a segment that is `.git` or a name NTFS or HFS+ reads as `.git` (revision 1.4): once the code points
+     U+200C to U+200F, U+202A to U+202E, U+206A to U+206F and U+FEFF are removed, everything from the first `:`
+     is cut and trailing dots and spaces are removed, the segment is `.git`, or `git~` followed by one or more
+     ASCII digits, compared ASCII-case-insensitively. Every applier refuses these on every platform, because a
+     tree written on one platform may be read on another.
 3. **Body.** The sections follow format rules 4 and 5: exactly the lines described, in order; mode lines that
    name the modes of the `reins-file` line; a content part exactly where one is required; hunk headers whose
    counts match their lines, a hunk with `b` greater than 0 that starts at a line greater than 0, and at most
@@ -905,15 +920,20 @@ symbolic link; it is resolved once.
    gives `digest_mismatch` with `data.file`.
 8. **Confinement.** The *after-tree* is the current tree with the new states. For each path the diff creates or
    changes, in order: no proper prefix of the path may be a file or a symbolic link of the after-tree, and a
-   symbolic link it writes must have a target that is valid UTF-8, is not empty, does not start with `/`, and,
-   resolved lexically from the link's directory (empty and `.` segments skipped, `..` removing one segment),
-   never goes above the root and has no segment equal to `.git` (ASCII-case-insensitively). Otherwise:
-   `bad_path` with `data.file`.
+   symbolic link it writes must have a target that is valid UTF-8, contains no NUL byte, is not empty, does not
+   start with `/`, and, resolved lexically from the link's directory (empty and `.` segments skipped, `..`
+   removing one segment), never goes above the root and has no segment that step 2 refuses as `.git` or one of
+   its aliases. Otherwise: `bad_path` with `data.file`.
 9. **Write.** Only now does the applier write: it creates missing parent directories, writes each new file to
    a temporary file in its directory with mode exactly 0644 or 0755 and flushes it, creates each new symbolic
    link as a temporary link, renames each temporary into place, deletes the deleted paths last and syncs the
    directories it touched. It MAY remove directories that deletions leave empty; the fixtures compare files
-   and symbolic links only.
+   and symbolic links only. Another process may change the root while the applier writes: an applier SHOULD
+   check again, just before it creates a directory or renames a temporary into place, that every directory
+   above the path below the root is still a directory, and stop with `bad_path` and `data.file` when one has
+   become a file or a symbolic link, so that no write goes through it (revision 1.4). The appliers of the
+   bindings do; `reins-tools` checks instead, before it writes each path, that its directory still resolves
+   below the root.
 
 Each path is replaced atomically, the diff as a whole is not: a crash during step 9 can leave some paths written
 and others not. Applying the same diff again then fails in step 5, naming the paths already written, and writes
@@ -3447,7 +3467,9 @@ time than that remains in the run's budget, the deadline is the remainder. `invo
 4. If `config.verify.require` is set, the runtime accepts the `finish` only if, for every required name, the
    most recent ledger item with that name **and exactly the candidate revision** has `passed` true. Evidence
    for any other revision does not count, however recent. For a run without a workspace, items without a
-   revision count.
+   revision count. A candidate workspace that the run does not have or has discarded (section 10.10) has no
+   revision: the gate rejects that `finish` whether or not `config.verify.require` is set, with `missing`
+   listing every required name (empty when none is required) and without `revision` (revision 1.4).
 5. If the gate rejects the `finish`: with the capability `verify` the controller receives
    `{"type":"finish","error":{"code":"verification_failed","data":{"missing":[…]}}}` and the run continues;
    without it the run fails with `verification_failed`.
@@ -3487,8 +3509,9 @@ A run may have a *default workspace*, given by `task.workspace`:
   into the runtime can create workspaces.
 * A linked tool MAY discard a fork of the run, removing its content. The default workspace is never
   discarded: a tool asked to discard it fails with `validation_failed`, `data.stage` `input` and `data.reason`
-  `default_workspace`. An action that names a discarded workspace fails with `not_found` and `data.workspace`,
-  as for a workspace the run never had (revision 1.4).
+  `default_workspace`. A `tool` action that names a discarded workspace fails with `not_found` and
+  `data.workspace`, as for a workspace the run never had; a `finish` whose candidate is a discarded workspace
+  is rejected by the verification gate, as for one the run never had (section 10.9) (revision 1.4).
 * An adapter receives a workspace as a *handle* (section 5.5) for the duration of one call. Its `grants` are
   the classes that the call may cause on that workspace: the intersection of `config.grants`, the workspace's
   grants and the tool's declaration.
@@ -3919,7 +3942,11 @@ requests of runs active in that process are offered there only.
   that worker capabilities permit. When the response lists a capability, it announces again with those
   members. Two announcements of one worker may differ only in such members. In revision 1.4 the one such member
   is `provides.policies` (worker capability `policies`). A runtime that does not list the capability never
-  receives the members, and the worker cannot serve them there.
+  receives the members, and the worker cannot serve them there. An announcement that negotiates a worker
+  capability but leaves out the members it permits does not withdraw them: when the announcement it replaces
+  negotiated the same capability, its members stay in effect, so that the first announcement of a restarting
+  instance does not take them from the other instances of its name. Only an announcement that lists the
+  members (an empty list withdraws all of them) or that does not negotiate the capability replaces them.
 * A request is formed under the announcement in effect when it is leased, and its reply is checked against the
   negotiated set of that announcement. The runtime leases a `decide` request only under an announcement that
   negotiated every capability of the run's set (section 3.3); otherwise the request fails, and the run fails
@@ -4440,11 +4467,11 @@ follows. Each is normative where it is stated above; the list is an index.
 | An in-call `unknown_outcome` is reconciled at once and `not_applied` does not execute again; exactly-once execution can be audited from the event log alone (revision 1.4). | 10.3 |
 | With the worker capability `durable_leases`, a lease of a call of a tool that is not idempotent survives a restart of the runtime, and its reply decides the reconciliation (revision 1.4). | 11.6 |
 | Free-form values have a floor of 100 levels of nesting (`state` 112), messages add at most 16, and a deeper value is refused where it enters; an adapter's error whose `data` is too deep keeps the adapter's failure code, and a `delta` too deep may be dropped (revision 1.4). | 2.5, 4.3, 12 |
-| A verified diff states the digest and mode of every path before and after; binary literals are zlib streams of stored blocks only; an applier checks everything before it writes anything, applies hunks at their exact positions, and refuses paths and links that leave the root or touch `.git` (revision 1.4). | 5.6 |
+| A verified diff states the digest and mode of every path before and after; binary literals are zlib streams of stored blocks only; an applier checks everything before it writes anything, applies hunks at their exact positions, and refuses paths and links that leave the root or touch `.git` or a name NTFS or HFS+ reads as `.git`; an applier may refuse for limits of its own or of its platform with reasons of its own (revision 1.4). | 5.6 |
 | Within one store, equal content SHOULD get equal revision identifiers in every run; a tool may accept another run's revision only from a workspace with the same `root` (revision 1.4). | 10.10 |
-| A linked tool may discard a fork, never the default workspace; a discarded workspace is `not_found` (revision 1.4). | 10.10 |
+| A linked tool may discard a fork, never the default workspace; a `tool` action that names a discarded workspace is `not_found`, and a `finish` whose candidate is one is rejected by the verification gate (revision 1.4). | 10.9, 10.10 |
 | A runtime may reclaim a final run's workspaces and remove final runs after documented retention periods; a removed run is `not_found` (revision 1.4). | 10.3 |
 | A lease whose owner is proven ended may be taken over at once; `run_owned` carries `retry_after_ms` (revision 1.4). | 4.3, 8.9, 10.3 |
 | An HTTP run records its principal; the settings may restrict a principal to its own runs (others are `not_found`) and to listed remote workers (revision 1.4). | 11.2 |
 | Where runs are kept is a setting of the runtime process, not part of a run (revision 1.4). | 8.3, 9 |
-| Policies served by workers: worker capability `policies`, host capability `worker_policies`, `{"kind": "worker"}` policies; a worker announces the members a worker capability permits only after the response lists it (revision 1.4). | 3.3, 7.2, 7.8, 9, 11.6 |
+| Policies served by workers: worker capability `policies`, host capability `worker_policies`, `{"kind": "worker"}` policies; a worker announces the members a worker capability permits only after the response lists it, and an announcement that negotiates the capability without them keeps those in effect (revision 1.4). | 3.3, 7.2, 7.8, 9, 11.6 |

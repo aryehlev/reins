@@ -740,7 +740,9 @@ async fn allow_network_filesystem_opens_it() {
     assert_eq!(store.runs().await.unwrap(), [run]);
 }
 
-/// A probe for which every directory inside one named `remote_share` is on NFS.
+/// A probe for which every directory inside one named `remote_share` is on NFS (its test needs
+/// symbolic links, so Unix only).
+#[cfg(unix)]
 fn nfs_inside_remote_share(directory: &Path) -> FsKind {
     if directory
         .components()

@@ -1,6 +1,6 @@
 {
   "operation": "announce",
-  "description": "A remote worker cannot provide policies.",
+  "description": "An announcement that lists provides.policies without the worker capability policies in capabilities is refused (sections 7.2 and 11.6; revision 1.4).",
   "request": {
     "method": "POST",
     "target": "/v1/workers/ci-runner/hello",
@@ -42,7 +42,7 @@
     "body": {
       "error": {
         "code": "invalid_message",
-        "message": "unknown member policies",
+        "message": "provides.policies needs the worker capability policies in capabilities",
         "data": {
           "path": "/provides/policies"
         }

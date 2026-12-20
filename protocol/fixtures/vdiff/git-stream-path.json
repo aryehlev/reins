@@ -1,0 +1,20 @@
+{
+  "description": "A segment that NTFS reads as `.git`: everything from the first `:` names an alternate data stream. Refused before anything is read.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_22932156cd959fd5a09a1107697c2c13a21558dc54b86f07db095832c5201cd9\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\".git:x/config\",\"result\":\"sha256:74d92d2fc80fb8afce7245419a61659ed64df231439f1d37fe2c3449dd2c4625\",\"result_mode\":\"100644\"}\n\ndiff --git a/.git:x/config b/.git:x/config\nnew file mode 100644\n--- /dev/null\n+++ b/.git:x/config\n@@ -0,0 +1,1 @@\n+[core]\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": ".git:x/config"
+      }
+    }
+  }
+}

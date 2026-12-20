@@ -1,0 +1,20 @@
+{
+  "description": "A segment that NTFS reads as `.git`: Windows drops trailing dots and spaces. Refused before anything is read.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_d1bf6d9869564a2aaf939e2adf532450277a878572cb75baa710c94fad0de78a\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\".git./config\",\"result\":\"sha256:74d92d2fc80fb8afce7245419a61659ed64df231439f1d37fe2c3449dd2c4625\",\"result_mode\":\"100644\"}\n\ndiff --git a/.git./config b/.git./config\nnew file mode 100644\n--- /dev/null\n+++ b/.git./config\n@@ -0,0 +1,1 @@\n+[core]\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": ".git./config"
+      }
+    }
+  }
+}

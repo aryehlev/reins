@@ -679,13 +679,19 @@ fn held(partition: &Path) -> bool {
 async fn gc_locks_one_partition_at_a_time() {
     let fixture = Fixture::new();
     let pair = two_partitions(&fixture).await;
-    let partitions: Vec<PathBuf> = pair.iter().map(|(_, partition)| partition.clone()).collect();
+    let partitions: Vec<PathBuf> = pair
+        .iter()
+        .map(|(_, partition)| partition.clone())
+        .collect();
     let hook = FailAfter::counting();
     let seen: Arc<Mutex<Vec<usize>>> = Arc::default();
     let record = seen.clone();
     hook.observe(move |_, point| {
         if point.starts_with("gc_") {
-            let count = partitions.iter().filter(|partition| held(partition)).count();
+            let count = partitions
+                .iter()
+                .filter(|partition| held(partition))
+                .count();
             record.lock().unwrap().push(count);
         }
     });
@@ -693,7 +699,10 @@ async fn gc_locks_one_partition_at_a_time() {
     assert_eq!((report.partitions, report.objects), (2, 2), "{report:?}");
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty());
-    assert!(seen.iter().all(|count| *count == 1), "held at each deletion: {seen:?}");
+    assert!(
+        seen.iter().all(|count| *count == 1),
+        "held at each deletion: {seen:?}"
+    );
     // And no lock is left behind.
     assert!(pair.iter().all(|(_, partition)| !held(partition)));
 }

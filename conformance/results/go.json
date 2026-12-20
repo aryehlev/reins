@@ -77,14 +77,14 @@
       "transport": "pipes"
     },
     {
-      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. Static policies with defer rules cover approvals over HTTP.",
-      "digest": "689af399b00ad042380f60f44133b18245196f9a436ad14da2e40f939cea53ec",
+      "detail": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). Static policies with defer rules cover approvals over HTTP.",
+      "digest": "150162c10a0341f22a24a4e7da42ebce5146b0391f592d5d1eee3a762245d579",
       "name": "host-controller-tool-roundtrip",
       "outcome": "not_applicable",
       "transport": "http"
     },
     {
-      "digest": "689af399b00ad042380f60f44133b18245196f9a436ad14da2e40f939cea53ec",
+      "digest": "150162c10a0341f22a24a4e7da42ebce5146b0391f592d5d1eee3a762245d579",
       "name": "host-controller-tool-roundtrip",
       "outcome": "passed",
       "transport": "pipes"
@@ -293,53 +293,53 @@
       "transport": "pipes"
     },
     {
-      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
-      "digest": "be9e538fb8c16ad48a1f26434b3b1b8997201a421a41c8ace1d9363fae81e23d",
+      "detail": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "1ec496a778f4038ace76f39c44148547fada500ffbeedde8d340a12992d2e519",
       "name": "permissions-grants",
       "outcome": "not_applicable",
       "transport": "http"
     },
     {
-      "digest": "be9e538fb8c16ad48a1f26434b3b1b8997201a421a41c8ace1d9363fae81e23d",
+      "digest": "1ec496a778f4038ace76f39c44148547fada500ffbeedde8d340a12992d2e519",
       "name": "permissions-grants",
       "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
-      "digest": "1347241ecba0150eeedf26ce1cb45d79d1392c5f2aa8832e9f1644136ba9a5e1",
+      "detail": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "732a3127d0a201f5f14afb9239405881d0a50c9694343f959a2438286dbd8133",
       "name": "permissions-host-allows",
       "outcome": "not_applicable",
       "transport": "http"
     },
     {
-      "digest": "1347241ecba0150eeedf26ce1cb45d79d1392c5f2aa8832e9f1644136ba9a5e1",
+      "digest": "732a3127d0a201f5f14afb9239405881d0a50c9694343f959a2438286dbd8133",
       "name": "permissions-host-allows",
       "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
-      "digest": "9a7bc802fe74953c337330c872f1b1faeb1ade39a85e624afae87e27945f46d2",
+      "detail": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "4db9a9a94baefdd63e5606529c12d3863e73570c90df8c6733f13b92064df494",
       "name": "permissions-host-defers",
       "outcome": "not_applicable",
       "transport": "http"
     },
     {
-      "digest": "9a7bc802fe74953c337330c872f1b1faeb1ade39a85e624afae87e27945f46d2",
+      "digest": "4db9a9a94baefdd63e5606529c12d3863e73570c90df8c6733f13b92064df494",
       "name": "permissions-host-defers",
       "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "detail": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
-      "digest": "2465a02cf80ccff21e7e2ea92d48973933afb36b14da9c9032ff4d959c260ca6",
+      "detail": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP.",
+      "digest": "0b3246baf83243d6257afb1aabf53858cbc23b9f5b49d9f28f28181d4596a76e",
       "name": "permissions-host-denies-writes",
       "outcome": "not_applicable",
       "transport": "http"
     },
     {
-      "digest": "2465a02cf80ccff21e7e2ea92d48973933afb36b14da9c9032ff4d959c260ca6",
+      "digest": "0b3246baf83243d6257afb1aabf53858cbc23b9f5b49d9f28f28181d4596a76e",
       "name": "permissions-host-denies-writes",
       "outcome": "passed",
       "transport": "pipes"
@@ -777,13 +777,13 @@
       "transport": "pipes"
     },
     {
-      "digest": "7c89b3c0c2a4468a9f9005e564d8138d5fa1bf6b914ab259da80de95bbc3bfdb",
+      "digest": "c3d0e7b5a5367d980829fbc92239be59d09b0f468e61ff307cd92b721f5f0163",
       "name": "workspaces-discard-fork",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "7c89b3c0c2a4468a9f9005e564d8138d5fa1bf6b914ab259da80de95bbc3bfdb",
+      "digest": "c3d0e7b5a5367d980829fbc92239be59d09b0f468e61ff307cd92b721f5f0163",
       "name": "workspaces-discard-fork",
       "outcome": "passed",
       "transport": "pipes"

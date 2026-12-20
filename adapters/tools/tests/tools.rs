@@ -1303,7 +1303,10 @@ async fn names_like_drive_prefixes_stay_out_of_the_run_diff() {
     skipped.sort();
     assert_eq!(skipped, ["c:x", "d:notes.txt"]);
     // The disposable copy still holds the origin's odd name, as it holds other skipped names.
-    assert_eq!(fs::read(ws.path().join("d:notes.txt")).unwrap(), b"origin\n");
+    assert_eq!(
+        fs::read(ws.path().join("d:notes.txt")).unwrap(),
+        b"origin\n"
+    );
 
     // The run's diff applies to a copy of the origin.
     let target = fixture._dir.path().join("target");

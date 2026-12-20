@@ -69,7 +69,9 @@ What it checks, in order:
     optionally produced, and gives exactly its `expect` when this script's own applier of section 5.6
     plays it: the tree `after`, or the error `code` with every member of `data` it names. Together the
     fixtures expect a success, stale_revision, and validation_failed with each of bad_format, bad_path
-    and digest_mismatch.
+    and digest_mismatch. The applier refuses what every applier refuses: aliases of `.git` in paths and
+    link targets, a NUL byte in a link target, an escaped unpaired surrogate and a mode that is not a
+    string in a verification line.
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
 MANIFEST.json from the files on disk (keeping existing `sha256` pins of schema fixtures; the
@@ -1996,6 +1998,9 @@ VDIFF_NO_NEWLINE = "\\ No newline at end of file"
 VDIFF_BASE85 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~"
 VDIFF_EMPTY = "sha256:" + hashlib.sha256(b"").hexdigest()
 VDIFF_REASONS = ("bad_format", "bad_path", "not_regular", "digest_mismatch")
+# The code points HFS+ ignores in names (git's is_hfs_dotgit list): steps 2 and 8 of section 5.6.
+VDIFF_HFS_IGNORABLE = re.compile("[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]")
+VDIFF_SURROGATE = re.compile("[\ud800-\udfff]")
 # Unicode's White_Space property (a path does not end with one of them).
 VDIFF_WHITE_SPACE = frozenset("\t\n\u000b\u000c\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
                               "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
@@ -2035,6 +2040,10 @@ def vdiff_json_line(text: str, members: tuple) -> dict:
         vdiff_bad_format(f"a verification line is not JSON: {exc}")
     if not isinstance(value, dict) or set(value) != set(members):
         vdiff_bad_format(f"a verification line does not have exactly the members {', '.join(members)}")
+    for member in value.values():
+        # An escaped unpaired surrogate decodes to no Unicode scalar value: no UTF-8 text holds it (step 1).
+        if isinstance(member, str) and VDIFF_SURROGATE.search(member):
+            vdiff_bad_format("a verification line holds an unpaired surrogate escape")
     return value
 
 
@@ -2042,7 +2051,8 @@ def vdiff_side(entry: dict, digest: str, mode: str):
     value, kind = entry[digest], entry[mode]
     if value is None and kind is None:
         return None
-    if not isinstance(value, str) or not VDIFF_DIGEST.fullmatch(value) or kind not in VDIFF_MODES:
+    if not isinstance(value, str) or not VDIFF_DIGEST.fullmatch(value) or not isinstance(kind, str) \
+            or kind not in VDIFF_MODES:
         vdiff_bad_format(f"{digest} and {mode} are not a digest and a mode, or both null")
     return value, kind
 
@@ -2060,9 +2070,21 @@ def vdiff_path_problem(path: str):
     for segment in path.split("/"):
         if segment in ("", ".", ".."):
             return "has an empty, `.` or `..` segment"
-        if segment.lower() == ".git" and segment.isascii():
-            return "has a `.git` segment"
+        if vdiff_git_alias(segment):
+            return "has a `.git` segment, or one that NTFS or HFS+ reads as `.git`"
     return None
+
+
+def vdiff_git_alias(segment: str) -> bool:
+    """Whether a segment is `.git` or a name NTFS or HFS+ reads as `.git` (section 5.6, steps 2 and 8): `.git` in
+    any ASCII letter case once the code points HFS+ ignores are removed, everything from the first `:` is cut and
+    trailing dots and spaces are removed; or `git~` in any ASCII letter case followed by one or more digits."""
+    trimmed = VDIFF_HFS_IGNORABLE.sub("", segment).split(":", 1)[0].rstrip(". ")
+    if not trimmed.isascii():
+        return False
+    lowered = trimmed.lower()
+    return lowered == ".git" or (len(lowered) > 4 and lowered.startswith("git~")
+                                 and all("0" <= c <= "9" for c in lowered[4:]))
 
 
 def vdiff_base85(line: str) -> bytes:
@@ -2343,6 +2365,8 @@ def vdiff_link_problem(path: str, target: bytes):
         text = target.decode("utf-8")
     except UnicodeDecodeError:
         return "would become a link whose target is not UTF-8"
+    if "\x00" in text:
+        return "would become a link whose target contains a NUL byte"
     if not text or text.startswith("/"):
         return "would become a link with an empty or absolute target"
     resolved = path.split("/")[:-1]
@@ -2354,7 +2378,7 @@ def vdiff_link_problem(path: str, target: bytes):
                 return "would become a link that leads outside the directory"
             resolved.pop()
             continue
-        if segment.isascii() and segment.lower() == ".git":
+        if vdiff_git_alias(segment):
             return "would become a link into .git"
         resolved.append(segment)
     return None

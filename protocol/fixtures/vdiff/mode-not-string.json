@@ -1,0 +1,19 @@
+{
+  "description": "The result_mode of a reins-file line is an array, not one of the four modes: refused at step 1.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_8998f88e6eaa3ed01a3a1e12042cd592f5adbdd363e1cce0c5dbeaf8ac95b2ae\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"a.txt\",\"result\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"result_mode\":[\"100644\"]}\n\ndiff --git a/a.txt b/a.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a.txt\n@@ -0,0 +1,1 @@\n+x\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_format"
+      }
+    }
+  }
+}

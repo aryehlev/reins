@@ -3,10 +3,10 @@
   "format": 1,
   "name": "workspaces-discard-fork",
   "category": "results",
-  "title": "A discarded fork is gone: an action that names it fails with not_found, and the default workspace stays",
-  "description": "A host controller forks the run's disposable workspace with the built-in tool workspace.fork, then discards the fork with the built-in tool workspace.discard (protocol section 10.10, revision 1.4). A read that names the discarded fork fails with not_found and data.workspace, as for a workspace the run never had, without asking the policy; a request to discard the default workspace fails with validation_failed and data.reason default_workspace; the default workspace still reads as before, and the directory the workspace was copied from is unchanged.",
-  "spec": ["10.10", "4.3", "6.4"],
-  "capabilities": ["tool", "finish", "workspaces"],
+  "title": "A discarded fork is gone: a tool naming it fails with not_found, a finish on it fails verification, the default stays",
+  "description": "A host controller forks the run's disposable workspace with the built-in tool workspace.fork, then discards the fork with the built-in tool workspace.discard (protocol section 10.10, revision 1.4). A read that names the discarded fork fails with not_found and data.workspace, as for a workspace the run never had, without asking the policy; a finish whose candidate is the discarded fork is rejected by the verification gate with verification_failed, missing empty and no revision (sections 10.9 and 10.10), and the run goes on; a request to discard the default workspace fails with validation_failed and data.reason default_workspace; the default workspace still reads as before, and the directory the workspace was copied from is unchanged.",
+  "spec": ["10.10", "10.9", "4.3", "6.4"],
+  "capabilities": ["tool", "finish", "verify", "workspaces"],
   "transport": "runtime",
   "runtime": {"args": ["--state-dir", "{tmp}/state"]},
   "files": {"repo/notes.txt": "old\n"},
@@ -25,6 +25,10 @@
           },
           {
             "expect": {"event": {"type": "tool", "name": "workspace.read", "error": {"code": "not_found", "data": {"workspace": {"$type": "string"}}}}},
+            "action": {"type": "finish", "output": "from the discarded fork", "workspace": {"$from": "/event/error/data/workspace"}}
+          },
+          {
+            "expect": {"event": {"type": "finish", "error": {"code": "verification_failed", "data": {"missing": [], "revision": {"$absent": true}}}}},
             "action": {"type": "tool", "name": "workspace.discard", "args": {}}
           },
           {
@@ -58,12 +62,13 @@
       "op": "events",
       "run": "trial",
       "after": 0,
-      "note": "The read that names the discarded fork is refused before the policy is asked; the refused discard of the default workspace reaches the tool.",
+      "note": "The read that names the discarded fork is refused before the policy is asked; the finish whose candidate is the discarded fork is rejected by the gate (a decision without an event of its own); the refused discard of the default workspace reaches the tool.",
       "types": [
         "run.started",
         "step.decided", "policy.decided", "tool.started", "tool.completed",
         "step.decided", "policy.decided", "tool.started", "tool.completed",
         "step.decided", "tool.failed",
+        "step.decided",
         "step.decided", "policy.decided", "tool.started", "tool.failed",
         "step.decided", "policy.decided", "tool.started", "tool.completed",
         "step.decided", "run.completed"
@@ -81,12 +86,13 @@
           {}, {}, {"tool": "workspace.fork"}, {"tool": "workspace.fork"},
           {}, {}, {"tool": "workspace.discard"}, {"tool": "workspace.discard", "value": {"discarded": {"$var": "fork"}}},
           {}, {"tool": "workspace.read", "error": {"code": "not_found", "data": {"workspace": {"$var": "fork"}}}},
+          {},
           {}, {}, {"tool": "workspace.discard"}, {"tool": "workspace.discard", "error": {"code": "validation_failed", "data": {"reason": "default_workspace"}}},
           {}, {}, {"tool": "workspace.read"}, {"tool": "workspace.read"},
           {}, {}
         ]
       }
     },
-    {"op": "calls", "kind": "controller", "name": "trial", "expect": {"invoked": 6}}
+    {"op": "calls", "kind": "controller", "name": "trial", "expect": {"invoked": 7}}
   ]
 }

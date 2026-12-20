@@ -1,0 +1,20 @@
+{
+  "description": "A created link whose target holds a NUL byte, which no file system can store as a link target; the content part is a binary patch, as the producer writes content with a NUL byte. Refused at step 8, before anything is written.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_6e09dfe81ce42dfdb3b7a5ab6830261bc23a0ba1d4a79e481edbffeedccea5d7\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"lnk\",\"result\":\"sha256:59b271ae1bbcb1d31d41929817f4b16fb439eb4f31520b5ad1d5ce98920a7138\",\"result_mode\":\"120000\"}\n\ndiff --git a/lnk b/lnk\nnew file mode 120000\nindex 0000000000000000000000000000000000000000..20b5be91886d0b6f26dc98a225c0dac05fe2c86e\nGIT binary patch\nliteral 3\nNcmV+e0Q~=90Ac}%0K@<Q\n\nliteral 0\nKcmV+b0RR6000031\n\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "lnk"
+      }
+    }
+  }
+}

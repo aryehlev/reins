@@ -1565,18 +1565,30 @@ fn texts(names: &[&str]) -> Vec<String> {
 
 /// Every final run that ended before `before`, page after page of at most `limit` runs: each
 /// page in run ID order after the cursor, the pages in order, and the listing ending.
-async fn all_final_runs(store: &dyn Store, before: u64, limit: usize) -> Result<Vec<String>, String> {
+async fn all_final_runs(
+    store: &dyn Store,
+    before: u64,
+    limit: usize,
+) -> Result<Vec<String>, String> {
     let mut found: Vec<String> = Vec::new();
     let mut after: Option<RunId> = None;
     // A listing of the runs of this suite never needs more pages than there are runs plus one.
     for _ in 0..64 {
-        let page = ok(store.final_runs(before, after.as_ref(), limit).await, "final_runs")?;
+        let page = ok(
+            store.final_runs(before, after.as_ref(), limit).await,
+            "final_runs",
+        )?;
         if page.runs.len() > limit {
-            return Err(format!("a page of {} runs for a limit of {limit}", page.runs.len()));
+            return Err(format!(
+                "a page of {} runs for a limit of {limit}",
+                page.runs.len()
+            ));
         }
         for run in &page.runs {
             if after.as_ref().is_some_and(|after| run <= after)
-                || found.last().is_some_and(|last| run.as_str() <= last.as_str())
+                || found
+                    .last()
+                    .is_some_and(|last| run.as_str() <= last.as_str())
             {
                 return Err(format!("{run} out of order after {after:?}"));
             }
@@ -1627,7 +1639,8 @@ async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
     }
     // Every page size lists the same runs; a store with an index fills its pages (the first
     // page of two is run_a and run_b), one without may return shorter pages that go on.
-    let listed = |before: u64, limit: usize| async move { all_final_runs(store, before, limit).await };
+    let listed =
+        |before: u64, limit: usize| async move { all_final_runs(store, before, limit).await };
     for limit in [1, 2, 3, 10] {
         same(
             &listed(400, limit).await?,
@@ -1656,13 +1669,21 @@ async fn final_runs_pages_by_end_time(subject: Subject) -> Outcome {
         &texts(&["run_a", "run_b"]),
         "the first page of two",
     )?;
-    same(&first.next, &Some(run_id("run_b")), "the first page goes on")?;
+    same(
+        &first.next,
+        &Some(run_id("run_b")),
+        "the first page goes on",
+    )?;
     let last = ok(
         store.final_runs(400, Some(&run_id("run_g")), 2).await,
         "final_runs",
     )?;
     same(&last.runs, &Vec::new(), "the page after the last run")?;
-    same(&last.next, &None, "the page after the last run ends the listing")?;
+    same(
+        &last.next,
+        &None,
+        "the page after the last run ends the listing",
+    )?;
     let none = ok(store.final_runs(400, None, 0).await, "final_runs")?;
     same(&none.runs, &Vec::new(), "a limit of 0")?;
     // A run that becomes final is listed from then on.

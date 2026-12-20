@@ -23,7 +23,10 @@
 //! working without the lock: such an owner's leases are honoured until they expire, as before
 //! revision 1.4. An unlocked file of that owner would tell every other store that the owner has
 //! ended, so the store first removes a file of that owner that is there; when it can neither lock
-//! nor remove a file it can open, the lease is refused ([`StoreError::Unavailable`]).
+//! nor remove a file it can open, the lease is refused ([`StoreError::Unavailable`]). The store
+//! then never makes that owner's file again (it would be there, unlocked, between its creation and
+//! its lock, while the owner holds leases), so the owner stays without a lock for the life of the
+//! store.
 //!
 //! A file stays while its owner holds a lease of an active run, so that every process can prove
 //! the owner ended. A store removes its own files when it closes, unless they still hold such a
@@ -68,8 +71,9 @@ pub(crate) enum Liveness {
 pub(crate) struct Owners {
     /// `<canonical database path>.owners`, or `None` (an owner then never gets a file).
     dir: Option<PathBuf>,
-    /// The locked files of the owners this store registered.
-    held: Mutex<HashMap<String, File>>,
+    /// The owners this store registered, with their locked files; `None` for an owner registered
+    /// without its lock, whose leases are honoured until they expire.
+    held: Mutex<HashMap<String, Option<File>>>,
     /// What the next lock attempts of [`register`](Self::register) do instead of what the file
     /// system says.
     #[cfg(test)]
@@ -200,7 +204,7 @@ impl Owners {
         self.dir.as_deref()
     }
 
-    fn held(&self) -> MutexGuard<'_, HashMap<String, File>> {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, Option<File>>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -212,9 +216,9 @@ impl Owners {
     /// Lock the file of `owner` for the life of this store, before its first lease is written.
     /// Without a directory, for a name that gets no file, or when the file cannot be created or
     /// locked, nothing is locked and the owner's leases are honoured until they expire; a file of
-    /// the owner that is left is removed then ([`without_lock`]). Refused with
-    /// [`StoreError::Rejected`] when another store (in this or another process) holds the lock:
-    /// two live engines must never share an owner.
+    /// the owner that is left is removed then ([`without_lock`]), and the store never makes the
+    /// owner's file again. Refused with [`StoreError::Rejected`] when another store (in this or
+    /// another process) holds the lock: two live engines must never share an owner.
     pub(crate) fn register(&self, owner: &str) -> Result<(), StoreError> {
         let Some(path) = self.file(owner) else {
             return Ok(());
@@ -223,20 +227,27 @@ impl Owners {
         if held.contains_key(owner) {
             return Ok(());
         }
+        // Not remembered (the table is full), so this owner makes no file at any register.
         if held.len() >= MAX_HELD_OWNERS {
             return without_lock(&path, owner);
         }
         let Some(dir) = self.dir.as_deref() else {
             return Ok(());
         };
+        // Go on without the lock, and remember it.
+        let unlocked = |held: &mut HashMap<String, Option<File>>| -> Result<(), StoreError> {
+            without_lock(&path, owner)?;
+            held.insert(owner.to_owned(), None);
+            Ok(())
+        };
         if create_dir(dir).is_err() {
-            return without_lock(&path, owner);
+            return unlocked(&mut held);
         }
         let mut pause = Duration::from_millis(1);
         for attempt in 0..=LOCK_ATTEMPTS {
             match self.attempt(&path) {
                 Attempt::Held(file) => {
-                    held.insert(owner.to_owned(), file);
+                    held.insert(owner.to_owned(), Some(file));
                     return Ok(());
                 }
                 // Removed by a sweep between the open and the lock: open it again.
@@ -253,11 +264,11 @@ impl Owners {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(MAX_PAUSE);
                 }
-                Attempt::Failed => return without_lock(&path, owner),
+                Attempt::Failed => return unlocked(&mut held),
             }
         }
         // Removed under every attempt.
-        without_lock(&path, owner)
+        unlocked(&mut held)
     }
 
     /// One attempt to open (creating it) and lock the file `path`.
@@ -301,7 +312,7 @@ impl Owners {
     }
 
     /// Whether the owner of a lease is alive, has ended, or cannot be told. Never creates or
-    /// removes a file.
+    /// removes a file. An owner this store registered is alive, with its lock or without it.
     pub(crate) fn ended(&self, owner: &str) -> Liveness {
         let Some(path) = self.file(owner) else {
             return Liveness::Unknown;
@@ -369,9 +380,14 @@ impl Owners {
 
     /// Give up every lock of this store (it is closing). The files of owners that hold no lease
     /// of an active run (`leases`) are removed first; the others stay, unlocked, so that other
-    /// processes can prove the owner ended and take its leases over.
+    /// processes can prove the owner ended and take its leases over. A file at the path of an
+    /// owner registered without its lock is not this store's, and stays.
     pub(crate) fn close(&self, leases: impl Fn(&str) -> bool) {
-        let held: Vec<(String, File)> = self.held().drain().collect();
+        let held: Vec<(String, File)> = self
+            .held()
+            .drain()
+            .filter_map(|(owner, file)| Some((owner, file?)))
+            .collect();
         for (owner, file) in held {
             if !leases(&owner) {
                 if let Some(path) = self.file(&owner) {
@@ -446,5 +462,101 @@ mod tests {
         assert!(two.dir().unwrap().join("engine_b.lock").exists());
         two.close(|_| false);
         assert!(!two.dir().unwrap().join("engine_b.lock").exists());
+    }
+
+    /// A database file in a new directory.
+    fn database() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let database = dir.path().join("runs.db");
+        std::fs::write(&database, b"").unwrap();
+        (dir, database)
+    }
+
+    /// Leave an unlocked file of `owner`, as a store of that owner that closed while it held a
+    /// lease does.
+    fn left_behind(database: &Path, owner: &str) {
+        let earlier = Owners::new(database);
+        earlier.register(owner).unwrap();
+        earlier.close(|_| true);
+    }
+
+    // S8P2-ROBUST-04: every way of going on without the lock leaves no unlocked file of the
+    // owner, which would prove to every other store that the owner ended while it holds leases.
+    #[test]
+    fn an_owner_registered_without_its_lock_never_reads_as_ended() {
+        let (_dir, database) = database();
+        let other = Owners::new(&database);
+        for (index, (case, fault, earlier)) in [
+            ("the lock fails", Fault::LockFails, false),
+            (
+                "the lock fails, over a file left behind",
+                Fault::LockFails,
+                true,
+            ),
+            (
+                "the open fails, over a file left behind",
+                Fault::OpenFails,
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let owner = format!("engine_{index}");
+            if earlier {
+                left_behind(&database, &owner);
+                assert_eq!(other.ended(&owner), Liveness::Ended, "{case}: set up");
+            }
+            let store = Owners::new(&database);
+            store.inject(&[fault]);
+            store.register(&owner).unwrap();
+            assert_eq!(other.ended(&owner), Liveness::Unknown, "{case}");
+            assert_eq!(store.ended(&owner), Liveness::Alive, "{case}: its own");
+            // The owner stays without its lock: registering again (before a later lease) makes
+            // no file, which would be there, unlocked, until it is locked.
+            store.register(&owner).unwrap();
+            assert!(!store.dir().unwrap().join(format!("{owner}.lock")).exists());
+            assert_eq!(other.ended(&owner), Liveness::Unknown, "{case}: again");
+            store.close(|_| true);
+            assert_eq!(other.ended(&owner), Liveness::Unknown, "{case}: closed");
+        }
+    }
+
+    #[test]
+    fn an_owner_beyond_the_table_removes_a_file_left_behind() {
+        let (_dir, database) = database();
+        let store = Owners::new(&database);
+        store
+            .held()
+            .extend((0..MAX_HELD_OWNERS).map(|index| (format!("engine_{index}"), None)));
+        left_behind(&database, "engine_late");
+        let other = Owners::new(&database);
+        assert_eq!(other.ended("engine_late"), Liveness::Ended);
+        store.register("engine_late").unwrap();
+        assert_eq!(other.ended("engine_late"), Liveness::Unknown);
+        assert!(
+            !store.held().contains_key("engine_late"),
+            "the table is bounded"
+        );
+    }
+
+    #[test]
+    fn a_lock_held_for_a_moment_is_waited_for_and_one_held_throughout_is_refused() {
+        let (_dir, database) = database();
+        let store = Owners::new(&database);
+        let other = Owners::new(&database);
+        // Held at every attempt but the last (a check or a sweep of another store): the last
+        // one takes it.
+        store.inject(&vec![Fault::Busy; LOCK_ATTEMPTS as usize]);
+        store.register("engine_a").unwrap();
+        assert_eq!(other.ended("engine_a"), Liveness::Alive);
+        // Held at every attempt: refused, and nothing is remembered.
+        store.inject(&vec![Fault::Busy; LOCK_ATTEMPTS as usize + 1]);
+        assert!(matches!(
+            store.register("engine_b"),
+            Err(StoreError::Rejected(_))
+        ));
+        store.register("engine_b").unwrap();
+        assert_eq!(other.ended("engine_b"), Liveness::Alive);
     }
 }

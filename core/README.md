@@ -252,12 +252,15 @@ time.
   its decision (`tool.failed`, `not_found`, `data.workspace`, no `policy.decided`).
 * **Retention.** `RunRecord.ended_ms` is set in the commit that makes the run final (`store::record_ended_ms`
   reads it from a stored record). `Store::final_runs(ended_before_ms, after, limit)` pages final runs that ended
-  before a time, in run ID order; `Store::delete_run` deletes a final run with its events, effects and
-  artifacts (`Rejected` for a run that is not final, `Ok` for a missing one); `store::eligible(store, run)` is
-  the hook a sweeper asks first (the run exists and is final; child runs add their rule there);
-  `WorkspaceProvider::release_run` releases a final run's workspaces without changing its result;
-  `Store::reclaim(pages)` returns free space where a store can (`Reclaimed`). A deleted run is `not_found` for
-  every operation.
+  before a time, in run ID order, as `FinalRuns` (the runs and `next`, the cursor of the next page; a store
+  with an index of end times, as `MemoryStore` and SQLite have, reads O(`limit`) runs per page, and the default
+  reads at most `limit` heads and records, so its pages can be short, even empty, while `next` goes on);
+  `Store::delete_run` deletes a final run with its events, effects and artifacts (`Rejected` for a run that is
+  not final, `Ok` for a missing one); `store::eligible(store, run)` is the hook a sweeper asks first (the run
+  exists and is final; child runs add their rule there); `WorkspaceProvider::release_run` releases a final
+  run's workspaces without changing its result (`Ok(true)` when it let something go, `Ok(false)` for a
+  repeat); `Store::reclaim(pages)` returns free space where a store can (`Reclaimed`). A deleted run is
+  `not_found` for every operation.
 * **Marks.** `Engine::start_marked(params, marks)` stores artifacts of the embedding (who started the run, over
   which transport) in the commit that creates the run, so the run never exists without them. Each mark's
   reference starts with `x-`; at most `MAX_RUN_MARKS` (64) marks of at most `MAX_MARK_BYTES` (65 536) bytes,

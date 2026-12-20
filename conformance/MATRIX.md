@@ -19,10 +19,10 @@ package, and counts apart.
 
 | Runner | Package | Version | Language | `pipes` | `attach` | `http` | passed | failed | xfail | unsupported | stale | not run | n/a | runtime only (`raw`) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 39/42 (3 not run) | 9/9 | 39/44 (5 not run) | 87 | 0 | 0 | 0 | 0 | 8 | 25 | 3/3 |
-| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 39/42 (3 not run) | 9/9 | 39/44 (5 not run) | 87 | 0 | 0 | 0 | 0 | 8 | 25 | 3/3 |
-| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 39/42 (3 not run) | 9/9 | 39/44 (5 not run) | 87 | 0 | 0 | 0 | 0 | 8 | 25 | 3/3 |
-| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 39/42 (3 not run) | 9/9 | 39/44 (5 not run) | 87 | 0 | 0 | 0 | 0 | 8 | 25 | 3/3 |
+| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 42/42 | 9/9 | 44/44 | 95 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 42/42 | 9/9 | 44/44 | 95 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 42/42 | 9/9 | 44/44 | 95 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 42/42 | 9/9 | 44/44 | 95 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
 
 The counts are of the 60 scenarios the runner plays through its package (transports `runtime` and `fake`), each over its own transport and over HTTP: a transport column is passed of the scenarios that apply over it, `n/a` counts the pairs a scenario declares not applicable. The last column is of the 3 scenarios of transport `raw`, which the runner writes to the runtime itself (over HTTP they are not applicable).
 
@@ -43,7 +43,7 @@ Transports of the packages:
 | [`results-events-cursor`](scenarios/results-events-cursor.json) | Read the durable event log with a cursor and limits | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`results-start-result`](scenarios/results-start-result.json) | Start a run and read its structured result, with no interactive I/O | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`results-subscribe-end`](scenarios/results-subscribe-end.json) | Subscribe to a run: replay, live durable and ephemeral events, end, unsubscribe | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
-| [`workspaces-discard-fork`](scenarios/workspaces-discard-fork.json) | A discarded fork is gone: an action that names it fails with not_found, and the default workspace stays | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
+| [`workspaces-discard-fork`](scenarios/workspaces-discard-fork.json) | A discarded fork is gone: a tool naming it fails with not_found, a finish on it fails verification, the default stays | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 
 ### signals
 
@@ -79,7 +79,7 @@ Transports of the packages:
 | [`recovery-close-awaiting-input`](scenarios/recovery-close-awaiting-input.json) | Shut the runtime down cleanly while a run awaits input, answer it from a new process | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`recovery-kill-awaiting-approval`](scenarios/recovery-kill-awaiting-approval.json) | Kill the runtime while a run awaits approval, resume it in a new process, finish it | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`recovery-kill-during-tool`](scenarios/recovery-kill-during-tool.json) | Kill the runtime during host tool calls: an idempotent call runs again, one that is not is never repeated | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
-| [`recovery-kill-takeover`](scenarios/recovery-kill-takeover.json) | Kill the runtime during tool calls: a new process takes the runs over at once, without waiting for their leases | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
+| [`recovery-kill-takeover`](scenarios/recovery-kill-takeover.json) | Kill the runtime during tool calls: a new process takes the runs over at once, without waiting for their leases | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 
 ### permissions
 
@@ -89,14 +89,14 @@ Transports of the packages:
 | [`permissions-host-allows`](scenarios/permissions-host-allows.json) | A host policy that authorizes everything | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`permissions-host-defers`](scenarios/permissions-host-defers.json) | A host policy that defers to a person | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`permissions-host-denies-writes`](scenarios/permissions-host-denies-writes.json) | A host policy that denies every write leaves the files unchanged | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
-| [`permissions-host-policy-cancelled`](scenarios/permissions-host-policy-cancelled.json) | Cancelling a run while its host policy decides sends the policy query a cancel | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
+| [`permissions-host-policy-cancelled`](scenarios/permissions-host-policy-cancelled.json) | Cancelling a run while its host policy decides sends the policy query a cancel | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`permissions-isolation-unavailable`](scenarios/permissions-isolation-unavailable.json) | A workspace kind the runtime cannot provide is refused with isolation_unavailable | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-allows`](scenarios/permissions-static-allows.json) | A static policy that authorizes everything | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-defers`](scenarios/permissions-static-defers.json) | A static policy that defers writes outside a path to a person | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-denies-writes`](scenarios/permissions-static-denies-writes.json) | A static policy that denies every write leaves the files unchanged | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-grants`](scenarios/permissions-static-grants.json) | Grants bound what a static policy can allow | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
-| [`permissions-worker-policy-cancelled`](scenarios/permissions-worker-policy-cancelled.json) | Cancelling a run while a remote worker's policy decides cancels the leased policy query | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
-| [`permissions-worker-policy`](scenarios/permissions-worker-policy.json) | A policy served by a remote worker decides tool calls; a call it denies never runs | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
+| [`permissions-worker-policy-cancelled`](scenarios/permissions-worker-policy-cancelled.json) | Cancelling a run while a remote worker's policy decides cancels the leased policy query | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
+| [`permissions-worker-policy`](scenarios/permissions-worker-policy.json) | A policy served by a remote worker decides tool calls; a call it denies never runs | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 
 ### host-extensions
 
@@ -159,7 +159,7 @@ Transports of the packages:
 | Scenario | What it checks | Transport | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|---|
 | [`http-auth`](scenarios/http-auth.json) | Bearer tokens: an unknown token, a principal without host rights, an identity a principal may not name | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
-| [`http-run-scope`](scenarios/http-run-scope.json) | A principal restricted to its own runs finds every other run not_found, and works with its own | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
+| [`http-run-scope`](scenarios/http-run-scope.json) | A principal restricted to its own runs finds every other run not_found, and works with its own | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`http-start-denied-settings`](scenarios/http-start-denied-settings.json) | A start the runtime's settings do not allow is denied with source settings, and nothing is created | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`http-status-codes`](scenarios/http-status-codes.json) | Error codes reach the host unchanged, over pipes and through their HTTP statuses | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`http-subscribe-resume`](scenarios/http-subscribe-resume.json) | An event stream survives a runtime killed and restarted on the same store, delivering each event once | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
@@ -171,16 +171,16 @@ Protocol capabilities of version 1 (section 3.3), by the scenarios that declare 
 | Capability | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
 | `model` | 7 | 13/13 | 13/13 | 13/13 | 13/13 |
-| `tool` | 41 | 59/67 (8 not run) | 59/67 (8 not run) | 59/67 (8 not run) | 59/67 (8 not run) |
-| `finish` | 42 | 64/70 (6 not run) | 64/70 (6 not run) | 64/70 (6 not run) | 64/70 (6 not run) |
+| `tool` | 41 | 67/67 | 67/67 | 67/67 | 67/67 |
+| `finish` | 42 | 70/70 | 70/70 | 70/70 | 70/70 |
 | `fail` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `input` | 9 | 17/17 | 17/17 | 17/17 | 17/17 |
 | `checkpoint` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `signal` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
 | `emit` | 4 | 6/6 | 6/6 | 6/6 | 6/6 |
 | `children` | 0 | — | — | — | — |
-| `verify` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
-| `workspaces` | 1 | 0/2 (2 not run) | 0/2 (2 not run) | 0/2 (2 not run) | 0/2 (2 not run) |
+| `verify` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
+| `workspaces` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `budget` | 1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `deadline` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 
@@ -192,17 +192,17 @@ Host operations (section 8) the binding sends in each scenario's steps, through 
 
 | Operation | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `hello` | 60 | 87/95 (8 not run) | 87/95 (8 not run) | 87/95 (8 not run) | 87/95 (8 not run) |
-| `start` | 51 | 78/86 (8 not run) | 78/86 (8 not run) | 78/86 (8 not run) | 78/86 (8 not run) |
-| `events` | 49 | 70/78 (8 not run) | 70/78 (8 not run) | 70/78 (8 not run) | 70/78 (8 not run) |
+| `hello` | 60 | 95/95 | 95/95 | 95/95 | 95/95 |
+| `start` | 51 | 86/86 | 86/86 | 86/86 | 86/86 |
+| `events` | 49 | 78/78 | 78/78 | 78/78 | 78/78 |
 | `subscribe` | 5 | 6/6 | 6/6 | 6/6 | 6/6 |
 | `unsubscribe` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `signal` | 3 | 6/6 | 6/6 | 6/6 | 6/6 |
-| `resolve` | 17 | 29/30 (1 not run) | 29/30 (1 not run) | 29/30 (1 not run) | 29/30 (1 not run) |
-| `cancel` | 9 | 11/14 (3 not run) | 11/14 (3 not run) | 11/14 (3 not run) | 11/14 (3 not run) |
-| `resume` | 6 | 6/9 (3 not run) | 6/9 (3 not run) | 6/9 (3 not run) | 6/9 (3 not run) |
-| `result` | 50 | 79/85 (6 not run) | 79/85 (6 not run) | 79/85 (6 not run) | 79/85 (6 not run) |
-| `artifact` | 3 | 4/5 (1 not run) | 4/5 (1 not run) | 4/5 (1 not run) | 4/5 (1 not run) |
+| `resolve` | 17 | 30/30 | 30/30 | 30/30 | 30/30 |
+| `cancel` | 9 | 14/14 | 14/14 | 14/14 | 14/14 |
+| `resume` | 6 | 9/9 | 9/9 | 9/9 | 9/9 |
+| `result` | 50 | 85/85 | 85/85 | 85/85 | 85/85 |
+| `artifact` | 3 | 5/5 | 5/5 | 5/5 | 5/5 |
 
 ## Served extensions
 
@@ -210,10 +210,10 @@ What the host serves on its own connection (section 8.12), through the binding's
 
 | Served by the host | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `controllers` | 48 | 72/80 (8 not run) | 72/80 (8 not run) | 72/80 (8 not run) | 72/80 (8 not run) |
-| `tools` | 25 | 36/42 (6 not run) | 36/42 (6 not run) | 36/42 (6 not run) | 36/42 (6 not run) |
+| `controllers` | 48 | 80/80 | 80/80 | 80/80 | 80/80 |
+| `tools` | 25 | 42/42 | 42/42 | 42/42 | 42/42 |
 | `models` | 7 | 13/13 | 13/13 | 13/13 | 13/13 |
-| `policies` | 8 | 5/8 (3 not run) | 5/8 (3 not run) | 5/8 (3 not run) | 5/8 (3 not run) |
+| `policies` | 8 | 8/8 | 8/8 | 8/8 | 8/8 |
 
 ## Worker packages
 
@@ -235,7 +235,7 @@ Pairs of scenario and transport that the scenario declares it cannot be played o
 
 | Scenario | Transport | Reason |
 |---|---|---|
-| `host-controller-tool-roundtrip` | `http` | The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. Static policies with defer rules cover approvals over HTTP. |
+| `host-controller-tool-roundtrip` | `http` | The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). Static policies with defer rules cover approvals over HTTP. |
 | `http-auth` | `pipes` | Principals and bearer tokens exist only over HTTP: a pipe's host is whoever started the runtime. |
 | `http-run-scope` | `pipes` | Principals and the runs they reach exist only over HTTP: a pipe's host reaches every run of its runtime. |
 | `http-start-denied-settings` | `pipes` | Principals and their settings exist only over HTTP: a pipe's host may start whatever the runtime's command line allows. |
@@ -247,10 +247,10 @@ Pairs of scenario and transport that the scenario declares it cannot be played o
 | `malformed-runtime-not-object` | `http` | A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way. |
 | `malformed-runtime-oversized-line` | `http` | A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way. |
 | `malformed-runtime-replies` | `http` | A fake runtime is attached to the binding's own streams: it has no HTTP form, and over HTTP the binding talks to no peer that could misbehave this way. |
-| `permissions-grants` | `http` | The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
-| `permissions-host-allows` | `http` | The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
-| `permissions-host-defers` | `http` | The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
-| `permissions-host-denies-writes` | `http` | The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
+| `permissions-grants` | `http` | The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
+| `permissions-host-allows` | `http` | The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
+| `permissions-host-defers` | `http` | The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
+| `permissions-host-denies-writes` | `http` | The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP. |
 | `permissions-host-policy-cancelled` | `http` | The policy is of kind host, which only a host connection serves; permissions-worker-policy-cancelled plays the same over HTTP with a policy of kind worker. |
 | `permissions-worker-policy-cancelled` | `pipes` | On a pipe the host serves its policy itself, as a policy of kind host: that is permissions-host-policy-cancelled. |
 | `permissions-worker-policy` | `pipes` | On a pipe the host serves its policy itself, as a policy of kind host; a policy of kind worker served by the host's remote worker exists only over HTTP. |

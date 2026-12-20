@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	reins "github.com/aryehlev/reins/bindings/go"
 )
@@ -133,15 +134,46 @@ func locateRuntime(example string) (string, error) {
 // Log is a goroutine-safe buffer for the diagnostics of runtimes and child processes; Attach
 // prints it when the test fails.
 type Log struct {
-	mu     sync.Mutex
-	buffer bytes.Buffer
+	mu      sync.Mutex
+	buffer  bytes.Buffer
+	written chan struct{} // closed by the next Write; nil while nobody waits
 }
 
 // Write appends to the log.
 func (l *Log) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.written != nil {
+		close(l.written)
+		l.written = nil
+	}
 	return l.buffer.Write(p)
+}
+
+// Wait reports whether the log contains text, waiting for it at most within. A child process's
+// standard error and standard output are separate pipes, copied by separate goroutines: a line
+// the process wrote to standard error before a reply on standard output can reach the log after
+// the test has read the reply, so a test checks such a line with Wait, not String.
+func (l *Log) Wait(text string, within time.Duration) bool {
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
+		l.mu.Lock()
+		if strings.Contains(l.buffer.String(), text) {
+			l.mu.Unlock()
+			return true
+		}
+		if l.written == nil {
+			l.written = make(chan struct{})
+		}
+		written := l.written
+		l.mu.Unlock()
+		select {
+		case <-written:
+		case <-timer.C:
+			return strings.Contains(l.String(), text)
+		}
+	}
 }
 
 // String is the log so far.

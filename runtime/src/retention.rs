@@ -581,10 +581,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let partition = workspaces
-            .state_dir()
-            .join("roots")
-            .join(opened.root_key());
+        let partition = workspaces.state_dir().join("roots").join(opened.root_key());
         let orphan = partition.join(format!("objects/ff/{}", "f".repeat(62)));
         drop(opened);
 

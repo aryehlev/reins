@@ -1,0 +1,19 @@
+{
+  "description": "The path of a reins-file line holds the JSON escape of an unpaired surrogate (\\ud800), which no UTF-8 text can hold: refused at step 1. The section names the path with U+FFFD in its place, as a decoder that replaces the escape would read it, so such an applier would create the file.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_a45998cf66cf0f137d42968a39ec6078488471c34149db8331ea56b0963e2bb0\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"a\\ud800b.txt\",\"result\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"result_mode\":\"100644\"}\n\ndiff --git a/a�b.txt b/a�b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/a�b.txt\n@@ -0,0 +1,1 @@\n+x\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_format"
+      }
+    }
+  }
+}

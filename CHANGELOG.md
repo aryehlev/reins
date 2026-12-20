@@ -18,11 +18,16 @@ Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over fou
 ([`docs/roadmap.md`](docs/roadmap.md), section 4). The entries marked "1.4" below are its first phase, which is
 complete: the specification and the packages that implement it (the engine, the runtime, the Go, Python and
 TypeScript bindings, the platforms and the conformance results). The entries marked "1.4 phase 2" are its
-second phase (workspaces across runs, verified diffs, retention and ownership), whose specification is written
-and whose implementation is in progress. Revision 1.4 is unreleased.
+second phase (workspaces across runs, verified diffs, retention and ownership), which is also complete in the
+same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
+open from phase 2" (among it, rule K of section 11.6 is specified but not yet implemented by the runtime).
+Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
 type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
+The same holds for phase 2: Windows: built and linked (`x86_64-pc-windows-gnu`) plus clippy, no test run (Wine
+does not start); macOS: `cargo check` plus clippy only. The Windows code of phase 2 (the partition lock of
+`reins-tools`, UNC paths and the owner locks of `reins-sqlite`) is compiled, not run.
 **Two readings of 1.4 are borderline** and are shipped as written:
 the nesting floor of free-form values (a runtime accepts at least 100 levels, controller `state` 112, and may
 refuse a deeper value where it enters, so a deployment where a 101 to 124-level value used to get through now
@@ -82,14 +87,21 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   only) and the apply algorithm (header, paths, body, current state, base check, apply in memory at exact hunk
   positions, result check, confinement of paths and symbolic links, then write). Refusals are
   `validation_failed` with `data.stage` `input`, `data.reason` `bad_format`, `bad_path`, `not_regular` or
-  `digest_mismatch` and `data.file`, or `stale_revision` with `data.paths` and `data.expected`. 61
+  `digest_mismatch` and `data.file`, or `stale_revision` with `data.paths` and `data.expected`. An applier MAY
+  also refuse, before it writes anything, what it or its platform cannot apply, with a reason of its own (the
+  bindings' `too_large`, `links_unsupported` and `windows_name`). Paths and link targets with a segment that NTFS
+  or HFS+ reads as `.git` (`GIT~1`, `.git.`, `.git:x`, `.g\u200cit`), link targets with a NUL byte, string
+  members with an unpaired surrogate escape and modes that are not strings are refused on every platform; an
+  applier SHOULD check, just before each write, that the directories above the path are still directories. 69
   self-describing fixtures under `protocol/fixtures/vdiff/` (manifest member `vdiff`), played by an applier of
-  `tools/validate.py` (check 16) and by `adapters/tools/tests/vdiff_fixtures.rs`.
+  `tools/validate.py` (check 16), by `adapters/tools/tests/vdiff_fixtures.rs` and by the Go, Python and
+  TypeScript appliers.
 - **Revisions across runs** (10.10): equal content SHOULD get equal revision identifiers in every run of a
   store; a tool MAY accept another run's revision and MUST then refuse one from another `root` (`not_found`,
   `data.revision`); a linked tool MAY discard a fork, never the default workspace (`validation_failed`,
-  `data.reason` `default_workspace`); an action that names a discarded fork fails with `not_found` and
-  `data.workspace`.
+  `data.reason` `default_workspace`); a `tool` action that names a discarded fork fails with `not_found` and
+  `data.workspace`, and a `finish` whose candidate workspace was discarded is rejected by the gate (10.9:
+  `verification_failed`, `missing` listing every required name, no `revision`).
 - **Retention** (10.3): a runtime MAY reclaim the workspaces of final runs and remove final runs after
   documented periods; a removed run is `not_found`.
 - **Ownership** (4.3, 8.9, 10.3): `run_owned` carries `data.retry_after_ms`
@@ -104,7 +116,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   new alternative of `Policy`; `WorkerProvides.policies`, which `WorkerHelloResult` and `WorkerAnnouncement`
   accept only with `policies` in `capabilities`; the start check (`/config/policy/worker`,
   `/config/policy/name`); policy queries leased to remote workers; a remote worker announces the members a
-  worker capability permits only after the response lists it. Fixtures `WorkerHelloReply/policies.json`,
+  worker capability permits only after the response lists it, and an announcement that negotiates the
+  capability without those members keeps the ones in effect (rule K). Fixtures `WorkerHelloReply/policies.json`,
   `WorkerAnnouncement/policies.json`, `Lease/policy-query.json`, `RunConfig/worker-policy.json`, two invalid
   `RunConfig/worker-policy-*` fixtures, `WorkerAnnouncement/policies-without-capability.json` and
   `http/announce/policies.json`; the `announce` description of `openapi.yaml`.
@@ -118,6 +131,38 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `Policy::Worker`, and the member `WorkerProvides::policies`. **Struct literals and matches:** code that
   builds a `WorkerProvides` with a struct literal must add `policies: None`, and an exhaustive `match` on
   `Policy` needs an arm for `Policy::Worker`.
+- `reins-core` (see "Workspaces across runs, discards, retention and marks" in `core/README.md`):
+  `workspace::tree_revision` and `TreeKind` (a revision names content in every run); `OpenWorkspace.source`
+  (`RevisionSource { run, workspace, revision }`), recorded in `WorkspaceRecord.source` and reopened on
+  recovery; `Workspace::list_entries` (`Listing`, `EntryInfo`, `EntryKind`, `MAX_LIST_ENTRIES` = 100 000),
+  and `Workspace::read_at`; discards (`ToolCall::discards`, `Discards`,
+  `WorkspaceProvider::discard`, `DiscardedWorkspace`, `WorkspaceRecord.discarded`; a discarded candidate fails
+  the gate); retention (`RunRecord.ended_ms`, `Store::final_runs` with `FinalRuns`, `Store::delete_run`,
+  `store::eligible`, `WorkspaceProvider::release_run`, `Store::reclaim` with `Reclaimed`, in the store suite);
+  `Engine::start_marked` (marks stored with the run, M1); `Extensions::worker_policy`;
+  `testing::revision_of_files` and `testing::workspace_suite`; `ToolCall::for_test`. **Struct literals:**
+  `ToolCall` is `#[non_exhaustive]`, and `OpenWorkspace` and `WorkspaceRecord` have new members.
+- `reins-tools`: one object store per root (`<state>/roots/<key>/`) shared by its runs, with use markers per
+  run, so a run can diff, read and list a revision of another run of the same root; workspaces opened from a
+  `RevisionSource`; `list_entries` and `read_at` on `DirWorkspace`; the tools `workspace.read` and
+  `workspace.list` take `revision` (and `details`); `Toolbox::fs_read_tools` and
+  `Toolbox::tools_declaring_only`; the tool `workspace.discard`; `DirWorkspaces::remove_run`,
+  `collect_garbage` and `collect_garbage_if_pending` (`GcReport`), with a partition lock taken one partition at
+  a time; long names in the state directory hashed (`%%` and a SHA-256, C21). Every new write is interrupted in
+  `tests/across_runs.rs` and `tests/retention.rs`.
+- `reins-sqlite`: migration 2 (`ended_ms` and its index), `final_runs`, `delete_run`; owner locks
+  (`<store>.owners/<owner>.lock`): a lease whose owner's lock can be taken is taken over at once (P6);
+  `auto_vacuum = INCREMENTAL` for new files, `reclaim`, `journal_size_limit` (`JOURNAL_SIZE_LIMIT`, 64 MiB) and
+  `SqliteStore::compact` (`CompactReport`); a store on a network or FUSE file system is refused
+  (`network_filesystem`) unless `SqliteOptions::allow_network_filesystem` is set. Rust 1.89 or newer.
+- `reins-runtime`: `retention.*` settings (`workspaces_after_ms`, `runs_after_ms`, `sweep_interval_ms`,
+  `sweep_batch`, `reclaim_pages`) and the sweeper; `--compact`; `sqlite.allow_network_filesystem`;
+  `http.principals.<p>.runs` (`"all"` or `"own"`, the mark `x-owner`) and `http.principals.<p>.remote_workers`
+  (`denied`, `remote_worker_not_allowed`); policies of kind `worker` over pipes and leased over HTTP; `conflict`
+  `run_owned` with `data.retry_after_ms`, and a startup recovery that retries once the runs another process held
+  when their leases lapse. Rust 1.89 or newer.
+- `reins-coding`: `RepoContext` builds its map and reads the rules files at the run's base revision (with
+  `list_entries` and `read_at`), and `ReviewAgent` uses `Toolbox::fs_read_tools`.
 
 #### Rust crates, 1.4 phase 1
 
@@ -205,6 +250,26 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - `examples/port`: `audit_test.go` checks the audit of protocol section 10.3 on the event log alone (P5); the
   exit tests no longer open the store.
 
+#### Bindings, 1.4 phase 2
+
+- Verified-diff appliers that play every fixture of `protocol/fixtures/vdiff` with its outcome (P3): Go
+  `ParseVerifiedDiff`, `(*VerifiedDiff).Check`, `ApplyTo` and `(*Run).VerifiedDiff`; Python
+  `reins.vdiff.parse_verified_diff`, `VerifiedDiff.check`, `apply_to` and `verified_diff` on the clients and
+  `Run`; TypeScript `parseVerifiedDiff`, `VerifiedDiff.check`, `applyTo` and `verifiedDiff` on the client and
+  `Run`. They refuse aliases of `.git`, a NUL in a link target, a file over 1 GiB (`too_large`) and, with the
+  Windows rules, links and names Windows cannot hold, and check the directories above a path again before each
+  write. `examples/port/harness/apply.go` is deleted: the port applies the run's diff with the Go binding.
+- Policies served by workers (H1): Go `WorkerPolicy(worker, name)`, `worker.Options.Policies` and
+  `HTTPOptions.Policies`; Python `reins.worker_policy`, `policies=` of `reins.worker.serve`, `serve_http` and
+  `connect_http`; TypeScript `workerPolicy`, `policies` of `serve`, `serveHTTP` and `Client.connectHTTP`. A
+  worker lists `policies` only when the runtime offers it, and a remote worker announces twice (without and
+  then with `provides.policies`). The default hello offers `worker_policies`. End-to-end tests against the
+  runtime over both transports: Go `worker/policies_runtime_test.go`, Python
+  `tests/test_worker_policies_runtime.py`, TypeScript `test/worker-policies-runtime.test.ts`.
+- Python `PolicyQuery.deadline`, `cancelled` and `remaining()`; TypeScript `PolicyQuery.deadline`.
+- The name of the tool `workspace.discard`: Go `tools.Discard`, Python `reins.tools.DISCARD`, TypeScript
+  `tools.DISCARD`. The trial helpers do not discard their forks yet.
+
 #### Conformance, 1.4 phase 1
 
 - Scenarios `controller-decide-deadline`, `controller-decide-no-deadline`, `http-start-denied-settings`,
@@ -220,15 +285,17 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 #### Conformance, 1.4 phase 2
 
-- Scenarios `workspaces-discard-fork` (a discarded fork is `not_found`, the default workspace cannot be
-  discarded), `recovery-kill-takeover` (the default lease, and `resume` within 3 s after a kill),
+- Scenarios `workspaces-discard-fork` (a discarded fork is `not_found`, a `finish` whose candidate it is is
+  rejected by the gate, the default workspace cannot be discarded), `recovery-kill-takeover` (the default lease, and `resume` within 3 s after a kill),
   `http-run-scope` (a principal restricted to its own runs), `permissions-worker-policy` (a policy served by
   a remote worker), and `permissions-host-policy-cancelled` with its HTTP variant
-  `permissions-worker-policy-cancelled` (a policy query is cancelled with its run). They have no results yet:
-  the runners play them once the packages of phase 2 are in.
+  `permissions-worker-policy-cancelled` (a policy query is cancelled with its run). All four runners play
+  them; the results and `MATRIX.md` are regenerated: 63 scenarios, and every runner passes every one that
+  applies to its transports (98 plays passed and 28 not applicable of 126 each).
 - The scenario format gains the principal `tenant` (`conformance-tenant`, a host principal with `runs` `own`)
-  and the policy rule `block`; a host that serves policies no longer has to declare `not_applicable.http`,
-  because its remote worker provides them with the worker capability `policies`.
+  and the policy rule `block`; a policy can be played over HTTP when a remote worker serves it (kind `worker`,
+  worker capability `policies`), while a scenario whose policy is of kind `host` still declares
+  `not_applicable.http`, because the runtime refuses that kind over HTTP (section 11.4).
 
 #### Protocol, revision 1.3 (`protocol/`)
 
@@ -330,6 +397,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `size` (before: `data.cause` `internal` and no reason).
 - Go, Python, TypeScript: the capabilities offered by default include `deadline`, and a remote worker
   announces `durable_leases`.
+- Protocol 1.4, phase 2: the description and error message of the HTTP fixture
+  `http/announce/provides-policies.json` say that `provides.policies` needs the worker capability `policies`
+  (the status, code and `data` are unchanged); the `not_applicable.http` reasons of the five scenarios whose host
+  serves a policy of kind `host` say that the runtime refuses that kind over HTTP and point to
+  `permissions-worker-policy`. `adapters/tools/tests/vdiff_fixtures.rs` tolerates no deviation from a fixture
+  any more.
 - Protocol 1.4, phase 2: the reasons of the invalid fixtures
   `invalid/adapter/WorkerHelloReply/provides-policies.json` and
   `invalid/adapter/WorkerAnnouncement/provides-policies.json` now name the missing worker capability

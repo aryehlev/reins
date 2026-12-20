@@ -8,7 +8,7 @@
   "spec": ["7.8", "10.4", "8.12"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",
-  "not_applicable": {"http": "The host serves a policy, which only a host connection can provide: a remote worker cannot provide policies (protocol section 11.6), and over HTTP the runtime refuses a policy of kind host. The permissions-static-* scenarios cover the same decisions with static policies over HTTP."},
+  "not_applicable": {"http": "The host serves a policy of kind host, which only a host connection can serve: over HTTP the runtime refuses a policy of kind host (protocol section 11.4). Over HTTP a host's own policy is served by its remote worker as a policy of kind worker (permissions-worker-policy). The permissions-static-* scenarios cover the same decisions with static policies over HTTP."},
   "files": {"repo/notes.txt": "old\n"},
   "host": {
     "controllers": {

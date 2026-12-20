@@ -524,7 +524,7 @@
           "worker"
         ],
         "summary": "Announce what a remote worker provides (section 11.6).",
-        "description": "The body is what a worker's `hello` result contains, with `protocol` as a range. The response states the version of the path and the capabilities the runtime supports for workers. The announcement is in effect until the next one of the same name or until the runtime process stops. A worker announces first without the members that worker capabilities permit, and again with them when the response lists the capability; in revision 1.4 the one such member is `provides.policies`, with the worker capability `policies`. Two announcements of one name differ only in such members (section 11.6).",
+        "description": "The body is what a worker's `hello` result contains, with `protocol` as a range. The response states the version of the path and the capabilities the runtime supports for workers. The announcement is in effect until the next one of the same name or until the runtime process stops. A worker announces first without the members that worker capabilities permit, and again with them when the response lists the capability; in revision 1.4 the one such member is `provides.policies`, with the worker capability `policies`. Two announcements of one name differ only in such members, and an announcement that negotiates the capability but leaves the members out keeps those of the announcement it replaces when that one negotiated it too, so the first announcement of a restarting instance does not withdraw them (section 11.6).",
         "x-reins-operation": "announce",
         "parameters": [
           {

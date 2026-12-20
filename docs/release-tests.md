@@ -179,15 +179,15 @@ real processes at chosen points. See [Gaps](#gaps).
 
 | Package | Tests | Transport |
 |---|---|---|
-| core | `core/tests/crash_matrix.rs::a_fault_at_every_single_write_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `core/tests/recovery.rs::a_fresh_engine_finishes_the_run_after_a_fault_at_every_persistence_boundary`, `core/tests/races.rs::two_engines_resuming_a_waiting_run_at_once_still_apply_the_approval_once` | in-process |
-| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice`, `adapters/tools/tests/workspace.rs::workspaces_reopen_after_a_restart` | in-process |
-| sqlite | `adapters/sqlite/tests/crash_matrix.rs::a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `adapters/sqlite/tests/adversarial.rs::a_process_killed_while_committing_leaves_every_commit_whole_or_absent`, `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once` | in-process, processes |
+| core | `core/tests/crash_matrix.rs::a_fault_at_every_single_write_changes_nothing_but_the_log` (since step 8, phase 2, also with marks created with the run and a discarded fork), `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `core/tests/recovery.rs::a_fresh_engine_finishes_the_run_after_a_fault_at_every_persistence_boundary`, `core/tests/races.rs::two_engines_resuming_a_waiting_run_at_once_still_apply_the_approval_once`, `core/tests/discards.rs::discarding_a_fork_marks_it_and_recovery_skips_it` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice`, `adapters/tools/tests/workspace.rs::workspaces_reopen_after_a_restart`; phase 2: `adapters/tools/tests/across_runs.rs::a_snapshot_interrupted_at_each_write_leaves_a_readable_state`, `::a_source_open_interrupted_at_each_write_reopens`, `adapters/tools/tests/retention.rs::a_discard_interrupted_at_each_write_finishes_when_repeated`, `::a_release_interrupted_at_each_write_finishes_later`, `::gc_interrupted_at_each_deletion_deletes_the_rest` | in-process |
+| sqlite | `adapters/sqlite/tests/crash_matrix.rs::a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `::delete_run_and_reclaim_are_whole_or_absent_at_a_fault`, `adapters/sqlite/tests/adversarial.rs::a_process_killed_while_committing_leaves_every_commit_whole_or_absent`, `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once`, `adapters/sqlite/tests/owners.rs::a_lease_of_an_ended_process_is_taken_over_at_once` | in-process, processes |
 | coding | `coding/tests/crash.rs::a_failure_or_crash_at_any_write_gives_the_same_verified_fix` | in-process |
-| runtime | `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted`, `runtime/tests/lifecycle.rs::the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run`, `runtime/tests/remote_workers.rs::leases_do_not_survive_a_restart_of_the_runtime` | pipes, http |
+| runtime | `runtime/tests/recovery_takeover.rs::a_killed_runtime_s_run_is_taken_over_at_once`, `::the_takeover_completes_the_run_wherever_the_tool_step_was_killed` (phase 2), `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted`, `runtime/tests/lifecycle.rs::the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run`, `runtime/tests/remote_workers.rs::leases_do_not_survive_a_restart_of_the_runtime` | pipes, http |
 | go | `bindings/go/recovery_test.go::TestResumeAfterTheOwnerWasKilled`, `::TestResumeOnAnotherProcessAfterClose`, `bindings/go/http_test.go::TestHTTPSubscriptionResumesAcrossARestart`; conformance rows | pipes, http |
 | python | `bindings/python/tests/test_adversarial.py::test_the_runtime_killed_under_a_subscription_a_stream_and_the_sync_client`, `bindings/python/tests/test_http.py::test_a_subscription_resumes_across_a_restart`; conformance rows | pipes, http |
 | typescript | `bindings/typescript/test/process.test.ts::"another process resumes a run after its owner was killed"`, `::"another process resumes a run after a clean close"`, `bindings/typescript/test/http.test.ts::"a subscription resumes across a restart"`; conformance rows | pipes, http |
-| conformance | `recovery-kill-awaiting-approval`, `recovery-kill-during-tool`, `recovery-close-awaiting-input` (pipes, http), `http-subscribe-resume` (http) | pipes, http |
+| conformance | `recovery-kill-awaiting-approval`, `recovery-kill-during-tool`, `recovery-close-awaiting-input`, `recovery-kill-takeover` (pipes, http), `http-subscribe-resume` (http) | pipes, http |
 | port | `examples/port/exit_test.go::TestResumeInAnotherProcess`, `examples/port/exit_kill_test.go::TestKillTheHostAtOtherPoints` | pipes |
 | protocol, models, mcp | n/a: they persist nothing (an MCP server is restarted, see `adapters/mcp/tests/adversarial.rs::the_tool_list_can_change_from_one_process_to_the_next`) | |
 | harness_demo | n/a: an in-memory prototype with no store | |
@@ -376,16 +376,42 @@ real processes at chosen points. See [Gaps](#gaps).
 | core, models, tools, coding | n/a: they speak no versioned wire (`protocol` checks versions before they see a message) | |
 | port | n/a: it negotiates through the Go binding (go row) | |
 
+## SQLite: reclaiming space and use from several machines
+
+Not a release test of the plan's list, but a limit a deployment depends on (step 8, phase 2;
+[`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits)). What is verified here, on Linux:
+
+| What | Tests |
+|---|---|
+| Deleting a final run removes it whole, and the file shrinks | `adapters/sqlite/tests/store.rs::reclaim_shrinks_the_file_after_delete_run`, `::a_failed_delete_changes_nothing`, `::new_files_use_incremental_auto_vacuum`, `::journal_size_limit_bounds_the_wal_of_every_connection`, `adapters/sqlite/tests/crash_matrix.rs::delete_run_and_reclaim_are_whole_or_absent_at_a_fault` |
+| A file of an earlier revision is converted offline, and not while in use | `adapters/sqlite/tests/store.rs::migration_2_backfills_ended_ms_for_final_runs`, `::reclaim_on_an_old_file_is_a_no_op`, `::compact_converts_an_old_file_and_keeps_every_run`, `::compact_refuses_while_an_owner_lock_is_held`, `runtime/tests/binary.rs` (`--compact`) |
+| The runtime's retention releases workspaces, deletes runs and gives pages back | `runtime/tests/retention.rs::the_runtime_reclaims_workspaces_then_deletes_runs`, `::a_deleted_run_is_not_found_on_both_transports`, `::sweeper_reclaims_space_after_deleting_runs` (a real SQLite file) |
+| A store on a network file system is refused, unless allowed | `adapters/sqlite/tests/adversarial.rs::a_store_on_a_network_filesystem_is_refused`, `::a_link_to_a_file_on_a_network_filesystem_is_refused`, `::allow_network_filesystem_opens_it`, `::an_unknown_filesystem_is_allowed`, through a probe that answers "nfs" (no network file system can be mounted here); the real probe on local directories (`::tmpfs_and_the_test_disk_are_local`, the test disk, `/dev/shm`, `/proc`); the tables of Linux magic numbers, BSD and macOS type names and Windows paths as pure functions (`adapters/sqlite/src/fs.rs::classifies_linux_magics`, `::classifies_bsd_type_names`, `::classifies_windows_canonical_paths`) |
+| A process takes over at once the runs of an owner that has ended, on one host | `adapters/sqlite/tests/owners.rs` (real child processes that exit or are killed; a live owner, a reused name, a missing lock file and an unwritable lock directory are honoured until expiry), `runtime/tests/recovery_takeover.rs` (a runtime killed with `SIGKILL`), the conformance scenario `recovery-kill-takeover` |
+
+What needs real hardware or a real network file system, and was **not** verified:
+
+* a store on an actual NFS, SMB/CIFS, 9p or FUSE mount (the refusal is tested only through the probe), and the
+  real `statfs` answers of those file systems;
+* the type names of macOS and the BSDs and UNC paths on Windows from a real system (tested only as tables);
+* the owner locks on macOS and Windows (`flock` and `share_mode` from the standard library; compiled for both,
+  run on Linux only), and the Windows rule that `-wal` and `-shm` stay next to a link;
+* failover by moving a file, cold, to another host and taking its runs over there;
+* serving several machines through one runtime's HTTP transport beyond loopback (the HTTP tests run on
+  loopback, as `--http` requires);
+* reclaiming space in a large store (many gigabytes) and how long a sweep with the default `reclaim_pages`
+  takes there.
+
 ## Gaps
 
 These are the limits of the coverage above, and the reasons for them.
 
 1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. What step 8,
-   phase 1 verifies instead:
+   phases 1 and 2 verify instead:
 
    | Platform | Verified | Not verified |
    |---|---|---|
-   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it; `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that the 87 tests that need `python3` or POSIX are ignored on Windows. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. A command's children are not killed with it on Windows (no job objects yet). |
+   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that the 87 tests that need `python3` or POSIX are ignored on Windows. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. A command's children are not killed with it on Windows (no job objects yet). |
    | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). | Linking and running: there is no macOS SDK, so nothing is linked or run. |
 
    Running `cargo test --workspace` on a Windows machine and on a Mac is a release step
@@ -404,10 +430,14 @@ These are the limits of the coverage above, and the reasons for them.
 
    To kill a process at every write, the binary would need a fault-injection hook, which it does not have.
    The writes between those points are the same store writes the crash matrices cover.
-3. **Host-served policies over HTTP.** A remote worker cannot provide a policy (protocol section 11.6), so
-   `permissions-host-*` and `permissions-grants` are not applicable over HTTP by design. Over HTTP, the
-   same three decisions and the grants check are proven with static policies by `permissions-static-allows`,
-   `-defers`, `-denies-writes` and `-grants`.
+3. **Host-served policies over HTTP.** The runtime refuses a policy of kind `host` over HTTP (protocol section
+   11.4), so `permissions-host-*` and `permissions-grants` are not applicable over HTTP by design. Since step 8
+   (phase 2) a remote worker provides policies: `permissions-worker-policy` and
+   `permissions-worker-policy-cancelled` prove a policy served by a remote worker over HTTP, and the same three
+   decisions and the grants check are also proven with static policies by `permissions-static-allows`,
+   `-defers`, `-denies-writes` and `-grants`. Each binding also runs a worker policy against the runtime over
+   both transports (Go `bindings/go/worker/policies_runtime_test.go`, Python
+   `tests/test_worker_policies_runtime.py`, TypeScript `test/worker-policies-runtime.test.ts`).
 4. **Fake-runtime and raw scenarios over HTTP.** `malformed-runtime-*`, `unknown-event-types` and
    `version-hello-*` play a fake runtime over in-process pipes. `malformed-requests`,
    `malformed-connection-faults` and `version-mismatch` write raw lines. None of them is played over HTTP.

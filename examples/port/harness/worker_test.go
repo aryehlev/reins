@@ -338,7 +338,9 @@ func TestParityWorker(t *testing.T) {
 	if !reflect.DeepEqual(again["value"], reply["value"]) || !reflect.DeepEqual(again["evidence"], reply["evidence"]) {
 		t.Fatalf("the repeated effect got another answer: %v", again)
 	}
-	if !strings.Contains(w.stderr.String(), "answered from the record of effect run_test/second") {
+	// The worker says so on standard error before it replies on standard output; the two pipes
+	// reach the test through different goroutines, so the line may arrive after the reply.
+	if !w.stderr.Wait("answered from the record of effect run_test/second", 30*time.Second) {
 		t.Fatalf("the repeated effect was not answered from its record:\n%s", w.stderr.String())
 	}
 

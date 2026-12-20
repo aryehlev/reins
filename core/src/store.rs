@@ -897,8 +897,7 @@ mod tests {
             self.inner.create(commit).await
         }
         async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
-            self.loads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner.load(run).await
         }
         async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
@@ -996,6 +995,9 @@ mod tests {
         // The indexed memory store answers the same, in one page.
         let indexed = store.inner.final_runs(500, None, 10).await.unwrap();
         assert_eq!(indexed, FinalRuns::new(found, None));
-        assert_eq!(store.final_runs(500, None, 0).await.unwrap(), FinalRuns::default());
+        assert_eq!(
+            store.final_runs(500, None, 0).await.unwrap(),
+            FinalRuns::default()
+        );
     }
 }

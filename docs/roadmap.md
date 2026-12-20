@@ -7,7 +7,7 @@ described in full, and section 4 lists what step 8 has closed so far. Nothing he
 
 Step 8 closes this roadmap in four phases, which together make protocol revision 1.4 (unreleased): phase 1,
 contracts, deadlines and the lease plane (done, section 4); phase 2, workspaces across runs, verified diffs,
-retention and ownership; phase 3, child runs (section 1) and contained processes; phase 4, what peers see and
+retention and ownership (done, section 4); phase 3, child runs (section 1) and contained processes; phase 4, what peers see and
 serve. The "Planned in" column of section 3 names the phase of each open item. Package names and publishing stay
 with the owner, and container or remote-sandbox workspaces, language servers and learning stay in section 2.
 
@@ -58,9 +58,10 @@ record is laid out so that child runs can be added without changing it, but the 
 * the `Store` commits one run record at a time under a compare-and-swap of its version; it has no operation
   that spans two runs;
 * budgets and usage belong to one record; nothing schedules runs under `max_concurrency`;
-* workspace forks (`WorkspaceRecord.parent`) exist within one run only, and `reins-tools` keeps one object store
-  per run, so a revision of one run cannot be opened by another
-  ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run));
+* workspace forks (`WorkspaceRecord.parent`) exist within one run only. Since step 8 (phase 2) a revision names
+  content in every run, `reins-tools` keeps one object store per root shared by its runs, and a workspace provider
+  can open a workspace from a revision of another run (`OpenWorkspace.source`), but no member of `start` names
+  such a source yet ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run-resolved-in-step-8));
 * cancellation tokens nest from a run to its calls (`CancelToken::child`), not from a run to other runs;
 * the runtime, the bindings' script controllers and the conformance suite have no notion of a child.
 
@@ -174,20 +175,24 @@ resolved by the controller; conformance scenarios for each, run by every binding
 4. **`join` errors and deadlines:** what joining a run that is not a child, or a child already joined, returns
    (`validation_failed` in the `join` event is the natural choice), and whether `join` takes a deadline (an
    additive member, or `config.deadlines`).
-5. **Revisions across runs:** section 10.10 promises equal revisions mean equal content within a run. Child
-   evidence counting at the parent's gate needs the same promise across a parent and its children, and the
-   workspace provider needs a shared object store or seeding
-   ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run)).
+5. **Revisions across runs:** child evidence counting at the parent's gate needs equal revisions to mean equal
+   content across a parent and its children. Since step 8 (phase 2) section 10.10 promises it in every run, and
+   `DirWorkspaces` shares one object store per root
+   ([missing primitive 8](missing-primitives.md#8-revisions-belong-to-one-run-resolved-in-step-8)); what is left
+   is how a `spawn` names the revision a child starts from, since `OpenWorkspace.source` has no member on the
+   wire.
 6. **Workers of children:** a process per child (isolation, cost) or the parent's (shared state between
    children)?
 7. **The host's view:** should the parent's `result` list its children (an additive member of the result), or is
    `child.started`/`child.finished` in the parent's log enough?
-8. **Reclaiming children's workspaces** once joined
-   ([P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed)).
+8. **Reclaiming children's workspaces** once joined: `workspace.discard` and the runtime's retention exist since
+   step 8, phase 2
+   ([P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8));
+   what is left is whether a `join` discards a child's workspaces or leaves them to retention.
 
 ### 1.4 Order of work
 
-1. Prerequisites: revisions across runs (entry 8) and workspace discard (P7).
+1. Prerequisites: revisions across runs (entry 8) and workspace discard (P7), done in step 8, phase 2.
 2. Specification, as a protocol revision with notes in `VERSIONING.md`: answers to the open questions, the
    `DiffRef` argument of `workspace.apply_patch`, fan-out limits.
 3. `reins-core`: the join phase, `spawn` and `join` execution, reservations, scheduling, cancellation, recovery,
@@ -224,20 +229,17 @@ language can do at all; "Medium" items have a documented workaround; "Low" items
 | Priority | Item | Where | Planned in |
 |---|---|---|---|
 | High | Release prerequisites: the registry names `reins` taken on crates.io and PyPI. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet) | The owner (out of scope of step 8) |
-| High | Recovery after a crash waits for the dead owner's lease to expire (60 s by default): a forced `resume` or a heartbeat lease. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead) | Phase 2 |
 | High | A worker or host controller cannot learn the run's tool specifications or its `verify.require`; Rust's built-ins can. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications), [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement) | Phase 4 |
-| High | The verified-diff format is specified only by Rust code: only Rust can apply a verified diff. (The script journal, the other such contract, is specified since step 8.) | [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff) | Phase 2 |
 | High | A worker tool's isolation is its own claim; the runtime does not contain worker processes. | [P2](missing-primitives.md#p2-a-worker-tools-isolation-is-the-workers-own-claim) | Phase 3 |
-| High | Principals over HTTP are not scoped to runs: a host token acts on every run of the store, a worker token receives every request of every run that names its worker. | [H3](missing-primitives.md#h3-principals-are-not-scoped-to-runs) | Phase 2 |
 | Medium | Artifacts: workers cannot read or create them, in-process tools have no sink on the call. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts), [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core) | Phase 4 |
-| Medium | Workspaces: trials cannot be discarded, finished runs are never reclaimed, revisions belong to one run. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed), [8](missing-primitives.md#8-revisions-belong-to-one-run) | Phase 2 (trials in Python and TypeScript: phase 4) |
+| Medium | The trial helpers of the bindings do not discard the fork they made (`workspace.discard` exists since phase 2). | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) | Phase 4 (trials in Python and TypeScript) |
 | Medium | Hosts: what a host serves is fixed by its `hello`; capabilities are negotiated per connection, not per controller; context builders, verifiers and observers cannot be served. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello), [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller), [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker) | Phase 4 |
 | Medium | The Go binding has no script helpers for trial workspaces or structured model calls. (Its worker SDK came in step 8.) | [`bindings/go/README.md`](../bindings/go/README.md#gaps) | Phase 4 |
-| Medium | Over HTTP, host-served policies are unavailable: a remote worker cannot provide one. | [H1](missing-primitives.md#h1-host-served-policies-are-not-available-over-http) | Phase 2 |
-| Medium | Platforms: tests run on Linux only. For Windows, every crate and test binary cross-compiles and links, and `reins-tools` applies the Windows path rules, but no test runs on Windows here (Wine does not start in this container); macOS is type-checked only. Workers and a command's children die with the runtime (`PR_SET_PDEATHSIG`, process groups) on Linux only; Windows job objects and macOS parent-death are not built. Running the test suite on a Windows and a macOS machine is a release step for the owner. | [`runtime/README.md`](../runtime/README.md#workers-sections-7-and-9), [`adapters/tools/README.md`](../adapters/tools/README.md#platforms), [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file) | Phase 3 (supervision), phase 4 (bindings on Windows) |
+| Medium | A remote worker that announces again without `provides.policies` withdraws its policies in the runtime, while section 11.6 (since phase 2) says they stay in effect; a policy query leased in between is denied. | [H1](missing-primitives.md#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8), [step 8, phase 2](missing-primitives.md#still-open-from-phase-2) | Phase 3 |
+| Medium | Platforms: tests run on Linux only. For Windows, every crate and test binary cross-compiles and links, and `reins-tools` applies the Windows path rules, but no test runs on Windows here (Wine does not start in this container); macOS is type-checked only. Workers and a command's children die with the runtime (`PR_SET_PDEATHSIG`, process groups) on Linux only; Windows job objects and macOS parent-death are not built. Running the test suite on a Windows and a macOS machine is a release step for the owner. | [`runtime/README.md`](../runtime/README.md#workers-sections-7-and-9), [`adapters/tools/README.md`](../adapters/tools/README.md#platforms), [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file), [phase 2](missing-primitives.md#platforms-and-adapters-in-phase-2-not-entries-of-this-file) | Phase 3 (supervision), phase 4 (bindings on Windows) |
 | Medium | Live model APIs are covered by opt-in smoke tests that were not run for 0.1.0; the canonical chat request has text and tool calls only. | [`adapters/models/README.md`](../adapters/models/README.md) | Phase 4 (recorded wire cases, images and documents); running live tests stays opt-in |
-| Low | MCP over stdio only, without sampling, elicitation or roots; SQLite on one machine and local file systems, with no retention. | [`adapters/mcp/README.md`](../adapters/mcp/README.md), [`adapters/sqlite/README.md`](../adapters/sqlite/README.md) | Phase 3 (MCP), phase 2 (SQLite) |
-| Low | Rust API conveniences: per-run controller options in `Agent`, reads and listings at a revision, a read-only tool set, listings with metadata. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options), [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision), [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing) | Phase 2 (5, 7, 9), phase 4 (3) |
+| Low | MCP over stdio only, without sampling, elicitation or roots. | [`adapters/mcp/README.md`](../adapters/mcp/README.md) | Phase 3 |
+| Low | Rust API convenience: per-run controller options in `Agent`. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options) | Phase 4 |
 | Low | A Go script that awaits something other than its context cannot be detected. | [G7](missing-primitives.md#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context) | Phase 3 |
 
 ## 4. Closed in step 8
@@ -268,3 +270,27 @@ all four conformance runners pass every scenario over pipes and over HTTP where 
 | MACOS (recipe and `fullfsync`) | `cargo check` and clippy for macOS with header shims (type-checking only: no SDK, no linking, no tests); `Durability::Full` sets `fullfsync`. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#durability) |
 | WIN-TOOLS (portable part) | `reins-tools` applies the Windows path, program and file-system rules, tested on Linux through a test seam. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |
 | MCP-REV | The targeted MCP revision was re-checked on 2026-12-16. | [`adapters/mcp/README.md`](../adapters/mcp/README.md) |
+
+### Phase 2: workspaces across runs, verified diffs, retention and ownership
+
+Phase 2 added to protocol revision 1.4 (unreleased); [`protocol/VERSIONING.md`](../protocol/VERSIONING.md) says
+why it is not breaking. Every item has tests that fail without it, and all four conformance runners pass every
+scenario over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
+[`conformance/MATRIX.md`](../conformance/MATRIX.md)). What phase 2 left open is listed in
+[missing-primitives.md, "Still open from phase 2"](missing-primitives.md#still-open-from-phase-2).
+
+| Item | What was closed | Where |
+|---|---|---|
+| 8 | A revision names content in every run; `reins-tools` keeps one object store per root, so a run can diff, read and list a revision of another run of that root, and a review can start from another run's base. A provider opens a workspace from a revision of another run (`OpenWorkspace.source`, `RevisionSource`), a Rust API with no member of `start` yet. | [8](missing-primitives.md#8-revisions-belong-to-one-run-resolved-in-step-8) |
+| 5, 9 | `Workspace::read_at` and `Workspace::list_entries` (bounded, with kind and size, without opening a file); the tools `workspace.read` and `workspace.list` take `revision` (and `details`); `RepoContext` reads at the run's base revision. | [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision-resolved-in-step-8), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing-resolved-in-step-8) |
+| 7 | `Toolbox::fs_read_tools()` and `Toolbox::tools_declaring_only`; the reviewer uses the first. | [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools-resolved-in-step-8) |
+| P7 | The tool `workspace.discard`, with tombstones that recovery honours; the runtime's `retention.*` settings release the workspaces of final runs, delete the runs, collect the object store's garbage and give SQLite pages back. The bindings' trial helpers do not discard their forks yet. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
+| P3 | The verified-diff format and its apply algorithm are in the protocol (section 5.6), with 69 fixtures that `tools/validate.py`, `reins-tools` and the Go, Python and TypeScript appliers all play with the same outcome; the port uses the Go applier. | [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff-resolved-in-step-8) |
+| P6 | On SQLite, a process takes over at once a run whose owner the operating system has ended (owner locks next to the store); `run_owned` carries `retry_after_ms` from the runtime. One machine only. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead-resolved-in-step-8) |
+| H3, M1 | A run started over HTTP records its principal (`x-owner`, created with the run by `Engine::start_marked`); `http.principals.<p>.runs` `"own"` hides every other run, and `remote_workers` limits the remote workers its runs may name. Worker principals are not scoped. | [H3](missing-primitives.md#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
+| G1 | By specification: where runs are kept is a setting of the runtime process (sections 8.3 and 9). | [G1](missing-primitives.md#g1-the-store-is-a-setting-of-the-runtime-process-not-of-a-run-resolved-in-step-8) |
+| H1 | Workers serve policies (worker capability `policies`, policies of kind `worker`), over pipes and, leased, over HTTP; the three bindings' workers serve them, with end-to-end tests against the runtime. Rule K of section 11.6 is not implemented by the runtime yet. | [H1](missing-primitives.md#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
+| SQLITE-RETENTION | `delete_run`, `final_runs`, incremental auto-vacuum, `reclaim`, `journal_size_limit` and the offline `compact` (`reins-runtime --compact`). | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits) |
+| SQLITE-MULTIHOST | A store on a network or FUSE file system is refused unless `allow_network_filesystem` is set; several machines use one store through one runtime's HTTP transport. Detection is tested on Linux only. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits), [`docs/release-tests.md`](release-tests.md) |
+| C21 | Long names in the state directory of `reins-tools` are hashed (`%%` and a SHA-256), so they never collide with short ones. | [`adapters/tools/README.md`](../adapters/tools/README.md) |
+| WIN-TOOLS (garbage-collection lock) | The object store's partition lock, from the standard library on Unix and Windows (Rust 1.89), without unsafe code. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |

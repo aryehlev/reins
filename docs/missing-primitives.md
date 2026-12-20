@@ -19,8 +19,9 @@ bindings over HTTP, a controller and tools written in Ruby from the specificatio
 release tests and the benchmarks (see "Step 7" below). None of the open entries blocks an exit test of the plan
 through week 12. Step 8 closes the roadmap in four phases, which together make protocol revision 1.4; its first
 phase (contracts, deadlines and the lease plane) resolved R1, R3, R4, G4, G8, H2, H4, H5, H6 and H7, and recorded
-P5, S2 and S3 as by design (see "Step 8, phase 1" at the end). Every other open entry is planned for a later
-phase of step 8 and is still open.
+P5, S2 and S3 as by design (see "Step 8, phase 1"); its second phase (workspaces across runs, verified diffs,
+retention and ownership) resolved 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3 (see "Step 8, phase 2" at the end).
+Every other open entry is planned for a later phase of step 8 and is still open.
 
 ## Step 4: `reins-coding`
 
@@ -105,7 +106,7 @@ phase of step 8 and is still open.
   just dies; only a run that was `running` when its process died without `shutdown` keeps its
   lease until it expires (60 s).
 
-### 5. No listing or read of a workspace at a revision
+### 5. No listing or read of a workspace at a revision (resolved in step 8)
 
 * **Needed:** `RepoContext` would describe the repository at the run's base revision, so the system
   prompt stays the same for the whole run (stable prompts keep a provider's prompt cache valid).
@@ -116,6 +117,12 @@ phase of step 8 and is still open.
 * **Proposed fix:** `Workspace::list_at(revision)` and `Workspace::read_at(revision, path)`, with a
   default that fails with `not_found` for implementations that keep no history. Directory workspaces
   already keep content-addressed revisions, so both are cheap there.
+* **Resolved in step 8** (phase 2): `Workspace::read_at(revision, path, limit)` and
+  `Workspace::list_entries(at, prefix, limit)` (see entry 9), whose defaults serve the current revision only;
+  `MemoryWorkspace` and `reins-tools`' `DirWorkspace` serve every revision they stored. The tools
+  `workspace.read` and `workspace.list` take a `revision` argument. `RepoContext` builds its map and reads the
+  rules files at the run's base revision, so its section of the system prompt stays the same while the model edits
+  files (`coding/README.md`; `adapters/tools/tests/across_runs.rs::read_at_past_revision_after_the_file_changed`).
 
 ### 6. Controller factory errors lost `data.path` (resolved in step 5)
 
@@ -132,7 +139,7 @@ phase of step 8 and is still open.
   ("option /max_repairs: ..."), not as a workaround but so that a message reads on its own: many
   reasons (a name that is not valid, say) do not name the option.
 
-### 7. No read-only tool set in `reins-tools`
+### 7. No read-only tool set in `reins-tools` (resolved in step 8)
 
 * **Needed:** the reviewer's toolbox: tools whose only effect is `fs.read`.
 * **Who:** hosts assembling read-only agents from `reins-tools`.
@@ -142,8 +149,12 @@ phase of step 8 and is still open.
   offered tool that declares more than `fs.read`).
 * **Proposed fix:** a `Toolbox::fs_read_tools()` (or a filter by effect class), and a note on
   `read_only_tools` that it means "does not change the workspace", not "effect `fs.read` only".
+* **Resolved in step 8** (phase 2): `Toolbox::fs_read_tools()` returns the four tools that only read the
+  workspace's content (`workspace.read`, `list`, `search`, `diff`), and `Toolbox::tools_declaring_only(&classes)`
+  the tools whose declared effects are all among the given classes. `ReviewAgent` takes `fs_read_tools()`
+  instead of picking tools by name ([`adapters/tools/README.md`](../adapters/tools/README.md)).
 
-### 8. Revisions belong to one run
+### 8. Revisions belong to one run (resolved in step 8)
 
 * **Needed:** a review of what a coding run changed, as a separate run: the reviewer's `from` names
   the coding run's base revision and the reviewer diffs its workspace against it with the read-only
@@ -160,8 +171,19 @@ phase of step 8 and is still open.
 * **Proposed fix:** a workspace option that seeds a new run's object store from another run's
   revision (`WorkspaceSpec.options.revisions` naming the run and revision, checked against the
   provider's state), or a shared object store per state directory with per-run manifests.
+* **Resolved in step 8** (phase 2, protocol revision 1.4, section 10.10), with the shared object store: a
+  revision names content (`reins_core::workspace::tree_revision`, the same in every run and in `reins-tools`),
+  and `DirWorkspaces` keeps one object store per root (`<state>/roots/<key>/`) shared by the runs of that root,
+  each run keeping markers of the revisions it uses. A run can diff, read and list a revision of another run of
+  the same root; a revision of another root is `not_found` with `data.revision`
+  (`adapters/tools/tests/across_runs.rs`), and a review `from` the base revision of a coding run succeeds
+  (`coding/tests/review.rs::a_review_from_the_base_revision_of_another_run_shows_its_change`). With
+  `OpenWorkspace.source` (`RevisionSource { run, workspace, revision }`) a provider opens a workspace from a
+  revision of another run (`DirWorkspaces` and `MemoryWorkspaces`; `reins_core::testing::workspace_suite`
+  checks it, and recovery reopens it from `WorkspaceRecord.source`). A `start` cannot name a source yet: it is
+  a Rust API of the workspace provider, with no member on the wire.
 
-### 9. No listing with metadata, and no bounded listing
+### 9. No listing with metadata, and no bounded listing (resolved in step 8)
 
 * **Needed:** `RepoContext`'s map shows each path with its size and stops at `max_entries`.
 * **Who:** context builders and controllers that describe a repository.
@@ -174,6 +196,11 @@ phase of step 8 and is still open.
 * **Proposed fix:** `Workspace::list_entries(prefix, limit)` returning `path`, `size` and `kind`
   (file, directory, link, other) from metadata, with a default built on `list` for existing
   implementations.
+* **Resolved in step 8** (phase 2): `Workspace::list_entries(at, prefix, limit)` returns a `Listing` of
+  `EntryInfo` (path, `EntryKind`, size) and `truncated`, at most `limit` entries (1 to 100 000), read from
+  metadata or the manifest without opening a file (`adapters/tools/tests/across_runs.rs::list_entries_reads_no_file`,
+  `::listing_100k_files_stops_at_limit`); `workspace.list` takes `details` and returns each file's `kind` and
+  `size`. `RepoContext`'s map uses it.
 
 ## Step 5: `reins-runtime`
 
@@ -198,8 +225,8 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   `data.source` `settings`, `data.reason` and `data.path`, a pointer into the params of `start`, and no run is
   created; the description of `start` in `openapi.yaml` says so. The runtime produces the reasons
   `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed` and `process_workers_not_allowed`; the fifth
-  that the specification lists, `remote_worker_not_allowed`, comes with the per-principal worker scopes of H3
-  (phase 2) and is not produced yet. Tested by
+  that the specification lists, `remote_worker_not_allowed`, came with the per-principal worker scopes of H3 in
+  phase 2 (`runtime/tests/http_tenants.rs::remote_workers_outside_the_list_are_denied_by_settings`). Tested by
   `runtime/tests/http.rs::a_start_the_settings_do_not_allow_is_denied_naming_the_settings_as_its_source`,
   `runtime/tests/allowlist.rs`, the fixture `valid/common/ErrorReply/denied-settings.json` and the conformance
   scenario `http-start-denied-settings` (all four runners).
@@ -288,7 +315,7 @@ Found while building the Go binding on the protocol and the runtime as they are.
 each is worked around as described, and `bindings/go/README.md` and the package documentation describe the
 behaviour.
 
-### G1. The store is a setting of the runtime process, not of a run
+### G1. The store is a setting of the runtime process, not of a run (resolved in step 8)
 
 * **Needed:** the plan's `reins.New(reins.Config{..., Store: ...})`: an agent that chooses where its runs are kept.
 * **Who:** every binding's composition layer.
@@ -298,6 +325,9 @@ behaviour.
   together with a `Store` refuses to start runs instead of ignoring the setting.
 * **Proposed fix:** none in the protocol: state in the plan that `Store` configures the runtime process, and keep
   one runtime per store.
+* **Resolved in step 8** (phase 2, by specification): sections 8.3 and 9 of the protocol (revision 1.4) say that
+  where runs are kept is a setting of the runtime process, not part of a run. The bindings keep passing
+  `Config.Store` as `--store`.
 
 ### G2. What a host serves is fixed by its `hello`
 
@@ -508,7 +538,7 @@ Each entry was checked against the code as it stands after step 5, and against w
   tools declare (`sandbox` means the worker itself runs in the sandbox), or refuses a worker tool
   whose isolation it does not enforce with `isolation_unavailable`. Section 10.12 should say which.
 
-### P3. Only Rust can apply a verified diff
+### P3. Only Rust can apply a verified diff (resolved in step 8)
 
 * **Needed:** the plan's "the host receives the verified diff and chooses whether to apply it". The
   Go host applies the run's diff to a copy of the project.
@@ -521,6 +551,13 @@ Each entry was checked against the code as it stands after step 5, and against w
 * **Proposed fix:** specify the verified-diff format in the protocol, with fixtures, and give each
   binding an applier (`reins.ApplyVerifiedDiff(dir, content)` in Go), tested against the same
   fixtures.
+* **Resolved in step 8** (phase 2, protocol revision 1.4): section 5.6 specifies the format and the apply
+  algorithm, with 69 self-describing fixtures under `protocol/fixtures/vdiff/` that `tools/validate.py` plays
+  through an applier of its own. `reins-tools` (`VerifiedDiff`, `adapters/tools/tests/vdiff_fixtures.rs`, with no
+  tolerated deviation), Go (`reins.ParseVerifiedDiff`, `Run.VerifiedDiff`, `ApplyTo`), Python
+  (`reins.VerifiedDiff`, `verified_diff`) and TypeScript (`VerifiedDiff`, `verifiedDiff`) play every fixture and
+  give exactly its outcome. `examples/port/harness/apply.go` is deleted: the port applies the run's diff with the
+  Go binding.
 
 ### P4. The Go `Agent` cannot start a run with a host-chosen ID (resolved in step 5)
 
@@ -551,7 +588,7 @@ Each entry was checked against the code as it stands after step 5, and against w
   (`examples/port/audit_test.go`, `TestEffectAudit` with one good log and six broken ones), and the Python
   `sqlite3` reader is gone.
 
-### P6. A process cannot take over a run whose owner is known to be dead
+### P6. A process cannot take over a run whose owner is known to be dead (resolved in step 8)
 
 * **Needed:** `-resume` after a host was killed while its run was running. The dead process's runtime holds the
   run's ownership lease until it expires (60 s by default), and nothing tells a new process that the owner is
@@ -563,8 +600,20 @@ Each entry was checked against the code as it stands after step 5, and against w
   which is now released at once; a killed process cannot release anything.
 * **Proposed fix:** a forced `resume` (with `data.reason` naming why the caller knows the owner is dead), or a
   short heartbeat lease that live owners renew, so that recovery after a crash takes seconds without polling.
+* **Resolved in step 8** (phase 2, protocol revision 1.4, sections 8.9 and 10.3), on SQLite, by proof rather than
+  by force: each process holds a lock on a file of its own next to the store (`<store>.owners/<owner>.lock`, std
+  `File::try_lock`, no unsafe code); when that lock can be taken, the operating system has ended the owner, and
+  its lease is taken over at once (`adapters/sqlite/tests/owners.rs`, with real processes). A lease whose owner's
+  state cannot be determined (no lock file, a lock that cannot be taken or opened) is honoured until it expires,
+  as before. `conflict` `run_owned` carries `data.retry_after_ms`, which the runtime adds from the run's head
+  (`runtime/tests/recovery_takeover.rs::run_owned_carries_retry_after_ms`; an embedder of `reins-core` without
+  the runtime does not get it), and the runtime's startup recovery retries, once each, the runs another process
+  held when their leases lapse. A runtime killed with `SIGKILL` has its run resumed at once by a second process
+  (`runtime/tests/recovery_takeover.rs`, the conformance scenario `recovery-kill-takeover`). `MemoryStore` lives
+  in one process and has no owner locks. The port still polls `resume` while `run_owned` lasts, which now ends at
+  once after a kill on the same machine.
 
-### P7. A trial workspace cannot be discarded, and a finished run's workspaces are never reclaimed
+### P7. A trial workspace cannot be discarded, and a finished run's workspaces are never reclaimed (resolved in step 8)
 
 * **Needed:** the plan's `async with ctx.workspace.trial(patch) as trial:` (section 2), a fork that lives only as
   long as one attempt, and the reclaiming of a run's workspaces once its result is delivered.
@@ -576,6 +625,20 @@ Each entry was checked against the code as it stands after step 5, and against w
   store records (the `Store` trait has no delete or retention operation either).
 * **Proposed fix:** a `workspace.discard` tool (or a trial-scoped fork that ends with its controller step), and a
   retention setting of the runtime for the workspaces and records of final runs.
+* **Resolved in step 8** (phase 2, protocol revision 1.4, sections 10.3 and 10.10). **Discard:** the linked tool
+  `workspace.discard` (effects `fs.write`, idempotent, arguments `{}`, output `{"discarded": id}`) discards the
+  workspace a call addresses through `ToolCall::discards`; the default workspace is refused (`validation_failed`,
+  `data.reason` `default_workspace`), the provider writes a tombstone before it removes the content, recovery
+  does not reopen a discarded workspace, a `tool` action that names it fails with `not_found` and
+  `data.workspace`, and a `finish` whose candidate it is is rejected by the gate (conformance scenario
+  `workspaces-discard-fork`; `adapters/tools/tests/retention.rs`, with every write interrupted). The bindings
+  name the tool (`tools.Discard`, `tools.DISCARD`); their trial helpers still do not discard the fork they made
+  (trials in Python and TypeScript are phase 4). **Retention:** the runtime settings `retention.*`
+  (`workspaces_after_ms`, `runs_after_ms`, `sweep_interval_ms`, `sweep_batch`, `reclaim_pages`, all absent or
+  bounded by default) run a sweeper that releases the workspaces of final runs (`WorkspaceProvider::release_run`),
+  then deletes the runs (`Store::final_runs`, `Store::delete_run`; a deleted run is `not_found`), collects the
+  object store's garbage one partition at a time under a lock, and gives SQLite pages back (`Store::reclaim`)
+  (`runtime/tests/retention.rs`, the store suite of `reins-core`, `adapters/sqlite/tests/crash_matrix.rs`).
 
 ### P8. Context builders, verifiers, observers and stores cannot be served by a host or a worker
 
@@ -584,7 +647,8 @@ Each entry was checked against the code as it stands after step 5, and against w
   runtime.
 * **Who:** hosts and workers in every language but Rust.
 * **Workaround:** a host serves only controllers, tools, models and policies (`HostProvides` in
-  `protocol/schema/host.schema.json`, closed), and a worker only controllers, tools and models; the names
+  `protocol/schema/host.schema.json`, closed), and a worker only controllers, tools, models and, since step 8
+  (H1), policies; the names
   `context:`, `verifier:` and `observer:` are reserved for extension points inside the runtime (protocol
   section 7), and the store is a setting of the runtime process (G1). A Go host builds its context inside its
   controller (the port's controller assembles the editor's chat request itself), checks results with a served
@@ -827,7 +891,7 @@ defect and nine places where the specification said too little, all resolved in 
 | Review 13 | The Python and TypeScript worker SDKs read a token from `REINS_TOKEN` and left it in the environment, so every process a handler started inherited it. | `serve_http` and `serveHTTP` remove `REINS_TOKEN` from the environment once they have read their settings, whether they used it or not (as `host.sh` does); `REINS_TOKEN_FILE` stays the better choice. | `bindings/python/tests/test_http.py::test_serve_http_takes_the_token_out_of_the_environment`, `bindings/typescript/test/http.test.ts::"serveHTTP takes the token out of the environment"` |
 | Clients, renewals and `Retry-After` | A renewal answered with a tiny `expires_in_ms` made a tight renew loop (hundreds a second) in every client; a renewal that got no answer was bounded by the request timeout (120 s) rather than by the lease, so the handler of an expired lease ran on; a `Retry-After` of up to 2^31 - 1 s on a refused request was waited for, bounded only by the caller's deadline. | The clients renew at most every 100 ms; a renewal takes no longer than the lease has left, at least a second; a refusal whose `Retry-After` is longer than the request timeout is returned at once instead of waited for (section 11.7 forbids sending the request sooner, so waiting or giving up are the only choices). A worker's lease loop still waits out a `Retry-After` until it is stopped. No change to the protocol. | `bindings/go/http_faults_test.go::TestHTTPFaultsRenewalsAreBounded`, `::TestHTTPFaultsStatusesRetryAfterAndTheToken`, `bindings/python/tests/test_http_faults.py::test_renewals_are_bounded`, `::test_statuses_retry_after_and_the_token`, `bindings/typescript/test/http-faults.test.ts::"renewals are bounded"`, `::"statuses, Retry-After and the token"`, `examples/raw/test_raw_http_faults.py::test_ruby_worker_renews_a_tiny_lease_at_most_ten_times_a_second` |
 
-### H1. Host-served policies are not available over HTTP
+### H1. Host-served policies are not available over HTTP (resolved in step 8)
 
 * **Needed:** a policy of kind `host` for a run started over HTTP.
 * **Who:** hosts over HTTP that decide permissions in code.
@@ -837,6 +901,22 @@ defect and nine places where the specification said too little, all resolved in 
   scenarios, over pipes and over HTTP.
 * **Proposed fix:** let a remote worker provide policies (`provides.policies` in the announcement) and lease policy
   queries like the other requests, with the deadline rules of R4.
+* **Resolved in step 8** (phase 2, protocol revision 1.4, sections 3.3, 7.2, 7.8, 9, 11.4 and 11.6): a worker
+  that negotiates the worker capability `policies` provides policies, and a run names one with a policy of kind
+  `worker` (`{"kind": "worker", "worker", "name"}`, host capability `worker_policies`). Over pipes the runtime
+  sends the query to the process worker; over HTTP it leases it as an `invoke` with `capability` `policy:<name>`, with the deadline
+  and cancellation of R4, and a query that is not answered in time denies. A remote worker announces first
+  without `provides.policies` and again with them once the response lists `policies`. The Go (`worker`,
+  `HTTPOptions.Policies`), Python (`reins.worker`, `connect_http`) and TypeScript (`reins/worker`,
+  `Client.connectHTTP`) workers and HTTP clients serve them, with `WorkerPolicy`, `worker_policy` and
+  `workerPolicy` to configure a run, and each binding has end-to-end tests against the runtime over both
+  transports (Go `bindings/go/worker/policies_runtime_test.go`, Python `tests/test_worker_policies_runtime.py`,
+  TypeScript `test/worker-policies-runtime.test.ts`); the conformance scenarios `permissions-worker-policy` and
+  `permissions-worker-policy-cancelled`. A host policy of kind `host` is still refused over HTTP: an HTTP host
+  serves its policy as its remote worker's. **Still open:** section 11.6 now says that an announcement that
+  negotiates `policies` but leaves out `provides.policies` keeps the policies of the announcement it replaces, so
+  that the first announcement of a restarting instance does not withdraw them from the other instances of its
+  name; the runtime does not do this yet (it replaces them, so a query leased in that window is denied).
 
 ### H2. Remote workers are not durable across a runtime restart (resolved in step 8)
 
@@ -868,7 +948,7 @@ defect and nine places where the specification said too little, all resolved in 
   `http/renew/after-restart-durable.json` and `after-restart-not-durable.json`, and the conformance scenario
   `workers-remote-durable-lease`.
 
-### H3. Principals are not scoped to runs
+### H3. Principals are not scoped to runs (resolved in step 8)
 
 * **Needed:** a host principal that may act only on its own runs, and a worker principal that sees only some
   runs' requests.
@@ -878,6 +958,15 @@ defect and nine places where the specification said too little, all resolved in 
   stores keep tenants apart.
 * **Proposed fix:** an owner recorded with each run at `start` and checked by every host operation, and worker
   names scoped per principal.
+* **Resolved in step 8** (phase 2, protocol revision 1.4, section 11.2), for host principals: a run started over
+  HTTP records its principal in the mark `x-owner`, stored in the commit that creates the run
+  (`Engine::start_marked`, M1, so the run never exists without it). With `http.principals.<p>.runs` `"own"`
+  every other run is missing for that principal, answered exactly as an unknown run on every route, and
+  `http.principals.<p>.remote_workers` lists the remote workers its runs may name (`denied`, `data.reason`
+  `remote_worker_not_allowed`, otherwise) (`runtime/tests/http_tenants.rs`, the conformance scenario
+  `http-run-scope`, the HTTP fixture `http/events/not-own-run.json`). Without these settings a principal reaches
+  every run, as before. A worker principal still receives every request of every run that names its worker; a
+  deployment keeps tenants' workers apart by giving them different worker names.
 
 ### H4. A closed lease tells `cancelled` from `deadline_exceeded` by timing (resolved in step 8)
 
@@ -994,7 +1083,7 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
 | P5 | By design; the audit is specified and tested | [P5](#p5-effect-records-are-visible-only-in-the-store-by-design-documented-in-step-8) |
 | S2 | By design; now in section 8.10 | [S2](#s2-a-controller-cannot-put-a-diff-into-its-output-by-design-documented-in-step-8) |
 | S3 | By design (R5) | [S3](#s3-a-workers-environment-is-cleared-by-design) |
-| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open, planned for phases 2 to 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open after phase 1, planned for phases 2 to 4 of step 8 (phase 2 closed 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
 
 ### Platforms and adapters in phase 1 (not entries of this file)
 
@@ -1017,8 +1106,8 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
   looked up with `.exe` and `.com`, batch files are refused, the environment baseline adds the Windows variables,
   modes come from the manifests, links are refused (`links_unsupported`), renames are retried and read-only trees
   removed. These rules are tested on Linux through a test seam; see the "Platforms" section of
-  [`adapters/tools/README.md`](../adapters/tools/README.md). The garbage-collection lock is phase 2, and killing a
-  command's children on Windows (job objects) is phase 3.
+  [`adapters/tools/README.md`](../adapters/tools/README.md). The garbage-collection lock came in phase 2 (see
+  below), and killing a command's children on Windows (job objects) is phase 3.
 * **MCP revision (MCP-REV).** The targeted MCP revision was checked against the specification index on
   2026-12-16 ([`adapters/mcp/README.md`](../adapters/mcp/README.md)); `draft` is not targeted until it is
   released.
@@ -1041,3 +1130,103 @@ the fix:
 * the remote workers of the three bindings bound the deltas that wait during a transport failure, and count a
   lease's time from its answer, not from after reading the request (Go `TestHTTPLeaseDeltaBacklogIsBounded`,
   `TestHTTPLeaseTimeCountsFromItsAnswer`, and their Python and TypeScript twins).
+
+## Step 8, phase 2: workspaces across runs, verified diffs, retention and ownership
+
+Phase 2 added to protocol revision 1.4 (unreleased; [`protocol/VERSIONING.md`](../protocol/VERSIONING.md) says
+why each change is not breaking). A revision now names content in every run, so a run can read, list and diff a
+revision of another run of the same root; a workspace can be discarded; the runtime reclaims the workspaces and
+records of final runs it is told to; the verified-diff format is specified, with fixtures that four appliers
+play; a process takes over at once a run whose owner the operating system has ended; a host principal can be
+limited to its own runs; and a remote worker can serve policies. All four conformance runners pass every scenario
+over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
+[`conformance/MATRIX.md`](../conformance/MATRIX.md)).
+
+### Status of the entries
+
+| Entry | Status | Where |
+|---|---|---|
+| 5 | Resolved in step 8 | [5](#5-no-listing-or-read-of-a-workspace-at-a-revision-resolved-in-step-8) |
+| 7 | Resolved in step 8 | [7](#7-no-read-only-tool-set-in-reins-tools-resolved-in-step-8) |
+| 8 | Resolved in step 8; `OpenWorkspace.source` (`RevisionSource`) is a Rust API, with no member of `start` | [8](#8-revisions-belong-to-one-run-resolved-in-step-8) |
+| 9 | Resolved in step 8 | [9](#9-no-listing-with-metadata-and-no-bounded-listing-resolved-in-step-8) |
+| G1 | Resolved in step 8 (by specification) | [G1](#g1-the-store-is-a-setting-of-the-runtime-process-not-of-a-run-resolved-in-step-8) |
+| P3 | Resolved in step 8 | [P3](#p3-only-rust-can-apply-a-verified-diff-resolved-in-step-8) |
+| P6 | Resolved in step 8, on SQLite and on one machine | [P6](#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead-resolved-in-step-8) |
+| P7 | Resolved in step 8; the bindings' trial helpers do not discard their forks yet (trials in Python and TypeScript are phase 4) | [P7](#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
+| H1 | Resolved in step 8; rule K of section 11.6 (a repeated announcement keeps its policies) is specified, not yet implemented by the runtime | [H1](#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
+| H3 | Resolved in step 8, for host principals | [H3](#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
+| 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open, planned for phases 3 and 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+
+### Platforms and adapters in phase 2 (not entries of this file)
+
+* **SQLite retention and space (SQLITE-RETENTION).** `delete_run` removes a final run in one transaction and
+  `final_runs` lists the candidates from an index (migration 2 adds `ended_ms`). New files use
+  `auto_vacuum = INCREMENTAL`, and `reclaim(pages)` gives free pages back so the file shrinks; every connection
+  sets `journal_size_limit` (64 MiB). A file created before revision 1.4 keeps its size until
+  `SqliteStore::compact` (offline, refused while another process holds an owner lock; `reins-runtime --compact`)
+  converts it. See "Retention and space" in [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits);
+  every new write is in `adapters/sqlite/tests/crash_matrix.rs`.
+* **SQLite on one machine (SQLITE-MULTIHOST).** Opening refuses a store whose file (after following links) is on a
+  network or FUSE file system (`network_filesystem`): by `statfs` magic number on Linux, by type name on macOS and
+  the BSDs, UNC paths on Windows; what cannot be identified is allowed, and `allow_network_filesystem`
+  (`sqlite.allow_network_filesystem` in the runtime) opens it anyway for a setup where one host ever opens it.
+  Several machines use one store through one runtime's HTTP transport; failover is moving the file, cold, to the
+  next host. Only the Linux detection is tested here ([`docs/release-tests.md`](release-tests.md)).
+* **Long names in the state directory (C21).** A name whose percent encoding would exceed 255 bytes is `%%` and the
+  SHA-256 of the identifier, so long identifiers never collide with short ones
+  ([`adapters/tools/README.md`](../adapters/tools/README.md)).
+* **The garbage-collection lock (WIN-TOOLS).** The object store's partition lock `<state>/roots/<key>/lock` is
+  taken with `File::lock_shared`/`try_lock` on Unix and with `share_mode` on Windows, from the standard library
+  (Rust 1.89), without unsafe code. A collection takes one partition at a time and skips a partition in use.
+* **A run created with its marks (M1).** `Engine::start_marked` stores the run's marks in the commit that creates
+  it, so the runtime's `x-owner` (H3) is never missing after a crash (`core/tests/marks.rs`, and the crash rows
+  of `core/tests/crash_matrix.rs`).
+* **Platforms.** Windows: built and linked (`x86_64-pc-windows-gnu`) plus clippy, no test run (Wine does not
+  start); macOS: `cargo check` plus clippy only. The Windows branches above (the partition lock, UNC detection,
+  `-wal` and `-shm` next to a link) are compiled, not run.
+
+### Found and fixed during phase 2
+
+The review of phase 2 found these; each was fixed with a test that fails without the fix:
+
+* a root file named like a drive (`c:notes.txt`) entered verified diffs that every applier refuses; the walk now
+  leaves it out and reports it as skipped (`adapters/tools/src/path.rs::drive_like_first_segments_are_not_representable`,
+  `adapters/tools/tests/tools.rs::names_like_drive_prefixes_stay_out_of_the_run_diff`);
+* the bindings' appliers accepted aliases of `.git` (`GIT~1`, `.git.`, `.git:x`, `.g\u200cit`) and a link target
+  holding a NUL byte, and wrote through a directory replaced by a link after the check; they now refuse the first
+  two as `bad_path` and check the directories above a path again before each write (Go
+  `TestVerifiedDiffRefusesGitAliases`, `TestVerifiedDiffRefusesANulInALinkTarget`,
+  `TestVerifiedDiffWriteRechecksTheDirectories`, and their Python and TypeScript twins); section 5.6 now says it,
+  with fixtures (`git-short-name-path`, `git-ignorable-path`, `git-trailing-dot-path`, `git-stream-path`,
+  `link-to-git-alias`, `link-target-nul`), and `tools/validate.py` refuses a string member holding an unpaired
+  surrogate escape (`surrogate-path`) and a mode that is not a string (`mode-not-string`);
+* garbage collection held every partition lock while it read every marker, at every sweep; it now reads the
+  markers without a lock, then locks and sweeps one partition at a time, and only after a release
+  (`adapters/tools/tests/retention.rs::gc_locks_one_partition_at_a_time`,
+  `::gc_keeps_what_a_snapshot_stored_after_the_markers_were_read`, `::gc_runs_only_when_something_may_be_garbage`);
+* the network file system check looked at the directory of a link, not of the file SQLite uses
+  (`adapters/sqlite/tests/adversarial.rs::a_link_to_a_file_on_a_network_filesystem_is_refused`);
+* an owner registered without its lock could leave an unlocked lock file, which another process read as a dead
+  owner (`adapters/sqlite/src/owners.rs::an_owner_registered_without_its_lock_never_reads_as_ended`);
+* the retention sweep counted and logged repeated releases for ever, and the default `Store::final_runs` read
+  every run per call (`runtime/src/retention.rs::a_released_run_is_not_counted_or_logged_again`,
+  `core/src/store.rs::the_default_final_runs_reads_a_bounded_number_of_runs_per_page`);
+* in the specification: a `finish` whose candidate workspace was discarded is rejected by the gate (sections 10.9
+  and 10.10; now played by `workspaces-discard-fork` in all four runners), an applier may refuse what it or its platform cannot apply with a reason of its own (section 5.6), and
+  five conformance scenarios and an HTTP fixture gave a reason that no longer held after H1;
+  `adapters/tools/tests/vdiff_fixtures.rs` no longer tolerates any deviation of `reins-tools` from a fixture.
+
+### Still open from phase 2
+
+* **Rule K in the runtime.** Section 11.6 says that an announcement that negotiates a worker capability without
+  the members it permits keeps those of the announcement it replaces. The runtime still replaces them, so while a
+  restarting instance announces twice, a policy query leased in between is denied (H1).
+* **`reins-tools`' strict parser** refuses aliases of `.git` and a NUL in a link target through the writer's own
+  checks (still `bad_path` before anything is written), not in its step 2 and step 8 checks.
+* **`retry_after_ms`** is added by the runtime; an embedder of `reins-core` without the runtime does not get it
+  (P6).
+* **`RevisionSource`** is a Rust API of the workspace provider; no member of `start` names it (8).
+* **Trial helpers** of the bindings do not discard the forks they make (P7).
+* **Minimum Rust version.** `reins-tools`, `reins-sqlite` and `reins-runtime` need Rust 1.89; the manifests of
+  `reins-coding` and of the facade still declare 1.88 ([`docs/releasing.md`](releasing.md)).

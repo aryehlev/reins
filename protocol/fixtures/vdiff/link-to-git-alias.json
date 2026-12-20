@@ -1,0 +1,20 @@
+{
+  "description": "A created link whose target resolves into `GIT~1`, the NTFS short name of `.git`.",
+  "diff": "reins-diff: {\"base_revision\":\"rev_b830c12004604747424d4e9f2cafa473591cc6718bf4e8507e35e601525debcb\",\"revision\":\"rev_b7d7a16d9ccb64aa3fa5da251973118bb7e6c0ddb3c2f499d87a5f0686fc6e6e\",\"version\":1}\nreins-file: {\"base\":null,\"base_mode\":null,\"path\":\"hooks\",\"result\":\"sha256:66e8bb25cc8a9c12871e6c771d599c8b9716228f28a988f25271f8a2c100ceab\",\"result_mode\":\"120000\"}\n\ndiff --git a/hooks b/hooks\nnew file mode 120000\n--- /dev/null\n+++ b/hooks\n@@ -0,0 +1,1 @@\n+GIT~1/hooks\n\\ No newline at end of file\n",
+  "before": {
+    "README.md": {
+      "kind": "file",
+      "content": "# Notes\n"
+    }
+  },
+  "expect": {
+    "error": {
+      "code": "validation_failed",
+      "data": {
+        "stage": "input",
+        "reason": "bad_path",
+        "file": "hooks"
+      }
+    }
+  }
+}

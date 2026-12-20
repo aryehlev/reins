@@ -29,12 +29,14 @@ classifier `Private :: Do Not Upload`, which PyPI refuses, and the Go modules of
 fixtures and tools, which live in the repository.
 
 Every package is at **0.1.0** and speaks protocol version 1. The specification is at revision 1.4, which is
-unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phase 1 is
-written and implemented by every package, phases 2 to 4 are not done yet. The last completed revision is 1.3
-(the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions are verified with the lock file of
-the repository (section 6): 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for `reins-models`, `reins-tools`,
-`reins-coding` and the facade with its default features; 1.89 for `reins-sqlite`, `reins-runtime` and the
-facade's feature `sqlite`.
+unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phases 1 and 2
+are written and implemented by every package, phases 3 and 4 are not done yet. The last completed revision is 1.3
+(the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions were verified with the lock file of
+the repository (section 6) before step 8: 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for
+`reins-models`; 1.89 for `reins-sqlite` and `reins-runtime`. Since phase 2 of step 8, `reins-tools` locks files
+with the standard library (`File::lock`, stable since Rust 1.89) and declares 1.89, so `reins-coding`,
+`reins-bench` and the facade with its default features need 1.89 too, while their manifests still declare 1.88:
+**raise their `rust-version` to 1.89 before a release** and run the checks of section 3 again.
 
 ## 2. Prerequisites only the owner can meet
 
@@ -123,7 +125,8 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    ```sh
    export CARGO_TARGET_DIR=/tmp/reins-msrv
    cargo +1.85.0 check --locked -p reins-protocol -p reins-core -p reins-mcp
-   cargo +1.88.0 check --locked -p reins-models -p reins-tools -p reins-coding -p reins
+   cargo +1.88.0 check --locked -p reins-models
+   cargo +1.89.0 check --locked -p reins-tools -p reins-coding -p reins
    cargo +1.89.0 check --locked --workspace --all-features
    rm -rf /tmp/reins-msrv; unset CARGO_TARGET_DIR
    ```
@@ -362,8 +365,10 @@ landed, and not repeated at its end, when the three toolchains were no longer in
 `reins-core` and `reins-mcp`; 1.88.0 checks `reins-models`, `reins-tools`, `reins-coding` and `reins` with its
 default features; 1.89.0 checks the workspace with all features. With 1.85.0, `reins-models`, `reins-tools` and
 `reins-coding` stop at `rustc 1.85.0 is not supported by the following packages: globset@0.4.22 requires rustc
-1.88, icu_collections@2.4.0 requires rustc 1.88, …`, which is why their `rust-version` is now 1.88 (it was the
-workspace's 1.85).
+1.88, icu_collections@2.4.0 requires rustc 1.88, …`, which is why their `rust-version` became 1.88 (it was the
+workspace's 1.85). Not measured again in step 8 (no older toolchain is installed in the container of that
+work): `reins-tools` now declares 1.89 (section 1), and the manifests of `reins-coding`, `reins-bench` and the
+facade still need raising to it.
 
 **Python** (`python -m build --outdir <scratch> .` in a copy of the files of `bindings/python` that git does not
 ignore):
@@ -432,8 +437,9 @@ licence `Apache-2.0` (text in `LICENSE`, copied into every package directory), r
 
 * `Cargo.toml` (`[workspace.package]`, inherited by every crate): version, edition, `rust-version` 1.85,
   licence, repository, homepage, keywords, categories (`development-tools`). Each crate sets `description` and
-  `readme`; `reins-models`, `reins-tools`, `reins-coding` and the facade set `rust-version` 1.88,
-  `reins-sqlite` and `reins-runtime` 1.89. `reins-protocol`, the facade and `reins-bench` have `include` lists.
+  `readme`; `reins-models`, `reins-coding`, `reins-bench` and the facade set `rust-version` 1.88,
+  `reins-tools`, `reins-sqlite` and `reins-runtime` 1.89 (the 1.88 of `reins-coding`, `reins-bench` and the
+  facade is below what `reins-tools` needs; section 1). `reins-protocol`, the facade and `reins-bench` have `include` lists.
 * `bindings/python/pyproject.toml`: `license` as an SPDX expression and `license-files` (setuptools 77 or later), keywords,
   classifiers (development status alpha, Linux, typed), project URLs (home page, repository, documentation,
   changelog). `requires-python = ">=3.10"`, no dependencies.
