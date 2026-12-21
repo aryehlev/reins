@@ -93,8 +93,8 @@ for pending in &result.pending {
   `with_journal_limit` to change it). Scripts negotiate `emit`, `input`, `checkpoint`, `workspaces`,
   `children` (`ctx.spawn`, `ctx.join`) and `run_info` (`ctx.run_info()`); they do not negotiate `signal` or
   `verify`. `ctx.structured(role, name, fields, schema)` asks a model role for a structured answer (section
-  7.7) and journals it as an ordinary `model` entry. `ScriptController::decide` does not yet pass the
-  request's `run_info` to the script (`decide_with_run_info` does); that wiring belongs to the script module.
+  7.7) and journals it as an ordinary `model` entry. `ScriptController::decide` passes the call's `run_info`
+  to the script (`decide_with_run_info` substitutes another, for tests); like the task input it is not journaled.
 
 Native controllers get no shortcut: their decisions are checked against the negotiated capabilities and the
 decide-reply schema exactly as a worker's reply would be.

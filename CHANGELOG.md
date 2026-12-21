@@ -19,16 +19,15 @@ Work of step 8 (closing the roadmap) opens protocol revision 1.4, built over fou
 complete: the specification and the packages that implement it (the engine, the runtime, the Go, Python and
 TypeScript bindings, the platforms and the conformance results). The entries marked "1.4 phase 2" are its
 second phase (workspaces across runs, verified diffs, retention and ownership), which is also complete in the
-same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
-open from phase 2". The entries marked "1.4 phase 3" are its third phase (child runs and contained processes),
-which is also complete in the same sense; what it left open is listed in
-[`docs/missing-primitives.md`](docs/missing-primitives.md), "Still open from phase 3". The entries marked
-"1.4 phase 4" are its fourth phase (what peers see and serve: run information, `provide`, served context builders
-and observers, artifacts of a call, structured output and media). Its specification, its fixtures, its conformance
-scenarios and the Rust script helper are written; the engine, the runtime, the adapters and the bindings that
-implement it are not, so until the phase closes a 1.4 runtime of this repository does not offer `run_info`,
-`provide` or `artifacts` and refuses the new requests with `unsupported_capability`.
-Revision 1.4 is unreleased.
+same sense. The entries marked "1.4 phase 3" are its third phase (child runs and contained processes), which is
+also complete in the same sense. The entries marked "1.4 phase 4" are its fourth and last phase (what peers see
+and serve: run information, capability sets per controller, `provide`, served context builders and observers,
+artifacts of a call, structured output and media, the Go script helpers, stopping runtimes on Windows, and offline
+wire recordings of the model APIs), which is also complete in the same sense, and settles what phases 2 and 3
+left open ([`docs/missing-primitives.md`](docs/missing-primitives.md), "Left open by phase 2, settled in phase 4"
+and "Left open by phase 3, settled in phase 4"). With it revision 1.4 is complete, and every entry of
+`docs/missing-primitives.md` is resolved or recorded as by design. Revision 1.4 is still unreleased: what is left
+before a release are the steps only the owner can take ([`docs/releasing.md`](docs/releasing.md), section 2).
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
 type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
@@ -40,7 +39,11 @@ check plus clippy only. The Windows code of phase 3 (the job objects of `reins-s
 signals, the Windows `kill_group` of `reins-tools` and `reins-mcp`) and the macOS parent watch of the launcher are
 compiled, not run, and **Windows enforces no resource limits**: `workers.limits` and `tools.limits` are refused
 there when the settings are loaded ([`docs/releasing.md`](docs/releasing.md), section 3, lists the owner's test
-runs).
+runs). The same holds for phase 4: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine
+does not start); macOS: cargo check plus clippy only. The Windows branches that phase 4 added to the bindings (how
+Go, Python and TypeScript stop a runtime or a worker) were run on Linux with the platform injected, not on Windows.
+**No live model API was called**: the wire recordings of phase 4 are synthetic (`"source": "synthetic"`), and
+recording the real APIs is a step for the owner ([`docs/releasing.md`](docs/releasing.md), section 2).
 **Two readings of 1.4 are borderline** and are shipped as written:
 the nesting floor of free-form values (a runtime accepts at least 100 levels, controller `state` 112, and may
 refuse a deeper value where it enters, so a deployment where a 101 to 124-level value used to get through now
@@ -266,8 +269,22 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `handshake: false`.
 - `VERSIONING.md` records phase 4 in the 1.4 entry (E1 to E12, each with why it is not breaking); section 15 of
   `README.md` gains the decisions of phase 4 (E11). The phase-3 open items are settled in text: the description
-  of `ChildSpec.budget`, and in 10.12 that on Linux the reference runtime is a child subreaper, so a descendant
-  that leaves the group with `setsid` is still reached at the level `process` (macOS has none).
+  of `ChildSpec.budget`, and in 10.12 that on Linux the reference runtime's resident launcher is a child
+  subreaper, which ends every live descendant of the launcher, whether it left the call's process group with
+  `setsid` or not, when the call's process ends, at its deadline and on cancellation, and that the runtime does the
+  same before it ends a process worker's group; not reached are the descendants of a launcher killed outright and
+  processes that do not descend from it, and macOS has no subreaper.
+- At the close of phase 4 (sections 6.8.3, 7.7, 10.12, 11.6, 14): a `structured` of `null` is an answer, which the
+  schema decides, and the script helpers of every language read it as none (`model_failed`, `no_structured_output`);
+  the tool convention of the ask helpers names Go's `ctx.Ask`; the ask and trial helpers have a conversation of
+  their own, `journal/echo-trial-ask.jsonl` (28 conversations), with cases 20 to 24 of `args-digests.json`, written
+  by `tools/journal_fixtures.py`; section 10.12 says what the Linux launcher reaches and what it does not, and that
+  the runtime removes the empty run directory of a sandboxed worker; a withdrawn tool is `unsupported_capability`
+  `tool:<name>` (11.6). Five `put_artifact` answers among the new fixtures stated byte counts that did not match
+  their content and were corrected (`http/artifact_put/json.json`, `valid/adapter/WorkerPutArtifactReply/ref.json`,
+  `valid/host/PutArtifactReply/ref.json` and `same-content-again.json`,
+  `invalid/adapter/WorkerPutArtifactReply/unknown-kind.json`, whose reason is another); `tools/validate.py` now
+  checks the length and digest of every put answer and the offsets of every read chunk (check 17).
 
 #### Rust crates, 1.4 phase 4
 
@@ -281,16 +298,75 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `StructuredRequest`, `MediaSource`, `ContentBlock::Image` and `ContentBlock::Document`, `ToolResultPart`,
   `ChatRequest::check_features`, `ChatRequest::media` and `unsupported_feature`. **Struct literals:**
   `ChatRequest`, `ChatOutput`, `DecideRequest` and `WorkerProvides` have new members, and the content of a tool
-  result is a list of `ToolResultPart`.
+  result is text or a list of `ToolResultPart` (`ToolResultContent`).
 - `reins-core`, `script`: `ScriptContext::structured(role, name, fields, schema)` and `structured_request`
   (section 6.8.3), journaled as an ordinary `model` entry; `ScriptContext::run_info`, `tools`, `verify_require` and
   `features(role)` read the request's `run_info`, which is never journaled; a script controller declares
   `run_info`; `decide_with_run_info`. `core/tests/script.rs` and `core/tests/script_fixtures.rs` play
-  `echo-structured.jsonl` and the new digest case. Until the engine supports it, the engine and the runtime do not
-  offer `run_info`.
-- Interim, until the packages of phase 4 land: `reins-runtime` answers `provide`, `put_artifact` and a worker's
-  artifact requests (and the lease steps `artifact_read` and `artifact_put`) with `unsupported_capability`;
-  `reins-models` sends no image or document block and no structured request.
+  `echo-structured.jsonl` and the new digest case; `ScriptController::decide` passes the call's `run_info` to the
+  script (it was dropped when the engine served it, so a Rust script read none:
+  `a_script_served_by_the_engine_reads_the_runs_run_info`), and `core/tests/script_fixtures.rs` pins the requests of
+  the ask and trial helpers (`echo-trial-ask.jsonl`, cases 20 to 24).
+- `reins-core`, run information (entries 1, 2, 3): `DecideCall` is `#[non_exhaustive]`, built with
+  `DecideCall::new`, and carries `run_info` (when negotiated) and `artifacts`; `RunControllerFactory` builds a
+  controller per run from a `ControllerSetup` (options, run, tools, models, `verify_require()`), registered with
+  `EngineBuilder::run_controller_factory`; `EngineBuilder::run_info_limit` (2 MiB by default) and the rule that
+  `run_info` and the joined children together stay within 14 MiB; `AgentConfig::controller_factory` and
+  `controller_options`, `Agent::start_with(task, StartOptions { run, controller_options, require })` and
+  `Agent::start_config`, which refuses another controller at `/config/controller`. Tests: `core/tests/run_info.rs`,
+  `core/tests/agent.rs`.
+- `reins-core`, served extensions and artifacts (P8, S4): `Extensions::observers` (per-run observers receive only
+  their run's durable events, never `model.delta` or `tool.progress`); context items bounded by
+  `EngineBuilder::context_items` (4096 by default); `ToolCall::artifacts` and `DecideCall::artifacts`
+  (`Artifacts` with `put`, `read`, `read_all` and `put_wire`, in flight only, closed with the call), bounded by
+  `ArtifactLimits` (`EngineBuilder::artifact_limits`), with crash coverage of the put in `core/tests/crash_matrix.rs`.
+  Tests: `core/tests/artifacts.rs`, `core/tests/context.rs`.
+- `reins-core`, structured output and media (S1): `ModelProvider::chat_features` and
+  `ScriptedProvider::with_features`; a call that uses a feature its role's bindings do not all declare, a
+  `structured` request with `tools`, and a media source its block does not accept are refused before the call;
+  artifact sources are resolved and bounded by `MediaLimits` (`EngineBuilder::media_limits`). Tests:
+  `core/tests/models.rs`.
+- `reins-coding`: `register_run_aware`, `repair_run_factory` and `review_run_factory` register the repair and review
+  controllers as run-aware factories that read the run's tools and verification requirement; `CodingAgent::start`
+  and `ReviewAgent::start` go through `Agent::start_with`. `coding/tests/recorded.rs` replays a recorded repair
+  (`coding/tests/fixtures/repair.jsonl`, synthetic); `coding/tests/live.rs` writes a scrubbed recording when
+  `REINS_LIVE_RECORD_DIR` is set (owner only, needs a key).
+- `reins-sqlite`: `two_processes_cascade_one_tree_at_once` in `tests/multiprocess.rs` (a phase-3 leftover).
+- `reins-models` (S1, LIVE-TESTS): the Anthropic and OpenAI adapters answer structured requests (`output_config`
+  format, `response_format`; a schema whose root is not an object is wrapped and unwrapped) and send image and
+  document blocks; each declares its chat features (`chat_features`, forwarded by the recording, replay and router
+  providers; `ReplayProvider::with_features`); an answer without the structured value is `model_failed`
+  `no_structured_output`. Wire recordings under `adapters/models/tests/wire/{anthropic,openai}/` (eight cases per
+  provider, 48 files, `"source": "synthetic"`, model name `recorded-model`) are replayed through local servers
+  (`wire_recordings_replay`) and checked to be scrubbed (`wire_recordings_are_scrubbed`); the recorder mode
+  (`REINS_LIVE_RECORD_DIR` in the ignored live tests) and `REINS_WIRE_WRITE=1` write them. No test calls a model
+  provider.
+- `reins-mcp` (S4, S5): a large result is stored through the call's artifacts handle; `McpOptions::artifacts` and
+  `with_artifacts` are deprecated and used only for a call without a handle. An MCP tool's output schema is wrapped
+  (`content`, `structured` referring to the server's schema under `$defs.mcp_output`, whose root `$id` is dropped
+  and whose references are retargeted), so the call's value validates against `ToolSpec.output_schema`. Sampling
+  requests may carry images in user messages.
+- `reins-tools`: on Linux the resident launcher is a child subreaper; `launch::end_descendants` ends every live
+  descendant of the launcher when the command ends, at its deadline and on cancellation, also one that called
+  `setsid`. The test `children_in_a_new_session_outlive_the_process_level` is renamed
+  `children_in_a_new_session_outlive_a_command_without_a_launcher`.
+- `reins-runtime` (entries 1, G2, G3, P1, P8, S1): `run_info` is offered to hosts, process workers and remote workers
+  (setting `controllers.run_info_bytes`, 2 MiB by default, 64 KiB to 8 MiB, at most 14 MiB together with
+  `children.join_bytes`); capability sets per controller at resolution, lease and recovery; the host operation
+  `provide` within `host.max_controllers` (256), `max_tools` (1024), `max_models` (256), `max_policies` (64),
+  `max_context_builders` (64) and `max_observers` (16), a withdrawn item missing for active runs; served context
+  builders (`context.items`, 4096) and observers (`observers.queue_events` 1024, `queue_bytes` 4 MiB,
+  `batch_events` 256, `batch_bytes` 1 MiB, `deadline_ms` 10 000, `flush_ms` 5 000) from hosts, process workers and
+  remote workers; a worker's `artifact` and `put_artifact` requests (at most 16 served at once per connection), the
+  host operation `put_artifact` and the lease steps `artifact_read` and `artifact_put`, bounded by
+  `artifacts.put_bytes` (4 MiB), `call_puts` (64), `call_bytes` (32 MiB), `call_reads` (1024) and `run_bytes`
+  (256 MiB); `media.item_bytes` (5 MiB) and `media.call_bytes` (8 MiB); the chat features of host, worker and
+  remote-worker models; the runtime ends what a killed worker started in a session of its own
+  (`end_descendants`), and removes the empty run directory of a sandboxed worker after a failed `start` and when the
+  run closes. Every setting has a default and bounds and is refused out of them, naming its path. Tests:
+  `runtime/tests/provide.rs`, `runtime/tests/served.rs`, `runtime/tests/workers.rs`,
+  `runtime/tests/remote_workers.rs`, `runtime/tests/lease_restart.rs`, `runtime/tests/mcp.rs`,
+  `runtime/tests/containment.rs`, `runtime/tests/adversarial_workers.rs`.
 
 #### Rust crates, 1.4 phase 3
 
@@ -450,8 +526,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   name folding detected per workspace (`name_collision`); the Windows rules for names
   (`windows_name`), verbatim paths, program lookup (`.exe`, `.com`; batch files refused), the environment
   baseline, directory flushes, rename retries, read-only removal, modes from the manifests (`modes.json`) and
-  links refused (`links_unsupported`), tested on Linux as pure functions or through a hidden test seam. A
-  command's children are not yet killed with it on Windows.
+  links refused (`links_unsupported`), tested on Linux as pure functions or through a hidden test seam. In
+  phase 1 a command's children were not killed with it on Windows; phase 3 ends them through job objects.
 - `reins-sqlite`: `Durability::Full` also sets `fullfsync` and `checkpoint_fullfsync`, so commits and
   checkpoints flush with `F_FULLFSYNC` on macOS (MACOS); test `durability_full_sets_fullfsync`.
 - Platforms (WIN-BUILD, MACOS): `ci/cross-check.sh` builds and links every crate and test binary for
@@ -531,8 +607,41 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 #### Bindings, 1.4 phase 4
 
-- The schema copies of the Go, Python and TypeScript bindings are the schemas of phase 4, so their validators
-  accept the new members and messages; the bindings do not use them yet.
+- The schema copies of the Go, Python and TypeScript bindings are the schemas of phase 4.
+- Go (`github.com/aryehlev/reins/bindings/go`): `CapRunInfo`, `CapProvide`, `CapArtifacts`; `RunInfo` (`Tool`,
+  `HasTool`, `ToolNames`, `Features`, `Supports`, `VerifyRequire`, `DecodeOptions`) in `DecideCall.RunInfo`;
+  `Client.Provide` and `Client.Update` (over HTTP a new announcement), `Client.ControllerCapabilities`,
+  `ProvidedController`, `ProvidedModel`, `FeatureDeclarer`; `Options.ContextBuilders` and `Options.Observers`
+  (`ContextBuilder`, `Observer`) on hosts and in the worker SDK (`worker.Options`); `ArtifactsFrom(ctx)` (`Put`,
+  `PutArtifact`, `Read`, `ReadAll`) for tools over pipes and leases; `ChatRequest.Structured`,
+  `ChatOutput.Structured`, image and document blocks and `MediaSource`; the script helpers
+  `ScriptContext.RunInfo`, `Tools`, `VerifyRequire`, `Features`, `Structured`/`StructuredInto`, `Ask`/`AskInto`
+  and `Trial` (`Tool`, `Success`, `Discard`, `Close`; `Close` discards the fork when `run_info` lists
+  `workspace.discard` and the trial was neither selected nor discarded by the script); `reins.RetryAfter` and
+  `reins.IsRunOwned`. `internal/httpruntime` starts a runtime it owns with `--stdio` on Windows and stops it by
+  closing that input, SIGTERM elsewhere; `worker.ServeHTTP` stops on `os.Interrupt` and SIGTERM. The HTTP client
+  routes runs to controllers added with `Update`, also when it was connected with nothing to serve. A test worker
+  `worker/internal/testworkers/extensions` serves the conformance scenarios.
+- Python (`reins`): `Capability.RUN_INFO`, `PROVIDE`, `ARTIFACTS`; `RunInfo` and `RoleFeatures` (`call.run_info`);
+  `provide`, `provision`, `provision_for`, `can_serve`, `serve` and `deferred=`; `controller_capabilities(name)`;
+  `context_builders=` and `observers=` on hosts and in the worker SDK; `call.artifacts` for tools over pipes and
+  leases; `ChatRequest.structured`, `ChatOutput.structured`, image and document blocks and `MediaSource`;
+  `ctx.structured`; trials discard their forks at the end of their block when `run_info` lists
+  `workspace.discard`; `reins.retry_after` and `reins.is_run_owned`; on Windows SIGBREAK is
+  handled, and the worker SDK checks that its standard output handle is not shared and warns when it is.
+- TypeScript (`reins`): `Capability.RunInfo`, `PROVIDE`, `ARTIFACTS`; `RunInfo` (`call.runInfo`) and its helpers
+  (`runInfoTool`, `runInfoHasTool`, `runInfoToolNames`, `runInfoFeatures`, `runInfoSupports`,
+  `runInfoVerifyRequire`); `provide`, `provision`, `provisionFor`, `canServe`, `serve` and `deferred`;
+  `controllerCapabilities(name)`; `contextBuilders` and `observers` on hosts and in the worker SDK; `call.artifacts`;
+  structured output, media blocks and `MediaSource`; `ctx.structured`; trials discard their forks when they are
+  disposed (`Symbol.asyncDispose`) and `run_info` lists `workspace.discard`; `retryAfterMs` and `isRunOwned`;
+  on Windows SIGBREAK is handled and children start with standard output sent to standard error (`childStdio`).
+- The three bindings' ask and trial helpers write the same requests, pinned by `journal/echo-trial-ask.jsonl`; each
+  binding's tests play `echo-structured.jsonl`; end-to-end tests run every phase-4 feature against the real runtime
+  over pipes and over HTTP (Go `phase4_test.go`, Python `tests/test_extensions_runtime.py`, TypeScript
+  `test/extensions-runtime.test.ts`).
+- `examples/port`: the parity worker reads its baseline by reference when `artifacts` is negotiated
+  (`TestParityWorkerBaselineByReference`), and waits `retry_after_ms` before resuming a run another process owns.
 
 #### Conformance, 1.4 phase 1
 
@@ -596,7 +705,10 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   model's `features` and a tool's `puts`; the step `provide`; the kinds `context_builder` and `observer` of
   `calls`, whose records of an observer keep its `events`; the provide that follows `hello`. `tools/matrix.py`
   counts the new capabilities, the host operations `provide` and `put_artifact` and the served context builders
-  and observers. No runner plays the new scenarios yet, so `MATRIX.md` shows them as not run.
+  and observers. All four runners play them; the results and `MATRIX.md` are regenerated: 90 scenarios, and
+  every runner passes every one that applies to its transports (136 plays passed and 38 not applicable of 174
+  each, and the 3 `raw` scenarios). The Rust runner gains two mutants (a relay that forgets `run_info`, and one
+  that shows an observer a tool call's `args`), both caught.
 
 #### Protocol, revision 1.3 (`protocol/`)
 
@@ -685,6 +797,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Rust crates, 1.4 phase 4: `reins_core::DecideCall` is `#[non_exhaustive]`; code outside `reins-core` builds one
+  with `DecideCall::new`. `ToolCall`, `ChatRequest`, `ChatOutput`, `DecideRequest` and `WorkerProvides` have new
+  members, and the content of a tool result is text or a list of `ToolResultPart` (`ToolResultContent`). `reins_mcp::McpOptions::artifacts` and
+  `with_artifacts` are deprecated: a large result goes through the call's artifacts handle. The runtime offers
+  `run_info` to every peer and lists the host capabilities `provide` and `artifacts` and the worker capabilities
+  `provide` and `artifacts` in its `hello`; a peer that does not list them sees no difference.
 - Rust crates, 1.4 phase 3: `reins_tools::Executor::available()` lists `sandbox` only when the executor has a
   launcher (`ExecConfig::launcher`) and the sandbox works on this machine; before, it listed it wherever
   `unshare` worked, though nothing contained the command. `reins-mcp` declares `rust-version` 1.88 (was 1.85),
@@ -774,6 +892,18 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   package holds its sources only (`include`).
 
 ### Fixed
+
+- 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
+  `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
+  did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at
+  once and the worker is not read from while none is free (`a_worker_that_does_not_read_its_replies_is_not_read_from`,
+  `a_worker_that_does_not_read_its_replies_is_stopped_with_its_run`). A run's observers were flushed one after
+  another, each with its own `observers.flush_ms`; they now share one deadline
+  (`the_observers_of_a_run_are_flushed_until_the_same_instant`). A wire recording could hold a model identifier
+  outside the member `model`; the recorders and the checks refuse it. The Go `Trial` asked to discard a fork again at
+  `Close` after the script had discarded it (`TestTrialDiscardedByTheScriptIsNotDiscardedAgain`). The Go HTTP client
+  did not route runs to controllers added with `Update`. The Rust `ScriptController` dropped `run_info`. Five
+  `put_artifact` answer fixtures stated wrong byte counts.
 
 - Go, Python, TypeScript: a remote worker counted a lease's time from when it had read and checked the lease
   answer, not from the answer itself, so a large request (1 MB under `go test -race`) could make every renewal
@@ -965,7 +1095,7 @@ version 1 (`min` 1, `max` 1), at revision 1.2.
   JSON Lines over standard input and output. (Step 7 work under Unreleased addresses this; the release
   procedure reconciles this entry with it.)
 - The Go binding has no worker SDK and no script helpers for trial workspaces or structured model calls.
-  (Step 8 work under Unreleased adds the worker SDK; the script helpers are planned for phase 4.)
+  (Step 8 work under Unreleased adds the worker SDK in phase 1 and the script helpers in phase 4.)
 - Tested on Linux only. `reins-tools` does not support Windows; workers are tied to the runtime's lifetime
   (`PR_SET_PDEATHSIG`) on Linux only; macOS and Windows are not tested. (Step 8 work under Unreleased gives
   `reins-tools` its Windows rules, tested on Linux, and builds and links every crate for Windows and

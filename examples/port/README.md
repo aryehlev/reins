@@ -76,7 +76,10 @@ harness.Deliver: applies the verified    (verify.require ["parity"])
 ## The flow of a run
 
 1. `capture_go` builds the Go command and runs it over the corpus. Its value is the baseline: per
-   input, its digest, the expected output and the exit status.
+   input, its digest, the expected output and the exit status. When the runtime negotiates the
+   worker capability `artifacts` with the parity worker (protocol section 7.10, revision 1.4), the
+   worker also puts the baseline as a `json` artifact during the call and adds its reference
+   (`ref`) to the value.
 2. The controller reads `port.json`, lists the workspace and reads the Go and Rust sources.
 3. It asks the role `editor` for a port, offering the tool `propose_port`. The editor proposes whole
    files. The controller treats them as untrusted: only files under `rust/`, each once, bounded in
@@ -85,6 +88,8 @@ harness.Deliver: applies the verified    (verify.require ["parity"])
    defers it, so the run waits in `awaiting_approval` until the host allows. The approval is bound
    to the patch's hash and the base hashes of the files.
 5. It runs `parity` in the trial against the baseline, and emits the custom event `parity.checked`.
+   It passes the baseline's reference (`baseline_ref`) when `capture_go` returned one, and the parity
+   worker reads the artifact; otherwise it passes the baseline itself (`baseline`).
 6. On a mismatch, the smallest mismatched input, with both outputs (each cut to its first 16 KiB),
    goes back to the editor as the result of its `propose_port` call; a crate that does not build
    sends the end of the build log instead. A proposal outside the crate is refused before any patch
@@ -145,6 +150,7 @@ The runtime is `REINS_RUNTIME` when set; otherwise the tests build it with
 | `TestBlocksWhenParityKeepsFailing` | The editor repeats the first proposal: `blocked` with `parity_failed`, the unresolved inputs and the smallest mismatch. |
 | `TestBlocksWhenThePatchIsDenied` | A denied patch: `blocked` with `patch_not_approved`; the patch never starts and no parity check runs. |
 | `TestParityWorker`, `TestParityWorkerCancelAndDeadline` | The worker over its pipes: hello, error codes, the baseline, parity of the skeleton and of both proposals, an effect answered from its record, tampered baselines and changed corpora refused, cancel killing the build's process group without a reply, a deadline. |
+| `TestParityWorkerBaselineByReference` | With the worker capability `artifacts`: `capture_go` puts the baseline and returns its reference, `parity` reads it by `baseline_ref` in two pages; an unknown reference, both forms at once and an artifact over 8 MiB are refused; a put the runtime refuses as too large leaves the baseline inline; `baseline_ref` without the capability is refused. `TestPortsThePackage` checks that both parity checks of a real run get the reference. |
 | `TestKillTheHostAtOtherPoints` (`exit_kill_test.go`) | A host killed with its process group while the worker builds: before any approval (during the capture) and in the middle of a resume (during the first parity check, after the first patch). The next process waits for the lease and completes the run; each patch effect starts and completes once, and the events the killed host wrote (those before the next `run.resumed`) hold no patch effect (killed before the approval) or one, completed (killed in the resume), all checked with the event audit; no process of a killed host is left: not its group, and (Linux) not the parity worker in its own group or the stalled build in its own session. |
 | `TestEffectAudit` (`audit_test.go`) | The audit of section 10.3 that the exit tests apply to the event log: it accepts a patch started again after `effect.reconciled` `not_applied`, and refuses a second result, a second `applied` or `unknown` reconciliation, a second start without `not_applied`, a result without a start, and events of an effect no `step.decided` announced. |
 | `TestTheEditorsMistakesAreFedBack`, `TestApproveCrateEditsOnlyAllowsTheCrate` | Proposals outside the crate (refused before any patch), a crate that does not compile and a port that writes megabytes, each fed back, then the port; only crate paths reach (and pass) the host's approval. |
@@ -200,9 +206,11 @@ binary re-executes itself as the command.
 - The worker's isolation is process isolation. The Rust code under test is model output in live
   mode, and it can still reach the file system and the network. The runtime takes the worker's
   declared `isolation` at its word.
-- The baseline travels inline. Workers cannot create or read artifacts, so the controller passes
-  the whole `capture_go` value to `parity` as an argument. That is fine for 22 small cases, but it
-  bounds the corpus by the message size (see [`docs/missing-primitives.md`](../../docs/missing-primitives.md)).
+- The baseline travels by reference only when the runtime negotiates the worker capability
+  `artifacts` and the baseline fits one put (`artifacts.put_bytes`, at most 8 MiB). Otherwise it
+  travels inline, as the whole `capture_go` value passed to `parity`, which bounds the corpus by the
+  message size. The `capture_go` value (and so the controller's journal) holds the baseline either
+  way.
 - Parity is byte-for-byte on standard output plus the exit status. Standard error is reported but
   not compared.
 - The parity worker builds both implementations on every call that is not answered from its record.

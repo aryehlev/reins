@@ -1,17 +1,16 @@
 # Roadmap
 
-What Reins does not do yet, and in what order the known gaps should close. Section 1 records how the first item
-of the plan's "Later" row, parallel workers (child runs), was built in step 8, phase 3, with the answers to its
-open questions. Section 2 covers the rest of that row. Section 3 is a prioritized list of the other open items,
-each with a link to where it is described in full, and section 4 lists what step 8 has closed so far. Nothing here
-is a commitment to a date.
+What Reins does not do yet, and how the known gaps were closed. Section 1 records how the first item of the
+plan's "Later" row, parallel workers (child runs), was built in step 8, phase 3, with the answers to its open
+questions. Section 2 covers the rest of that row. Section 3 lists what is left before a release: steps only the
+owner can take. Section 4 lists what step 8 closed. Nothing here is a commitment to a date.
 
-Step 8 closes this roadmap in four phases, which together make protocol revision 1.4 (unreleased): phase 1,
-contracts, deadlines and the lease plane (done, section 4); phase 2, workspaces across runs, verified diffs,
-retention and ownership (done, section 4); phase 3, child runs (section 1) and contained processes (done,
-section 4); phase 4, what peers see and serve. The "Planned in" column of section 3 names the phase of each open
-item. Package names and publishing stay with the owner, and container or remote-sandbox workspaces, language
-servers and learning stay in section 2.
+Step 8 closed this roadmap in four phases, which together make protocol revision 1.4, complete and still
+unreleased: phase 1, contracts, deadlines and the lease plane; phase 2, workspaces across runs, verified diffs,
+retention and ownership; phase 3, child runs (section 1) and contained processes; phase 4, what peers see and
+serve (all in section 4). Every entry of [`missing-primitives.md`](missing-primitives.md) is resolved, or
+recorded as by design with its reason. Package names, publishing and the other release steps stay with the owner
+(section 3), and container or remote-sandbox workspaces, language servers and learning stay in section 2.
 
 The plan's row:
 
@@ -154,48 +153,48 @@ The eight questions of revision 1.3, as revision 1.4 answers them:
 
 ### 1.4 What is left
 
-Nothing of child runs is planned. The limits of what was built are listed in
-[missing-primitives.md, "Still open from phase 3"](missing-primitives.md#still-open-from-phase-3); the Windows and
-macOS test runs are release steps for the owner ([`docs/releasing.md`](releasing.md), section 3).
+Nothing of child runs is planned. What phase 3 left open was settled in phase 4 or recorded as by design
+([missing-primitives.md, "Left open by phase 3, settled in phase 4"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4));
+the Windows and macOS test runs are release steps for the owner ([`docs/releasing.md`](releasing.md), sections 2
+and 3).
 
 ## 2. The rest of the "Later" row
 
 * **Remote execution.** Step 7 added remote workers that lease decides, tool calls and model calls over HTTP
   (protocol section 11.6; [`CHANGELOG.md`](../CHANGELOG.md), "Unreleased"), and step 8 made the lease of a call that
-  is not idempotent survive a restart of the runtime for workers that list `durable_leases` (H2); what they still
-  lack is in
-  [missing-primitives.md, step 7](missing-primitives.md#step-7-http-binding-remote-workers-raw-integrations-release-tests). Workspaces are `local` and `disposable` directories on the
+  is not idempotent survive a restart of the runtime for workers that list `durable_leases` (H2); since phase 4
+  they also serve context builders and observers, read and create artifacts during a call and change what they
+  serve by announcing again (P8, P1, G2 in
+  [missing-primitives.md](missing-primitives.md#step-8-phase-4-what-peers-see-and-serve)). Workspaces are `local` and `disposable` directories on the
   runtime's machine; container or remote-sandbox workspaces (the plan's "container or remote sandbox") would be
   further workspace kinds (`x_…` today, section 10.10) behind the same `WorkspaceProvider` trait, and are not
   started. Isolation levels are `none`, `process` and an optional Linux `sandbox` (`unshare`); since step 8,
   phase 3, the runtime contains the processes it starts at the level their tools declare (P2).
 * **Richer retrieval.** Context today is the repository map and rules files of `RepoContext`
-  ([`coding/README.md`](../coding/README.md)) or a context builder linked into the runtime. A host or a worker
-  cannot serve a context builder yet
-  ([P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker)),
-  which is the first step for retrieval written outside Rust.
+  ([`coding/README.md`](../coding/README.md)), a context builder linked into the runtime, or, since phase 4, a
+  context builder that a host or a worker serves in any language (protocol section 7.9,
+  [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker-resolved-in-step-8)).
+  Retrieval itself (embeddings, search indexes) is not started.
 * **Language-specific tooling.** Check profiles are detected per directory
   ([`adapters/tools/README.md`](../adapters/tools/README.md)); language servers for symbols and diagnostics
   (plan section 4) are not started.
 * **Optional learning.** Observers receive redacted events and remote export is opt-in (protocol sections 10.13
-  and 12); there is no learning component, and observers cannot be served by a host or a worker (P8).
+  and 12); since phase 4 a host or a worker can serve an observer (section 7.9, P8). There is no learning
+  component.
 
-## 3. Other open items, by priority
+## 3. Before a release: steps only the owner can take
 
-Each item links to its full description. "High" items affect correctness, recovery or what a peer in another
-language can do at all; "Medium" items have a documented workaround; "Low" items are conveniences.
+No item of step 8 is open. What remains are release steps that cannot be taken from here; each is described in
+full, with its commands, in [`docs/releasing.md`](releasing.md), section 2.
 
-| Priority | Item | Where | Planned in |
-|---|---|---|---|
-| High | Release prerequisites: the registry names `reins` taken on crates.io and PyPI. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet) | The owner (out of scope of step 8) |
-| High | A worker or host controller cannot learn the run's tool specifications or its `verify.require`; Rust's built-ins can. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications), [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement) | Phase 4 |
-| Medium | Artifacts: workers cannot read or create them, in-process tools have no sink on the call. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts), [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core) | Phase 4 |
-| Medium | The trial helpers of the bindings do not discard the fork they made (`workspace.discard` exists since phase 2). | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) | Phase 4 (trials in Python and TypeScript) |
-| Medium | Hosts: what a host serves is fixed by its `hello`; capabilities are negotiated per connection, not per controller; context builders, verifiers and observers cannot be served. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello), [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller), [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker) | Phase 4 |
-| Medium | The Go binding has no script helpers for trial workspaces or structured model calls. (Its worker SDK came in step 8.) | [`bindings/go/README.md`](../bindings/go/README.md#gaps) | Phase 4 |
-| Medium | Platforms: tests run on Linux only. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only. Since phase 3, Windows job objects (`reins-sys`) and the macOS parent watch of the launcher are built, so that workers and a command's children end with the runtime on Windows and macOS as they do on Linux, but only the Linux code is tested here (and a descendant that calls `setsid` escapes the level `process` on Linux and macOS); Windows enforces no resource limits (`workers.limits` and `tools.limits` are refused there), and the sandbox is Linux only. Running the test suite on a Windows and a macOS machine is a release step for the owner. The bindings do not yet stop a runtime portably on Windows. | [`runtime/README.md`](../runtime/README.md#platforms), [`sys/README.md`](../sys/README.md), [`adapters/tools/README.md`](../adapters/tools/README.md#platforms), [missing-primitives.md, phase 1](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file), [phase 2](missing-primitives.md#platforms-and-adapters-in-phase-2-not-entries-of-this-file), [phase 3](missing-primitives.md#platforms-and-adapters-in-phase-3-not-entries-of-this-file) | Phase 4 (bindings on Windows); the Windows and macOS test runs are the owner's ([`releasing.md`](releasing.md), section 3) |
-| Medium | Live model APIs are covered by opt-in smoke tests that were not run for 0.1.0; the canonical chat request has text and tool calls only. | [`adapters/models/README.md`](../adapters/models/README.md) | Phase 4 (recorded wire cases, images and documents); running live tests stays opt-in |
-| Low | Rust API convenience: per-run controller options in `Agent`. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options) | Phase 4 |
+| Item | Why only the owner | Where |
+|---|---|---|
+| Package names and publishing: `reins` is taken on crates.io and PyPI; accounts and credentials. | Registry accounts and a choice of names. Nothing in this repository publishes anything. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet), items 1 and 2 |
+| Windows and macOS test runs, the Windows branches the bindings gained in phase 4 included. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only. | Needs Windows and macOS machines. | [releasing.md](releasing.md), section 2, item 4, and section 3, items 3 to 5 |
+| Live wire recordings of the Anthropic and OpenAI APIs, replacing or confirming the synthetic ones (`REINS_LIVE_RECORD_DIR`). | Needs the owner's keys; no test or tool here calls a model provider. | [releasing.md](releasing.md), section 2, item 5, and section 3, item 8 |
+| The sign-off of `reins-sys` (Windows job objects over `win32job`). | The plan leaves the approval to the owner (its section 8, decision 1). | [releasing.md](releasing.md), section 2, item 6 |
+| Resource limits on Windows: ship without them, or wait for a safe wrapper that offers them. | A product decision; `workers.limits` and `tools.limits` are refused on Windows today. | [releasing.md](releasing.md), section 2, item 7 |
+| The foreign call of the Go worker SDK on Windows (`SetStdHandle` in `bindings/go/worker/protect_windows.go`): keep it or replace it by a check. | A decision on the rule against foreign calls. | [releasing.md](releasing.md), section 2, item 8 |
 
 ## 4. Closed in step 8
 
@@ -232,14 +231,14 @@ Phase 2 added to protocol revision 1.4 (unreleased); [`protocol/VERSIONING.md`](
 why it is not breaking. Every item has tests that fail without it, and all four conformance runners pass every
 scenario over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
 [`conformance/MATRIX.md`](../conformance/MATRIX.md)). What phase 2 left open is listed in
-[missing-primitives.md, "Still open from phase 2"](missing-primitives.md#still-open-from-phase-2).
+[missing-primitives.md, "Left open by phase 2, settled in phase 4"](missing-primitives.md#left-open-by-phase-2-settled-in-phase-4).
 
 | Item | What was closed | Where |
 |---|---|---|
 | 8 | A revision names content in every run; `reins-tools` keeps one object store per root, so a run can diff, read and list a revision of another run of that root, and a review can start from another run's base. A provider opens a workspace from a revision of another run (`OpenWorkspace.source`, `RevisionSource`), a Rust API with no member of `start` yet. | [8](missing-primitives.md#8-revisions-belong-to-one-run-resolved-in-step-8) |
 | 5, 9 | `Workspace::read_at` and `Workspace::list_entries` (bounded, with kind and size, without opening a file); the tools `workspace.read` and `workspace.list` take `revision` (and `details`); `RepoContext` reads at the run's base revision. | [5](missing-primitives.md#5-no-listing-or-read-of-a-workspace-at-a-revision-resolved-in-step-8), [9](missing-primitives.md#9-no-listing-with-metadata-and-no-bounded-listing-resolved-in-step-8) |
 | 7 | `Toolbox::fs_read_tools()` and `Toolbox::tools_declaring_only`; the reviewer uses the first. | [7](missing-primitives.md#7-no-read-only-tool-set-in-reins-tools-resolved-in-step-8) |
-| P7 | The tool `workspace.discard`, with tombstones that recovery honours; the runtime's `retention.*` settings release the workspaces of final runs, delete the runs, collect the object store's garbage and give SQLite pages back. The bindings' trial helpers do not discard their forks yet. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
+| P7 | The tool `workspace.discard`, with tombstones that recovery honours; the runtime's `retention.*` settings release the workspaces of final runs, delete the runs, collect the object store's garbage and give SQLite pages back. The bindings' trial helpers discard their forks since phase 4. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
 | P3 | The verified-diff format and its apply algorithm are in the protocol (section 5.6), with 69 fixtures that `tools/validate.py`, `reins-tools` and the Go, Python and TypeScript appliers all play with the same outcome, each refusal at the step the section names; the port uses the Go applier. | [P3](missing-primitives.md#p3-only-rust-can-apply-a-verified-diff-resolved-in-step-8) |
 | P6 | On SQLite, a process takes over at once a run whose owner the operating system has ended (owner locks next to the store); `run_owned` carries `retry_after_ms` from the runtime. One machine only. | [P6](missing-primitives.md#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead-resolved-in-step-8) |
 | H3, M1 | A run started over HTTP records its principal (`x-owner`, created with the run by `Engine::start_marked`); `http.principals.<p>.runs` `"own"` hides every other run, and `remote_workers` limits the remote workers its runs may name. Worker principals are not scoped. | [H3](missing-primitives.md#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
@@ -257,7 +256,7 @@ why it is not breaking and flags the containment of sandboxed process workers as
 written. Every item has tests that fail without it, and all four conformance runners pass every scenario over pipes
 and over HTTP where it applies (115 passed and 25 not applicable each, plus the 3 `raw` scenarios;
 [`conformance/MATRIX.md`](../conformance/MATRIX.md)). What phase 3 left open is listed in
-[missing-primitives.md, "Still open from phase 3"](missing-primitives.md#still-open-from-phase-3). Platforms:
+[missing-primitives.md, "Left open by phase 3, settled in phase 4"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4). Platforms:
 Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo
 check plus clippy only.
 
@@ -272,3 +271,36 @@ check plus clippy only.
 | MCP-HTTP | `reins-mcp` reaches servers over Streamable HTTP (`url`, a bearer token from a file or a variable, the legacy fallback), with bounds on every answer; Rust 1.88. | [`adapters/mcp/README.md`](../adapters/mcp/README.md) |
 | MCP-INPUT | Elicitation, sampling and roots: input requests reach the run as `input_required` (section 6.8.8) and are answered through the companion tool `mcp.<server>`; `mcp_call`, `MCPCall` and `mcpCall` run the loop in the scripts. | [`adapters/mcp/README.md`](../adapters/mcp/README.md), [`runtime/README.md`](../runtime/README.md#mcp-servers) |
 | G7 | The Go script controller fails a script that stays blocked on something other than its context (`WithBlockedLimit`, a heuristic over goroutine dumps). | [G7](missing-primitives.md#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context-resolved-in-step-8) |
+
+### Phase 4: what peers see and serve
+
+Phase 4 completed protocol revision 1.4, which stays unreleased until a release ships it;
+[`protocol/VERSIONING.md`](../protocol/VERSIONING.md) says why each change is not breaking (rows E1 to E12 of the
+design). It was built by the specification package (4A), the engine, coding loop and SQLite store (4B), the
+runtime (4C), the model, MCP and tools adapters (4D), the Go binding and the port example (4E) and the Python and
+TypeScript bindings (4F), followed by a round of review fixes. Every item has tests that fail without it, and all
+four conformance runners pass every scenario over pipes and over HTTP where it applies (136 passed and 38 not
+applicable each, plus the 3 `raw` scenarios;
+[`conformance/MATRIX.md`](../conformance/MATRIX.md)). After it no entry of
+[`missing-primitives.md`](missing-primitives.md) is open; what is left is in section 3. Platforms: Windows: built
+and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy
+only.
+
+| Item | What was closed | Where |
+|---|---|---|
+| 1 | A controller that negotiates `run_info` receives the run's tools in configuration order, the chat features of each model role, the verification requirement, the grants and its options in every decide request, bounded by `controllers.run_info_bytes` and never stored or journaled; in Rust a `RunControllerFactory` builds a controller from them, and `reins_coding::register_run_aware` registers the coding controllers that way. | [1](missing-primitives.md#1-controllers-cannot-learn-the-runs-tool-specifications-resolved-in-step-8) |
+| 2 | `run_info.verify`, read through `ControllerSetup::verify_require` and the bindings' helpers. | [2](missing-primitives.md#2-controllers-cannot-see-the-runs-verification-requirement-resolved-in-step-8) |
+| 3 | `AgentConfig::controller_factory` and `controller_options`, `Agent::start_with` with `StartOptions` and `Agent::start_config`. | [3](missing-primitives.md#3-the-agent-layer-has-no-per-run-controller-options-resolved-in-step-8) |
+| G2 | The host operation `provide` adds, replaces and withdraws served items on a live pipe connection, all or nothing, within `host.max_*`; over HTTP a remote worker announces again. | [G2](missing-primitives.md#g2-what-a-host-serves-is-fixed-by-its-hello-resolved-in-step-8) |
+| G3 | A served controller declares the capabilities it handles; its runs are governed by the base set plus that declaration within the runtime's list (section 3.2). | [G3](missing-primitives.md#g3-capabilities-are-negotiated-per-connection-not-per-served-controller-resolved-in-step-8) |
+| P1 | Workers and hosts read artifacts by reference and create them during a call (`artifact`, `put_artifact`, the lease steps `artifact_read` and `artifact_put`), bounded by `artifacts.*`; the port's parity worker reads its baseline by reference. | [P1](missing-primitives.md#p1-workers-cannot-read-or-create-artifacts-resolved-in-step-8) |
+| P8 | Hosts and workers serve context builders (`context:<name>`, items bounded by `context.items`) and observers (`observer:<name>`, batched and bounded by `observers.*`). By design, verifiers stay reserved (section 15) and the store stays a setting of the runtime process. | [P8](missing-primitives.md#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker-resolved-in-step-8) |
+| S1 | Structured model calls (`ChatRequest.structured`, `ChatOutput.structured`), image and document blocks bounded by `media.*`, chat features declared by providers and checked before the call, `ctx.structured` in the four script controllers, and the tool convention of the ask helpers specified (section 7.7). | [S1](missing-primitives.md#s1-no-structured-model-call-resolved-in-step-8) |
+| S4 | `ToolCall::artifacts` for in-process tools, with crash coverage of every new write; `reins-mcp` passes large results through the call's handle. | [S4](missing-primitives.md#s4-in-process-tools-have-no-artifact-api-in-reins-core-resolved-in-step-8) |
+| S5 | `reins-mcp` wraps an MCP tool's output schema (`$defs.mcp_output`) so that `ToolSpec.output_schema` describes it. | [S5](missing-primitives.md#s5-toolspecoutput_schema-cannot-describe-an-mcp-tools-structured-output-resolved-in-step-8) |
+| P7 (trial helpers) | The trial helpers of Go (`Trial.Close`), Python and TypeScript discard their forks when `run_info` lists `workspace.discard`. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
+| GO-HELPERS | The Go script controller gained `ScriptContext.Structured`, `Ask` and `Trial`, writing the same requests as Python and TypeScript; the journal fixtures `echo-structured` and `echo-trial-ask` pin them. | [`bindings/go/README.md`](../bindings/go/README.md) |
+| Phase 2 leftovers | `retry_after_ms` helpers in the bindings (`reins.RetryAfter`, `retry_after`, `retryAfterMs`); `RevisionSource` stays a Rust API, by design. | [missing-primitives.md, "Left open by phase 2"](missing-primitives.md#left-open-by-phase-2-settled-in-phase-4) |
+| Phase 3 leftovers | On Linux the resident launcher is a child subreaper and ends every descendant of a command, also one that called `setsid`; the empty run directory of a sandboxed worker is removed; Windows limits and the Windows and macOS test runs are owner steps (section 3). | [missing-primitives.md, "Left open by phase 3"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4) |
+| WIN-BINDINGS | The bindings stop runtimes and workers in ways that work on Windows without a foreign call (Go: `--stdio` and closing its input; Python and TypeScript: SIGBREAK). Run on Linux with the platform injected, not on Windows. | [missing-primitives.md, phase 4](missing-primitives.md#platforms-and-adapters-in-phase-4-not-entries-of-this-file) |
+| LIVE-TESTS | Synthetic wire recordings of the Anthropic and OpenAI APIs (eight cases each, model name `recorded-model`) replayed offline, a recorded repair of `reins-coding`, and a recorder mode for the owner (`REINS_LIVE_RECORD_DIR`). No test calls a model provider. | [`docs/release-tests.md`](release-tests.md), [`docs/releasing.md`](releasing.md) |

@@ -19,10 +19,10 @@ package, and counts apart.
 
 | Runner | Package | Version | Language | `pipes` | `attach` | `http` | passed | failed | xfail | unsupported | stale | not run | n/a | runtime only (`raw`) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 52/66 (14 not run) | 9/9 | 54/61 (7 not run) | 115 | 0 | 0 | 0 | 0 | 21 | 38 | 3/3 |
-| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 52/66 (14 not run) | 9/9 | 54/61 (7 not run) | 115 | 0 | 0 | 0 | 0 | 21 | 38 | 3/3 |
-| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 52/66 (14 not run) | 9/9 | 54/61 (7 not run) | 115 | 0 | 0 | 0 | 0 | 21 | 38 | 3/3 |
-| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 52/66 (14 not run) | 9/9 | 54/61 (7 not run) | 115 | 0 | 0 | 0 | 0 | 21 | 38 | 3/3 |
+| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
+| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
+| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
+| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
 
 The counts are of the 87 scenarios the runner plays through its package (transports `runtime` and `fake`), each over its own transport and over HTTP: a transport column is passed of the scenarios that apply over it, `n/a` counts the pairs a scenario declares not applicable. The last column is of the 3 scenarios of transport `raw`, which the runner writes to the runtime itself (over HTTP they are not applicable).
 
@@ -107,35 +107,35 @@ Transports of the packages:
 | [`controller-decide-no-deadline`](scenarios/controller-decide-no-deadline.json) | Without the capability deadline, no decide request carries deadline_ms | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`host-controller-capabilities`](scenarios/host-controller-capabilities.json) | A host controller's capabilities: checkpoint, the verification gate, and what was not negotiated | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`host-controller-tool-roundtrip`](scenarios/host-controller-tool-roundtrip.json) | A controller, a model, a tool and a policy served by the host on its own connection | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
-| [`host-extensions-context-builder`](scenarios/host-extensions-context-builder.json) | A context builder served by the host assembles the input of a model call | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-controller-capabilities`](scenarios/host-extensions-controller-capabilities.json) | A host controller that declares signal is signalled; the other controller of the connection is not | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-image-content`](scenarios/host-extensions-image-content.json) | An image block with an artifact source reaches a model that declares image as base64 | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-observer`](scenarios/host-extensions-observer.json) | An observer served by the host receives the run's committed events without payloads | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-provide-not-negotiated`](scenarios/host-extensions-provide-not-negotiated.json) | Without the host capability provide, provide fails and what hello provided stays | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-provide`](scenarios/host-extensions-provide.json) | provide adds and withdraws what the host serves; runs see the change when they become active | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-put-artifact`](scenarios/host-extensions-put-artifact.json) | A host-served tool creates an artifact during its call; the host reads it back | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-run-info-not-negotiated`](scenarios/host-extensions-run-info-not-negotiated.json) | Without run_info a decide request carries neither run_info nor the controller's options | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-run-info`](scenarios/host-extensions-run-info.json) | A host controller that negotiated run_info sees the run's tools, roles, verify, grants and options | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
-| [`host-extensions-structured-model`](scenarios/host-extensions-structured-model.json) | A structured request reaches a model that declares the feature and is refused for one that does not | `runtime` | not run · n/a | not run · n/a | not run · n/a | not run · n/a |
+| [`host-extensions-context-builder`](scenarios/host-extensions-context-builder.json) | A context builder served by the host assembles the input of a model call | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-controller-capabilities`](scenarios/host-extensions-controller-capabilities.json) | A host controller that declares signal is signalled; the other controller of the connection is not | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-image-content`](scenarios/host-extensions-image-content.json) | An image block with an artifact source reaches a model that declares image as base64 | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-observer`](scenarios/host-extensions-observer.json) | An observer served by the host receives the run's committed events without payloads | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-provide-not-negotiated`](scenarios/host-extensions-provide-not-negotiated.json) | Without the host capability provide, provide fails and what hello provided stays | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-provide`](scenarios/host-extensions-provide.json) | provide adds and withdraws what the host serves; runs see the change when they become active | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-put-artifact`](scenarios/host-extensions-put-artifact.json) | A host-served tool creates an artifact during its call; the host reads it back | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-run-info-not-negotiated`](scenarios/host-extensions-run-info-not-negotiated.json) | Without run_info a decide request carries neither run_info nor the controller's options | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-run-info`](scenarios/host-extensions-run-info.json) | A host controller that negotiated run_info sees the run's tools, roles, verify, grants and options | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
+| [`host-extensions-structured-model`](scenarios/host-extensions-structured-model.json) | A structured request reaches a model that declares the feature and is refused for one that does not | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`host-handler-errors`](scenarios/host-handler-errors.json) | Errors from host-served tools, models and controllers | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 
 ### workers
 
 | Scenario | What it checks | Transport | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|---|
-| [`workers-artifacts`](scenarios/workers-artifacts.json) | Two tools of one worker of each worker SDK create and read artifacts during their calls | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`workers-context-builder`](scenarios/workers-context-builder.json) | A context builder served by a worker of each worker SDK assembles a model call's input | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`workers-controller-capabilities`](scenarios/workers-controller-capabilities.json) | Two controllers of one worker are governed by the capabilities each declares | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
+| [`workers-artifacts`](scenarios/workers-artifacts.json) | Two tools of one worker of each worker SDK create and read artifacts during their calls | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`workers-context-builder`](scenarios/workers-context-builder.json) | A context builder served by a worker of each worker SDK assembles a model call's input | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`workers-controller-capabilities`](scenarios/workers-controller-capabilities.json) | Two controllers of one worker are governed by the capabilities each declares | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`workers-controller-worker`](scenarios/workers-controller-worker.json) | A TypeScript controller worker drives a run whose tools are a Python tool worker and the built-in tools | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`workers-go-workers`](scenarios/workers-go-workers.json) | A Go controller worker drives a run whose tools are a Go tool worker, a TypeScript tool worker and a built-in tool | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
-| [`workers-image-content`](scenarios/workers-image-content.json) | Over HTTP a remote worker's tool puts an image that reaches its model as base64 | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
+| [`workers-image-content`](scenarios/workers-image-content.json) | Over HTTP a remote worker's tool puts an image that reaches its model as base64 | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`workers-remote-durable-lease`](scenarios/workers-remote-durable-lease.json) | A durable lease of a call that is not idempotent survives a restart of the runtime, and its reply is applied | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`workers-remote-go`](scenarios/workers-remote-go.json) | A remote tool worker written in Go leases the tool calls of a host controller's run over HTTP | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`workers-remote-tools`](scenarios/workers-remote-tools.json) | Remote tool workers of two other languages lease the tool calls of a host controller's run over HTTP | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
-| [`workers-run-info`](scenarios/workers-run-info.json) | A worker controller of each worker SDK sees the run information of its run | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`workers-structured-model`](scenarios/workers-structured-model.json) | A remote worker's model that declares structured answers a structured request over HTTP | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
+| [`workers-run-info`](scenarios/workers-run-info.json) | A worker controller of each worker SDK sees the run information of its run | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`workers-structured-model`](scenarios/workers-structured-model.json) | A remote worker's model that declares structured answers a structured request over HTTP | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 | [`workers-tool-workers`](scenarios/workers-tool-workers.json) | Tool workers of two other languages, started from config.workers, serve a host controller's run | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
-| [`workers-update`](scenarios/workers-update.json) | A remote worker announces again to add and withdraw a tool; runs see the announcement in effect | `runtime` | n/a · not run | n/a · not run | n/a · not run | n/a · not run |
+| [`workers-update`](scenarios/workers-update.json) | A remote worker announces again to add and withdraw a tool; runs see the announcement in effect | `runtime` | n/a · pass | n/a · pass | n/a · pass | n/a · pass |
 
 ### children
 
@@ -202,22 +202,22 @@ Protocol capabilities of version 1 (section 3.3), by the scenarios that declare 
 
 | Capability | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `model` | 13 | 13/20 (7 not run) | 13/20 (7 not run) | 13/20 (7 not run) | 13/20 (7 not run) |
-| `tool` | 53 | 73/83 (10 not run) | 73/83 (10 not run) | 73/83 (10 not run) | 73/83 (10 not run) |
-| `finish` | 67 | 86/107 (21 not run) | 86/107 (21 not run) | 86/107 (21 not run) | 86/107 (21 not run) |
+| `model` | 13 | 20/20 | 20/20 | 20/20 | 20/20 |
+| `tool` | 53 | 83/83 | 83/83 | 83/83 | 83/83 |
+| `finish` | 67 | 107/107 | 107/107 | 107/107 | 107/107 |
 | `fail` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
-| `input` | 17 | 27/31 (4 not run) | 27/31 (4 not run) | 27/31 (4 not run) | 27/31 (4 not run) |
+| `input` | 17 | 31/31 | 31/31 | 31/31 | 31/31 |
 | `checkpoint` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
-| `signal` | 4 | 4/7 (3 not run) | 4/7 (3 not run) | 4/7 (3 not run) | 4/7 (3 not run) |
+| `signal` | 4 | 7/7 | 7/7 | 7/7 | 7/7 |
 | `emit` | 4 | 6/6 | 6/6 | 6/6 | 6/6 |
 | `children` | 9 | 18/18 | 18/18 | 18/18 | 18/18 |
 | `verify` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
 | `workspaces` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `budget` | 1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `deadline` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
-| `run_info` | 3 | 0/4 (4 not run) | 0/4 (4 not run) | 0/4 (4 not run) | 0/4 (4 not run) |
-| `provide` | 12 | 0/14 (14 not run) | 0/14 (14 not run) | 0/14 (14 not run) | 0/14 (14 not run) |
-| `artifacts` | 4 | 0/5 (5 not run) | 0/5 (5 not run) | 0/5 (5 not run) | 0/5 (5 not run) |
+| `run_info` | 3 | 4/4 | 4/4 | 4/4 | 4/4 |
+| `provide` | 12 | 14/14 | 14/14 | 14/14 | 14/14 |
+| `artifacts` | 4 | 5/5 | 5/5 | 5/5 | 5/5 |
 
 Each coverage table counts a scenario once per transport it applies over (its own and HTTP).
 
@@ -227,19 +227,19 @@ Host operations (section 8) the binding sends in each scenario's steps, through 
 
 | Operation | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `hello` | 87 | 115/136 (21 not run) | 115/136 (21 not run) | 115/136 (21 not run) | 115/136 (21 not run) |
-| `start` | 78 | 106/127 (21 not run) | 106/127 (21 not run) | 106/127 (21 not run) | 106/127 (21 not run) |
-| `events` | 67 | 98/108 (10 not run) | 98/108 (10 not run) | 98/108 (10 not run) | 98/108 (10 not run) |
+| `hello` | 87 | 136/136 | 136/136 | 136/136 | 136/136 |
+| `start` | 78 | 127/127 | 127/127 | 127/127 | 127/127 |
+| `events` | 67 | 108/108 | 108/108 | 108/108 | 108/108 |
 | `subscribe` | 5 | 6/6 | 6/6 | 6/6 | 6/6 |
 | `unsubscribe` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
-| `signal` | 5 | 6/9 (3 not run) | 6/9 (3 not run) | 6/9 (3 not run) | 6/9 (3 not run) |
-| `resolve` | 26 | 42/46 (4 not run) | 42/46 (4 not run) | 42/46 (4 not run) | 42/46 (4 not run) |
+| `signal` | 5 | 9/9 | 9/9 | 9/9 | 9/9 |
+| `resolve` | 26 | 46/46 | 46/46 | 46/46 | 46/46 |
 | `cancel` | 11 | 18/18 | 18/18 | 18/18 | 18/18 |
 | `resume` | 7 | 11/11 | 11/11 | 11/11 | 11/11 |
-| `result` | 77 | 105/126 (21 not run) | 105/126 (21 not run) | 105/126 (21 not run) | 105/126 (21 not run) |
-| `artifact` | 7 | 5/10 (5 not run) | 5/10 (5 not run) | 5/10 (5 not run) | 5/10 (5 not run) |
-| `provide` | 3 | 0/3 (3 not run) | 0/3 (3 not run) | 0/3 (3 not run) | 0/3 (3 not run) |
-| `put_artifact` | 3 | 0/3 (3 not run) | 0/3 (3 not run) | 0/3 (3 not run) | 0/3 (3 not run) |
+| `result` | 77 | 126/126 | 126/126 | 126/126 | 126/126 |
+| `artifact` | 7 | 10/10 | 10/10 | 10/10 | 10/10 |
+| `provide` | 3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| `put_artifact` | 3 | 3/3 | 3/3 | 3/3 | 3/3 |
 
 ## Served extensions
 
@@ -247,12 +247,12 @@ What the host serves on its own connection (section 8.12), through the binding's
 
 | Served by the host | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `controllers` | 73 | 100/117 (17 not run) | 100/117 (17 not run) | 100/117 (17 not run) | 100/117 (17 not run) |
-| `tools` | 35 | 44/53 (9 not run) | 44/53 (9 not run) | 44/53 (9 not run) | 44/53 (9 not run) |
-| `models` | 15 | 13/22 (9 not run) | 13/22 (9 not run) | 13/22 (9 not run) | 13/22 (9 not run) |
+| `controllers` | 73 | 117/117 | 117/117 | 117/117 | 117/117 |
+| `tools` | 35 | 53/53 | 53/53 | 53/53 | 53/53 |
+| `models` | 15 | 22/22 | 22/22 | 22/22 | 22/22 |
 | `policies` | 8 | 8/8 | 8/8 | 8/8 | 8/8 |
-| `context_builders` | 1 | 0/1 (1 not run) | 0/1 (1 not run) | 0/1 (1 not run) | 0/1 (1 not run) |
-| `observers` | 1 | 0/1 (1 not run) | 0/1 (1 not run) | 0/1 (1 not run) | 0/1 (1 not run) |
+| `context_builders` | 1 | 1/1 | 1/1 | 1/1 | 1/1 |
+| `observers` | 1 | 1/1 | 1/1 | 1/1 | 1/1 |
 
 ## Worker packages
 
@@ -260,9 +260,9 @@ Worker SDKs that scenarios run as worker processes of the runtime (`config.worke
 
 | Worker SDK | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `python`: `reins.worker` of bindings/python | 7 | 5/13 (8 not run) | 5/13 (8 not run) | 5/13 (8 not run) | 5/13 (8 not run) |
-| `typescript`: `reins/worker` of bindings/typescript | 8 | 6/14 (8 not run) | 6/14 (8 not run) | 6/14 (8 not run) | 6/14 (8 not run) |
-| `go`: the package `worker` of bindings/go | 6 | 2/10 (8 not run) | 2/10 (8 not run) | 2/10 (8 not run) | 2/10 (8 not run) |
+| `python`: `reins.worker` of bindings/python | 7 | 13/13 | 13/13 | 13/13 | 13/13 |
+| `typescript`: `reins/worker` of bindings/typescript | 8 | 14/14 | 14/14 | 14/14 | 14/14 |
+| `go`: the package `worker` of bindings/go | 6 | 10/10 | 10/10 | 10/10 | 10/10 |
 
 ## Known defects
 

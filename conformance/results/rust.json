@@ -951,45 +951,39 @@
       "transport": "raw"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "d0be737c6080343499185635503f4d9edd4f58c8c92cc2b3855327ab2126cc4a",
       "name": "workers-artifacts",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "d0be737c6080343499185635503f4d9edd4f58c8c92cc2b3855327ab2126cc4a",
       "name": "workers-artifacts",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "116ce31240f9fd470c659da76f9a3545a1febdba8554dcb53399779a656f7e3f",
       "name": "workers-context-builder",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "116ce31240f9fd470c659da76f9a3545a1febdba8554dcb53399779a656f7e3f",
       "name": "workers-context-builder",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "861975cff72dfcf2b016f39cc4a65b9545b4677861111c9f102acc4fbeb9e8e8",
       "name": "workers-controller-capabilities",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "861975cff72dfcf2b016f39cc4a65b9545b4677861111c9f102acc4fbeb9e8e8",
       "name": "workers-controller-capabilities",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     },
     {
@@ -1070,17 +1064,15 @@
       "transport": "pipes"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "541a7a5814a043965bff496ea8994de06c31e8e2e87817d2e4d1f7c5b950157c",
       "name": "workers-run-info",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "http"
     },
     {
-      "detail": "the scenario's workers run programs that do not exist: {repo}/bindings/python/tests/workers/extensions_worker.py, {repo}/bindings/typescript/test/workers/extensions-worker.ts, {gobin}/extensions",
       "digest": "541a7a5814a043965bff496ea8994de06c31e8e2e87817d2e4d1f7c5b950157c",
       "name": "workers-run-info",
-      "outcome": "failed",
+      "outcome": "passed",
       "transport": "pipes"
     },
     {

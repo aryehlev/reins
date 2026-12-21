@@ -293,6 +293,12 @@ def serve(
     handler is cancelled at the query's ``deadline_ms`` or when the runtime cancels it, and an error or no
     answer in time counts as deny. A run names such a policy with :func:`reins.worker_policy`.
 
+    ``context_builders`` and ``observers`` (revision 1.4) are served as ``context:<name>`` and
+    ``observer:<name>`` once the runtime negotiates the worker capability ``provide``, which the worker lists
+    with them (and with its controllers' declared capabilities and its models' chat features) only when the
+    runtime offers it. A served tool or controller reads and creates artifacts through ``call.artifacts`` once
+    the runtime negotiates the worker capability ``artifacts`` (section 7.10).
+
     ``capabilities`` are those the worker answers in ``hello``; by default every capability of version 1,
     narrowed by the served controllers that declare theirs (a script does). With ``protect_stdout`` the
     protocol gets a private copy of standard output, and file descriptor 1 (``print``, subprocesses) goes to

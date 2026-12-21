@@ -633,3 +633,123 @@ func TestPolicyQueriesEndAtTheirDeadlineAndOnCancel(t *testing.T) {
 		t.Fatalf("the line after a cancelled query: %v", reply)
 	}
 }
+
+// TestProvideAndArtifactsAreListedOnlyWhenOffered: the worker capabilities provide and artifacts
+// are listed in the hello answer only when the runtime's hello offered them (revision 1.4); the
+// context builders and observers are listed and served only with provide, and a tool creates
+// artifacts only with artifacts (sections 7.9 and 7.10).
+func TestProvideAndArtifactsAreListedOnlyWhenOffered(t *testing.T) {
+	builder := reins.ContextBuilderFunc(func(ctx context.Context, request reins.ContextRequest) (reins.ContextValue, error) {
+		return reins.ContextValue{Args: map[string]any{"built": request.Builder}, Items: []reins.ContextItem{}}, nil
+	})
+	observed := make(chan int, 4)
+	observer := reins.ObserverFunc(func(ctx context.Context, batch reins.ObserverBatch) error {
+		observed <- len(batch.Events)
+		return nil
+	})
+	report := reins.NewTool(reins.ToolSpec{Name: "report", Description: "Report."}, func(ctx context.Context, call reins.ToolCall, _ func(any)) (reins.ToolResult, error) {
+		ref, err := reins.ArtifactsFrom(ctx).Put(ctx, reins.ArtifactText, "", []byte("notes"))
+		var failure *reins.Error
+		if errors.As(err, &failure) {
+			return reins.ToolResult{Value: map[string]any{"code": string(failure.Code), "capability": failure.DataString("capability")}}, nil
+		}
+		if err != nil {
+			return reins.ToolResult{}, err
+		}
+		return reins.ToolResult{Value: map[string]any{"ref": ref.Ref}}, nil
+	})
+	opts := func() worker.Options {
+		return worker.Options{
+			Tools:           []reins.Tool{report},
+			ContextBuilders: map[string]reins.ContextBuilder{"notes": builder},
+			Observers:       map[string]reins.Observer{"audit": observer},
+		}
+	}
+	contextInvoke := func(id string) map[string]any {
+		return map[string]any{"v": 1, "op": "invoke", "id": id, "capability": "context:notes", "run": "run_1", "effect": "run_1/3",
+			"args": map[string]any{"role": "coder", "args": map[string]any{"messages": []any{}}, "max_tokens": 1000}, "deadline_ms": 10000}
+	}
+	observerInvoke := func(id string) map[string]any {
+		return map[string]any{"v": 1, "op": "invoke", "id": id, "capability": "observer:audit", "run": "run_1",
+			"args":        map[string]any{"events": []any{map[string]any{"type": "custom", "run": "run_1", "seq": 4, "name": "noted", "data": map[string]any{}}}},
+			"deadline_ms": 10000}
+	}
+	toolInvoke := func(id string) map[string]any {
+		return map[string]any{"v": 1, "op": "invoke", "id": id, "capability": "tool:report", "run": "run_1", "effect": "run_1/4",
+			"args": map[string]any{}, "deadline_ms": 10000}
+	}
+	t.Run("not offered", func(t *testing.T) {
+		w := serve(t, context.Background(), opts())
+		w.send(hello("h", 1, 1))
+		result := object(t, w.next()["result"], "the hello result")
+		capabilities, _ := result["capabilities"].([]any)
+		provides := object(t, result["provides"], "provides")
+		if slices.Contains(strings_(capabilities), reins.CapProvide) || slices.Contains(strings_(capabilities), reins.CapArtifacts) ||
+			provides["context_builders"] != nil || provides["observers"] != nil || provides["tools"] == nil {
+			t.Fatalf("a hello that offered neither: capabilities %v, provides %v", capabilities, provides)
+		}
+		w.send(contextInvoke("run_1/c1"))
+		if failure := errorOf(t, w.next()); failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("a context request to a worker that did not list provide: %v", failure)
+		}
+		w.send(observerInvoke("obs_1"))
+		if failure := errorOf(t, w.next()); failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("an observer batch to a worker that did not list provide: %v", failure)
+		}
+		w.send(toolInvoke("run_1/call_1"))
+		reply := w.next()
+		value := object(t, reply["value"], "the value of report")
+		if value["code"] != string(reins.CodeUnsupportedCapability) || value["capability"] != reins.CapArtifacts {
+			t.Fatalf("a put without the worker capability artifacts: %v", reply)
+		}
+	})
+	t.Run("offered", func(t *testing.T) {
+		w := serve(t, context.Background(), opts())
+		message := hello("h", 1, 1)
+		message["capabilities"] = []any{"tool", "provide", "artifacts"}
+		w.send(message)
+		result := object(t, w.next()["result"], "the hello result")
+		capabilities, _ := result["capabilities"].([]any)
+		provides := object(t, result["provides"], "provides")
+		builders, _ := provides["context_builders"].([]any)
+		observers, _ := provides["observers"].([]any)
+		if !slices.Contains(strings_(capabilities), reins.CapProvide) || !slices.Contains(strings_(capabilities), reins.CapArtifacts) ||
+			len(builders) != 1 || object(t, builders[0], "builder")["name"] != "notes" ||
+			len(observers) != 1 || object(t, observers[0], "observer")["name"] != "audit" {
+			t.Fatalf("a hello that offered both: capabilities %v, provides %v", capabilities, provides)
+		}
+		w.send(contextInvoke("run_1/c1"))
+		reply := w.next()
+		if reply["id"] != "run_1/c1" || object(t, object(t, reply["value"], "the context")["args"], "args")["built"] != "notes" {
+			t.Fatalf("the context request: %v", reply)
+		}
+		w.send(observerInvoke("obs_1"))
+		if reply := w.next(); reply["id"] != "obs_1" || reply["value"] == nil {
+			t.Fatalf("the observer batch: %v", reply)
+		}
+		if got := <-observed; got != 1 {
+			t.Fatalf("the observer saw %d events", got)
+		}
+		w.send(toolInvoke("run_1/call_1"))
+		put := w.next()
+		params := object(t, put["params"], "the params of put_artifact")
+		if put["op"] != "put_artifact" || params["invoke"] != "run_1/call_1" || params["kind"] != "text" || params["content"] != "notes" {
+			t.Fatalf("the put: %v", put)
+		}
+		w.send(map[string]any{"v": 1, "id": put["id"], "result": map[string]any{"ref": "text_0a1b2c3d4e5f6071", "kind": "text", "bytes": 5}})
+		reply = w.next()
+		if reply["id"] != "run_1/call_1" || object(t, reply["value"], "the value of report")["ref"] != "text_0a1b2c3d4e5f6071" {
+			t.Fatalf("the invoke of report: %v", reply)
+		}
+		// A later hello that offers neither withdraws them.
+		w.send(hello("h2", 1, 1))
+		result = object(t, w.next()["result"], "the second hello result")
+		if provides := object(t, result["provides"], "provides"); provides["context_builders"] != nil || provides["observers"] != nil {
+			t.Fatalf("a second hello without provide: %v", result)
+		}
+		w.send(contextInvoke("run_1/c2"))
+		if failure := errorOf(t, w.next()); failure["code"] != string(reins.CodeUnsupportedCapability) {
+			t.Fatalf("a context request after a hello without provide: %v", failure)
+		}
+	})
+}

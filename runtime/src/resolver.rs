@@ -56,7 +56,7 @@ use crate::allow::Allowlist;
 use crate::lease::{Announcement, LeasedChannel, Remote};
 use crate::log::Log;
 use crate::mcp::{McpRegistry, RunMcp};
-use crate::observe::RemoteObserver;
+use crate::observe::{self, RemoteObserver};
 use crate::ops::Origin;
 use crate::peer::Peer;
 use crate::remote::{
@@ -294,9 +294,7 @@ impl Opened {
     /// here).
     async fn finish(&self) {
         // The delivery tasks run on their own: each is waited for until the same instant.
-        for observer in self.observers() {
-            observer.finish().await;
-        }
+        observe::finish_all(&self.observers()).await;
         self.stop().await;
     }
 

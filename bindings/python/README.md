@@ -350,8 +350,24 @@ are not members of the query and stay out of `to_json()`: a policy served by a w
   `user_blocks(*blocks)` a user message of blocks and `tool_result_parts(id, *parts)` a tool result of text and
   images. `reins.ChatFeature` names the features a model role declares.
 
-These are the types and codecs; serving them against the runtime of this revision (offering `run_info`, `provide`
-and `artifacts` in `hello`, the worker artifact requests) is wired in the second session of phase 4.
+**Serving them.** `connect` without `capabilities=` offers `run_info` with the other capabilities, and the host
+capabilities `worker_policies`, `provide` and `artifacts`. When the runtime answers `provide` and something served
+needs it, the handshake ends with a `provide` of `client.provision()`, so a controller's declared `capabilities`
+govern its runs (section 3.3: the base capabilities and those it declared that the runtime's hello lists;
+`client.controller_capabilities(name)` says which) and a model's `features`, the context builders and the
+observers are known to the runtime. `deferred={"tools": ["note"]}` (any kind) serves an item but leaves it out of
+`hello` and the handshake's `provide` until `client.provide(client.provision_for({"tools": ["note"]}))` names it;
+`provision_for` is `not_found` (`data.kind`, `data.name`) for a name that is not served. `await client.serve(
+controllers=..., tools=..., ...)` adds handlers after the connection is made and provides them;
+`client.can_serve` says whether it can (on a pipe with `provide` negotiated, over HTTP as a remote worker). An
+`Agent` given a client whose connection does not serve its loop's controller or its tools serves them that way,
+and fails with a composition error when the client cannot. A host-served tool's `call.artifacts` puts with the host
+operation `put_artifact` and reads with `artifact`; a decide request's `call.artifacts` reads only (a put is
+`conflict`, `data.reason` `not_in_flight`). Over HTTP (`connect_http(worker=...)`) the client is the remote
+worker: what needs `provide` goes in the second announcement, `provide` announces again, and artifacts use the
+lease steps. A runtime that refuses the members only `provide` allows (`invalid_message` with `data.path` under
+`/provides/controllers/N/capabilities`, `/provides/models/N/features`, `/provides/context_builders` or
+`/provides/observers`) gets an announcement without them, logged; any other refusal is raised.
 
 What a handler raises is mapped as follows: a `reins.Error` whose code is registered or an application code
 (`x_...`) is sent as it is; another code becomes the handler's fallback code with the note; `CancelledError`
@@ -369,11 +385,20 @@ The binding also answers what a correct runtime never sends: requests of another
 `unsupported_capability`. A line that is not a JSON object, or has no usable `id`, is a connection fault. A cancel
 or a reply for an ID that is not in flight is ignored and logged.
 
-**Capabilities** are negotiated per connection. `connect` without `capabilities=` offers every capability of
-version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): a controller that declares
-`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`, with `children` since revision 1.4: no `signal`, `verify` or `budget`) removes what
-it does not handle. So a signal to a script's run fails with `unsupported_capability` instead of reaching a script
-that would drop it. `capabilities=` sets the offer exactly.
+**Capabilities** are negotiated per connection and, since revision 1.4, per controller (G3). A controller that
+declares `capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`, with `children` since revision 1.4: no
+`signal`, `verify` or `budget`) has its own set once the runtime knows it: on a pipe that negotiated the host
+capability `provide` the handshake's `provide` carries it, a worker lists it in its hello reply, and a remote
+worker in its second announcement (**Revision 1.4 extensions** and **Serving them** above).
+That controller's runs are then governed by the base capabilities plus those it declared that the runtime listed,
+which `client.controller_capabilities(name)` reports and which may be wider than the connection's. So on one
+connection a signal to a script's run fails with `unsupported_capability` while the run of a controller that
+declares `signal` accepts it (conformance scenarios `host-extensions-controller-capabilities` and
+`workers-controller-capabilities`). The connection's own set still governs controllers that declare nothing and
+every run on a runtime without `provide`, so `connect` without `capabilities=` still offers in `hello` every
+capability of version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): a controller that
+declares `capabilities` removes what it does not handle, and a script is safe on an older runtime too.
+`capabilities=` sets the connection's offer exactly.
 
 Host capabilities (`reins.HOST_CAPABILITIES`: `Capability.REMOTE_WORKERS` and `Capability.WORKER_POLICIES`,
 section 3.3) are negotiated in the host hello only and never govern a run, so they are never in
@@ -551,8 +576,13 @@ Two parts of the plan's sketch are not settings of a run, and the binding does n
 
 * `store` is a setting of the runtime process (`--store`, G1). The agent passes it to the runtime it starts;
   combined with an existing `client=` it is a `validation_failed` error.
-* What a host serves is fixed by its `hello` (G2). An agent given an existing `client=` checks that the client
-  already serves the configuration's controllers, tools, models and policies, and refuses otherwise.
+* What a host serves belongs to its connection, not to a run. Since revision 1.4 it can change after `hello`
+  (G2): `client.provide(reins.Provision(...), reins.Withdrawal(...))` adds, replaces and withdraws items, and
+  `await client.serve(controllers=..., tools=..., ...)` adds handlers and provides them (on a pipe that negotiated
+  `provide`; over HTTP the remote worker announces again; conformance scenarios `host-extensions-provide` and
+  `workers-update`). An agent given an existing `client=` that does not serve the configuration's controllers,
+  tools, models or policies serves them that way, and refuses the client only when `client.can_serve` is false: a
+  runtime without `provide` (`host-extensions-provide-not-negotiated`).
 
 ## Workers
 
@@ -588,6 +618,19 @@ with `provides.policies`, only when the runtime's hello offered it, and a later 
 policy query before then gets `unsupported_capability`. A policy query ends at its `deadline_ms`
 (`deadline_exceeded`) and on `cancel`; an error or no answer in time counts as `deny` in the runtime. A run names
 such a policy with `reins.worker_policy(worker, name)`, where `worker` is the key of the worker in `workers`.
+`context_builders=` and `observers=` (revision 1.4) serve the runtime's `context:<name>` and `observer:<name>` invokes
+with the handlers described [above](#serving-controllers-tools-models-and-policies). The hello reply lists the
+worker capability `provide`, with `provides.controllers[].capabilities`, `provides.models[].features`,
+`provides.context_builders` and `provides.observers`, only when the runtime's hello offered it and a served handler
+needs it (section 7.2); without it a controller is governed by the connection's capabilities and the context
+builders and observers are not served. An observer receives the redacted events of the runs whose `workers` name the
+worker, and its queue is flushed before the runtime stops the worker, so it sees `run.completed`. The reply lists
+`artifacts` when the runtime offered it and a tool or a controller is served: a tool's `call.artifacts` then
+creates artifacts with the worker request `put_artifact` and reads them with `artifact` (request IDs `w<n>`), and
+a controller's reads the artifacts its decide request names; before that both fail with `unsupported_capability`
+without sending anything. `serve_http` does the same with the lease steps `artifact_put` and `artifact_read`, and
+announces what needs `provide` in its second announcement, falling back as `connect_http` does.
+`tests/workers/served_worker.py` serves one of each.
 A line that is not a request is described on standard error and the worker goes on. Standard output carries
 protocol lines only: `serve` moves the protocol to a duplicate of file descriptor 1 and points 1 at standard error,
 so `print` and the output of subprocesses cannot corrupt the protocol (`protect_stdout=False` turns this off).
@@ -666,12 +709,13 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_script_children.py` | `spawn`, `join` and `mcp_call` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds (0, negative, 1, 3, 65 and the default), requests that cannot be read returned as the tool's error, the error of an input. |
 | `test_children_runtime.py` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcp_call` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
 | `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, spawns and joins, MCP tools that ask for input, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
-| `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`. |
+| `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`; an agent on a shared client that negotiated `provide` serving and providing the controller its connection lacks, and one on a client without `provide` refused, naming it. |
 | `test_worker.py` | A Python worker (`tests/workers/sample_worker.py`) started by the runtime: its script controller, tool and model complete a run. The same worker driven line by line: `hello`, malformed lines on standard error, `invalid_message`, `unsupported_op`, `unsupported_version`, concurrency, `cancel`, `deadline_exceeded`, streamed deltas, `unsupported_capability`, `not_found`, a `print` kept off the protocol; exit at end of input once a thread handler honours `call.cancelled`, and after the grace with a thread that does not stop. |
 | `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
 | `test_exit.py` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to Python with a served editor and the parity worker `tests/workers/parity_worker.py`; then `coding.repair` again with a provider served by the test (part E), and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
 | `test_adversarial.py` | Cancellation (task cancel, `wait_for`) of every call without leaked tasks; exceptions without a string form and decisions or results that would not validate, answered once; `close` with calls, handlers and subscriptions in flight; the runtime killed under a subscription, a streamed model and the synchronous client; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count and by bytes, against a fake and against the runtime); subscriptions closed by either side; unknown members and codes kept; every registry code (checked against the schema) raised by a handler; handlers that swallow cancellation or return what cannot be sent; the synchronous client in a running loop; a worker (`tests/workers/adversarial_worker.py`) given malformed lines, invalid UTF-8, lone surrogates, Unicode, 16 MiB replies, cancels and a handler that never returns. |
-| `test_worker_policies.py` | Policies of `reins.worker` over `os.pipe` file descriptors: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel`; against a fake lease endpoint, `serve_http_async` announcing twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query cancelled at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled` (nothing posted); `connect_http(policies=...)` as the remote worker; `worker_policy` in a run configuration checked against the configuration schema and read back; `connect` offering `worker_policies` by default, `has_capability` for host capabilities, never in `capabilities`. |
+| `test_extensions_runtime.py` | Revision 1.4 against the runtime, over a pipe and over HTTP (the client as the remote worker `py-host`): each controller governed by its own declared capabilities (`controller_capabilities`, a signal to a controller that does not declare `signal` is `unsupported_capability`) and the run information of one that declares `run_info`; `deferred` tools unknown until `provide` names them, `serve` adding a controller later, a withdrawn tool refused by `start`, an `Agent` on a shared client serving its loop; a context builder and an observer the host serves (the assembled request, `context.assembled`, redacted events up to `run.completed`); a host tool that puts and reads a PNG artifact, sent to a model that declares `image` as base64, `ctx.structured` and the tool-convention ask; a trial whose fork is discarded at its end when the run has `workspace.discard` and kept without it; `tests/workers/served_worker.py` (a controller that declares `run_info` and reads an artifact in its decide request, a tool that puts one, a model with `image`, a context builder and an observer) as a process worker and as a remote worker. |
+| `test_worker_policies.py` | Policies of `reins.worker` over `os.pipe` file descriptors: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel`; against a fake lease endpoint, `serve_http_async` announcing twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query cancelled at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled` (nothing posted); `connect_http(policies=...)` as the remote worker; `worker_policy` in a run configuration checked against the configuration schema and read back; `connect` offering `worker_policies` by default, `has_capability` for host capabilities, never in `capabilities`; a refused announcement of the members only `provide` allows sent again without them, and a refusal that points elsewhere raised. |
 | `test_worker_policies_runtime.py` | Policies served by workers under the runtime (revision 1.4, H1), with `tests/workers/policy_worker.py` as a process worker over pipes and as a remote worker over HTTP (`serve_http`, announced twice), and through the host's own remote worker (`connect_http(policies=...)`): allow, deny (the tool never runs) and defer (a person allows), each `policy.decided` with its reason; a query that never answers denies at the run's `deadlines.decide_ms` (`query.remaining()` within it, `query.cancelled` set); a run cancelled while its query waits cancels the query before its deadline and runs no tool; a pipe host that does not offer `worker_policies` gets `unsupported_capability`, a policy the worker does not serve `validation_failed` at `/config/policy/name`. |
 | `test_http.py` | The HTTP client against the runtime (`tests/http_runtime.py` starts it with `--http 127.0.0.1:0` and principals whose tokens the test generates): served controller, tool and model with a run ID of `..`, event streams that end, `unsubscribe` of ended streams, long polls, error codes (`token_invalid`, `not_permitted`, `not_found`, a host controller or policy refused), no token in any error or diagnostic, endpoint and token checks, cancellation reaching a leased handler through its renewal, abandoned waits, a subscription that resumes across a runtime killed and restarted on the same SQLite file (the worker announced again), a slow reader that loses no durable event, a remote worker served with `serve_http_async` and one in a process (`text_tool_worker.py` with `$REINS_URL`), `$REINS_TOKEN` taken out of the environment; against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, protocol errors in chunked bodies, `Retry-After`, path encoding and prefixes, `close` and cancellation closing requests in flight; `policies=` needing `worker=`, and served as the remote worker's against the runtime. |
 | `test_http_faults.py` | The HTTP client and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, `Retry-After` and `retry:` values that are huge or malformed (a `Retry-After` longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `repr` and `vars`; every call cancelled with no task or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; a lease kept through transport failures of its renewal, delta and reply, each sent again after a growing pause, with `durable_leases` in the announcement; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order, the dropping is logged once and the reply arrives; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
@@ -682,11 +726,11 @@ Every line the binding sends in the tests is validated against the protocol's sc
 
 What the protocol and the runtime lack for this binding is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts) and P8 (no
-served context builders, verifiers or observers) apply to Python as they do to Go, and so do entries 1 and 2 of
-step 4 (a decide request carries neither the run's tool specifications nor its `verify.require`: `coding.repair`
-writes its checks and the gate from one list and checks that the tools it uses are tools of the run, and a script
-names its tools itself); S1 (no structured model call), S2 (an output cannot hold the diff) and S3 (a worker's
+setting) applies to Python as it does to Go. G2 (what a host serves is fixed by its `hello`), G3 (capabilities per
+connection), P1 (workers cannot read or create artifacts), P8 (no served context builders, verifiers or observers)
+and entries 1 and 2 of step 4 (a decide request carries neither the run's tool specifications nor its
+`verify.require`) applied until phase 4 of step 8 (below; served verifiers are still not part of the protocol);
+S1 (no structured model call), S2 (an output cannot hold the diff) and S3 (a worker's
 environment is cleared) are the conventions above. G7 does not apply: Python detects a script that awaits something other than its context. G5 (the
 specification's example `args_hash`) was resolved in step 6: `test_json.py` checks the digest of every hashed
 fixture. G4 (a decide request carries no deadline), G8 (the journal format is specified only by
@@ -696,7 +740,7 @@ revision 1.4: the capability `deadline` ([above](#serving-controllers-tools-mode
 Step 8 also closed P3 (`reins.vdiff`: the binding applies a verified diff itself) and the worker side of H1 (policies
 served by workers and remote workers, `worker_policy`; [Workers](#workers)), and phase 3 gave scripts child runs
 (`spawn`, `join`) and MCP tools that ask for input (`mcp_call`; [Script controllers](#script-controllers)). Phase 4
-(revision 1.4) gives the binding the types of P1 (artifacts created and read during a call), P8 (served context
-builders and observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`) and entries 1
-and 2 of step 4 (`run_info`), the trial discard of P7 and `retry_after` (P6); serving them end to end against the
-runtime is the second session of phase 4.
+(revision 1.4) closes P1 (artifacts created and read during a call, by host tools, workers and remote workers), P8
+(served context builders and observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`,
+`deferred`, `serve`), G3 (`controller_capabilities`) and entries 1 and 2 of step 4 (`run_info`) for this binding,
+with the trial discard of P7 and `retry_after` (P6); `test_extensions_runtime.py` runs each against the runtime.

@@ -605,3 +605,62 @@ func jsonHas(t *testing.T, data []byte, name string) bool {
 	_, ok := object[name]
 	return ok
 }
+
+// TestAFailedUpdateServesNothingNew: the tool an Update adds serves while the provide is in
+// flight, and stops serving when the runtime refuses the provide; a withdrawal the runtime
+// refused leaves the item served (section 8.15).
+func TestAFailedUpdateServesNothingNew(t *testing.T) {
+	words := func(name string) reins.Tool {
+		return reins.NewTool(reins.ToolSpec{Name: name, Description: "Count."}, func(ctx context.Context, call reins.ToolCall, _ func(any)) (reins.ToolResult, error) {
+			return reins.ToolResult{Value: map[string]any{"tool": name}}, nil
+		})
+	}
+	client, fake := attachWireListing(t, reins.Options{Tools: []reins.Tool{words("kept")}}, reins.CapProvide)
+	if !client.HasCapability(reins.CapProvide) {
+		t.Fatalf("the connection did not negotiate provide: %v", client.Capabilities())
+	}
+	invoke := func(id, tool string) map[string]any {
+		t.Helper()
+		from := len(fake.all())
+		fake.send(map[string]any{"v": 1, "op": "invoke", "id": id, "capability": "tool:" + tool, "run": "run_1",
+			"effect": "run_1/3", "args": map[string]any{}, "deadline_ms": 10000})
+		reply, _ := fake.await(from, 10*time.Second, replyTo(id))
+		return reply
+	}
+	refuse := func(update func() error) error {
+		t.Helper()
+		from := len(fake.all())
+		done := make(chan error, 1)
+		go func() { done <- update() }()
+		provide, _ := fake.await(from, 10*time.Second, op("provide"))
+		fake.send(map[string]any{"v": 1, "id": provide["id"], "error": map[string]any{"code": "conflict", "message": "refused", "data": map[string]any{"reason": "in_use"}}})
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(10 * time.Second):
+			t.Fatal("Update did not return")
+			return nil
+		}
+	}
+	ctx := context.Background()
+	err := refuse(func() error {
+		_, err := client.Update(ctx, reins.Handlers{Tools: []reins.Tool{words("added")}}, reins.Withdrawal{})
+		return err
+	})
+	if !reins.IsCode(err, reins.CodeConflict) {
+		t.Fatalf("a refused provide: %v", err)
+	}
+	if failure, _ := invoke("call_1", "added")["error"].(map[string]any); failure["code"] != string(reins.CodeUnsupportedCapability) {
+		t.Fatal("the tool of a refused update serves")
+	}
+	err = refuse(func() error {
+		_, err := client.Update(ctx, reins.Handlers{}, reins.Withdrawal{Tools: []string{"kept"}})
+		return err
+	})
+	if !reins.IsCode(err, reins.CodeConflict) {
+		t.Fatalf("a refused withdrawal: %v", err)
+	}
+	if value, _ := invoke("call_2", "kept")["value"].(map[string]any); value["tool"] != "kept" {
+		t.Fatal("the tool of a refused withdrawal stopped serving")
+	}
+}

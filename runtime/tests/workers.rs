@@ -1292,6 +1292,91 @@ async fn worker_artifact_requests_need_the_capability_and_a_call_that_allows_the
     host.assert_clean();
 }
 
+/// A worker that writes `artifact` requests without reading the replies stops being read once
+/// the replies of 16 of them wait (S8P4-ROBUST-01): the runtime neither loads the artifact nor
+/// queues replies for every request it could read. Once the worker reads again, every request is
+/// answered, none lost.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_worker_that_does_not_read_its_replies_is_not_read_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "workers": {"tw": capable_worker(&log, "tool,artifacts")},
+        "tools": ["flood"],
+        "policy": {"default": "allow"},
+    });
+    host.ok("start", start_params("r1", json!({}), config, None))
+        .await;
+    let decide = host.next_request().await;
+    // 400 requests of about 4 KiB, each answered with 8 KiB: about 1.7 MB the worker writes,
+    // about 3.4 MB of replies. Without a bound the runtime reads them all at once.
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "tool", "name": "flood", "args": {"count": 400, "pad": 4096, "stall_ms": 2000}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let value = &decide["event"]["value"];
+    let bytes = value["bytes"].as_u64().unwrap();
+    let stalled = value["stalled_after"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the runtime read every request at once: {value}"));
+    assert!(stalled < bytes / 2, "{value}");
+    assert_eq!(value["results"], 400, "{value}");
+    assert_eq!(value["errors"], json!({}), "{value}");
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A worker stalled that way is still stopped when its run ends: the run is cancelled while the
+/// runtime waits for the worker to read a reply, and the worker process ends.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_worker_that_does_not_read_its_replies_is_stopped_with_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "workers": {"tw": capable_worker(&log, "tool,artifacts")},
+        "tools": ["flood"],
+        "policy": {"default": "allow"},
+    });
+    host.ok("start", start_params("r1", json!({}), config, None))
+        .await;
+    let decide = host.next_request().await;
+    // It never reads again by itself.
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "tool", "name": "flood", "args": {"count": 400, "pad": 4096, "stall_ms": 600_000}}),
+    )
+    .await;
+    let (pid, _) = logged(&log, |message| message.get("flood_blocked").is_some()).await;
+    host.ok("cancel", json!({"run": "r1"})).await;
+    assert_eq!(host.settle("r1").await["status"], "cancelled");
+    #[cfg(target_os = "linux")]
+    exits(pid).await;
+    let _ = pid;
+    host.close().await;
+    host.assert_clean();
+}
+
 /// A worker's context builder assembles the model input of the run that names it, and its
 /// observer receives that run's events; the run's model call is the host's (section 7.9).
 #[tokio::test]

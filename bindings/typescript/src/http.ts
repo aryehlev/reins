@@ -16,7 +16,31 @@ import { isIP } from "node:net";
 import { ClosedError, ReinsError, TransportError, type ErrorObject } from "./errors.ts";
 import type { ReinsEvent } from "./events.ts";
 import { JsonNumber, type Tree, type TreeObject, isTreeObject, parseMessage, parseTree, setMember, stringify, toPlain } from "./json.ts";
-import { Responder, type Served, invalid, namedItems, surrogateError } from "./internal/peer.ts";
+import {
+  CallArtifacts,
+  type ContextBuilder,
+  type ContextBuilderFunction,
+  type Observer,
+  type ObserverFunction,
+  type ProvidedNames,
+  type Provision,
+  type Withdrawal,
+} from "./extensions.ts";
+import {
+  KINDS,
+  type Kind,
+  Responder,
+  type Selection,
+  type Served,
+  invalid,
+  needsProvide,
+  release,
+  selectionOf,
+  servedOf,
+  servedProvides,
+  surrogateError,
+  withhold,
+} from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
 import { fireAt } from "./internal/timer.ts";
 import {
@@ -27,10 +51,9 @@ import {
   type Policy,
   type PolicyFunction,
   type Tool,
-  normalizedSpec,
 } from "./served.ts";
 import type { Subscription } from "./subscription.ts";
-import { DURABLE_LEASES, POLICIES, type PeerInfo } from "./types.ts";
+import { ARTIFACTS, DURABLE_LEASES, POLICIES, PROVIDE, type PeerInfo, REMOTE_WORKERS, WORKER_POLICIES } from "./types.ts";
 
 /** The largest body a request or an answer may hold (section 11.3). */
 export const MAX_BODY = 16 * 1024 * 1024;
@@ -125,6 +148,19 @@ export interface HttpClientOptions {
   tools?: readonly Tool[];
   models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
   policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+  /**
+   * Context builders and observers (section 7.9, revision 1.4), served as context:<name> and
+   * observer:<name>; they are announced, with the capabilities controllers declare and the chat
+   * features models declare, in the second announcement once the runtime's answer lists the worker
+   * capability provide.
+   */
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+  observers?: Readonly<Record<string, Observer | ObserverFunction>>;
+  /**
+   * Served items, by kind ({tools: ["note"]}), announced only once Client.provide names them
+   * (which announces again over HTTP).
+   */
+  deferred?: Selection;
   /**
    * The remote worker name the served handlers are announced as: required when anything is
    * served, and the token's principal must be allowed to serve it (the runtime's
@@ -1144,6 +1180,11 @@ interface Held {
  * expired, so a runtime that restarts restores the lease and takes the reply. With served
  * policies it also lists the worker capability policies; provides.policies is announced only
  * with `policies`, in the second announcement, once the runtime's answer to the first lists it.
+ * A worker lists provide when something it serves needs it (a controller that declares its
+ * capabilities, a model that declares chat features, a context builder or an observer), which
+ * provides carries only with `extended` (the second announcement), and artifacts when it serves a
+ * tool or a controller (the lease steps artifact_put and artifact_read). Host capabilities are
+ * never listed.
  */
 export function announcement(
   served: Served,
@@ -1151,16 +1192,28 @@ export function announcement(
   version: string,
   capabilities: readonly string[],
   policies = false,
+  extended = false,
 ): Record<string, unknown> {
-  const provides: Record<string, unknown> = {};
-  if (served.controllers.size > 0) provides["controllers"] = namedItems(served.controllers);
-  if (served.tools.size > 0) provides["tools"] = [...served.tools.values()].map((tool) => normalizedSpec(tool.spec));
-  if (served.models.size > 0) provides["models"] = namedItems(served.models);
-  if (policies && served.policies.size > 0) provides["policies"] = namedItems(served.policies);
-  const listed = capabilities.filter((capability) => capability !== DURABLE_LEASES && capability !== POLICIES);
+  const provides = servedProvides(served, policies, extended);
+  const leftOut = [DURABLE_LEASES, POLICIES, PROVIDE, ARTIFACTS, REMOTE_WORKERS, WORKER_POLICIES];
+  const listed = capabilities.filter((capability) => !leftOut.includes(capability));
   listed.push(DURABLE_LEASES);
   if (served.policies.size > 0) listed.push(POLICIES);
+  if (needsProvide(served)) listed.push(PROVIDE);
+  if (served.tools.size > 0 || served.controllers.size > 0) listed.push(ARTIFACTS);
   return { protocol: { min: 1, max: 1 }, worker: { name, version }, capabilities: listed, provides };
+}
+
+/** Whether an error's data.path points into a member of an announcement that needs the worker capability provide. */
+function provideMember(path: unknown): boolean {
+  return typeof path === "string" && /(^|\/)provides\/(controllers\/\d+\/capabilities|models\/\d+\/features|context_builders|observers)(\/|$)/.test(path);
+}
+
+/** What a remote worker announces itself as. */
+export interface WorkerPeer {
+  name: string;
+  version: string;
+  capabilities: readonly string[];
 }
 
 /**
@@ -1175,10 +1228,12 @@ export class Leaser {
   readonly worker: string;
   readonly path: string;
   onAnnounce: ((result: TreeObject) => void) | undefined;
-  /** The announcement, without provides.policies. */
-  private readonly announcement: Record<string, unknown>;
-  /** The second announcement, with provides.policies; undefined when no policy is served. */
-  private readonly withPolicies: Record<string, unknown> | undefined;
+  /** The last announcement the runtime took. */
+  announced: Record<string, unknown> | undefined;
+  private readonly served: Served;
+  private readonly peer: WorkerPeer;
+  /** Announcements one at a time (announce, update and the lease loop's announce again). */
+  private announcing: Promise<unknown> = Promise.resolve();
   private readonly logSink: (message: string) => void;
   private readonly responder: Responder;
   /** By lease ID. */
@@ -1191,24 +1246,21 @@ export class Leaser {
   private stopping = false;
   private running: Promise<void> | undefined;
 
-  constructor(
-    endpoint: Endpoint,
-    served: Served,
-    worker: string,
-    announcement: Record<string, unknown>,
-    log: (message: string) => void,
-    leases: number,
-    withPolicies?: Record<string, unknown>,
-  ) {
+  constructor(endpoint: Endpoint, served: Served, worker: string, peer: WorkerPeer, log: (message: string) => void, leases: number) {
     if (!Number.isSafeInteger(leases) || leases < 1) throw new TypeError("reins: leases must be a positive integer");
     this.endpoint = endpoint;
     this.worker = worker;
     this.path = "/v1/workers/" + segment(worker);
-    this.announcement = announcement;
-    this.withPolicies = served.policies.size > 0 ? withPolicies : undefined;
+    this.served = served;
+    this.peer = { name: peer.name, version: peer.version, capabilities: [...peer.capabilities] };
     this.logSink = log;
     this.slots = leases;
     this.responder = new Responder(served, { write: (line) => this.route(line), closed: () => this.stopping, log: (message) => this.say(message) }, "worker");
+    this.responder.callArtifacts = (lease, message, create) => this.leaseArtifacts(lease, message, create);
+  }
+
+  private body(policies: boolean, extended: boolean): Record<string, unknown> {
+    return announcement(this.served, this.peer.name, this.peer.version, this.peer.capabilities, policies, extended);
   }
 
   private say(message: string): void {
@@ -1223,17 +1275,103 @@ export class Leaser {
    * Announces the worker; returns the runtime's answer (HostHelloResult). With served policies
    * the first announcement goes without provides.policies; once the answer lists the worker
    * capability policies a second one provides them (section 11.6), and only then are policy
-   * queries answered.
+   * queries answered. The same second announcement carries what needs the worker capability
+   * provide (controllers' capabilities, models' chat features, context builders and observers)
+   * once the answer lists it; a runtime that refuses those members (invalid_message pointing into
+   * one) gets the announcement without them.
    */
-  async announce(signal?: AbortSignal): Promise<TreeObject> {
+  announce(signal?: AbortSignal): Promise<TreeObject> {
+    const run = this.announcing.then(
+      () => this.announceNow(signal),
+      () => this.announceNow(signal),
+    );
+    this.announcing = run.catch(() => undefined);
+    return run;
+  }
+
+  private async announceNow(signal: AbortSignal | undefined): Promise<TreeObject> {
     this.responder.policiesListed = false;
-    let result = await this.announceOnce(this.announcement, signal);
-    if (this.withPolicies !== undefined && Array.isArray(result["capabilities"]) && result["capabilities"].includes(POLICIES)) {
-      result = await this.announceOnce(this.withPolicies, signal);
-      this.responder.policiesListed = true;
+    let body = this.body(false, false);
+    let result = await this.announceOnce(body, signal);
+    const listed = Array.isArray(result["capabilities"]) ? result["capabilities"] : [];
+    const policies = this.served.policies.size > 0 && listed.includes(POLICIES);
+    const extended = needsProvide(this.served) && listed.includes(PROVIDE);
+    if (policies || extended) {
+      body = this.body(policies, extended);
+      try {
+        result = await this.announceOnce(body, signal);
+      } catch (error) {
+        if (
+          !extended ||
+          !(error instanceof ReinsError) ||
+          error instanceof TransportError ||
+          error.code !== "invalid_message" ||
+          !provideMember(error.data?.["path"])
+        ) {
+          throw error;
+        }
+        this.say(`reins: the runtime refused the provide members of the remote worker ${this.worker} (${error.message}); it is announced without them`);
+        body = this.body(policies, false);
+        result = await this.announceOnce(body, signal);
+      }
     }
+    this.responder.policiesListed = policies;
+    this.announced = body;
     this.onAnnounce?.(result);
     return result;
+  }
+
+  /**
+   * Changes what the worker announces (section 11.6, revision 1.4: over HTTP a remote worker
+   * announces again instead of provide): the served items that provision names are announced
+   * again, the names of withdrawal no longer. The handlers of what provision names must be served
+   * (a name that is not is not_found); its items' other members are ignored, the handlers' own
+   * are announced. Returns the names the worker announces afterwards, per kind.
+   */
+  async update(provision?: Provision, withdrawal?: Withdrawal, signal?: AbortSignal): Promise<ProvidedNames> {
+    const named = selectionOf(provision);
+    for (const [kind, names] of Object.entries(named) as [Kind, string[]][]) {
+      for (const name of names) {
+        if (!servedOf(this.served, kind).has(name)) {
+          throw new ReinsError("not_found", `the remote worker serves no ${kind} item ${JSON.stringify(name)}`, { data: { kind, name } });
+        }
+      }
+    }
+    release(this.served, named);
+    withhold(this.served, withdrawal);
+    await this.announce(signal);
+    const provides = (this.announced?.["provides"] ?? {}) as Record<string, { name: string }[] | undefined>;
+    const names = {} as ProvidedNames;
+    for (const kind of KINDS) names[kind] = (provides[kind] ?? []).map((item) => item.name).sort();
+    return names;
+  }
+
+  /**
+   * The artifacts of a leased request: the lease steps artifact_put and artifact_read of its
+   * lease (section 11.6), whose ID the Responder gets as the request's id.
+   */
+  private leaseArtifacts(lease: string, message: TreeObject, create: boolean): CallArtifacts {
+    const run = typeof message["run"] === "string" ? message["run"] : "";
+    const steps = `${this.path}/leases/${segment(lease)}/artifacts`;
+    const signal = () => this.held.get(lease)?.abort.signal;
+    return new CallArtifacts(
+      lease,
+      run,
+      create,
+      async (put) => {
+        const answer = await this.endpoint.send("POST", steps, { body: put, signal: signal() });
+        return toPlain(this.endpoint.result(`POST ${steps}`, answer, def("common.schema.json", "ArtifactRef"), false));
+      },
+      async (params) => {
+        const query: [string, string][] = [];
+        if (params.offset !== undefined) query.push(["offset", queryInteger("offset", params.offset)]);
+        if (params.limit !== undefined) query.push(["limit", queryInteger("limit", params.limit)]);
+        if (params.run !== undefined) query.push(["run", segment(params.run)]);
+        const path = `${steps}/${segment(params.ref)}`;
+        const answer = await this.endpoint.send("GET", path, { query, signal: signal() });
+        return toPlain(this.endpoint.result(`GET ${path}`, answer, def("host.schema.json", "ArtifactResult"), false));
+      },
+    );
   }
 
   private async announceOnce(body: Record<string, unknown>, signal: AbortSignal | undefined): Promise<TreeObject> {

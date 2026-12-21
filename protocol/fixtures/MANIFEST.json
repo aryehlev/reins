@@ -5550,7 +5550,7 @@
     "fixtures/http/artifact_put/json.json": {
       "operation": "artifact_put",
       "status": 200,
-      "sha256": "41e7beded9155e2e045aa2bdcad68a0771cd1ae9a487ee6403ee47e33b2d35fe"
+      "sha256": "c09eeb291b6b77d59b247af393296669477f07b812597d895e1b2784b0266100"
     },
     "fixtures/http/artifact_put/kind-diff.json": {
       "operation": "artifact_put",
@@ -5966,7 +5966,7 @@
   "journal": {
     "fixtures/journal/args-digests.json": {
       "kind": "args-digests",
-      "sha256": "6f232f4e30fd9f5945695c9271495d25f35c6a73e865f2aba07fc3d84ef97b44"
+      "sha256": "3d4f020c8abb622429b7732d9df5b07454488285512a859bedb4857dcba32e08"
     },
     "fixtures/journal/bad-children-not-deterministic.jsonl": {
       "schema": "schema/controller.schema.json",
@@ -6131,6 +6131,12 @@
       "script": "journal-echo",
       "pairs": 3,
       "sha256": "07652b737ee1e439f2cceb942bbb9666fa330a5487afbf52de3ce7c88ef41267"
+    },
+    "fixtures/journal/echo-trial-ask.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 6,
+      "sha256": "bc76f359ecbd5e3d57bd922522515741e530ade613622ff3f52afb89b463c1db"
     }
   },
   "vdiff": {

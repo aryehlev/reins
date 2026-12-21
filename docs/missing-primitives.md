@@ -21,12 +21,14 @@ through week 12. Step 8 closes the roadmap in four phases, which together make p
 phase (contracts, deadlines and the lease plane) resolved R1, R3, R4, G4, G8, H2, H4, H5, H6 and H7, and recorded
 P5, S2 and S3 as by design (see "Step 8, phase 1"); its second phase (workspaces across runs, verified diffs,
 retention and ownership) resolved 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3 (see "Step 8, phase 2"); its third
-phase (child runs and contained processes) resolved P2, S7 and G7 (see "Step 8, phase 3" at the end). The
-entries still open (1, 2, 3, G2, G3, P1, P8, S1, S4 and S5) are planned for phase 4 of step 8.
+phase (child runs and contained processes) resolved P2, S7 and G7 (see "Step 8, phase 3"); its fourth phase
+(what peers see and serve) resolved 1, 2, 3, G2, G3, P1, P8, S1, S4 and S5 (see "Step 8, phase 4" at the end).
+No entry is open. What stands between the code and a release are steps only the owner can take, listed in
+[`docs/releasing.md`](releasing.md).
 
 ## Step 4: `reins-coding`
 
-### 1. Controllers cannot learn the run's tool specifications
+### 1. Controllers cannot learn the run's tool specifications (resolved in step 8)
 
 * **Needed:** the coding loop sends a canonical `ChatRequest` whose `tools` carry each offered tool's
   description and input schema, and it must know which tools exist (to map a check name to a tool, and
@@ -60,8 +62,28 @@ entries still open (1, 2, 3, G2, G3, P1, P8, S1, S4 and S5) are planned for phas
   `description`, `input_schema`, `effects`, `isolation`), so the controller offers exactly what the
   run has. For in-process factories, a second factory signature that receives the options, the
   `RunInfo` and the resolved `&[ToolSpec]`, called after the tools are resolved.
+* **Resolved in step 8** (phase 4, protocol revision 1.4, sections 3.3, 6.1 and 6.8): a controller that
+  negotiates the capability `run_info` finds `run_info` in every decide request of its run: the specifications
+  of the run's tools as the runtime resolved them, in the order of `config.tools`, the chat features of each
+  model role, `verify`, `grants` and the controller's `options`. It carries no credential, is bounded by the
+  runtime setting `controllers.run_info_bytes` (2 MiB by default; a `start` whose `run_info` would be larger
+  fails with `validation_failed`, `data.reason` `too_large`), is never stored, and a script does not journal
+  it. In Rust, `DecideCall::run_info` carries it, and a run-aware factory (`RunControllerFactory`, registered
+  with `EngineBuilder::run_controller_factory`) builds a run's controller from a `ControllerSetup` (the
+  options, the run, the tools the engine resolved and the role features), after the tools are resolved;
+  `reins_coding::register_run_aware` registers `coding.repair` and `coding.review` that way, so a tool that
+  exists for one run only becomes a check of that run. The Rust script reads it with `ScriptContext::run_info`
+  and `tools`; the bindings with Go `DecideCall.RunInfo` and `ScriptContext.RunInfo()`, Python `call.run_info`
+  and TypeScript `call.runInfo`. Tested by `core/tests/run_info.rs` (`run_info_lists_exactly_the_runs_tools`,
+  `run_aware_factory_sees_per_run_tools`, `the_store_never_holds_run_info`,
+  `run_info_after_recovery_describes_the_new_resolution`),
+  `coding/tests/adversarial.rs::run_aware_repair_uses_the_runs_check_tool`,
+  `runtime/tests/provide.rs::run_info_describes_the_run_to_a_controller_that_negotiated_it`,
+  `core/tests/script.rs::a_script_served_by_the_engine_reads_the_runs_run_info`, and the scenarios
+  `host-extensions-run-info`, `host-extensions-run-info-not-negotiated` and `workers-run-info` in all four
+  runners.
 
-### 2. Controllers cannot see the run's verification requirement
+### 2. Controllers cannot see the run's verification requirement (resolved in step 8)
 
 * **Needed:** the loop runs checks after each attempt and should run exactly the checks whose evidence
   the engine's gate (`config.verify.require`) will demand.
@@ -72,8 +94,16 @@ entries still open (1, 2, 3, G2, G3, P1, P8, S1, S4 and S5) are planned for phas
   event (capability `verify`), runs those checks once and finishes again.
 * **Proposed fix:** include `verify.require` in the `start` event (or in a capability-gated member of
   the decide request), so a controller can plan its checks instead of learning them from a rejection.
+* **Resolved in step 8** (phase 4, with entry 1): `run_info.verify` is the run's `config.verify`, so a
+  controller that negotiated `run_info` plans its checks from the requirement. `ControllerSetup::verify_require`
+  gives it to a run-aware factory: `coding.repair` built by `register_run_aware` adds each name of the gate
+  whose evidence one of the run's tools produces to its checks. The Rust script reads it with
+  `ScriptContext::verify_require`, Go with `RunInfo.VerifyRequire`, Python with `RunInfo.verify_require()` and
+  TypeScript with `runInfoVerifyRequire`. The `verification_failed` event (capability `verify`) still names
+  what is missing when a `finish` is rejected. Tested by
+  `coding/tests/adversarial.rs::run_aware_repair_uses_the_runs_check_tool` and the run-info scenarios above.
 
-### 3. The `Agent` layer has no per-run controller options
+### 3. The `Agent` layer has no per-run controller options (resolved in step 8)
 
 * **Needed:** `CodingAgent` with `Verify::detected_tests()` chooses checks per task repository, so each
   run needs its own loop options (and its own `verify.require`).
@@ -86,6 +116,14 @@ entries still open (1, 2, 3, G2, G3, P1, P8, S1, S4 and S5) are planned for phas
   agent's name) and `Agent::start_with(task, config)` or a closure that adjusts the `RunConfig` per
   run, so per-run options reach the controller through `config.controller.options` as they do for
   any built-in.
+* **Resolved in step 8** (phase 4, Rust API, no protocol change): `AgentConfig::controller_factory` (a
+  `RunControllerFactory` registered under the agent's name) and `AgentConfig::controller_options`;
+  `Agent::start_with(task, StartOptions)` starts one run with its own ID, its own controller options and
+  evidence names added to the agent's `verify.require`; `Agent::start_config` takes a whole `RunConfig` of
+  the agent's own controller and refuses any other (`validation_failed`, `data.path` `/config/controller`).
+  `CodingAgent::start` now passes the detected checks through `start_with` instead of starting the run
+  itself. Tested by `core/tests/agent.rs` (`start_with_passes_per_run_options_to_the_factory`,
+  `start_with_require_extends_the_gate`, `start_config_refuses_another_controller`).
 
 ### 4. `Agent` had no `shutdown` (resolved in step 5)
 
@@ -330,7 +368,7 @@ behaviour.
   where runs are kept is a setting of the runtime process, not part of a run. The bindings keep passing
   `Config.Store` as `--store`.
 
-### G2. What a host serves is fixed by its `hello`
+### G2. What a host serves is fixed by its `hello` (resolved in step 8)
 
 * **Needed:** an agent composed after its connection exists (`Config.Client`) whose loop, tools, models or policy
   are served by the host.
@@ -341,8 +379,23 @@ behaviour.
   otherwise, naming what is missing.
 * **Proposed fix:** an additive host request (for example `provide`, with the members of `provides`) that adds
   named items to the connection, with the same duplicate checks as `hello`.
+* **Resolved in step 8** (phase 4, protocol revision 1.4, section 8.15): with the host capability `provide`, the
+  request `provide` adds, replaces and withdraws controllers, tools, models, policies, context builders and
+  observers on a live pipe connection, all or nothing (`invalid_message` at the item, nothing changed), within
+  the runtime's `host.max_*` bounds (the items of `hello` count). Later runs resolve what the connection then
+  provides; a withdrawn item is missing for an active run (no request is sent for it), and a replaced tool keeps
+  its earlier specification for a run that already resolved it. A remote worker changes what it serves by
+  announcing again (section 11.6). The bindings: Go `Client.Provide` and `Client.Update`, Python and
+  TypeScript `provide` and `serve`; an agent given a client that lacks its loop's controller or tools adds them
+  when the client can, and refuses naming them otherwise. Tested by `runtime/tests/provide.rs`
+  (`provide_is_atomic`, `withdrawn_tool_is_missing_for_an_active_run`, the `host.max_tools` bound, `provide`
+  requests racing a `start`), `runtime/tests/remote_workers.rs::a_remote_worker_updates_what_it_serves_by_announcing_again`,
+  the scenarios `host-extensions-provide` and `host-extensions-provide-not-negotiated`, and the bindings'
+  end-to-end tests (`bindings/go/phase4_test.go::TestUpdateAddsAndWithdraws`,
+  `bindings/python/tests/test_extensions_runtime.py`, `bindings/typescript/test/extensions-runtime.test.ts`),
+  over pipes and over HTTP.
 
-### G3. Capabilities are negotiated per connection, not per served controller
+### G3. Capabilities are negotiated per connection, not per served controller (resolved in step 8)
 
 * **Needed:** serving a script controller, which negotiates neither `signal` nor `verify` in Rust
   (`core/src/script.rs`), next to a controller that uses both, on one connection.
@@ -358,6 +411,19 @@ behaviour.
   script, without `verify`, has the engine fail the run with `verification_failed` itself).
 * **Proposed fix:** an optional `capabilities` list per item of `provides.controllers` (a subset of the
   connection's set) that the runtime uses for that controller.
+* **Resolved in step 8** (phase 4, protocol revision 1.4, section 3.2): a served controller may declare the
+  capabilities it handles (`ProvidedController.capabilities`) in a host's `provide`, a process worker's `hello`
+  result or a remote worker's announcement, and the runs of that controller are governed by base ∪ (what it
+  declares ∩ what the runtime listed), at resolution, at a lease and at recovery; a controller that declares
+  nothing keeps the connection's set. A script next to a controller that uses `signal` therefore no longer takes
+  `signal` away from it. The bindings send the declared sets of their `CapabilityDeclarer` controllers (Go) and
+  of their scripts (all three) and check an agent's loop against `ControllerCapabilities(name)`
+  (`controller_capabilities` in Python, `controllerCapabilities` in TypeScript). Tested by
+  `runtime/tests/provide.rs::per_controller_sets_govern_their_runs`,
+  `runtime/tests/workers.rs::a_process_worker_governs_each_controller_by_its_own_set`,
+  `runtime/tests/remote_workers.rs::a_lease_checks_the_controllers_own_set`, the scenarios
+  `host-extensions-controller-capabilities` and `workers-controller-capabilities`, and
+  `bindings/go/phase4_test.go::TestPerControllerCapabilitiesAndRunInfo` with its Python and TypeScript twins.
 
 ### G4. A decide request does not carry its deadline (resolved in step 8)
 
@@ -516,8 +582,9 @@ Each entry was checked against the code as it stands after step 5, and against w
 | G1 | Open, confirmed | `harness.Options.Store` reaches the runtime as `--store`. The two processes share the store file, not a setting of the run. |
 | G3 | Open, confirmed | The host serves only a script and offers `reins.ScriptCapabilities` (set by hand in the harness; `Connect` now offers it by default for a connection that serves only scripts). |
 | G2, G4-G8 | Open | Not exercised (the example's script runs in Go only, so G8 does not arise). |
+| Step 8 | Every entry of this table resolved or settled | R1, R3, R4, G4 and G8 in phase 1; 5, 7, 8, 9 and G1 in phase 2; G7 in phase 3; 1, 2, 3, G2 and G3 in phase 4. For the example: P3 (phase 2) gave it the Go binding's verified-diff applier, P6 (phase 2) ends `run_owned` at once after a kill on the same machine, and P1 (phase 4) lets its parity worker read the baseline by reference (`baseline_ref`) when the runtime negotiates `artifacts`. |
 
-### P1. Workers cannot read or create artifacts
+### P1. Workers cannot read or create artifacts (resolved in step 8)
 
 * **Needed:** `parity` compares against the baseline that `capture_go` produced: 22 cases here,
   thousands in a real corpus. The protocol's own example passes it as an artifact reference
@@ -525,7 +592,8 @@ Each entry was checked against the code as it stands after step 5, and against w
   `fixtures/valid/common/ToolSpec/parity.json` types it as a string). A worker has no operation to
   read `art_12`. Section 5.4 says only the runtime and linked adapters create artifacts.
 * **Who:** tool workers whose results feed later calls (baselines, corpora, build outputs).
-* **Workaround:** the baseline travels inline. The controller passes the whole `capture_go` value
+* **Workaround** (until phase 4 of step 8, and still when `artifacts` is not negotiated): the baseline
+  travels inline. The controller passes the whole `capture_go` value
   to every `parity` call. It appears in the arguments of each call and in its `tool.started` event,
   where the runtime replaces payloads over 64 KiB with `args_ref`. The 16 MiB line limit bounds the
   corpus. The worker recomputes the baseline's digest to make sure it is the capture.
@@ -534,6 +602,22 @@ Each entry was checked against the code as it stands after step 5, and against w
   (by reference, for artifacts of that run) on its connection while a call is in flight. Arguments
   then carry references, as the fixtures already show. Until then, the fixtures should say that a
   worker cannot dereference `art_12`, or use an inline value.
+* **Resolved in step 8** (phase 4, protocol revision 1.4, sections 7.10, 8.11, 8.16 and 11.6): with the capability
+  `artifacts`, a call in flight reads artifacts (`artifact`, in pages) and creates them (`put_artifact`, kinds
+  `json`, `text`, `log` and `binary`): a process worker with worker requests on its pipe, a remote worker with
+  the lease steps `artifact_read` and `artifact_put`, a host-served tool with the host operations. A call may
+  read the references its request carries (at most `artifacts.call_reads` of them) and what it put; a decide
+  request's references can be read, never put. Puts are bounded by the runtime's `artifacts.*` settings, and a
+  worker connection has at most 16 artifact requests served at once. The bindings expose the call's artifacts
+  (Go `ArtifactsFrom(ctx)` with `Put`, `PutArtifact`, `Read` and `ReadAll`; Python and TypeScript
+  `call.artifacts`). `examples/port`'s parity worker now puts the baseline once and passes `baseline_ref`
+  when the runtime negotiates `artifacts`, and still passes it inline otherwise
+  (`examples/port/harness/worker_test.go::TestParityWorkerBaselineByReference`). Tested by
+  `runtime/tests/workers.rs::worker_artifact_requests_follow_the_call_in_flight`,
+  `runtime/tests/remote_workers.rs::a_leased_tool_call_puts_and_reads_artifacts_and_a_decide_lease_only_reads`,
+  `runtime/tests/served.rs::a_host_tool_puts_an_artifact_during_its_call`,
+  `runtime/tests/lease_restart.rs::a_crash_at_the_artifact_put_of_a_leased_call_loses_nothing_the_worker_was_told`,
+  and the scenarios `host-extensions-put-artifact` and `workers-artifacts`.
 
 ### P2. A worker tool's isolation is the worker's own claim (resolved in step 8)
 
@@ -578,9 +662,15 @@ Each entry was checked against the code as it stands after step 5, and against w
     `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`, and the
     conformance scenario `permissions-isolation-not-contained` in all four runners.
   * Limits of the resolution: the sandbox is Linux only; at `process`, a descendant that calls `setsid` leaves the
-    group and is not guaranteed to be ended (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_the_process_level`;
-    `sandbox` does end it); on Windows the runtime contains its processes with job objects but enforces no
-    limits (see "Platforms and adapters in phase 3").
+    group. Since phase 4 the Linux launcher is a child subreaper and ends every descendant whose parent chain
+    reaches it, in its group or not, when the command ends, at the deadline and at cancellation
+    (`adapters/tools/tests/launch.rs::children_in_a_new_session_die_when_the_command_ends`, `..._die_at_the_deadline`,
+    `..._die_with_the_parent`; the runtime does the same when it kills a worker,
+    `runtime/tests/adversarial_workers.rs::a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own`);
+    without a launcher, or on macOS, which has no subreaper, such a descendant can outlive the command
+    (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_a_command_without_a_launcher`), and
+    `sandbox` ends it in any case (section 10.12). On Windows the runtime contains its processes with job objects
+    but enforces no limits (see "Platforms and adapters in phase 3").
 
 ### P3. Only Rust can apply a verified diff (resolved in step 8)
 
@@ -676,15 +766,17 @@ Each entry was checked against the code as it stands after step 5, and against w
   does not reopen a discarded workspace, a `tool` action that names it fails with `not_found` and
   `data.workspace`, and a `finish` whose candidate it is is rejected by the gate (conformance scenario
   `workspaces-discard-fork`; `adapters/tools/tests/retention.rs`, with every write interrupted). The bindings
-  name the tool (`tools.Discard`, `tools.DISCARD`); their trial helpers still do not discard the fork they made
-  (trials in Python and TypeScript are phase 4). **Retention:** the runtime settings `retention.*`
+  name the tool (`tools.Discard`, `tools.DISCARD`). Their trial helpers discard the fork they made since phase 4:
+  a Python or TypeScript trial at the end of its block (or its `Symbol.asyncDispose`) and a Go `Trial` at
+  `Close`, when `run_info` lists `workspace.discard`, the trial's workspace was not selected by `success` and was
+  not discarded already; without `run_info` the fork stays, as before. **Retention:** the runtime settings `retention.*`
   (`workspaces_after_ms`, `runs_after_ms`, `sweep_interval_ms`, `sweep_batch`, `reclaim_pages`, all absent or
   bounded by default) run a sweeper that releases the workspaces of final runs (`WorkspaceProvider::release_run`),
   then deletes the runs (`Store::final_runs`, `Store::delete_run`; a deleted run is `not_found`), collects the
   object store's garbage one partition at a time under a lock, and gives SQLite pages back (`Store::reclaim`)
   (`runtime/tests/retention.rs`, the store suite of `reins-core`, `adapters/sqlite/tests/crash_matrix.rs`).
 
-### P8. Context builders, verifiers, observers and stores cannot be served by a host or a worker
+### P8. Context builders, verifiers, observers and stores cannot be served by a host or a worker (resolved in step 8)
 
 * **Needed:** plan section 3 lists the context builder, the verifier, the session store and the observer among
   the building blocks developers can replace, and section 4 says other languages reach the engine through the
@@ -702,6 +794,20 @@ Each entry was checked against the code as it stands after step 5, and against w
   (a verifier is already reachable as a tool plus `verify.require`). A store served over the wire was left for
   the HTTP transport of step 7, since every operation of the engine depends on it; step 7 did not add one (the
   HTTP binding is for hosts and remote workers; the store stays a setting of the runtime process, G1).
+* **Resolved in step 8** (phase 4, protocol revision 1.4, section 7.9) for context builders and observers: a
+  host (with `provide`), a process worker (worker capability `provide`) or a remote worker (in its second
+  announcement) provides them, and the runtime invokes `context:<name>` once per model attempt (with the
+  run's default workspace, read-only, when the run holds `fs.read`; its items bounded by `context.items`) and
+  sends `observer:<name>` batches of redacted, committed events, bounded by `observers.*`, that cannot change
+  the run. In Rust, `Extensions::observers` gives a run its observers. **By design:** verifiers stay reserved
+  (`verifier:<name>`): a verifier is a tool whose evidence the gate reads through `verify.require`, and one the
+  runtime invoked at `finish` would give `finish` effects outside the policy and approvals (section 15). The
+  store stays a setting of the runtime process (G1). Tested by `runtime/tests/served.rs`
+  (`a_host_context_builder_assembles_the_model_input`, `host_observers_receive_events_and_cannot_change_the_run`),
+  `runtime/tests/workers.rs::worker_context_builders_and_observers_serve_their_run`,
+  `core/tests/context.rs::observers_of_one_run_never_receive_deltas`, the scenarios
+  `host-extensions-context-builder`, `host-extensions-observer` and `workers-context-builder`, and
+  `bindings/go/phase4_test.go::TestServedContextBuilderAndObserver` with its Python and TypeScript twins.
 
 ## Step 6: Python and TypeScript bindings, workers, MCP and the conformance suite
 
@@ -731,8 +837,9 @@ bindings describe in their READMEs.
 | P3 | Open, confirmed in Python and TypeScript | Neither binding has a verified-diff applier. The exit tests read the run's diff as an artifact and check its text; a Python or TypeScript host that wants to apply it to a checkout must reimplement the format of `adapters/tools/README.md`, as `examples/port/harness/apply.go` does in Go. |
 | P7 | Open, confirmed | `ctx.workspace.trial(patch)` (Python, with `async with`; TypeScript, `await ctx.workspace.trial(patch)`, since Node 22 does not run `await using`) forks and patches; leaving the block, or the TypeScript `Symbol.asyncDispose`, discards nothing. A runtime-wide `workspace.discard` touches the workspace store, the engine's workspace table and every binding's trial, so it is left for a later step. |
 | P8 | Open, confirmed | A Python or TypeScript host can choose `coding.repo_context()` / `coding.repoContext()` and a gate, but serves no context builder, verifier or observer. |
+| Step 8 | Every entry of this table resolved or settled | G4 and G8 in phase 1; G1, P3 and P7 in phase 2 (the Python and TypeScript trials discard their forks since phase 4); G7 and P2 in phase 3; 1, 2, G2, G3, P1 and P8 in phase 4, and S1, S4 and S5 below. Python and TypeScript read `run_info`, `provide` and `serve` on a live client, declare per-controller sets, serve context builders and observers (hosts and worker SDKs) and read and create artifacts during a call, over pipes and over HTTP. |
 
-### S1. No structured model call
+### S1. No structured model call (resolved in step 8)
 
 * **Needed:** the plan's `ctx.model("editor").propose_patch(package=..., baseline=..., feedback=...)`: a model call
   that returns named fields, not a chat turn.
@@ -744,6 +851,22 @@ bindings describe in their READMEs.
   supports tools can answer it, the scripted editors of the exit tests included.
 * **Proposed fix:** none required. If more bindings adopt the convention, describe it in section 7.7 as the
   recommended form of a structured request, so that recordings are portable between languages.
+* **Resolved in step 8** (phase 4, protocol revision 1.4, section 7.7), in two ways. **Structured output:** a
+  `ChatRequest` may carry `structured` (`name`, `description`, `schema`), answered in `ChatOutput.structured`,
+  for a model role whose bindings all declare the chat feature `structured` (`validation_failed`,
+  `data.reason` `unsupported_feature` otherwise); a missing or `null` value is `model_failed`, `data.reason`
+  `no_structured_output`. The Anthropic and OpenAI adapters send it as `output_format` and `response_format`;
+  the scripts call it with `ctx.structured` (Rust, Python, TypeScript) and `ScriptContext.Structured` (Go),
+  journaled as an ordinary `model` action (the journal fixture `echo-structured`). **The tool convention** of
+  the ask helpers is now in section 7.7, and Go has it too (`ScriptContext.Ask`): the three bindings send the
+  same bytes (the journal fixture `echo-trial-ask` and cases 20 to 24 of `args-digests.json`). Media: image and
+  document blocks (`base64`, `text` or artifact sources, bounded by `media.*`) for roles that declare `image`
+  or `document`. Tested by `core/tests/models.rs` (`structured_output_is_validated`,
+  `missing_structured_output_tries_the_fallback`, `structured_with_tools_is_refused_before_the_call`,
+  `media_bounds`), `adapters/models/tests/anthropic.rs::structured_request_uses_output_format`,
+  `adapters/models/tests/openai.rs::structured_request_uses_response_format`, the scenarios
+  `host-extensions-structured-model` and `host-extensions-image-content`, and the journal fixtures that every
+  binding plays.
 
 ### S2. A controller cannot put a diff into its output (by design, documented in step 8)
 
@@ -776,7 +899,7 @@ bindings describe in their READMEs.
   footgun, the second a heuristic, not an allowlist. Section 9 of the specification already states the baseline;
   no specification change. Tested by `runtime/tests/workers.rs::a_worker_gets_the_baseline_environment_and_its_env_only`.
 
-### S4. In-process tools have no artifact API in `reins-core`
+### S4. In-process tools have no artifact API in `reins-core` (resolved in step 8)
 
 * **Needed:** `reins-mcp` stores large MCP results as artifacts (section 5.4), as the built-in tools store logs
   and diffs.
@@ -786,8 +909,17 @@ bindings describe in their READMEs.
   This works because the run already exists in the store when its tools are called. Workers have nothing (P1).
 * **Proposed fix:** an artifact sink on the tool call (put, scoped to the run and the call), which the engine
   backs with its store; the same operation would back P1's worker capability.
+* **Resolved in step 8** (phase 4): `ToolCall::artifacts` is an `Artifacts` handle scoped to the run and the
+  call (`put`, `read`, `read_all`; `DecideCall::artifacts` reads only), bounded by `ArtifactLimits` (the
+  runtime's `artifacts.*`), and it backs P1's worker and host requests. A handle kept after its call holds no
+  store. `reins-mcp` stores large results through it; `McpOptions::artifacts` is deprecated and ignored when the
+  call has a handle. Tested by `core/tests/artifacts.rs`
+  (`in_process_tool_puts_and_the_result_references_it`, `a_handle_kept_after_its_call_holds_no_store`,
+  `a_put_the_store_refuses_fails_the_tool_and_leaves_no_ref`),
+  `core/tests/crash_matrix.rs::the_case_artifacts_survives_a_fault_at_every_write_and_in_recovery` and
+  `adapters/mcp/tests/client.rs::large_result_spills_through_the_call_handle`.
 
-### S5. `ToolSpec.output_schema` cannot describe an MCP tool's structured output
+### S5. `ToolSpec.output_schema` cannot describe an MCP tool's structured output (resolved in step 8)
 
 * **Needed:** MCP's `outputSchema`, which describes a tool's `structuredContent`.
 * **Who:** `reins-mcp`.
@@ -796,6 +928,15 @@ bindings describe in their READMEs.
   server's schema itself and leaves `ToolSpec.output_schema` empty.
 * **Proposed fix:** none in the protocol until a consumer needs the schema; a `ToolSpec` could otherwise carry it
   under an `x_mcp` member.
+* **Resolved in step 8** (phase 4, in `reins-mcp`, no protocol change): the adapter declares an
+  `output_schema` that describes the whole value: an object whose `structured` member refers to the server's
+  schema, kept under `$defs.mcp_output` (its root `$id` dropped, its references retargeted to
+  `#/$defs/mcp_output`, `$schema` moved to the root). A schema that does not compile, or would be too costly to
+  check, is not declared. Controllers that negotiated `run_info` see it in the tool's specification. Tested by
+  `adapters/mcp/tests/client.rs::output_schema_wraps_the_servers_schema`, the unit tests of
+  `adapters/mcp/src/server.rs` (`references_are_retargeted_but_values_are_not`,
+  `uncompilable_output_schema_leaves_it_empty`, `costly_output_schema_is_not_declared`) and
+  `runtime/tests/mcp.rs::run_info_carries_the_mcp_output_schema`.
 
 ### S6. `events` with `wait_ms` waited on a run that had already ended (resolved in step 6)
 
@@ -920,6 +1061,7 @@ defect and nine places where the specification said too little, all resolved in 
 | P1 | Open | Remote workers cannot read or create artifacts either; a host over HTTP can read one (`GET /v1/runs/{run}/artifacts/{ref}`). |
 | P8 | Open | Over HTTP a host serves even less: no policies (a remote worker cannot provide one, section 11.6), see H1. |
 | Entries 1, 2, G1, G3, G4, G7, G8, P2, P3, P5 to P7, S1 to S5 | Open, unchanged | Step 7 did not touch them. |
+| Step 8 | Every entry of this table resolved or settled | Over HTTP: a client changes what it serves by announcing again (G2, phase 4), remote workers serve policies (H1, phase 2), context builders and observers in their second announcement (P8, phase 4), and read and create artifacts through the lease steps `artifact_read` and `artifact_put` (P1, phase 4). The entries of the last row were resolved in phases 1 to 4 or recorded as by design (P5, S2, S3); see the status tables of step 8 below. |
 
 ### Resolved in step 7
 
@@ -1060,7 +1202,7 @@ defect and nine places where the specification said too little, all resolved in 
   HTTP (`TestGoToolWorkerServesARun`, `TestGoControllerWorkerDrivesARun`, `TestGoRemoteWorkerOverHTTP`),
   `worker_test.go` and `http_test.go`, and by the conformance scenarios `workers-go-workers` and
   `workers-remote-go`, whose Go test workers every runner builds. The Go script helpers for trial workspaces and
-  structured model calls are still missing (phase 4).
+  structured model calls came in phase 4 (`ScriptContext.Trial`, `Ask` and `Structured`).
 
 ### H6. A result whose diffs and evidence fill a message cannot be returned (resolved in step 8)
 
@@ -1069,7 +1211,7 @@ defect and nine places where the specification said too little, all resolved in 
 * **Workaround:** the runtime refuses a `finish` output larger than 15 MiB of JSON at the decision, which leaves
   1 MiB for the run's ID, diffs, evidence and usage. A run whose diffs and evidence fill that room still completes
   with a `result` that is `internal` ("the reply cannot be written") on both transports. Large outputs belong in
-  artifacts, which are read in chunks (section 8.11); workers cannot create artifacts yet (P1).
+  artifacts, which are read in chunks (section 8.11); workers could not create artifacts then (P1).
 * **Proposed fix:** a result that refers to an artifact for what does not fit (an `output_ref`, as `value_ref`
   does for tool values), checked by the engine when the run completes.
 * **Resolved in step 8** (protocol revision 1.4, sections 4.3, 5.3, 5.4, 8.4 and 8.10), by bounding the parts of
@@ -1086,7 +1228,7 @@ defect and nine places where the specification said too little, all resolved in 
   `runtime/src/settings.rs::result_bounds_are_checked_naming_the_setting` and `runtime/tests/adversarial_host.rs`
   (`a_result_always_fits_the_line_limit_on_both_transports`, `a_failure_always_fits_the_line_limit_on_both_transports`,
   `the_result_bound_of_the_settings_reaches_the_engine`). Large outputs still belong in artifacts, which workers
-  cannot create yet (P1, phase 4).
+  and host tools can create since phase 4 (P1).
 
 ### H7. A value near the nesting limit can make a derived message too deep (resolved in step 8)
 
@@ -1133,13 +1275,13 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
 | G8 | Resolved in step 8 | [G8](#g8-the-script-journal-is-a-cross-language-contract-that-only-coresrcscriptrs-specifies-resolved-in-step-8); the journal entries of `spawn` and `join` (6.8.9) come with child runs (phase 3) |
 | H2 | Resolved in step 8 | [H2](#h2-remote-workers-are-not-durable-across-a-runtime-restart-resolved-in-step-8) |
 | H4 | Resolved in step 8 | [H4](#h4-a-closed-lease-tells-cancelled-from-deadline_exceeded-by-timing-resolved-in-step-8) |
-| H5 | Resolved in step 8 | [H5](#h5-go-has-no-worker-sdk-resolved-in-step-8); the Go script helpers for trials and structured calls are phase 4 |
+| H5 | Resolved in step 8 | [H5](#h5-go-has-no-worker-sdk-resolved-in-step-8); the Go script helpers for trials and structured calls came in phase 4 |
 | H6 | Resolved in step 8 | [H6](#h6-a-result-whose-diffs-and-evidence-fill-a-message-cannot-be-returned-resolved-in-step-8) |
 | H7 | Resolved in step 8 (borderline reading, shipped) | [H7](#h7-a-value-near-the-nesting-limit-can-make-a-derived-message-too-deep-resolved-in-step-8) |
 | P5 | By design; the audit is specified and tested | [P5](#p5-effect-records-are-visible-only-in-the-store-by-design-documented-in-step-8) |
 | S2 | By design; now in section 8.10 | [S2](#s2-a-controller-cannot-put-a-diff-into-its-output-by-design-documented-in-step-8) |
 | S3 | By design (R5) | [S3](#s3-a-workers-environment-is-cleared-by-design) |
-| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open after phase 1, planned for phases 2 to 4 of step 8 (phase 2 closed 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3, and phase 3 closed G7, P2 and S7, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open after phase 1; phase 2 closed 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3, phase 3 closed G7, P2 and S7, and phase 4 closed 1, 2, 3, G2, G3, P1, P8, S1, S4 and S5 (see below) | [Step 8, phase 4](#step-8-phase-4-what-peers-see-and-serve) |
 
 ### Platforms and adapters in phase 1 (not entries of this file)
 
@@ -1209,10 +1351,10 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
 | G1 | Resolved in step 8 (by specification) | [G1](#g1-the-store-is-a-setting-of-the-runtime-process-not-of-a-run-resolved-in-step-8) |
 | P3 | Resolved in step 8 | [P3](#p3-only-rust-can-apply-a-verified-diff-resolved-in-step-8) |
 | P6 | Resolved in step 8, on SQLite and on one machine | [P6](#p6-a-process-cannot-take-over-a-run-whose-owner-is-known-to-be-dead-resolved-in-step-8) |
-| P7 | Resolved in step 8; the bindings' trial helpers do not discard their forks yet (trials in Python and TypeScript are phase 4) | [P7](#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
+| P7 | Resolved in step 8; the bindings' trial helpers discard their forks since phase 4 | [P7](#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
 | H1 | Resolved in step 8, with rule K of section 11.6 (a repeated announcement that negotiates `policies` but leaves out `provides.policies` keeps the policies of the one it replaces, when that one negotiated `policies` too) | [H1](#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
 | H3 | Resolved in step 8, for host principals | [H3](#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
-| 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open after phase 2, planned for phases 3 and 4 of step 8 (phase 3 closed G7, P2 and S7, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open after phase 2; phase 3 closed G7, P2 and S7, and phase 4 closed the rest (see below) | [Step 8, phase 4](#step-8-phase-4-what-peers-see-and-serve) |
 
 ### Platforms and adapters in phase 2 (not entries of this file)
 
@@ -1291,12 +1433,18 @@ The review of phase 2 found these; each was fixed with a test that fails without
 The manifests of `reins-coding`, `reins-bench` and the facade declared Rust 1.88, below the 1.89 that
 `reins-tools` needs (`File::try_lock`); they now declare 1.89 ([`docs/releasing.md`](releasing.md), section 1).
 
-### Still open from phase 2
+### Left open by phase 2, settled in phase 4
 
-* **`retry_after_ms`** is added by the runtime; an embedder of `reins-core` without the runtime does not get it
-  (P6).
-* **`RevisionSource`** is a Rust API of the workspace provider; no member of `start` names it (8).
-* **Trial helpers** of the bindings do not discard the forks they make (P7).
+* **`retry_after_ms`** (P6): the bindings read it since phase 4 (Go `reins.RetryAfter` and `reins.IsRunOwned`,
+  Python `retry_after` and `is_run_owned`, TypeScript `retryAfterMs` and `isRunOwned`, each clamped to an hour),
+  and `examples/port` waits for it before it resumes a run another process owns. By design, an embedder of
+  `reins-core` without the runtime does not get it: the runtime computes it from the owner's lease in the store
+  (`Store::head`), which such an embedder can read itself.
+* **`RevisionSource`** (8): by design a Rust API of the workspace provider, with no member of `start` and no
+  binding part. A child run's workspace is opened from its parent's revision by the engine (C10); a host has no
+  reason to name one.
+* **Trial helpers** (P7): done in phase 4. The trials of Python, TypeScript and Go discard their fork when
+  `run_info` lists `workspace.discard` (see P7).
 
 ## Step 8, phase 3: child runs and contained processes
 
@@ -1319,7 +1467,7 @@ child runs were built and the answers to their eight open questions.
 | P2 | Resolved in step 8: process workers are contained by the runtime (launcher, limits, sandbox on Linux); on Windows they are contained by job objects, without limits | [P2](#p2-a-worker-tools-isolation-is-the-workers-own-claim-resolved-in-step-8) |
 | S7 | Resolved in step 8: `isolation.peer_claims` `refuse` disables the claims of host and remote tools with `not_contained` | [S7](#s7-host--and-worker-served-tools-declare-an-isolation-level-the-runtime-does-not-provide-clarified-in-step-6-resolved-in-step-8) |
 | G7 | Resolved in step 8, in the Go binding, as a heuristic over goroutine dumps (`WithBlockedLimit`) | [G7](#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context-resolved-in-step-8) |
-| 1, 2, 3, G2, G3, P1, P8, S1, S4, S5 | Open, planned for phase 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, G2, G3, P1, P8, S1, S4, S5 | Open after phase 3; phase 4 closed them all (see below) | [Step 8, phase 4](#step-8-phase-4-what-peers-see-and-serve) |
 
 Child runs themselves (items C1 to C21 of the design) were never an entry of this file; they depended on entries
 8 and P7 (phase 2) and G8 (phase 1), which are resolved. Where each item landed:
@@ -1418,18 +1566,132 @@ The review of phase 3 found these; each was fixed with a test that fails without
   `core/src/script.rs` that used a `spawn` entry as an example of a foreign state was wrong once `spawn` became an
   entry type.
 
-### Still open from phase 3
+### Left open by phase 3, settled in phase 4
 
-* **Windows limits.** No resource limits on Windows (see above); a release on Windows ships without them.
-* **Windows and macOS tests.** The Windows code of this phase (job objects, the runtime's job, the console
-  signals, the Windows `kill_group`) and the macOS parent watch are compiled, not run; `docs/releasing.md` lists
-  the owner's test runs.
-* **`setsid` at the level `process`.** A descendant that starts a new session leaves the process group and can
-  outlive the command and the runtime on Linux and macOS; only `sandbox` (its own PID namespace) ends it. A
-  subreaper or a cgroup would close this.
-* **The sandbox hides only the usual socket directories.** A socket bound on another readable path stays reachable
-  from the sandbox.
-* **A sandboxed worker whose run fails to start** leaves an empty directory under `<state_dir>/workspaces/runs`
-  until the run is reclaimed.
-* **The cascade under two processes.** The cancellation of children created while their parent ends is tested on
-  one engine and in memory; SQLite has no race test of its own for it.
+* **Windows limits.** Owner-only: there are no resource limits on Windows (`workers.limits` and `tools.limits`
+  are refused there), and whether a release on Windows ships without them is a decision for the owner
+  ([`docs/releasing.md`](releasing.md)).
+* **Windows and macOS tests.** Owner-only: the Windows and macOS code is compiled, not run here;
+  [`docs/releasing.md`](releasing.md) lists the test runs, phase 4's Windows branches of the bindings included.
+* **`setsid` at the level `process`.** Done on Linux in phase 4: the resident launcher is a child subreaper and
+  ends every descendant whose parent chain reaches it, in its group or not, when the command ends, at its
+  deadline and when it is cancelled, and the runtime does the same for the processes a killed worker started in
+  a session of their own (see P2). By design elsewhere: macOS has no subreaper, a command run without a launcher
+  is not followed, and `sandbox` (its own PID namespace) ends everything on Linux in any case.
+* **The sandbox hides only the usual socket directories** (`/run`, `/var/run` and `XDG_RUNTIME_DIR`). By design:
+  a socket bound on another readable path stays reachable, as section 10.12 says.
+* **A sandboxed worker whose run fails to start** no longer leaves an empty directory: the runtime removes it
+  (`runtime/tests/containment.rs::a_run_whose_start_fails_after_its_workers_started_leaves_no_directory`).
+* **The cascade under two processes.** Tested on SQLite since phase 4
+  (`adapters/sqlite/tests/multiprocess.rs::two_processes_cascade_one_tree_at_once`).
+
+## Step 8, phase 4: what peers see and serve
+
+Phase 4 completed protocol revision 1.4, which is still unreleased
+([`protocol/VERSIONING.md`](../protocol/VERSIONING.md) says why each change is not breaking). A controller that
+negotiates `run_info` learns its run's tools, model features, verification requirement, grants and options;
+hosts and workers declare a capability set per controller and change what they serve on a live connection;
+context builders and observers can be served by hosts and workers; workers, host tools and in-process tools read
+and create artifacts during a call; models answer structured requests and read images and documents; the Go
+script helpers reach parity (`Trial`, `Ask`, `Structured`); the bindings stop runtimes in a way that also works
+on Windows; and offline wire recordings stand in for live model APIs. All four conformance runners pass every
+scenario over pipes and over HTTP where it applies (136 passed and 38 not applicable each, plus the 3 `raw`
+scenarios; [`conformance/MATRIX.md`](../conformance/MATRIX.md)). No entry of this file is open.
+
+### Status of the entries
+
+| Entry | Status | Where |
+|---|---|---|
+| 1 | Resolved in step 8 (capability `run_info`; run-aware factories in Rust) | [1](#1-controllers-cannot-learn-the-runs-tool-specifications-resolved-in-step-8) |
+| 2 | Resolved in step 8 (`run_info.verify`) | [2](#2-controllers-cannot-see-the-runs-verification-requirement-resolved-in-step-8) |
+| 3 | Resolved in step 8 (Rust API) | [3](#3-the-agent-layer-has-no-per-run-controller-options-resolved-in-step-8) |
+| G2 | Resolved in step 8 (`provide`, section 8.15; a new announcement over HTTP) | [G2](#g2-what-a-host-serves-is-fixed-by-its-hello-resolved-in-step-8) |
+| G3 | Resolved in step 8 (per-controller capability sets, section 3.2) | [G3](#g3-capabilities-are-negotiated-per-connection-not-per-served-controller-resolved-in-step-8) |
+| P1 | Resolved in step 8 (capability `artifacts`, sections 7.10, 8.11 and 8.16, lease steps) | [P1](#p1-workers-cannot-read-or-create-artifacts-resolved-in-step-8) |
+| P8 | Resolved in step 8 for context builders and observers (section 7.9); verifiers stay reserved and the store stays a setting of the runtime, by design | [P8](#p8-context-builders-verifiers-observers-and-stores-cannot-be-served-by-a-host-or-a-worker-resolved-in-step-8) |
+| S1 | Resolved in step 8 (structured output and media, section 7.7; the tool convention specified) | [S1](#s1-no-structured-model-call-resolved-in-step-8) |
+| S4 | Resolved in step 8 (`ToolCall::artifacts`) | [S4](#s4-in-process-tools-have-no-artifact-api-in-reins-core-resolved-in-step-8) |
+| S5 | Resolved in step 8 (in `reins-mcp`) | [S5](#s5-toolspecoutput_schema-cannot-describe-an-mcp-tools-structured-output-resolved-in-step-8) |
+| Every other entry | Resolved in steps 5 to 8, or by design (P5, S2, S3) | the entries and the status tables above |
+
+Where each item of the phase landed (the rows of the design, E1 to E12, are the specification's; the rest are
+the code's):
+
+| Item | What was built | Where |
+|---|---|---|
+| Run information | `run_info` in decide requests, bounded by `controllers.run_info_bytes` (2 MiB; with `children.join_bytes` at most 14 MiB together), resolved again at recovery, never stored or journaled | `core/src/controller.rs`, `runtime/src/resolver.rs`; `core/tests/run_info.rs`, `runtime/tests/provide.rs` |
+| Per-controller sets | `ProvidedController.capabilities` in `provide`, a worker's `hello` result and an announcement; applied at resolution, lease and recovery | `runtime/tests/provide.rs`, `runtime/tests/workers.rs`, `runtime/tests/remote_workers.rs` |
+| `provide` | Add, replace and withdraw on a live pipe connection, all or nothing, within `host.max_*` (controllers 256, tools 1024, models 256, policies 64, context builders 64, observers 16) | `runtime/tests/provide.rs` |
+| Served context builders and observers | `context:<name>` per model attempt (items bounded by `context.items`, 4096); `observer:<name>` batches bounded by `observers.*`, flushed until one instant when a run ends | `runtime/src/observe.rs`; `runtime/tests/served.rs`, `runtime/tests/workers.rs` |
+| Artifacts of a call | `artifact` and `put_artifact` for hosts and workers, the lease steps `artifact_read` and `artifact_put`, bounded by `artifacts.*` (4 MiB a put, 64 puts and 32 MiB a call, 1024 reads a call, 256 MiB a run) and by 16 requests at once per worker connection; crash coverage of every new write | `core/src/artifacts.rs`, `runtime/src/worker.rs`; `core/tests/artifacts.rs`, `core/tests/crash_matrix.rs`, `runtime/tests/lease_restart.rs` |
+| Structured output and media | `ChatRequest.structured`, `ChatOutput.structured`, the chat features `structured`, `image` and `document`, image and document blocks bounded by `media.*` (5 MiB a block, 8 MiB a call) | `core/src/engine/media.rs`, `adapters/models/`; `core/tests/models.rs` |
+| Script helpers | `ctx.structured` in the four scripts; the tool convention of the ask helpers in Go, Python and TypeScript, one byte sequence; Go `Trial` with `Close` | `core/src/script.rs`, `bindings/go/script_helpers.go`; the journal fixtures `echo-structured` and `echo-trial-ask` |
+| MCP | Large results through the call's handle; the output schema wrapper; sampling with images for a provider with the `image` feature | `adapters/mcp/`; `adapters/mcp/tests/client.rs`, `adapters/mcp/tests/input.rs`, `runtime/tests/mcp.rs` |
+| Conformance | The category `host-extensions` (ten scenarios) and seven more `workers-*` scenarios, in all four runners | `conformance/scenarios/` |
+
+### Platforms and adapters in phase 4 (not entries of this file)
+
+* **Platforms.** Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
+  macOS: cargo check plus clippy only. The Windows branches this phase added to the bindings were run on Linux
+  with the platform injected, not on Windows; [`docs/releasing.md`](releasing.md) lists them among the owner's
+  test runs.
+* **Stopping runtimes on Windows (WIN-BINDINGS).** Go starts a runtime it owns with `--stdio` on Windows and stops
+  it by closing that input (`internal/httpruntime/stop.go`; the previous draft's console control event needed a
+  foreign call and was removed), and `worker.ServeHTTP` stops on `os.Interrupt` and SIGTERM, which cover Ctrl-C,
+  Ctrl-Break, closing the console, log-off and shutdown. Python handles SIGBREAK with `signal.signal` and, on
+  Windows, only checks that the standard output handle is not shared, warning when it is (redirecting it would
+  need a foreign call, which the rules exclude). TypeScript handles SIGBREAK and starts children with standard
+  output sent to standard error (`childStdio`).
+* **Model adapters.** Anthropic and OpenAI answer structured requests (`output_format`, `response_format`) and send
+  image and document blocks; each declares its chat features, and an answer without the structured value is
+  `model_failed` `no_structured_output`.
+* **Wire recordings (LIVE-TESTS).** `adapters/models/tests/wire/{anthropic,openai}/` hold eight cases per
+  provider (text, tool call, structured, image, refusal, `max_tokens`, stop sequence, unknown event), 48 files
+  with `source` `synthetic` and the model name `recorded-model`. The tests replay them through local servers,
+  check both the request sent and the parse (`wire_recordings_replay`), and check that they are scrubbed and hold
+  no secret and no model identifier (`wire_recordings_are_scrubbed`); `coding/tests/recorded.rs` replays a repair
+  (`a_recorded_model_fixes_the_failing_test`). They were written, not recorded from a live API: no model provider
+  was called and no key was available. The recorder mode (`REINS_LIVE_RECORD_DIR`, in the ignored live tests)
+  is for the owner ([`docs/releasing.md`](releasing.md)).
+* **Child processes that start a new session (Linux).** The resident launcher is a child subreaper and ends every
+  descendant of the command, in its group or not, when the command ends, at its deadline and when it is
+  cancelled; the runtime does the same for a killed worker (see P2). macOS has no subreaper.
+
+### Found and fixed during phase 4
+
+The review of phase 4 and its end-to-end tests found these; each was fixed with a test that fails without the
+fix:
+
+* a process worker's `artifact` and `put_artifact` requests were served without a bound, each in a task of its
+  own; at most 16 of a connection's requests are now served or answered at once, and the connection is not read
+  while none is free (`runtime/src/worker.rs`, with tests in `runtime/tests/workers.rs`);
+* a run's observers were flushed one after another, each with its own deadline, so a run with many observers
+  kept its workers up longer than `observers.flush_ms`; they now share one deadline (`runtime/src/observe.rs`);
+* a wire recording could hold a model identifier outside the member `model`; the scrubber and the recorders now
+  refuse any model name but `recorded-model` (`adapters/models/tests/support/wire.rs`);
+* a Go `Trial` whose script discarded the fork itself asked to discard it again at `Close`; it now records every
+  `workspace.discard` it asked for, as Python and TypeScript do;
+* the Go HTTP client did not route runs to controllers added with `Update`, and a client connected with no served
+  items never did; found by the end-to-end tests of phase 4 and fixed there;
+* the Rust `ScriptController` declared `run_info` but dropped it when the engine served it, so a Rust script read
+  no run information (`core/tests/script.rs::a_script_served_by_the_engine_reads_the_runs_run_info`);
+* five `put_artifact` answer fixtures stated byte counts that did not match their content; `validate.py` now
+  checks the length and digest of every put answer and the offsets of every read chunk (check 17);
+* the three bindings' ask and trial helpers had no shared fixture; the journal fixture `echo-trial-ask` and
+  cases 20 to 24 of `args-digests.json` now pin their requests, and `core/tests/script_fixtures.rs` checks them;
+* in the specification: section 10.12 understated what the launcher ends on Linux and now says what it reaches
+  and what it does not; section 7.7 and 6.8.3 say that a `null` structured value is no answer, as every helper
+  treats it.
+
+### Release steps only the owner can take
+
+What is left is not an entry of this file; [`docs/releasing.md`](releasing.md) lists each step:
+
+* `cargo test --workspace` and the bindings' tests on real Windows and macOS hosts, the Windows branches of the
+  bindings included;
+* live wire recordings with the owner's keys through `REINS_LIVE_RECORD_DIR`, replacing or confirming the
+  synthetic ones;
+* the sign-off of `reins-sys`, the one crate that calls the Win32 API, through `win32job`;
+* the decision whether a release on Windows ships without resource limits;
+* the decision on the one foreign call of the bindings, `SetStdHandle` in the Go worker SDK on Windows;
+* package names and publishing.

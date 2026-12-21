@@ -578,6 +578,8 @@ impl ScriptContext {
     /// `model` entry. A name that is not valid, or a schema that is neither an object nor a
     /// boolean, is `bad_arguments`. An output without `structured` is `model_failed` with
     /// `data.reason` `no_structured_output`, as the runtime answers a provider that wrote none.
+    /// So is a `structured` of `null`, as in every binding (section 6.8.3), even where the schema
+    /// admits it: a script that must receive `null` asks for an object that wraps it.
     pub async fn structured(
         &self,
         role: &str,
@@ -1037,12 +1039,13 @@ impl ScriptController {
         self.journal_limit
     }
 
-    /// The decision for one call, synchronously.
+    /// The decision for one call, synchronously. The script reads the call's own run
+    /// information ([`DecideCall::run_info`], set by the engine once `run_info` is negotiated).
     pub fn decide_now(&self, call: &DecideCall) -> Result<Decision, ErrorObject> {
-        self.decide_with_run_info(call, None)
+        self.decide_with_run_info(call, call.run_info.clone())
     }
 
-    /// The decision for one call whose request carries the run information `run_info`
+    /// The decision for one call with the run information `run_info` in place of the call's own
     /// (capability `run_info`, section 6.1), synchronously: what [`ScriptContext::run_info`]
     /// returns. The journal records nothing of it.
     pub fn decide_with_run_info(

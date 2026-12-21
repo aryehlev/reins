@@ -72,6 +72,17 @@ What it checks, in order:
     and digest_mismatch. The applier refuses what every applier refuses: aliases of `.git` in paths and
     link targets, a NUL byte in a link target, an escaped unpaired surrogate and a mode that is not a
     string in a verification line.
+17. Every artifact put that a fixture answers (sections 7.10 and 8.16, revision 1.4) is answered
+    truthfully: a valid `WorkerPutArtifactReply` or `PutArtifactReply` whose `id` is that of a valid
+    `WorkerPutArtifactRequest` or `PutArtifactRequest`, and the 200 response of every HTTP
+    `artifact_put` fixture, reports in `bytes` the length of the content put (decoded from base64
+    when `encoding` says so) and, when it has a `digest`, the sha256 of that content. Replies that
+    name the same `ref` report the same size and digest. Every chunk of an artifact read that a valid
+    `ArtifactReply` or `WorkerArtifactReply` or the 200 response of an HTTP `artifact` or
+    `artifact_read` fixture holds is consistent: its `content` is `next - offset` bytes (decoded from
+    base64 when `encoding` says so), `next` is at most the artifact's `bytes`, and `eof` is whether
+    `next` equals it; four chunks of revision 1.0 that carry illustrative sizes are exempt and named
+    in READ_ILLUSTRATIVE (a valid fixture never changes).
 
 Exit status is 0 when everything holds and 1 otherwise. `--write-manifest` regenerates
 MANIFEST.json from the files on disk (keeping existing `sha256` pins of schema fixtures; the
@@ -83,6 +94,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import hashlib
 import json
 import re
@@ -2600,6 +2612,166 @@ def check_vdiff(manifest: dict, problems: Problems) -> int:
     return played
 
 
+# --------------------------------------------------------------------------- artifact puts (sections 7.10, 8.16)
+
+PUT_PAIRS = (
+    ("adapter", "WorkerPutArtifactRequest", "WorkerPutArtifactReply"),
+    ("host", "PutArtifactRequest", "PutArtifactReply"),
+)
+
+
+def put_content(params) -> bytes | None:
+    """The bytes an ArtifactPut (or put_artifact params) stores, or None when it cannot be decoded."""
+    if not isinstance(params, dict) or not isinstance(params.get("content"), str):
+        return None
+    if params.get("encoding", "utf8") == "base64":
+        try:
+            return base64.b64decode(params["content"], validate=True)
+        except ValueError:
+            return None
+    return params["content"].encode("utf-8")
+
+
+def check_put_answer(key: str, content: bytes, answer, problems: Problems, by_ref: dict) -> None:
+    """One ArtifactRef answering a put of `content`."""
+    if not isinstance(answer, dict):
+        return
+    if answer.get("bytes") != len(content):
+        problems.add(key, f"answers a put of {len(content)} bytes with bytes {answer.get('bytes')}")
+    digest = "sha256:" + hashlib.sha256(content).hexdigest()
+    if "digest" in answer and answer["digest"] != digest:
+        problems.add(key, f"answers a put with digest {answer['digest']}, but the content's is {digest}")
+    if isinstance(answer.get("ref"), str):
+        by_ref.setdefault(answer["ref"], (key, len(content), digest))
+
+
+def check_artifact_puts(manifest: dict, problems: Problems) -> int:
+    """Check 17: put replies report the size (and digest) of what their request put."""
+    listed = manifest.get("fixtures", {})
+    by_ref: dict[str, tuple] = {}
+    checked = 0
+    unpaired = []
+    for schema, request_name, reply_name in PUT_PAIRS:
+        requests = {}
+        for path in sorted((FIXTURE_DIR / "valid" / schema / request_name).glob("*.json")):
+            try:
+                document = strict_loads(path.read_bytes())
+            except StrictJsonError:
+                continue  # check 4 reports it
+            content = put_content(document.get("params"))
+            if content is not None and document.get("id") is not None:
+                requests[document["id"]] = content
+        for path in sorted((FIXTURE_DIR / "valid" / schema / reply_name).glob("*.json")):
+            key = rel(path)
+            if key not in listed:
+                continue  # check 3 reports it
+            try:
+                document = strict_loads(path.read_bytes())
+            except StrictJsonError:
+                continue
+            answer = document.get("result")
+            if document.get("id") in requests:
+                check_put_answer(key, requests[document["id"]], answer, problems, by_ref)
+                checked += 1
+            else:
+                unpaired.append((key, answer))
+    for path in sorted((HTTP_DIR / "artifact_put").glob("*.json")) if (HTTP_DIR / "artifact_put").exists() else []:
+        try:
+            document = strict_loads(path.read_bytes())
+        except StrictJsonError:
+            continue  # check 14 reports it
+        response = document.get("response", {}) if isinstance(document, dict) else {}
+        if not isinstance(response, dict) or response.get("status") != 200:
+            continue
+        content = put_content(document.get("request", {}).get("body"))
+        if content is None:
+            problems.add(rel(path), "a 200 response to an artifact_put whose body puts no readable content")
+            continue
+        check_put_answer(rel(path), content, response.get("body"), problems, by_ref)
+        checked += 1
+    for key, answer in unpaired:
+        if not isinstance(answer, dict) or answer.get("ref") not in by_ref:
+            continue
+        first, size, digest = by_ref[answer["ref"]]
+        if answer.get("bytes") != size:
+            problems.add(key, f"names the ref {answer['ref']} of {first} ({size} bytes) with bytes {answer.get('bytes')}")
+        if "digest" in answer and answer["digest"] != digest:
+            problems.add(key, f"names the ref {answer['ref']} of {first} with another digest")
+        checked += 1
+    return checked
+
+
+#: Chunks of revision 1.0 whose sizes are illustrative (README.md, section 14): valid fixtures never change.
+READ_ILLUSTRATIVE = frozenset({
+    "fixtures/valid/host/ArtifactReply/middle-of-large-log.json",
+    "fixtures/valid/host/ArtifactReply/unicode-chunk.json",
+    "fixtures/valid/host/ArtifactReply/whole-diff.json",
+    "fixtures/http/artifact/chunk.json",
+})
+
+
+def check_read_chunk(key: str, chunk, problems: Problems) -> bool:
+    """One chunk of an artifact read (an `ArtifactResult`); True when it is consistent."""
+    if not isinstance(chunk, dict) or not isinstance(chunk.get("artifact"), dict):
+        return True  # the schema checks report it
+    content, encoding = chunk.get("content"), chunk.get("encoding")
+    offset, after, size = chunk.get("offset"), chunk.get("next"), chunk["artifact"].get("bytes")
+    if not isinstance(content, str) or not all(isinstance(n, int) for n in (offset, after, size)):
+        return True
+    try:
+        length = len(base64.b64decode(content, validate=True)) if encoding == "base64" else len(content.encode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeEncodeError):
+        problems.add(key, "the content of the chunk cannot be decoded as its encoding says")
+        return False
+    consistent = True
+    if length != after - offset:
+        problems.add(key, f"the chunk holds {length} bytes, but next - offset is {after - offset}")
+        consistent = False
+    if after > size:
+        problems.add(key, f"next {after} is past the artifact's {size} bytes")
+        consistent = False
+    if chunk.get("eof") != (after == size):
+        problems.add(key, f"eof is {chunk.get('eof')} with next {after} and the artifact's {size} bytes")
+        consistent = False
+    return consistent
+
+
+def check_artifact_reads(manifest: dict, problems: Problems) -> int:
+    """Check 17, reads: every chunk a valid reply or an HTTP 200 response holds is consistent."""
+    listed = manifest.get("fixtures", {})
+    chunks: list[tuple[str, object]] = []
+    for schema, name in (("host", "ArtifactReply"), ("adapter", "WorkerArtifactReply")):
+        for path in sorted((FIXTURE_DIR / "valid" / schema / name).glob("*.json")):
+            if rel(path) not in listed:
+                continue  # check 3 reports it
+            try:
+                chunks.append((rel(path), strict_loads(path.read_bytes()).get("result")))
+            except StrictJsonError:
+                continue  # check 4 reports it
+    for operation in ("artifact", "artifact_read"):
+        folder = HTTP_DIR / operation
+        for path in sorted(folder.glob("*.json")) if folder.exists() else []:
+            try:
+                document = strict_loads(path.read_bytes())
+            except StrictJsonError:
+                continue  # check 14 reports it
+            response = document.get("response", {}) if isinstance(document, dict) else {}
+            if isinstance(response, dict) and response.get("status") == 200:
+                chunks.append((rel(path), response.get("body")))
+    checked = 0
+    for key, chunk in chunks:
+        if key in READ_ILLUSTRATIVE:
+            scratch = Problems()
+            if check_read_chunk(key, chunk, scratch):
+                problems.add(key, "is consistent now: remove it from READ_ILLUSTRATIVE")
+            continue
+        check_read_chunk(key, chunk, problems)
+        checked += 1
+    for key in sorted(READ_ILLUSTRATIVE - {key for key, _ in chunks}):
+        problems.add(key, "is named in READ_ILLUSTRATIVE but is not an artifact read fixture")
+    return checked
+
+
 def report(problems: Problems, note: str) -> int:
     """Print every problem and return the exit status of a failed run."""
     print(f"FAILED: {len(problems.items)} problem(s)")
@@ -2655,6 +2827,8 @@ def main(argv=None) -> int:
     operations, http_fixtures = check_http_binding(manifest, schemas, registry, binding, problems)
     journal, journal_digests = check_journal(manifest, registry, problems)
     vdiffs = check_vdiff(manifest, problems)
+    puts = check_artifact_puts(manifest, problems)
+    reads = check_artifact_reads(manifest, problems)
 
     if not args.quiet:
         width = max((len(f"{f.split('.', 1)[0]}/{d}") for f, d, *_ in rows), default=10)
@@ -2670,7 +2844,8 @@ def main(argv=None) -> int:
         f"{total_valid} valid and {total_invalid} invalid fixtures, {malformed} malformed lines, "
         f"{exchanges} exchanges, {quoted} examples and {tables} member tables in README.md, {digests} argument digests, "
         f"{operations} operations in openapi.yaml, {http_fixtures} HTTP fixtures, "
-        f"{journal} journal conversations, {journal_digests} journal digest cases and {vdiffs} verified diffs"
+        f"{journal} journal conversations, {journal_digests} journal digest cases, {vdiffs} verified diffs, "
+        f"{puts} artifact put answers and {reads} artifact read chunks"
     )
     if problems:
         return report(problems, summary)

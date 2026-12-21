@@ -93,15 +93,19 @@
 // wait for child runs (capability children); MCPCall answers the input an MCP server asks for.
 //
 // ScriptCapabilities are what the Rust script controller negotiates, and deadline: children,
-// not signal (a signal is not part of the journal), verify or budget. Capabilities are
-// negotiated per connection, not per controller (see docs/missing-primitives.md, G3). A Go
-// script declares ScriptCapabilities (CapabilityDeclarer), and Connect with
-// Options.Capabilities nil offers only what every served controller that declares its
-// capabilities handles, so a signal to a script's run fails with
-// unsupported_capability as with Rust. On a connection that negotiates more (an explicit
-// Options.Capabilities), a Go script ignores the signals and the budget of its decide
-// requests, and a finish the verification gate rejects fails the run with the gate's error;
-// an Agent refuses such a connection for a script loop.
+// not signal (a signal is not part of the journal), verify or budget. A Go script declares
+// ScriptCapabilities (CapabilityDeclarer). Since revision 1.4 each declaring controller has its
+// own capability set (G3): when the runtime lists the host capability provide, Connect sends
+// the declared sets in the provide that follows hello, and a controller's runs are governed by
+// the base set plus what it declared and the runtime offered (Client.ControllerCapabilities),
+// so a signal to a script's run fails with unsupported_capability as with Rust while a
+// controller that declares signal accepts one. The connection's set still governs controllers
+// that declare nothing and every run on a runtime without provide, so Connect with
+// Options.Capabilities nil still offers in hello only what every declaring controller handles.
+// On a connection that negotiates more without provide (an explicit Options.Capabilities), a Go
+// script ignores the signals and the budget of its decide requests, and a finish the
+// verification gate rejects fails the run with the gate's error; an Agent refuses such a
+// connection for a script loop.
 //
 // # Composition
 //
@@ -128,8 +132,11 @@
 //
 //   - Store is a setting of the runtime process (--store), not of a run: the agent passes it to
 //     the runtime it starts, and refuses it together with an existing Config.Client.
-//   - What a host serves is fixed by its hello: an agent given an existing Config.Client checks
-//     that the client serves what the configuration needs and refuses otherwise.
+//   - What a host serves belongs to its connection, not to a run. Since revision 1.4 it can
+//     change after hello (G2, Client.Update): an agent given an existing Config.Client adds
+//     what the configuration needs and the client does not serve with Update, and refuses the
+//     client only when it cannot change what it serves (a runtime without the host capability
+//     provide, or a worker on a pipe).
 //
 // Credentials never appear in a configuration, an event or a result: the runtime's model
 // adapters read them from the runtime's environment (Options.Env).

@@ -13,21 +13,25 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { PassThrough } from "node:stream";
 
 import {
-  ALL_CAPABILITIES,
   type Action,
+  type ArtifactPut,
   Client,
   type ClientOptions,
+  type ContextRequest,
+  type ContextValue,
   type Controller,
   type DecideCall,
   type Decision,
   type EmitItem,
   type ModelCall,
+  type ObserverBatch,
   type PolicyDecision,
   type PolicyQuery,
+  type Provision,
   ClosedError,
   type HttpClientOptions,
   type Subscription,
@@ -38,6 +42,7 @@ import {
   type Tool,
   type ToolCall,
   type ToolSpec,
+  type Withdrawal,
   allow,
   deny,
   policyDeny,
@@ -65,6 +70,28 @@ import { repoRoot } from "./paths.ts";
 const DEFAULT_TIMEOUT_MS = 10_000;
 /** The remote worker name the host announces over HTTP. */
 const HOST_WORKER = "conformance-host";
+/**
+ * What the host offers in hello when the scenario's host lists no capabilities: all of version 1
+ * up to deadline (conformance/README.md, "The host"), without run_info and the host capabilities
+ * of revision 1.4.
+ */
+const DEFAULT_CAPABILITIES: readonly string[] = [
+  "model",
+  "tool",
+  "finish",
+  "fail",
+  "input",
+  "checkpoint",
+  "signal",
+  "emit",
+  "children",
+  "verify",
+  "workspaces",
+  "budget",
+  "deadline",
+];
+/** The kinds of items a host provides (protocol section 8.15). */
+const KINDS = ["controllers", "tools", "models", "policies", "context_builders", "observers"] as const;
 /**
  * The endpoint's principals other than the host, by the scenario's name for them ("unknown" has
  * none: its token is in no settings).
@@ -180,6 +207,34 @@ async function placeholders(doc: JsonMap, tmp: string): Promise<[string, string]
   }
   if (text.includes("{gobin}")) values.push(["{gobin}", await goTestWorkers()]);
   return values;
+}
+
+/**
+ * The programs and scripts that the scenario's worker commands name (config.workers and
+ * remote_workers) and that do not exist: an absolute executable, and every argument in the
+ * repository or in {gobin}, sorted.
+ */
+export function missingPrograms(doc: JsonMap, values: [string, string][]): string[] {
+  const roots = values.filter(([placeholder]) => placeholder === "{repo}" || placeholder === "{gobin}").map(([, value]) => value);
+  const missing = new Set<string>();
+  const walk = (value: Json | undefined): void => {
+    if (Array.isArray(value)) {
+      for (const member of value) walk(member);
+      return;
+    }
+    if (!isObject(value)) return;
+    const command = value["command"];
+    if (Array.isArray(command) && command.length > 0 && command.every((item) => typeof item === "string")) {
+      (command as string[]).forEach((item, index) => {
+        const named = isAbsolute(item) && (index === 0 || roots.some((root) => item.startsWith(root + sep)));
+        if (named && !existsSync(item)) missing.add(item);
+      });
+    }
+    for (const member of Object.values(value)) walk(member);
+  };
+  walk(doc["steps"]);
+  walk(doc["remote_workers"]);
+  return [...missing].sort();
 }
 
 /** Replaces the placeholders in every string value. */
@@ -316,7 +371,17 @@ export class Host {
 
   view(kind: string, name: string): Json {
     const record = this.record(kind, name);
-    return { invoked: record.invoked, cancelled: record.cancelled, requests: [...record.requests] };
+    const view: JsonMap = { invoked: record.invoked, cancelled: record.cancelled, requests: [...record.requests] };
+    if (kind === "observer") {
+      // The events of all the observer's batches in arrival order, however the runtime cut them.
+      view["events"] = record.requests.flatMap((request) => (isObject(request) && Array.isArray(request["events"]) ? request["events"] : []));
+    }
+    return view;
+  }
+
+  /** Wakes the waiters of calls steps: a request recorded earlier changed. */
+  changed(): void {
+    this.notify();
   }
 
   async wait(kind: string, name: string, expect: Json, timeoutMs: number): Promise<Json> {
@@ -342,15 +407,21 @@ export class Host {
     return isObject(section) ? section : {};
   }
 
-  /** The options of Client.connect and Client.attach that serve the host. */
+  /** The options of Client.connect, Client.attach and Client.connectHTTP that serve the host. */
   options(): ClientOptions {
     const options: ClientOptions = {};
     const capabilities = this.spec["capabilities"];
-    options.capabilities = Array.isArray(capabilities) ? (capabilities as string[]) : [...ALL_CAPABILITIES];
+    options.capabilities = Array.isArray(capabilities) ? (capabilities as string[]) : [...DEFAULT_CAPABILITIES];
     const controllers = this.section("controllers");
     if (Object.keys(controllers).length > 0) {
       const served: Record<string, Controller> = {};
-      for (const name of Object.keys(controllers).sort()) served[name] = this.controller(name, controllers[name] as JsonMap);
+      for (const name of Object.keys(controllers).sort()) {
+        const spec = controllers[name] as JsonMap;
+        const controller = this.controller(name, spec);
+        // What the controller declares (revision 1.4), which the binding provides after hello.
+        if (Array.isArray(spec["capabilities"])) controller.capabilities = spec["capabilities"] as string[];
+        served[name] = controller;
+      }
       options.controllers = served;
     }
     const tools = this.section("tools");
@@ -373,10 +444,12 @@ export class Host {
     }
     const models = this.section("models");
     if (Object.keys(models).length > 0) {
-      const served: Record<string, { call: (call: ModelCall, delta: (item: unknown) => void) => Promise<Json> }> = {};
+      const served: Record<string, { call: (call: ModelCall, delta: (item: unknown) => void) => Promise<Json>; features?: string[] }> = {};
       for (const name of Object.keys(models).sort()) {
         const spec = models[name] as JsonMap;
         served[name] = { call: (call: ModelCall, delta: (item: unknown) => void) => this.model(name, spec, call, delta) };
+        // The chat features the model declares (revision 1.4), provided after hello.
+        if (Array.isArray(spec["features"])) served[name].features = spec["features"] as string[];
       }
       options.models = served;
     }
@@ -388,6 +461,32 @@ export class Host {
         served[name] = { decide: (query: PolicyQuery) => this.policy(name, spec, query) };
       }
       options.policies = served;
+    }
+    const builders = this.section("context_builders");
+    if (Object.keys(builders).length > 0) {
+      const served: Record<string, (request: ContextRequest) => Promise<ContextValue>> = {};
+      for (const name of Object.keys(builders).sort()) {
+        const spec = builders[name] as JsonMap;
+        served[name] = (request: ContextRequest) => this.contextBuilder(name, spec, request);
+      }
+      options.contextBuilders = served;
+    }
+    const observers = this.section("observers");
+    if (Object.keys(observers).length > 0) {
+      const served: Record<string, (batch: ObserverBatch) => Promise<void>> = {};
+      for (const name of Object.keys(observers).sort()) {
+        const spec = observers[name] as JsonMap;
+        served[name] = (batch: ObserverBatch) => this.observer(name, spec, batch);
+      }
+      options.observers = served;
+    }
+    const deferred = this.section("deferred");
+    if (Object.keys(deferred).length > 0) {
+      const selection: Partial<Record<(typeof KINDS)[number], string[]>> = {};
+      for (const kind of KINDS) {
+        if (Array.isArray(deferred[kind])) selection[kind] = deferred[kind] as string[];
+      }
+      options.deferred = selection;
     }
     return options;
   }
@@ -404,6 +503,7 @@ export class Host {
         if (call.signals.length > 0) request["signals"] = wire(call.signals);
         if (call.budget !== undefined) request["budget"] = wire(call.budget);
         if (call.deadlineMs !== undefined) request["deadline_ms"] = call.deadlineMs;
+        if (call.runInfo !== undefined) request["run_info"] = wire(call.runInfo);
         this.invoked("controller", name, request);
         const state = isObject(request["state"]) ? request["state"] : {};
         const step = state["step"] ?? 0;
@@ -449,6 +549,7 @@ export class Host {
     request: Json,
     call: { signal: AbortSignal; deadline: number },
     progress: (delta: unknown) => void,
+    before?: () => Promise<void>,
   ): Promise<{ value: Json; evidence: JsonMap[] }> {
     for (const delta of (reply["progress"] as Json[]) ?? []) {
       try {
@@ -457,6 +558,7 @@ export class Host {
         this.problem(`${kind} ${name}: ${(error as Error).message}`);
       }
     }
+    if (before !== undefined) await before();
     if (reply["block"] === true) {
       const signal = call.signal;
       await new Promise<void>((resolve) => {
@@ -506,9 +608,50 @@ export class Host {
   private async tool(name: string, spec: JsonMap, call: ToolCall, progress: (delta: unknown) => void) {
     const request: JsonMap = { args: wire(call.args) };
     if (call.workspace !== undefined) request["workspace"] = wire(call.workspace);
+    const puts = Array.isArray(spec["puts"]) ? (spec["puts"] as JsonMap[]) : undefined;
+    const refs: Json[] = [];
+    if (puts !== undefined) request["puts"] = refs;
     const index = this.invoked("tool", name, request);
-    const { value, evidence } = await this.answer("tool", name, this.reply(spec, index), request, call, progress);
+    // Revision 1.4: each put of the tool, in order, after the progress items and before the reply or
+    // the hold; the view (and its record) gains the references.
+    const putAll = async (): Promise<void> => {
+      for (const item of puts ?? []) {
+        if (call.artifacts === undefined) {
+          this.problem(`tool ${name}: the binding gives the call no artifacts`);
+          throw new ReinsError("internal", "the call has no artifacts");
+        }
+        try {
+          refs.push(wire(await call.artifacts.put(item as unknown as ArtifactPut)));
+        } catch (error) {
+          if (error instanceof ReinsError) this.problem(`tool ${name}: a put failed: ${error.code}: ${error.message}`);
+          throw error;
+        }
+        this.changed();
+      }
+    };
+    const { value, evidence } = await this.answer("tool", name, this.reply(spec, index), request, call, progress, puts !== undefined ? putAll : undefined);
     return { value, evidence: evidence as never };
+  }
+
+  private async contextBuilder(name: string, spec: JsonMap, context: ContextRequest): Promise<ContextValue> {
+    const args: JsonMap = { role: context.role, args: wire(context.args) };
+    if (context.maxTokens !== undefined) args["max_tokens"] = context.maxTokens;
+    if (context.maxBytes !== undefined) args["max_bytes"] = context.maxBytes;
+    const request: JsonMap = { args };
+    if (context.options !== undefined) request["options"] = wire(context.options);
+    if (context.workspace !== undefined) request["workspace"] = wire(context.workspace);
+    const index = this.invoked("context_builder", name, request);
+    const { value } = await this.answer("context_builder", name, this.reply(spec, index), request, context, () => undefined);
+    return value as unknown as ContextValue;
+  }
+
+  private async observer(name: string, spec: JsonMap, batch: ObserverBatch): Promise<void> {
+    const request: JsonMap = { events: batch.events.map((event) => wire(event)) };
+    if (batch.dropped > 0) request["dropped"] = batch.dropped;
+    const index = this.invoked("observer", name, request);
+    if (Array.isArray(spec["replies"]) && spec["replies"].length > 0) {
+      await this.answer("observer", name, this.reply(spec, index), request, batch, () => undefined);
+    }
   }
 
   private async model(name: string, spec: JsonMap, call: ModelCall, delta: (item: unknown) => void): Promise<Json> {
@@ -1061,6 +1204,9 @@ class Runner {
     // The remote worker serves the host's policies too: it announces them a second time once the
     // response lists the worker capability policies (protocol section 11.6, revision 1.4).
     if (served.policies !== undefined) options.policies = served.policies;
+    if (served.contextBuilders !== undefined) options.contextBuilders = served.contextBuilders;
+    if (served.observers !== undefined) options.observers = served.observers;
+    if (served.deferred !== undefined) options.deferred = served.deferred;
     return within(Client.connectHTTP(server.endpoint, server.tokens.get("conformance-host")!, options), CALL_TIMEOUT_MS, "connecting");
   }
 
@@ -1274,8 +1420,29 @@ class Runner {
       }
       case "await":
         return this.await(client, run, step);
+      case "provide":
+        return this.provide(client, step);
     }
     throw new Problem(`unknown step ${JSON.stringify(op)}`);
+  }
+
+  /**
+   * The step provide (revision 1.4): the named items of the host as hello and the provide that
+   * follows it would send them, and the names to withdraw, through the binding's provide (over
+   * HTTP the remote worker announces again).
+   */
+  private async provide(client: Client, step: JsonMap): Promise<Outcome> {
+    let provision: Provision | undefined;
+    try {
+      if (isObject(step["provides"])) provision = client.provisionFor(step["provides"] as Record<string, string[]>);
+    } catch (error) {
+      if (error instanceof ReinsError) return { failure: wire(error) };
+      throw new Problem(`the binding cannot express the provide: ${(error as Error).message}`);
+    }
+    const withdrawal = isObject(step["withdraw"]) ? (step["withdraw"] as unknown as Withdrawal) : undefined;
+    const outcome = await outcomeOf(client.provide(provision, withdrawal));
+    if (outcome.failure === undefined) outcome.value = { provides: outcome.value ?? null };
+    return outcome;
   }
 
   private async subscribe(client: Client, run: string, step: JsonMap): Promise<Outcome> {
@@ -1571,6 +1738,8 @@ export async function runScenario(source: JsonMap, runtime: string, http = false
       return (error as Error).message;
     }
     const doc = substitute(source, values) as JsonMap;
+    const missing = missingPrograms(doc, values);
+    if (missing.length > 0) return `the scenario's worker programs are missing: ${missing.join(", ")}`;
     for (const [path, content] of Object.entries(isObject(doc["files"]) ? doc["files"] : {})) {
       const target = join(tmp, ...path.split("/"));
       mkdirSync(dirname(target), { recursive: true });

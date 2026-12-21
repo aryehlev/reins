@@ -10,7 +10,8 @@ The plan's section 6 names the tests a release must pass:
 
 This page maps each of these release tests to the tests that cover it in each package, per transport where
 the transport matters. It also lists where coverage is missing, with the reason, and says where the exit
-test of weeks 9–12 and that of child runs are proven. The tested transport and capability matrix of the bindings is
+test of weeks 9–12 and that of child runs are proven, and which tests prove the additions of step 8, phase 4
+(including the wire recordings of the model APIs). The tested transport and capability matrix of the bindings is
 [`conformance/MATRIX.md`](../conformance/MATRIX.md). The four runners regenerate it, and
 `python3 conformance/tools/matrix.py --check` fails when it is out of date.
 
@@ -410,22 +411,29 @@ What needs real hardware or a real network file system, and was **not** verified
 These are the limits of the coverage above, and the reasons for them.
 
 1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. At the end
-   of phase 3: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
-   macOS: cargo check plus clippy only. What step 8, phases 1 to 3 verify instead:
+   of phase 4: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
+   macOS: cargo check plus clippy only. What step 8, phases 1 to 4 verify instead:
 
    | Platform | Verified | Not verified |
    |---|---|---|
-   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`) and of phase 3 (`reins-sys`, the job objects of `reins-tools` `kill_group`, of the runtime's workers and of `reins-mcp` server processes, and the refusal of `workers.limits` and `tools.limits`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that every test that needs `python3` or POSIX is ignored on Windows or sits in a file compiled only on Unix: at the end of phase 3, 98 tests in the adapters and `coding/` and 40 in the runtime are marked, and 6 test files are Unix-only or Linux-only. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. That includes the Windows-only tests of phase 3: `sys/tests/job.rs` (`processes_in_a_job_end_when_its_handle_closes`, `a_raw_handle_can_be_assigned`, `a_grandchild_ends_with_the_job`, `closing_a_job_ends_only_its_own_processes`) and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`. Resource limits: Windows enforces none. `win32job` has no memory or CPU-time limits, so `workers.limits` and `tools.limits` are refused when the settings are loaded, naming the member (an owner decision; [`releasing.md`](releasing.md), section 3). |
+   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`) and of phase 3 (`reins-sys`, the job objects of `reins-tools` `kill_group`, of the runtime's workers and of `reins-mcp` server processes, and the refusal of `workers.limits` and `tools.limits`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that every test that needs `python3` or POSIX is ignored on Windows or sits in a file compiled only on Unix: at the end of phase 3, 98 tests in the adapters and `coding/` and 40 in the runtime are marked, and 6 test files are Unix-only or Linux-only. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. That includes the Windows-only tests of phase 3: `sys/tests/job.rs` (`processes_in_a_job_end_when_its_handle_closes`, `a_raw_handle_can_be_assigned`, `a_grandchild_ends_with_the_job`, `closing_a_job_ends_only_its_own_processes`) and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`. The Windows branches of phase 4 in the bindings ran on Linux with the platform injected, not on Windows: Go `bindings/go/internal/httpruntime` (`TestStopPlan`, `TestStopRequestTakesThePlannedBranch`, and `TestEachStopPlanStopsARealRuntime`, which stops a real runtime with both plans on Linux), Python `bindings/python/tests/test_worker_platform.py` and TypeScript `bindings/typescript/test/worker-platform.test.ts`; Go's `TestGoRemoteWorkerStopsOnInterrupt` is skipped on Windows, so Ctrl-C and Ctrl-Break are checked by hand there ([`releasing.md`](releasing.md), section 3, items 4 and 5). Resource limits: Windows enforces none. `win32job` has no memory or CPU-time limits, so `workers.limits` and `tools.limits` are refused when the settings are loaded, naming the member (an owner decision; [`releasing.md`](releasing.md), section 3). |
    | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). Phase 3: the launcher's parent watch (it polls `getppid` every 100 ms) and its limits are type-checked and pass clippy; the rule that macOS refuses `memory_mb` (it does not enforce `RLIMIT_AS`) is a pure function tested on Linux (`Platform::MacOs`). | Linking and running: there is no macOS SDK, so nothing is linked or run. Of the launcher tests, only `exit_codes_and_signals_are_forwarded`, `the_launcher_refuses_a_parent_that_is_already_gone` and `limits_need_a_launcher_and_their_bounds` would run on a Mac; the parent-death tests are Linux-only, so a worker's end with a killed runtime on macOS is checked by hand ([`releasing.md`](releasing.md), section 3). The sandbox is Linux-only, so on a Mac a tool that declares `sandbox` fails with `isolation_unavailable`. |
 
    Running `cargo test --workspace` on a Windows machine and on a Mac is a release step
    ([`releasing.md`](releasing.md), section 3). These platform specifics also apply:
    * since phase 3 every worker, MCP server and command starts through the resident launcher, which kills its
      process group when its parent dies (it polls `getppid` every 100 ms on Linux and macOS; on Windows the
-     launcher and what it starts are in a kill-on-close job object). A process that leaves the launcher's
-     process group with `setsid` is not followed at the `process` level
-     (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_the_process_level`); only the `sandbox`
-     level, whose PID namespace ends with the command, contains it;
+     launcher and what it starts are in a kill-on-close job object). Since phase 4 the launcher is a child
+     subreaper on Linux and ends every live descendant, also one that left its process group with `setsid`, when
+     the command ends, at its deadline and when its parent dies
+     (`adapters/tools/tests/launch.rs::children_in_a_new_session_die_when_the_command_ends`,
+     `::children_in_a_new_session_die_at_the_deadline`, `::children_in_a_new_session_die_with_the_parent`), and the
+     runtime does the same for a killed worker
+     (`runtime/tests/adversarial_workers.rs::a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own`).
+     Without the launcher such a process outlives the command
+     (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_a_command_without_a_launcher`), and macOS
+     has no subreaper, so there it is not followed at the `process` level; the descendants of a launcher that is
+     killed outright are not reached either (protocol section 10.12);
    * the sandbox (`--sandbox-exec`: user, mount, PID and network namespaces) is Linux-only; it hides `/run`,
      `/var/run` and `XDG_RUNTIME_DIR`, not every socket a machine may have elsewhere;
    * the runtime's no-terminal test reads `/proc` and uses `setsid(1)`, so it is Linux-only;
@@ -458,13 +466,24 @@ These are the limits of the coverage above, and the reasons for them.
    * `unsupported_version` over HTTP: the same tests;
    * malformed requests to the runtime: `runtime/tests/http.rs::bodies_are_limited_typed_and_parsed` and
      `::paths_queries_and_versions_are_examined_in_order`.
-5. **Live model providers.** Model streams are cancelled against local fake servers only. These live tests
-   are opt-in and were not run:
-   * `adapters/models/tests/anthropic.rs::live_smoke_test`;
-   * `adapters/models/tests/openai.rs::live_smoke_test`;
+5. **Live model providers.** No test calls a model provider; model streams are cancelled against local fake
+   servers only. Since phase 4 the adapters are also checked against wire recordings
+   ([The wire recordings](#the-wire-recordings-step-8-phase-4)), but those recordings are synthetic: written
+   against local mock servers, not recorded from the APIs. These live tests are opt-in and were not run:
+   * `adapters/models/tests/anthropic.rs::live_smoke_test` and `::live_wire_cases`;
+   * `adapters/models/tests/openai.rs::live_smoke_test` and `::live_wire_cases`;
    * `coding/tests/live.rs::a_live_model_fixes_the_failing_test`.
 
-   They need API keys and network access.
+   They need API keys and network access. With `REINS_LIVE_RECORD_DIR` set they also write scrubbed recordings,
+   which the owner can commit next to or instead of the synthetic ones ([`releasing.md`](releasing.md),
+   section 3, item 8). Only live runs catch:
+   * an API that no longer answers as recorded: a renamed or added stream event, a moved usage member, another
+     shape of a refusal or of a stop reason;
+   * what the APIs accept today: whether a structured-output request with the adapters' schema adaptations, an
+     image or a document block of a given type and size, or a tool result with an image is taken or refused;
+   * authentication, rate limits, retries against real `retry-after` answers and the timing of a cancelled
+     stream on the provider's side;
+   * the coding loop with a real model, whose answers no recording fixes in advance.
 6. **Go workers.** Until step 8 the Go binding had no worker SDK, and Go took part in mixed-language runs as a
    host only (`bindings/go/mixed_test.go`, `examples/port`). Since phase 1 of step 8 Go is a worker language
    too (the package `worker`):
@@ -534,3 +553,36 @@ its twin on memory workspaces, `core/tests/children.rs::exit_test_on_memory_work
 In every binding the same tree runs end to end against the real runtime, over pipes and HTTP, through the
 conformance category `children` (nine scenarios, among them `children-conflict` for the conflict, and
 `children-recovery-kill-during-join` for a runtime killed during the join).
+
+## The additions of step 8, phase 4
+
+Not release tests of the plan's list, but the features of protocol revision 1.4, phase 4, and the tests that
+prove them; each also has a conformance scenario that all four runners play over pipes and over HTTP where it
+applies ([`conformance/MATRIX.md`](../conformance/MATRIX.md): 136 plays passed and 38 not applicable of 174 per
+runner, and the 3 `raw` scenarios).
+
+| Feature | Tests |
+|---|---|
+| Run information (`run_info`) | `core/tests/run_info.rs::run_info_lists_exactly_the_runs_tools`, `::every_decide_request_of_the_run_carries_the_same_run_info`, `::the_store_never_holds_run_info`, `::run_info_over_the_bound_refuses_start`, `::run_info_after_recovery_describes_the_new_resolution`; `core/tests/script.rs::a_script_served_by_the_engine_reads_the_runs_run_info`; `core/tests/agent.rs::start_with_passes_per_run_options_to_the_factory`; scenarios `host-extensions-run-info`, `host-extensions-run-info-not-negotiated`, `workers-run-info` |
+| Capability sets per controller | `runtime/tests/provide.rs`; Go `bindings/go/phase4_test.go::TestPerControllerCapabilitiesAndRunInfo`, Python `tests/test_extensions_runtime.py::test_each_controller_has_its_own_capabilities_and_run_information`, TypeScript "each controller has its own capabilities and run information"; scenarios `host-extensions-controller-capabilities`, `workers-controller-capabilities` |
+| `provide` | `runtime/tests/provide.rs`; Go `TestUpdateAddsAndWithdraws`, Python `test_provide_adds_and_withdraws_what_the_host_serves`, TypeScript "provide adds and withdraws what the host serves"; scenarios `host-extensions-provide`, `host-extensions-provide-not-negotiated`, `workers-update` |
+| Served context builders and observers | `core/tests/context.rs` (among them `observers_of_one_run_never_receive_deltas`), `runtime/tests/served.rs`, `runtime/src/observe.rs` (unit tests, among them `the_observers_of_a_run_are_flushed_until_the_same_instant`); Go `TestServedContextBuilderAndObserver`, Python `test_a_served_context_builder_and_observer`, TypeScript "a context builder and an observer the host serves"; scenarios `host-extensions-context-builder`, `host-extensions-observer`, `workers-context-builder` |
+| Artifacts of a call | `core/tests/artifacts.rs`; crash coverage `core/tests/crash_matrix.rs::the_case_artifacts_survives_a_fault_at_every_write_and_in_recovery` and `runtime/tests/lease_restart.rs::a_crash_at_the_artifact_put_of_a_leased_call_loses_nothing_the_worker_was_told`; the bound on a worker's requests `runtime/tests/workers.rs::a_worker_that_does_not_read_its_replies_is_not_read_from`; `adapters/mcp/tests/client.rs::large_result_spills_through_the_call_handle`; `examples/port/harness/worker_test.go::TestParityWorkerBaselineByReference`; Go `TestArtifactsMediaStructuredAndAsk`, Python `test_artifacts_media_and_structured_requests`, TypeScript "artifacts, media and structured requests"; scenarios `host-extensions-put-artifact`, `workers-artifacts`; the fixtures are checked by `protocol/tools/validate.py` (check 17) |
+| Structured output and media | `core/tests/models.rs`; `adapters/models/tests/anthropic.rs` and `openai.rs` (structured requests, image and document blocks, `no_structured_output`); `adapters/mcp/tests/input.rs::sampling_with_images_asks_for_image_blocks`, `runtime/tests/mcp.rs::sampling_with_an_image_needs_a_provider_with_the_image_feature`; the journal fixture `echo-structured`, replayed by `core/tests/script_fixtures.rs` and the three bindings; scenarios `host-extensions-structured-model`, `host-extensions-image-content`, `workers-structured-model`, `workers-image-content` |
+| Ask and trial helpers | the journal fixture `echo-trial-ask` and cases 20 to 24 of `args-digests.json` (`core/tests/script_fixtures.rs::the_trial_and_ask_conversation_pins_the_helpers_requests`); Go `bindings/go/script_helpers_test.go::TestTrialDiscardedByTheScriptIsNotDiscardedAgain` and `phase4_test.go::TestTrialCloseDiscardsAgainstTheRuntime`, Python `test_a_trial_discards_its_fork_on_exit`, TypeScript "a trial discards its fork at its end" |
+| MCP output schemas | `adapters/mcp/tests/client.rs::output_schema_wraps_the_servers_schema`, `runtime/tests/mcp.rs::run_info_carries_the_mcp_output_schema` |
+
+### The wire recordings (step 8, phase 4)
+
+`adapters/models/tests/wire/anthropic/` and `adapters/models/tests/wire/openai/` hold eight cases per provider
+(text, tool call, structured output, image, refusal, `max_tokens`, stop sequence, an unknown stream event), each a
+`request.json`, a `response.sse` and a `meta.json`: 48 files, with `"source": "synthetic"` and the model name
+`recorded-model`. `wire_recordings_replay` (in `adapters/models/tests/anthropic.rs` and `openai.rs`) sends every case
+through the real adapter to a local server that answers with the recorded stream, and checks that the request body
+equals `request.json` and that the output, stop reason, usage, structured value and number of deltas equal what
+`meta.json` expects. `wire_recordings_are_scrubbed` checks that every file is at the fixed point of the scrubber
+and holds no secret, no e-mail address and no model identifier, and that tampered copies are refused.
+`coding/tests/recorded.rs::a_recorded_model_fixes_the_failing_test` replays a recorded repair
+(`coding/tests/fixtures/repair.jsonl`) through the coding loop. `REINS_WIRE_WRITE=1` rewrites the synthetic cases;
+`REINS_LIVE_RECORD_DIR`, with the ignored live tests and the owner's keys, records live ones (gap 5 says what only
+those catch).

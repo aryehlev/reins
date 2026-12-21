@@ -258,13 +258,17 @@ string_enum! {
         Tool = "tool",
         /// A model provider. Provided by workers and hosts.
         Model = "model",
-        /// A policy. Provided by hosts only.
+        /// A policy. Provided by hosts, and by workers with the worker capability `policies`
+        /// (revision 1.4).
         Policy = "policy",
-        /// Reserved: a context builder inside the runtime. Never on the wire in version 1.
+        /// A context builder. Provided by hosts with the host capability `provide` and by
+        /// workers with the worker capability `provide` (section 7.9, revision 1.4).
         Context = "context",
-        /// Reserved: a verifier inside the runtime. Never on the wire in version 1.
+        /// Reserved: a verifier is never invoked on the wire. A verifier is a tool that returns
+        /// evidence, which the runtime binds to the candidate revision (sections 5.3 and 10.9).
         Verifier = "verifier",
-        /// Reserved: an observer inside the runtime. Never on the wire in version 1.
+        /// An observer. Provided by hosts with the host capability `provide` and by workers with
+        /// the worker capability `provide` (section 7.9, revision 1.4).
         Observer = "observer",
     }
 }

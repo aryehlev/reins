@@ -222,17 +222,19 @@ class Handler(BaseHTTPRequestHandler):
         params = message.get("params") or {}
         if method is None:
             # An answer of the client to a request of the server; "answering" counts the answers
-            # being received at once.
+            # being received at once. The count goes down before the response is sent: once the
+            # client has the response it may post its next answer, which a count lowered only
+            # after the response would see as one more in flight than the client has.
             with lock:
                 state["answering"] += 1
                 answering = state["answering"]
             record({"event": "answer", "id": id_, "message": message, "headers": headers, "answering": answering})
             try:
                 time.sleep(args.answer_hold_ms / 1000.0)
-                self.send_empty(202)
             finally:
                 with lock:
                     state["answering"] -= 1
+            self.send_empty(202)
             return
         record(
             {

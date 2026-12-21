@@ -30,6 +30,15 @@
 // then a policy query is answered with unsupported_capability. A run names such a policy with
 // workerPolicy(worker, name) of "reins".
 //
+// The worker capabilities provide and artifacts (revision 1.4) are listed the same way, only when
+// the runtime offers them. provide carries what hello could not before: the capabilities a
+// controller declares (controller.capabilities: the runtime then governs its runs by them, not by
+// the worker's capabilities), the chat features a model declares (model.features), and the
+// context builders (options.contextBuilders, served as context:<name>) and observers
+// (options.observers, observer:<name>). artifacts lets a served tool or controller use
+// call.artifacts: a tool puts and reads artifacts of its run, a controller reads them (section
+// 7.10); a remote worker does the same through the lease steps of the request's lease.
+//
 // Standard output is the protocol channel of a worker the runtime starts: a child process that
 // inherits it writes into the protocol. Node cannot move the descriptor (it has no dup2 without a
 // native addon), so give spawned children stdio childStdio (["ignore", 2, 2]: their output goes to
@@ -39,23 +48,25 @@
 import { readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 
-import { ReinsError } from "./errors.ts";
-import { type JsonNumber, type TreeObject, blank, parseMessage, stringify, toPlain } from "./json.ts";
+import { ClosedError, type ErrorObject, ReinsError } from "./errors.ts";
+import { CallArtifacts, type ContextBuilder, type ContextBuilderFunction, type Observer, type ObserverFunction } from "./extensions.ts";
+import { type JsonNumber, type Tree, type TreeObject, blank, parseMessage, stringify, toPlain } from "./json.ts";
 import {
   Responder,
   SUPPORTED,
   encodeLine,
   invalid,
-  namedItems,
+  needsProvide,
   servedCapabilities,
   servedMaps,
+  servedProvides,
   splitLines,
   surrogateError,
   versionError,
   versionOK,
 } from "./internal/peer.ts";
 import { def, validator } from "./internal/schema.ts";
-import { Endpoint, type HttpTlsOptions, Leaser, NAME, announcement } from "./http.ts";
+import { Endpoint, type HttpTlsOptions, Leaser, NAME } from "./http.ts";
 import {
   type Controller,
   type ControllerFunction,
@@ -64,9 +75,17 @@ import {
   type Policy,
   type PolicyFunction,
   type Tool,
-  normalizedSpec,
 } from "./served.ts";
-import { type HelloResult, POLICIES, PROTOCOL_VERSION, VERSION } from "./types.ts";
+import { ARTIFACTS, type HelloResult, POLICIES, PROTOCOL_VERSION, PROVIDE, VERSION } from "./types.ts";
+
+/** The worker capabilities a worker lists only when the runtime offers them (revision 1.4). */
+const WORKER_ONLY: readonly string[] = [POLICIES, PROVIDE, ARTIFACTS];
+
+/** The replies a worker gets to its own requests (section 7.10, revision 1.4). */
+const WORKER_REPLY_DEFINITIONS: Readonly<Record<string, string>> = {
+  artifact: "WorkerArtifactReply",
+  put_artifact: "WorkerPutArtifactReply",
+};
 
 /** What a worker serves and how. */
 export interface ServeOptions {
@@ -82,6 +101,17 @@ export interface ServeOptions {
    * runtime's hello offers the worker capability policies (revision 1.4).
    */
   policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+  /**
+   * Context builders by name (section 7.9, revision 1.4), served as context:<name>; a run names
+   * one in context.builder. They are provided only when the runtime's hello offers the worker
+   * capability provide.
+   */
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+  /**
+   * Observers by name (section 7.9, revision 1.4), served as observer:<name>; a run names one in
+   * observers. They are provided only when the runtime's hello offers the worker capability provide.
+   */
+  observers?: Readonly<Record<string, Observer | ObserverFunction>>;
   /** Names the worker in hello. Default "reins-ts-worker". */
   name?: string;
   /** Its version in hello. Default the binding's VERSION. */
@@ -89,8 +119,8 @@ export interface ServeOptions {
   /**
    * The capabilities the worker answers in hello. Absent means every capability of version 1,
    * narrowed to what every served controller that declares its capabilities handles (a script does).
-   * The worker capability policies is not taken from here: it is listed when policies are served
-   * and the runtime offers it.
+   * The worker capabilities policies, provide and artifacts are not taken from here: each is
+   * listed when what it serves is served and the runtime offers it.
    */
   capabilities?: readonly string[];
   /** Where requests come from. Default process.stdin. */
@@ -122,11 +152,18 @@ export interface ServeOptions {
  * graceMs of the end; with exit (the default for standard input) the process ends instead.
  */
 export async function serve(options: ServeOptions = {}): Promise<boolean> {
-  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models, policies: options.policies });
+  const served = servedMaps({
+    controllers: options.controllers,
+    tools: options.tools,
+    models: options.models,
+    policies: options.policies,
+    contextBuilders: options.contextBuilders,
+    observers: options.observers,
+  });
   const name = options.name || "reins-ts-worker";
   const version = options.version || VERSION;
   const capabilities = (options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers)).filter(
-    (capability) => capability !== POLICIES,
+    (capability) => !WORKER_ONLY.includes(capability),
   );
   const input = options.input ?? process.stdin;
   const exit = options.exit ?? options.input === undefined;
@@ -183,17 +220,78 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
     },
     "worker",
   );
+  // The worker's own requests (section 7.10): artifact and put_artifact of a request in flight,
+  // with ids w1, w2, ...; a line without op and event is the reply to one of them.
+  const pending = new Map<string, { op: string; settle: (outcome: { result: Tree } | { error: Error }) => void }>();
+  let next = 0;
+  const failPending = (error: Error) => {
+    for (const call of pending.values()) call.settle({ error });
+    pending.clear();
+  };
+  const request = (op: string, params: Record<string, unknown>): Promise<Tree> => {
+    if (closed) return Promise.reject(new ClosedError("the worker's connection to the runtime has ended"));
+    const id = `w${++next}`;
+    let line: string;
+    try {
+      line = encodeLine({ v: PROTOCOL_VERSION, id, op, params });
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise<Tree>((resolve, reject) => {
+      pending.set(id, { op, settle: (outcome) => ("error" in outcome ? reject(outcome.error) : resolve(outcome.result)) });
+      send(line);
+    });
+  };
+  const reply = (message: TreeObject, id: string, surrogate: string | undefined) => {
+    const call = pending.get(id);
+    if (call === undefined) {
+      say(`reins: discarded a reply whose id ${JSON.stringify(id)} matches no request of this worker`);
+      return;
+    }
+    pending.delete(id);
+    if (!versionOK(message["v"])) return call.settle({ error: versionError(message["v"]) });
+    if (Object.hasOwn(message, "error")) {
+      const problem = validator().validate(def("common.schema.json", "ErrorReply"), message);
+      if (problem !== undefined) return call.settle({ error: invalid(problem, `the error reply to ${call.op} does not validate: `) });
+      if (surrogate !== undefined) return call.settle({ error: surrogateError(surrogate) });
+      return call.settle({ error: ReinsError.fromObject(toPlain(message["error"]!) as unknown as ErrorObject) });
+    }
+    const problem = validator().validate(def("adapter.schema.json", WORKER_REPLY_DEFINITIONS[call.op]!), message);
+    if (problem !== undefined) return call.settle({ error: invalid(problem, `the reply to ${call.op} does not validate: `) });
+    if (surrogate !== undefined) return call.settle({ error: surrogateError(surrogate) });
+    call.settle({ result: message["result"]! });
+  };
+  responder.callArtifacts = (id, message, create) => {
+    const run = typeof message["run"] === "string" ? message["run"] : "";
+    const check = () => {
+      if (!responder.artifactsListed) {
+        throw new ReinsError("unsupported_capability", "the worker capability artifacts was not negotiated with the runtime", {
+          data: { capability: "artifacts" },
+        });
+      }
+    };
+    return new CallArtifacts(
+      id,
+      run,
+      create,
+      async (put) => {
+        check();
+        return toPlain(await request("put_artifact", { invoke: id, ...put }));
+      },
+      async (params) => {
+        check();
+        return toPlain(await request("artifact", { invoke: id, ...params }));
+      },
+    );
+  };
+
   output.on("error", (error: Error) => {
     if (closed) return;
     say(`writing the replies failed: ${error.message}`);
     closed = true;
+    failPending(new ClosedError(`writing to the runtime failed: ${error.message}`));
     responder.abortAll(new DOMException("the output of the worker failed", "AbortError"));
   });
-
-  const provides: Record<string, unknown> = {};
-  if (served.controllers.size > 0) provides["controllers"] = namedItems(served.controllers);
-  if (served.tools.size > 0) provides["tools"] = [...served.tools.values()].map((tool) => normalizedSpec(tool.spec));
-  if (served.models.size > 0) provides["models"] = namedItems(served.models);
 
   const hello = (message: TreeObject, id: string, surrogate: string | undefined) => {
     const problem = validator().validate(def("adapter.schema.json", "WorkerHelloRequest"), message);
@@ -210,15 +308,22 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
         }),
       );
     }
-    // The worker capability policies (section 7.2): listed, with provides.policies, only when the
-    // runtime offers it; a later hello without it withdraws them.
-    const offered = message["capabilities"];
-    const listed = served.policies.size > 0 && Array.isArray(offered) && offered.includes(POLICIES);
+    // The worker capabilities policies, provide and artifacts (sections 7.2 and 7.10): each listed
+    // only when the runtime offers it and something served needs it; a later hello without one
+    // withdraws what it carried.
+    const offered = Array.isArray(message["capabilities"]) ? message["capabilities"] : [];
+    const listed = served.policies.size > 0 && offered.includes(POLICIES);
+    const provide = offered.includes(PROVIDE) && needsProvide(served);
+    const artifacts = offered.includes(ARTIFACTS) && (served.tools.size > 0 || served.controllers.size > 0);
+    const answered = [...capabilities];
+    if (listed) answered.push(POLICIES);
+    if (provide) answered.push(PROVIDE);
+    if (artifacts) answered.push(ARTIFACTS);
     const result = {
       protocol: PROTOCOL_VERSION,
       worker: { name, version },
-      capabilities: listed ? [...capabilities, POLICIES] : capabilities,
-      provides: listed ? { ...provides, policies: namedItems(served.policies) } : provides,
+      capabilities: answered,
+      provides: servedProvides(served, listed, provide),
     };
     let line: string;
     try {
@@ -227,6 +332,7 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
       return responder.sendError(id, new ReinsError("internal", `the hello reply cannot be encoded: ${(error as Error).message}`));
     }
     responder.policiesListed = listed;
+    responder.artifactsListed = artifacts;
     if (!closed) send(line);
   };
 
@@ -252,6 +358,11 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
       else responder.cancel(id);
       return;
     }
+    if (!hasOp && !Object.hasOwn(message, "event") && responder.artifactsListed) {
+      // With the worker capability artifacts the worker sends requests of its own (section 7.10).
+      reply(message, id, surrogate);
+      return;
+    }
     if (!versionOK(message["v"])) {
       responder.sendError(id, versionError(message["v"]));
       return;
@@ -272,6 +383,7 @@ export async function serve(options: ServeOptions = {}): Promise<boolean> {
     const error = await splitLines(input, handle, () => say("reins: discarded a line longer than 16 MiB"));
     if (error !== undefined) say(`reins: reading the requests failed: ${error.message}`);
     closed = true;
+    failPending(new ClosedError("the input of the worker ended"));
     responder.abortAll(new DOMException("the input of the worker ended", "AbortError"));
     stopped = await responder.waitHandlers(graceMs);
     if (!stopped) say(`reins: a handler did not return within ${graceMs} ms of the end of the input; its reply is not sent`);
@@ -365,6 +477,12 @@ export interface ServeHTTPOptions {
    * capability policies: the worker then announces again with them (section 11.6).
    */
   policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+  /**
+   * Context builders and observers by name (section 7.9, revision 1.4), announced in the second
+   * announcement once the runtime's answer lists the worker capability provide.
+   */
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+  observers?: Readonly<Record<string, Observer | ObserverFunction>>;
   /** The runtime's HTTP endpoint (https://, or http:// to a loopback address). Default $REINS_URL. */
   url?: string;
   /**
@@ -437,12 +555,20 @@ function httpSettings(options: ServeHTTPOptions): { url: string; token: string; 
  * handler gets an AbortSignal that the request's cancellation, its deadline or the stop aborts;
  * deltas and the reply go to its lease. Policies are announced in a second announcement once the
  * runtime's answer to the first lists the worker capability policies, and again after every
- * announcement the runtime asks for. Resolves with whether every handler returned within graceMs
+ * announcement the runtime asks for; so is what needs the worker capability provide (controllers'
+ * declared capabilities, models' chat features, context builders, observers) once it lists that. Resolves with whether every handler returned within graceMs
  * of the stop; with exit (the default without a signal) the process ends instead.
  */
 export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean> {
   const { url, token, worker } = httpSettings(options);
-  const served = servedMaps({ controllers: options.controllers, tools: options.tools, models: options.models, policies: options.policies });
+  const served = servedMaps({
+    controllers: options.controllers,
+    tools: options.tools,
+    models: options.models,
+    policies: options.policies,
+    contextBuilders: options.contextBuilders,
+    observers: options.observers,
+  });
   const name = options.name || "reins-ts-worker";
   const version = options.version || VERSION;
   const capabilities = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
@@ -461,15 +587,7 @@ export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean
     }
   };
   const endpoint = new Endpoint(url, token, { requestTimeoutMs: options.requestTimeoutMs, tls: options.tls });
-  const leaser = new Leaser(
-    endpoint,
-    served,
-    worker,
-    announcement(served, name, version, capabilities),
-    say,
-    options.leases ?? 16,
-    announcement(served, name, version, capabilities, true),
-  );
+  const leaser = new Leaser(endpoint, served, worker, { name, version, capabilities }, say, options.leases ?? 16);
 
   let stop: AbortSignal;
   let removeHandlers = () => {};

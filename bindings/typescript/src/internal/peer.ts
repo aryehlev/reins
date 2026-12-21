@@ -7,12 +7,14 @@ import type { Readable } from "node:stream";
 import { type ErrorObject, ReinsError, describeThrown, errorFor } from "../errors.ts";
 import type { ReinsEvent } from "../events.ts";
 import type {
+  CallArtifacts,
   ContextBuilder,
   ContextBuilderFunction,
   ContextRequest,
   ObserverBatch,
   Observer,
   ObserverFunction,
+  ProvidedNames,
   Provision,
 } from "../extensions.ts";
 import {
@@ -42,8 +44,9 @@ import {
   deadlineOf,
   decideCall,
   decisionReply,
+  normalizedSpec,
 } from "../served.ts";
-import { ALL_CAPABILITIES, type NamedItem, PROTOCOL_VERSION, type ProvidedController, type ProvidedModel } from "../types.ts";
+import { ALL_CAPABILITIES, type NamedItem, PROTOCOL_VERSION, type ProvidedController, type ProvidedModel, type ToolSpec } from "../types.ts";
 import { SchemaError, def, validator } from "./schema.ts";
 import { fireAt } from "./timer.ts";
 
@@ -202,34 +205,229 @@ export interface Served {
   contextBuilders: Map<string, ContextBuilder>;
   /** Observers, served as observer:<name> (revision 1.4). */
   observers: Map<string, Observer>;
+  /**
+   * Names served but not provided, per kind (KINDS): left out of hello, of the provide that
+   * follows it and of a remote worker's announcement until a provide names them (deferred), or
+   * withdrawn by one (revision 1.4).
+   */
+  withheld: Map<Kind, Set<string>>;
+}
+
+/** The kinds of what a host or a worker provides, in the order of provides (revision 1.4). */
+export const KINDS = ["controllers", "tools", "models", "policies", "context_builders", "observers"] as const;
+/** One of KINDS. */
+export type Kind = (typeof KINDS)[number];
+/** Names per kind (a Withdrawal, the names of a Provision, ProvidedNames). */
+export type Selection = Partial<Record<Kind, readonly string[]>>;
+
+/** The map of a kind. */
+export function servedOf(served: Served, kind: Kind): Map<string, unknown> {
+  switch (kind) {
+    case "controllers":
+      return served.controllers;
+    case "tools":
+      return served.tools;
+    case "models":
+      return served.models;
+    case "policies":
+      return served.policies;
+    case "context_builders":
+      return served.contextBuilders;
+    case "observers":
+      return served.observers;
+  }
+}
+
+/** The names of a kind that are provided (served and not withheld), sorted. */
+export function shownNames(served: Served, kind: Kind): string[] {
+  const withheld = served.withheld.get(kind);
+  return [...servedOf(served, kind).keys()].filter((name) => withheld === undefined || !withheld.has(name)).sort();
+}
+
+/**
+ * Names per kind from a Withdrawal, ProvidedNames, a Provision (each item's name) or a record of
+ * the same shape; a key that is not a kind is a TypeError.
+ */
+export function selectionOf(selection: unknown): Selection {
+  if (selection === undefined || selection === null) return {};
+  if (typeof selection !== "object" || Array.isArray(selection)) throw new TypeError("reins: a selection is an object of names per kind");
+  const out: Selection = {};
+  for (const [kind, names] of Object.entries(selection as Record<string, unknown>)) {
+    if (!(KINDS as readonly string[]).includes(kind)) throw new TypeError(`reins: ${JSON.stringify(kind)} is not a kind of provided item (${KINDS.join(", ")})`);
+    if (names === undefined || names === null) continue;
+    if (!Array.isArray(names)) throw new TypeError(`reins: the names of ${kind} are a list`);
+    out[kind as Kind] = names.map((item: unknown) => {
+      if (typeof item === "string") return item;
+      if (typeof item === "object" && item !== null && typeof (item as { name?: unknown }).name === "string") return (item as { name: string }).name;
+      throw new TypeError(`reins: an item of ${kind} has no name`);
+    });
+  }
+  return out;
+}
+
+/** Leaves the names of selection out of what is provided. */
+export function withhold(served: Served, selection: unknown): void {
+  for (const [kind, names] of Object.entries(selectionOf(selection)) as [Kind, string[]][]) {
+    let set = served.withheld.get(kind);
+    if (set === undefined) served.withheld.set(kind, (set = new Set()));
+    for (const name of names) set.add(name);
+  }
+}
+
+/** Provides the names of selection again. */
+export function release(served: Served, selection: unknown): void {
+  for (const [kind, names] of Object.entries(selectionOf(selection)) as [Kind, string[]][]) {
+    const set = served.withheld.get(kind);
+    if (set === undefined) continue;
+    for (const name of names) set.delete(name);
+  }
+}
+
+/** Serves what other serves too; an item whose kind and name are served already is replaced. */
+export function addServed(served: Served, other: Served): void {
+  for (const kind of KINDS) {
+    const into = servedOf(served, kind);
+    for (const [name, item] of servedOf(other, kind)) into.set(name, item);
+  }
+}
+
+/** What is provided, per kind, each list sorted (as ProvideResult reports it). */
+export function providedNames(served: Served): ProvidedNames {
+  return {
+    controllers: shownNames(served, "controllers"),
+    tools: shownNames(served, "tools"),
+    models: shownNames(served, "models"),
+    policies: shownNames(served, "policies"),
+    context_builders: shownNames(served, "context_builders"),
+    observers: shownNames(served, "observers"),
+  };
+}
+
+/** {name, description?} of each provided item of a kind, by name. */
+function shownItems(served: Served, kind: Kind): NamedItem[] {
+  const items = servedOf(served, kind) as Map<string, { description?: string }>;
+  return shownNames(served, kind).map((name) => {
+    const description = items.get(name)!.description;
+    return description === undefined || description === "" ? { name } : { name, description };
+  });
+}
+
+function declaredOf(list: readonly string[] | undefined): string[] | undefined {
+  return list === undefined ? undefined : [...new Set(list)];
+}
+
+/**
+ * The provides of hello, of a worker's hello result or of a remote worker's announcement: each
+ * list only when it is not empty, without what is withheld; the policies only with policies.
+ * With extended (the capability provide is negotiated, revision 1.4) each controller that
+ * declares its capabilities lists them, each model that declares chat features lists them, and
+ * the context builders and observers are listed.
+ */
+export function servedProvides(served: Served, policies: boolean, extended: boolean): Record<string, unknown> {
+  const provides: Record<string, unknown> = {};
+  const controllers = shownItems(served, "controllers") as ProvidedController[];
+  if (extended) {
+    for (const item of controllers) {
+      const declared = declaredOf(served.controllers.get(item.name)!.capabilities);
+      if (declared !== undefined) item.capabilities = declared;
+    }
+  }
+  if (controllers.length > 0) provides["controllers"] = controllers;
+  const withheldTools = served.withheld.get("tools");
+  const tools = [...served.tools.entries()].filter(([name]) => withheldTools === undefined || !withheldTools.has(name));
+  if (tools.length > 0) provides["tools"] = tools.map(([, tool]) => normalizedSpec(tool.spec));
+  const models = shownItems(served, "models") as ProvidedModel[];
+  if (extended) {
+    for (const item of models) {
+      const features = declaredOf(served.models.get(item.name)!.features);
+      if (features !== undefined && features.length > 0) item.features = features;
+    }
+  }
+  if (models.length > 0) provides["models"] = models;
+  if (policies) {
+    const items = shownItems(served, "policies");
+    if (items.length > 0) provides["policies"] = items;
+  }
+  if (extended) {
+    for (const kind of ["context_builders", "observers"] as const) {
+      const items = shownItems(served, kind);
+      if (items.length > 0) provides[kind] = items;
+    }
+  }
+  return provides;
 }
 
 /**
  * What a peer serving these handlers provides that hello cannot carry (sections 7.2, 7.7, 7.9 and
  * 8.15, revision 1.4): each controller that declares its capabilities (an empty list too), each
- * model that declares chat features (features, not empty), every context builder and observer.
- * Each list is sorted by name; a name declared twice is listed once.
+ * model that declares chat features (features, not empty), every context builder and observer;
+ * withheld names left out. Each list is sorted by name; a name declared twice is listed once.
  */
 export function servedProvision(served: Served): Provision {
   const provision: Provision = {};
   const controllers: ProvidedController[] = [];
-  for (const item of namedItems(served.controllers)) {
-    const declared = served.controllers.get(item.name)!.capabilities;
+  for (const item of shownItems(served, "controllers")) {
+    const declared = declaredOf(served.controllers.get(item.name)!.capabilities);
     if (declared === undefined) continue;
-    controllers.push({ ...item, capabilities: [...new Set(declared)] });
+    controllers.push({ ...item, capabilities: declared });
   }
   const models: ProvidedModel[] = [];
-  for (const item of namedItems(served.models)) {
-    const declared = served.models.get(item.name)!.features;
+  for (const item of shownItems(served, "models")) {
+    const declared = declaredOf(served.models.get(item.name)!.features);
     if (declared === undefined || declared.length === 0) continue;
-    models.push({ ...item, features: [...new Set(declared)] });
+    models.push({ ...item, features: declared });
   }
-  const builders: NamedItem[] = namedItems(served.contextBuilders);
-  const observers: NamedItem[] = namedItems(served.observers);
+  const builders: NamedItem[] = shownItems(served, "context_builders");
+  const observers: NamedItem[] = shownItems(served, "observers");
   if (controllers.length > 0) provision.controllers = controllers;
   if (models.length > 0) provision.models = models;
   if (builders.length > 0) provision.context_builders = builders;
   if (observers.length > 0) provision.observers = observers;
+  return provision;
+}
+
+/** Whether something served needs the capability provide to be provided (revision 1.4). */
+export function needsProvide(served: Served): boolean {
+  return Object.keys(servedProvision(served)).length > 0;
+}
+
+/**
+ * The items of the served names of selection as hello and the provide that follows it would send
+ * them together: a controller with its declared capabilities, a tool with its spec, a model with
+ * its chat features, a policy, a context builder or an observer with its description. A name that
+ * is not served is not_found with data.kind and data.name.
+ */
+export function provisionFor(served: Served, selection: unknown): Provision {
+  const chosen = selectionOf(selection);
+  for (const [kind, names] of Object.entries(chosen) as [Kind, string[]][]) {
+    for (const name of names) {
+      if (!servedOf(served, kind).has(name)) {
+        throw new ReinsError("not_found", `this connection serves no ${kind} item ${JSON.stringify(name)}`, { data: { kind, name } });
+      }
+    }
+  }
+  const described = (kind: Kind, name: string): NamedItem => {
+    const description = (servedOf(served, kind).get(name) as { description?: string }).description;
+    return description === undefined || description === "" ? { name } : { name, description };
+  };
+  const sorted = (kind: Kind) => [...new Set(chosen[kind] ?? [])].sort();
+  const provision: Provision = {};
+  const controllers = sorted("controllers").map((name) => {
+    const declared = declaredOf(served.controllers.get(name)!.capabilities);
+    return declared === undefined ? described("controllers", name) : { ...described("controllers", name), capabilities: declared };
+  });
+  if (controllers.length > 0) provision.controllers = controllers;
+  const tools: ToolSpec[] = sorted("tools").map((name) => normalizedSpec(served.tools.get(name)!.spec));
+  if (tools.length > 0) provision.tools = tools;
+  const models = sorted("models").map((name) => {
+    const features = declaredOf(served.models.get(name)!.features);
+    return features === undefined || features.length === 0 ? described("models", name) : { ...described("models", name), features };
+  });
+  if (models.length > 0) provision.models = models;
+  for (const kind of ["policies", "context_builders", "observers"] as const) {
+    const items = sorted(kind).map((name) => described(kind, name));
+    if (items.length > 0) provision[kind] = items;
+  }
   return provision;
 }
 
@@ -249,6 +447,7 @@ export function servedMaps(options: {
     policies: new Map(),
     contextBuilders: new Map(),
     observers: new Map(),
+    withheld: new Map(),
   };
   for (const [name, controller] of Object.entries(options.controllers ?? {})) {
     if (controller === undefined || controller === null) throw new TypeError(`reins: the controller ${JSON.stringify(name)} is missing`);
@@ -309,6 +508,17 @@ export class Responder {
    * Until then a worker answers a policy query with unsupported_capability. A host's are always.
    */
   policiesListed = false;
+  /**
+   * Whether a worker negotiated the worker capability artifacts (section 7.10, revision 1.4): it
+   * may then send artifact and put_artifact, and a line from the runtime without op and event is
+   * a reply to one of them.
+   */
+  artifactsListed = false;
+  /**
+   * Makes the artifacts of a request in flight (section 7.10): (id, request, create), where id is
+   * the request's id on this link (a lease ID over HTTP). The host connection and a worker set it.
+   */
+  callArtifacts: ((id: string, message: TreeObject, create: boolean) => CallArtifacts | undefined) | undefined;
   private readonly link: Link;
   private readonly role: string;
   private readonly inbound = new Map<string, InboundRequest>();
@@ -409,6 +619,8 @@ export class Responder {
     const deadline = deadlineMs === undefined ? undefined : Date.now() + deadlineMs;
     this.serve(id, deadline, "internal", "the controller", async (signal) => {
       const call = decideCall(message, signal);
+      const artifacts = this.callArtifacts?.(id, message, false);
+      if (artifacts !== undefined) call.artifacts = artifacts;
       return checked(decisionReply(id, await served.decide(call)), "controller.schema.json", "DecideReply", "internal", "the decision");
     });
   }
@@ -444,6 +656,8 @@ export class Responder {
             deadline,
             signal,
           };
+          const artifacts = this.callArtifacts?.(id, message, true);
+          if (artifacts !== undefined) call.artifacts = artifacts;
           const result: unknown = (await served.invoke(call, progress)) ?? {};
           if (typeof result !== "object" || result === null || Array.isArray(result)) {
             throw new ReinsError("tool_failed", `the tool returned ${describeResult(result)}, not a ToolResult ({value, evidence})`);

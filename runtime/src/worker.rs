@@ -38,6 +38,12 @@
 //!   forgotten), so later runs start it in the sandbox at once. Without a handshake its
 //!   configured `provides` decides at once. The tools of a worker are contained at the levels it
 //!   was started at (`Tool::contained`).
+//! * **The worker's requests** (`artifact` and `put_artifact`, revision 1.4) and the error replies
+//!   to lines that are refused: at most [`WORKER_REQUESTS`] of them are served or have a reply not
+//!   yet written to the worker at once; the next line is read once one of those replies was
+//!   written. A worker that sends requests without reading the replies is no longer read from
+//!   (it stalls only itself, its calls run into their deadlines), so it cannot make the runtime
+//!   load artifacts or hold replies without bound.
 //! * **Standard error** is read whatever it holds and logged with `--log`, lossily as UTF-8, a line
 //!   at most [`STDERR_LINE_BYTES`] long (the rest of a longer line is counted, not kept); without
 //!   `--log` it goes nowhere.
@@ -67,7 +73,7 @@ use reins_tools::launch::{Limits, Sandbox};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::log::Log;
@@ -77,6 +83,12 @@ use crate::settings::WorkerSettings;
 
 /// The longest line of a worker's standard error that is logged whole.
 pub(crate) const STDERR_LINE_BYTES: usize = 8 * 1024;
+
+/// The most requests of one worker connection (`artifact`, `put_artifact`, and lines refused
+/// with an error reply) served or with a reply not yet written at once; the next line is read
+/// when one of those replies was written (the same number as the host connection's
+/// `LARGE_REPLIES`).
+pub(crate) const WORKER_REQUESTS: usize = 16;
 
 /// The variables a worker gets from the runtime's environment without asking.
 #[cfg(not(windows))]
@@ -672,6 +684,8 @@ async fn supervise(
     let mut buffer = LineBuffer::new();
     let mut chunk = vec![0u8; 64 * 1024];
     let mut killed = false;
+    // The places of the worker's requests and refused lines ([`WORKER_REQUESTS`]).
+    let places = Arc::new(Semaphore::new(WORKER_REQUESTS));
     'reading: loop {
         let read = tokio::select! {
             read = stdout.read(&mut chunk) => read,
@@ -695,7 +709,13 @@ async fn supervise(
                 Ok(Some(frame)) => match frame.class() {
                     MessageClass::Reply | MessageClass::StreamItem => peer.deliver(frame),
                     // Revision 1.4: `artifact` and `put_artifact` (section 7.10).
-                    MessageClass::Request => artifact_request(&peer, &outbox, frame),
+                    MessageClass::Request => {
+                        let Some(place) = place(&places, &kill).await else {
+                            killed = true;
+                            break 'reading;
+                        };
+                        artifact_request(&peer, &outbox, frame, place);
+                    }
                     MessageClass::Notification => {}
                 },
                 Err(rejection) => match rejection.disposition {
@@ -710,7 +730,15 @@ async fn supervise(
                         break 'reading;
                     }
                     Disposition::Reply(id) => {
-                        outbox.message(&ErrorReply::new(id, rejection.error));
+                        let Some(place) = place(&places, &kill).await else {
+                            killed = true;
+                            break 'reading;
+                        };
+                        tokio::spawn(answer(
+                            outbox.clone(),
+                            codec::encode(&ErrorReply::new(id, rejection.error)).ok(),
+                            place,
+                        ));
                     }
                     Disposition::FailRequest(id) => peer.fail(id.as_str(), rejection.error),
                     Disposition::Discard => log.say(format_args!(
@@ -753,19 +781,69 @@ async fn supervise(
     }
 }
 
-/// Answer the worker's request `artifact` or `put_artifact` (section 7.10, revision 1.4). The
-/// handle of the call it names is looked up before the next line is read, so a request the
-/// worker sends before the reply to that call always finds it; the store work runs in a task of
-/// its own and its reply is written when it is done.
-fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame) {
+/// One of the places of [`WORKER_REQUESTS`]; when every place is taken, wait until a reply was
+/// written. `None` when the worker is killed meanwhile.
+async fn place(places: &Arc<Semaphore>, kill: &Notify) -> Option<OwnedSemaphorePermit> {
+    if let Ok(place) = places.clone().try_acquire_owned() {
+        return Some(place);
+    }
+    tokio::select! {
+        place = places.clone().acquire_owned() => place.ok(),
+        () = kill.notified() => None,
+    }
+}
+
+/// Queue `line`, the encoded reply to one of the worker's lines (`None` when it could not be
+/// encoded), and free its `place` once it was written to the worker, or could not be (the writer
+/// is gone).
+async fn answer(outbox: Outbox, line: Option<String>, place: OwnedSemaphorePermit) {
+    if let Some(written) = line.and_then(|line| outbox.line_acknowledged(line)) {
+        let _ = written.await;
+    }
+    drop(place);
+}
+
+/// Answer the worker's request `artifact` or `put_artifact` (section 7.10, revision 1.4) in
+/// `place`, which is freed once the reply was written. The handle of the call it names is looked
+/// up before the next line is read, so a request the worker sends before the reply to that call
+/// always finds it; the store work runs in a task of its own and its reply is written when it is
+/// done.
+fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame, place: OwnedSemaphorePermit) {
     let Some(id) = frame.id().cloned() else {
         return;
     };
+    let outbox = outbox.clone();
+    let work = match start_artifact_request(peer, frame) {
+        Ok(work) => work,
+        Err(error) => {
+            tokio::spawn(answer(
+                outbox,
+                codec::encode(&ErrorReply::new(id, error)).ok(),
+                place,
+            ));
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        let answered = work
+            .await
+            .unwrap_or_else(|error| Err(ErrorObject::new(ErrorCode::Internal, error.to_string())));
+        let line = match answered {
+            Ok(result) => codec::encode(&serde_json::json!({"v": 1, "id": id, "result": result})),
+            Err(error) => codec::encode(&ErrorReply::new(id, error)),
+        };
+        answer(outbox, line.ok(), place).await;
+    });
+}
+
+/// Check the worker's request `artifact` or `put_artifact`, look up the handle of the call it
+/// names, and start its store work.
+fn start_artifact_request(
+    peer: &Arc<Peer>,
+    frame: Frame,
+) -> Result<JoinHandle<Result<Value, ErrorObject>>, ErrorObject> {
     let op = frame.op().unwrap_or_default().to_owned();
     let what = format!("the request `{op}`");
-    let fail = |error: ErrorObject| {
-        outbox.message(&ErrorReply::new(id.clone(), error));
-    };
     let definition = if op == "artifact" {
         Definition::WORKER_ARTIFACT_REQUEST
     } else {
@@ -773,44 +851,27 @@ fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame) {
     };
     // Without the capability the request is refused before its params are looked at.
     if !peer.artifacts_allowed() {
-        return fail(ErrorObject::unsupported_capability("artifacts", &what));
+        return Err(ErrorObject::unsupported_capability("artifacts", &what));
     }
-    if let Err(rejection) = frame.validate(definition) {
-        fail(rejection.error);
-        return;
-    }
+    frame
+        .validate(definition)
+        .map_err(|rejection| rejection.error)?;
     let params = frame.into_message()["params"].take();
-    let work = if op == "artifact" {
-        let params: WorkerArtifactParams = match serde_json::from_value(params) {
-            Ok(params) => params,
-            Err(error) => return fail(ErrorObject::invalid_message(error.to_string(), None)),
-        };
-        let handle = match peer.artifact_handle(&params.invoke, &what) {
-            Ok(handle) => handle,
-            Err(error) => return fail(error),
-        };
-        tokio::spawn(async move { read_artifact(&handle, &params).await })
+    if op == "artifact" {
+        let params: WorkerArtifactParams = serde_json::from_value(params)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+        let handle = peer.artifact_handle(&params.invoke, &what)?;
+        Ok(tokio::spawn(async move {
+            read_artifact(&handle, &params).await
+        }))
     } else {
-        let params: PutArtifactParams = match serde_json::from_value(params) {
-            Ok(params) => params,
-            Err(error) => return fail(ErrorObject::invalid_message(error.to_string(), None)),
-        };
-        let handle = match peer.artifact_handle(&params.invoke, &what) {
-            Ok(handle) => handle,
-            Err(error) => return fail(error),
-        };
-        tokio::spawn(async move { put_artifact(&handle, &params.invoke, &params.artifact()).await })
-    };
-    let outbox = outbox.clone();
-    tokio::spawn(async move {
-        let answer = work
-            .await
-            .unwrap_or_else(|error| Err(ErrorObject::new(ErrorCode::Internal, error.to_string())));
-        match answer {
-            Ok(result) => outbox.message(&serde_json::json!({"v": 1, "id": id, "result": result})),
-            Err(error) => outbox.message(&ErrorReply::new(id, error)),
-        }
-    });
+        let params: PutArtifactParams = serde_json::from_value(params)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+        let handle = peer.artifact_handle(&params.invoke, &what)?;
+        Ok(tokio::spawn(async move {
+            put_artifact(&handle, &params.invoke, &params.artifact()).await
+        }))
+    }
 }
 
 /// Wait until the worker has exited, without reaping it (Unix), so that its process group can

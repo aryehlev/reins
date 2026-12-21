@@ -246,6 +246,12 @@ that a stray `fmt.Println`, C code or a child process given `os.Stdout` cannot c
 they get `Options.Grace` (default 5 s, at most 10 min); `Serve` returns `nil`, `worker.ErrHandlersRunning` when
 one did not return in time, or the connection's fault.
 
+`Options.ContextBuilders` and `Options.Observers` serve context builders and observers, listed under the worker
+capability `provide` (revision 1.4) together with each controller's capabilities and each model's chat features;
+the worker capability `artifacts` lets tools create and read artifacts (`reins.ArtifactsFrom(ctx)`). Both are
+listed in the hello reply only when the runtime's hello offers them (by default, with `Options.Capabilities`
+nil). `worker.ServeHTTP` and `HTTPOptions` take the same members: the remote worker announces itself plainly,
+then once more with them when the answer lists `provide` (and again plainly if a runtime refuses the members).
 `Options.Policies` serves policies under the worker capability `policies` (revision 1.4, H1): the hello reply
 lists it, with `provides.policies`, only when the runtime's hello offered it, and a later hello without it
 withdraws them; a policy query before then gets `unsupported_capability`. A policy's context ends at the query's
@@ -351,21 +357,41 @@ These are the types and calls of the protocol's revision 1.4 for served extensio
   `client.Provide(ctx, reins.Provision{...}, reins.Withdrawal{...})` adds or replaces items (controllers with the
   capabilities each handles, `ProvidedController`; tools; models with their chat features, `ProvidedModel`;
   policies; context builders; observers) and withdraws names, and answers `ProvidedNames`, what the connection
-  provides afterwards. A request with nothing to change is `invalid_message`. `Connect` offers `provide` only
-  when `Options.Capabilities` lists it. Over HTTP a remote worker announces again instead. A served model that
-  implements `reins.FeatureDeclarer` declares its chat features.
+  provides afterwards. A request with nothing to change is `invalid_message`. `Connect` with
+  `Options.Capabilities` nil offers the host capabilities `provide` and `artifacts` (a given set as it is), and
+  when the runtime lists `provide` it sends one `provide` right after `hello` with what `hello` cannot carry: each
+  controller that implements `reins.CapabilityDeclarer` with the capabilities it handles (scripts declare theirs),
+  each model that implements `reins.FeatureDeclarer` with its chat features, and the context builders and
+  observers (nothing is sent when there is none; a failure fails `Connect`). Over HTTP a remote worker announces
+  again instead.
+* **Update** (G2). `client.Update(ctx, reins.Handlers{...}, reins.Withdrawal{...})` changes what a client serves
+  and tells the runtime: on a pipe with `provide` it installs the added handlers, sends `provide` (undone when the
+  runtime refuses it) and removes the withdrawn ones once the runtime took the withdrawal; over HTTP
+  (`ConnectHTTP` with a `Worker`) it announces the remote worker again; a worker on a pipe cannot. A name both
+  added and withdrawn, or withdrawn twice, is `invalid_message` (`data.path` `/params/withdraw/<kind>/<i>`)
+  before anything is sent. An `Agent` given a `Config.Client` that does not serve its loop's controller, tools,
+  models or policies adds them with `Update` when the client can, and refuses the client otherwise.
+  `client.ControllerCapabilities(name)` is the capability set that governs the runs of a served controller
+  (section 3.3, G3): the controller's declared set intersected with what the runtime offered, plus the base set,
+  once declared; the connection's set otherwise. An agent compares a declaring loop controller with it.
 * **Context builders and observers** (section 7.9). `Options.ContextBuilders` serves each
   `reins.ContextBuilder` (`ContextBuilderFunc`) as the adapter capability `context:<name>`: `Assemble` gets a
   `ContextRequest` (the role, the model call's `Args`, `Chat()` for the `ChatRequest`, `MaxTokens`, `MaxBytes`)
   and returns a `ContextValue` (the args the model gets, the items it considered, the tokens). `Options.Observers`
   serves each `reins.Observer` (`ObserverFunc`) as `observer:<name>`: `Observe` gets an `ObserverBatch` (the
-  events and how many were dropped). `hello` does not list them; the runtime learns of them through `Provide`.
+  events and how many were dropped). `hello` does not list them; the runtime learns of them through the
+  `provide` that follows `hello`, `Provide` or `Update`, and a worker or remote worker lists them under the
+  worker capability `provide`. A request for one that arrives before that is `unsupported_capability`.
 * **Artifacts of a call** (host capability `artifacts`). In a served tool, model or controller,
   `reins.ArtifactsFrom(ctx)` is the request's `*CallArtifacts`. In a tool, `Put(ctx, kind, mediaType, content)`
   (or `PutArtifact` with a `reins.NewArtifactPut`) creates an artifact of the run while the call is in flight and
   returns its `ArtifactRef`; elsewhere (a decide request, a model, a context builder) it fails with `conflict` and
-  `not_in_flight` without sending anything. `Read(ctx, run, ref, reins.Offset(n), reins.Limit(n))` reads one of the
-  run, or of a descendant run. Kinds are
+  `not_in_flight` without sending anything, and on a host connection that did not negotiate the host capability
+  `artifacts` (or a worker that did not negotiate the worker capability) with `unsupported_capability`.
+  `Read(ctx, run, ref, reins.Offset(n), reins.Limit(n))` reads one of the run, or of a descendant run;
+  `ReadAll(ctx, run, ref, limit)` reads a whole artifact of at most `limit` bytes in pages (`validation_failed`,
+  `too_large`, with `limit` and `size`, above it). A process worker uses the worker requests `artifact` and
+  `put_artifact`, a remote worker the lease steps `artifact_read` and `artifact_put`. Kinds are
   `ArtifactJSON` (must parse), `ArtifactText` and `ArtifactLog` (UTF-8) and `ArtifactBinary` (sent in base64).
 * **Structured output and media** (section 7.7). `ChatRequest.Structured` (`StructuredRequest{Name,
   Description, Schema}`, not with tools) asks for a value that satisfies a JSON Schema, and `ChatOutput.Structured`
@@ -389,15 +415,23 @@ client, err := reins.Connect(ctx, reins.Options{
 })
 ```
 
-Capabilities are negotiated per connection, not per controller (G3 in `docs/missing-primitives.md`). A script
-declares the capabilities it handles (`CapabilityDeclarer`; `ScriptCapabilities`, the set of the Rust script
-controller with `children`, not `signal`, `verify` or `budget`, plus `run_info` and `deadline`, whose member a
-script ignores but whose deadline ends its decide context), and `Connect` with `Options.Capabilities` nil offers only what
-every served controller that declares its capabilities handles. So a signal to a script's run fails with
-`unsupported_capability` instead of reaching a script that would drop it. A host that sets
-`Options.Capabilities` gets exactly that set; on a wider connection a Go script ignores signals and budgets, and
-fails the run with the gate's error when a `finish` is rejected. An `Agent` refuses a connection, its own or a
-`Config.Client`, that negotiated more than a script of its loop handles.
+Each controller that declares the capabilities it handles (`CapabilityDeclarer`) has its own capability set
+(revision 1.4, G3). A script declares `ScriptCapabilities`: the set of the Rust script controller with `children`,
+not `signal`, `verify` or `budget`, plus `run_info` and `deadline`, whose member a script ignores but whose
+deadline ends its decide context. When the runtime lists the host capability `provide`, `Connect` sends each
+declaring controller's set in the `provide` that follows `hello` (a worker lists it in its hello reply, a remote
+worker in its second announcement), and the runtime governs that controller's runs with the base set plus what it
+declared and the runtime offered: `client.ControllerCapabilities(name)` reads that set, which may be wider than
+the connection's. Two controllers on one connection therefore get different sets: a signal to a script's run fails
+with `unsupported_capability`, while the run of a controller that declares `signal` accepts it (conformance
+scenarios `host-extensions-controller-capabilities` and `workers-controller-capabilities`). The connection's own
+set still governs controllers that declare nothing, and every run on a runtime without `provide`; so `Connect`
+with `Options.Capabilities` nil still offers in `hello` only what every declaring controller handles, which keeps
+a script safe on an older runtime. A host that sets `Options.Capabilities` gets exactly that set for its
+connection; on a wider set without `provide` a Go script ignores signals and budgets, and fails the run with the
+gate's error when a `finish` is rejected. An `Agent` refuses a connection, its own or a `Config.Client`, whose set
+for a script of its loop (the per-controller set once declared, the connection's otherwise) holds more than the
+script handles.
 
 Host capabilities (`reins.CapRemoteWorkers` and `reins.CapWorkerPolicies`, section 3.3) are negotiated in the
 host hello only and never govern a run, so they are never part of `Capabilities()`. `Connect` with
@@ -467,7 +501,9 @@ run information lists `workspace.discard`; without run information it does nothi
 run's workspaces are released. While the journal still records later steps, `Close` follows it (it discards
 exactly when the next recorded step is `workspace.discard`), and while the script is being suspended at an action
 it does nothing, so a deferred `Close` never asks for an action of its own then. `trial.Discard()` discards at
-once.
+once; after it, or after the script calls the tool `workspace.discard` on the trial's workspace itself
+(`trial.Tool` or `ctx.ToolIn`, answered or failed), `Close` asks for no second discard, as the Python and
+TypeScript trials do, so the three write the same journal for the same script.
 
 A decide request the script controller cannot answer fails with `internal` and `data.reason`
 (`ScriptErrorReason(err)` reads it), so the run fails with `controller_failed`:
@@ -545,8 +581,12 @@ Two parts of the plan's sketch are not settings of a run, and the binding does n
 
 * `Store` is a setting of the runtime process (`--store`). The agent passes it to the runtime it starts; combined
   with an existing `Config.Client` it is an error.
-* What a host serves is fixed by its `hello`. An agent given an existing `Config.Client` checks that the client
-  already serves the configuration's controllers, tools, models and policies, and refuses otherwise.
+* What a host serves belongs to its connection, not to a run. Since revision 1.4 it can change after `hello` (G2):
+  an agent given an existing `Config.Client` that does not serve the configuration's controllers, tools, models
+  or policies adds them with `client.Update` (the host operation `provide` on a pipe that negotiated it, a second
+  announcement of the remote worker over HTTP; conformance scenarios `host-extensions-provide` and
+  `workers-update`), and refuses the client only when it cannot change what it serves: a runtime without
+  `provide` (`host-extensions-provide-not-negotiated`) or a worker on a pipe.
 
 ## Tests
 
@@ -568,7 +608,7 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `recovery_test.go` | `resume` in a second process after `Close`, and after `Kill` once the lease expires (SQLite store, state directory); artifacts of values beyond the inline limit. |
 | `errors_test.go` | How handler errors, panics and extension codes reach the run; `invalid_message` with `data.path`; `validation_failed`; a runtime that refuses its arguments or its store, its exit described once. |
 | `fake_test.go` | A fake runtime through `Attach`: a `hello` reply that chooses a version outside the offered range (refused at once), `unsupported_version`, `unsupported_op`, `invalid_message`, `unsupported_capability`, decide requests without `op`, unknown cancels and replies, connection faults, unknown event types, no deltas after `cancel`; a handler error whose `Error` method panics; a `deadline_ms` of 2^53-1. |
-| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
+| `agent_test.go`, `compose_test.go` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), a given client that negotiated `provide` getting the loop's controller with `provide` (G2) and one that did not refused, an agent that repairs a file in a disposable workspace with `coding.Repair`, a served model and a host `parity` check; `coding.Repair` whose only option is a check, or whose gate names a check of the run; `Agent.StartWith` with a host-chosen run ID (`run_exists` the second time). |
 | `script_journal_test.go` | Rust and Go script controllers on the same journals, and the recorded exchanges of `protocol/fixtures`. |
 | `script_fixtures_test.go` | Every conversation of `protocol/fixtures/journal` played to a served `journal-echo` script, each reply compared as a JSON value and each error by code and `data`; the digests of `args-digests.json` recomputed by asking for each action. |
 | `children_test.go` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (a new script controller over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `MCPCall` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
@@ -588,16 +628,17 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `http_faults_test.go` | `ConnectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end, wrong content types, oversized lines and events; redirects to another host or port, never followed and never sent the token, also with an `HTTPClient` of the caller's; 401, 410 and 5xx answers, `Retry-After` honoured and bounded (one longer than `RequestTimeout` is not waited for), a token the server echoes redacted in errors; every call cancelled or timed out with no goroutine or connection left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; requests in origin form. |
 | `headless_test.go` | The release test "run without a terminal": a copy of the test binary started in a new session (no controlling terminal), with standard input at end of file and an environment that holds only the runtime's path, runs a run whose tool call is deferred, answers the approval through the API and prints the structured result (Linux and macOS). |
 | `durable_leases_test.go` | The announcement of a client that serves over HTTP lists `durable_leases`, which is not among its capabilities; a reply whose post fails at the transport level four times, and a renewal that fails three times, are tried again with a delay doubling from 50 ms, the handler of a call that is not idempotent runs once and is not cancelled; a delta that fails twice is posted again, in order before the reply; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order and the dropping is logged once; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
-| `worker/worker_test.go` | `worker.Serve` on pipes: hello answered (twice) with protocol, name, version, capabilities and provides, defaults and a script's capabilities; `unsupported_version` with `received` and `supported`; hellos with an unknown or a missing member (`invalid_message` with `data.path`), without a string `id` (logged, the next request served); decide before and after hello, invoke, an unknown tool; `cancel`; the end of the input with a handler that returns and one that ignores its context (`ErrHandlersRunning` after `Grace`); the end of `ctx`; a line longer than 16 MiB (`invalid_message`, also when the input ends while a handler returns); out-of-range grace periods and bad capability names refused; policies listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query's context ending at its `deadline_ms` and on `cancel`. |
+| `worker/worker_test.go` | `worker.Serve` on pipes: hello answered (twice) with protocol, name, version, capabilities and provides, defaults and a script's capabilities; `unsupported_version` with `received` and `supported`; hellos with an unknown or a missing member (`invalid_message` with `data.path`), without a string `id` (logged, the next request served); decide before and after hello, invoke, an unknown tool; `cancel`; the end of the input with a handler that returns and one that ignores its context (`ErrHandlersRunning` after `Grace`); the end of `ctx`; a line longer than 16 MiB (`invalid_message`, also when the input ends while a handler returns); out-of-range grace periods and bad capability names refused; policies listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`; a policy query's context ending at its `deadline_ms` and on `cancel`; `provide` and `artifacts` listed only when offered: without them no context builders or observers are listed and their requests and a tool's put are `unsupported_capability`, with them a context request and an observer batch are served and a put goes out as `put_artifact` with the call's id, and a later hello without them withdraws them. |
 | `worker/protect_unix_test.go` | The test binary as a worker whose tool prints with `fmt.Println`, starts `sh` with `os.Stdout` and writes to descriptor 1: every line of the standard output is a protocol message, the noise is on standard error (Linux, macOS and the BSDs). |
-| `worker/http_test.go` | `worker.ServeHTTP` against an `httptest` endpoint: the token from the options, the options' file (trimmed), `$REINS_TOKEN_FILE` over `$REINS_TOKEN`, `$REINS_TOKEN`, always removed from the environment; no token, endpoint or name, a token file too long, empty, a directory or missing, out-of-range leases refused before anything is sent, errors that name the file and never the token; a token file of exactly 4096 bytes; `Ready` after the announcement, never for a refused one; the end of `ctx` with a handler that returns and one that does not; policies announced twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, and both announcements again after a `409 conflict` `hello_required`; one announcement and `unsupported_capability` for a policy lease when it does not; a leased policy query's context ending at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`. |
+| `worker/http_test.go` | `worker.ServeHTTP` against an `httptest` endpoint: the token from the options, the options' file (trimmed), `$REINS_TOKEN_FILE` over `$REINS_TOKEN`, `$REINS_TOKEN`, always removed from the environment; no token, endpoint or name, a token file too long, empty, a directory or missing, out-of-range leases refused before anything is sent, errors that name the file and never the token; a token file of exactly 4096 bytes; `Ready` after the announcement, never for a refused one; the end of `ctx` with a handler that returns and one that does not; policies announced twice (without, then with `provides.policies`) when the answer lists `policies`, a policy lease answered, and both announcements again after a `409 conflict` `hello_required`; one announcement and `unsupported_capability` for a policy lease when it does not; a leased policy query's context ending at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`; a second announcement with context builders refused with `invalid_message` at `/provides/context_builders`, followed by the plain one again, after which a leased context request is `unsupported_capability` and tools are still served. |
 | `worker/policies_runtime_test.go` | Policies served by workers under the runtime (revision 1.4, H1), with the Go policy worker `worker/internal/testworkers/policies` as a process worker over pipes and as a remote worker over HTTP (`worker.ServeHTTP`, announced twice), and through the host's own remote worker (`HTTPOptions.Policies`): allow, deny (the tool never runs) and defer (a person allows), each `policy.decided` with its reason; a query that never answers denies at the run's `deadlines.decide_ms`, its handler's context ending at its deadline or at the runtime's cancel; a run cancelled while its query waits cancels the query (`context.Canceled`; over HTTP the refused renewal) and runs no tool; a pipe host that does not offer `worker_policies` gets `unsupported_capability`, a policy the worker does not serve `validation_failed` at `/config/policy/name`. |
 | `worker/runtime_test.go` | `TestGoRemoteWorkerStopsOnInterrupt`: the remote worker exits 0 on `os.Interrupt`, what Ctrl-C and Ctrl-Break are on Windows. The Go test workers (`worker/internal/testworkers`, built once) under the runtime: `texttool` serving a host script's `text.words` from `config.workers`; `controller` serving `go-words`, a script that uses `workspace.read`, a host tool and `texttool`; `remote` over HTTP with its endpoint, token file and name from the environment (the file over a `REINS_TOKEN` that is also set), ready, serving a run's tool call and exiting 0 on SIGTERM. |
 | `mixed_test.go` | A Go host serves a run's script controller while a Python tool worker (`bindings/python/tests/workers/text_tool_worker.py`) that the runtime starts from `config.workers` serves `text.stats` in the same run, next to the built-in `workspace.read`; skipped, saying why, without `python3`. |
 | `conformance/` | The language-neutral conformance suite (`conformance/scenarios`) through the public package only, each scenario over its own transport and over HTTP (`ConnectHTTP`, or recorded as not applicable there with the scenario's reason); the host's policies are served over HTTP by its remote worker (announced twice, revision 1.4), the principal `tenant` sees only its own runs, and a policy rule with `block` waits for the runtime's cancel or the query's deadline; with `REINS_CONFORMANCE_RESULTS` set it writes `go.json` for `conformance/MATRIX.md` (see [`conformance/README.md`](../../conformance/README.md)). |
-| `extensions_test.go` | The revision 1.4 types against every fixture of their schema definitions (decoded and encoded back to the same JSON value); the `RunInfo` accessors; `Provide` on a wire fake (the request validated, the answer read, nothing to change refused); a served context builder and observer (arguments, values and errors validated both ways); a served tool that creates and reads artifacts, and a decide request that may not create one; media blocks, tool results with images and structured requests. |
+| `extensions_test.go` | The revision 1.4 types against every fixture of their schema definitions (decoded and encoded back to the same JSON value); the `RunInfo` accessors; `Provide` on a wire fake (the request validated, the answer read, nothing to change refused); a served context builder and observer (arguments, values and errors validated both ways); a served tool that creates and reads artifacts, and a decide request that may not create one; a put without the host capability `artifacts` (`unsupported_capability`, nothing sent); an `Update` whose provide the runtime refuses (the added tool does not serve, the withdrawn one still does); media blocks, tool results with images and structured requests. |
+| `phase4_test.go` | Revision 1.4 end to end against the runtime, over a pipe and over HTTP (the client as the remote worker `go-host`): per-controller capability sets (a signal refused for the controller that does not declare it, accepted for the one that does) and run information in decide requests; `Update` adding a controller and a tool (a run of them refused before, run after), refusing a name both added and withdrawn, withdrawing, and an `Agent` on that client providing its loop; a served context builder assembling a model call's input and an observer receiving the run's events; a served tool putting a JSON and a PNG artifact, reading them back (`ReadAll` and its bound), a model receiving the image as base64, `Structured` and `Ask`; `Trial` whose deferred `Close` discards the fork (`workspace.discard` after `workspace.fork`). |
 | `lease_artifacts_internal_test.go`, `provision_internal_test.go` | The lease steps `artifact_read` and `artifact_put` built exactly as the HTTP fixtures record them; `NewArtifactPut` by kind; what a host provides after `hello` (declared capabilities and features, context builders, observers), validated against `ProvideRequest`. |
-| `script_helpers_test.go` | `RunInfo` read from the request and never journaled; `Structured` against the journal fixture `echo-structured` and its digest, without a value (`no_structured_output`) and with bad arguments; `Ask` with the digests the Python and TypeScript helpers give, a model that does not call the method, string arguments; `Trial` forks and applies, keeps the fork without run information, discards when offered, not when selected, follows the journal on replay and does nothing while the script is suspended. |
+| `script_helpers_test.go` | `RunInfo` read from the request and never journaled; `Structured` against the journal fixture `echo-structured` and its digest, without a value (`no_structured_output`) and with bad arguments; `Ask` with the digests the Python and TypeScript helpers give, a model that does not call the method, string arguments; `Trial` forks and applies, keeps the fork without run information, discards when offered, not when selected, not again after the script discarded the fork with the tool (the journal Python and TypeScript write for the same script), follows the journal on replay and does nothing while the script is suspended. |
 | `retry_after_test.go` | `RetryAfter` and `IsRunOwned` on the fixture `conflict-run-owned`, wrapped errors, absent, negative, fractional and huge values, and other errors. |
 | `internal/httpruntime/stop_test.go` | How the tests' HTTP runtime is stopped on each platform: SIGTERM on Unix; on Windows the end of its input (`--stdio` on a pipe never written), both plans run here against the real runtime. |
 | `internal/jsonx` | RFC 8785, `serde_json` number text and Rust `Debug` escaping; `args_hash` of every hashed fixture of `protocol/fixtures`. |
@@ -611,7 +652,8 @@ no host-served policies). Step 8 closed H5 (the package `worker`), H2 for this b
 (controller deadlines), G8 (the script journal of section 6.8), P3 (`VerifiedDiff`) and the worker side of H1
 (policies served by workers and remote workers, `WorkerPolicy`).
 
-Not yet wired for revision 1.4: `Connect` does not send `provide` by itself after `hello` (a host calls
-`Provide`, with `Options.Capabilities` listing `provide`); the package `worker` does not yet offer the worker
-capabilities `provide` and `artifacts` nor list context builders, observers, controller capability sets or model
-features; and the Go runner does not yet pass the conformance scenarios of these extensions.
+Revision 1.4 is wired through: the `provide` that follows `hello`, `Update` (G2), per-controller capability sets
+(G3), served context builders and observers on every transport (P8), artifacts of a call for hosts, workers and
+remote workers (P1), structured output and media, `Trial` and `Ask`; the Go runner plays every scenario
+(`conformance/results/go.json`). A worker on a pipe cannot change what it serves after its hello reply; the
+protocol has no request for that.

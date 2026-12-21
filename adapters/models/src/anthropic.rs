@@ -707,7 +707,7 @@ const UNSUPPORTED_KEYWORDS: &[&str] = &[
 
 /// Adapt a structured schema to what the API's structured outputs accept: every object schema
 /// gets `additionalProperties: false` (the API requires it), and the keywords in
-/// [`UNSUPPORTED_KEYWORDS`] (and `minItems` above 1) move into the schema's `description`.
+/// `UNSUPPORTED_KEYWORDS` (and `minItems` above 1) move into the schema's `description`.
 /// Subschemas under `properties`, `items`, `prefixItems`, `anyOf`, `allOf`, `oneOf`, `$defs` and
 /// `definitions` are adapted too. The answer then satisfies a narrower schema; the runtime checks
 /// it against the canonical one. Recursive schemas, which the API refuses, are sent as they are.

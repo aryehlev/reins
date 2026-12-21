@@ -235,13 +235,99 @@ fn the_script_controller_replays_every_journal_conversation() {
         conversations += 1;
     }
     assert!(
-        conversations >= 27,
+        conversations >= 28,
         "only {conversations} journal conversations"
     );
-    // A structured model call is an ordinary `model` entry (section 6.8.3, revision 1.4).
-    assert!(
-        manifest_journal().contains_key("fixtures/journal/echo-structured.jsonl"),
-        "MANIFEST.json lists the structured conversation"
+    // A structured model call is an ordinary `model` entry, and so are the ask and trial helpers'
+    // actions (section 6.8.3, revision 1.4).
+    for file in ["echo-structured.jsonl", "echo-trial-ask.jsonl"] {
+        assert!(
+            manifest_journal().contains_key(&format!("fixtures/journal/{file}")),
+            "MANIFEST.json lists {file}"
+        );
+    }
+}
+
+/// The digests of `args-digests.json`, by the action they pin, without the digest.
+fn digest_cases() -> Vec<(Value, String)> {
+    let path = protocol_dir().join("fixtures/journal/args-digests.json");
+    let cases: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).expect("a JSON array");
+    cases
+        .into_iter()
+        .map(|case| {
+            let mut action = case.as_object().unwrap().clone();
+            let digest = action.remove("digest").expect("each case has a digest");
+            (Value::Object(action), digest.as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+/// `echo-trial-ask.jsonl` asks in the order the bindings' helpers do (section 6.8.3): an ask, then a
+/// trial that forks, applies its patch on the fork, runs a check there and discards the fork; and
+/// each request it records is a case of `args-digests.json`, so the digests the helpers are tested
+/// against are the conversation's.
+#[test]
+fn the_trial_and_ask_conversation_pins_the_helpers_requests() {
+    let text =
+        std::fs::read_to_string(protocol_dir().join("fixtures/journal/echo-trial-ask.jsonl"))
+            .unwrap();
+    let cases = digest_cases();
+    let mut asked = Vec::new();
+    for line in text.lines() {
+        let pair: Value = serde_json::from_str(line).unwrap();
+        let action = &pair["reply"]["action"];
+        if action["type"] == "finish" {
+            continue;
+        }
+        let pending = &pair["reply"]["state"]["pending"];
+        assert_eq!(pending["type"], action["type"], "{line}");
+        assert_eq!(pending["name"], action["name"], "{line}");
+        let action: Action = serde_json::from_value(action.clone()).unwrap();
+        let digest = script::action_digest(&action).expect("a journaled action has a digest");
+        assert_eq!(pending["args"], digest.as_str(), "{line}");
+        asked.push(format!(
+            "{} {}{}",
+            pair["reply"]["action"]["type"].as_str().unwrap(),
+            pair["reply"]["action"]["name"].as_str().unwrap(),
+            pair["reply"]["action"]["workspace"]
+                .as_str()
+                .map(|workspace| format!(" on {workspace}"))
+                .unwrap_or_default()
+        ));
+        if pair["reply"]["action"]["name"] != "check" {
+            assert!(
+                cases.iter().any(|(_, pinned)| pinned == digest.as_str()),
+                "args-digests.json has no case for {line}"
+            );
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            "model planner",
+            "tool workspace.fork",
+            "tool workspace.apply_patch on ws_2",
+            "tool check on ws_2",
+            "tool workspace.discard on ws_2",
+        ]
+    );
+    let ask = &cases
+        .iter()
+        .find(|(case, _)| case["args"]["tools"][0]["name"] == "plan")
+        .expect("args-digests.json pins the ask request")
+        .0["args"];
+    assert_eq!(
+        ask["tools"][0]["description"],
+        "Answer the request by calling plan with the result."
+    );
+    assert_eq!(ask["tools"][0]["input_schema"], json!({"type": "object"}));
+    let content: Value = serde_json::from_str(ask["messages"][0]["content"].as_str().unwrap())
+        .expect("the fields as JSON");
+    assert_eq!(
+        ask["messages"][0]["content"].as_str().unwrap(),
+        canonical_json(&content),
+        "the content is the RFC 8785 JSON of the fields"
     );
 }
 

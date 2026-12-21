@@ -235,6 +235,21 @@ async function play(controller: ScriptController, events: unknown[], runInfo: un
   return decisions;
 }
 
+/**
+ * The journal of a trial whose script discards the fork itself with the tool: the same journal, in
+ * canonical JSON, as the Go and Python trials write for the same script and answers
+ * (explicitDiscardJournal in bindings/go/script_helpers_test.go, EXPLICIT_DISCARD_JOURNAL in
+ * bindings/python/tests/test_script_helpers.py).
+ */
+const EXPLICIT_DISCARD_JOURNAL = {
+  journal: [
+    { type: "tool", name: "workspace.fork", args: "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", value: { workspace: "ws_2" } },
+    { type: "tool", name: "workspace.apply_patch", args: "sha256:3952bb12b4ea202e221b3404c9cdfa19181870b70357b6b85a4b28755d699811", value: { files: ["x"] } },
+    { type: "tool", name: "check.run", args: "sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac", value: { passed: true } },
+    { type: "tool", name: "workspace.discard", args: "sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac", value: { discarded: "ws_2" } },
+  ],
+};
+
 function names(decisions: Decision[]): string[] {
   return decisions.map((decision) => {
     const action = plain(decision.action);
@@ -276,6 +291,54 @@ describe("trials", () => {
     const decisions = await play(script((ctx) => trialScript(ctx, "discard")), [{ type: "start" }, forkValue(), APPLY, check(), DISCARDED], RUN_INFO);
     assert.deepEqual(names(decisions), ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard", "fail"]);
   });
+
+  for (const through of ["trial.tool", "ctx.toolIn"]) {
+    for (const answered of ["value", "error"]) {
+      test(`discarded by the script with the tool (${through}, answered with ${answered}) are not discarded again`, async () => {
+        // As Go's TestTrialDiscardedByTheScriptIsNotDiscardedAgain and Python's
+        // test_a_trial_the_script_discards_with_the_tool_is_not_discarded_again.
+        const explicitDiscard = script(async (ctx) => {
+          const trial = await ctx.workspace.trial("--- a/x\n+++ b/x\n");
+          let discarded = false;
+          try {
+            await trial.tool("check.run");
+            try {
+              if (through === "trial.tool") await trial.tool("workspace.discard");
+              else await ctx.toolIn(trial, "workspace.discard");
+              discarded = true;
+            } catch (error) {
+              if (!(error instanceof ReinsError)) throw error;
+            }
+          } finally {
+            await trial[Symbol.asyncDispose]();
+          }
+          return ctx.success({ tried: trial.workspace, discarded });
+        });
+        const answer =
+          answered === "value"
+            ? { type: "tool", name: "workspace.discard", value: { discarded: "ws_2" } }
+            : { type: "tool", name: "workspace.discard", error: { code: "not_found", message: "no workspace ws_2" } };
+        const events = [
+          { type: "start" },
+          forkValue("ws_2"),
+          { type: "tool", name: "workspace.apply_patch", value: { files: ["x"] } },
+          { type: "tool", name: "check.run", value: { passed: true } },
+          answer,
+        ];
+        const decisions = await play(explicitDiscard, events, RUN_INFO);
+        assert.deepEqual(plain(decisions[3]!.action), { type: "tool", name: "workspace.discard", args: {}, workspace: "ws_2" });
+        const final = plain(decisions[4]!.action);
+        assert.equal(final.type, "finish", JSON.stringify(final));
+        assert.deepEqual(final.output, { tried: "ws_2", discarded: answered === "value" });
+        const journal = plain(decisions[4]!.state).journal as { name: string }[];
+        assert.deepEqual(
+          journal.map((entry) => entry.name),
+          ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard"],
+        );
+        if (answered === "value") assert.equal(canonical(plain(decisions[4]!.state)), canonical(EXPLICIT_DISCARD_JOURNAL));
+      });
+    }
+  }
 
   test("a failed discard does not change the outcome", async () => {
     const failed = { type: "tool", name: "workspace.discard", error: { code: "tool_failed", message: "busy" } };

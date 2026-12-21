@@ -13,15 +13,19 @@ import { after, describe, test } from "node:test";
 
 import {
   ALL_CAPABILITIES,
+  ARTIFACTS,
   Agent,
   BASE_CAPABILITIES,
   Client,
+  type ContextRequest,
   HOST_CAPABILITIES,
   type HelloResult,
   POLICIES,
+  PROVIDE,
   type PolicyDecision,
   type PolicyQuery,
   REMOTE_WORKERS,
+  ReinsError,
   type RunConfig,
   WORKER_POLICIES,
   builtin,
@@ -230,6 +234,12 @@ class LeaseFake {
   readonly replies = new Map<string, Message>();
   /** Leases whose renewal is answered 409 cancelled, as when the run was cancelled. */
   readonly cancelled = new Set<string>();
+  /**
+   * When set, an announcement that carries context builders is refused with invalid_message and
+   * this data.path (a runtime that listed provide but refuses its members, or a proxy that strips
+   * them).
+   */
+  refuseProvide: string | undefined;
   url = "";
   private readonly server = createServer((request, response) => void this.handle(request, response));
 
@@ -273,7 +283,12 @@ class LeaseFake {
     const path = request.url ?? "";
     if (path.endsWith("/hello")) {
       validates("adapter.schema.json", "WorkerAnnouncement", body, "an announcement");
-      this.announcements.push(JSON.parse(body) as Message);
+      const announcement = JSON.parse(body) as Message;
+      this.announcements.push(announcement);
+      if (this.refuseProvide !== undefined && Object.hasOwn(announcement["provides"] as Message, "context_builders")) {
+        json(400, { error: { code: "invalid_message", message: "unknown member", data: { path: this.refuseProvide } } });
+        return;
+      }
       json(200, { protocol: 1, runtime: { name: "fake", version: "0" }, capabilities: this.capabilities });
     } else if (path.endsWith("/lease")) {
       const next = this.queue.shift();
@@ -453,6 +468,66 @@ describe("a remote worker's policies", () => {
   });
 });
 
+describe("a remote worker's provide members", () => {
+  const brief = (request: ContextRequest) => ({ args: request.args, items: [] });
+  const counter = tool({ name: "count", description: "Counts.", input_schema: { type: "object" }, idempotent: true }, () => ({ value: 1 }));
+
+  test("are announced again without them when the runtime refuses them", async () => {
+    // Revision 1.4: the answer lists provide, so the worker announces again with its context
+    // builders; that announcement is refused with invalid_message whose data.path points into a
+    // member that needs provide, so it announces once more without them and serves the rest.
+    const fake = await new LeaseFake(["tool", "finish", "fail", "durable_leases", PROVIDE]).start();
+    fake.refuseProvide = "/provides/context_builders";
+    const stop = new AbortController();
+    const ready = deferred();
+    const said: string[] = [];
+    const serving = serveHTTP({
+      url: fake.url,
+      token: newToken(),
+      worker: "w",
+      tools: [counter],
+      contextBuilders: { brief },
+      signal: stop.signal,
+      exit: false,
+      log: (line) => said.push(line),
+      ready: () => ready.resolve(),
+    });
+    try {
+      await ready.promise;
+      const [first, refused, last] = fake.announcements as [Message, Message, Message];
+      assert.equal(fake.announcements.length, 3);
+      assert.ok(!Object.hasOwn(first["provides"] as Message, "context_builders"));
+      assert.deepEqual((refused["provides"] as Message)["context_builders"], [{ name: "brief" }]);
+      assert.ok(!Object.hasOwn(last["provides"] as Message, "context_builders"));
+      assert.deepEqual(((last["provides"] as Message)["tools"] as Message[]).map((spec) => spec["name"]), ["count"]);
+      assert.ok(said.some((line) => line.includes("refused the provide members")), said.join("\n"));
+      fake.offer({ v: 1, op: "invoke", id: "c1", capability: "tool:count", run: "run_1", args: {}, deadline_ms: 10_000, effect: "run_1/5" });
+      assert.deepEqual(await fake.reply("c1"), { v: 1, id: "c1", value: 1 });
+    } finally {
+      stop.abort();
+      assert.equal(await serving, true);
+      await fake.close();
+    }
+  });
+
+  test("a refusal that points elsewhere is not hidden", async () => {
+    const fake = await new LeaseFake(["tool", "finish", "fail", "durable_leases", PROVIDE]).start();
+    fake.refuseProvide = "/provides/tools/0";
+    const stop = new AbortController();
+    try {
+      await assert.rejects(
+        serveHTTP({ url: fake.url, token: newToken(), worker: "w", tools: [counter], contextBuilders: { brief }, signal: stop.signal, exit: false, log: () => {} }),
+        (error: unknown) => error instanceof ReinsError && error.code === "invalid_message",
+      );
+      // The first announcement and the refused one; none without the members after it.
+      assert.equal(fake.announcements.length, 2);
+    } finally {
+      stop.abort();
+      await fake.close();
+    }
+  });
+});
+
 describe("worker policies in a run configuration", () => {
   const wire = (config: RunConfig): Message => {
     const tree = configWire(config);
@@ -491,7 +566,7 @@ describe("the host capability worker_policies", () => {
   test("is offered by default and negotiated for the connection, not for its controllers", async (t) => {
     const answered = [...ALL_CAPABILITIES, WORKER_POLICIES, REMOTE_WORKERS];
     const { client, fake } = await attachFake(t, {}, answered);
-    assert.deepEqual(helloOf(fake.received), [...ALL_CAPABILITIES, WORKER_POLICIES]);
+    assert.deepEqual(helloOf(fake.received), [...ALL_CAPABILITIES, WORKER_POLICIES, PROVIDE, ARTIFACTS]);
     assert.equal(client.hasCapability(WORKER_POLICIES), true);
     // remote_workers was answered but not offered.
     assert.equal(client.hasCapability(REMOTE_WORKERS), false);

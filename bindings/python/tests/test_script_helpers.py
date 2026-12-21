@@ -251,6 +251,61 @@ def test_a_trial_discarded_by_the_script_is_not_discarded_again() -> None:
     assert names == ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard", "fail"]
 
 
+#: The journal of a trial whose script discards the fork itself with the tool (explicit_discard below): the same
+#: journal, in canonical JSON, as the Go and TypeScript trials write for the same script and answers
+#: (explicitDiscardJournal in bindings/go/script_helpers_test.go, EXPLICIT_DISCARD_JOURNAL in
+#: bindings/typescript/test/script-helpers.test.ts).
+EXPLICIT_DISCARD_JOURNAL = {
+    "journal": [
+        {"type": "tool", "name": "workspace.fork", "args": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a", "value": {"workspace": "ws_2"}},
+        {"type": "tool", "name": "workspace.apply_patch", "args": "sha256:3952bb12b4ea202e221b3404c9cdfa19181870b70357b6b85a4b28755d699811", "value": {"files": ["x"]}},
+        {"type": "tool", "name": "check.run", "args": "sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac", "value": {"passed": True}},
+        {"type": "tool", "name": "workspace.discard", "args": "sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac", "value": {"discarded": "ws_2"}},
+    ]
+}
+
+
+@pytest.mark.parametrize("through", ["trial.tool", "ctx.tool_in"])
+@pytest.mark.parametrize("answered", ["value", "error"])
+def test_a_trial_the_script_discards_with_the_tool_is_not_discarded_again(through: str, answered: str) -> None:
+    """The script discards the fork with the tool workspace.discard (not Trial.discard): the end of the block asks
+    for no second discard, whether the first succeeded or failed (as Go's TestTrialDiscardedByTheScriptIsNotDiscardedAgain)."""
+
+    async def explicit_discard(ctx: reins.ScriptContext) -> reins.Outcome:
+        async with ctx.workspace.trial("--- a/x\n+++ b/x\n") as trial:
+            await trial.tool("check.run")
+            try:
+                if through == "trial.tool":
+                    await trial.tool("workspace.discard")
+                else:
+                    await ctx.tool_in(trial, "workspace.discard")
+                discarded = True
+            except reins.Error:
+                discarded = False
+        return ctx.success({"tried": trial.workspace, "discarded": discarded})
+
+    if answered == "value":
+        answer: dict[str, Any] = {"type": "tool", "name": "workspace.discard", "value": {"discarded": "ws_2"}}
+    else:
+        answer = {"type": "tool", "name": "workspace.discard", "error": {"code": "not_found", "message": "no workspace ws_2"}}
+    events = [
+        {"type": "start"},
+        fork_value("ws_2"),
+        {"type": "tool", "name": "workspace.apply_patch", "value": {"files": ["x"]}},
+        {"type": "tool", "name": "check.run", "value": {"passed": True}},
+        answer,
+    ]
+    decisions = play(reins.Script(explicit_discard), events, RUN_INFO)
+    assert outcome_of(decisions[3]) == {"type": "tool", "name": "workspace.discard", "args": {}, "workspace": "ws_2"}
+    final = outcome_of(decisions[4])
+    assert final["type"] == "finish", final
+    assert final["output"] == {"tried": "ws_2", "discarded": answered == "value"}
+    journal = decisions[4].state["journal"]
+    assert [entry["name"] for entry in journal] == ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard"]
+    if answered == "value":
+        assert _json.canonical(decisions[4].state) == _json.canonical(EXPLICIT_DISCARD_JOURNAL)
+
+
 def test_a_failed_discard_does_not_change_the_outcome() -> None:
     failed = {"type": "tool", "name": "workspace.discard", "error": {"code": "tool_failed", "message": "busy"}}
     decisions = play(reins.Script(trial_script), [{"type": "start"}, fork_value(), APPLY, check(), failed], RUN_INFO)

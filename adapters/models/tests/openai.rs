@@ -1092,6 +1092,7 @@ async fn record_call(
     Ok(CaseRecord {
         name: name.to_owned(),
         source,
+        model: model.to_owned(),
         chat_request,
         options,
         exchange: recorder
@@ -1290,6 +1291,7 @@ async fn live_smoke_test() {
         let record = CaseRecord {
             name: "live_text".to_owned(),
             source: "live",
+            model: model.clone(),
             chat_request: request,
             options: None,
             exchange: recorder

@@ -437,3 +437,68 @@ def test_hosts_offer_worker_policies() -> None:
             await client.close()
 
     run(main())
+
+
+class RefusingLeaseServer(PolicyLeaseServer):
+    """A lease endpoint that lists ``provide`` and refuses an announcement that carries what needs it with
+    invalid_message and ``data.path`` ``path`` (a runtime that listed provide but refuses its members, or a proxy
+    that strips them)."""
+
+    def __init__(self, capabilities: list[str], path: str):
+        super().__init__(capabilities)
+        self.path = path
+        self.handle = self._refusing_handle
+
+    async def _refusing_handle(self, request: dict[str, Any], conn: Conn) -> None:
+        if request["target"].endswith("/hello"):
+            body = json.loads(request["body"])
+            if "context_builders" in body.get("provides", {}):
+                self.announcements.append(body)
+                error = {"code": "invalid_message", "message": "unknown member", "data": {"path": self.path}}
+                await conn.write(answer(400, json.dumps({"error": error})))
+                return
+        await self._policy_handle(request, conn)
+
+
+def brief(request: reins.ContextRequest) -> reins.ContextValue:
+    return reins.ContextValue.from_json({"args": request.args, "items": []})
+
+
+def test_a_refused_provide_announcement_falls_back_to_one_without_its_members() -> None:
+    """Revision 1.4: when the response to the first announcement lists ``provide`` the worker announces again with
+    its context builders; when that announcement is refused with invalid_message whose data.path points into a
+    member that needs provide, it announces once more without them and serves the rest. A refusal that points
+    elsewhere is not hidden."""
+
+    async def main() -> None:
+        async with RefusingLeaseServer(["tool", "finish", "fail", "durable_leases", "provide"], "/provides/context_builders") as server:
+            stop = asyncio.Event()
+            ready = asyncio.Event()
+            serving = asyncio.create_task(worker.serve_http_async(
+                server.url, token=new_token(), worker="w", tools=[words], context_builders={"brief": brief},
+                log=lambda text: None, ready=lambda hello: ready.set(), stop=stop))
+            try:
+                await asyncio.wait_for(ready.wait(), 20)
+                first, refused, last = server.announcements
+                assert "context_builders" not in first["provides"] and refused["provides"]["context_builders"] == [{"name": "brief"}]
+                assert "context_builders" not in last["provides"] and [tool["name"] for tool in last["provides"]["tools"]] == ["text.words"]
+                for announcement in server.announcements:
+                    _schema.default().check(_schema.definition("adapter.schema.json", "WorkerAnnouncement"), announcement)
+            finally:
+                stop.set()
+                assert await asyncio.wait_for(serving, 20)
+
+        async with RefusingLeaseServer(["tool", "finish", "fail", "durable_leases", "provide"], "/provides/tools/0") as server:
+            stop = asyncio.Event()
+            serving = asyncio.create_task(worker.serve_http_async(
+                server.url, token=new_token(), worker="w", tools=[words], context_builders={"brief": brief},
+                log=lambda text: None, stop=stop))
+            try:
+                outcome = await asyncio.wait_for(asyncio.gather(serving, return_exceptions=True), 20)
+                assert isinstance(outcome[0], reins.Error) and outcome[0].code == reins.Code.INVALID_MESSAGE, outcome
+                # The first announcement and the refused one; none without the members after it.
+                assert len(server.announcements) == 2
+            finally:
+                stop.set()
+
+    run(main())

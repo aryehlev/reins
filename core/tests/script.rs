@@ -761,13 +761,17 @@ fn a_structured_call_is_an_ordinary_model_entry() {
 
 #[test]
 fn a_structured_call_without_a_structured_value_is_model_failed() {
-    let mut drive = Drive::new(planner());
-    drive.next(ControllerEvent::Start).unwrap();
-    let Action::Fail { error } = drive.next(model_output(None)).unwrap() else {
-        panic!("the script fails")
-    };
-    assert_eq!(error.code, ErrorCode::ModelFailed);
-    assert_eq!(reason(&error), Some("no_structured_output"));
+    // An absent `structured`, and one that is `null` (section 6.8.3: every binding's helper reads
+    // a `null` answer as none, even where the schema admits it).
+    for answer in [None, Some(Value::Null)] {
+        let mut drive = Drive::new(planner());
+        drive.next(ControllerEvent::Start).unwrap();
+        let Action::Fail { error } = drive.next(model_output(answer.clone())).unwrap() else {
+            panic!("the script fails for {answer:?}")
+        };
+        assert_eq!(error.code, ErrorCode::ModelFailed);
+        assert_eq!(reason(&error), Some("no_structured_output"));
+    }
 }
 
 #[test]
@@ -870,4 +874,76 @@ fn run_info_is_read_from_the_request_and_never_journaled() {
         }
     );
     assert_eq!(without.state, done.state);
+}
+
+#[tokio::test]
+async fn a_script_served_by_the_engine_reads_the_runs_run_info() {
+    use reins_core::model::ScriptedProvider;
+    use reins_protocol::common::{ChatFeature, EffectClass};
+
+    // The engine negotiates `run_info` with the script controller and fills every decide call;
+    // the script reads it through `Controller::decide`, not only through
+    // `decide_with_run_info`.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let script = script::controller(move |ctx: ScriptContext| {
+        let record = record.clone();
+        async move {
+            let view = json!({
+                "present": ctx.run_info().is_some(),
+                "tools": ctx.tools().iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+                "require": ctx.verify_require().iter().map(|name| name.as_str()).collect::<Vec<_>>(),
+                "image": ctx.features("coder").map(|set| set.contains(ChatFeature::Image)),
+            });
+            record.lock().unwrap().push(view.clone());
+            ctx.success(view)
+        }
+    });
+    let named = |name: &str| {
+        tool(
+            ScriptedTool::new(name, vec![EffectClass::FsRead], true)
+                .then(ToolOutput::new(json!({}))),
+        )
+    };
+    let harness = Harness::new();
+    let engine = harness
+        .builder()
+        .controller("script", controller(script))
+        .tool(named("alpha"))
+        .tool(named("beta"))
+        .tool(named("gamma"))
+        .model_provider(
+            "p",
+            Arc::new(
+                ScriptedProvider::new().with_features([ChatFeature::Image].into_iter().collect()),
+            ),
+        )
+        .build()
+        .unwrap();
+    let config = config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "script"},
+        "tools": ["gamma", "alpha"],
+        "models": {"coder": {"provider": "p"}},
+        "verify": {"require": ["alpha"]},
+    }));
+    let run = engine
+        .start(start_params("r", json!({}), None, config))
+        .await
+        .unwrap()
+        .run;
+    // The gate refuses the script's finish (no `alpha` evidence); what counts is what the
+    // script was told.
+    settle(&engine, &run).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.first(),
+        Some(&json!({
+            "present": true,
+            "tools": ["gamma", "alpha"],
+            "require": ["alpha"],
+            "image": true,
+        })),
+        "the script sees the run information the engine sends"
+    );
 }

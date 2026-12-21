@@ -30,8 +30,9 @@ classifier `Private :: Do Not Upload`, which PyPI refuses, and the Go modules of
 fixtures and tools, which live in the repository.
 
 Every package is at **0.1.0** and speaks protocol version 1. The specification is at revision 1.4, which is
-unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phases 1 to 3
-are written and implemented by every package, phase 4 is not done yet. The last completed revision is 1.3
+unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): all four phases
+are written and implemented by every package, so the revision is complete; it stays unreleased until a release
+ships it. The last completed revision is 1.3
 (the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions were verified with the lock file of
 the repository (section 6) before step 8: 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for
 `reins-models`; 1.89 for `reins-sqlite` and `reins-runtime`. Since phase 2 of step 8, `reins-tools` locks files
@@ -77,6 +78,37 @@ TypeScript packages check that the licence is in what they ship.
    scopes), PyPI (trusted publishing or an API token) and npm (an account with two-factor authentication),
    kept in the owner's environment or keychain, never in the repository.
 3. **The `CHANGELOG.md` entry** for the version (section 3, item 9).
+4. **Windows and macOS test runs.** What step 8 verified, in every phase, is: Windows: built and linked
+   (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only.
+   No code of this repository has run on Windows or macOS. The runs are listed in section 3: item 3 for the
+   Rust crates ("The owner's Windows test run", "On a Mac") and items 4 and 5 for the Windows branches the
+   bindings gained in phase 4. Until they pass, the release notes say that Windows is built and macOS
+   type-checked, not tested.
+5. **Live wire recordings.** The wire recordings of the model adapters (`adapters/models/tests/wire/anthropic/`
+   and `adapters/models/tests/wire/openai/`, eight cases each, `"source": "synthetic"`) and the recorded repair
+   of `reins-coding` (`coding/tests/fixtures/repair.jsonl`) were written against local mock servers and the
+   scripted model of the exit test: no test or tool of this repository calls a model provider, and no key was
+   available. They pin what the adapters send and how they parse what comes back, as the mock servers answer;
+   only recordings of the real APIs show whether the APIs still answer that way. Record them with the owner's
+   keys (section 3, item 8), then either replace the synthetic cases or commit the live ones next to them.
+6. **The sign-off of `reins-sys`.** The one crate that calls the Win32 API, through `win32job` 2.1.0 (with
+   `windows` 0.62.2 and `thiserror` 1.0.69 on Windows targets). `reins-sys` itself has no `unsafe` code (the
+   workspace forbids it), but `win32job` and `windows` are foreign-call wrappers whose code was not reviewed
+   here. The plan (its section 8, decision 1) asks the owner to approve it with a line in the release's
+   `CHANGELOG.md` entry after reviewing `sys/` and the versions of `win32job` and `windows` in `Cargo.lock`. A
+   refusal means replacing it with the plan's weaker alternative, a launcher that ends trees with `taskkill`,
+   with which a killed runtime can leave grandchildren behind on Windows.
+7. **Resource limits on Windows.** The runtime enforces none on Windows: `win32job` 2.1 has no memory or
+   CPU-time limit, so `workers.limits` and `tools.limits` are refused there when the settings are loaded, naming
+   the member ([`sys/README.md`](../sys/README.md)). The owner decides whether a release on Windows ships without
+   them (the release notes then say so), or waits for a safe wrapper that offers the limits. Adding them with a
+   foreign call or `unsafe` code in this repository is excluded.
+8. **The foreign call of the Go worker SDK on Windows.** `bindings/go/worker/protect_windows.go` (since phase 1)
+   calls `kernel32!SetStdHandle` through `syscall.NewLazyDLL`, to point the process's standard output handle at
+   standard error so that a child process cannot write into the protocol. It is the one foreign call of the
+   bindings; the Python binding only checks the handle and warns (no `ctypes`), and phase 4 removed the Go
+   runtime stopper's console call for the same reason. The owner either accepts it (and runs the Go worker
+   tests on Windows, section 3, item 4) or has it replaced by a check like Python's.
 
 ## 3. Pre-release checklist
 
@@ -201,6 +233,14 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    (cd examples/port && GOTOOLCHAIN=local go test ./...)
    ```
 
+   On a Windows machine too (step 8, phase 4). `go test ./...` in `bindings/go` runs the stop plans of a
+   runtime the binding started (`internal/httpruntime`: `TestStopPlan`, `TestStopRequestTakesThePlannedBranch`
+   and `TestEachStopPlanStopsARealRuntime`, whose Windows plan starts the runtime with `--stdio` and stops it by
+   closing that input), and the worker tests that serve over a pipe run the standard output protection of
+   section 2, item 8. `TestGoRemoteWorkerStopsOnInterrupt` skips on Windows (Go cannot send `os.Interrupt`
+   there): check by hand that a worker serving with `worker.ServeHTTP` in a console exits with status 0 on
+   Ctrl-C and on Ctrl-Break. Here all of this ran on Linux only, each platform's branch injected.
+
 5. **Python and TypeScript.**
 
    ```sh
@@ -211,6 +251,13 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
 
    The Python binding supports 3.10 or later; run its tests under every interpreter that is installed, at
    least the oldest and the newest.
+
+   On a Windows machine too (step 8, phase 4): `tests/test_worker_platform.py` in `bindings/python` (stop
+   handlers through `signal.signal` for SIGINT and SIGBREAK, and the check of the standard output handle, which
+   warns when a child could write into the protocol) and `test/worker-platform.test.ts` in
+   `bindings/typescript` (SIGBREAK, and children started with standard output sent to standard error). Here
+   they ran on Linux with `sys.platform` and `process.platform` injected; on Windows they run the real
+   branches.
 6. **Conformance matrix**, regenerated from fresh results of all four runners (the commands of
    [`conformance/README.md`](../conformance/README.md#running)), then checked:
 
@@ -254,9 +301,27 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    ```sh
    bench/run.sh
    ```
-8. **Live smoke tests** (optional, with the owner's own keys in the environment, never committed): see
-   "Live smoke tests" in [`adapters/models/README.md`](../adapters/models/README.md). They are not part of
-   the offline verification and were not run for 0.1.0.
+8. **Live smoke tests and live wire recordings** (with the owner's own keys in the environment, never
+   committed): see "Wire recordings" and the live tests in [`adapters/models/README.md`](../adapters/models/README.md).
+   They are not part of the offline verification and were never run here. To record (section 2, item 5):
+
+   ```sh
+   export REINS_LIVE_RECORD_DIR=/tmp/reins-live
+   REINS_LIVE_ANTHROPIC=1 ANTHROPIC_API_KEY=… \
+     cargo test -p reins-models --test anthropic live_ -- --ignored
+   REINS_LIVE_OPENAI_BASE_URL=https://api.openai.com/v1 REINS_LIVE_OPENAI_MODEL=… \
+     REINS_LIVE_OPENAI_API_KEY_ENV=OPENAI_API_KEY \
+     cargo test -p reins-models --test openai live_ -- --ignored
+   ANTHROPIC_API_KEY=… cargo test -p reins-coding --test live -- --ignored
+   ```
+
+   `live_smoke_test` writes `<dir>/<provider>/live_text`, `live_wire_cases` writes `<dir>/<provider>/live_<case>`
+   for every synthetic case, and the coding test writes `<dir>/repair.jsonl`. Each is scrubbed as it is written
+   (every model name becomes `recorded-model`; a case that holds the key, a token, an e-mail address or a model
+   identifier is not written). Copy the cases into `adapters/models/tests/wire/<provider>/` and the repair into
+   `coding/tests/fixtures/repair.jsonl`, then run `cargo test -p reins-models --test anthropic --test openai`
+   (`wire_recordings_replay`, `wire_recordings_are_scrubbed`) and `cargo test -p reins-coding --test recorded`, and read every file
+   before committing it.
 9. **Changelog.** In [`CHANGELOG.md`](../CHANGELOG.md): move the entries under `[Unreleased]` that the release
    contains into the version's section (for the first release, into `[0.1.0]`, since nothing has been
    published); reconcile that section's "Known limitations" with them (the HTTP entry in particular); remove

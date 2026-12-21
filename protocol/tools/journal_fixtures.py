@@ -622,6 +622,7 @@ def fixtures() -> dict[str, tuple[list[dict], dict]]:
     files.update(children_fixtures())
     files.update(mcp_fixtures())
     files.update(structured_fixtures())
+    files.update(helper_fixtures())
     return files
 
 
@@ -802,6 +803,46 @@ def structured_fixtures() -> dict[str, tuple[list[dict], dict]]:
     return files
 
 
+def ask_request(method: str, fields: dict) -> dict:
+    """The `args` of the ask helper (`ctx.model(role).<method>(**fields)` in Python, `ctx.Ask(role, method,
+    fields)` in Go, `ctx.model(role).ask(method, fields)` in TypeScript; section 6.8.3, the structured tool
+    convention): one user message with the RFC 8785 JSON of the fields and one offered tool named after the
+    method."""
+    return {"messages": [{"role": "user", "content": canonical_json(fields)}],
+            "tools": [{"name": method, "description": f"Answer the request by calling {method} with the result.",
+                       "input_schema": {"type": "object"}}]}
+
+
+ASK_FIELDS = {"title": "Rename parse to read", "files": ["src/lib.rs", "src/main.rs"], "budget": 3,
+              "note": "na\u00efve \u2713 \U0001F600", "ratio": 0.5}
+TRIAL_PATCH = ("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n")
+TRIAL_WORKSPACE = "ws_2"
+
+
+def helper_fixtures() -> dict[str, tuple[list[dict], dict]]:
+    """The journal the script helpers write (section 6.8.3): an ask, then a trial that forks the run's workspace,
+    applies a patch to the fork, runs a check there and is discarded. `journal-echo` plays the same actions, so
+    every binding replays it, and each binding's helpers must write exactly these requests and digests."""
+    files: dict[str, tuple[list[dict], dict]] = {}
+    run = Run("echo-trial-ask", [
+        {"do": "model", "name": "planner", "args": ask_request("plan", ASK_FIELDS)},
+        {"do": "tool", "name": "workspace.fork", "args": {}},
+        {"do": "tool", "name": "workspace.apply_patch", "args": {"patch": TRIAL_PATCH}, "workspace": TRIAL_WORKSPACE},
+        {"do": "tool", "name": "check", "args": {}, "workspace": TRIAL_WORKSPACE},
+        {"do": "tool", "name": "workspace.discard", "args": {}, "workspace": TRIAL_WORKSPACE},
+    ])
+    run.send(START)
+    run.send(model("planner", {"text": "", "stop": "tool_use", "usage": {"input_tokens": 70, "output_tokens": 12},
+                               "tool_calls": [{"id": "call_1", "name": "other", "args": {"wrong": True}},
+                                              {"id": "call_2", "name": "plan", "args": {"steps": ["rename", "test"]}}]}))
+    run.send(tool("workspace.fork", {"workspace": TRIAL_WORKSPACE}))
+    run.send(tool("workspace.apply_patch", {"files": ["src/lib.rs"]}))
+    run.send(tool("check", error={"code": "tool_failed", "message": "1 test failed", "data": {"reason": "check_failed"}}))
+    run.send(tool("workspace.discard", {"discarded": TRIAL_WORKSPACE}))
+    files["echo-trial-ask"] = (run.lines, {})
+    return files
+
+
 def args_digests() -> list[dict]:
     cases = [
         {"type": "model", "name": "plan", "args": None},
@@ -825,6 +866,11 @@ def args_digests() -> list[dict]:
         {"type": "join", "runs": ["port/3/lexer", "port/3/ast"]},
         {"type": "join"},
         {"type": "model", "name": "planner", "args": structured_request(STRUCTURED_FIELDS, "plan", STRUCTURED_SCHEMA)},
+        {"type": "model", "name": "planner", "args": ask_request("plan", ASK_FIELDS)},
+        {"type": "model", "name": "planner", "args": ask_request("verdict", {})},
+        {"type": "tool", "name": "workspace.fork", "args": {}},
+        {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": TRIAL_PATCH}, "workspace": TRIAL_WORKSPACE},
+        {"type": "tool", "name": "workspace.discard", "args": {}, "workspace": TRIAL_WORKSPACE},
     ]
     for case in cases:
         kind = case["type"]

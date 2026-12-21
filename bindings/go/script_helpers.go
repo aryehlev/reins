@@ -187,9 +187,12 @@ func (s *ScriptContext) AskInto(role, method string, fields, out any) error {
 	return decodeRaw(answer, out)
 }
 
+// toolDiscard is the tool that discards a workspace of the run (tools.Discard).
+const toolDiscard = "workspace.discard"
+
 // Trial is a forked workspace a script works in (Trial): tool calls on it, then either
 // SuccessIn with it, or Discard. Close discards it unless it was selected for the run's
-// outcome; call it with defer.
+// outcome or discarded already; call it with defer.
 type Trial struct {
 	// Workspace is the fork's workspace ID.
 	Workspace string
@@ -246,16 +249,18 @@ func (t *Trial) Success(output any) (Outcome, error) {
 // it.
 func (t *Trial) Discard() error {
 	t.closed = true
-	_, err := t.ctx.ToolIn(t.Workspace, "workspace.discard", nil)
+	_, err := t.ctx.ToolIn(t.Workspace, toolDiscard, nil)
 	return err
 }
 
 // Close discards the trial's workspace when the run has the tool workspace.discard (its run
-// information lists it) and the trial was not selected for the run's outcome (Success, or
-// SuccessIn with its workspace). Without run information it does nothing, as before revision
-// 1.4: the fork stays until the run's workspaces are released. While the script is being
-// suspended at an action, or its replay is broken, it does nothing either, so a deferred Close
-// never asks for an action of its own then. It is idempotent.
+// information lists it), the trial was not selected for the run's outcome (Success, or
+// SuccessIn with its workspace) and the script did not discard it already (Discard, or the
+// tool workspace.discard on its workspace through Tool or ToolIn, as in Python and
+// TypeScript). Without run information it does nothing, as before revision 1.4: the fork
+// stays until the run's workspaces are released. While the script is being suspended at an
+// action, or its replay is broken, it does nothing either, so a deferred Close never asks for
+// an action of its own then. It is idempotent.
 //
 // The run information is not journaled, and a request sent again after a recovery may carry
 // another one (or none). So while the journal still records later steps, Close follows the
@@ -270,17 +275,18 @@ func (t *Trial) Close() error {
 	r := s.replay
 	suspending := r.requested != nil || r.broken != nil
 	selected := slices.Contains(s.finishing, t.Workspace)
+	_, discarded := s.discarded[t.Workspace]
 	recorded, replaying := false, r.cursor < len(r.journal)
 	if replaying {
 		kind, _ := stringMember(r.journal[r.cursor], "type")
 		name, _ := stringMember(r.journal[r.cursor], "name")
-		recorded = kind == ActionTool && name == "workspace.discard"
+		recorded = kind == ActionTool && name == toolDiscard
 	}
 	s.mu.Unlock()
 	switch {
-	case suspending, selected:
+	case suspending, selected, discarded:
 		return nil
-	case replaying && !recorded, !replaying && !s.runInfo.HasTool("workspace.discard"):
+	case replaying && !recorded, !replaying && !s.runInfo.HasTool(toolDiscard):
 		return nil
 	}
 	return t.Discard()

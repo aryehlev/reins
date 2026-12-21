@@ -41,7 +41,8 @@ import * as tools from "../src/tools.ts";
 import { configWire } from "../src/client.ts";
 import { toPlain } from "../src/json.ts";
 import { def, validator } from "../src/internal/schema.ts";
-import { ALL_CAPABILITIES } from "../src/types.ts";
+import { ALL_CAPABILITIES, WORKER_POLICIES } from "../src/types.ts";
+import { servedCapabilities } from "../src/internal/peer.ts";
 import { connect, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
 
 const lint = tool({ name: "lint", description: "Lint.", input_schema: { type: "object" }, effects: ["fs.read", "exec"] }, () => ({
@@ -312,18 +313,22 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
   });
 
   test("a given client must serve what the configuration needs, and the agent does not close it", async (t) => {
+    // Without the host capability provide the client cannot serve more: what is missing is refused.
+    const { client: fixed } = await connect(t, { controllers: { finisher }, capabilities: [...servedCapabilities([finisher]), WORKER_POLICIES] });
+    assert.equal(fixed.canServe, false);
+    await assert.rejects(new Agent({ client: fixed, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), /\(controller missing\) and cannot provide it/);
+    await assert.rejects(new Agent({ client: fixed, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), (error) =>
+      isCode(error, "validation_failed"),
+    );
+    await assert.rejects(
+      new Agent({ client: fixed, model: servedModel("m", () => null), tools: tools.host(lint), loop: hostLoop("finisher", finisher) }).start({ goal: "x" }),
+      /\(model m, tool lint\)/,
+    );
+    assert.equal(fixed.serves("controller", "missing"), false);
     const { client } = await connect(t, { controllers: { finisher } });
     await assert.rejects(new Agent({ client, store: memoryStore(), loop: builtinLoop("one-pass") }).start({ goal: "x" }), /AgentConfig\.store/);
     await assert.rejects(new Agent({ client, store: memoryStore(), loop: builtinLoop("one-pass") }).start({ goal: "x" }), (error) =>
       isCode(error, "validation_failed"),
-    );
-    await assert.rejects(new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), /\(controller missing\)/);
-    await assert.rejects(new Agent({ client, loop: hostLoop("missing", finisher) }).start({ goal: "x" }), (error) =>
-      isCode(error, "validation_failed"),
-    );
-    await assert.rejects(
-      new Agent({ client, model: servedModel("m", () => null), tools: tools.host(lint), loop: hostLoop("finisher", finisher) }).start({ goal: "x" }),
-      /\(model m, tool lint\)/,
     );
     const agent = new Agent({ client, loop: hostLoop("finisher", finisher) });
     const run = await agent.start({ goal: "echo" }, step());
@@ -333,6 +338,25 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     // A host loop over a plain controller function declares nothing: nothing is refused.
     const plain = new Agent({ client, loop: hostLoop("finisher", { decide: () => ({ action: finish("plain") }) }) });
     assert.equal((await plain.connect()).error, undefined);
+  });
+
+  test("an agent on a shared client serves what is missing by provide (revision 1.4)", async (t) => {
+    const { client, tracer } = await connect(t, { controllers: { finisher } });
+    assert.equal(client.canServe, true);
+    const agent = new Agent({ client, loop: hostLoop("missing", finisher) });
+    const run = await agent.start({ goal: "served later" }, step());
+    assert.deepEqual((await run.wait(step())).output, { echoed: "served later" });
+    assert.equal(client.serves("controller", "missing"), true);
+    const provides = tracer.sent('"op":"provide"').map((line) => (JSON.parse(line.slice(5)) as { params: unknown }).params);
+    // The handshake provided finisher's capabilities; the agent then provided the missing controller with its own.
+    assert.equal(provides.length, 2);
+    assert.deepEqual(provides[1], { provides: { controllers: [{ name: "missing", capabilities: finisher.capabilities }] } });
+    assert.deepEqual(client.controllerCapabilities("missing").sort(), [...finisher.capabilities!].sort());
+    // A second start serves nothing more.
+    await (await agent.start({ goal: "again" }, step())).wait(step());
+    assert.equal(tracer.sent('"op":"provide"').length, 2);
+    await agent.close();
+    assert.equal(client.error, undefined);
   });
 
   test("two agents share runs through a SQLite store", async (t) => {

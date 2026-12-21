@@ -246,6 +246,23 @@ func TestPortsThePackage(t *testing.T) {
 	if checks[1]["passed"] != true || checks[1]["matched"] != float64(22) {
 		t.Fatalf("second check %v", checks[1])
 	}
+	// The runtime negotiated the worker capability artifacts with the parity worker: capture_go
+	// put the baseline as an artifact, and each parity check got its reference, not the baseline.
+	var byRef int
+	for _, event := range events {
+		if event["type"] != reins.EventToolStarted || event["tool"] != harness.ParityTool {
+			continue
+		}
+		args, _ := event["args"].(map[string]any)
+		ref, _ := args["baseline_ref"].(string)
+		if _, inline := args["baseline"]; inline || ref == "" {
+			t.Fatalf("a parity check without the baseline's reference: %v", event)
+		}
+		byRef++
+	}
+	if byRef != 2 {
+		t.Fatalf("%d parity checks started, want 2", byRef)
+	}
 
 	// The second request carries the first proposal and its feedback: the smallest mismatch.
 	requests := recorder.seen()

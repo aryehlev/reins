@@ -1736,9 +1736,22 @@ A structured model call (`structured`, section 7.7; revision 1.4, phase 4) is an
 `structured` the script reads, or the error. The helper the bindings offer for it, `structured(role, name,
 fields, schema)`, asks with `{"messages": [{"role": "user", "content": <the RFC 8785 JSON of fields>}],
 "structured": {"name": <name>, "schema": <schema>}}`, so that the same call digests the same in every language.
+It returns the output's `structured`. An output whose `structured` is absent or `null` fails the helper with
+`model_failed` and `data.reason` `no_structured_output` in every binding, even when the schema admits `null` and
+the runtime therefore accepted the answer (section 7.7): a script that must receive `null` asks for an object
+that wraps it, such as `{"type": "object", "properties": {"value": …}, "required": ["value"]}`.
 [`fixtures/journal/echo-structured.jsonl`](fixtures/journal/echo-structured.jsonl) records one such call and
-one refused for a role without the feature `structured`, and the last case of `args-digests.json` pins the
-digest of such a request.
+one refused for a role without the feature `structured`, and case 19 of `args-digests.json` pins the digest of
+such a request.
+
+The other helpers of the bindings are ordinary actions too, so their journals replay in every language. The
+ask helper (the tool convention of section 7.7) asks with a `model` action. A trial forks the run's workspace
+with the tool `workspace.fork` and the arguments `{}`, applies its patch with `workspace.apply_patch` and
+`{"patch": <the diff>}` on the fork, runs its tools on the fork, and discards it with `workspace.discard` and
+`{}` on the fork, each a `tool` action. [`fixtures/journal/echo-trial-ask.jsonl`](fixtures/journal/echo-trial-ask.jsonl)
+records an ask followed by a trial whose check fails and which is then discarded: what the Go, Python and
+TypeScript helpers write for it, which the `journal-echo` script plays with the same actions. Cases 20 to 24
+of `args-digests.json` pin the digests of these requests (revision 1.4, phase 4).
 
 #### 6.8.4 The arguments digest
 
@@ -1779,7 +1792,12 @@ strings included:
   {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": null, "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]}, {"key": "lexer", "input": [1, "\u00e9"]}], "digest": "sha256:eb7829003d6bd68b9790589be920a36165fb529b2c58d7b1ab9c24d91b357d05"},
   {"type": "join", "runs": ["port/3/lexer", "port/3/ast"], "digest": "sha256:a5062459423fc9ff9ab705ef3be90c24dc17d6b73b9192f6e949a6617ddd4091"},
   {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
-  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{\"files\":[\"src/lib.rs\",\"src/main.rs\"],\"title\":\"Rename parse to read\"}"}], "structured": {"name": "plan", "schema": {"type": "object", "properties": {"risk": {"enum": ["low", "high"]}, "steps": {"type": "array", "items": {"type": "string"}}}, "required": ["risk", "steps"]}}}, "digest": "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29"}
+  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{\"files\":[\"src/lib.rs\",\"src/main.rs\"],\"title\":\"Rename parse to read\"}"}], "structured": {"name": "plan", "schema": {"type": "object", "properties": {"risk": {"enum": ["low", "high"]}, "steps": {"type": "array", "items": {"type": "string"}}}, "required": ["risk", "steps"]}}}, "digest": "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29"},
+  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{\"budget\":3,\"files\":[\"src/lib.rs\",\"src/main.rs\"],\"note\":\"na\u00efve \u2713 \ud83d\ude00\",\"ratio\":0.5,\"title\":\"Rename parse to read\"}"}], "tools": [{"name": "plan", "description": "Answer the request by calling plan with the result.", "input_schema": {"type": "object"}}]}, "digest": "sha256:fa24189ac25c008f4ea4f2176e9aa45ab02cfa06398aaa7852c777b608f58afd"},
+  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{}"}], "tools": [{"name": "verdict", "description": "Answer the request by calling verdict with the result.", "input_schema": {"type": "object"}}]}, "digest": "sha256:cacdc2a3bd7e7db1ae46b9e4595c515070399cce77fbc77a16863bb47cf7e340"},
+  {"type": "tool", "name": "workspace.fork", "args": {}, "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n"}, "workspace": "ws_2", "digest": "sha256:524a9c7459d25e456eb5ae9430278371343a6e895de2e4e767d4969dad1fd9df"},
+  {"type": "tool", "name": "workspace.discard", "args": {}, "workspace": "ws_2", "digest": "sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac"}
 ]
 ```
 
@@ -2576,10 +2594,12 @@ other tools unusable. A controller that wants the model to choose between tools 
 answer is the output's `structured`; `text` is then `""` and `tool_calls` `[]`, unless the provider also
 produced text, which is kept, and `stop` is `end`. The runtime checks the answer: an output without
 `structured` fails the call with `model_failed` and `data.reason` `no_structured_output`, which fallback
-bindings retry like any `model_failed`; a `structured` that fails the schema fails it with `validation_failed`,
-stage `output`, and `data.path` under `/structured`. A schema that does not compile fails the call before it is
-made, with `validation_failed`, stage `input`, and `data.path` `/structured/schema`. A schema whose check would
-be too costly still decides the answer exactly, but the failure is reported without detail.
+bindings retry like any `model_failed` (a `structured` of `null` is an answer, which the schema decides; the
+script helpers of section 6.8.3 read it as none); a `structured` that fails the schema fails it with
+`validation_failed`, stage `output`, and `data.path` under `/structured`. A schema that does not compile fails
+the call before it is made, with `validation_failed`, stage `input`, and `data.path` `/structured/schema`. A
+schema whose check would be too costly still decides the answer exactly, but the failure is reported without
+detail.
 
 <!-- fixture: fixtures/valid/model/ChatRequest/structured.json -->
 ```json
@@ -2638,13 +2658,15 @@ is marked started, so no provider sees a request it did not declare it can handl
 declares no features and so never receives the new members or blocks. A controller learns the features of each
 role from `run_info.models` (section 6.1).
 
-**The tool convention.** For a provider without the feature `structured`, the Python and TypeScript script
-helpers (`ctx.model(role).<method>(**fields)` and `ctx.ask`) use a tool instead: one `user` message whose
-`content` is the RFC 8785 JSON of the fields, and one tool named after the method, with `input_schema`
-`{"type": "object"}`; the answer is the `args` of the model's call of that tool, and a model that does not call
-it fails the helper with `validation_failed`. These helpers are unchanged, so journals written with them keep
-replaying. The helper `structured(role, name, fields, schema)` of every binding uses `structured` instead
-(section 6.8.3).
+**The tool convention.** For a provider without the feature `structured`, the ask helpers of the bindings
+(`ctx.model(role).<method>(**fields)` in Python, `ctx.ask(role, method, fields)` in TypeScript and
+`ctx.Ask(role, method, fields)` in Go, added in revision 1.4) use a tool instead: one `user` message whose
+`content` is the RFC 8785 JSON of the fields, and one tool named after the method, with the `description`
+`Answer the request by calling <method> with the result.` and the `input_schema` `{"type": "object"}`; the
+answer is the `args` of the model's first call of that tool, and a model that does not call it fails the
+helper with `validation_failed`. The Python and TypeScript helpers are unchanged, so journals written with them
+keep replaying, and the Go helper writes the same bytes (section 6.8.3). The helper `structured(role, name,
+fields, schema)` of every binding uses `structured` instead (section 6.8.3).
 
 ### 7.8 Policies
 
@@ -4720,15 +4742,18 @@ and every process it starts, with everything that process starts, is ended when 
 passes; a job reaches every descendant, so on Windows `process` also ends a descendant that leaves its process
 group. On Linux and macOS `process` uses the process group, which a `setsid` descendant leaves; the Linux
 `sandbox` reaches it through its own process namespace. On Linux the runtime's resident launcher is also a
-child subreaper (revision 1.4, phase 4): a descendant that leaves the group with `setsid` is reparented to the
-launcher once the process that started it has ended, and the launcher ends every such descendant when the
-call's process ends, when its deadline passes and when its group is ended. A `setsid` descendant whose
-starting process is still running when the call ends, or that outlives a launcher killed outright, is not
-reached this way. macOS has no subreaper, so there `process` reaches the process group only. The runtime enforces no resource limits on Windows:
-its settings `workers.limits` and `tools.limits` are refused there when the settings are loaded, naming the
-member. A sandboxed worker of the reference runtime writes its run's directory of workspace copies,
-`<state_dir>/workspaces/runs/<run>`, and the root of the run's `local` workspace; a run whose `start` fails
-after its sandboxed worker started keeps that directory, empty.
+child subreaper (revision 1.4, phase 4): a descendant whose parent ends is reparented to the launcher instead of
+to init. When the call's process ends, at its deadline and when the call is cancelled, before its group is
+ended, every live descendant of the launcher is ended, found through `/proc`, whether it left the group with
+`setsid` or not; the runtime does the same before it ends the group of a process worker. Not reached are the
+descendants of a launcher that is killed outright, which are reparented above it, and processes that do not
+descend from the launcher (one that a daemon starts on the call's behalf). macOS has no subreaper, so there
+`process` reaches the process group only. The runtime enforces no resource limits on Windows: its settings
+`workers.limits` and `tools.limits` are refused there when the settings are loaded, naming the member. A
+sandboxed worker of the reference runtime writes its run's directory of workspace copies,
+`<state_dir>/workspaces/runs/<run>`, and the root of the run's `local` workspace; the runtime removes that
+directory when it is empty, after a failed `start` and when the run closes (a crash between its creation and
+its removal can leave it, empty).
 
 ### 10.13 Context provenance
 
@@ -5151,7 +5176,8 @@ requests of runs active in that process are offered there only.
 * When the runtime needs what a remote worker provides and no announcement of it is in effect (for example
   after a restart of the runtime), it waits for one; the wait counts against the deadline of the request it is
   forming. A tool or model that the announcement in effect no longer provides is missing for the run, as for a
-  process worker that no longer provides it.
+  process worker that no longer provides it and for an item a host withdraws (section 8.15): a call of such a
+  tool fails with `unsupported_capability` and `data.capability` `tool:<name>`, not with `tool_failed`.
 
 <!-- fixture: fixtures/valid/adapter/WorkerAnnouncement/model-only.json -->
 ```json
@@ -5367,7 +5393,7 @@ Without the capability in that announcement both fail with 400 `unsupported_capa
     "body": {
       "ref": "json_8c1d0e5a7f3b2946",
       "kind": "json",
-      "bytes": 25,
+      "bytes": 26,
       "media_type": "application/json"
     }
   }
@@ -5582,7 +5608,7 @@ remote worker that uses the members of the worker capability `provide` does the 
 | [`fixtures/http/`](fixtures/http) | HTTP request and response pairs for every operation of section 11 |
 | [`fixtures/journal/`](fixtures/journal) | conversations with a script controller running `journal-echo`, and the journal's argument digests (section 6.8) |
 | [`fixtures/vdiff/`](fixtures/vdiff) | verified diffs with the tree they apply to and the expected tree or error (section 5.6; MANIFEST member `vdiff`) |
-| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures, the journal fixtures, the examples in this document, and plays every verified-diff fixture through an applier of its own (section 5.6) |
+| [`tools/validate.py`](tools/validate.py) | checks schemas, fixtures, manifest, `openapi.yaml`, the HTTP fixtures, the journal fixtures, the examples in this document and the sizes in the artifact fixtures, and plays every verified-diff fixture through an applier of its own (section 5.6) |
 | [`tools/journal_fixtures.py`](tools/journal_fixtures.py) | writes `fixtures/journal/` (section 6.8.8); `--check` reports files that would change |
 
 The schemas are JSON Schema draft 2020-12. Each has an `$id` under
@@ -5615,6 +5641,12 @@ digest instead, and stay as they are because a valid fixture never changes (VERS
 `valid/adapter/PolicyQuery/command.json`, `valid/adapter/InvokeRequest/policy-query.json`, `valid/host/EventsReply/page.json`,
 `valid/host/ResultReply/awaiting-approval.json` and `valid/host/EventNotification/durable-event.json`. Each has
 a sibling named `<name>-hashed.json` that differs from it in the digest alone.
+
+The sizes in an artifact fixture are those of its content: the answer to a put states the length (and the
+digest) of what was put, and a chunk of a read holds `next - offset` bytes, with `eof` true exactly when `next`
+is the artifact's `bytes` (sections 8.11 and 8.16); `tools/validate.py` checks both. Four chunks of revision 1.0 carry
+illustrative sizes instead and stay as they are: `valid/host/ArtifactReply/middle-of-large-log.json`,
+`unicode-chunk.json` and `whole-diff.json`, and `http/artifact/chunk.json`.
 
 `MANIFEST.json` lets any language drive the fixtures without knowing the directory layout:
 

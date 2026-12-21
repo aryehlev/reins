@@ -254,6 +254,7 @@ export class Agent {
   #client: Client | undefined;
   #owned = false;
   #connecting: Promise<Client> | undefined;
+  #checking: Promise<void> | undefined;
 
   constructor(config: AgentConfig) {
     this.#config = config;
@@ -331,7 +332,12 @@ export class Agent {
     const client = this.#client;
     if (client !== undefined) {
       if (client.error === undefined || !this.#owned) {
-        this.#check(client);
+        if (!this.#owned) {
+          this.#checking ??= this.#check(client).finally(() => {
+            this.#checking = undefined;
+          });
+          await raceSignal(this.#checking, options.signal);
+        }
         return client;
       }
       this.#client = undefined;
@@ -374,8 +380,12 @@ export class Agent {
     return client;
   }
 
-  /** Verifies that a given client serves what the configuration needs. */
-  #check(client: Client): void {
+  /**
+   * Verifies that a given client serves what the configuration needs. A client that can serve
+   * more (Client.canServe: the host capability provide, or a remote worker over HTTP) is given
+   * what is missing with Client.serve (revision 1.4); any other is refused.
+   */
+  async #check(client: Client): Promise<void> {
     if (this.#owned) return;
     if (this.#config.store !== undefined && this.#config.store.spec !== "") {
       throw composition(
@@ -384,15 +394,39 @@ export class Agent {
     }
     const need = this.#needed();
     const missing: string[] = [];
-    for (const name of need.controllers.keys()) if (!client.serves("controller", name)) missing.push(`controller ${name}`);
-    for (const tool of need.tools) if (!client.serves("tool", tool.spec.name)) missing.push(`tool ${tool.spec.name}`);
-    for (const name of need.models.keys()) if (!client.serves("model", name)) missing.push(`model ${name}`);
-    for (const name of need.policies.keys()) if (!client.serves("policy", name)) missing.push(`policy ${name}`);
+    const controllers: Record<string, Controller> = {};
+    const tools: Tool[] = [];
+    const models: Record<string, ModelProvider> = {};
+    const policies: Record<string, Policy> = {};
+    for (const [name, controller] of need.controllers) {
+      if (client.serves("controller", name)) continue;
+      missing.push(`controller ${name}`);
+      controllers[name] = controller;
+    }
+    for (const tool of need.tools) {
+      if (client.serves("tool", tool.spec.name)) continue;
+      missing.push(`tool ${tool.spec.name}`);
+      tools.push(tool);
+    }
+    for (const [name, model] of need.models) {
+      if (client.serves("model", name)) continue;
+      missing.push(`model ${name}`);
+      models[name] = model;
+    }
+    for (const [name, policy] of need.policies) {
+      if (client.serves("policy", name)) continue;
+      missing.push(`policy ${name}`);
+      policies[name] = policy;
+    }
     if (missing.length > 0) {
-      missing.sort();
-      throw composition(
-        `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
-      );
+      if (!client.canServe) {
+        missing.sort();
+        throw composition(
+          `reins: AgentConfig.client does not serve what the configuration needs (${missing.join(", ")}) and cannot provide it (the host capability provide was not negotiated); serve it in the ClientOptions of Client.connect, or leave client unset so that the agent connects`,
+        );
+      }
+      // A shared client that negotiated provide serves the rest itself (revision 1.4).
+      await client.serve({ controllers, tools, models, policies });
     }
     checkCapabilities(client, need.controllers);
   }
@@ -503,7 +537,9 @@ function checkCapabilities(client: Client, controllers: Map<string, Controller>)
     const declared = controllers.get(name)!.capabilities;
     if (declared === undefined) continue;
     const handled = new Set(declared);
-    const extra = client.capabilities.filter((capability) => !handled.has(capability));
+    // With the host capability provide the runtime governs the controller's runs by what it
+    // declared (revision 1.4); otherwise by the connection's set.
+    const extra = client.controllerCapabilities(name).filter((capability) => !handled.has(capability));
     if (extra.length > 0) {
       throw composition(
         `reins: the connection negotiated ${JSON.stringify(extra)}, which the controller ${JSON.stringify(name)} does not handle; ` +

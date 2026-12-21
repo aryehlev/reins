@@ -52,6 +52,12 @@ the runtime the requests `artifact` and `put_artifact` and answering with their 
 * the tool `peek`, which reads `args.ref` (with `run`, `offset`, `limit` when given; with
   `args.reversed`, the reverse of that string, which is then not in its arguments) naming its
   own call, or `args.invoke` when given: `{"read": reply}`;
+* the tool `flood`, which puts an artifact of 8 KiB, then writes `args.count` `artifact`
+  requests for it (each padded with an `x_pad` member of `args.pad` bytes) without reading its
+  input, its output in non-blocking mode; when no byte could be written for a second it logs
+  `{"flood_blocked": <bytes written>}`, and when none could be for `args.stall_ms` (the runtime
+  stopped reading it) it notes how many bytes it had written and then reads the replies while it
+  writes the rest: `{"count", "bytes", "stalled_after", "results", "errors"}`;
 * the model `look`, which reads `args.ref` naming its own call and answers a chat reply whose
   text is the JSON of the reply;
 * the controller `reader`, which saves an artifact with the tool `save`, then in its next
@@ -64,6 +70,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 
 WORKER_LOG = os.environ["WORKER_LOG"]
@@ -147,7 +154,7 @@ if "provide" in CAPABILITIES:
     PROVIDES["observers"] = [{"name": "watch"}]
 # WORKER_ASK_ANYWAY: the artifact tools without the capability (a worker that breaks the rule).
 if "artifacts" in CAPABILITIES or os.environ.get("WORKER_ASK_ANYWAY"):
-    TOOLS += [tool("save"), tool("peek")]
+    TOOLS += [tool("save"), tool("peek"), tool("flood")]
     PROVIDES["models"].append({"name": "look"})
     PROVIDES["controllers"].append({"name": "reader"})
 HOLD = os.environ.get("WORKER_HOLD")
@@ -281,6 +288,8 @@ def invoke(request):
             reference = answer["put"]["result"]["ref"]
             answer["read"] = ask("artifact", {"invoke": request["id"], "ref": reference})
         return value(request, answer)
+    if name == "flood":
+        return flood(request)
     if name == "peek":
         args = request.get("args") or {}
         params = {"invoke": args.get("invoke", request["id"])}
@@ -296,6 +305,87 @@ def invoke(request):
         return value(request, {"steps": 2})
     send({"v": 1, "id": request["id"], "error": {"code": "not_found", "message": "no such tool"}})
     return None
+
+
+def flood(request):
+    """The tool `flood` (see the module's documentation)."""
+    args = request.get("args") or {}
+    count = int(args.get("count", 100))
+    pad = "p" * int(args.get("pad", 0))
+    stall = float(args.get("stall_ms", 2000)) / 1000.0
+    put = ask("put_artifact", {"invoke": request["id"], "kind": "text", "content": "a" * 8192})
+    reference = put["result"]["ref"]
+    ids = ["f%d" % index for index in range(count)]
+    data = "".join(
+        json.dumps(
+            {
+                "v": 1,
+                "id": rid,
+                "op": "artifact",
+                "params": {"invoke": request["id"], "ref": reference, "limit": 8192},
+                "x_pad": pad,
+            }
+        )
+        + "\n"
+        for rid in ids
+    ).encode()
+    sys.stdout.flush()
+    fd = sys.stdout.fileno()
+    written = 0
+    stalled_after = None
+    blocked_since = None
+    noted = False
+    os.set_blocking(fd, False)
+    try:
+        while written < len(data):
+            try:
+                written += os.write(fd, data[written:])
+                blocked_since = None
+            except BlockingIOError:
+                now = time.monotonic()
+                if blocked_since is None:
+                    blocked_since = now
+                elif now - blocked_since >= stall:
+                    stalled_after = written
+                    break
+                elif now - blocked_since >= 1.0 and not noted:
+                    log({"flood_blocked": written})
+                    noted = True
+                time.sleep(0.01)
+    finally:
+        os.set_blocking(fd, True)
+    wanted = set(ids)
+    replies = {}
+
+    def collect():
+        while len(replies) < count:
+            line = sys.stdin.readline()
+            if not line:
+                return
+            message = json.loads(line)
+            if message.get("id") in wanted and "op" not in message:
+                replies[message["id"]] = message
+            else:
+                PENDING.append(message)
+
+    collector = threading.Thread(target=collect)
+    collector.start()
+    while written < len(data):
+        written += os.write(fd, data[written:])
+    collector.join()
+    errors = {}
+    for message in replies.values():
+        if "error" in message:
+            code = message["error"].get("code", "?")
+            errors[code] = errors.get(code, 0) + 1
+    answer = {
+        "count": count,
+        "bytes": len(data),
+        "stalled_after": stalled_after,
+        "results": sum(1 for message in replies.values() if "result" in message),
+        "errors": errors,
+    }
+    return value(request, answer)
 
 
 def reader(request):

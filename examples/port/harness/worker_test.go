@@ -272,6 +272,10 @@ func TestParityWorker(t *testing.T) {
 	if len(cases) != 22 || !strings.HasPrefix(fmt.Sprint(baseline["digest"]), "sha256:") {
 		t.Fatalf("capture reply %v", reply)
 	}
+	// The hello offered no worker capability artifacts: the baseline travels inline only.
+	if _, put := baseline["ref"]; put {
+		t.Fatalf("a baseline put without the worker capability artifacts: %v", baseline["ref"])
+	}
 	outputs := map[string]map[string]any{}
 	for _, item := range cases {
 		c := item.(map[string]any)
@@ -433,5 +437,125 @@ func waitForPID(t *testing.T, path string) int {
 			t.Fatalf("the stand-in cargo did not start")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// helloWithArtifacts is hello offering the worker capability artifacts (protocol section 7.10).
+func helloWithArtifacts(id string) map[string]any {
+	message := hello(id)
+	message["capabilities"] = []string{"model", "tool", "artifacts"}
+	return message
+}
+
+// request receives the worker's next message, which must be a request with the op of the call
+// in flight id, and returns its params.
+func (w *workerProcess) request(op, invoke string) (string, map[string]any) {
+	w.t.Helper()
+	message := w.receive(3 * time.Minute)
+	params, _ := message["params"].(map[string]any)
+	id, _ := message["id"].(string)
+	if message["op"] != op || message["v"] != float64(1) || id == "" || params["invoke"] != invoke {
+		w.t.Fatalf("expected the request %s of %s, got %v", op, invoke, message)
+	}
+	return id, params
+}
+
+// TestParityWorkerBaselineByReference: with the worker capability artifacts, capture_go puts
+// the baseline as a json artifact and adds its reference to its value, and parity reads the
+// baseline by that reference (in pages) when it gets baseline_ref (EX §5.5). A reference the
+// runtime does not find, a put refused as too large, and baseline_ref without the capability
+// are each handled; TestParityWorker is the inline path.
+func TestParityWorkerBaselineByReference(t *testing.T) {
+	w := startWorker(t, nil)
+	reply := w.call(helloWithArtifacts("hello_1"))
+	result, _ := reply["result"].(map[string]any)
+	if !reflect.DeepEqual(result["capabilities"], []any{"model", "tool", "finish", "fail", "artifacts"}) {
+		t.Fatalf("hello reply %v", reply)
+	}
+
+	skeleton := project(t, "")
+	w.send(invoke("capture", "tool:capture_go", "rev_skeleton", skeleton, map[string]any{"package": "ini"}))
+	id, put := w.request("put_artifact", "capture")
+	if put["kind"] != "json" || put["media_type"] != "application/json" {
+		t.Fatalf("the put %v", put)
+	}
+	content, _ := put["content"].(string)
+	var stored map[string]any
+	if err := json.Unmarshal([]byte(content), &stored); err != nil {
+		t.Fatalf("the put content is not JSON: %v", err)
+	}
+	w.send(map[string]any{"v": 1, "id": id, "result": map[string]any{"ref": "art_7", "kind": "json", "bytes": len(content), "media_type": "application/json"}})
+	reply = w.receive(3 * time.Minute)
+	baseline, _ := reply["value"].(map[string]any)
+	if reply["id"] != "capture" || baseline["ref"] != "art_7" || baseline["digest"] != stored["digest"] {
+		t.Fatalf("capture reply %v", reply)
+	}
+	cases, _ := baseline["cases"].([]any)
+	if len(cases) != 22 || !reflect.DeepEqual(stored["cases"], baseline["cases"]) {
+		t.Fatalf("the stored baseline differs from the value: %d cases", len(cases))
+	}
+
+	// parity reads the baseline by reference, in two pages, and checks the proposal against it.
+	second := project(t, "attempt2")
+	byRef := func(id, ref string) map[string]any {
+		return invoke(id, "tool:parity", "rev_second", second, map[string]any{"package": "ini", "baseline_ref": ref})
+	}
+	w.send(byRef("second", "art_7"))
+	half := len(content) / 2
+	id, read := w.request("artifact", "second")
+	if read["ref"] != "art_7" || read["offset"] != float64(0) || read["limit"] != float64(1<<20) {
+		t.Fatalf("the first read %v", read)
+	}
+	descriptor := map[string]any{"ref": "art_7", "kind": "json", "bytes": len(content)}
+	w.send(map[string]any{"v": 1, "id": id, "result": map[string]any{"artifact": descriptor, "offset": 0, "next": half, "eof": false, "encoding": "utf8", "content": content[:half]}})
+	id, read = w.request("artifact", "second")
+	if read["offset"] != float64(half) {
+		t.Fatalf("the second read %v", read)
+	}
+	w.send(map[string]any{"v": 1, "id": id, "result": map[string]any{"artifact": descriptor, "offset": half, "next": len(content), "eof": true, "encoding": "utf8", "content": content[half:]}})
+	reply = w.receive(3 * time.Minute)
+	value, _ := reply["value"].(map[string]any)
+	if reply["id"] != "second" || value["passed"] != true || value["compared"] != float64(22) || value["baseline"] != baseline["digest"] {
+		t.Fatalf("parity by reference %v", reply)
+	}
+
+	// A reference the runtime does not find is the caller's mistake.
+	w.send(byRef("missing", "art_8"))
+	id, _ = w.request("artifact", "missing")
+	w.send(map[string]any{"v": 1, "id": id, "error": map[string]any{"code": "not_found", "message": "no such artifact", "data": map[string]any{"ref": "art_8"}}})
+	if reply := w.receive(3 * time.Minute); reply["id"] != "missing" || errorCode(reply) != "validation_failed" {
+		t.Fatalf("an unknown reference: %v", reply)
+	}
+	// Both the baseline and its reference, or an artifact larger than a baseline may be.
+	both := invoke("both", "tool:parity", "rev_second", second, map[string]any{"package": "ini", "baseline_ref": "art_7", "baseline": baseline})
+	if reply := w.call(both); errorCode(reply) != "validation_failed" {
+		t.Fatalf("both: %v", reply)
+	}
+	w.send(byRef("huge", "art_9"))
+	id, _ = w.request("artifact", "huge")
+	w.send(map[string]any{"v": 1, "id": id, "result": map[string]any{"artifact": map[string]any{"ref": "art_9", "kind": "json", "bytes": 9 << 20}, "offset": 0, "next": 2, "eof": false, "encoding": "utf8", "content": "{}"}})
+	reply = w.receive(3 * time.Minute)
+	failure, _ := reply["error"].(map[string]any)
+	data, _ := failure["data"].(map[string]any)
+	if reply["id"] != "huge" || errorCode(reply) != "validation_failed" || data["reason"] != "too_large" || data["limit"] != float64(8<<20) || data["size"] != float64(9<<20) {
+		t.Fatalf("a baseline artifact over the bound: %v", reply)
+	}
+
+	// A put the runtime refuses as too large leaves the baseline inline.
+	w.send(invoke("capture_large", "tool:capture_go", "rev_large", skeleton, map[string]any{"package": "ini"}))
+	id, _ = w.request("put_artifact", "capture_large")
+	w.send(map[string]any{"v": 1, "id": id, "error": map[string]any{"code": "validation_failed", "message": "too large",
+		"data": map[string]any{"stage": "input", "reason": "too_large", "limit": 4096, "size": len(content), "bound": "artifacts.put_bytes"}}})
+	reply = w.receive(3 * time.Minute)
+	inline, _ := reply["value"].(map[string]any)
+	if _, put := inline["ref"]; reply["id"] != "capture_large" || put || inline["digest"] != baseline["digest"] {
+		t.Fatalf("a refused put: %v", reply)
+	}
+
+	// Without the capability, baseline_ref is refused before anything is sent.
+	plain := startWorker(t, nil)
+	plain.call(hello("hello_plain"))
+	if reply := plain.call(byRef("plain", "art_7")); errorCode(reply) != "validation_failed" {
+		t.Fatalf("baseline_ref without artifacts: %v", reply)
 	}
 }

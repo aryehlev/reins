@@ -198,6 +198,136 @@
       "transport": "pipes"
     },
     {
+      "detail": "The host provides context builders with provide, a host operation of the pipe only (protocol section 8.15); over HTTP a remote worker provides them in its second announcement, which workers-context-builder checks with worker builders.",
+      "digest": "59a1bbd93abd7f215950de359bf82c11bae64ed10ff0e2003c926737bae95407",
+      "name": "host-extensions-context-builder",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "59a1bbd93abd7f215950de359bf82c11bae64ed10ff0e2003c926737bae95407",
+      "name": "host-extensions-context-builder",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "provide is a host operation of the pipe only (protocol section 8.15); over HTTP the host's remote worker announces again instead, which workers-update checks. Over HTTP a controller declares its capabilities in its remote worker's second announcement, which workers-controller-capabilities checks with worker controllers.",
+      "digest": "eee735800d71aadf05994c00758a92f5ad540c6ec8368a5c6246187411901784",
+      "name": "host-extensions-controller-capabilities",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "eee735800d71aadf05994c00758a92f5ad540c6ec8368a5c6246187411901784",
+      "name": "host-extensions-controller-capabilities",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host puts artifacts and declares features with host operations of the pipe (protocol sections 8.15 and 8.16); over HTTP its remote worker does both (workers-image-content).",
+      "digest": "7cea0558e385d37f3eea58fa9e1cdad1e9721b7b8310744d6848b9eebd8b243f",
+      "name": "host-extensions-image-content",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "7cea0558e385d37f3eea58fa9e1cdad1e9721b7b8310744d6848b9eebd8b243f",
+      "name": "host-extensions-image-content",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "The host provides observers with provide, a host operation of the pipe only (protocol section 8.15); over HTTP a remote worker provides them in its second announcement.",
+      "digest": "cc19b6c35bbabddd4fb43319b6f305d48ceeec2488d663bf1970bde21dc78a99",
+      "name": "host-extensions-observer",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "cc19b6c35bbabddd4fb43319b6f305d48ceeec2488d663bf1970bde21dc78a99",
+      "name": "host-extensions-observer",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "provide is a host operation of the pipe only (protocol section 8.15); over HTTP the host's remote worker announces again instead, which workers-update checks.",
+      "digest": "7a0aa78c996fe3fde33d34aed42a0d2f54570cd2b3244217cb5664e29a1b4633",
+      "name": "host-extensions-provide",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "7a0aa78c996fe3fde33d34aed42a0d2f54570cd2b3244217cb5664e29a1b4633",
+      "name": "host-extensions-provide",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "provide is a host operation of the pipe only (protocol section 8.15); over HTTP the host's remote worker announces again instead, which workers-update checks.",
+      "digest": "d028719a06402f62f3d4b9fb076a95d9c0881d31581c88ba563f7a0a78fc76a2",
+      "name": "host-extensions-provide-not-negotiated",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "d028719a06402f62f3d4b9fb076a95d9c0881d31581c88ba563f7a0a78fc76a2",
+      "name": "host-extensions-provide-not-negotiated",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "put_artifact is a host operation of the pipe (protocol section 8.16); over HTTP a remote worker puts artifacts with the lease step artifact_put, which workers-artifacts and workers-image-content check.",
+      "digest": "473c6b7cb59afdf7da5094b569c8d83898df6ac88a8f0554cb91b8030daa1791",
+      "name": "host-extensions-put-artifact",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "473c6b7cb59afdf7da5094b569c8d83898df6ac88a8f0554cb91b8030daa1791",
+      "name": "host-extensions-put-artifact",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "This scenario checks the decide requests of the host connection (protocol section 8.12); over HTTP a controller's run information reaches the leased decide requests of a remote worker, which workers-run-info checks with worker controllers.",
+      "digest": "2f74914c04b9e30086fdff83b4f30c8b60b7c7105ad7ec8fa74dc26074bf58e0",
+      "name": "host-extensions-run-info",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "2f74914c04b9e30086fdff83b4f30c8b60b7c7105ad7ec8fa74dc26074bf58e0",
+      "name": "host-extensions-run-info",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "This scenario checks the decide requests of the host connection (protocol section 8.12); over HTTP the same rule holds for the leased decide requests of a remote worker that does not offer run_info, which runtime tests check.",
+      "digest": "e70b59823f748d2884c137dc2b25af15a353ad2853ebaedd3bca066e5f1a463e",
+      "name": "host-extensions-run-info-not-negotiated",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "e70b59823f748d2884c137dc2b25af15a353ad2853ebaedd3bca066e5f1a463e",
+      "name": "host-extensions-run-info-not-negotiated",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "detail": "A host declares a model's features with provide, a host operation of the pipe only (protocol section 8.15); over HTTP its remote worker declares them in its second announcement (workers-structured-model).",
+      "digest": "bf813a18481f2517a8679bb5bd6af3cfced16f26b3df0f81789899a772146d51",
+      "name": "host-extensions-structured-model",
+      "outcome": "not_applicable",
+      "transport": "http"
+    },
+    {
+      "digest": "bf813a18481f2517a8679bb5bd6af3cfced16f26b3df0f81789899a772146d51",
+      "name": "host-extensions-structured-model",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "c33dbb00cd54efff9502ac59b100b7b1e118e69b7b0d33ae12bd66c7ebb22e8a",
       "name": "host-handler-errors",
       "outcome": "passed",
@@ -821,6 +951,42 @@
       "transport": "raw"
     },
     {
+      "digest": "d0be737c6080343499185635503f4d9edd4f58c8c92cc2b3855327ab2126cc4a",
+      "name": "workers-artifacts",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "d0be737c6080343499185635503f4d9edd4f58c8c92cc2b3855327ab2126cc4a",
+      "name": "workers-artifacts",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "116ce31240f9fd470c659da76f9a3545a1febdba8554dcb53399779a656f7e3f",
+      "name": "workers-context-builder",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "116ce31240f9fd470c659da76f9a3545a1febdba8554dcb53399779a656f7e3f",
+      "name": "workers-context-builder",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "861975cff72dfcf2b016f39cc4a65b9545b4677861111c9f102acc4fbeb9e8e8",
+      "name": "workers-controller-capabilities",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "861975cff72dfcf2b016f39cc4a65b9545b4677861111c9f102acc4fbeb9e8e8",
+      "name": "workers-controller-capabilities",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "4b48601cbd698ad892e9b16854c8b8c7dac0822b48c945442ffbdd9e33228cb6",
       "name": "workers-controller-worker",
       "outcome": "passed",
@@ -843,6 +1009,19 @@
       "digest": "d492dc4bfc6e1ca64a474e089be6db3b36090a382400721a452244466fb8f638",
       "name": "workers-go-workers",
       "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "bcadacb92f6a28d1b85a4dfb8060fcab2d6eadceae98cf80db06c39cb2ff21d2",
+      "name": "workers-image-content",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Over pipes the host puts the artifact and declares the feature itself (host-extensions-image-content); this scenario is the remote worker's lease steps and announcement.",
+      "digest": "bcadacb92f6a28d1b85a4dfb8060fcab2d6eadceae98cf80db06c39cb2ff21d2",
+      "name": "workers-image-content",
+      "outcome": "not_applicable",
       "transport": "pipes"
     },
     {
@@ -885,6 +1064,31 @@
       "transport": "pipes"
     },
     {
+      "digest": "541a7a5814a043965bff496ea8994de06c31e8e2e87817d2e4d1f7c5b950157c",
+      "name": "workers-run-info",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "541a7a5814a043965bff496ea8994de06c31e8e2e87817d2e4d1f7c5b950157c",
+      "name": "workers-run-info",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "f7f539d799c22602beec99911038d07531e4121adba5a80d87f5d86332df9bdf",
+      "name": "workers-structured-model",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "Over pipes the host declares the feature with provide (host-extensions-structured-model); this scenario is the remote worker's declaration.",
+      "digest": "f7f539d799c22602beec99911038d07531e4121adba5a80d87f5d86332df9bdf",
+      "name": "workers-structured-model",
+      "outcome": "not_applicable",
+      "transport": "pipes"
+    },
+    {
       "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
       "outcome": "passed",
@@ -894,6 +1098,19 @@
       "digest": "bab3c09f3e8f6827f4dc75b6b7bbb1f9d7c6d133f27328d35842eb7cceba6c77",
       "name": "workers-tool-workers",
       "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "ff54152969453fd1720f75ca42d3d83755b84543077088745580e1e3bf256584",
+      "name": "workers-update",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "detail": "A remote worker announces itself only over HTTP; over pipes the host changes what it serves with provide (host-extensions-provide).",
+      "digest": "ff54152969453fd1720f75ca42d3d83755b84543077088745580e1e3bf256584",
+      "name": "workers-update",
+      "outcome": "not_applicable",
       "transport": "pipes"
     },
     {

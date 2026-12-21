@@ -56,8 +56,10 @@ type Options struct {
 	// Host names this program in hello. Empty means {"reins-go", Version}.
 	Host PeerInfo
 	// Capabilities are the protocol capabilities offered in hello. The negotiated set
-	// (Client.Capabilities) governs every controller this host serves: capabilities are
-	// negotiated per connection, not per controller. Nil means AllCapabilities narrowed to what
+	// (Client.Capabilities) governs every controller this host serves that does not declare its
+	// own (revision 1.4: a controller that declares its capabilities to a runtime that lists
+	// provide is governed by its own set, Client.ControllerCapabilities), and every controller
+	// on a runtime without provide. Nil means AllCapabilities narrowed to what
 	// every served controller that declares its capabilities (CapabilityDeclarer, which Script
 	// controllers implement) handles, so that the runtime refuses what such a controller would
 	// drop: a host serving only scripts offers ScriptCapabilities, and a signal to one of its

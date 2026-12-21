@@ -12,29 +12,40 @@ import type { ReinsEvent } from "./events.ts";
 import { JsonNumber, type Tree, type TreeObject, blank, digest, isTreeObject, parseMessage, stringify, toPlain, toTree } from "./json.ts";
 import { def, validator } from "./internal/schema.ts";
 import { timeoutSignal } from "./internal/timer.ts";
-import { Endpoint, HttpHost, type HttpClientOptions, Leaser, NAME, announcement } from "./http.ts";
+import { Endpoint, HttpHost, type HttpClientOptions, Leaser, NAME } from "./http.ts";
 import {
+  KINDS,
+  type Kind,
   Responder,
   SUPPORTED,
+  type Selection,
   type Served,
+  addServed,
   encodeLine,
   invalid,
-  namedItems,
+  provisionFor,
+  release,
+  selectionOf,
   servedCapabilities,
   servedMaps,
+  servedOf,
+  servedProvides,
   servedProvision,
   splitLines,
   surrogateError,
   versionError,
   versionOK,
+  withhold,
   within,
 } from "./internal/peer.ts";
-import { type Controller, type ModelFunction, type ModelProvider, type Policy, type PolicyFunction, type Tool, type ControllerFunction, normalizedSpec } from "./served.ts";
+import { type Controller, type ModelFunction, type ModelProvider, type Policy, type PolicyFunction, type Tool, type ControllerFunction } from "./served.ts";
 import { MAX_QUEUED_BYTES, MAX_QUEUED_EVENTS, Subscription, type SubscriptionOwner } from "./subscription.ts";
 import {
   ALL_CAPABILITIES,
   BASE_CAPABILITIES,
+  ARTIFACTS,
   HOST_CAPABILITIES,
+  PROVIDE,
   WORKER_POLICIES,
   type ArtifactChunk,
   type ArtifactRef,
@@ -54,6 +65,7 @@ import {
 } from "./types.ts";
 import type { RunConfig } from "./config.ts";
 import {
+  CallArtifacts,
   type ContextBuilder,
   type ContextBuilderFunction,
   type Observer,
@@ -136,10 +148,11 @@ export interface ClientOptions extends RuntimeFlags {
    * The capabilities offered in hello. The negotiated set governs every controller this host
    * serves. Absent means every capability of version 1, narrowed to what every served controller
    * that declares its capabilities handles (script controllers do), so that the runtime refuses
-   * what such a controller would drop, and the host capability worker_policies (revision 1.4), so
-   * that runs may name a policy a worker serves (workerPolicy). A set given here is offered as it
-   * is; host capabilities in it (HOST_CAPABILITIES) are negotiated for the connection, not for
-   * controllers (hasCapability).
+   * what such a controller would drop, and the host capabilities worker_policies, provide and
+   * artifacts (revision 1.4): runs may name a policy a worker serves (workerPolicy), the handshake
+   * provides what hello cannot carry (provision()) and served tools may put artifacts. A set given
+   * here is offered as it is; host capabilities in it (HOST_CAPABILITIES) are negotiated for the
+   * connection, not for controllers (hasCapability).
    */
   capabilities?: readonly string[];
   /** Controllers this host serves, by name; runs select one with hosted(name). */
@@ -157,6 +170,12 @@ export interface ClientOptions extends RuntimeFlags {
   contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
   /** Observers this host serves, by name (section 7.9, revision 1.4), as observer:<name>; see contextBuilders. */
   observers?: Readonly<Record<string, Observer | ObserverFunction>>;
+  /**
+   * Served items, by kind ({tools: ["note"]}), left out of hello and of the handshake's provide
+   * until provide names them (revision 1.4): their handlers are ready, the runtime learns of them
+   * later.
+   */
+  deferred?: Selection;
   /** Receives the binding's diagnostics: late and unknown replies, invalid messages, handler failures. */
   log?: (message: string) => void;
   /** Called with every line sent ("send") and received ("recv"), without the line feed. */
@@ -408,6 +427,8 @@ export class Client implements SubscriptionOwner {
   private negotiated: string[] = [];
   /** The host capabilities offered in hello and answered (section 3.3). */
   private hostNegotiated: string[] = [];
+  /** The capabilities each controller declared in a provide the runtime took (revision 1.4). */
+  private readonly declared = new Map<string, string[]>();
   private readonly served: Served;
   private readonly responder: Responder;
   private readonly readerDone: Promise<void>;
@@ -430,7 +451,12 @@ export class Client implements SubscriptionOwner {
     this.finished = new Promise((resolve) => {
       this.resolveFinished = resolve;
     });
-    this.served = http?.served ?? servedMaps(options);
+    if (http !== undefined) {
+      this.served = http.served;
+    } else {
+      this.served = servedMaps(options);
+      withhold(this.served, options.deferred);
+    }
     const bound = (value: number | undefined, otherwise: number, name: string) => {
       if (value === undefined) return otherwise;
       if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`reins: ${name} must be a positive integer`);
@@ -445,6 +471,20 @@ export class Client implements SubscriptionOwner {
       { write: (line) => this.write(line), closed: () => this.failure !== undefined, log: (message) => this.log(message) },
       "host",
     );
+    // On the host connection a served tool puts with put_artifact and reads with artifact (section 7.10).
+    this.responder.callArtifacts = (id, message, create) => {
+      const run = typeof message["run"] === "string" ? message["run"] : "";
+      return new CallArtifacts(
+        id,
+        run,
+        create,
+        async (put) => toPlain(await this.call("put_artifact", { invoke: id, ...put }, {})),
+        async (params) => {
+          const { run: ofRun, ...rest } = params;
+          return toPlain(await this.call("artifact", { run: ofRun ?? run, ...rest }, {}));
+        },
+      );
+    };
     output?.on("error", (error: Error) => {
       this.fail(new ClosedError(`writing to the runtime failed: ${error.message}`, { cause: error }));
     });
@@ -509,11 +549,12 @@ export class Client implements SubscriptionOwner {
    */
   static async connectHTTP(url: string, token: string, options: HttpClientOptions = {}): Promise<Client> {
     const served = servedMaps(options);
-    const serving = served.controllers.size + served.tools.size + served.models.size + served.policies.size > 0;
+    withhold(served, options.deferred);
+    const serving = KINDS.some((kind) => servedOf(served, kind).size > 0);
     const worker = options.worker;
     if (serving && worker === undefined) {
       throw new TypeError(
-        "reins: serving controllers, tools, models or policies over HTTP needs options.worker, the name of the remote worker they are served as",
+        "reins: serving controllers, tools, models, policies, context builders or observers over HTTP needs options.worker, the name of the remote worker they are served as",
       );
     }
     if (worker !== undefined && !NAME.test(worker)) {
@@ -539,15 +580,7 @@ export class Client implements SubscriptionOwner {
     if (worker === undefined) return client;
     const offered = options.capabilities !== undefined ? [...options.capabilities] : servedCapabilities(served.controllers);
     const peer = { name: options.host?.name || "reins-ts", version: options.host?.version || VERSION };
-    const leaser = new Leaser(
-      endpoint,
-      served,
-      worker,
-      announcement(served, peer.name, peer.version, offered),
-      log,
-      options.leases ?? 16,
-      announcement(served, peer.name, peer.version, offered, true),
-    );
+    const leaser = new Leaser(endpoint, served, worker, { ...peer, capabilities: offered }, log, options.leases ?? 16);
     leaser.onAnnounce = (result) => {
       const hello = toPlain(result) as unknown as HelloResult;
       client.helloResult = hello;
@@ -597,14 +630,12 @@ export class Client implements SubscriptionOwner {
 
   private async handshake(): Promise<void> {
     const host = { name: this.options.host?.name || "reins-ts", version: this.options.host?.version || VERSION };
-    const { controllers, tools, models, policies } = this.served;
-    const offered = this.options.capabilities !== undefined ? [...this.options.capabilities] : [...servedCapabilities(controllers), WORKER_POLICIES];
+    const offered =
+      this.options.capabilities !== undefined
+        ? [...this.options.capabilities]
+        : [...servedCapabilities(this.served.controllers), WORKER_POLICIES, PROVIDE, ARTIFACTS];
     const params: Record<string, unknown> = { protocol: SUPPORTED, host, capabilities: offered };
-    const provides: Record<string, unknown> = {};
-    if (controllers.size > 0) provides["controllers"] = namedItems(controllers);
-    if (tools.size > 0) provides["tools"] = [...tools.values()].map((served) => normalizedSpec(served.spec));
-    if (models.size > 0) provides["models"] = namedItems(models);
-    if (policies.size > 0) provides["policies"] = namedItems(policies);
+    const provides = servedProvides(this.served, true, false);
     if (Object.keys(provides).length > 0) params["provides"] = provides;
     const result = toPlain(await this.call("hello", params, { signal: this.options.signal })) as unknown as HelloResult;
     if (result.protocol !== PROTOCOL_VERSION) {
@@ -619,6 +650,12 @@ export class Client implements SubscriptionOwner {
     this.helloResult = result;
     this.negotiated = negotiate(offered, result.capabilities);
     this.hostNegotiated = offered.filter((name) => HOST_CAPABILITIES.includes(name) && result.capabilities.includes(name));
+    // What hello cannot carry (revision 1.4): the controllers' capabilities, the models' chat
+    // features, the context builders and the observers, before anything else is sent.
+    const provision = servedProvision(this.served);
+    if (this.hostNegotiated.includes(PROVIDE) && Object.keys(provision).length > 0) {
+      await this.provide(provision, undefined, { signal: this.options.signal });
+    }
   }
 
   /** The runtime's answer to hello. */
@@ -683,14 +720,23 @@ export class Client implements SubscriptionOwner {
   /**
    * Changes what this host serves on its connection (host operation provide, section 8.15,
    * revision 1.4): provision adds or replaces items, withdrawal removes names; the answer is what
-   * the connection provides afterwards. It needs the host capability provide (offer it with
-   * capabilities); over HTTP there is no such request (unsupported_op). The request is checked
-   * against the protocol schema before it is sent, so an item that is not well-formed fails here
-   * with invalid_message; nothing to change is invalid_message too. provide only tells the
-   * runtime: the handlers of what it adds must be served by this client.
+   * the connection provides afterwards. It needs the host capability provide (offered by
+   * default). The request is checked against the protocol schema before it is sent, so an item
+   * that is not well-formed fails here with invalid_message; nothing to change is invalid_message
+   * too. provide only tells the runtime: the handlers of what it adds must be served by this
+   * client (ClientOptions, or serve()); provision() is what the served handlers need beyond
+   * hello, provisionFor() the provision of some of them.
+   *
+   * Over HTTP there is no provide (section 11.6): a client that serves as the remote worker
+   * options.worker announces again instead, with the served items that provision names (each must
+   * be served, else not_found; the handlers' own descriptions are announced) and without the
+   * names of withdrawal, and returns what it announces afterwards. Without a worker it fails with
+   * unsupported_op.
    */
   async provide(provision?: Provision, withdrawal?: Withdrawal, options: CallOptions = {}): Promise<ProvidedNames> {
     const params = provideParams(provision, withdrawal);
+    const leaser = this.http?.leaser;
+    if (leaser !== undefined) return leaser.update(provision, withdrawal, options.signal);
     const problem = validator().validate(def("host.schema.json", "ProvideRequest"), toTree({ v: 1, id: "h0", op: "provide", params }));
     if (problem !== undefined) {
       throw new ReinsError("invalid_message", `the provide request does not validate: ${problem.message}`, { data: { path: problem.path } });
@@ -699,7 +745,93 @@ export class Client implements SubscriptionOwner {
     if (result.provides === undefined || result.provides === null || typeof result.provides !== "object") {
       throw new ReinsError("invalid_message", "the reply to provide has no provides", { data: { path: "/result/provides" } });
     }
+    release(this.served, selectionOf(provision));
+    withhold(this.served, selectionOf(withdrawal));
+    for (const item of provision?.controllers ?? []) {
+      if (item.capabilities !== undefined) this.declared.set(item.name, [...item.capabilities]);
+      else this.declared.delete(item.name);
+    }
+    for (const name of withdrawal?.controllers ?? []) this.declared.delete(name);
     return result.provides;
+  }
+
+  /**
+   * The capabilities that govern the runs of the controller name this client serves (section
+   * 3.3, revision 1.4): once its own capabilities were provided (on a pipe by a provide the
+   * runtime took, over HTTP in the announcement the runtime took), the base capabilities and those
+   * it declared that the runtime listed; otherwise the connection's capabilities.
+   */
+  controllerCapabilities(name: string): string[] {
+    let declared: string[] | undefined;
+    if (this.http !== undefined) {
+      const provides = (this.http.leaser?.announced?.["provides"] ?? {}) as { controllers?: { name: string; capabilities?: string[] }[] };
+      for (const item of provides.controllers ?? []) if (item.name === name && Array.isArray(item.capabilities)) declared = [...item.capabilities];
+    } else {
+      declared = this.declared.get(name);
+    }
+    if (declared === undefined || this.helloResult === undefined) return [...this.negotiated];
+    const answered = new Set(this.helloResult.capabilities);
+    const chosen = new Set([...BASE_CAPABILITIES, ...declared.filter((capability) => answered.has(capability))]);
+    const out: string[] = [];
+    for (const capability of [...ALL_CAPABILITIES, ...declared]) if (chosen.has(capability) && !out.includes(capability)) out.push(capability);
+    return out;
+  }
+
+  /**
+   * The provision of the served items that selection names per kind ({tools: ["note"]}), as hello
+   * and the handshake's provide would send them together: a controller with its declared
+   * capabilities, a tool with its spec, a model with its chat features. A name that is not served
+   * is not_found (data.kind and data.name).
+   */
+  provisionFor(selection: Selection): Provision {
+    return provisionFor(this.served, selection);
+  }
+
+  /**
+   * Whether serve (and provide) can change what this client serves: on a pipe when the host
+   * capability provide was negotiated, over HTTP when the client serves as a remote worker.
+   */
+  get canServe(): boolean {
+    if (this.http !== undefined) return this.http.leaser !== undefined;
+    return this.hostNegotiated.includes(PROVIDE);
+  }
+
+  /**
+   * Serves more items on this connection after it is made and provides them (revision 1.4): the
+   * handlers are added (an item of the same kind and name is replaced) and provide tells the
+   * runtime with their provisionFor. It needs the host capability provide on a pipe, or a remote
+   * worker over HTTP (else unsupported_op). When the provide fails, the handlers stay served but
+   * not provided.
+   */
+  async serve(
+    items: {
+      controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
+      tools?: readonly Tool[];
+      models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
+      policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+      contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+      observers?: Readonly<Record<string, Observer | ObserverFunction>>;
+    },
+    options: CallOptions = {},
+  ): Promise<ProvidedNames> {
+    const added = servedMaps(items);
+    const names: Selection = {};
+    for (const kind of KINDS) {
+      const map = servedOf(added, kind);
+      if (map.size > 0) names[kind as Kind] = [...map.keys()];
+    }
+    if (Object.keys(names).length === 0) throw new TypeError("reins: serve needs something to serve");
+    if (this.http !== undefined && this.http.leaser === undefined) {
+      throw new ReinsError("unsupported_op", "serving over HTTP needs a remote worker: connect with options.worker", { data: { op: "provide" } });
+    }
+    addServed(this.served, added);
+    withhold(this.served, names);
+    const result = await this.provide(provisionFor(this.served, names), undefined, options);
+    if (this.http !== undefined && this.http.leaser !== undefined && !this.http.serving) {
+      this.http.serving = true;
+      this.http.leaser.start();
+    }
+    return result;
   }
 
   /** The process ID of the runtime connect started; undefined for attach. */

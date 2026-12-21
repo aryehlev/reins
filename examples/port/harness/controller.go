@@ -96,6 +96,15 @@ func Controller() *reins.ScriptController {
 // journal plus the newest outcome) under the protocol's 16 MiB line.
 const JournalLimit = 6 << 20
 
+// parityArgs are the arguments of a parity check: the baseline's reference when capture_go put it
+// as an artifact, the baseline itself otherwise.
+func parityArgs(pkg, ref string, baseline json.RawMessage) map[string]any {
+	if ref != "" {
+		return map[string]any{"package": pkg, "baseline_ref": ref}
+	}
+	return map[string]any{"package": pkg, "baseline": baseline}
+}
+
 func portPackage(ctx *reins.ScriptContext) (reins.Outcome, error) {
 	var input TaskInput
 	if err := ctx.DecodeTask(&input); err != nil || input.Package == "" {
@@ -113,7 +122,10 @@ func portPackage(ctx *reins.ScriptContext) (reins.Outcome, error) {
 	}
 	var baseline struct {
 		Digest string `json:"digest"`
-		Cases  []struct {
+		// Ref is the baseline as an artifact, when the parity worker negotiated the worker
+		// capability artifacts (protocol section 7.10): parity then reads it by reference.
+		Ref   string `json:"ref"`
+		Cases []struct {
 			Name string `json:"name"`
 		} `json:"cases"`
 	}
@@ -200,10 +212,7 @@ func portPackage(ctx *reins.ScriptContext) (reins.Outcome, error) {
 				}
 				problem = "The patch could not be applied: " + err.Error()
 			} else {
-				checked, err := ctx.ToolIn(trial.Workspace, ParityTool, map[string]any{
-					"package":  input.Package,
-					"baseline": captured.Value,
-				})
+				checked, err := ctx.ToolIn(trial.Workspace, ParityTool, parityArgs(input.Package, baseline.Ref, captured.Value))
 				if err != nil {
 					return blockedBy(ctx, "the parity check failed to run", "parity_unavailable", err)
 				}

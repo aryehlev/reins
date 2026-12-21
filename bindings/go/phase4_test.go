@@ -69,8 +69,8 @@ var noteTool = reins.NewTool(reins.ToolSpec{
 	return reins.ToolResult{Value: map[string]any{"noted": json.RawMessage(call.Args)}}, nil
 })
 
-// asker asks for input, then finishes with what finish makes of the request with the response.
-func asker(capabilities []string, finish func(call reins.DecideCall) map[string]any) declares {
+// steeringAsker asks for input, then finishes with what finish makes of the request with the response.
+func steeringAsker(capabilities []string, finish func(call reins.DecideCall) map[string]any) declares {
 	return declares{capabilities: capabilities, ControllerFunc: func(ctx context.Context, call reins.DecideCall) (reins.Decision, error) {
 		if call.Event.Type == reins.EventTypeStart {
 			return reins.Decision{Action: reins.AskInput("Steer?", nil)}, nil
@@ -98,7 +98,7 @@ func outputOf(t *testing.T, result reins.RunResult) map[string]any {
 func TestPerControllerCapabilitiesAndRunInfo(t *testing.T) {
 	for _, transport := range transports {
 		t.Run(transport, func(t *testing.T) {
-			steer := asker([]string{reins.CapInput, reins.CapSignal, reins.CapRunInfo}, func(call reins.DecideCall) map[string]any {
+			steer := steeringAsker([]string{reins.CapInput, reins.CapSignal, reins.CapRunInfo}, func(call reins.DecideCall) map[string]any {
 				signals := []string{}
 				for _, signal := range call.Signals {
 					var text string
@@ -109,7 +109,7 @@ func TestPerControllerCapabilitiesAndRunInfo(t *testing.T) {
 				_ = call.RunInfo.DecodeOptions(&options)
 				return map[string]any{"signals": signals, "tools": call.RunInfo.ToolNames(), "options": options}
 			})
-			plain := asker([]string{reins.CapInput}, func(call reins.DecideCall) map[string]any {
+			plain := steeringAsker([]string{reins.CapInput}, func(call reins.DecideCall) map[string]any {
 				return map[string]any{"run_info": call.RunInfo != nil, "signals": len(call.Signals)}
 			})
 			client := serveOn(t, transport, reins.Options{
@@ -391,7 +391,7 @@ func TestArtifactsMediaStructuredAndAsk(t *testing.T) {
 			}}
 			plain := reins.ModelFunc(func(ctx context.Context, call reins.ModelCall, _ func(any)) (any, error) {
 				requests <- call.Args
-				return reins.ChatOutput{Stop: reins.StopToolUse, ToolCalls: []reins.ProposedCall{{ID: "c1", Name: "answer", Args: json.RawMessage(`{"ok":true}`)}}}, nil
+				return reins.ChatOutput{Stop: reins.StopToolCalls, ToolCalls: []reins.ProposedCall{{ID: "c1", Name: "answer", Args: json.RawMessage(`{"ok":true}`)}}}, nil
 			})
 			look := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 				taken, err := ctx.Tool("snapshot", map[string]any{})

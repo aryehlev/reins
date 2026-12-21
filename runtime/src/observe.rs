@@ -256,8 +256,19 @@ impl RemoteObserver {
 
     /// The run is no longer active here: deliver what waits for at most `observers.flush_ms`,
     /// then stop and discard the rest. Returns when the delivery task ended.
+    #[cfg(test)]
     pub(crate) async fn finish(&self) {
-        let until = Instant::now() + Duration::from_millis(self.shared.settings.flush_ms);
+        self.finish_until(Instant::now() + self.flush()).await;
+    }
+
+    /// `observers.flush_ms`.
+    fn flush(&self) -> Duration {
+        Duration::from_millis(self.shared.settings.flush_ms)
+    }
+
+    /// The run is no longer active here: deliver what waits until `until`, then stop and
+    /// discard the rest. Returns when the delivery task ended, at `until` at the latest.
+    async fn finish_until(&self, until: Instant) {
         {
             let mut queue = self.shared.lock();
             queue.flush_until = Some(until);
@@ -300,6 +311,20 @@ impl RemoteObserver {
     #[cfg(test)]
     fn most_held(&self) -> usize {
         self.shared.lock().most
+    }
+}
+
+/// The run is no longer active here: deliver what the queues of `observers` hold for at most
+/// `observers.flush_ms` in all, then stop them. Every queue is given the same deadline, computed
+/// once, so that the run's observers together never hold its end longer than one
+/// `observers.flush_ms` (their delivery tasks run side by side meanwhile).
+pub(crate) async fn finish_all(observers: &[Arc<RemoteObserver>]) {
+    let Some(flush) = observers.iter().map(|observer| observer.flush()).max() else {
+        return;
+    };
+    let until = Instant::now() + flush;
+    for observer in observers {
+        observer.finish_until(until).await;
     }
 }
 
@@ -543,6 +568,41 @@ mod tests {
             .map(|batch| batch["events"].as_array().unwrap().len())
             .sum();
         assert_eq!(delivered, 10);
+    }
+
+    /// The observers of one run share one flush deadline: four observers that never answer hold
+    /// the end of the run for one `flush_ms`, not four (S8P4-ROBUST-02).
+    #[tokio::test]
+    async fn the_observers_of_a_run_are_flushed_until_the_same_instant() {
+        let observers: Vec<Arc<RemoteObserver>> = (0..4)
+            .map(|index| {
+                let observer = RemoteObserver::start(
+                    gate(json!({"v": 1, "result": {"value": {}}})),
+                    format!("audit{index}").parse().unwrap(),
+                    "run_1".parse().unwrap(),
+                    ObserverSettings {
+                        flush_ms: 1000,
+                        ..settings()
+                    },
+                    None,
+                    Log::off(),
+                );
+                observer.observe(&event("run_1", 0));
+                observer.observe(&event("run_1", 1));
+                observer
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        finish_all(&observers).await;
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+        for observer in &observers {
+            assert!(observer.shared.lock().stopped);
+            assert!(observer.shared.lock().events.is_empty());
+        }
+        // No observer: nothing to wait for.
+        finish_all(&[]).await;
     }
 
     /// An error reply is only logged: the next batch is sent, and counts nothing as dropped.

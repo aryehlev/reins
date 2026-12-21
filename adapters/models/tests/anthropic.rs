@@ -2213,6 +2213,7 @@ async fn record_call(
     Ok(CaseRecord {
         name: name.to_owned(),
         source,
+        model: model.to_owned(),
         chat_request,
         options,
         exchange: recorder
@@ -2270,8 +2271,8 @@ fn wire_recordings_are_scrubbed() {
 }
 
 /// The recorder keeps the bodies and never the headers; what it writes is scrubbed (the model,
-/// the message identifier, timestamps), and a response that holds the API key is not written
-/// at all.
+/// the message identifier, timestamps), and a response that holds the API key or names the model
+/// of the call outside a `model` member is not written at all.
 #[tokio::test]
 async fn the_recorder_writes_scrubbed_cases_and_refuses_secrets() {
     let body = stream(vec![
@@ -2284,7 +2285,18 @@ async fn the_recorder_writes_scrubbed_cases_and_refuses_secrets() {
         text_block(0, &[KEY]),
         end("end_turn", 2),
     ]);
-    let server = MockServer::start(vec![MockResponse::sse(body), MockResponse::sse(leaking)]).await;
+    // The model names itself in its text, which the scrubber leaves as it is.
+    let naming = stream(vec![
+        vec![start("a-provider-model", 10)],
+        text_block(0, &["I am a-provider-model."]),
+        end("end_turn", 2),
+    ]);
+    let server = MockServer::start(vec![
+        MockResponse::sse(body),
+        MockResponse::sse(leaking),
+        MockResponse::sse(naming),
+    ])
+    .await;
     let recorder = WireRecorder::start(server.url()).await;
     let provider = mock_provider(&server).0.base_url(recorder.url());
     let request =
@@ -2334,6 +2346,23 @@ async fn the_recorder_writes_scrubbed_cases_and_refuses_secrets() {
     let reason = wire::write_case(dir.path(), record, &[KEY]).unwrap_err();
     assert!(reason.contains("API key"), "{reason}");
     assert!(!dir.path().join("leak").exists());
+
+    // The third response names the model of the call outside a `model` member: refused too,
+    // although no secret was given for it (S8P4-ROBUST-03).
+    let record = record_call(
+        &provider,
+        &recorder,
+        "naming",
+        "live",
+        json!({"messages": [{"role": "user", "content": "Who are you?"}], "max_tokens": 50}),
+        "a-provider-model",
+        None,
+    )
+    .await
+    .unwrap();
+    let reason = wire::write_case(dir.path(), record, &[KEY]).unwrap_err();
+    assert!(reason.contains("model identifier of the call"), "{reason}");
+    assert!(!dir.path().join("naming").exists());
 }
 
 /// Writes the synthetic cases into `tests/wire/anthropic` (through the recorder, in front of the
@@ -2435,6 +2464,7 @@ async fn live_smoke_test() {
         let record = CaseRecord {
             name: "live_text".to_owned(),
             source: "live",
+            model: model.clone(),
             chat_request: request,
             options: live_options(true),
             exchange: recorder

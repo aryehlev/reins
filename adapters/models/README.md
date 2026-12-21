@@ -474,10 +474,12 @@ The recordings are written by `tests/support/wire.rs`: `WireRecorder` is a local
 `write_case` scrubs them (every `model` becomes `recorded-model`, response and message
 identifiers become `rec_<n>`, timestamps, system fingerprints and organisation or project
 members are removed) and refuses to write a case that holds an API key it was given, a bearer
-token, a key-shaped string (`sk-` at the start of a word), an e-mail address, or a body over
-8 MiB; files are written to a temporary name and renamed. `load_case` refuses a committed case
-that holds any of these or that scrubbing would change, so a hand-edited recording cannot bring
-one back (`wire_recordings_are_scrubbed`).
+token, a key-shaped string (`sk-` at the start of a word), an e-mail address, the model the
+call was made with anywhere outside a scrubbed `model` member (in a text, another member or a
+`data:` line that is not JSON), a word shaped like a provider's model identifier, or a body
+over 8 MiB; files are written to a temporary name and renamed. `load_case` refuses a committed
+case that holds any of these or that scrubbing would change, so a hand-edited recording cannot
+bring one back (`wire_recordings_are_scrubbed`).
 
 The committed cases are synthetic: the mock server's responses, written through the recorder.
 After changing them, write them again with

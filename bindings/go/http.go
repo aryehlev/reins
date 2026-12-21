@@ -659,7 +659,8 @@ func (h *httpConn) do(ctx context.Context, op string, wire any, out any, sub *Su
 	if err != nil {
 		return err
 	}
-	if op == "start" && h.serving {
+	// A client that announced a remote worker serving nothing at first serves what Update adds.
+	if op == "start" && (h.serving || h.lease != nil && h.lease.served.servesAny()) {
 		request.body, err = h.rewriteStart(request.body)
 		if err != nil {
 			return err
@@ -833,8 +834,10 @@ func (h *httpConn) rewriteStart(body []byte) ([]byte, error) {
 	}
 	worker := h.opts.Worker
 	if controller, ok := config["controller"].(map[string]any); ok && controller["kind"] == KindHost {
+		// What the client serves now: Update may have added or withdrawn controllers since
+		// ConnectHTTP.
 		name, _ := controller["name"].(string)
-		if _, served := h.opts.Controllers[name]; served {
+		if h.owner.serves(0, name) {
 			controller["kind"] = KindWorker
 			controller["worker"] = worker
 		}

@@ -28,6 +28,13 @@ run without a shell, in their own process group, with a time limit and an output
 programs under test (the Rust code is model output) get an empty environment. That is process
 isolation, not a sandbox: they can still reach the file system and the network.
 
+When the runtime offers the worker capability ``artifacts`` (protocol section 7.10, revision 1.4),
+the worker takes it: ``capture_go`` also puts the baseline as a ``json`` artifact during its call
+and adds its reference (``ref``) to its value, and ``parity`` accepts that reference as
+``baseline_ref`` instead of the baseline itself and reads the artifact. A host's controller then
+passes the reference, not the baseline. Without the capability, or when the baseline is larger
+than one put may be, the baseline travels inline as before.
+
 Both tools are idempotent. A result is also kept per effect, workspace revision and arguments
 (in the directory named by ``PORT_CACHE``, or in memory without it), so an effect the runtime
 sends again after a restart is answered from the record instead of being built and run again;
@@ -54,6 +61,8 @@ import time
 
 WORKER = {"name": "port-parity", "version": "0.1.0"}
 BASE_CAPABILITIES = ["model", "tool", "finish", "fail"]
+# The worker capability of the artifact requests (protocol sections 3.3 and 7.10).
+ARTIFACTS = "artifacts"
 MAX_INPUT_BYTES = 1 << 20
 MAX_OUTPUT_BYTES = 1 << 20
 BUILD_LOG_BYTES = 4000
@@ -61,6 +70,11 @@ BUILD_LOG_BYTES = 4000
 # for the editor, and the report travels in the controller's journal on every later decision.
 EXCERPT_BYTES = 16 << 10
 TOOLCHAIN_VARIABLES = ("GOCACHE", "GOPATH", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME")
+# A baseline read by reference is at most this large: capture_go puts it in one put, and the
+# runtime's artifacts.put_bytes is at most 8 MiB (protocol section 7.10). One read returns at most
+# READ_BYTES, the most an artifact read may return.
+MAX_BASELINE_BYTES = 8 << 20
+READ_BYTES = 1 << 20
 
 CASE = {
     "type": "object",
@@ -87,6 +101,9 @@ BASELINE = {
     "additionalProperties": False,
 }
 
+# The value of capture_go: the baseline and, when the worker put it as an artifact, its reference.
+CAPTURE = dict(BASELINE, properties=dict(BASELINE["properties"], ref={"type": "string", "minLength": 1}))
+
 TOOLS = [
     {
         "name": "capture_go",
@@ -99,7 +116,7 @@ TOOLS = [
             "required": ["package"],
             "additionalProperties": False,
         },
-        "output_schema": BASELINE,
+        "output_schema": CAPTURE,
         "effects": ["fs.read", "exec"],
         "idempotent": True,
         "isolation": "process",
@@ -108,14 +125,17 @@ TOOLS = [
         "name": "parity",
         "description": "Build the Rust implementation in the workspace, run it over the corpus of "
         "the baseline and compare its outputs with the Go implementation's. Returns evidence "
-        "parity and the smallest mismatch.",
+        "parity and the smallest mismatch. The baseline is given inline (baseline) or as the "
+        "reference capture_go returned (baseline_ref).",
         "input_schema": {
             "type": "object",
             "properties": {
                 "package": {"type": "string", "minLength": 1},
                 "baseline": BASELINE,
+                "baseline_ref": {"type": "string", "minLength": 1},
             },
-            "required": ["package", "baseline"],
+            "required": ["package"],
+            "oneOf": [{"required": ["baseline"]}, {"required": ["baseline_ref"]}],
             "additionalProperties": False,
         },
         "output_schema": {
@@ -220,15 +240,82 @@ class Output:
         self.send(message)
 
 
-class Call:
-    """One invoke in progress: its deadline, its cancellation and the command it runs."""
+class Refused(Exception):
+    """The runtime answered a request of this worker with an error."""
 
-    def __init__(self, request_id, deadline_ms):
+    def __init__(self, error):
+        super().__init__(error.get("message", ""))
+        self.code = error.get("code")
+        self.data = error.get("data") if isinstance(error.get("data"), dict) else {}
+
+
+class Requests:
+    """The requests this worker sends the runtime (protocol section 7.10): ids w1, w2, ...; the
+    runtime's replies arrive on standard input among its own requests and are handed over here."""
+
+    def __init__(self, output):
+        self.output = output
+        self.lock = threading.Lock()
+        self.count = 0
+        self.waiting = {}
+        self.ended = False
+
+    def ask(self, call, op, params):
+        """Sends a request for the call and returns its result. Raises Refused for an error reply,
+        and Cancelled or Failure when the call is cancelled or runs out of time first."""
+        with self.lock:
+            if self.ended:
+                raise Cancelled()
+            self.count += 1
+            request_id = "w%d" % self.count
+            slot = {"done": threading.Event(), "reply": None}
+            self.waiting[request_id] = slot
+        try:
+            self.output.send({"v": 1, "id": request_id, "op": op, "params": dict(params, invoke=call.id)})
+            while not slot["done"].wait(0.05):
+                call.check()
+        finally:
+            with self.lock:
+                self.waiting.pop(request_id, None)
+        reply = slot["reply"]
+        if reply is None:
+            raise Cancelled()
+        if isinstance(reply.get("error"), dict):
+            raise Refused(reply["error"])
+        if not isinstance(reply.get("result"), dict):
+            raise Failure("internal", "the runtime's reply to %s has no result" % op)
+        return reply["result"]
+
+    def answer(self, message):
+        """Hands a reply to the request it answers; False when it answers none."""
+        with self.lock:
+            slot = self.waiting.get(message.get("id"))
+        if slot is None:
+            return False
+        slot["reply"] = message
+        slot["done"].set()
+        return True
+
+    def end(self):
+        """The runtime's output ended: no reply will come."""
+        with self.lock:
+            self.ended = True
+            slots = list(self.waiting.values())
+        for slot in slots:
+            slot["done"].set()
+
+
+class Call:
+    """One invoke in progress: its deadline, its cancellation and the command it runs. requests
+    is the worker's Requests when the runtime negotiated the worker capability artifacts."""
+
+    def __init__(self, request_id, deadline_ms, requests=None):
         self.id = request_id
         self.deadline = time.monotonic() + deadline_ms / 1000.0
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
         self.process = None
+        self.requests = requests
 
     def remaining(self):
         return self.deadline - time.monotonic()
@@ -522,7 +609,82 @@ def capture_go(call, request, workspace):
             )
         text, encoding = text_of(stdout)
         cases.append({"name": name, "bytes": len(content), "digest": digest(content), "exit_code": code, "stdout": text, "encoding": encoding})
-    return {"package": manifest["package"], "digest": digest(canonical(cases)), "cases": cases}, None
+    baseline = {"package": manifest["package"], "digest": digest(canonical(cases)), "cases": cases}
+    ref = put_baseline(call, baseline)
+    if ref is not None:
+        baseline["ref"] = ref
+    return baseline, None
+
+
+def put_baseline(call, baseline):
+    """Puts the baseline as a json artifact of the call and returns its reference; None without
+    the worker capability artifacts, or when the runtime refuses the put as too large (the
+    baseline then travels inline)."""
+    if call.requests is None:
+        return None
+    content = canonical(baseline).decode("ascii")
+    if len(content) > MAX_BASELINE_BYTES:
+        return None
+    try:
+        result = call.requests.ask(call, "put_artifact", {"kind": "json", "content": content, "media_type": "application/json"})
+    except Refused as refused:
+        if refused.code == "validation_failed" and refused.data.get("reason") in ("too_large", "too_many"):
+            say("the baseline stays inline: %s" % refused)
+            return None
+        raise Failure("tool_failed", "the runtime refused the baseline artifact: %s" % refused, {"reason": "artifact", "code": refused.code})
+    ref = result.get("ref")
+    if not isinstance(ref, str) or not ref:
+        raise Failure("internal", "the runtime's reply to put_artifact has no ref")
+    return ref
+
+
+def read_baseline(call, ref):
+    """The baseline capture_go put as the artifact ref, parsed; at most MAX_BASELINE_BYTES."""
+    bad = Failure("validation_failed", "the baseline reference does not name a readable baseline", {"stage": "input", "path": "/baseline_ref"})
+    if call.requests is None:
+        raise Failure(
+            "validation_failed",
+            "baseline_ref needs the worker capability artifacts, which the runtime did not negotiate; pass the baseline",
+            {"stage": "input", "path": "/baseline_ref"},
+        )
+    content, offset = bytearray(), 0
+    while True:
+        try:
+            result = call.requests.ask(call, "artifact", {"ref": ref, "offset": offset, "limit": READ_BYTES})
+        except Refused as refused:
+            if refused.code == "not_found":
+                raise bad
+            raise Failure("tool_failed", "the runtime refused to read the baseline: %s" % refused, {"reason": "artifact", "code": refused.code})
+        artifact = result.get("artifact") if isinstance(result.get("artifact"), dict) else {}
+        size = artifact.get("bytes")
+        if artifact.get("kind") != "json" or not isinstance(size, int):
+            raise bad
+        if size > MAX_BASELINE_BYTES:
+            raise Failure(
+                "validation_failed",
+                "the baseline artifact has %d bytes, more than the %d a baseline may have" % (size, MAX_BASELINE_BYTES),
+                {"stage": "input", "path": "/baseline_ref", "reason": "too_large", "limit": MAX_BASELINE_BYTES, "size": size},
+            )
+        text = result.get("content")
+        if not isinstance(text, str):
+            raise bad
+        try:
+            chunk = base64.b64decode(text.encode("ascii"), validate=True) if result.get("encoding") == "base64" else text.encode("utf-8")
+        except ValueError:
+            raise bad
+        content += chunk
+        if len(content) > MAX_BASELINE_BYTES:
+            raise bad
+        if result.get("eof") is True:
+            break
+        following = result.get("next")
+        if not isinstance(following, int) or following <= offset:
+            raise bad
+        offset = following
+    try:
+        return json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise bad
 
 
 def first_difference(expected, actual):
@@ -570,7 +732,14 @@ def parity(call, request, workspace):
     manifest = workspace.manifest
     if args.get("package") != manifest["package"]:
         raise Failure("validation_failed", "the workspace holds the package %s" % manifest["package"], {"stage": "input", "path": "/package"})
-    baseline = check_baseline(args.get("baseline"), manifest["package"])
+    if ("baseline" in args) == ("baseline_ref" in args):
+        raise Failure("validation_failed", "give the baseline or baseline_ref, not both", {"stage": "input", "path": "/baseline"})
+    if "baseline_ref" in args:
+        if not isinstance(args["baseline_ref"], str):
+            raise Failure("validation_failed", "baseline_ref is not a reference", {"stage": "input", "path": "/baseline_ref"})
+        baseline = check_baseline(read_baseline(call, args["baseline_ref"]), manifest["package"])
+    else:
+        baseline = check_baseline(args.get("baseline"), manifest["package"])
     current = {name: (path, content) for name, path, content in workspace.corpus()}
     expected = {}
     for case in baseline["cases"]:
@@ -715,6 +884,9 @@ class Worker:
     def __init__(self):
         self.output = Output()
         self.records = Records()
+        self.requests = Requests(self.output)
+        # Whether the runtime negotiated the worker capability artifacts in its hello.
+        self.artifacts = False
         self.calls = {}
         self.lock = threading.Lock()
         self.threads = []
@@ -733,7 +905,10 @@ class Worker:
                 },
             )
             return
-        result = {"protocol": 1, "worker": WORKER, "capabilities": BASE_CAPABILITIES, "provides": {"tools": TOOLS}}
+        offered = request.get("capabilities")
+        self.artifacts = isinstance(offered, list) and ARTIFACTS in offered
+        capabilities = BASE_CAPABILITIES + ([ARTIFACTS] if self.artifacts else [])
+        result = {"protocol": 1, "worker": WORKER, "capabilities": capabilities, "provides": {"tools": TOOLS}}
         self.output.send({"v": 1, "id": request["id"], "result": result})
 
     def invoke(self, request):
@@ -752,7 +927,7 @@ class Worker:
         if not isinstance(request.get("args"), dict) or not isinstance(deadline_ms, int) or isinstance(deadline_ms, bool):
             self.output.reply(request["id"], error={"code": "invalid_message", "message": "invoke needs args and deadline_ms", "data": {"path": "/args"}})
             return
-        call = Call(request["id"], deadline_ms)
+        call = Call(request["id"], deadline_ms, self.requests if self.artifacts else None)
         with self.lock:
             self.calls[call.id] = call
         thread = threading.Thread(target=self.serve, args=(call, handler, request), daemon=True)
@@ -814,6 +989,8 @@ class Worker:
                     },
                 )
             return
+        if op is None and ("result" in request or "error" in request) and self.requests.answer(request):
+            return
         if op == "hello":
             self.hello(request)
         elif op == "invoke":
@@ -836,6 +1013,7 @@ class Worker:
             if line:
                 self.handle(line)
         # End of input: stop what still runs and leave.
+        self.requests.end()
         with self.lock:
             calls = list(self.calls.values())
         for call in calls:

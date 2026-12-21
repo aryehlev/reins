@@ -219,6 +219,10 @@ type ScriptContext struct {
 	// finishing are the workspaces SuccessIn selected for the run's outcome (Trial.Close
 	// leaves them).
 	finishing []string
+	// discarded are the workspaces the script asked to discard (the tool workspace.discard
+	// through ToolIn, Trial.Tool or Trial.Discard); Trial.Close does not discard them again,
+	// as Python and TypeScript do not.
+	discarded map[string]struct{}
 }
 
 type scriptRequest struct {
@@ -556,6 +560,14 @@ func (s *ScriptContext) toolOn(workspace, name string, args any) (ToolOutcome, e
 			keyed[key] = value
 		}
 		keyed["\u0000workspace"] = workspace
+		if name == toolDiscard {
+			s.mu.Lock()
+			if s.discarded == nil {
+				s.discarded = map[string]struct{}{}
+			}
+			s.discarded[workspace] = struct{}{}
+			s.mu.Unlock()
+		}
 	}
 	tool := name
 	outcome, err := s.perform(scriptRequest{

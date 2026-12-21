@@ -2014,7 +2014,7 @@ async fn a_leased_tool_call_puts_and_reads_artifacts_and_a_decide_lease_only_rea
     let reference = made["ref"].as_str().unwrap().to_owned();
     assert!(reference.starts_with("json_"), "{made}");
     assert_eq!(made["kind"], "json");
-    // 26 bytes (the fixture `artifact_put/json` says 25: reported to 4A).
+    // 26 bytes, as the fixture `artifact_put/json` says.
     assert_eq!(made["bytes"], 26);
     assert_eq!(made["media_type"], "application/json");
     let again = server

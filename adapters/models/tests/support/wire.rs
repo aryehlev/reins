@@ -11,7 +11,9 @@
 //! The [`WireRecorder`] sits between an adapter and a server (the real API in the opt-in live
 //! tests, the local mock server for the synthetic cases) and keeps the bodies, never the
 //! headers. [`write_case`] scrubs them ([`Scrubber`]) and refuses to write anything that still
-//! holds a secret ([`refuse_secrets`]); [`load_case`] refuses a case that is not scrubbed, so a
+//! holds a secret ([`refuse_secrets`]) or a model identifier ([`refuse_model_names`]): the model
+//! the call was made with, wherever it appears, or a word shaped like a provider's model
+//! identifier. [`load_case`] refuses a case that is not scrubbed or holds either, so a
 //! hand-edited recording cannot bring one back.
 
 #![allow(dead_code)]
@@ -169,6 +171,42 @@ fn email_at(text: &str) -> Option<usize> {
     None
 }
 
+/// Prefixes of the model identifiers of the providers the adapters speak to (lower case). A word
+/// that starts with one of them, in any letter case, is taken for a model identifier.
+const MODEL_PREFIXES: &[&str] = &["claude-", "gpt-", "chatgpt-", "gemini-"];
+
+/// Fail when `text` holds one of `models` (non-empty values other than [`RECORDED_MODEL`]) as a
+/// substring anywhere, in a `model` member or not, or a word that starts with a provider's model
+/// prefix ([`MODEL_PREFIXES`]) followed by a letter or a digit. [`Scrubber`] rewrites only the
+/// `model` members: a model identifier in a text, in another member or in a `data:` line that
+/// is not JSON is refused here.
+pub fn refuse_model_names(text: &str, models: &[&str]) -> Result<(), String> {
+    for model in models {
+        if model.is_empty() || *model == RECORDED_MODEL {
+            continue;
+        }
+        if let Some(at) = text.find(model) {
+            return Err(format!(
+                "it holds the model identifier of the call at byte {at}"
+            ));
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for prefix in MODEL_PREFIXES {
+        for (at, _) in lower.match_indices(prefix) {
+            let starts_word = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+            let goes_on = bytes
+                .get(at + prefix.len())
+                .is_some_and(u8::is_ascii_alphanumeric);
+            if starts_word && goes_on {
+                return Err(format!("it holds a model identifier at byte {at}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A JSON value as canonical text: members sorted at every level, indented, a final line feed.
 pub fn canonical(value: &Value) -> String {
     fn sorted(value: &Value) -> Value {
@@ -310,9 +348,10 @@ fn read_bounded(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", path.display()))
 }
 
-/// Read the case in `dir`. It is refused when a file holds a secret ([`refuse_secrets`]) or is
-/// not scrubbed (scrubbing it again would change it: a model name other than
-/// [`RECORDED_MODEL`], a provider identifier, a timestamp).
+/// Read the case in `dir`. It is refused when a file holds a secret ([`refuse_secrets`]) or a
+/// word shaped like a model identifier ([`refuse_model_names`]), or is not scrubbed (scrubbing it
+/// again would change it: a model name other than [`RECORDED_MODEL`], a provider identifier, a
+/// timestamp).
 pub fn load_case(dir: &Path) -> Result<WireCase, String> {
     let name = dir
         .file_name()
@@ -323,6 +362,7 @@ pub fn load_case(dir: &Path) -> Result<WireCase, String> {
     let mut json_file = |file: &str| -> Result<Value, String> {
         let text = read_bounded(&dir.join(file))?;
         refuse_secrets(&text, &[]).map_err(|reason| format!("{file}: {reason}"))?;
+        refuse_model_names(&text, &[]).map_err(|reason| format!("{file}: {reason}"))?;
         let value: Value =
             serde_json::from_str(&text).map_err(|error| format!("{file}: {error}"))?;
         let mut scrubbed = value.clone();
@@ -337,6 +377,7 @@ pub fn load_case(dir: &Path) -> Result<WireCase, String> {
     let response = if dir.join("response.sse").exists() {
         let text = read_bounded(&dir.join("response.sse"))?;
         refuse_secrets(&text, &[]).map_err(|reason| format!("response.sse: {reason}"))?;
+        refuse_model_names(&text, &[]).map_err(|reason| format!("response.sse: {reason}"))?;
         if Scrubber::new().sse(&text) != text {
             return Err("response.sse is not scrubbed".to_owned());
         }
@@ -360,8 +401,8 @@ pub fn load_case(dir: &Path) -> Result<WireCase, String> {
 }
 
 /// Copies of the case `text` of `provider`, each with one thing a recording must not hold put
-/// in (a key-shaped string, an e-mail address, a bearer token, a model identifier, a provider
-/// identifier): [`load_case`] must refuse every copy.
+/// in (a key-shaped string, an e-mail address, a bearer token, a model identifier in a `model`
+/// member or in a text, a provider identifier): [`load_case`] must refuse every copy.
 pub fn assert_tampered_copies_are_refused(provider: &str) {
     let source = provider_dir(provider).join("text");
     for (file, from, to, refused) in [
@@ -396,6 +437,20 @@ pub fn assert_tampered_copies_are_refused(provider: &str) {
             "not scrubbed",
         ),
         ("response.sse", "rec_1", "msg_01ABC", "not scrubbed"),
+        // A model identifier outside a `model` member: in the text of the response and of the
+        // request, which the scrubber leaves as they are (S8P4-ROBUST-03).
+        (
+            "response.sse",
+            "Par",
+            "claude-fake-model says Par",
+            "model identifier",
+        ),
+        (
+            "request.json",
+            "Answer",
+            "As GPT-fake-model, answer",
+            "model identifier",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let case = dir.path().join("text");
@@ -418,6 +473,9 @@ pub struct CaseRecord {
     pub name: String,
     /// `synthetic` or `live`.
     pub source: &'static str,
+    /// The model the adapter was called with. No file of the case may hold it (unless it is
+    /// [`RECORDED_MODEL`]): [`write_case`] refuses the case.
+    pub model: String,
     pub chat_request: Value,
     pub options: Option<Value>,
     pub exchange: Exchange,
@@ -427,12 +485,14 @@ pub struct CaseRecord {
 }
 
 /// Scrub `record` and write it as the case directory `root/<name>`. Nothing is written when a
-/// file would hold one of `secrets` or another secret ([`refuse_secrets`]), or a body is larger
-/// than [`MAX_RECORDED_BYTES`]. Each file is written to a temporary name and renamed.
+/// file would hold one of `secrets` or another secret ([`refuse_secrets`]), the model of the call
+/// or another model identifier ([`refuse_model_names`]), or a body is larger than
+/// [`MAX_RECORDED_BYTES`]. Each file is written to a temporary name and renamed.
 pub fn write_case(root: &Path, record: CaseRecord, secrets: &[&str]) -> Result<PathBuf, String> {
     if !record.exchange.complete {
         return Err("the response was larger than the recorder keeps".to_owned());
     }
+    let model = record.model.clone();
     let mut scrubber = Scrubber::new();
     let mut request: Value = serde_json::from_slice(&record.exchange.request)
         .map_err(|error| format!("the request body is not JSON: {error}"))?;
@@ -471,6 +531,8 @@ pub fn write_case(root: &Path, record: CaseRecord, secrets: &[&str]) -> Result<P
             return Err(format!("{file} would be {} bytes long", text.len()));
         }
         refuse_secrets(text, secrets)
+            .map_err(|reason| format!("{file} is not written: {reason}"))?;
+        refuse_model_names(text, &[&model])
             .map_err(|reason| format!("{file} is not written: {reason}"))?;
     }
     let dir = root.join(&record.name);

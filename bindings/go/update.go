@@ -288,8 +288,14 @@ func (c *Client) canUpdate() bool {
 }
 
 // serves reports whether the client serves the item of the kind (0 controllers, 1 tools, 2
-// models, 3 policies) with the name.
+// models, 3 policies) with the name; an HTTP client serves through its remote worker.
 func (c *Client) serves(kind int, name string) bool {
+	if c.http != nil {
+		if c.http.lease == nil {
+			return false
+		}
+		c = c.http.lease.served
+	}
 	c.handlersMu.RLock()
 	defer c.handlersMu.RUnlock()
 	switch kind {
@@ -303,6 +309,13 @@ func (c *Client) serves(kind int, name string) bool {
 		return c.policies[name] != nil
 	}
 	return false
+}
+
+// servesAny reports whether the client serves a controller, tool, model or policy.
+func (c *Client) servesAny() bool {
+	c.handlersMu.RLock()
+	defer c.handlersMu.RUnlock()
+	return len(c.controllers) > 0 || len(c.tools) > 0 || len(c.models) > 0 || len(c.policies) > 0
 }
 
 // ControllerCapabilities is the capability set that governs the runs of the controller this

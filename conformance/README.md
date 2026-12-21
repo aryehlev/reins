@@ -619,8 +619,9 @@ serves:
 * Controller `ext.run-info`, which declares no capabilities. At its first decide request it
   finishes with `{"run_info": ..., "served_by": ...}`: the request's `run_info`, or `null` when the
   request has none.
-* Controller `ext.signals`, which declares `input` and `signal` in the provide that follows its
-  hello. At its first decide request it asks for input (`{"type": "input", "prompt": "Steer?"}`).
+* Controller `ext.signals`, which declares `input` and `signal` in its `provides`: in its hello
+  result over a pipe (the result lists `provide`) and in its second announcement over HTTP
+  (protocol sections 7.2 and 11.6). At its first decide request it asks for input (`{"type": "input", "prompt": "Steer?"}`).
   At the decide request that carries the input's response it finishes with
   `{"signals": [...], "value": ..., "served_by": ...}`: the `input` of each item of the request's
   `signals`, in order (an empty list without them), and the response's value.

@@ -243,7 +243,8 @@ request has a connection of its own (no agent, no proxy), so that aborting it cl
 
 ## Serving controllers, tools, models and policies
 
-What a host serves is fixed by its `hello` and named in `ClientOptions`:
+What a host serves is named in `ClientOptions` and listed in its `hello`; since revision 1.4 it can change after
+that (`client.provide` and `client.serve`, G2, below):
 
 ```ts
 import { Client, ReinsError, chatRequest, finish, policyAllow, policyDefer, tool } from "reins";
@@ -301,11 +302,19 @@ unknown ops `unsupported_op`, requests that do not match the schema `invalid_mes
 of a capability nobody serves `unsupported_capability`. A second request with an ID in flight is ignored and
 logged. A line that is not a JSON object, or has no usable `id`, is a connection fault.
 
-**Capabilities** are negotiated per connection. Without `options.capabilities` the binding offers every capability
-of version 1 narrowed by the served controllers: a controller that declares `capabilities` (a script declares
-`SCRIPT_CAPABILITIES`, with `children` and `run_info` since revision 1.4: no `signal`, `verify` or `budget`) removes what it does not handle, so a signal
-to a script's run fails with `unsupported_capability` instead of reaching a script that would drop it.
-`options.capabilities` sets the offer exactly.
+**Capabilities** are negotiated per connection and, since revision 1.4, per controller (G3). A controller that
+declares `capabilities` (a script declares `SCRIPT_CAPABILITIES`, with `children` and `run_info` since revision 1.4:
+no `signal`, `verify` or `budget`) has its own set once the runtime knows it: on a pipe that negotiated the host
+capability `provide` the handshake's `provide` carries it, a worker lists it in its hello reply, and a remote worker
+in its second announcement (**Serving them** below). That controller's runs are then governed by the base
+capabilities plus those it declared that the runtime listed, which `client.controllerCapabilities(name)` reports
+and which may be wider than the connection's. So on one connection a signal to a script's run fails with
+`unsupported_capability` while the run of a controller that declares `signal` accepts it (conformance scenarios
+`host-extensions-controller-capabilities` and `workers-controller-capabilities`). The connection's own set still
+governs controllers that declare nothing and every run on a runtime without `provide`, so without
+`options.capabilities` the binding still offers in `hello` every capability of version 1 narrowed by the served
+controllers: a controller that declares `capabilities` removes what it does not handle, and a script is safe on an
+older runtime too. `options.capabilities` sets the connection's offer exactly.
 
 Host capabilities (`HOST_CAPABILITIES`: `REMOTE_WORKERS`, `WORKER_POLICIES`, and since revision 1.4 `PROVIDE` and
 `ARTIFACTS`, section 3.3) are negotiated in the host hello only and never govern a run, so they are never in
@@ -352,8 +361,25 @@ protocol section 11.4 says; `provide` and `put_artifact` simply have no HTTP req
   blocks and `toolResultParts(id, parts)` a tool result of text and images (`IMAGE_MEDIA_TYPES`,
   `DOCUMENT_MEDIA_TYPES`). `ChatFeature` names the features a model role declares.
 
-These are the types and codecs; serving them against the runtime of this revision (offering `run_info`, `provide`
-and `artifacts` in `hello`, the worker artifact requests) is wired in the second session of phase 4.
+**Serving them.** Without `options.capabilities` the binding offers `run_info` with the other capabilities, and the
+host capabilities `worker_policies`, `provide` and `artifacts`. When the runtime answers `provide` and something
+served needs it, the handshake ends with a `provide` of `client.provision()`, so a controller's declared
+`capabilities` govern its runs (section 3.3: the base capabilities and those it declared that the runtime's hello
+lists; `client.controllerCapabilities(name)` says which) and a model's `features`, the context builders and the
+observers are known to the runtime. `options.deferred` (`{tools: ["note"]}`, any kind) serves an item but leaves it
+out of `hello` and the handshake's `provide` until `client.provide(client.provisionFor({tools: ["note"]}))` names
+it; `provisionFor` throws `not_found` (`data.kind`, `data.name`) for a name that is not served.
+`await client.serve({controllers, tools, ...})` adds handlers after the connection is made and provides them;
+`client.canServe` says whether it can (on a pipe with `provide` negotiated, over HTTP as a remote worker). An
+`Agent` given a client whose connection does not serve its loop's controller or its tools serves them that way,
+and fails with a composition error when the client cannot. A host-served tool's `call.artifacts` (`CallArtifacts`:
+`put`, `putValue`, `read`, `readAll`) puts with the host operation `put_artifact` and reads with `artifact`; a decide
+request's `call.artifacts` reads only (a put is `conflict`, `data.reason` `not_in_flight`). Over HTTP
+(`Client.connectHTTP` with `worker`) the client is the remote worker: what needs `provide` goes in the second
+announcement, `provide` announces again, and artifacts use the lease steps. A runtime that refuses the members only
+`provide` allows (`invalid_message` with `data.path` under `/provides/controllers/N/capabilities`,
+`/provides/models/N/features`, `/provides/context_builders` or `/provides/observers`) gets an announcement without
+them, logged; any other refusal rejects.
 
 ## Script controllers
 
@@ -557,12 +583,22 @@ Parts of the plan's sketch are not settings of a run, and the binding does not p
 
 * `store` is a setting of the runtime process (`--store`). The agent passes it to the runtime it starts; combined
   with an existing `client` it is an error, and so is a `runtime.store` that disagrees.
-* What a host serves is fixed by its `hello`. An agent given an existing `client` checks that it serves the
-  configuration's controllers, tools, models and policies (`client.serves(kind, name)`), and refuses otherwise.
-* An agent whose loop is a script refuses a connection that negotiated a capability the script does not handle
-  (an explicit `runtime.capabilities`).
-* The context builder, the verifier and the observer of the plan are the runtime's: a host can choose
-  `coding.repoContext()` and a verification gate, but cannot serve its own (P8).
+* What a host serves belongs to its connection, not to a run. Since revision 1.4 it can change after `hello` (G2):
+  `client.provide(provision, withdrawal)` adds, replaces and withdraws items, and `client.serve({controllers,
+  tools, ...})` adds handlers and provides them (on a pipe that negotiated `provide`; over HTTP the remote worker
+  announces again; conformance scenarios `host-extensions-provide` and `workers-update`). An agent given an
+  existing `client` that does not serve the configuration's controllers, tools, models or policies
+  (`client.serves(kind, name)`) serves them that way, and refuses the client only when `client.canServe` is false:
+  a runtime without `provide` (`host-extensions-provide-not-negotiated`).
+* An agent whose loop is a script refuses a connection whose set for the script (`client.controllerCapabilities`:
+  its own once declared, the connection's otherwise) holds a capability the script does not handle (an explicit
+  `runtime.capabilities` on a runtime without `provide`).
+* A host chooses `coding.repoContext()` or serves its own context builder and observers (P8, revision 1.4):
+  `ClientOptions.contextBuilders` and `observers` (or `client.serve`) serve them, the agent's `context: {builder:
+  name}` names the builder for its runs, and a host's observer receives the events of the runs the host serves
+  (conformance scenarios `host-extensions-context-builder`, `host-extensions-observer` and
+  `workers-context-builder`). The verifier stays the runtime's: a verification gate requires evidence, which the
+  run's tools (served ones too) return; `verifier:<name>` stays reserved (protocol section 7).
 * `coding.Require` of the Go binding is `coding.requireEvidence` here.
 
 ## Workers
@@ -595,6 +631,20 @@ withdraws them; a policy query before then gets `unsupported_capability`. A poli
 in time counts as `deny` in the runtime. A run names such a policy with `workerPolicy(worker, name)`, where
 `worker` is the key of the worker in `workers`. `serveHTTP` with `options.policies` announces twice, as
 `Client.connectHTTP` does ([Over HTTP](#over-http)).
+
+`options.contextBuilders` and `options.observers` (revision 1.4) serve the runtime's `context:<name>` and
+`observer:<name>` invokes with the handlers described [above](#serving-controllers-tools-models-and-policies). The
+hello reply lists the worker capability `provide`, with `provides.controllers[].capabilities`,
+`provides.models[].features`, `provides.context_builders` and `provides.observers`, only when the runtime's hello
+offered it and a served handler needs it (section 7.2); without it a controller is governed by the connection's
+capabilities and the context builders and observers are not served. An observer receives the redacted events of the
+runs whose `workers` name the worker, and its queue is flushed before the runtime stops the worker, so it sees
+`run.completed`. The reply lists `artifacts` when the runtime offered it and a tool or a controller is served: a
+tool's `call.artifacts` then creates artifacts with the worker request `put_artifact` and reads them with
+`artifact` (request IDs `w<n>`), and a controller's reads the artifacts its decide request names; before that both
+fail with `unsupported_capability` without sending anything. `serveHTTP` does the same with the lease steps
+`artifact_put` and `artifact_read`, and announces what needs `provide` in its second announcement, falling back as
+`Client.connectHTTP` does. `test/workers/served-worker.ts` serves one of each.
 
 `serveHTTP(options)` serves the same handlers as a remote worker (protocol section 11.6) of a runtime's HTTP
 endpoint: a process the runtime does not start, named in a run's `workers` as `remoteWorker()`. The endpoint,
@@ -663,9 +713,10 @@ Python out, saying why, without one.
 | `script-fixtures.test.ts` | The conversations of `protocol/fixtures/journal/` replayed through `script()` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, a journal of 70,000 entries replayed in bounded time. |
 | `script-children.test.ts` | `spawn`, `join` and `mcpCall` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped, numbers kept exactly), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds, requests that cannot be read returned as the tool's error, the error of an input, and the loop starting only when the call is first awaited. |
 | `children.test.ts` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcpCall` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
-| `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`. |
+| `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`; an agent on a shared client that negotiated `provide` serving and providing the controller its connection lacks, and one on a client without `provide` refused, naming it. |
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
-| `worker-policies.test.ts` | Policies of `reins/worker` over in-memory streams: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`, a worker without policies never listing it; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel` (no reply); against a fake lease endpoint, `serveHTTP` announcing twice (without, then with `provides.policies`, otherwise equal; `ready` after both) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query's signal aborted at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`; `Client.connectHTTP` with `policies` as the remote worker; `workerPolicy` in a run configuration and through an `Agent`, checked against the configuration schema; `Client.attach` offering `worker_policies` by default, `hasCapability` for host capabilities, never in `capabilities`, and a given set as it is. |
+| `worker-policies.test.ts` | Policies of `reins/worker` over in-memory streams: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`, a worker without policies never listing it; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel` (no reply); against a fake lease endpoint, `serveHTTP` announcing twice (without, then with `provides.policies`, otherwise equal; `ready` after both) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query's signal aborted at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`; `Client.connectHTTP` with `policies` as the remote worker; `workerPolicy` in a run configuration and through an `Agent`, checked against the configuration schema; `Client.attach` offering `worker_policies`, `provide` and `artifacts` by default, `hasCapability` for host capabilities, never in `capabilities`, and a given set as it is; a refused announcement of the members only `provide` allows sent again without them, and a refusal that points elsewhere rejected. |
+| `extensions-runtime.test.ts` | Revision 1.4 against the runtime, over a pipe and over HTTP (the client as the remote worker `ts-host`): each controller governed by its own declared capabilities (`controllerCapabilities`, a signal to a controller that does not declare `signal` is `unsupported_capability`) and the run information of one that declares `run_info`; `deferred` tools unknown until `provide` names them, `serve` adding a controller later, a withdrawn tool refused by `start`, an `Agent` on a shared client serving its loop; a context builder and an observer the host serves (the assembled request, redacted events up to `run.completed`); a host tool that puts and reads a PNG artifact, sent to a model that declares `image` as base64, `ctx.structured` and `ctx.ask`; a trial whose fork is discarded at its end when the run has `workspace.discard` and kept without it; `test/workers/served-worker.ts` (a controller that declares `run_info` and reads an artifact in its decide request, a tool that puts one, a model with `image`, a context builder and an observer) as a process worker and as a remote worker. |
 | `worker-policies-runtime.test.ts` | Policies served by workers under the runtime (revision 1.4, H1), with `test/workers/policy-worker.ts` as a process worker over pipes and as a remote worker over HTTP (`serveHTTP`, announced twice), and through the host's own remote worker (`Client.connectHTTP` with `policies`): allow, deny (the tool never runs) and defer (a person allows), each `policy.decided` with its reason; a query that never answers denies at the run's `deadlines.decide_ms` (`query.deadline` within it, its signal aborted); a run cancelled while its query waits aborts the query's signal before its deadline and runs no tool; a pipe host that does not offer `worker_policies` gets `unsupported_capability`, a policy the worker does not serve `validation_failed` at `/config/policy/name`. |
 | `adversarial.test.ts` | Every operation abandoned through an aborted signal and through `AbortSignal.timeout`, with no listener or pending call left; `close` with calls, handlers and subscriptions in flight; 2000 concurrent calls and 500 concurrent invokes matched by ID; a slow reader with bounded memory that loses no durable event (by count, by bytes, ephemeral bytes, an aborted wait or `close` while it subscribes again, the end of the connection), and against the runtime's log; thrown values without a string form; results and decisions that would not validate; every registry code from a handler; the runtime killed under a subscription, a streamed model and a wait; a worker process (`test/workers/adversarial-worker.ts`) given malformed lines, invalid UTF-8, lone surrogates, exact Unicode, 16 MiB values and deltas, thrown values without a string form, and a handler that ignores its deadline, a cancel and the end of its input. |
 | `process.test.ts` | The runtime killed (SIGKILL, SIGTERM) in the middle of calls; resume by another process after a close and after a kill; many runs on one runtime, closed while calls wait. |
@@ -683,10 +734,10 @@ Python out, saying why, without one.
 
 What the protocol and the runtime lack for the bindings is recorded in
 [`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
-setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per connection), P1 (workers cannot read or create artifacts) and P8 (no served context builders,
-verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
-neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
-one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no
+setting) applies as it does to Go. G2 (what a host serves is fixed by its `hello`), G3 (capabilities per
+connection), P1 (workers cannot read or create artifacts), P8 (no served context builders, verifiers or observers)
+and entries 1 and 2 of step 4 (a decide request carries neither the run's tool specifications nor its
+`verify.require`) applied until phase 4 of step 8 (below; served verifiers are still not part of the protocol); S1 (no
 structured model call before revision 1.4: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
 other than its context fails the decision. G5 (the specification's example `args_hash`) was resolved in step 6:
 `json.test.ts` checks the digest of every hashed fixture. G4 (a decide request carries no deadline), G8 (the
@@ -697,7 +748,7 @@ and the worker capability `durable_leases` ([Over HTTP](#over-http)). Step 8 als
 `client.verifiedDiff`: the binding applies a verified diff itself) and the worker side of H1 (policies served by
 workers and remote workers, `workerPolicy`; [Workers](#workers)), and phase 3 gave scripts child runs (`spawn`,
 `join`) and MCP tools that ask for input (`mcpCall`; [Script controllers](#script-controllers)). Phase 4 (revision
-1.4) gives the binding the types of P1 (artifacts created and read during a call), P8 (served context builders and
-observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`) and entries 1 and 2 of step 4
-(`runInfo`), the trial discard of P7 and `retryAfterMs` (P6); serving them end to end against the runtime is the
-second session of phase 4.
+1.4) closes P1 (artifacts created and read during a call, by host tools, workers and remote workers), P8 (served
+context builders and observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`,
+`deferred`, `serve`), G3 (`controllerCapabilities`) and entries 1 and 2 of step 4 (`runInfo`) for this binding,
+with the trial discard of P7 and `retryAfterMs` (P6); `extensions-runtime.test.ts` runs each against the runtime.

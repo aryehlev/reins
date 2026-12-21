@@ -36,6 +36,9 @@ type fakeEndpoint struct {
 	replies       chan string
 	// cancelled leases have their renewal answered 409 cancelled, as when the run was cancelled.
 	cancelled map[string]bool
+	// refuseMembers answers an announcement that lists context builders 400 invalid_message at
+	// /provides/context_builders, as a runtime that lists provide but does not take them.
+	refuseMembers bool
 }
 
 func newFakeEndpoint(t *testing.T) *fakeEndpoint {
@@ -61,7 +64,13 @@ func newFakeEndpoint(t *testing.T) *fakeEndpoint {
 			f.mu.Lock()
 			f.announcements = append(f.announcements, announcement)
 			capabilities := f.capabilities
+			refuseMembers := f.refuseMembers
 			f.mu.Unlock()
+			if provides, _ := announcement["provides"].(map[string]any); refuseMembers && provides["context_builders"] != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"code":"invalid_message","message":"context builders are not taken","data":{"path":"/provides/context_builders"}}}`))
+				return
+			}
 			if capabilities == nil {
 				capabilities = []string{"tool", "finish", "fail", "durable_leases"}
 			}
@@ -583,6 +592,67 @@ func TestServeHTTPWithoutThePoliciesCapability(t *testing.T) {
 	reply := endpoint.nextReply(t)
 	if failure := errorOf(t, reply); failure["code"] != string(reins.CodeUnsupportedCapability) {
 		t.Fatalf("a policy query the runtime could not have formed: %v", reply)
+	}
+	endpoint.offer("l-2", "text.words")
+	if reply := endpoint.nextReply(t); object(t, reply["value"], "the value")["words"] != float64(2) {
+		t.Fatalf("a tool call: %v", reply)
+	}
+}
+
+// TestServeHTTPFallsBackToAPlainAnnouncement: when the response lists provide the worker
+// announces again with its context builders (revision 1.4); a runtime that refuses them with
+// invalid_message at /provides gets the plain announcement again, the worker keeps serving its
+// tools, and answers a leased context request unsupported_capability (section 11.6).
+func TestServeHTTPFallsBackToAPlainAnnouncement(t *testing.T) {
+	clearWorkerEnv(t)
+	endpoint := newFakeEndpoint(t)
+	endpoint.capabilities = []string{"tool", "finish", "fail", "durable_leases", "provide"}
+	endpoint.refuseMembers = true
+	builder := reins.ContextBuilderFunc(func(ctx context.Context, request reins.ContextRequest) (reins.ContextValue, error) {
+		return reins.ContextValue{Args: map[string]any{}, Items: []reins.ContextItem{}}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	returned := make(chan error, 1)
+	ready := make(chan struct{})
+	go func() {
+		returned <- worker.ServeHTTP(ctx, worker.HTTPOptions{URL: endpoint.URL, Worker: "w", Token: httpruntime.NewToken(),
+			Ready: func() { close(ready) },
+			Options: worker.Options{Tools: []reins.Tool{wordsTool()}, Logf: t.Logf,
+				ContextBuilders: map[string]reins.ContextBuilder{"notes": builder}}})
+	}()
+	select {
+	case <-ready:
+	case err := <-returned:
+		t.Fatalf("ServeHTTP: %v", err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("ServeHTTP did not announce")
+	}
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-returned:
+			if err != nil {
+				t.Errorf("ServeHTTP: %v", err)
+			}
+		case <-time.After(20 * time.Second):
+			t.Error("ServeHTTP did not return")
+		}
+	})
+	_, announcements := endpoint.seen()
+	if len(announcements) != 3 {
+		t.Fatalf("%d announcements, want 3: %v", len(announcements), announcements)
+	}
+	for index, members := range []bool{false, true, false} {
+		provides := object(t, announcements[index]["provides"], "provides")
+		capabilities, _ := announcements[index]["capabilities"].([]any)
+		if (provides["context_builders"] != nil) != members || provides["tools"] == nil || !slices.Contains(strings_(capabilities), reins.CapProvide) {
+			t.Fatalf("announcement %d: %v", index+1, announcements[index])
+		}
+	}
+	endpoint.queueRaw(`{"lease":"l-1","expires_in_ms":30000,"request":{"v":1,"op":"invoke","id":"r/c1","capability":"context:notes","run":"r","effect":"r/1",` +
+		`"args":{"role":"coder","args":{"messages":[]},"max_tokens":1000},"deadline_ms":10000}}`)
+	if reply := endpoint.nextReply(t); errorOf(t, reply)["code"] != string(reins.CodeUnsupportedCapability) {
+		t.Fatalf("a context request after the plain announcement: %v", reply)
 	}
 	endpoint.offer("l-2", "text.words")
 	if reply := endpoint.nextReply(t); object(t, reply["value"], "the value")["words"] != float64(2) {

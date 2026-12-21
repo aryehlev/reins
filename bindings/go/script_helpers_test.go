@@ -9,6 +9,7 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	reins "github.com/aryehlev/reins/bindings/go"
@@ -520,6 +521,73 @@ func TestTrialCloseDiscardsWhenOffered(t *testing.T) {
 		t.Fatalf("the journal %v", steps)
 	}
 }
+
+// TestTrialDiscardedByTheScriptIsNotDiscardedAgain: a script that discards the fork itself
+// with the tool workspace.discard (through Trial.Tool or ctx.ToolIn, not Trial.Discard) is not
+// asked for a second discard by the deferred Close, whether its discard succeeded or failed:
+// the journal holds one discard, the one Python's and TypeScript's trials record for the same
+// script (test_a_trial_discarded_by_the_script_is_not_discarded_again).
+func TestTrialDiscardedByTheScriptIsNotDiscardedAgain(t *testing.T) {
+	for _, through := range []string{"trial.Tool", "ctx.ToolIn"} {
+		for _, answer := range []string{
+			toolEvent("workspace.discard", map[string]any{"discarded": "ws_2"}),
+			`{"type":"tool","name":"workspace.discard","error":{"code":"not_found","message":"no workspace ws_2"}}`,
+		} {
+			script := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+				trial, err := ctx.Trial("--- a/x\n+++ b/x\n")
+				if err != nil {
+					return ctx.Blocked("the patch does not apply", nil)
+				}
+				defer trial.Close()
+				if _, err := trial.Tool("check.run", nil); err != nil {
+					return ctx.Blocked("the checks fail", nil)
+				}
+				if through == "trial.Tool" {
+					_, err = trial.Tool("workspace.discard", nil)
+				} else {
+					_, err = ctx.ToolIn(trial.Workspace, "workspace.discard", nil)
+				}
+				return ctx.Success(map[string]any{"tried": trial.Workspace, "discarded": err == nil})
+			})
+			run := newScriptRun(t, script, readRunInfo(t, "workspace.fork", "workspace.apply_patch", "workspace.discard", "check.run"))
+			discard := trialUntilCheck(t, run)
+			equalJSON(t, "the explicit discard", mustMarshal(t, discard), []byte(`{"type":"tool","name":"workspace.discard","args":{},"workspace":"ws_2"}`))
+			finish := run.must(answer)
+			if finish["type"] != reins.ActionFinish {
+				t.Fatalf("%s: after the explicit discard (%s) the deferred Close asked for %v", through, answer, finish)
+			}
+			if steps := run.steps(); !slices.Equal(steps, []string{"tool workspace.fork", "tool workspace.apply_patch", "tool check.run", "tool workspace.discard"}) {
+				t.Fatalf("%s: the journal %v", through, steps)
+			}
+			// The discard is the journal entry Python and TypeScript write: its arguments are
+			// the digest of the empty arguments keyed with the workspace.
+			var state struct {
+				Journal []struct {
+					Args string `json:"args"`
+				} `json:"journal"`
+			}
+			if err := json.Unmarshal(run.state, &state); err != nil {
+				t.Fatal(err)
+			}
+			if want := "sha256:" + hexDigestOf(t, map[string]any{"\u0000workspace": "ws_2"}); state.Journal[3].Args != want {
+				t.Fatalf("%s: the discard entry's arguments %s, want %s", through, state.Journal[3].Args, want)
+			}
+			if strings.Contains(answer, `"value"`) {
+				equalJSON(t, through+": the journal", run.state, []byte(explicitDiscardJournal))
+			}
+		}
+	}
+}
+
+// explicitDiscardJournal is the journal of a trial whose script discards the fork itself
+// (TestTrialDiscardedByTheScriptIsNotDiscardedAgain): in canonical JSON, the journal the Python and
+// TypeScript trials write for the same script and answers (EXPLICIT_DISCARD_JOURNAL in
+// bindings/python/tests/test_script_helpers.py and bindings/typescript/test/script-helpers.test.ts).
+const explicitDiscardJournal = `{"journal":[` +
+	`{"type":"tool","name":"workspace.fork","args":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","value":{"workspace":"ws_2"}},` +
+	`{"type":"tool","name":"workspace.apply_patch","args":"sha256:3952bb12b4ea202e221b3404c9cdfa19181870b70357b6b85a4b28755d699811","value":{"files":["x"]}},` +
+	`{"type":"tool","name":"check.run","args":"sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac","value":{"passed":true}},` +
+	`{"type":"tool","name":"workspace.discard","args":"sha256:38295601ef5e7527d9e18fd176d12bba03191ad378037cce241a3aa3186772ac","value":{"discarded":"ws_2"}}]}`
 
 // TestTrialSelectedForSuccessIsNotDiscarded: a trial the run finishes with is not discarded.
 func TestTrialSelectedForSuccessIsNotDiscarded(t *testing.T) {
