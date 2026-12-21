@@ -460,9 +460,7 @@ async fn serve(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
     let connection = builder.serve_connection(TokioIo::new(stream), service);
     tokio::pin!(connection);
     tokio::select! {
-        ended = connection.as_mut() => {
-            eprintln!("DEBUG connection ended: {ended:?}");
-        }
+        _ = connection.as_mut() => {}
         () = shared.stopped() => {
             connection.as_mut().graceful_shutdown();
             let _ = connection.await;

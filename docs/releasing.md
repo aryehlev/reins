@@ -54,9 +54,9 @@ pkg.go.dev shows a module's documentation only when it finds a licence it recogn
 fails when a copy is missing or differs from the root file; the packaging tests of the Python and
 TypeScript packages check that the licence is in what they ship.
 
-1. **Names.** Checked read-only on 2026-12-16:
+1. **Names.** Checked read-only on 2026-12-21:
    - crates.io: `reins` is taken by an unrelated crate (version 0.0.1). `reins-protocol`, `reins-core`,
-     `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and `reins-runtime` are free.
+     `reins-sys`, `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and `reins-runtime` are free.
    - PyPI: `reins` is taken by an unrelated project (version 0.1.0).
    - npm: `reins` is free.
 

@@ -917,6 +917,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     systemd mounts `binfmt_misc`. It remounted both by the same path, which the kernel refuses; `sandbox` was then
     missing from the levels, and a tool that needs it was refused
     (`sandbox.rs::a_mount_on_top_of_another_does_not_stop_the_sandbox`).
+  - `reins-mcp`: when a server exited while a process it had started held its output open, its calls ended only at
+    their deadline: on Windows always, elsewhere when that process had a session of its own. The server's job object
+    is now closed at once (Windows), and its output is read for at most 2 s after it exited
+    (`adversarial.rs::a_server_that_exits_while_a_child_holds_its_pipes`,
+    `::a_server_that_exits_while_a_detached_child_holds_its_pipes`).
   - `reins-runtime` and `reins-mcp`, Windows: a worker or server program named by its path without `.exe` was not
     found. `program.exe` is now tried too.
   - TypeScript, Windows: `findRuntime` did not find `reins-runtime.exe` on `PATH`. TypeScript and Python now also

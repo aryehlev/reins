@@ -65,14 +65,6 @@ jobs:
       - name: Tests that need python3 (Windows)
         if: ${{ !cancelled() && runner.os == 'Windows' && matrix.part != 'engine' }}
         run: cargo test --locked ${{ matrix.packages }} --no-fail-fast -- --ignored --skip live_smoke --skip live_wire --skip a_live_model --skip write_recorded --skip write_synthetic
-      - name: TEMPORARY stall diagnosis
-        if: ${{ !cancelled() && runner.os == 'macOS' && matrix.part == 'runtime' }}
-        continue-on-error: true
-        run: |
-          bin=$(cargo test --locked -p reins-runtime --test http_hardening --no-run 2>&1 | sed -nE 's/.*\((.*http_hardening[^)]*)\).*/\1/p')
-          echo "$bin"
-          for i in 1 2 3 4 5 6; do (for j in $(seq 15); do "$bin" a_client_that_stops --nocapture 2>&1 | grep -E "DEBUG|closed after|test result"; done > out.$i 2>&1) & done; wait
-          cat out.* | sort | uniq -c | sort -rn | head -60
 
   bindings:
     name: ${{ matrix.binding }}${{ matrix.node == '24' && ' with node 24' || '' }} (${{ matrix.os }})

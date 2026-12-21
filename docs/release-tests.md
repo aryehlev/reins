@@ -416,7 +416,7 @@ These are the limits of the coverage above, and the reasons for them.
    | Platform | Does not run there |
    |---|---|
    | macOS | What macOS does not have: the sandbox (`adapters/tools/tests/sandbox.rs`, `runtime/tests/containment.rs`), the child subreaper, the limit on address space, and the checks that read `/proc` (`adapters/tools/tests/launch.rs` in part). That a worker and what it started end with a killed runtime does run there (`runtime/tests/adversarial_process.rs::a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild`). |
-   | Windows | The 153 Rust tests that start `python3` fixtures (Windows installs Python as `python`), and those that need a POSIX shell, signals or `/proc`; each is marked, which `tests/platform_gates.rs` checks. The bindings' own tests start their workers, the conformance scenarios included, on Windows too. Tests that create symbolic links or named pipes. |
+   | Windows | Tests that need a POSIX shell, signals, `/proc`, symbolic links or named pipes, and the sandbox. Each is marked, which `tests/platform_gates.rs` checks. The Rust tests that start `python3` (153, the conformance runner among them) are ignored by a plain `cargo test`, because Windows installs Python as `python`; CI has a `python3.exe` and runs them with `--ignored`. |
    | Linux | `sys/tests/job.rs`, the Windows job objects of `reins-sys`, and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`, their use by the runtime. The sandbox tests skip on a machine without user namespaces; the CI job `checks` makes them fail there instead (`REINS_REQUIRE_SANDBOX=1`). |
 
    Where a platform cannot enforce something, a test checks that it is refused:

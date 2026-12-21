@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "language": "Python 3.12.3",
+  "language": "Python 3.13.18",
   "package": "reins (bindings/python)",
   "runner": "python",
   "scenarios": [

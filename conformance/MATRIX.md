@@ -21,7 +21,7 @@ package, and counts apart.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
 | `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
-| `python` | reins (bindings/python) | 0.1.0 | Python 3.12.3 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
+| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
 | `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 66/66 | 9/9 | 61/61 | 136 | 0 | 0 | 0 | 0 | 0 | 38 | 3/3 |
 
 The counts are of the 87 scenarios the runner plays through its package (transports `runtime` and `fake`), each over its own transport and over HTTP: a transport column is passed of the scenarios that apply over it, `n/a` counts the pairs a scenario declares not applicable. The last column is of the 3 scenarios of transport `raw`, which the runner writes to the runtime itself (over HTTP they are not applicable).
