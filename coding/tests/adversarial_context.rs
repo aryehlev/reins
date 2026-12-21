@@ -61,6 +61,7 @@ fn request(
             Value::Object(members) => members,
             _ => unreachable!(),
         }),
+        deadline_ms: None,
     }
 }
 
@@ -557,7 +558,8 @@ fn named_pipes_as_rules_files_do_not_hang_the_model_call() {
 /// Review finding: a named pipe called `.gitignore` blocked every walk of the repository (the
 /// workspace's own, the context's map, the detection of test profiles) until a writer came. It
 /// is now skipped like any other pipe, and the rules of a regular `.gitignore` still apply.
-#[cfg(unix)]
+/// (The detection of test profiles is behind the feature `tools`.)
+#[cfg(all(unix, feature = "tools"))]
 #[test]
 fn a_named_pipe_called_gitignore_does_not_hang_the_model_call() {
     let dir = tempfile::tempdir().unwrap();

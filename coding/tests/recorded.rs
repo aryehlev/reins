@@ -6,8 +6,6 @@
 //! test (`write_recorded_repair`); `tests/live.rs` records the same run against the live API
 //! (`REINS_LIVE_RECORD_DIR`), whose scrubbed file can replace it.
 
-#![cfg(feature = "tools")]
-
 mod support;
 
 use std::path::{Path, PathBuf};

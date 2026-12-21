@@ -476,13 +476,13 @@ func TestServedToolCreatesAndReadsArtifacts(t *testing.T) {
 	put, index := fake.await(0, 10*time.Second, op("put_artifact"))
 	equalJSON(t, "the put_artifact params", mustMarshal(t, put["params"]),
 		[]byte(`{"invoke":"call_7","kind":"json","content":"{\"failed\":[\"empty-input\"]}","media_type":"application/json"}`))
-	fake.send(map[string]any{"v": 1, "id": put["id"], "result": map[string]any{"ref": "json_8c1d0e5a7f3b2946", "kind": "json", "bytes": 25, "media_type": "application/json"}})
+	fake.send(map[string]any{"v": 1, "id": put["id"], "result": map[string]any{"ref": "json_8c1d0e5a7f3b2946", "kind": "json", "bytes": 26, "media_type": "application/json"}})
 	read, _ := fake.await(index+1, 10*time.Second, op("artifact"))
 	equalJSON(t, "the artifact params", mustMarshal(t, read["params"]), []byte(`{"run":"run_42","ref":"art_12","limit":10}`))
 	fake.send(map[string]any{"v": 1, "id": read["id"], "result": map[string]any{
 		"artifact": map[string]any{"ref": "art_12", "kind": "text", "bytes": 5}, "offset": 0, "next": 5, "eof": true, "encoding": "utf8", "content": "hello"}})
 	got := <-results
-	if got.err != nil || got.ref.Ref != "json_8c1d0e5a7f3b2946" || got.ref.Bytes != 25 || got.chunk.Content != "hello" {
+	if got.err != nil || got.ref.Ref != "json_8c1d0e5a7f3b2946" || got.ref.Bytes != 26 || got.chunk.Content != "hello" {
 		t.Fatalf("the tool got %+v", got)
 	}
 	reply, _ := fake.await(0, 10*time.Second, replyTo("call_7"))

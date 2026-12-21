@@ -174,6 +174,51 @@ async fn a_host_context_builder_assembles_the_model_input() {
     host.assert_clean();
 }
 
+/// The `deadline_ms` of the builder's `invoke` is what remains of the model call's deadline
+/// (section 7.9): when the run's elapsed budget leaves less than the role's `model_ms`, the
+/// builder is not given more than the budget leaves, since the runtime stops waiting then.
+#[tokio::test]
+async fn a_host_context_builder_is_given_no_more_than_the_run_has_left() {
+    let host = Host::start();
+    serving(&host, &["notes"], &[]).await;
+    host.ok(
+        "start",
+        driven(
+            "r1",
+            json!({
+                "models": {"coder": {"provider": "coder"}},
+                "deadlines": {"model_ms": 300_000},
+                "budget": {"max_elapsed_ms": 60_000},
+                "context": {"builder": "notes"},
+            }),
+            None,
+        ),
+    )
+    .await;
+    let decide = host.next_request().await;
+    host.decide(&decide, json!({}), model_action()).await;
+
+    let invoke = host.next_request().await;
+    assert_eq!(invoke["capability"], "context:notes", "{invoke}");
+    let deadline = invoke["deadline_ms"].as_u64().expect("a deadline");
+    assert!(deadline > 0 && deadline <= 60_000, "{invoke}");
+    host.reply_value(&invoke, notes_value(&invoke)).await;
+
+    let model = host.next_request().await;
+    assert_eq!(model["capability"], "model:coder", "{model}");
+    host.reply_value(&model, chat_reply("short")).await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}
+
 /// A run without `fs.read` sends the builder no handle.
 #[tokio::test]
 async fn a_run_without_fs_read_sends_the_builder_no_handle() {

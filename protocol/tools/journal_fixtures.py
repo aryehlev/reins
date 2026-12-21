@@ -814,7 +814,7 @@ def ask_request(method: str, fields: dict) -> dict:
 
 
 ASK_FIELDS = {"title": "Rename parse to read", "files": ["src/lib.rs", "src/main.rs"], "budget": 3,
-              "note": "na\u00efve \u2713 \U0001F600", "ratio": 0.5}
+              "note": "na\u00efve \u2713 \U0001F600", "ratio": 0.5, "cmp": "a<b & c>d"}
 TRIAL_PATCH = ("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n")
 TRIAL_WORKSPACE = "ws_2"
 

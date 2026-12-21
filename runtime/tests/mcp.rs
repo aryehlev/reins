@@ -575,8 +575,9 @@ async fn roots_are_not_declared_unless_the_settings_enable_them() {
 
 /// S5 (EX section 8, revision 1.4): the run info of a controller that negotiated `run_info`
 /// describes an MCP tool with the output schema `reins-mcp` declares for it, a schema of the whole
-/// value that embeds the server's `outputSchema` as its own resource, and the value of a call
-/// satisfies it.
+/// value that keeps the server's `outputSchema` under `$defs.mcp_output`, and the value of a call
+/// satisfies it. The fixture server's schemas have no root `$id`; that `reins-mcp` drops one is
+/// shown by `references_are_retargeted_but_values_are_not` in adapters/mcp/src/server.rs.
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn run_info_carries_the_mcp_output_schema() {
@@ -615,16 +616,12 @@ async fn run_info_carries_the_mcp_output_schema() {
     assert_eq!(schema["type"], "object", "{echo}");
     assert_eq!(schema["required"], json!(["content"]), "{echo}");
     assert_eq!(schema["additionalProperties"], false, "{echo}");
-    // `structured` refers to the server's schema, embedded under `$defs` (by its `$id` when
-    // it has one, by its JSON pointer otherwise).
+    // `structured` refers to the server's schema, kept under `$defs`, by its JSON Pointer.
     let reference = schema["properties"]["structured"]["$ref"]
         .as_str()
         .expect("structured refers to the server's schema");
     let embedded = &schema["$defs"]["mcp_output"];
-    assert!(
-        reference == "#/$defs/mcp_output" || embedded["$id"] == reference,
-        "{echo}"
-    );
+    assert_eq!(reference, "#/$defs/mcp_output", "{echo}");
     assert_eq!(embedded["required"], json!(["echo"]), "{echo}");
     // A tool whose server declares no outputSchema has none.
     assert!(

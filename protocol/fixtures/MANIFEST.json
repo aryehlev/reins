@@ -5966,7 +5966,7 @@
   "journal": {
     "fixtures/journal/args-digests.json": {
       "kind": "args-digests",
-      "sha256": "3d4f020c8abb622429b7732d9df5b07454488285512a859bedb4857dcba32e08"
+      "sha256": "de1a3036e1c687373916e6f63f34cc8eb5d31df9a3c4f72a358c3e12034bd54f"
     },
     "fixtures/journal/bad-children-not-deterministic.jsonl": {
       "schema": "schema/controller.schema.json",
@@ -6136,7 +6136,7 @@
       "schema": "schema/controller.schema.json",
       "script": "journal-echo",
       "pairs": 6,
-      "sha256": "bc76f359ecbd5e3d57bd922522515741e530ade613622ff3f52afb89b463c1db"
+      "sha256": "1c158c2a210f14137ac258a8200b935fd938ac7e23687ddbee8afdfdcc2c0f5a"
     }
   },
   "vdiff": {

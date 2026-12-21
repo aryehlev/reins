@@ -61,6 +61,10 @@ name = "live"
 required-features = ["tools"]
 
 [[test]]
+name = "recorded"
+required-features = ["tools"]
+
+[[test]]
 name = "replace"
 required-features = ["tools"]
 

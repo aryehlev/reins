@@ -1772,6 +1772,7 @@ async fn the_default_context_builder_produces_requests_the_adapter_accepts() {
             max_tokens: None,
             max_bytes: Some(10_000),
             options: None,
+            deadline_ms: None,
         })
         .await
         .unwrap();

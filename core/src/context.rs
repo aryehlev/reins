@@ -9,10 +9,12 @@
 //! action's `args` go to the provider unchanged.
 //!
 //! The builder receives the action's `args`, the run's default workspace (and every other
-//! workspace of the run) and the limits of the configuration, and returns the `args` to send plus one [`ContextItem`] per candidate item. The
-//! engine records the items in `context.assembled`, in the same transaction as `model.started`;
-//! the event carries provenance and sizes, never content. A builder error fails the model action
-//! with that error (passed to the controller in the `model` event).
+//! workspace of the run), the limits of the configuration and what remains of the model call's
+//! deadline ([`ContextRequest::deadline_ms`]), and returns the `args` to send plus one
+//! [`ContextItem`] per candidate item. The engine records the items in `context.assembled`, in the
+//! same transaction as `model.started`; the event carries provenance and sizes, never content. A
+//! builder error fails the model action with that error (passed to the controller in the `model`
+//! event).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,6 +49,12 @@ pub struct ContextRequest {
     pub max_bytes: Option<u64>,
     /// `context.options` of the configuration.
     pub options: Option<Map<String, Value>>,
+    /// What remains of the model call's deadline when the builder is asked, in milliseconds: the
+    /// role's `model_ms`, or less when the run's `budget.max_elapsed_ms` leaves less. The engine
+    /// stops waiting for the builder then, and the model attempt fails. A builder served on the
+    /// wire is sent it as the `deadline_ms` of its `invoke` (section 7.9). The engine always
+    /// sets it; `None` when the request was built elsewhere with no deadline.
+    pub deadline_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for ContextRequest {
@@ -58,6 +66,7 @@ impl std::fmt::Debug for ContextRequest {
             .field("role", &self.role)
             .field("max_tokens", &self.max_tokens)
             .field("max_bytes", &self.max_bytes)
+            .field("deadline_ms", &self.deadline_ms)
             .finish_non_exhaustive()
     }
 }
@@ -214,6 +223,7 @@ mod tests {
             max_tokens: None,
             max_bytes: Some(6),
             options: None,
+            deadline_ms: None,
         };
         let assembled = WorkspaceFiles.assemble(request).await.unwrap();
         assert_eq!(
@@ -246,6 +256,7 @@ mod tests {
             max_tokens: None,
             max_bytes: None,
             options: None,
+            deadline_ms: None,
         };
         let section = "<workspace_files>\n<file path=\"a.py\">\nprint(1)\n</file>\n<file path=\"b &quot;q&quot;.txt\">\nno newline\n</file>\n</workspace_files>";
 

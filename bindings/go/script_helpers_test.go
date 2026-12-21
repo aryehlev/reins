@@ -310,24 +310,86 @@ func TestStructuredRefusesBadArguments(t *testing.T) {
 	}
 }
 
-// askFields are fields whose RFC 8785 form needs escapes, a non-ASCII text and a number form.
+// askFields are fields whose RFC 8785 form needs escapes, a non-ASCII text and a number form; "cmp"
+// holds <, > and &, which encoding/json escapes and RFC 8785 does not.
 var askFields = map[string]any{
 	"title": "Rename parse to read", "files": []string{"src/lib.rs", "src/main.rs"}, "budget": 3,
-	"note": "naïve ✓ 😀", "ratio": 0.5,
+	"note": "naïve ✓ 😀", "ratio": 0.5, "cmp": "a<b & c>d",
+}
+
+// argsDigestCases are the cases of protocol/fixtures/journal/args-digests.json.
+func argsDigestCases(t *testing.T) []map[string]json.RawMessage {
+	t.Helper()
+	var cases []map[string]json.RawMessage
+	if err := json.Unmarshal(readFixture(t, filepath.Join(protocolDir(), "fixtures", "journal", "args-digests.json")), &cases); err != nil {
+		t.Fatal(err)
+	}
+	return cases
+}
+
+// helperDigestCases are cases 20 to 24 of args-digests.json (numbered from 1, section 6.8.3):
+// the requests the ask and trial helpers write, which journal_fixtures.py pins for every
+// binding. They are the ask of echo-trial-ask.jsonl, the ask without fields, the fork, the
+// patch on the fork and the fork's discard.
+func helperDigestCases(t *testing.T) []map[string]json.RawMessage {
+	t.Helper()
+	cases := argsDigestCases(t)
+	if len(cases) < 24 {
+		t.Fatalf("args-digests.json has %d cases, not cases 20 to 24", len(cases))
+	}
+	helper := cases[19:24]
+	for index, want := range []string{"model planner", "model planner", "tool workspace.fork", "tool workspace.apply_patch", "tool workspace.discard"} {
+		var kind, name string
+		_ = json.Unmarshal(helper[index]["type"], &kind)
+		_ = json.Unmarshal(helper[index]["name"], &name)
+		if kind+" "+name != want {
+			t.Fatalf("case %d of args-digests.json is %s %s, not %s", index+20, kind, name, want)
+		}
+	}
+	return helper
+}
+
+// pendingIs checks that the decision's state asks for the action of the digest case: the
+// pending args is the case's digest, and the action's args and workspace are the case's.
+func pendingIs(t *testing.T, what string, state, action []byte, c map[string]json.RawMessage) {
+	t.Helper()
+	var pending struct {
+		Pending struct {
+			Args string `json:"args"`
+		} `json:"pending"`
+	}
+	var digest string
+	if err := json.Unmarshal(state, &pending); err != nil || json.Unmarshal(c["digest"], &digest) != nil {
+		t.Fatalf("%s: the state %s or the case %v", what, state, c)
+	}
+	if pending.Pending.Args != digest {
+		t.Errorf("%s: the pending digest %s, args-digests.json says %s", what, pending.Pending.Args, digest)
+	}
+	var asked struct {
+		Args      json.RawMessage `json:"args"`
+		Workspace json.RawMessage `json:"workspace"`
+	}
+	if err := json.Unmarshal(action, &asked); err != nil {
+		t.Fatal(err)
+	}
+	equalJSON(t, what+": the args", asked.Args, c["args"])
+	if string(asked.Workspace) != string(c["workspace"]) {
+		t.Errorf("%s: the workspace %s, args-digests.json says %s", what, asked.Workspace, c["workspace"])
+	}
 }
 
 // TestAskMatchesPythonAndTypeScriptBytes: the request Ask journals is the one Python's
-// ctx.model(role).<method>(**fields) and TypeScript's ctx.ask write, by digest; the digests were
-// computed with those bindings' own canonical form and digest (bindings/python
-// src/reins/script.py _structured, bindings/typescript src/script.ts ask).
+// ctx.model(role).<method>(**fields) and TypeScript's ctx.ask write: its args and digest are
+// cases 20 and 21 of args-digests.json, which every binding is held to.
 func TestAskMatchesPythonAndTypeScriptBytes(t *testing.T) {
+	cases := helperDigestCases(t)
 	for _, c := range []struct {
 		method string
 		fields any
-		digest string
+		digest map[string]json.RawMessage
 	}{
-		{"plan", askFields, "fa24189ac25c008f4ea4f2176e9aa45ab02cfa06398aaa7852c777b608f58afd"},
-		{"verdict", nil, "cacdc2a3bd7e7db1ae46b9e4595c515070399cce77fbc77a16863bb47cf7e340"},
+		{"plan", askFields, cases[0]},
+		{"verdict", nil, cases[1]},
 	} {
 		script := reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 			answer, err := ctx.Ask("planner", c.method, c.fields)
@@ -343,14 +405,7 @@ func TestAskMatchesPythonAndTypeScriptBytes(t *testing.T) {
 			t.Fatal(err)
 		}
 		equalJSON(t, "the ask args", mustMarshal(t, action["args"]), mustMarshal(t, want))
-		var state struct {
-			Pending struct {
-				Args string `json:"args"`
-			} `json:"pending"`
-		}
-		if err := json.Unmarshal(run.state, &state); err != nil || state.Pending.Args != "sha256:"+c.digest {
-			t.Errorf("%s: the pending digest %s, Python and TypeScript write sha256:%s", c.method, state.Pending.Args, c.digest)
-		}
+		pendingIs(t, c.method, run.state, mustMarshal(t, action), c.digest)
 		done := run.must(modelEvent("planner", map[string]any{"text": "", "stop": "tool_use", "usage": map[string]any{"input_tokens": 1, "output_tokens": 1},
 			"tool_calls": []any{
 				map[string]any{"id": "call_1", "name": "other", "args": map[string]any{"wrong": true}},
@@ -670,5 +725,104 @@ func TestTrialForkWithoutWorkspace(t *testing.T) {
 	var nilTrial *reins.Trial
 	if nilTrial.Close() != nil {
 		t.Fatal("Close of a nil trial")
+	}
+}
+
+// trialAskPatch is the patch of the trial in echo-trial-ask.jsonl.
+const trialAskPatch = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n"
+
+// trialAskScript is the conversation of echo-trial-ask.jsonl written with the script helpers
+// rather than journal-echo's steps: Ask the planner for a plan, a Trial with the patch, the
+// check in the fork, and the fork discarded once the check fails, by Trial.Discard (explicit)
+// or by the deferred Close.
+func trialAskScript(explicit bool) *reins.ScriptController {
+	return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		answer, err := ctx.Ask("planner", "plan", askFields)
+		if err != nil {
+			return reins.Outcome{}, err
+		}
+		trial, err := ctx.Trial(trialAskPatch)
+		if err != nil {
+			return reins.Outcome{}, err
+		}
+		defer trial.Close()
+		_, err = trial.Tool("check", nil)
+		var failure *reins.Error
+		if !errors.As(err, &failure) {
+			return ctx.Blocked("the check did not fail", nil)
+		}
+		if explicit {
+			if err := trial.Discard(); err != nil {
+				return reins.Outcome{}, err
+			}
+		}
+		return ctx.Success(map[string]any{"answer": answer, "trial": trial.Workspace, "check": failure.Code})
+	})
+}
+
+// TestTrialAndAskWriteTheJournalFixture: the conversation of echo-trial-ask.jsonl (section
+// 6.8.3, the cross-binding recording of the ask tool convention and of a trial that
+// discards), played through Ask and Trial instead of journal-echo, writes every recorded
+// decision. The state of each reply (the journal and the pending action) is the recorded one
+// as RFC 8785 bytes. The action of each reply but the last is the recorded one too; the last
+// is this script's own finish. The pending action of lines 1, 2, 3 and 5 is digest case 20,
+// 22, 23 and 24 of args-digests.json. The fork is discarded both ways: by Trial.Discard with
+// the requests as recorded, and by the deferred Close when every request carries run
+// information that lists workspace.discard (never journaled, so the replies are the same).
+func TestTrialAndAskWriteTheJournalFixture(t *testing.T) {
+	data := readFixture(t, filepath.Join(protocolDir(), "fixtures", "journal", "echo-trial-ask.jsonl"))
+	cases := helperDigestCases(t)
+	pendingCase := map[int]map[string]json.RawMessage{0: cases[0], 1: cases[2], 2: cases[3], 4: cases[4]}
+	for _, variant := range []struct {
+		name     string
+		explicit bool
+		info     *reins.RunInfo
+	}{
+		{"Trial.Discard", true, nil},
+		{"the deferred Close", false, readRunInfo(t, "workspace.fork", "workspace.apply_patch", "check", "workspace.discard")},
+	} {
+		script := trialAskScript(variant.explicit)
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		scanner.Buffer(make([]byte, 1<<20), 1<<22)
+		lines := 0
+		for ; scanner.Scan(); lines++ {
+			at := fmt.Sprintf("%s, line %d", variant.name, lines+1)
+			var line struct {
+				Request struct {
+					ID    string                `json:"id"`
+					Run   string                `json:"run"`
+					Input json.RawMessage       `json:"input"`
+					State json.RawMessage       `json:"state"`
+					Event reins.ControllerEvent `json:"event"`
+				} `json:"request"`
+				Reply struct {
+					State  json.RawMessage `json:"state"`
+					Action json.RawMessage `json:"action"`
+				} `json:"reply"`
+			}
+			if err := json.Unmarshal(scanner.Bytes(), &line); err != nil {
+				t.Fatalf("%s: %v", at, err)
+			}
+			request := line.Request
+			decision, err := script.DecideNow(reins.DecideCall{ID: request.ID, Run: request.Run, Input: request.Input,
+				State: request.State, Event: request.Event, RunInfo: variant.info})
+			if err != nil {
+				t.Fatalf("%s: %v", at, err)
+			}
+			state, action := mustMarshal(t, decision.State), mustMarshal(t, decision.Action)
+			equalJSON(t, at+": the state", state, line.Reply.State)
+			if decision.Action.Type == reins.ActionFinish {
+				equalJSON(t, at+": the finish", action,
+					[]byte(`{"type":"finish","output":{"answer":{"steps":["rename","test"]},"trial":"ws_2","check":"tool_failed"}}`))
+				continue
+			}
+			equalJSON(t, at+": the action", action, line.Reply.Action)
+			if c, ok := pendingCase[lines]; ok {
+				pendingIs(t, at, state, action, c)
+			}
+		}
+		if err := scanner.Err(); err != nil || lines != 6 {
+			t.Fatalf("%s: %d lines, %v", variant.name, lines, err)
+		}
 	}
 }

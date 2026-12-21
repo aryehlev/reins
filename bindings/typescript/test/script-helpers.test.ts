@@ -397,3 +397,116 @@ describe("trials", () => {
     assert.deepEqual(plain(decisions[2]!.action).output, { discarded: { discarded: "ws_fork" } });
   });
 });
+
+// --- the cross-binding recording of an ask and a trial (echo-trial-ask.jsonl) ----------------------
+
+/** The fields of the ask in echo-trial-ask.jsonl: their RFC 8785 form needs escapes, a non-ASCII text and number forms. */
+const ASK_FIELDS = { title: "Rename parse to read", files: ["src/lib.rs", "src/main.rs"], budget: 3, note: "na\u00efve \u2713 \u{1F600}", ratio: 0.5, cmp: "a<b & c>d" };
+const TRIAL_ASK_PATCH = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n";
+
+/**
+ * Cases 20 to 24 of args-digests.json (numbered from 1, section 6.8.3): the requests the ask and
+ * trial helpers write, which journal_fixtures.py pins for every binding. They are the ask of
+ * echo-trial-ask.jsonl, the ask without fields, the fork, the patch on the fork and the fork's
+ * discard.
+ */
+function helperDigestCases(): TreeObject[] {
+  const cases = parseTree(readFileSync(join(JOURNAL, "args-digests.json"), "utf8")).value as TreeObject[];
+  assert.ok(cases.length >= 24, `args-digests.json has ${cases.length} cases, not cases 20 to 24`);
+  const helper = cases.slice(19, 24);
+  assert.deepEqual(
+    helper.map((item) => `${String(item["type"])} ${String(item["name"])}`),
+    ["model planner", "model planner", "tool workspace.fork", "tool workspace.apply_patch", "tool workspace.discard"],
+  );
+  return helper;
+}
+
+/**
+ * The decision asks for the action of the digest case: the pending args is the case's digest, and
+ * the action's args and workspace are the case's.
+ */
+function assertPendingIs(at: string, decision: Decision, item: TreeObject): void {
+  assert.equal(plain(decision.state).pending.args, item["digest"], `${at}: the pending digest`);
+  const action = plain(decision.action);
+  assert.equal(canonical(action.args), canonical(item["args"]), `${at}: the args`);
+  assert.equal(action.workspace, item["workspace"], `${at}: the workspace`);
+}
+
+/**
+ * The conversation of echo-trial-ask.jsonl written with the script helpers rather than
+ * journal-echo's steps: ctx.ask the planner for a plan, a trial with the patch, the check in the
+ * fork, and the fork discarded once the check fails, by trial.discard (explicit) or by the
+ * trial's end (written for runtimes without `await using`, as trialScript is).
+ */
+function trialAskScript(explicit: boolean): ScriptController {
+  return script(async (ctx) => {
+    const answer = await ctx.ask("planner", "plan", ASK_FIELDS);
+    let check: string | null = null;
+    const trial = await ctx.workspace.trial(TRIAL_ASK_PATCH);
+    try {
+      await trial.tool("check");
+    } catch (error) {
+      if (!(error instanceof ReinsError)) throw error;
+      check = error.code;
+      if (explicit) await trial.discard();
+    } finally {
+      await trial[Symbol.asyncDispose]();
+    }
+    return ctx.success({ answer, trial: trial.workspace, check });
+  });
+}
+
+describe("the ask and trial helpers against echo-trial-ask.jsonl", { skip }, () => {
+  // The conversation of echo-trial-ask.jsonl (section 6.8.3, the cross-binding recording of the
+  // ask tool convention and of a trial that discards), played through ctx.ask and
+  // ctx.workspace.trial instead of journal-echo, writes every recorded decision. The state of each
+  // reply (the journal and the pending action) is the recorded one as RFC 8785 bytes. The action
+  // of each reply but the last is the recorded one too; the last is this script's own finish. The
+  // pending action of lines 1, 2, 3 and 5 is digest case 20, 22, 23 and 24 of args-digests.json.
+  // The fork is discarded both ways: by trial.discard with the requests as recorded, and by the
+  // trial's end when every request carries run information that lists workspace.discard (never
+  // journaled, so the replies are the same).
+  for (const [label, explicit] of [
+    ["trial.discard", true],
+    ["the trial's end", false],
+  ] as const) {
+    test(`write the recorded decisions (${label})`, async () => {
+      const cases = helperDigestCases();
+      const pendingCase = new Map<number, TreeObject>([
+        [0, cases[0]!],
+        [1, cases[2]!],
+        [2, cases[3]!],
+        [4, cases[4]!],
+      ]);
+      const controller = trialAskScript(explicit);
+      const lines = readFileSync(join(JOURNAL, "echo-trial-ask.jsonl"), "utf8").split("\n").filter((line) => line !== "");
+      assert.equal(lines.length, 6);
+      for (const [index, line] of lines.entries()) {
+        const at = `line ${index + 1}`;
+        const exchange = parseTree(line).value as TreeObject;
+        let request = exchange["request"] as TreeObject;
+        if (!explicit) request = Object.assign(Object.create(null) as TreeObject, request, { run_info: parseTree(stringify(RUN_INFO)).value });
+        const reply = exchange["reply"] as TreeObject;
+        const decision = await controller.decide(decideCall(request));
+        assert.equal(canonical(decision.state), canonical(reply["state"]), `${at}: the state`);
+        if (decision.action.type === "finish") {
+          assert.equal(index, lines.length - 1, `${at}: finished early`);
+          assert.equal(
+            canonical(decision.action),
+            canonical({ type: "finish", output: { answer: { steps: ["rename", "test"] }, trial: "ws_2", check: "tool_failed" } }),
+          );
+          continue;
+        }
+        assert.equal(canonical(decision.action), canonical(reply["action"]), `${at}: the action`);
+        const item = pendingCase.get(index);
+        if (item !== undefined) assertPendingIs(at, decision, item);
+      }
+    });
+  }
+
+  test("an ask without fields is digest case 21", async () => {
+    // The request Go's Ask with nil fields and Python's ctx.model(role).<method>() write.
+    const decision = await decide(script(async (ctx) => ctx.success(await ctx.ask("planner", "verdict"))), {}, { type: "start" });
+    assertPendingIs("verdict", decision, helperDigestCases()[1]!);
+  });
+});

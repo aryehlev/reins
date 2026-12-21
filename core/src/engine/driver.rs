@@ -858,6 +858,9 @@ impl Inner {
                 max_tokens: context.max_tokens,
                 max_bytes: context.max_bytes,
                 options: context.options.clone(),
+                // What the engine waits for the builder below: the model call's deadline,
+                // shortened by the run's elapsed budget (section 7.9).
+                deadline_ms: Some(deadline.ms),
             };
             let name = builder_name.clone();
             let assembling = isolated(

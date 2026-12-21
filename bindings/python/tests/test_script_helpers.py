@@ -350,3 +350,102 @@ def test_a_suspended_trial_discards_nothing() -> None:
     # Suspended at check.run inside the block: the block's end runs as the coroutine closes, and asks for nothing.
     assert outcome_of(decisions[-1]) == {"type": "tool", "name": "check.run", "args": {}, "workspace": "ws_fork"}
     assert decisions[-1].state["pending"]["name"] == "check.run"
+
+
+# --- the cross-binding recording of an ask and a trial (echo-trial-ask.jsonl) ---------------------------------
+
+#: The fields of the ask in echo-trial-ask.jsonl: their RFC 8785 form needs escapes, a non-ASCII text and number forms.
+ASK_FIELDS = {"title": "Rename parse to read", "files": ["src/lib.rs", "src/main.rs"], "budget": 3, "note": "na\u00efve \u2713 \U0001F600", "ratio": 0.5, "cmp": "a<b & c>d"}
+TRIAL_ASK_PATCH = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn parse() {}\n+pub fn read() {}\n"
+
+
+def helper_digest_cases() -> list[dict[str, Any]]:
+    """Cases 20 to 24 of args-digests.json (numbered from 1, section 6.8.3): the requests the ask and trial helpers
+    write, which journal_fixtures.py pins for every binding. They are the ask of echo-trial-ask.jsonl, the ask without
+    fields, the fork, the patch on the fork and the fork's discard."""
+    cases = json.loads((JOURNAL / "args-digests.json").read_text(encoding="utf-8"))
+    assert len(cases) >= 24, f"args-digests.json has {len(cases)} cases, not cases 20 to 24"
+    helper = cases[19:24]
+    assert [f"{case['type']} {case['name']}" for case in helper] == [
+        "model planner",
+        "model planner",
+        "tool workspace.fork",
+        "tool workspace.apply_patch",
+        "tool workspace.discard",
+    ]
+    return helper
+
+
+def assert_pending_is(at: str, decision: Decision, case: dict[str, Any]) -> None:
+    """The decision asks for the action of the digest case: the pending args is the case's digest, and the action's
+    args and workspace are the case's."""
+    assert decision.state["pending"]["args"] == case["digest"], f"{at}: the pending digest"
+    action = decision.action.to_json()
+    assert _json.canonical(action["args"]) == _json.canonical(case["args"]), f"{at}: the args"
+    assert action.get("workspace") == case.get("workspace"), f"{at}: the workspace"
+
+
+def trial_ask_script(explicit: bool) -> reins.Script:
+    """The conversation of echo-trial-ask.jsonl written with the script helpers rather than journal-echo's steps: ask
+    the planner for a plan (``ctx.model(role).<method>(**fields)``), a trial with the patch, the check in the fork, and
+    the fork discarded once the check fails, by :meth:`Trial.discard` (explicit) or by the end of the block."""
+
+    async def script(ctx: reins.ScriptContext) -> reins.Outcome:
+        answer = await ctx.model("planner").plan(**ASK_FIELDS)
+        check: Any = None
+        async with ctx.workspace.trial(TRIAL_ASK_PATCH) as trial:
+            try:
+                await trial.tool("check")
+            except reins.Error as error:
+                check = error.code
+                if explicit:
+                    await trial.discard()
+        return ctx.success({"answer": answer, "trial": trial.workspace, "check": check})
+
+    return reins.Script(script)
+
+
+@pytest.mark.parametrize("explicit", [True, False], ids=["trial.discard", "the end of the block"])
+def test_the_ask_and_trial_helpers_write_the_journal_fixture(explicit: bool) -> None:
+    """The conversation of echo-trial-ask.jsonl (section 6.8.3, the cross-binding recording of the ask tool convention
+    and of a trial that discards), played through the ask and trial helpers instead of journal-echo, writes every
+    recorded decision. The state of each reply (the journal and the pending action) is the recorded one as RFC 8785
+    bytes. The action of each reply but the last is the recorded one too; the last is this script's own finish. The
+    pending action of lines 1, 2, 3 and 5 is digest case 20, 22, 23 and 24 of args-digests.json. The fork is discarded
+    both ways: by trial.discard with the requests as recorded, and by the end of the block when every request carries
+    run information that lists workspace.discard (never journaled, so the replies are the same)."""
+    cases = helper_digest_cases()
+    pending_case = {0: cases[0], 1: cases[2], 2: cases[3], 4: cases[4]}
+    controller = trial_ask_script(explicit)
+    lines = (JOURNAL / "echo-trial-ask.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 6
+    for index, line in enumerate(lines):
+        at = f"line {index + 1}"
+        exchange = _json.parse_line(line.encode("utf-8"))
+        request = dict(exchange["request"])
+        if not explicit:
+            request["run_info"] = RUN_INFO
+        decision = controller.decide_now(DecideCall.from_json(request))
+        reply = exchange["reply"]
+        assert _json.canonical(decision.state) == _json.canonical(reply["state"]), f"{at}: the state"
+        action = decision.action.to_json()
+        if action["type"] == "finish":
+            assert index == len(lines) - 1, f"{at}: finished early"
+            assert _json.canonical(action) == _json.canonical(
+                {"type": "finish", "output": {"answer": {"steps": ["rename", "test"]}, "trial": "ws_2", "check": "tool_failed"}}
+            )
+            continue
+        assert _json.canonical(action) == _json.canonical(reply["action"]), f"{at}: the action"
+        if index in pending_case:
+            assert_pending_is(at, decision, pending_case[index])
+
+
+def test_an_ask_without_fields_is_digest_case_21() -> None:
+    """``ctx.model(role).<method>()`` without fields asks with ``{}``: digest case 21 of args-digests.json, the request
+    Go's Ask with nil fields and TypeScript's ctx.ask without fields write."""
+    case = helper_digest_cases()[1]
+
+    async def script(ctx: reins.ScriptContext) -> reins.Outcome:
+        return ctx.success(await ctx.model("planner").verdict())
+
+    assert_pending_is("verdict", decide(reins.Script(script), {}, {"type": "start"}), case)

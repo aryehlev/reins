@@ -798,8 +798,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 ### Changed
 
 - Rust crates, 1.4 phase 4: `reins_core::DecideCall` is `#[non_exhaustive]`; code outside `reins-core` builds one
-  with `DecideCall::new`. `ToolCall`, `ChatRequest`, `ChatOutput`, `DecideRequest` and `WorkerProvides` have new
-  members, and the content of a tool result is text or a list of `ToolResultPart` (`ToolResultContent`). `reins_mcp::McpOptions::artifacts` and
+  with `DecideCall::new`. `ToolCall`, `ChatRequest`, `ChatOutput`, `DecideRequest`, `WorkerProvides` and
+  `reins_core::context::ContextRequest` (`deadline_ms`) have new members, and the content of a tool result is text
+  or a list of `ToolResultPart` (`ToolResultContent`). `reins_mcp::McpOptions::artifacts` and
   `with_artifacts` are deprecated: a large result goes through the call's artifacts handle. The runtime offers
   `run_info` to every peer and lists the host capabilities `provide` and `artifacts` and the worker capabilities
   `provide` and `artifacts` in its `hello`; a peer that does not list them sees no difference.
@@ -904,6 +905,15 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `Close` after the script had discarded it (`TestTrialDiscardedByTheScriptIsNotDiscardedAgain`). The Go HTTP client
   did not route runs to controllers added with `Update`. The Rust `ScriptController` dropped `run_info`. Five
   `put_artifact` answer fixtures stated wrong byte counts.
+- 1.4 phase 4, left open by its close: a context builder served by the host or a worker (section 7.9) was sent the
+  role's `model_ms` as `deadline_ms` even when the run's `budget.max_elapsed_ms` left less, so it could keep working
+  after the engine had stopped waiting. `reins_core::context::ContextRequest` now carries `deadline_ms`, what
+  remains of the model call's deadline, which the engine fills, and `reins-runtime` sends the smaller of it and
+  `model_ms` (`core/tests/context.rs::the_builder_is_given_what_remains_of_the_model_calls_deadline`,
+  `runtime/tests/served.rs::a_host_context_builder_is_given_no_more_than_the_run_has_left`).
+  `cargo test -p reins-coding --no-default-features` did not build: `tests/adversarial_context.rs` used the
+  feature `tools` in one test, which is now gated on it, and `tests/recorded.rs` is declared with
+  `required-features = ["tools"]` like the crate's other agent tests.
 
 - Go, Python, TypeScript: a remote worker counted a lease's time from when it had read and checked the lease
   answer, not from the answer itself, so a large request (1 MB under `go test -race`) could make every renewal

@@ -645,9 +645,10 @@ pub(crate) struct RemoteContextBuilder {
     /// `config.grants` of the run: with the workspace's own, whether the builder gets a
     /// read-only handle of the default workspace.
     grants: Vec<EffectClass>,
-    /// The `deadline_ms` of the invocation: what the engine waits for a model call of the run.
-    /// The engine stops waiting at the model call's deadline, which the assembly counts
-    /// against, and the request is then closed.
+    /// The run's `model_ms`: the `deadline_ms` of an invocation whose request carries no
+    /// deadline. The engine's request carries what remains of the model call's deadline (less
+    /// when the run's elapsed budget leaves less), and the smaller of the two is sent
+    /// (section 7.9). The engine stops waiting then, and the request is closed.
     deadline_ms: u64,
     /// Ask again when the first attempt is lost (a worker restarted, a lease expired): a
     /// builder only reads.
@@ -672,6 +673,14 @@ impl RemoteContextBuilder {
             resend: if restartable { Resend::Yes } else { Resend::No },
             provided: None,
         }
+    }
+
+    /// The `deadline_ms` of an invocation: the smaller of the run's `model_ms` and what the
+    /// engine says remains of the model call's deadline, at least 1.
+    fn deadline_of(model_ms: u64, remaining_ms: Option<u64>) -> u64 {
+        remaining_ms
+            .map_or(model_ms, |remaining| remaining.min(model_ms))
+            .max(1)
     }
 
     /// Invoke only while `presence` holds: a builder the host withdrew fails the attempt with
@@ -732,7 +741,7 @@ impl ContextBuilder for RemoteContextBuilder {
             capability,
             request.run.clone(),
             args,
-            self.deadline_ms.max(1),
+            Self::deadline_of(self.deadline_ms, request.deadline_ms),
         );
         invoke.effect = Some(request.effect.clone());
         invoke.options = request.options.clone();

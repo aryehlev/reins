@@ -508,3 +508,68 @@ async fn assembled_chat_request_must_stay_canonical() {
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
     assert_eq!(provider.calls().len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// The deadline a builder is given
+
+/// A builder that records the deadline of every request and returns the args unchanged.
+#[derive(Default)]
+struct Timed(Mutex<Vec<Option<u64>>>);
+
+#[async_trait]
+impl ContextBuilder for Timed {
+    async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+        self.0.lock().unwrap().push(request.deadline_ms);
+        Ok(AssembledContext {
+            args: request.args,
+            items: Vec::new(),
+            tokens: None,
+        })
+    }
+}
+
+/// The request carries what remains of the model call's deadline when the builder is asked
+/// (section 7.9): the role's `model_ms`, or what the run's `budget.max_elapsed_ms` leaves when
+/// that is less. Here the first decision takes 1.5 s, so a 5 s budget leaves 3.5 s; a served
+/// builder is sent no more than that.
+#[tokio::test]
+async fn the_builder_is_given_what_remains_of_the_model_calls_deadline() {
+    let harness = Harness::new();
+    let timed = Arc::new(Timed::default());
+    let clock = harness.clock.clone();
+    let slow = move |call: DecideCall| {
+        if matches!(call.event, ControllerEvent::Start) {
+            clock.advance(1_500);
+        }
+        asking(call)
+    };
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(slow)))
+        .model_provider(
+            "p",
+            provider(&[
+                ("coder", json!({"text": "ok"})),
+                ("coder", json!({"text": "ok"})),
+            ]),
+        )
+        .context_builder("timed", timed.clone())
+        .build()
+        .unwrap();
+
+    // No elapsed budget: the whole of the role's model_ms.
+    let config = json!({"context": {"builder": "timed"}, "deadlines": {"model_ms": 90_000}});
+    let (_, result) = run(&engine, "plain", json!({"args": chat("?")}), config).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+
+    // An elapsed budget of 5 s, 1.5 s of it spent deciding: 3.5 s remain.
+    let config = json!({
+        "context": {"builder": "timed"},
+        "deadlines": {"model_ms": 90_000},
+        "budget": {"max_elapsed_ms": 5_000},
+    });
+    let (_, result) = run(&engine, "budgeted", json!({"args": chat("?")}), config).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+
+    assert_eq!(*timed.0.lock().unwrap(), vec![Some(90_000), Some(3_500)]);
+}
