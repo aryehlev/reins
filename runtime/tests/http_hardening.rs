@@ -54,7 +54,9 @@ async fn a_client_that_stops_reading_does_not_keep_its_connection() {
         json!({}),
     )
     .await;
-    // The connection of the readiness check is let go first.
+    // The connection of the readiness check is let go first. The system completes it before the
+    // server accepts anything, which can take a while; the server has it once it answers a later one.
+    assert_eq!(server.get("/v1/runs/r1/result").await.status, 404);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut stalled = Vec::new();
     for _ in 0..2 {
