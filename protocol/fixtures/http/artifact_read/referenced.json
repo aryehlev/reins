@@ -1,0 +1,31 @@
+{
+  "operation": "artifact_read",
+  "description": "A worker reads the artifact that the arguments of its leased invoke name (sections 7.10 and 11.6; revision 1.4).",
+  "request": {
+    "method": "GET",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts/art_12?offset=0&limit=65536",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "artifact": {
+        "ref": "art_12",
+        "kind": "json",
+        "bytes": 72,
+        "media_type": "application/json"
+      },
+      "offset": 0,
+      "next": 72,
+      "eof": true,
+      "encoding": "utf8",
+      "content": "{\"suite\":\"parser\",\"cases\":412,\"failed\":[\"empty-input\",\"unicode-escape\"]}"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "p1",
+  "error": {
+    "code": "unsupported_capability",
+    "message": "provide was not negotiated in hello",
+    "data": {
+      "capability": "provide"
+    }
+  }
+}

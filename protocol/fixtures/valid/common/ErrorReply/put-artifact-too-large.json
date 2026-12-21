@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "w3",
+  "error": {
+    "code": "validation_failed",
+    "message": "the artifact has 5242880 bytes, more than 4194304",
+    "data": {
+      "stage": "input",
+      "reason": "too_large",
+      "limit": 4194304,
+      "bound": "artifacts.put_bytes",
+      "size": 5242880
+    }
+  }
+}

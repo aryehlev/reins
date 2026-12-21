@@ -210,6 +210,8 @@ definitions! {
     DIFF_REF = Common / "DiffRef",
     /// Declaration of a tool.
     TOOL_SPEC = Common / "ToolSpec",
+    /// An artifact a host or a worker creates during a call (section 7.10). Revision 1.4.
+    ARTIFACT_PUT = Common / "ArtifactPut",
     /// Workspace a host attaches to a task.
     WORKSPACE_SPEC = Common / "WorkspaceSpec",
     /// Scoped handle to a workspace.
@@ -235,6 +237,8 @@ definitions! {
     JOURNAL_PENDING = Controller / "JournalPending",
     /// A child run to create with a `spawn` action (section 6.4). Revision 1.4.
     CHILD_SPEC = Controller / "ChildSpec",
+    /// The member `run_info` of a decide request (section 6.1). Revision 1.4.
+    RUN_INFO = Controller / "RunInfo",
 
     /// Handshake sent to a worker.
     WORKER_HELLO_REQUEST = Adapter / "WorkerHelloRequest",
@@ -254,6 +258,20 @@ definitions! {
     POLICY_QUERY = Adapter / "PolicyQuery",
     /// `value` of a reply from a policy.
     POLICY_DECISION = Adapter / "PolicyDecision",
+    /// `args` of an `invoke` that targets a context builder (section 7.9). Revision 1.4.
+    CONTEXT_ARGS = Adapter / "ContextArgs",
+    /// `value` of a reply from a context builder (section 7.9). Revision 1.4.
+    CONTEXT_VALUE = Adapter / "ContextValue",
+    /// `args` of an `invoke` that targets an observer (section 7.9). Revision 1.4.
+    OBSERVER_ARGS = Adapter / "ObserverArgs",
+    /// A worker's `artifact` request (section 7.10). Revision 1.4.
+    WORKER_ARTIFACT_REQUEST = Adapter / "WorkerArtifactRequest",
+    /// Successful reply to a worker's `artifact`. Revision 1.4.
+    WORKER_ARTIFACT_REPLY = Adapter / "WorkerArtifactReply",
+    /// A worker's `put_artifact` request (section 7.10). Revision 1.4.
+    WORKER_PUT_ARTIFACT_REQUEST = Adapter / "WorkerPutArtifactRequest",
+    /// Successful reply to a worker's `put_artifact`. Revision 1.4.
+    WORKER_PUT_ARTIFACT_REPLY = Adapter / "WorkerPutArtifactReply",
 
     /// `hello` from a host.
     HOST_HELLO_REQUEST = Host / "HostHelloRequest",
@@ -299,6 +317,14 @@ definitions! {
     ARTIFACT_REQUEST = Host / "ArtifactRequest",
     /// Successful reply to `artifact`.
     ARTIFACT_REPLY = Host / "ArtifactReply",
+    /// `provide` (section 8.15). Revision 1.4.
+    PROVIDE_REQUEST = Host / "ProvideRequest",
+    /// Successful reply to `provide`. Revision 1.4.
+    PROVIDE_REPLY = Host / "ProvideReply",
+    /// `put_artifact` (section 8.16). Revision 1.4.
+    PUT_ARTIFACT_REQUEST = Host / "PutArtifactRequest",
+    /// Successful reply to `put_artifact`. Revision 1.4.
+    PUT_ARTIFACT_REPLY = Host / "PutArtifactReply",
     /// The notification that delivers one event of a subscription.
     EVENT_NOTIFICATION = Host / "EventNotification",
     /// The notification that ends a subscription.
@@ -339,6 +365,8 @@ definitions! {
     CHAT_OUTPUT = Model / "ChatOutput",
     /// Canonical `delta` of a model stream item.
     CHAT_DELTA = Model / "ChatDelta",
+    /// The member `structured` of a chat request (section 7.7). Revision 1.4.
+    STRUCTURED_REQUEST = Model / "StructuredRequest",
 }
 
 impl Definition {
@@ -372,6 +400,8 @@ impl Definition {
             "resume" => Definition::RESUME_REQUEST,
             "result" => Definition::RESULT_REQUEST,
             "artifact" => Definition::ARTIFACT_REQUEST,
+            "provide" => Definition::PROVIDE_REQUEST,
+            "put_artifact" => Definition::PUT_ARTIFACT_REQUEST,
             _ => return None,
         })
     }
@@ -390,6 +420,8 @@ impl Definition {
             "resume" => Definition::RESUME_REPLY,
             "result" => Definition::RESULT_REPLY,
             "artifact" => Definition::ARTIFACT_REPLY,
+            "provide" => Definition::PROVIDE_REPLY,
+            "put_artifact" => Definition::PUT_ARTIFACT_REPLY,
             _ => return None,
         })
     }

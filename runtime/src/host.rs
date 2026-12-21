@@ -469,6 +469,20 @@ impl Connection {
             HostRequest::Resume(request) => HostOp::Resume(request.params),
             HostRequest::Result(request) => HostOp::Result(request.params),
             HostRequest::Artifact(request) => HostOp::Artifact(request.params),
+            // Revision 1.4. This runtime does not offer the host capabilities `provide` and
+            // `artifacts` yet, so neither is negotiated (section 3.2).
+            HostRequest::Provide(_) => {
+                return Err(ErrorObject::unsupported_capability(
+                    "provide",
+                    "the operation `provide`",
+                ))
+            }
+            HostRequest::PutArtifact(_) => {
+                return Err(ErrorObject::unsupported_capability(
+                    "artifacts",
+                    "the operation `put_artifact`",
+                ))
+            }
             HostRequest::Hello(_) | HostRequest::Subscribe(_) => {
                 unreachable!("hello and subscribe are handled before")
             }

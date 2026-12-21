@@ -1,0 +1,57 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-context-builder",
+  "category": "workers",
+  "title": "A context builder served by a worker of each worker SDK assembles a model call's input",
+  "description": "The extensions test worker of each worker SDK (conformance/README.md, \"The extensions test worker\") provides the context builder ext.context (worker capability provide, revision 1.4): it prepends the message \"Context from <sdk>.\" to the model action's args and reports one item {source: worker, ref: <sdk>}. For a worker of each SDK, the run's config.context names the builder; the host's model coder answers with the text of the first message it received, and context.assembled names the builder. Played over pipes and over HTTP; in both the worker is a process the runtime starts.",
+  "spec": ["7.9", "7.2", "9", "10.13"],
+  "capabilities": ["provide", "model", "finish"],
+  "worker_packages": ["python", "typescript", "go"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "ask": {
+        "decisions": [
+          {
+            "action": {
+              "type": "model",
+              "name": "coder",
+              "args": {"messages": [{"role": "user", "content": "Summarize."}], "max_tokens": 64}
+            }
+          },
+          {
+            "expect": {"event": {"type": "model", "name": "coder", "value": {"text": {"$type": "string"}}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value/text"}}
+          }
+        ]
+      }
+    },
+    "models": {
+      "coder": {
+        "replies": [
+          {
+            "value": {
+              "text": {"$from": "/args/messages/0/content"},
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "start", "run": "context-python", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}, "models": {"coder": {"provider": "coder"}}, "context": {"builder": "ext.context"}, "workers": {"ext": {"command": ["{python}", "{repo}/bindings/python/tests/workers/extensions_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}}}},
+    {"op": "await", "run": "context-python", "status": "completed", "timeout_ms": 60000, "expect": {"output": "Context from python."}},
+    {"op": "await", "run": "context-python", "event": {"type": "context.assembled", "name": "coder", "builder": "ext.context", "items": [{"source": "worker", "ref": "python", "selected": true}]}},
+    {"op": "start", "run": "context-typescript", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}, "models": {"coder": {"provider": "coder"}}, "context": {"builder": "ext.context"}, "workers": {"ext": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/extensions-worker.ts"]}}}},
+    {"op": "await", "run": "context-typescript", "status": "completed", "timeout_ms": 60000, "expect": {"output": "Context from typescript."}},
+    {"op": "await", "run": "context-typescript", "event": {"type": "context.assembled", "name": "coder", "builder": "ext.context", "items": [{"source": "worker", "ref": "typescript", "selected": true}]}},
+    {"op": "start", "run": "context-go", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}, "models": {"coder": {"provider": "coder"}}, "context": {"builder": "ext.context"}, "workers": {"ext": {"command": ["{gobin}/extensions"]}}}},
+    {"op": "await", "run": "context-go", "status": "completed", "timeout_ms": 60000, "expect": {"output": "Context from go."}},
+    {"op": "await", "run": "context-go", "event": {"type": "context.assembled", "name": "coder", "builder": "ext.context", "items": [{"source": "worker", "ref": "go", "selected": true}]}},
+    {"op": "calls", "kind": "model", "name": "coder", "expect": {"invoked": 3, "requests": [{"args": {"messages": [{"content": "Context from python."}, {"content": "Summarize."}]}}, {"args": {"messages": [{"content": "Context from typescript."}, {"content": "Summarize."}]}}, {"args": {"messages": [{"content": "Context from go."}, {"content": "Summarize."}]}}]}}
+  ]
+}

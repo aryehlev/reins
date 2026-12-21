@@ -14,7 +14,7 @@ works around it and the gap is recorded in [`docs/missing-primitives.md`](../doc
 | `Review`, `ReviewLoop` | The reviewer: inspect changes through read-only tools and submit structured findings whose locations are checked against the workspace. Built-in name `coding.review`. |
 | `require`, `Verify`, `Check` | Verification presets: the checks the loop runs after each attempt, which are also the engine's `verify.require`. |
 | `RepoContext` | A context builder: a map of the repository and its rules files, appended to the system prompt as data. |
-| `register`, `register::builtin` | `register` adds the factories `coding.repair` and `coding.review` to an `EngineBuilder`; `builtin` builds either controller for one run, from the tools an `Extensions` resolver gives that run. |
+| `register_run_aware`, `register`, `register::builtin` | `register_run_aware` (revision 1.4, the one to use) adds run-aware factories of `coding.repair` and `coding.review` to an `EngineBuilder`: each run's loop is built from its options, the tools the engine resolved for it and its gate. `register` adds factories over the options and the engine's static tools; `builtin` builds either controller for one run, from the tools an `Extensions` resolver gives that run. |
 | `CodingAgent`, `ReviewAgent` | (feature `tools`) An `Agent` from parts: a model provider, directory workspaces, the toolbox, the loop or the reviewer, the preset and the policy. |
 | `chat` | History helpers: assistant messages with `raw` passed through, tool results, truncation, tool specifications as `ChatTool`s. |
 | `options` | `RepairOptions`, `ReviewOptions` and the embedded JSON Schemas of [`schema/`](schema). |
@@ -65,9 +65,20 @@ produces stays a gate-only requirement). Outside an agent, pass the specificatio
 **As built-in controllers** of an engine, selected per run by configuration:
 
 ```rust
-let builder = reins_coding::register(Engine::builder(), &specs);  // coding.repair, coding.review
+let builder = reins_coding::register::register_run_aware(Engine::builder());  // coding.repair, coding.review
 // config.controller = {"kind": "builtin", "name": "coding.repair", "options": {"max_repairs": 1}}
 ```
+
+With `register_run_aware` (revision 1.4) the engine calls the factory after it resolved the run's
+tools, whatever serves them (its own registrations, an `Extensions` resolver, a host's or a
+worker's tools), with the run's options, the specifications of exactly the run's tools and the
+run's `verify.require` (`ControllerSetup`): the loop knows every tool the run has, and each gate
+name whose evidence one of them produces becomes a check (`Repair::gate`). Nothing else is needed
+for per-run tools. `register::repair_run_factory(defaults)` and `register::review_run_factory()` are
+the factories themselves (`defaults` are the options of a run that has none).
+
+The older `register(Engine::builder(), &specs)` builds every run's controller from the
+specifications given at registration:
 
 The factories build the controller from `config.controller.options` (validated against
 [`schema/repair-options.schema.json`](schema/repair-options.schema.json) and
@@ -77,10 +88,8 @@ whenever it is recovered; bad options refuse `start` with `validation_failed` (`
 (`/config/controller/options/max_repairs`) and whose `data.cause` is the factory's own error. The message
 names the option too ("option /max_repairs: ..."), so that it reads on its own.
 
-A factory receives only the options: `register` builds every run's controller from the
-specifications given at registration, and the engine calls factories before it resolves the run's
-tools. When a run's tools come from an `Extensions` resolver (per-run tools), resolve the
-controller there too: `Extensions::controller` receives the run, its task and its configuration,
+A factory of `register` receives only the options. When a run's tools come from an `Extensions`
+resolver (per-run tools) and `register_run_aware` is not used, resolve the controller there too: `Extensions::controller` receives the run, its task and its configuration,
 and `register::builtin(name, options, &specs)` builds the loop or the reviewer from exactly the
 specifications of the tools that resolver gives the run (the doc-test of `register::builtin`
 shows one). Through `register` alone, a check whose tool exists only for some runs maps to the tool
@@ -112,7 +121,8 @@ repairs on it.
 `Task::controller_input()`: `{"task": goal, ...task.input}`. Besides `task` the loop reads
 `context` (a string, shown in the first message), `paths` (files read with `workspace.read` before
 the first model call, at most 20) and `checks` (more checks for this task, same form as the
-option; this is how `CodingAgent` passes per-task checks). Anything else is ignored; a malformed
+option; `CodingAgent` passed per-task checks this way before revision 1.4, and runs started so
+still work). Anything else is ignored; a malformed
 member fails the run with `validation_failed` (`data.stage` `input`).
 
 ### Checks
@@ -363,11 +373,12 @@ go there too), `policy`, `grants`, `workspace_kind`, `max_steps`, `context` (e.g
 `apply_to`, which writes only when every touched file still has the content the diff was made from.
 
 **Per-task verification.** `Verify::detected_tests()` selects the `*.test` profiles `reins-tools`
-detects in each task's repository. The `Agent` registers its controller once and offers no per-run
-controller options, so `CodingAgent::start` clones `Agent::run_config()`, adds the detected names to
-`verify.require`, passes them to the loop in the input member `checks` (after the task's own; a
-`checks` member that is not an array is left for the loop to refuse), starts the run on
-`agent.engine()` and wraps it with `Agent::run`. A detecting preset given to the loop
+detects in each task's repository. `CodingAgent::start` adds the detected names to the run's own
+controller options (`checks`, after the agent's) and to its gate, and starts the run with
+`Agent::start_with(task, StartOptions::new().with_controller_options(..).with_require(..))`
+(revision 1.4): the agent's controller is a run-aware factory (`Repair::configure` sets
+`AgentConfig::controller_factory` and `controller_options`), so each run's loop is built from its own
+options. The task's input is passed unchanged. A detecting preset given to the loop
 (`.repair(Repair::new().verify(Verify::detected_tests()))`) moves to the agent, since only the
 agent knows each task's repository; the loop's checks add to the agent's preset in either order.
 
@@ -386,12 +397,12 @@ All offline and deterministic; the engine-level tests need `python3` (they fail 
 | File | What it covers |
 |---|---|
 | `tests/loop.rs` | Every branch of the loop through direct `decide` calls: baseline, repair, blocked after the last repair, no checks, `max_turns`, `max_tokens` continuation, refusal, model errors, unknown and invalid tool names, each kind of tool error, denials, truncation, `raw` round trip, the history cap and the recap, the verification gate, input errors, state bound, replay of recorded decide calls (direct and from an engine), restart with a new controller and with a new engine, `configure` turning the agent's `verify` into checks. |
-| `tests/exit.rs` | A Python repository with a failing test: search, read, a wrong patch, the real failing output in the repair message, the right patch; a verified diff, passing evidence at the candidate revision, the checkout unchanged until the host applies the diff. A host that denies every patch (the patch tool never runs, the run's workspace keeps the bug); an approval answered by a second agent after the first shut down with `Agent::shutdown` while the run's handle was held (the stopped agent refuses the answer), without moving the clock (the patch runs once); detected tests per repository, also when the preset is given to the loop. |
+| `tests/exit.rs` | A Python repository with a failing test: search, read, a wrong patch, the real failing output in the repair message, the right patch; a verified diff, passing evidence at the candidate revision, the checkout unchanged until the host applies the diff. A host that denies every patch (the patch tool never runs, the run's workspace keeps the bug); an approval answered by a second agent after the first shut down with `Agent::shutdown` while the run's handle was held (the stopped agent refuses the answer), without moving the clock (the patch runs once); detected tests per repository (in each run's controller options, not its input), also when the preset is given to the loop; a run started the old way, with the checks in its input, still works. |
 | `tests/replace.rs` | The same scenario with the scripted provider, `AnthropicProvider` and `OpenAiProvider` against a local mock server, a `ReplayProvider` of the first run, and a custom `workspace.search`: the same diff revision and evidence each time; the signed thinking block comes back unchanged. |
 | `tests/review.rs` | The reviewer through `ReviewAgent` (a wrong line corrected, a proposed patch refused locally, only `fs.read` tools run, files unchanged; `allow_effects` stopped by the grants; a review `from` the base revision of another run over the same repository shows that run's change, one `from` a revision no run has fails with `not_found`) and every other branch through direct calls. |
 | `tests/context.rs` | `RepoContext`: the section, items, bounds, `max_bytes`, run options, other requests, and through `CodingAgent`; the system prompt stays the same while the model edits files (base revision); the map opens no file. |
 | `tests/schema.rs` | The schemas compile and match the files; bad options name the member; outputs follow their schemas; the registered factories build from options and refuse bad ones. |
-| `tests/adversarial.rs` | A hostile or broken model through direct `decide` calls, every request checked against what a provider accepts (`tests/support/driver.rs`): unknown, pseudo and misspelled tool names, arguments that are not objects, duplicate and empty call identifiers, empty replies, enormous text and tool outputs (state bounded, cuts marked), Unicode, a model that never stops calling tools or only hits `max_tokens`, refusals, model errors, replay. Through an engine over directory workspaces: a host that allows everything, one that defers then denies, a policy that denies every write, expired and invalidated approvals, `stale_revision`, the step budget, failing fallbacks, Unicode and binary files, a malformed `checks` input. Also: a call without an identifier drops `raw`; a large opening and a recap under a small history cap; a check that cannot run stops the loop; repository text cannot close the messages' tags; a check whose tool comes from an `Extensions` resolver, through `register` (stops loudly) and through `register::builtin` (runs the right check). |
+| `tests/adversarial.rs` | A hostile or broken model through direct `decide` calls, every request checked against what a provider accepts (`tests/support/driver.rs`): unknown, pseudo and misspelled tool names, arguments that are not objects, duplicate and empty call identifiers, empty replies, enormous text and tool outputs (state bounded, cuts marked), Unicode, a model that never stops calling tools or only hits `max_tokens`, refusals, model errors, replay. Through an engine over directory workspaces: a host that allows everything, one that defers then denies, a policy that denies every write, expired and invalidated approvals, `stale_revision`, the step budget, failing fallbacks, Unicode and binary files, a malformed `checks` input. Also: a call without an identifier drops `raw`; a large opening and a recap under a small history cap; a check that cannot run stops the loop; repository text cannot close the messages' tags; a check whose tool comes from an `Extensions` resolver, through `register` (stops loudly), through `register::builtin` and through `register_run_aware` (runs the right check, also when only the gate names it). |
 | `tests/adversarial_review.rs` | Only read-only tools are ever dispatched, whatever the model asks; an unsafe `workspace.read` or `workspace.diff`; every way to break the submission schema; missing files, lines past the end, paths outside the workspace; the cap on files read; a reviewer that never submits; enormous replies and errors (a failing `from` diff fails the review, a location read error is cut); many calls in one turn; replay; prompt injection in `AGENTS.md` under a policy that allows everything; line numbers as whole floats; a checked submission ending a review that cannot go on; a large opening under a small history cap; changes and files that try to close the first message's tags. |
 | `tests/adversarial_context.rs` | `RepoContext` on 20 000 files (no file opened, bounded bytes), huge, binary and cut rules files, links out of the root and in a loop (listed as links; as rules files, unselected with the reason), a directory as a rules file, a failing listing, named pipes as rules files, directly and through a link (never waited on: not workspace content, the link unselected), a named pipe called `.gitignore` (the walk, the map and test-profile detection never wait on it), tags and file names that try to close the section, out-of-order listings, stability across calls and edits, a workspace that cannot read its base revision, provenance items, run options of the wrong type. |
 | `tests/adversarial_options.rs` | Every option of both controllers at its bounds and with values of the wrong type through the `register()` factories, duplicate checks, and an engine refusing to start with bad options (`data.path` `/config/controller/options/...`, the factory's error as `data.cause`). |
@@ -400,10 +411,11 @@ All offline and deterministic; the engine-level tests need `python3` (they fail 
 
 ## Limits and open items
 
-* The loop learns the tool specifications at construction (the protocol gives a controller no way to
-  learn them, and a controller factory gets no run) and the required evidence from its options or
-  from the gate's rejection (it cannot read `verify.require`). Per-run tools need an `Extensions`
-  resolver with `register::builtin`. Recorded in `docs/missing-primitives.md` with proposed fixes.
+* The loop learns the tool specifications at construction. With `register_run_aware` (revision 1.4)
+  that construction happens per run, from the tools the engine resolved and the run's
+  `verify.require`; through `register` alone it is the engine's static tools, and per-run tools need
+  an `Extensions` resolver with `register::builtin`. A worker serving the loop over the wire reads
+  the same from `run_info` (capability `run_info`).
 * The reviewer's `from` only names revisions of its own run; hosts pass another run's diff as
   `changes`.
 * `ReplayProvider` replays these runs in order (`sequential`), not by request digest: the check

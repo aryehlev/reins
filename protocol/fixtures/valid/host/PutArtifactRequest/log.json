@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "h7",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "run_42/call_3",
+    "kind": "log",
+    "content": "collected 412 items\n410 passed, 2 failed\n",
+    "media_type": "text/plain"
+  }
+}

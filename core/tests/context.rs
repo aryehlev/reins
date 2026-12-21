@@ -1,0 +1,375 @@
+//! What a run's extensions see and return (revision 1.4, section 7.9): observers a resolver serves
+//! for one run, and the checks of an assembled context (`context.items`, a chat request that
+//! stays one).
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
+use reins_core::controller::{DecideCall, Decision, FnController};
+use reins_core::engine::Engine;
+use reins_core::extensions::{Extensions, RunInfo};
+use reins_core::model::ScriptedProvider;
+use reins_core::observer::{FnObserver, Observer};
+use reins_core::store::Store;
+use reins_protocol::common::RunStatus;
+use reins_protocol::controller::{Action, ControllerEvent};
+use reins_protocol::events::{ContextItem, Event};
+use reins_protocol::host::ResultResult;
+use reins_protocol::ident::{Name, RunId};
+use reins_protocol::{ErrorCode, ErrorObject};
+use serde_json::{json, Map, Value};
+use support::*;
+
+fn action(value: Value) -> Action {
+    serde_json::from_value(value).unwrap()
+}
+
+/// Ask the role `coder` with `input.args`; finish with the value, fail with the error as
+/// `data.cause`.
+fn asking(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => {
+            json!({"type": "model", "name": "coder", "args": call.input["args"]})
+        }
+        ControllerEvent::Model {
+            result: Ok(value), ..
+        } => json!({"type": "finish", "output": value}),
+        ControllerEvent::Model {
+            result: Err(error), ..
+        } => {
+            json!({"type": "fail", "error": {"code": "blocked", "message": "the call failed", "data": {"cause": error.to_value()}}})
+        }
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+fn run_config(extra: Value) -> reins_protocol::config::RunConfig {
+    let mut value = json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "c"},
+        "models": {"coder": {"provider": "p"}}
+    });
+    for (key, member) in extra.as_object().unwrap() {
+        value[key] = member.clone();
+    }
+    config(value)
+}
+
+async fn run(engine: &Engine, id: &str, input: Value, extra: Value) -> (RunId, ResultResult) {
+    let run = engine
+        .start(start_params(id, input, None, run_config(extra)))
+        .await
+        .unwrap()
+        .run;
+    let result = settle(engine, &run).await;
+    (run, result)
+}
+
+fn chat(text: &str) -> Value {
+    json!({"messages": [{"role": "user", "content": text}]})
+}
+
+/// Records every event it sees, serialized.
+#[derive(Default)]
+struct Seen(Mutex<Vec<Value>>);
+
+impl Seen {
+    fn observer(self: &Arc<Self>) -> Arc<dyn Observer> {
+        let seen = self.clone();
+        Arc::new(FnObserver(move |event: &Event| {
+            seen.0
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(event).unwrap());
+        }))
+    }
+
+    fn events(&self) -> Vec<Value> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn runs(&self) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .events()
+            .iter()
+            .map(|event| event["run"].as_str().unwrap().to_owned())
+            .collect();
+        runs.dedup();
+        runs
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Observers of one run
+
+/// Serves an observer for the run `watched` only, and refuses the observers of the run `refused`.
+struct Watching {
+    seen: Arc<Seen>,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Extensions for Watching {
+    async fn observers(
+        &self,
+        run: RunInfo<'_>,
+    ) -> Result<Vec<(Name, Arc<dyn Observer>)>, ErrorObject> {
+        self.asked.lock().unwrap().push(run.run.to_string());
+        match run.run.as_str() {
+            "watched" => Ok(vec![(
+                Name::new("telemetry").unwrap(),
+                self.seen.observer(),
+            )]),
+            "refused" => Err(ErrorObject::new(
+                ErrorCode::Internal,
+                "the telemetry worker is gone",
+            )),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn observers_from_extensions_receive_only_their_runs_events() {
+    let harness = Harness::new();
+    let own = Arc::new(Seen::default());
+    let everything = Arc::new(Seen::default());
+    let watching = Arc::new(Watching {
+        seen: own.clone(),
+        asked: Mutex::default(),
+    });
+    let secret = "the answer is in the payload";
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider(
+            "p",
+            provider(&[
+                ("coder", json!({"text": secret})),
+                ("coder", json!({"text": secret})),
+            ]),
+        )
+        .observer(everything.observer())
+        .extensions(watching.clone())
+        .build()
+        .unwrap();
+    let (watched, result) = run(&engine, "watched", json!({"args": chat("?")}), json!({})).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let (_, result) = run(&engine, "other", json!({"args": chat("?")}), json!({})).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+
+    assert_eq!(*watching.asked.lock().unwrap(), ["watched", "other"]);
+    // The run's observer saw its run only, and all of it.
+    assert_eq!(own.runs(), ["watched"]);
+    let durable = all_events(&engine, &watched).await;
+    let seen = own.events();
+    assert_eq!(seen.len(), durable.len());
+    assert_eq!(types(&seen), types(&durable));
+    // Redacted exactly as the engine's own observers see the run.
+    let engine_view: Vec<Value> = everything
+        .events()
+        .into_iter()
+        .filter(|event| event["run"] == "watched")
+        .collect();
+    assert_eq!(seen, engine_view);
+    assert!(!Value::Array(seen).to_string().contains(secret));
+    assert_eq!(everything.runs(), ["watched", "other"]);
+}
+
+#[tokio::test]
+async fn observers_that_cannot_be_served_refuse_start() {
+    let harness = Harness::new();
+    let watching = Arc::new(Watching {
+        seen: Arc::default(),
+        asked: Mutex::default(),
+    });
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider("p", provider(&[("coder", json!({}))]))
+        .extensions(watching)
+        .build()
+        .unwrap();
+    let error = engine
+        .start(start_params(
+            "refused",
+            json!({"args": chat("?")}),
+            None,
+            run_config(json!({})),
+        ))
+        .await
+        .unwrap_err()
+        .into_object();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(error.data_member("stage").unwrap(), "config");
+    assert_eq!(
+        error.data_member("cause").unwrap()["code"],
+        "internal",
+        "{error:?}"
+    );
+    assert!(harness
+        .store
+        .load(&run_id("refused"))
+        .await
+        .unwrap()
+        .is_none());
+}
+
+// ---------------------------------------------------------------------------------------------
+// The assembled context
+
+/// A builder that returns `items` candidate items and, when `flatten`, the messages as one
+/// string.
+struct Serving {
+    items: usize,
+    flatten: bool,
+}
+
+#[async_trait]
+impl ContextBuilder for Serving {
+    async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+        let mut args = request.args;
+        if self.flatten {
+            args.insert("messages".into(), json!("user: ?"));
+        }
+        let items = (0..self.items)
+            .map(|index| ContextItem {
+                source: Name::new("file").unwrap(),
+                reference: Some(format!("src/{index}.rs")),
+                bytes: 1,
+                tokens: None,
+                selected: index == 0,
+                reason: None,
+            })
+            .collect();
+        Ok(AssembledContext {
+            args,
+            items,
+            tokens: None,
+        })
+    }
+}
+
+fn serving_engine(
+    harness: &Harness,
+    builder: Serving,
+    items: usize,
+) -> (Engine, Arc<ScriptedProvider>) {
+    let provider = provider(&[
+        ("coder", json!({"text": "ok"})),
+        ("coder", json!({"text": "ok"})),
+    ]);
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider("p", provider.clone())
+        .context_builder("served", Arc::new(builder))
+        .context_items(items)
+        .build()
+        .unwrap();
+    (engine, provider)
+}
+
+fn cause(result: &ResultResult) -> Value {
+    assert_eq!(result.status, RunStatus::Failed, "{result:?}");
+    result
+        .error
+        .as_ref()
+        .unwrap()
+        .data_member("cause")
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn served_builder_items_are_checked() {
+    let harness = Harness::new();
+    let (engine, provider) = serving_engine(
+        &harness,
+        Serving {
+            items: 4,
+            flatten: false,
+        },
+        3,
+    );
+    assert_eq!(engine.context_items(), 3);
+    let served = json!({"context": {"builder": "served"}});
+    let (many, result) = run(&engine, "many", json!({"args": chat("?")}), served.clone()).await;
+    let error = cause(&result);
+    assert_eq!(error["code"], "model_failed", "{error}");
+    let cause = &error["data"]["cause"];
+    assert_eq!(cause["code"], "validation_failed");
+    assert_eq!(cause["data"]["stage"], "output");
+    assert_eq!(cause["data"]["path"], "/items");
+    assert_eq!(cause["data"]["reason"], "too_many");
+    assert_eq!(cause["data"]["limit"], 3);
+    assert_eq!(cause["data"]["bound"], "context.items");
+    assert_eq!(cause["data"]["size"], 4);
+    assert!(provider.calls().is_empty());
+    let events = all_events(&engine, &many).await;
+    assert_eq!(count(&events, "context.assembled"), 0);
+    assert_eq!(count(&events, "model.started"), 0);
+
+    // At the bound, the call goes ahead.
+    let (engine, provider) = serving_engine(
+        &harness,
+        Serving {
+            items: 3,
+            flatten: false,
+        },
+        3,
+    );
+    let (enough, result) = run(&engine, "enough", json!({"args": chat("?")}), served).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(provider.calls().len(), 1);
+    let events = all_events(&engine, &enough).await;
+    let assembled = events
+        .iter()
+        .find(|event| event["type"] == "context.assembled")
+        .unwrap();
+    assert_eq!(assembled["items"].as_array().unwrap().len(), 3);
+
+    // The setting is clamped into its bounds.
+    let bounds = |items: usize| {
+        Engine::builder()
+            .context_items(items)
+            .build()
+            .unwrap()
+            .context_items()
+    };
+    assert_eq!((bounds(0), bounds(usize::MAX)), (1, 65_536));
+    assert_eq!(Engine::builder().build().unwrap().context_items(), 4_096);
+}
+
+#[tokio::test]
+async fn assembled_chat_request_must_stay_canonical() {
+    let harness = Harness::new();
+    let (engine, provider) = serving_engine(
+        &harness,
+        Serving {
+            items: 1,
+            flatten: true,
+        },
+        4_096,
+    );
+    let served = json!({"context": {"builder": "served"}});
+    let (_, result) = run(&engine, "flat", json!({"args": chat("?")}), served.clone()).await;
+    let error = cause(&result);
+    assert_eq!(error["code"], "model_failed", "{error}");
+    let cause = &error["data"]["cause"];
+    assert_eq!(cause["code"], "validation_failed");
+    assert_eq!(cause["data"]["stage"], "output");
+    assert_eq!(cause["data"]["path"], "/args");
+    assert!(provider.calls().is_empty());
+
+    // Arguments that were not a chat request to begin with are the provider's business.
+    let (_, result) = run(&engine, "free", json!({"args": {"prompt": "?"}}), served).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(provider.calls().len(), 1);
+}

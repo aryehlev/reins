@@ -1,0 +1,62 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-controller-capabilities",
+  "category": "host-extensions",
+  "title": "A host controller that declares signal is signalled; the other controller of the connection is not",
+  "description": "The host offers in hello only what both of its controllers handle (the base capabilities and input) and the host capability provide. Once the runtime lists provide, the host's provide declares the capabilities of steer: input and signal (revision 1.4). The run of steer is governed by base ∪ (declared ∩ the runtime's list), so a signal to it is accepted and reaches steer's next decide request. script declares nothing and keeps the connection's set: a signal to its run fails with unsupported_capability and data.capability signal, and the run goes on.",
+  "spec": ["3.2", "3.3", "8.6", "8.15"],
+  "capabilities": ["input", "signal", "provide", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "provide is a host operation of the pipe only (protocol section 8.15); over HTTP the host's remote worker announces again instead, which workers-update checks. Over HTTP a controller declares its capabilities in its remote worker's second announcement, which workers-controller-capabilities checks with worker controllers."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "input", "provide"],
+    "controllers": {
+      "steer": {
+        "capabilities": ["input", "signal"],
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}, "signals": {"$absent": true}},
+            "action": {"type": "input", "prompt": "Steer me."}
+          },
+          {
+            "expect": {
+              "event": {"type": "input", "value": {"go": true}},
+              "signals": [{"id": {"$type": "string"}, "input": "left"}]
+            },
+            "action": {
+              "type": "finish",
+              "output": {"signals": {"$from": "/signals"}, "value": {"$from": "/event/value"}}
+            }
+          }
+        ]
+      },
+      "script": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": "Wait."}},
+          {
+            "expect": {"event": {"type": "input", "value": {"go": true}}, "signals": {"$absent": true}},
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "provide"}}},
+    {"op": "start", "run": "steer", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "steer"}}},
+    {"op": "await", "run": "steer", "status": "awaiting_input", "save": {"steer_request": "/pending/0/id"}},
+    {"op": "signal", "run": "steer", "input": "left", "expect": {"signal": {"$type": "string"}}},
+    {"op": "resolve", "run": "steer", "request": {"$var": "steer_request"}, "response": {"value": {"go": true}}},
+    {"op": "await", "run": "steer", "status": "completed", "expect": {"output": {"signals": [{"input": "left"}], "value": {"$exact": {"go": true}}}}},
+    {"op": "start", "run": "script", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "script"}}},
+    {"op": "await", "run": "script", "status": "awaiting_input", "save": {"script_request": "/pending/0/id"}},
+    {"op": "signal", "run": "script", "input": "right", "error": {"code": "unsupported_capability", "data": {"capability": "signal"}}},
+    {"op": "resolve", "run": "script", "request": {"$var": "script_request"}, "response": {"value": {"go": true}}},
+    {"op": "await", "run": "script", "status": "completed", "expect": {"output": {"$exact": {"go": true}}}},
+    {"op": "calls", "kind": "controller", "name": "steer", "expect": {"invoked": 2}},
+    {"op": "calls", "kind": "controller", "name": "script", "expect": {"invoked": 2}}
+  ]
+}

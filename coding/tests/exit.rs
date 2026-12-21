@@ -332,16 +332,87 @@ async fn detected_tests_choose_the_checks_per_repository() {
         "python.test"
     );
     assert!(last_text(&requests(&provider)[0]).contains("1 failed"));
-    // The run's configuration requires the detected evidence, and the input carries the check.
+    // The run's configuration requires the detected evidence, and the check travels as the
+    // run's controller options (revision 1.4), not in its input.
     let stored = store.load(run.id()).await.unwrap().unwrap();
     assert_eq!(
         stored.record["config"]["verify"]["require"],
         json!(["python.test"])
     );
     assert_eq!(
-        stored.record["task"]["input"]["checks"],
+        stored.record["config"]["controller"]["options"]["checks"],
         json!(["python.test"])
     );
+    assert!(stored.record["task"]["input"].get("checks").is_none());
+    // The agent's own options are unchanged: the next task starts from them.
+    assert_eq!(
+        agent
+            .agent()
+            .run_config()
+            .controller
+            .options
+            .as_ref()
+            .unwrap()["checks"],
+        json!([])
+    );
+}
+
+/// A run started before revision 1.4 carried its checks in `input.checks` and had no controller
+/// options: the agent's factory falls back to the agent's own options, and the loop still runs
+/// the input's checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_runs_with_input_checks_still_work() {
+    let repo = detectable_repo();
+    let provider = scripted(
+        "coder",
+        &[
+            call("toolu_01", "workspace.apply_patch", json!({"patch": PATCH})),
+            out("Fixed.", &[], "end"),
+        ],
+    );
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let agent = CodingAgent::builder(provider.clone(), &repo.state)
+        .verify(reins_coding::Verify::detected_tests())
+        .tool(Arc::new(scripted_python_check()))
+        .store(store.clone())
+        .max_steps(40)
+        .build()
+        .await
+        .unwrap();
+    // The configuration and the task as the agent wrote them before revision 1.4.
+    let mut config = agent.agent().run_config().clone();
+    config.controller.options = None;
+    config.verify = Some(reins_protocol::config::Verify {
+        require: vec![reins_protocol::Name::new("python.test").unwrap()],
+    });
+    let mut task = Task::new(TASK);
+    task.input = json!({"checks": ["python.test"]});
+    task.workspace = Some(reins_tools::DirWorkspaces::spec(
+        reins_protocol::common::WorkspaceKind::Disposable,
+        &repo.original,
+        vec![
+            reins_protocol::common::EffectClass::FsRead,
+            reins_protocol::common::EffectClass::FsWrite,
+            reins_protocol::common::EffectClass::Exec,
+        ],
+    ));
+    let run = agent
+        .agent()
+        .start_config(task, config, None)
+        .await
+        .unwrap();
+    let result = run.result().await.unwrap();
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(
+        result.output.as_ref().unwrap()["checks"][0]["name"],
+        "python.test"
+    );
+    // The baseline ran the input's check before the first model call.
+    assert!(last_text(&requests(&provider)[0]).contains("1 failed"));
+    let stored = store.load(run.id()).await.unwrap().unwrap();
+    assert!(stored.record["config"]["controller"]
+        .get("options")
+        .is_none());
 }
 
 /// A repository whose marker file makes reins-tools detect the Python project (`python.test`).

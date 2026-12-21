@@ -455,15 +455,21 @@ fn translate(message: &Message, names: &ToolNames, out: &mut Vec<Value>) {
             } => {
                 let content = match content {
                     TextOr::Text(text) => text.clone(),
+                    // Image parts (revision 1.4) are left out until this adapter declares the
+                    // chat feature `image`; the runtime sends them only to a model that does.
                     TextOr::Blocks(parts) => parts
                         .iter()
-                        .map(|part| part.text.as_str())
+                        .filter_map(|part| part.as_text())
                         .collect::<Vec<_>>()
                         .join("\n"),
                 };
                 results
                     .push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
             }
+            // Image and document blocks (revision 1.4) are left out until this adapter declares
+            // the chat features `image` and `document`; the runtime sends them only to a model
+            // that declares the feature (section 7.7).
+            ContentBlock::Image { .. } | ContentBlock::Document { .. } => {}
         }
     }
     let text = texts.join("\n\n");
@@ -812,6 +818,9 @@ impl Decoder for OpenAiDecoder {
             stop,
             usage,
             raw: Some(raws),
+            // Structured output (revision 1.4) is not requested until this adapter declares
+            // the chat feature `structured`.
+            structured: None,
         };
         let value = serde_json::to_value(&output).map_err(|error| {
             Failure::new(

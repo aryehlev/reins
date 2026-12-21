@@ -209,6 +209,8 @@ fn typed(definition: &str, value: &Value) -> Result<Value, String> {
         "ResumeResult" => through::<host::ResumeResult>(value),
         "ResultResult" => through::<host::ResultResult>(value),
         "ArtifactResult" => through::<host::ArtifactResult>(value),
+        "ArtifactPut" => through::<reins_protocol::common::ArtifactPut>(value),
+        "ArtifactRef" => through::<reins_protocol::common::ArtifactRef>(value),
         "HostHelloResult" => through::<host::HostHelloResult>(value),
         "WorkerAnnouncement" => through::<adapter::WorkerAnnouncement>(value),
         "LeaseParams" => through::<adapter::LeaseParams>(value),

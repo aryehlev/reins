@@ -666,3 +666,208 @@ fn an_input_request_that_cannot_be_read_ends_the_call_with_the_servers_error() {
     let action = drive.next(event).unwrap();
     assert_eq!(action, Action::Fail { error: sent });
 }
+
+// Structured model calls and run information (revision 1.4).
+
+/// The digest of the `args` of the structured call in `fixtures/journal/args-digests.json` and
+/// `echo-structured.jsonl`.
+const STRUCTURED_DIGEST: &str =
+    "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29";
+
+fn protocol_file(path: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("protocol")
+        .join(path);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// The first reply of `echo-structured.jsonl`: the structured `model` action of the role
+/// `planner`, and its pending entry.
+fn structured_fixture() -> (Value, Value) {
+    let text = protocol_file("fixtures/journal/echo-structured.jsonl");
+    let first: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let reply = &first["reply"];
+    (
+        reply["action"]["args"].clone(),
+        reply["state"]["pending"].clone(),
+    )
+}
+
+/// A script that asks `planner` for a plan as a structured value and finishes with it.
+fn planner() -> script::ScriptController {
+    script::controller(|ctx: ScriptContext| async move {
+        let (args, _) = structured_fixture();
+        // The fields come back from the content of the fixture's message: its RFC 8785 JSON.
+        let content = args["messages"][0]["content"].as_str().unwrap();
+        let fields: Value = serde_json::from_str(content).unwrap();
+        let schema = args["structured"]["schema"].clone();
+        match ctx.structured("planner", "plan", fields, schema).await {
+            Ok(plan) => ctx.success(plan),
+            Err(error) => ctx.fail(error),
+        }
+    })
+}
+
+fn model_output(structured: Option<Value>) -> ControllerEvent {
+    let mut output = json!({
+        "text": "", "tool_calls": [], "stop": "end",
+        "usage": {"input_tokens": 120, "output_tokens": 18},
+    });
+    if let Some(structured) = structured {
+        output["structured"] = structured;
+    }
+    ControllerEvent::Model {
+        name: "planner".parse().unwrap(),
+        result: Ok(output),
+    }
+}
+
+#[test]
+fn a_structured_call_is_an_ordinary_model_entry() {
+    let (args, pending) = structured_fixture();
+    assert_eq!(pending["args"], STRUCTURED_DIGEST);
+    let mut drive = Drive::new(planner());
+    let action = drive.next(ControllerEvent::Start).unwrap();
+    // The same request, and so the same digest, as every binding writes (section 6.8.3).
+    assert_eq!(
+        action,
+        Action::Model {
+            name: "planner".parse().unwrap(),
+            args: args.as_object().unwrap().clone(),
+        }
+    );
+    assert_eq!(drive.state["pending"], pending);
+    assert_eq!(
+        script::action_digest(&action).unwrap().as_str(),
+        STRUCTURED_DIGEST
+    );
+
+    let plan = json!({"risk": "low", "steps": ["rename", "test"]});
+    let action = drive.next(model_output(Some(plan.clone()))).unwrap();
+    assert_eq!(
+        action,
+        Action::Finish {
+            output: Some(plan),
+            workspace: None,
+        }
+    );
+    let journal = drive.state["journal"].as_array().unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0]["type"], "model");
+    assert_eq!(journal[0]["name"], "planner");
+    assert_eq!(journal[0]["args"], STRUCTURED_DIGEST);
+}
+
+#[test]
+fn a_structured_call_without_a_structured_value_is_model_failed() {
+    let mut drive = Drive::new(planner());
+    drive.next(ControllerEvent::Start).unwrap();
+    let Action::Fail { error } = drive.next(model_output(None)).unwrap() else {
+        panic!("the script fails")
+    };
+    assert_eq!(error.code, ErrorCode::ModelFailed);
+    assert_eq!(reason(&error), Some("no_structured_output"));
+}
+
+#[test]
+fn structured_arguments_that_cannot_be_journaled_fail_the_decide_call() {
+    for (name, schema) in [("not a name", json!({})), ("plan", json!(3))] {
+        let mut drive = Drive::new(script::controller(move |ctx: ScriptContext| {
+            let schema = schema.clone();
+            async move {
+                ctx.structured("planner", name, json!({}), schema).await?;
+                ctx.success(Value::Null)
+            }
+        }));
+        let error = drive.next(ControllerEvent::Start).unwrap_err();
+        assert_eq!(reason(&error), Some("bad_arguments"), "{name}: {error:?}");
+    }
+    // `null` fields are a JSON text like any other.
+    assert_eq!(
+        script::structured_request(&Value::Null, "plan", json!(true)),
+        json!({"messages": [{"role": "user", "content": "null"}], "structured": {"name": "plan", "schema": true}})
+    );
+}
+
+#[test]
+fn run_info_is_read_from_the_request_and_never_journaled() {
+    use reins_protocol::common::ChatFeature;
+    use reins_protocol::controller::RunInfo;
+
+    let controller = script::controller(|ctx: ScriptContext| async move {
+        let seen = json!({
+            "present": ctx.run_info().is_some(),
+            "tools": ctx.tools().iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(),
+            "require": ctx.verify_require().iter().map(|name| name.as_str()).collect::<Vec<_>>(),
+            "structured": ctx.features("coder").map(|set| set.contains(ChatFeature::Structured)),
+            "unknown": ctx.features("writer").is_some(),
+        });
+        ctx.model("coder", json!({"task": "rename"})).await?;
+        ctx.success(seen)
+    });
+    assert!(
+        controller.capabilities().contains(Capability::RunInfo),
+        "a script controller negotiates run_info"
+    );
+    let info: RunInfo = serde_json::from_str(&protocol_file(
+        "fixtures/valid/controller/RunInfo/full.json",
+    ))
+    .unwrap();
+    let info = Arc::new(info);
+
+    let call = |state: Map<String, Value>, event: ControllerEvent, revision: u64| {
+        let request = DecideRequest::new(
+            format!("plan/{revision}").parse().unwrap(),
+            "plan".parse().unwrap(),
+            json!({}),
+            state,
+            event,
+        );
+        DecideCall::from_request(request, revision)
+    };
+    let first = controller
+        .decide_with_run_info(
+            &call(Map::new(), ControllerEvent::Start, 0),
+            Some(info.clone()),
+        )
+        .unwrap();
+    // The journal holds the pending model action and nothing of the run information.
+    assert_eq!(
+        Value::Object(first.state.clone()),
+        json!({"journal": [], "pending": {"type": "model", "name": "coder", "args": script::action_digest(&first.action).unwrap()}})
+    );
+    let event = ControllerEvent::Model {
+        name: "coder".parse().unwrap(),
+        result: Ok(json!({"patch": ""})),
+    };
+    let done = controller
+        .decide_with_run_info(&call(first.state.clone(), event.clone(), 1), Some(info))
+        .unwrap();
+    assert_eq!(
+        done.action,
+        Action::Finish {
+            output: Some(json!({
+                "present": true,
+                "tools": ["workspace.read", "parity"],
+                "require": ["parity"],
+                "structured": true,
+                "unknown": false,
+            })),
+            workspace: None,
+        }
+    );
+    // The same journal replays with a request that carries none: the script reads what the
+    // request being decided carries.
+    let without = controller.decide_now(&call(first.state, event, 1)).unwrap();
+    assert_eq!(
+        without.action,
+        Action::Finish {
+            output: Some(json!({
+                "present": false, "tools": [], "require": [], "structured": null, "unknown": false,
+            })),
+            workspace: None,
+        }
+    );
+    assert_eq!(without.state, done.state);
+}

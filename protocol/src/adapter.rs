@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::common::{
-    AdapterCapability, Capabilities, EffectClasses, Evidence, Handles, NamedItem, Paths, PeerInfo,
-    PolicyDecisionKind, ProtocolRange, ToolSpec,
+    AdapterCapability, ArtifactPut, ArtifactRef, Capabilities, EffectClasses, Evidence, Handles,
+    NamedItem, Paths, PeerInfo, PolicyDecisionKind, ProtocolRange, ProvidedController,
+    ProvidedModel, PutKind, ToolSpec,
 };
 use crate::controller::DecideRequest;
-use crate::envelope::{Extensions, Reply, Version};
+use crate::envelope::{Extensions, Reply, Request, Version};
+use crate::events::{AnyEvent, ContextItem};
+use crate::host::{ArtifactEncoding, ArtifactOp, ArtifactResult};
 use crate::ident::{
     ArtifactId, CallId, Digest, EffectId, LeaseId, MessageId, Name, RevisionId, RunId, WorkspaceId,
 };
@@ -31,25 +34,76 @@ string_constant! {
     CancelOp = "cancel"
 }
 
+string_constant! {
+    /// The `op` of a request that creates an artifact during a call in flight: `"put_artifact"`
+    /// (sections 7.10 and 8.16, revision 1.4).
+    PutArtifactOp = "put_artifact"
+}
+
 /// What a worker serves. Each member is optional; an absent member means none.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerProvides {
-    /// Controllers, invoked with `decide`.
+    /// Controllers, invoked with `decide`. An item's `capabilities` requires the worker
+    /// capability `provide` (revision 1.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub controllers: Option<Vec<NamedItem>>,
+    pub controllers: Option<Vec<ProvidedController>>,
     /// Tools, invoked as `tool:<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolSpec>>,
-    /// Model providers, invoked as `model:<name>`.
+    /// Model providers, invoked as `model:<name>`. An item's `features` requires the worker
+    /// capability `provide` (revision 1.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub models: Option<Vec<NamedItem>>,
+    pub models: Option<Vec<ProvidedModel>>,
     /// Policies, invoked as `policy:<name>` (revision 1.4). A `hello` result or an announcement
     /// lists them only together with the worker capability `policies`
     /// ([`WorkerCapability::Policies`](crate::capability::WorkerCapability::Policies)); the schema
     /// checks that, this type does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<NamedItem>>,
+    /// Context builders, invoked as `context:<name>` (section 7.9, revision 1.4). Listed only
+    /// together with the worker capability `provide`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_builders: Option<Vec<NamedItem>>,
+    /// Observers, invoked as `observer:<name>` (section 7.9, revision 1.4). Listed only
+    /// together with the worker capability `provide`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observers: Option<Vec<NamedItem>>,
+}
+
+impl WorkerProvides {
+    /// What is left of these provides when the worker capability `provide` was not negotiated
+    /// (sections 3.2 and 7.2): the controllers without `capabilities`, the models without
+    /// `features`, and no context builders or observers. The schema refuses those members
+    /// without the capability in a `hello` result or an announcement; a runtime that reads
+    /// provides some other way uses this to ignore them.
+    #[must_use]
+    pub fn without_provide(mut self) -> Self {
+        for controller in self.controllers.iter_mut().flatten() {
+            controller.capabilities = None;
+        }
+        for model in self.models.iter_mut().flatten() {
+            model.features = None;
+        }
+        self.context_builders = None;
+        self.observers = None;
+        self
+    }
+
+    /// Whether these provides use a member that needs the worker capability `provide`.
+    pub fn uses_provide(&self) -> bool {
+        self.controllers
+            .iter()
+            .flatten()
+            .any(|controller| controller.capabilities.is_some())
+            || self
+                .models
+                .iter()
+                .flatten()
+                .any(|model| model.features.is_some())
+            || self.context_builders.is_some()
+            || self.observers.is_some()
+    }
 }
 
 /// Handshake, the first message the runtime sends to a worker.
@@ -320,6 +374,151 @@ pub struct PolicyDecision {
     pub deadline_ms: Option<u64>,
 }
 
+/// `args` of an `invoke` that targets `context:<name>` (section 7.9): the model action to
+/// assemble the context for. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextArgs {
+    /// The model role of the action.
+    pub role: Name,
+    /// The model action's `args`, usually a [`ChatRequest`](crate::model::ChatRequest).
+    pub args: Map<String, Value>,
+    /// `config.context.max_tokens`, when present.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_tokens: Option<u64>,
+    /// `config.context.max_bytes`, when present.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_bytes: Option<u64>,
+}
+
+/// `value` of the reply to an `invoke` of `context:<name>` (section 7.9). Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextValue {
+    /// The assembled `args` of the model call. A chat request stays a chat request.
+    pub args: Map<String, Value>,
+    /// What the builder put into the context, as `context.assembled` reports it.
+    pub items: Vec<ContextItem>,
+    /// Estimated size of the assembled context in tokens.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tokens: Option<u64>,
+}
+
+/// `args` of an `invoke` that targets `observer:<name>` (section 7.9): a batch of committed,
+/// redacted events of one run. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObserverArgs {
+    /// Events of the run of the `invoke`, oldest first. At least one.
+    pub events: Vec<AnyEvent>,
+    /// Events of the run dropped since the previous batch because the queue was full. Absent
+    /// means none; never 0.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dropped: Option<u64>,
+}
+
+/// `params` of the worker request `artifact` (section 7.10): a range of an artifact of the call
+/// in flight. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerArtifactParams {
+    /// The `id` of the `invoke` or `decide` request in flight on this connection that the read
+    /// belongs to.
+    pub invoke: MessageId,
+    /// The artifact (wire member `ref`).
+    #[serde(rename = "ref")]
+    pub reference: ArtifactId,
+    /// The run of the artifact: the run of the request, or a descendant. Absent means the run
+    /// of the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    /// First byte to return. Absent means 0.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offset: Option<u64>,
+    /// Maximum number of bytes, at most 1048576. Absent means 65536. 0 returns the descriptor
+    /// only.
+    #[serde(
+        default,
+        deserialize_with = "opt_int",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<u64>,
+}
+
+/// `params` of `put_artifact` (sections 7.10 and 8.16): an [`ArtifactPut`] and the request in
+/// flight it belongs to. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutArtifactParams {
+    /// The `id` of the `invoke` in flight that creates the artifact: on a worker connection the
+    /// `id` of the request, on the host connection the host-connection invoke id.
+    pub invoke: MessageId,
+    /// What the artifact holds. Never `diff`.
+    pub kind: PutKind,
+    /// The content, encoded as `encoding` says.
+    pub content: String,
+    /// How `content` is written. Absent means `utf8`; `binary` requires `base64`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<ArtifactEncoding>,
+    /// Media type of the content, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+impl PutArtifactParams {
+    /// The params that put `artifact` during the request `invoke`.
+    pub fn new(invoke: MessageId, artifact: ArtifactPut) -> Self {
+        Self {
+            invoke,
+            kind: artifact.kind,
+            content: artifact.content,
+            encoding: artifact.encoding,
+            media_type: artifact.media_type,
+        }
+    }
+
+    /// The artifact to create, without the request it belongs to.
+    pub fn artifact(&self) -> ArtifactPut {
+        ArtifactPut {
+            kind: self.kind,
+            content: self.content.clone(),
+            encoding: self.encoding,
+            media_type: self.media_type.clone(),
+        }
+    }
+}
+
+/// A worker reads part of an artifact of a call in flight (section 7.10). Worker capability
+/// `artifacts`. Revision 1.4.
+pub type WorkerArtifactRequest = Request<ArtifactOp, WorkerArtifactParams>;
+/// Successful reply to a worker's `artifact`.
+pub type WorkerArtifactReply = Reply<ArtifactResult>;
+/// A worker creates an artifact during a tool call in flight (section 7.10). Worker capability
+/// `artifacts`. Revision 1.4.
+pub type WorkerPutArtifactRequest = Request<PutArtifactOp, PutArtifactParams>;
+/// Successful reply to a worker's `put_artifact`: the descriptor of the stored artifact.
+pub type WorkerPutArtifactReply = Reply<ArtifactRef>;
+
 /// Body of the remote-worker step `announce` (specification section 11.6): what a worker's
 /// `hello` result contains, with `protocol` as the range of versions the worker speaks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -446,6 +645,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::common::{ArtifactKind, ChatFeature, ChatFeatureSet};
 
     #[test]
     fn constructors_build_wire_messages() {
@@ -486,6 +686,82 @@ mod tests {
             serde_json::to_value(&hello).unwrap(),
             json!({"v": 1, "op": "hello", "id": "hello", "protocol": {"min": 1, "max": 1}, "runtime": {"name": "reins", "version": "0.1.0"}, "capabilities": ["model"]})
         );
+    }
+
+    #[test]
+    fn members_of_provide_are_dropped_without_the_capability() {
+        let provides: WorkerProvides = serde_json::from_value(json!({
+            "controllers": [{"name": "script", "capabilities": ["input", "run_info"]}, {"name": "plan"}],
+            "models": [{"name": "vision", "features": ["image", "structured"]}],
+            "policies": [{"name": "allow"}],
+            "context_builders": [{"name": "repo"}],
+            "observers": [{"name": "audit"}]
+        }))
+        .unwrap();
+        assert!(provides.uses_provide());
+        assert_eq!(
+            provides.models.as_ref().unwrap()[0].feature_set(),
+            ChatFeatureSet::empty()
+                .with(ChatFeature::Image)
+                .with(ChatFeature::Structured)
+        );
+        let plain = provides.without_provide();
+        assert!(!plain.uses_provide());
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({
+                "controllers": [{"name": "script"}, {"name": "plan"}],
+                "models": [{"name": "vision"}],
+                "policies": [{"name": "allow"}]
+            })
+        );
+        // A model without `features` has none.
+        assert!(plain.models.unwrap()[0].feature_set().is_empty());
+    }
+
+    #[test]
+    fn served_extensions_and_artifact_requests() {
+        let args: ContextArgs = serde_json::from_value(
+            json!({"role": "coder", "args": {"focus": "src/"}, "max_tokens": 2000}),
+        )
+        .unwrap();
+        assert_eq!(args.max_bytes, None);
+        let value: ContextValue = serde_json::from_value(json!({
+            "args": {"focus": "src/"},
+            "items": [{"source": "file", "ref": "src/lib.rs", "bytes": 480, "tokens": 120, "selected": true}]
+        }))
+        .unwrap();
+        assert_eq!(value.items.len(), 1);
+        let observed: ObserverArgs =
+            serde_json::from_value(json!({"events": [], "dropped": 3})).unwrap();
+        assert_eq!(observed.dropped, Some(3));
+
+        let put = PutArtifactParams::new(
+            "call_3".parse().unwrap(),
+            ArtifactPut {
+                kind: PutKind::Log,
+                content: "line\n".into(),
+                encoding: None,
+                media_type: None,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&put).unwrap(),
+            json!({"invoke": "call_3", "kind": "log", "content": "line\n"})
+        );
+        assert_eq!(put.artifact().kind.artifact_kind(), ArtifactKind::Log);
+        let read: WorkerArtifactRequest = serde_json::from_value(json!({
+            "v": 1, "id": "w1", "op": "artifact",
+            "params": {"invoke": "call_3", "ref": "log_0a1b2c3d4e5f6071", "offset": 0, "limit": 4096}
+        }))
+        .unwrap();
+        assert_eq!(read.params.reference.as_str(), "log_0a1b2c3d4e5f6071");
+        // The op names the request: an artifact read is not a put.
+        assert!(serde_json::from_value::<WorkerPutArtifactRequest>(json!({
+            "v": 1, "id": "w1", "op": "artifact",
+            "params": {"invoke": "call_3", "kind": "log", "content": ""}
+        }))
+        .is_err());
     }
 
     #[test]

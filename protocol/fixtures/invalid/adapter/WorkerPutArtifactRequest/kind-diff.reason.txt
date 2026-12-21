@@ -1,0 +1,1 @@
+a peer cannot create a diff artifact

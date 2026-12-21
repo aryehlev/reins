@@ -1,0 +1,108 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-structured-model",
+  "category": "host-extensions",
+  "title": "A structured request reaches a model that declares the feature and is refused for one that does not",
+  "description": "The host's model planner declares the chat feature structured (revision 1.4); the model plain declares none. The controller asks planner for a structured answer with a schema; planner's reply carries structured, which reaches the controller in the model event's value. The same request to the role reviewer, bound to plain, is refused before any provider sees it: validation_failed with stage input, reason unsupported_feature and feature structured, which the controller receives as the model event's error. The host declares the feature in the provide that follows its hello.",
+  "spec": ["7.7", "6.4", "8.15"],
+  "capabilities": ["provide", "model", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "A host declares a model's features with provide, a host operation of the pipe only (protocol section 8.15); over HTTP its remote worker declares them in its second announcement (workers-structured-model)."
+  },
+  "host": {
+    "controllers": {
+      "plan": {
+        "decisions": [
+          {
+            "action": {
+              "type": "model",
+              "name": "planner",
+              "args": {
+                "messages": [{"role": "user", "content": "Plan the change."}],
+                "structured": {
+                  "name": "plan",
+                  "description": "The steps of the change.",
+                  "schema": {
+                    "type": "object",
+                    "properties": {"steps": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["steps"],
+                    "additionalProperties": false
+                  }
+                }
+              }
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "model",
+                "name": "planner",
+                "value": {"structured": {"$exact": {"steps": ["read", "write"]}}}
+              }
+            },
+            "action": {
+              "type": "model",
+              "name": "reviewer",
+              "args": {
+                "messages": [{"role": "user", "content": "Review the plan."}],
+                "structured": {"name": "verdict", "schema": {"type": "object"}}
+              }
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "model",
+                "name": "reviewer",
+                "error": {
+                  "code": "validation_failed",
+                  "data": {"stage": "input", "reason": "unsupported_feature", "feature": "structured"}
+                }
+              }
+            },
+            "action": {"type": "finish", "output": {"refused": {"$from": "/event/error/data/feature"}}}
+          }
+        ]
+      }
+    },
+    "models": {
+      "planner": {
+        "features": ["structured"],
+        "replies": [
+          {
+            "value": {
+              "text": "",
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4},
+              "structured": {"steps": ["read", "write"]}
+            }
+          }
+        ]
+      },
+      "plain": {
+        "replies": [
+          {
+            "value": {
+              "text": "never asked",
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    },
+    "capabilities": ["model", "tool", "finish", "fail", "provide"]
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "provide"}}},
+    {"op": "start", "run": "plan", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "plan"}, "models": {"planner": {"provider": "planner"}, "reviewer": {"provider": "plain"}}}},
+    {"op": "await", "run": "plan", "status": "completed", "expect": {"output": {"$exact": {"refused": "structured"}}}},
+    {"op": "await", "run": "plan", "event": {"type": "model.completed", "name": "planner"}},
+    {"op": "calls", "kind": "model", "name": "planner", "expect": {"invoked": 1, "requests": [{"args": {"structured": {"$exact": {"name": "plan", "description": "The steps of the change.", "schema": {"type": "object", "properties": {"steps": {"type": "array", "items": {"type": "string"}}}, "required": ["steps"], "additionalProperties": false}}}}}]}},
+    {"op": "calls", "kind": "model", "name": "plain", "expect": {"invoked": 0}}
+  ]
+}

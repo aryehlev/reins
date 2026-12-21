@@ -363,7 +363,7 @@
       ]
     },
     "Capability": {
-      "description": "A protocol capability of version 1 (protocol section 3.3); `deadline` was added in revision 1.4.",
+      "description": "A protocol capability of version 1 (protocol section 3.3); `deadline` and `run_info` were added in revision 1.4. `provide` and `artifacts` (revision 1.4) are host capabilities here: a host lists them in `host.capabilities` to send the operations `provide` and `put_artifact` (protocol sections 8.15 and 8.16); as worker capabilities they are negotiated by worker programs and by the runner's remote worker over HTTP, never listed by a scenario.",
       "enum": [
         "model",
         "tool",
@@ -377,7 +377,10 @@
         "verify",
         "workspaces",
         "budget",
-        "deadline"
+        "deadline",
+        "run_info",
+        "provide",
+        "artifacts"
       ]
     },
     "Template": {
@@ -564,6 +567,14 @@
             "sandbox"
           ]
         },
+        "puts": {
+          "description": "Artifacts the handler creates on every invocation, in order, after the progress items and before it replies (or waits on a `hold`): with `put_artifact` on the pipe (host capability `artifacts`, protocol section 8.16), with the lease step `artifact_put` over HTTP (protocol section 11.6). The view that `$from` reads gains `puts`, their ArtifactRefs in order. A put that fails is a problem, and the handler replies with its error. Revision 1.4.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ArtifactPut"
+          },
+          "minItems": 1
+        },
         "replies": {
           "$ref": "#/$defs/Replies"
         }
@@ -581,6 +592,14 @@
       "description": "A model provider the host serves.",
       "type": "object",
       "properties": {
+        "features": {
+          "description": "The chat features the model declares (`ProvidedModel.features`, protocol section 7.7; revision 1.4). `hello` cannot carry them: the host sends them in `provide` (README: Connecting), and over HTTP its remote worker in its second announcement. Absent means none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatFeature"
+          },
+          "uniqueItems": true
+        },
         "replies": {
           "$ref": "#/$defs/Replies"
         }
@@ -638,6 +657,14 @@
       "description": "A controller the host serves.",
       "type": "object",
       "properties": {
+        "capabilities": {
+          "description": "The capabilities this controller declares (`ProvidedController.capabilities`, protocol section 3.2; revision 1.4): its runs are governed by base ∪ (these ∩ what the runtime listed). Sent like a model's `features` (README: Connecting). Absent means the set of the connection.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "uniqueItems": true
+        },
         "decisions": {
           "type": "array",
           "minItems": 1,
@@ -724,12 +751,153 @@
       ],
       "additionalProperties": false
     },
+    "ArtifactPut": {
+      "description": "An artifact a host-served tool creates during its call (protocol sections 7.10 and 8.16; revision 1.4), as `PutArtifactParams` without `invoke`: never `diff`.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "enum": [
+            "json",
+            "text",
+            "log",
+            "binary"
+          ]
+        },
+        "content": {
+          "description": "The content, encoded as `encoding` says.",
+          "type": "string"
+        },
+        "encoding": {
+          "description": "Absent means `utf8`. `binary` requires `base64`.",
+          "enum": [
+            "utf8",
+            "base64"
+          ]
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "kind",
+        "content"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "binary"
+          }
+        },
+        "required": [
+          "kind"
+        ]
+      },
+      "then": {
+        "required": [
+          "encoding"
+        ],
+        "properties": {
+          "encoding": {
+            "const": "base64"
+          }
+        }
+      }
+    },
+    "ChatFeature": {
+      "description": "A chat feature a model provider declares (protocol section 7.7; revision 1.4).",
+      "enum": [
+        "structured",
+        "image",
+        "document"
+      ]
+    },
+    "ContextBuilder": {
+      "description": "A context builder the host serves (protocol section 7.9; revision 1.4). Its replies are those of a tool: `value` is the ContextValue, and `$from` reads its request (README: Requests).",
+      "type": "object",
+      "properties": {
+        "replies": {
+          "$ref": "#/$defs/Replies"
+        }
+      },
+      "required": [
+        "replies"
+      ],
+      "additionalProperties": false
+    },
+    "Observer": {
+      "description": "An observer the host serves (protocol section 7.9; revision 1.4). It records every batch; `replies` absent means it answers every batch with the value `{}`.",
+      "type": "object",
+      "properties": {
+        "replies": {
+          "$ref": "#/$defs/Replies"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProvidedKinds": {
+      "description": "Names per kind of what the host serves (protocol section 8.15; revision 1.4).",
+      "type": "object",
+      "properties": {
+        "controllers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "policies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "context_builders": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "observers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Name"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
     "Host": {
-      "description": "What the host offers and serves on its connection (protocol sections 8.2 and 8.12).",
+      "description": "What the host offers and serves on its connection (protocol sections 8.2, 8.12 and, revision 1.4, 8.15).",
       "type": "object",
       "properties": {
         "capabilities": {
-          "description": "The capabilities the host offers in hello. Absent means all of version 1: the twelve of revision 1.0 and `deadline` (revision 1.4).",
+          "description": "The capabilities the host offers in hello. Absent means all of version 1 up to `deadline`: the twelve of revision 1.0 and `deadline` (revision 1.4). `run_info` and the host capabilities `provide` and `artifacts` (revision 1.4) are offered only when listed.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Capability"
@@ -771,6 +939,30 @@
           "additionalProperties": {
             "$ref": "#/$defs/Policy"
           }
+        },
+        "context_builders": {
+          "description": "Context builders the host serves (protocol section 7.9; revision 1.4), sent in `provide`.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/ContextBuilder"
+          }
+        },
+        "observers": {
+          "description": "Observers the host serves (protocol section 7.9; revision 1.4), sent in `provide`.",
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/Name"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/Observer"
+          }
+        },
+        "deferred": {
+          "description": "Items of this host, per kind, that it does not provide when it connects: neither its `hello` nor the `provide` that follows it names them, until a `provide` step does (revision 1.4).",
+          "$ref": "#/$defs/ProvidedKinds"
         }
       },
       "additionalProperties": false
@@ -1433,7 +1625,7 @@
       ]
     },
     "CallsStep": {
-      "description": "Wait until what the host's handler has seen matches `expect`. The outcome is `{invoked, cancelled, requests}`.",
+      "description": "Wait until what the host's handler has seen matches `expect`. The outcome is `{invoked, cancelled, requests}`, and for an observer also `events`.",
       "type": "object",
       "properties": {
         "op": {
@@ -1448,7 +1640,9 @@
             "controller",
             "tool",
             "model",
-            "policy"
+            "policy",
+            "context_builder",
+            "observer"
           ]
         },
         "name": {
@@ -1575,6 +1769,60 @@
         "op"
       ],
       "additionalProperties": false
+    },
+    "ProvideStep": {
+      "description": "`provide` (protocol section 8.15; revision 1.4): add the named items of `host` to what the host serves, or withdraw names, through the binding's API. Over HTTP the host's remote worker announces again instead (protocol section 11.6). The outcome is the `ProvideResult`.",
+      "type": "object",
+      "properties": {
+        "op": {
+          "const": "provide"
+        },
+        "note": {
+          "description": "A comment for people.",
+          "type": "string"
+        },
+        "provides": {
+          "description": "Names of items of `host` to provide, per kind; the runner sends them as `hello` and the following `provide` would (a tool's specification, a controller's `capabilities`, a model's `features`).",
+          "$ref": "#/$defs/ProvidedKinds"
+        },
+        "withdraw": {
+          "description": "Names to withdraw, per kind.",
+          "$ref": "#/$defs/ProvidedKinds"
+        },
+        "expect": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must succeed, and its outcome must match this."
+        },
+        "error": {
+          "$ref": "#/$defs/Pattern",
+          "description": "The step must fail, with an error object that matches this."
+        },
+        "save": {
+          "$ref": "#/$defs/Save"
+        }
+      },
+      "required": [
+        "op"
+      ],
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "provides"
+          ]
+        },
+        {
+          "required": [
+            "withdraw"
+          ]
+        }
+      ],
+      "not": {
+        "required": [
+          "expect",
+          "error"
+        ]
+      }
     },
     "SendStep": {
       "description": "Write one line to the runtime's input: `line` as it is, `message` serialized compactly, or the bytes of `base64`. A line feed is added unless `newline` is false.",
@@ -1771,6 +2019,9 @@
         },
         {
           "$ref": "#/$defs/TranscriptStep"
+        },
+        {
+          "$ref": "#/$defs/ProvideStep"
         }
       ]
     },

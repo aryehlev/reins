@@ -852,6 +852,158 @@
           "internal"
         ]
       }
+    },
+    "/v1/workers/{worker}/leases/{lease}/artifacts/{ref}": {
+      "get": {
+        "operationId": "artifact_read",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Read part of an artifact for a leased request (sections 7.10 and 11.6; revision 1.4).",
+        "description": "Worker capability `artifacts`, negotiated in the announcement. Only while the lease is valid. The artifact must be referenced by the leased request or put by the same call; any other ref, and every ref starting with `x-`, is `not_found`, so an unreferenced artifact cannot be told from a missing one. `invalid_message` when `offset` is beyond the end.",
+        "x-reins-operation": "artifact_read",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          },
+          {
+            "$ref": "#/components/parameters/lease"
+          },
+          {
+            "$ref": "#/components/parameters/ref"
+          },
+          {
+            "$ref": "#/components/parameters/offset"
+          },
+          {
+            "$ref": "#/components/parameters/artifactLimit"
+          },
+          {
+            "$ref": "#/components/parameters/artifactRun"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A chunk of the artifact.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/host.schema.json#/$defs/ArtifactResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/LeaseExpired"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/DeadlineExceeded"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_capability",
+          "unauthorized",
+          "not_found",
+          "conflict",
+          "cancelled",
+          "lease_expired",
+          "validation_failed",
+          "deadline_exceeded",
+          "internal"
+        ]
+      }
+    },
+    "/v1/workers/{worker}/leases/{lease}/artifacts": {
+      "post": {
+        "operationId": "artifact_put",
+        "tags": [
+          "worker"
+        ],
+        "summary": "Create an artifact during a leased tool call (sections 7.10 and 11.6; revision 1.4).",
+        "description": "Worker capability `artifacts`, negotiated in the announcement. Only while the lease of an `invoke` of a tool is valid. `kind` is `json`, `text`, `log` or `binary`, never `diff`. The response follows the durable write; putting the same content again gives the same descriptor.",
+        "x-reins-operation": "artifact_put",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/worker"
+          },
+          {
+            "$ref": "#/components/parameters/lease"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "schema/common.schema.json#/$defs/ArtifactPut"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The descriptor of the stored artifact.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "schema/common.schema.json#/$defs/ArtifactRef"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/LeaseExpired"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "504": {
+            "$ref": "#/components/responses/DeadlineExceeded"
+          }
+        },
+        "x-reins-errors": [
+          "invalid_message",
+          "unsupported_capability",
+          "unauthorized",
+          "conflict",
+          "cancelled",
+          "lease_expired",
+          "validation_failed",
+          "deadline_exceeded",
+          "internal"
+        ]
+      }
     }
   },
   "components": {
@@ -970,6 +1122,15 @@
         "description": "Maximum number of bytes. Absent means 65536.",
         "schema": {
           "$ref": "schema/host.schema.json#/$defs/ArtifactParams/properties/limit"
+        }
+      },
+      "artifactRun": {
+        "name": "run",
+        "in": "query",
+        "required": false,
+        "description": "The run of the artifact: the run of the leased request or a descendant. Absent means the run of the leased request (section 7.10; revision 1.4).",
+        "schema": {
+          "$ref": "schema/common.schema.json#/$defs/RunId"
         }
       }
     },

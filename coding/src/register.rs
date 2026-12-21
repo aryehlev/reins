@@ -1,21 +1,25 @@
 //! Registration of the built-in controllers `coding.repair` and `coding.review`.
 //!
-//! Two ways, depending on where a run's tools come from:
+//! Three ways, depending on where a run's tools come from:
 //!
-//! * [`register`]: the engine's own factories. The engine constructs a built-in from
-//!   `config.controller.options` alone, so a factory knows only the tool specifications it was
-//!   given when it was registered: the engine's static tools.
-//! * [`builtin`], from an [`Extensions`](reins_core::extensions::Extensions) resolver whose runs
-//!   get tools per run (a host's `provides.tools`, worker or MCP tools): its `controller(run)`
-//!   sees the run and can build the controller with the specifications of exactly the run's
-//!   tools. A factory registered with [`register`] does not see such tools: an evidence name of
-//!   one maps to the `check` tool (see [`checks`](crate::checks)), and the loop then stops with
-//!   `blocked`, `data.reason` `check_unavailable`, when that check cannot run. See
-//!   `docs/missing-primitives.md`.
+//! * [`register_run_aware`] (revision 1.4, the one to use): run-aware factories. The engine
+//!   calls them after it resolved the run's tools, whatever their origin (the engine's own, a
+//!   host's `provides.tools`, worker or MCP tools), with the run's options, the specifications of
+//!   exactly the run's tools and its gate ([`ControllerSetup`]).
+//! * [`register`]: factories over options alone. A factory knows only the tool specifications it
+//!   was given when it was registered: the engine's static tools. It does not see tools a run
+//!   gets otherwise: an evidence name of one maps to the `check` tool (see
+//!   [`checks`](crate::checks)), and the loop then stops with `blocked`, `data.reason`
+//!   `check_unavailable`, when that check cannot run. Kept for existing callers.
+//! * [`builtin`], from an [`Extensions`](reins_core::extensions::Extensions) resolver: its
+//!   `controller(run)` sees the run and can build the controller with the specifications of the
+//!   run's tools.
 
 use std::sync::Arc;
 
-use reins_core::controller::{Controller, ControllerFactory};
+use reins_core::controller::{
+    Controller, ControllerFactory, ControllerSetup, RunControllerFactory,
+};
 use reins_core::EngineBuilder;
 use reins_protocol::common::ToolSpec;
 use reins_protocol::ErrorObject;
@@ -24,8 +28,52 @@ use serde_json::{Map, Value};
 use crate::repair::{Repair, REPAIR};
 use crate::review::{Review, REVIEW};
 
+/// Register the run-aware factories of [`REPAIR`] (`coding.repair`) and [`REVIEW`]
+/// (`coding.review`) on an engine builder (revision 1.4).
+///
+/// A run selects one with `config.controller = {"kind": "builtin", "name": "coding.repair",
+/// "options": {...}}`. When the run starts and whenever it is recovered, the engine resolves the
+/// run's tools and then calls the factory with the run's options, the specifications of exactly
+/// the run's tools and its gate ([`ControllerSetup`]): the loop knows every tool the run has,
+/// whatever serves it, and each name of `verify.require` whose evidence one of them produces
+/// becomes a check of the loop ([`Repair::gate`]). Bad options refuse `start` with
+/// `validation_failed` (stage `config`).
+#[must_use]
+pub fn register_run_aware(builder: EngineBuilder) -> EngineBuilder {
+    builder
+        .run_controller_factory(REPAIR, repair_run_factory(None))
+        .run_controller_factory(REVIEW, review_run_factory())
+}
+
+/// The run-aware factory of `coding.repair` (revision 1.4): the loop from the run's options
+/// (`defaults` when the run has none; `None` is `{}`), over the run's tools, with the run's gate
+/// names its tools produce as further checks.
+pub fn repair_run_factory(defaults: Option<Map<String, Value>>) -> Arc<RunControllerFactory> {
+    Arc::new(
+        move |setup: ControllerSetup<'_>| -> Result<Arc<dyn Controller>, ErrorObject> {
+            Repair::from_options(setup.options.or(defaults.as_ref()))?
+                .tools(setup.tools)
+                .gate(setup.verify_require().iter().map(|name| name.as_str()))
+                .build()
+        },
+    )
+}
+
+/// The run-aware factory of `coding.review` (revision 1.4): the reviewer from the run's options,
+/// over the run's tools.
+pub fn review_run_factory() -> Arc<RunControllerFactory> {
+    Arc::new(
+        |setup: ControllerSetup<'_>| -> Result<Arc<dyn Controller>, ErrorObject> {
+            Review::from_options(setup.options)?
+                .tools(setup.tools)
+                .build()
+        },
+    )
+}
+
 /// Register the controller factories [`REPAIR`] (`coding.repair`) and [`REVIEW`]
-/// (`coding.review`) on an engine builder.
+/// (`coding.review`) on an engine builder, over options alone. Prefer
+/// [`register_run_aware`].
 ///
 /// A run selects one with `config.controller = {"kind": "builtin", "name": "coding.repair",
 /// "options": {...}}`; the factory builds the controller from `options`

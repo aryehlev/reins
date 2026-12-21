@@ -1,0 +1,59 @@
+{
+  "v": 1,
+  "id": "p1",
+  "op": "provide",
+  "params": {
+    "provides": {
+      "controllers": [
+        {
+          "name": "script",
+          "capabilities": [
+            "input",
+            "signal",
+            "run_info"
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package"
+            ],
+            "additionalProperties": false
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ],
+      "models": [
+        {
+          "name": "vision",
+          "features": [
+            "image"
+          ]
+        }
+      ]
+    },
+    "withdraw": {
+      "tools": [
+        "ci.run"
+      ],
+      "policies": [
+        "strict"
+      ]
+    }
+  }
+}

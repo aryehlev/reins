@@ -59,9 +59,11 @@ const (
 // worker and the remote worker of ConnectHTTP list it themselves when they serve policies.
 const CapPolicies = "policies"
 
-// hostCapability reports whether name is a host capability the binding knows.
+// hostCapability reports whether name is a host capability the binding knows. CapProvide and
+// CapArtifacts are host capabilities on a host connection (they are worker capabilities on a
+// worker's): neither governs a run.
 func hostCapability(name string) bool {
-	return name == CapRemoteWorkers || name == CapWorkerPolicies
+	return name == CapRemoteWorkers || name == CapWorkerPolicies || name == CapProvide || name == CapArtifacts
 }
 
 // BaseCapabilities are always negotiated.
@@ -71,7 +73,7 @@ var BaseCapabilities = []string{CapModel, CapTool, CapFinish, CapFail}
 // them unless Options.Capabilities says otherwise.
 var AllCapabilities = []string{
 	CapModel, CapTool, CapFinish, CapFail, CapInput, CapCheckpoint, CapSignal, CapEmit,
-	CapChildren, CapVerify, CapWorkspaces, CapBudget, CapDeadline,
+	CapChildren, CapVerify, CapWorkspaces, CapBudget, CapDeadline, CapRunInfo,
 }
 
 // Side-effect classes that policy reasons about (section 5.2).

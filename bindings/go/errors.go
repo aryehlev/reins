@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
+	"time"
 )
 
 // Code is an error code: a member of the closed registry of protocol version 1 (section 4.2),
@@ -223,6 +226,61 @@ func CodeOf(err error) Code {
 // IsCode reports whether err's chain holds an *Error with the code.
 func IsCode(err error, code Code) bool {
 	return CodeOf(err) == code
+}
+
+// MaxRetryAfter bounds what RetryAfter returns. A runtime's ownership lease is its lease_ms
+// (60 s by default); a longer wait is better spent polling.
+const MaxRetryAfter = time.Hour
+
+// RetryAfter is data.retry_after_ms of a conflict error whose data.reason is run_owned
+// (sections 4.3 and 10.3, revision 1.4): how long, as the runtime that answered sees it, until
+// the lease of the process that owns the run expires, after which a resume can take the run
+// over. ok is false for any other error, and when the member is absent (the runtime does not
+// know, or it predates revision 1.4) or is not a non-negative integer. The duration is clamped
+// to MaxRetryAfter. A runtime may take a run over sooner (it may prove the owner has ended), so
+// the value is the longest sensible wait, not the shortest. examples/port waits that long, and
+// polls when the member is absent:
+//
+//	_, err := run.Resume(ctx)
+//	if wait, ok := reins.RetryAfter(err); ok {
+//		// another process owns the run for at most wait: resume again then
+//	}
+func RetryAfter(err error) (time.Duration, bool) {
+	var failure *Error
+	if !IsRunOwned(err) || !errors.As(err, &failure) {
+		return 0, false
+	}
+	var ms float64
+	switch value := failure.Data["retry_after_ms"].(type) {
+	case json.Number:
+		parsed, parseErr := strconv.ParseFloat(string(value), 64)
+		if parseErr != nil {
+			return 0, false
+		}
+		ms = parsed
+	case float64:
+		ms = value
+	case int:
+		ms = float64(value)
+	case int64:
+		ms = float64(value)
+	default:
+		return 0, false
+	}
+	if ms < 0 || ms != math.Trunc(ms) || math.IsInf(ms, 0) {
+		return 0, false
+	}
+	if ms >= float64(MaxRetryAfter/time.Millisecond) {
+		return MaxRetryAfter, true
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+// IsRunOwned reports whether err is a conflict with data.reason run_owned: another live process
+// owns the run (section 10.3); RetryAfter says how long its lease may still last.
+func IsRunOwned(err error) bool {
+	var failure *Error
+	return errors.As(err, &failure) && failure != nil && failure.Code == CodeConflict && failure.Data["reason"] == "run_owned"
 }
 
 // asError turns any error into the protocol's error object: an *Error in the chain as it is,

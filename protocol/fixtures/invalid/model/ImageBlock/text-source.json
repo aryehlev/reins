@@ -1,0 +1,8 @@
+{
+  "type": "image",
+  "source": {
+    "type": "text",
+    "media_type": "text/plain",
+    "data": "a picture"
+  }
+}

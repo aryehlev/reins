@@ -1,0 +1,75 @@
+{
+  "tools": [
+    {
+      "name": "workspace.read",
+      "description": "Read a file of the workspace.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "additionalProperties": false
+      },
+      "effects": [
+        "fs.read"
+      ],
+      "idempotent": true,
+      "path_args": [
+        "/path"
+      ]
+    },
+    {
+      "name": "parity",
+      "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "package": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "package"
+        ],
+        "additionalProperties": false
+      },
+      "effects": [
+        "fs.read",
+        "exec"
+      ],
+      "idempotent": true,
+      "isolation": "process"
+    }
+  ],
+  "models": [
+    {
+      "role": "coder",
+      "features": [
+        "structured",
+        "image"
+      ]
+    },
+    {
+      "role": "reviewer",
+      "features": []
+    }
+  ],
+  "verify": {
+    "require": [
+      "parity"
+    ]
+  },
+  "grants": [
+    "fs.read",
+    "fs.write",
+    "exec"
+  ],
+  "options": {
+    "max_attempts": 3
+  }
+}

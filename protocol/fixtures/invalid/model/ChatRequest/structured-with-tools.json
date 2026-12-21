@@ -1,0 +1,42 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Review the patch."
+    }
+  ],
+  "tools": [
+    {
+      "name": "check",
+      "description": "Run the checks.",
+      "input_schema": {
+        "type": "object"
+      }
+    }
+  ],
+  "structured": {
+    "name": "review",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "enum": [
+            "approve",
+            "revise"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "reasons"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

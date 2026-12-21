@@ -106,6 +106,8 @@ pub(crate) fn supported(children: bool) -> CapabilitySet {
     CapabilitySet::all()
         .iter()
         .filter(|capability| children || *capability != Capability::Children)
+        // `run_info` (revision 1.4) is offered once the engine sends it (phase 4, 4B and 4C).
+        .filter(|capability| *capability != Capability::RunInfo)
         .collect()
 }
 
@@ -662,7 +664,18 @@ async fn supervise(
                 Ok(None) => {}
                 Ok(Some(frame)) => match frame.class() {
                     MessageClass::Reply | MessageClass::StreamItem => peer.deliver(frame),
-                    MessageClass::Request | MessageClass::Notification => {}
+                    // Revision 1.4: the requests `artifact` and `put_artifact` need the worker
+                    // capability `artifacts`, which this runtime does not offer yet (section 2.2).
+                    MessageClass::Request => {
+                        if let Some(id) = frame.id() {
+                            let what = format!("the request `{}`", frame.op().unwrap_or_default());
+                            outbox.message(&ErrorReply::new(
+                                id.clone(),
+                                ErrorObject::unsupported_capability("artifacts", &what),
+                            ));
+                        }
+                    }
+                    MessageClass::Notification => {}
                 },
                 Err(rejection) => match rejection.disposition {
                     Disposition::ConnectionFault => {

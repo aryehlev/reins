@@ -1,0 +1,25 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "ci-runner",
+      "version": "1.4.0"
+    },
+    "capabilities": [
+      "model",
+      "tool"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "script",
+          "capabilities": [
+            "signal"
+          ]
+        }
+      ]
+    }
+  }
+}

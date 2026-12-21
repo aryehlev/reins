@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "w1",
+  "result": {
+    "artifact": {
+      "ref": "art_12",
+      "kind": "json",
+      "bytes": 114,
+      "media_type": "application/json"
+    },
+    "offset": 0,
+    "next": 114,
+    "eof": true,
+    "encoding": "utf8",
+    "content": "{\"suite\":\"parser\",\"cases\":412,\"failed\":[\"empty-input\",\"unicode-escape\"],\"seconds\":38.2,\"runner\":\"pytest-parity\"}  "
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "v": 1,
+  "id": "p3",
+  "op": "provide",
+  "params": {
+    "withdraw": {
+      "controllers": [
+        "script"
+      ],
+      "observers": [
+        "audit"
+      ]
+    }
+  }
+}

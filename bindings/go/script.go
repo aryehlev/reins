@@ -179,9 +179,10 @@ func (s *ScriptController) JournalLimit() int { return s.limit }
 
 // ScriptCapabilities are the protocol capabilities a script controller uses: those of the
 // Rust script controller (not signal, since a signal is not part of the journal, nor verify or
-// budget), children (Spawn and Join) and deadline, whose member a script ignores, so that its
-// decide context ends when the runtime stops waiting.
-var ScriptCapabilities = []string{CapModel, CapTool, CapFinish, CapFail, CapEmit, CapInput, CapCheckpoint, CapWorkspaces, CapChildren, CapDeadline}
+// budget), children (Spawn and Join), run_info (ScriptContext.RunInfo, never journaled) and
+// deadline, whose member a script ignores, so that its decide context ends when the runtime
+// stops waiting.
+var ScriptCapabilities = []string{CapModel, CapTool, CapFinish, CapFail, CapEmit, CapInput, CapCheckpoint, CapWorkspaces, CapChildren, CapRunInfo, CapDeadline}
 
 // Capabilities are ScriptCapabilities (CapabilityDeclarer): Connect without
 // Options.Capabilities offers no more on a connection that serves a script.
@@ -209,11 +210,15 @@ func (t ToolOutcome) Decode(v any) error { return decodeRaw(t.Value, v) }
 
 // ScriptContext is what a script receives: the task input and the actions.
 type ScriptContext struct {
-	input json.RawMessage
-	run   string
+	input   json.RawMessage
+	run     string
+	runInfo *RunInfo
 
 	mu     sync.Mutex
 	replay *replay
+	// finishing are the workspaces SuccessIn selected for the run's outcome (Trial.Close
+	// leaves them).
+	finishing []string
 }
 
 type scriptRequest struct {
@@ -663,6 +668,9 @@ func (s *ScriptContext) SuccessIn(workspace string, output any) (Outcome, error)
 	}
 	outcome, err := s.Success(output)
 	outcome.workspace = workspace
+	s.mu.Lock()
+	s.finishing = append(s.finishing, workspace)
+	s.mu.Unlock()
 	return outcome, err
 }
 
@@ -832,7 +840,7 @@ func (s *ScriptController) decide(ctx context.Context, call DecideCall) (Decisio
 	}
 
 	r := &replay{journal: journal}
-	sc := &ScriptContext{input: nonEmpty(call.Input, "null"), run: call.Run, replay: r}
+	sc := &ScriptContext{input: nonEmpty(call.Input, "null"), run: call.Run, runInfo: call.RunInfo, replay: r}
 	var scriptID atomic.Int64
 	type finished struct {
 		outcome  Outcome

@@ -9,11 +9,11 @@ use serde::de::{self, Deserializer, Error as _};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
-use crate::adapter::{CancelOp, HelloOp};
+use crate::adapter::{CancelOp, HelloOp, PutArtifactOp, PutArtifactParams};
 use crate::common::{
     string_enum, ApprovalDecision, ArtifactRef, BaseHashes, BoundEvidence, Capabilities, DiffRef,
-    EffectClasses, JsonSchema, NamedItem, Paths, PeerInfo, ProtocolRange, RunStatus, ToolSpec,
-    Usage, WorkspaceSpec,
+    EffectClasses, JsonSchema, NamedItem, Paths, PeerInfo, ProtocolRange, ProvidedController,
+    ProvidedModel, RunStatus, ToolSpec, Usage, WorkspaceSpec,
 };
 use crate::config::RunConfig;
 use crate::envelope::{Empty, Extensions, Reply, Request, Version};
@@ -71,6 +71,11 @@ string_constant! {
 }
 
 string_constant! {
+    /// The `op` of a provide request: `"provide"` (section 8.15, revision 1.4).
+    ProvideOp = "provide"
+}
+
+string_constant! {
     /// The `op` of an event notification: `"event"`.
     EventOp = "event"
 }
@@ -80,7 +85,9 @@ string_constant! {
     EndOp = "end"
 }
 
-/// What the host serves on its own connection.
+/// What the host serves on its own connection, as its `hello` states it. With the host capability
+/// `provide` the host changes it later ([`ProvideParams`], section 8.15, revision 1.4); `hello`
+/// never carries the members that `provide` adds.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostProvides {
@@ -93,9 +100,99 @@ pub struct HostProvides {
     /// Model providers, invoked as `model:<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<NamedItem>>,
-    /// Policies, invoked as `policy:<name>`. Only a host can provide them.
+    /// Policies, invoked as `policy:<name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policies: Option<Vec<NamedItem>>,
+}
+
+/// Items a host adds with `provide` (section 8.15). An item whose kind and name the host already
+/// provides replaces it. At least one member. Revision 1.4.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostProvision {
+    /// Controllers, invoked with `decide`, each with the capabilities it handles if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<Vec<ProvidedController>>,
+    /// Tools, invoked as `tool:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ToolSpec>>,
+    /// Model providers, invoked as `model:<name>`, each with its chat features if it has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<ProvidedModel>>,
+    /// Policies, invoked as `policy:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<NamedItem>>,
+    /// Context builders, invoked as `context:<name>` (section 7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_builders: Option<Vec<NamedItem>>,
+    /// Observers, invoked as `observer:<name>` (section 7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observers: Option<Vec<NamedItem>>,
+}
+
+/// Names a host stops providing with `provide`, per kind (section 8.15). A name the host does not
+/// provide is ignored. At least one member. Revision 1.4.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostWithdrawal {
+    /// Controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controllers: Option<Vec<Name>>,
+    /// Tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Name>>,
+    /// Model providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<Name>>,
+    /// Policies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policies: Option<Vec<Name>>,
+    /// Context builders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_builders: Option<Vec<Name>>,
+    /// Observers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observers: Option<Vec<Name>>,
+}
+
+/// `params` of `provide` (section 8.15): what to add or replace, and what to stop providing. At
+/// least one member. Revision 1.4.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvideParams {
+    /// Items to add or replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provides: Option<HostProvision>,
+    /// Names to stop providing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdraw: Option<HostWithdrawal>,
+}
+
+/// The names a host connection provides, per kind, each list sorted (section 8.15). Revision
+/// 1.4.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedNames {
+    /// Controllers.
+    pub controllers: Vec<Name>,
+    /// Tools.
+    pub tools: Vec<Name>,
+    /// Model providers.
+    pub models: Vec<Name>,
+    /// Policies.
+    pub policies: Vec<Name>,
+    /// Context builders.
+    pub context_builders: Vec<Name>,
+    /// Observers.
+    pub observers: Vec<Name>,
+}
+
+/// `result` of `provide`. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvideResult {
+    /// What the connection provides after the request.
+    pub provides: ProvidedNames,
 }
 
 /// What to do.
@@ -765,6 +862,16 @@ pub type ResultReply = Reply<ResultResult>;
 pub type ArtifactRequest = Request<ArtifactOp, ArtifactParams>;
 /// Successful reply to `artifact`.
 pub type ArtifactReply = Reply<ArtifactResult>;
+/// `provide`: change what the host serves on its connection. Host capability `provide`; pipe
+/// only. Revision 1.4.
+pub type ProvideRequest = Request<ProvideOp, ProvideParams>;
+/// Successful reply to `provide`.
+pub type ProvideReply = Reply<ProvideResult>;
+/// `put_artifact`: create an artifact during an `invoke` in flight on the host connection.
+/// Host capability `artifacts`; pipe only. Revision 1.4.
+pub type PutArtifactRequest = Request<PutArtifactOp, PutArtifactParams>;
+/// Successful reply to `put_artifact`: the descriptor of the stored artifact.
+pub type PutArtifactReply = Reply<ArtifactRef>;
 
 macro_rules! host_requests {
     ($( $(#[$meta:meta])* $variant:ident($request:ty) = $op:literal, )+) => {
@@ -857,6 +964,10 @@ host_requests! {
     Result(ResultRequest) = "result",
     /// `artifact`: read part of an artifact.
     Artifact(ArtifactRequest) = "artifact",
+    /// `provide`: change what the host serves on its connection. Revision 1.4.
+    Provide(ProvideRequest) = "provide",
+    /// `put_artifact`: create an artifact during an `invoke` in flight. Revision 1.4.
+    PutArtifact(PutArtifactRequest) = "put_artifact",
 }
 
 impl<'de> Deserialize<'de> for HostRequest {
@@ -1006,7 +1117,55 @@ mod tests {
                 "{bad}"
             );
         }
-        assert_eq!(HostRequest::OPS.len(), 11);
+        assert_eq!(HostRequest::OPS.len(), 13);
+    }
+
+    #[test]
+    fn provide_and_put_artifact_are_host_requests() {
+        // Section 8.15: a registration and a withdrawal in one request; the reply lists what the
+        // connection now serves.
+        let text = json!({"v": 1, "id": "h7", "op": "provide", "params": {
+            "provides": {"tools": [{
+                "name": "search", "description": "Search the code.",
+                "input_schema": {"type": "object"}, "effects": ["fs.read"], "idempotent": true
+            }]},
+            "withdraw": {"models": ["fast"]}
+        }});
+        let request: HostRequest = serde_json::from_value(text.clone()).unwrap();
+        let HostRequest::Provide(provide) = &request else {
+            panic!("{request:?}")
+        };
+        let withdraw = provide.params.withdraw.as_ref().unwrap();
+        assert_eq!(
+            withdraw.models.as_deref(),
+            Some(&["fast".parse().unwrap()][..])
+        );
+        assert_eq!(serde_json::to_value(&request).unwrap(), text);
+        // "At least one member" is the schema's rule (`minProperties`), checked when the message is
+        // validated; the type itself takes an empty `params`.
+        assert!(serde_json::from_value::<HostRequest>(
+            json!({"v": 1, "id": "h7", "op": "provide", "params": {}})
+        )
+        .is_ok_and(|request| matches!(request, HostRequest::Provide(_))));
+        let reply = json!({"v": 1, "id": "h7", "result": {"provides": {
+            "controllers": [], "tools": ["search"], "models": [], "policies": [],
+            "context_builders": [], "observers": []
+        }}});
+        let reply: ProvideReply = serde_json::from_value(reply).unwrap();
+        assert_eq!(reply.result.provides.tools, ["search"]);
+
+        // Section 8.16: one artifact put while a tool call runs, answered with its reference.
+        let text = json!({"v": 1, "id": "h8", "op": "put_artifact", "params": {
+            "invoke": "i3", "kind": "binary", "content": "AAEC", "encoding": "base64",
+            "media_type": "application/octet-stream"
+        }});
+        let request: HostRequest = serde_json::from_value(text.clone()).unwrap();
+        let HostRequest::PutArtifact(put) = &request else {
+            panic!("{request:?}")
+        };
+        assert_eq!(put.params.artifact().encoding(), ArtifactEncoding::Base64);
+        assert_eq!(serde_json::to_value(&request).unwrap(), text);
+        assert_eq!(request.op(), "put_artifact");
     }
 
     #[test]

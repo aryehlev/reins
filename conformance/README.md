@@ -149,7 +149,7 @@ value of the scenario (member names are not changed):
 | `{repo}` | The root of the repository, canonical: worker scenarios name the workers' source files with it. |
 | `{python}` | The absolute path of a Python 3.10 or later interpreter: the one running the runner (Python runner), or `python3` on `PATH`. |
 | `{node}` | The absolute path of a Node.js 22.18 or later (it runs `.ts` files): the one running the runner (TypeScript runner), or `node` on `PATH`. |
-| `{gobin}` | A directory holding the Go test workers, built once per runner process with `go -C {repo}/bindings/go build -o <dir>/ ./worker/internal/testworkers/...`, the first time a scenario names `{gobin}`. `go` is the toolchain running the runner (Go runner) or `go` on `PATH`; without one the scenario fails and says so. The directory holds `controller`, `texttool` and `remote` (with `.exe` on Windows). |
+| `{gobin}` | A directory holding the Go test workers, built once per runner process with `go -C {repo}/bindings/go build -o <dir>/ ./worker/internal/testworkers/...`, the first time a scenario names `{gobin}`. `go` is the toolchain running the runner (Go runner) or `go` on `PATH`; without one the scenario fails and says so. The directory holds `controller`, `texttool`, `remote`, `policies` and, since protocol revision 1.4, `extensions` (with `.exe` on Windows). |
 
 A runner looks for an interpreter only when the scenario names its placeholder; when there is none,
 the scenario fails and says which interpreter it needs. Then the runner writes `files`, and it
@@ -169,10 +169,23 @@ cannot express `fake` scenarios. That is a failure, not a skip, unless the scena
 
 For `runtime` and `fake`, connecting includes the hello exchange (protocol section 3). The host's
 hello offers `protocol {"min": 1, "max": 1}`, the host's `capabilities`, and a `provides` list of
-the controllers, tools (with their specification), models and policies in `host`. A hello reply
-whose `protocol` is not 1 must fail the connection with `unsupported_version`. Connecting fails
-when the scenario has `connect` and connecting succeeded, when connecting failed and the scenario
-has no `connect`, and when the error does not match `connect.error`.
+the controllers, tools (with their specification), models and policies in `host`, except those
+`host.deferred` names. A hello reply whose `protocol` is not 1 must fail the connection with
+`unsupported_version`. Connecting fails when the scenario has `connect` and connecting succeeded,
+when connecting failed and the scenario has no `connect`, and when the error does not match
+`connect.error`.
+
+<a id="connecting"></a>**The provide that follows hello** (protocol sections 3.2 and 8.15, revision
+1.4). `hello` cannot carry a controller's `capabilities`, a model's `features`, context builders or
+observers. When the host offers the host capability `provide` and the runtime's hello reply lists
+it, connecting goes on with one `provide` request, before the first step, whose `provides` holds
+every controller of `host` that has `capabilities` (`{name, capabilities}`), every model that has
+`features` (`{name, features}`), and every context builder and observer (`{name}`), except those
+`host.deferred` names; it is not sent when there are none. This is what the bindings' own connect
+does for a host whose served items need it. Without `provide` on both sides nothing more is sent:
+controllers and models are served as `hello` provided them, without those members, and the host
+serves no context builder and no observer. The handshake's `provide` is not a step, and a
+`restart` repeats it.
 
 ### The HTTP transport
 
@@ -215,7 +228,15 @@ Over HTTP, the runner:
    response lists `policies` it announces again with them. A policy query reaches it as a leased
    `invoke` of `policy:<name>`. A `start` names such a policy as
    `{"kind": "worker", "worker": "conformance-host", "name": ...}` itself; the runner does not
-   rewrite a policy of kind `host`.
+   rewrite a policy of kind `host`. In the same way (revision 1.4), when the host has what
+   [the provide that follows hello](#connecting) would send, the remote worker lists the worker
+   capability `provide` in its first announcement, and once the response lists `provide` it
+   announces again with the controllers' `capabilities`, the models' `features` and the context
+   builders and observers. It lists the worker capability `artifacts` when a tool of the host has
+   `puts`, and a put is then the lease step `artifact_put`. The `deferred` items are left out of
+   the announcements until a `provide` step names them; a `provide` step announces again with the
+   provides changed (the binding's update of a remote worker), and its outcome is the
+   `ProvideResult` of what the worker now announces.
 4. Plays the steps. Host operations are the requests of section 11.4, subscriptions are event
    streams (section 11.5) that reconnect with `Last-Event-ID` and deliver each durable event once,
    and errors come back as the same protocol error objects as over pipes. An answer that is not one
@@ -349,7 +370,8 @@ them.
 | `artifact` | `run`, `ref`, `offset?`, `limit?` | One `artifact` call. | The chunk: `{artifact, offset, next, eof, encoding, content}`. |
 | `read_artifact` | `run`, `ref` | Reads the whole artifact with the binding's own reader when it has one (that reader must check the content against the descriptor). Otherwise it reads chunks from offset 0 until `eof` and checks the content itself: each chunk's `offset` is the requested one, `next` equals the number of bytes read so far, the total equals `artifact.bytes`, and its SHA-256 equals `artifact.digest`. A failed check fails the step. | `{artifact, size, text, json?}`: the descriptor, the byte count, the content as a string (`null` when it is not UTF-8), and the content parsed as JSON when it parses. |
 | `await` | `run`, `status` or `event`, `timeout_ms?` | With `status`: calls `result` with `wait_ms` of at most 1000 until the run has that status. It fails at once when the run reaches a different final status (`completed`, `failed`, `cancelled`). With `event`: reads `events` from cursor 0 (`wait_ms` at most 1000) until a durable event matches the pattern. It fails when the page says `done` first. | With `status`: the `result` result. With `event`: the first matching event. |
-| `calls` | `kind`, `name`, `expect`, `timeout_ms?` | Waits until what the host's handler `kind` (`controller`, `tool`, `model`, `policy`) `name` has seen matches `expect`. | `{invoked, cancelled, requests}`. See [Records](#records). |
+| `calls` | `kind`, `name`, `expect`, `timeout_ms?` | Waits until what the host's handler `kind` (`controller`, `tool`, `model`, `policy`, and since revision 1.4 `context_builder` and `observer`) `name` has seen matches `expect`. | `{invoked, cancelled, requests}`, for an observer also `events`. See [Records](#records). |
+| `provide` | `provides?`, `withdraw?` (at least one) | `provide` through the binding's API (protocol section 8.15, revision 1.4). `provides` names items of `host` per kind (`controllers`, `tools`, `models`, `policies`, `context_builders`, `observers`); the runner sends each as `hello` and [the provide that follows it](#connecting) would (a tool with its specification, a controller with its `capabilities`, a model with its `features`) and serves it from then on. `withdraw` names what to withdraw per kind; names the host does not serve are sent too. Over HTTP the host's remote worker announces again with the provides changed (see [The HTTP transport](#the-http-transport)). | The `ProvideResult`: `{provides}` with all six kinds, each sorted. |
 | `restart` | `mode` | `kill`: kills the runtime process at once, as a crash would. `close`: closes its standard input and waits for it to exit. Then it connects a new runtime process with the same arguments, the same scenario directory and the same host. See [Restarting the runtime](#restarting-the-runtime). | None. |
 | `release` | `hold` | Lets every reply of a host-served tool or model that waits on `hold` go, and every later one at once (see [The host](#the-host)). | None. |
 | `files` | `expect` | Reads every path named in `expect`, relative to the scenario directory. | An object that maps each path to its content as text, or to `null` when the file does not exist. `expect` is the only member, and it must match. |
@@ -413,11 +435,14 @@ tools, models and policies.
 
 | Member | Meaning |
 |---|---|
-| `capabilities` | The capabilities offered in hello. Absent means all of version 1: `model`, `tool`, `finish`, `fail`, `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget` and, since protocol revision 1.4, `deadline`. |
-| `controllers` | Name to `{decisions: [...]}`. |
-| `tools` | Name to a tool specification (`description`, `input_schema`, `output_schema?`, `effects`, `idempotent`, `isolation?`, protocol section 5.2) plus `replies`. |
-| `models` | Name to `{replies: [...]}`. |
+| `capabilities` | The capabilities offered in hello. Absent means all of version 1 up to `deadline`: `model`, `tool`, `finish`, `fail`, `input`, `checkpoint`, `signal`, `emit`, `children`, `verify`, `workspaces`, `budget` and, since protocol revision 1.4, `deadline`. `run_info` and the host capabilities `provide` and `artifacts` (revision 1.4) are offered only when listed. |
+| `controllers` | Name to `{capabilities?, decisions: [...]}`. `capabilities` (revision 1.4) is what the controller declares (`ProvidedController.capabilities`, protocol section 3.2); it travels in [the provide that follows hello](#connecting). |
+| `tools` | Name to a tool specification (`description`, `input_schema`, `output_schema?`, `effects`, `idempotent`, `isolation?`, protocol section 5.2) plus `puts?` (revision 1.4) and `replies`. |
+| `models` | Name to `{features?, replies: [...]}`. `features` (revision 1.4) are the chat features the model declares (`structured`, `image`, `document`, protocol section 7.7); they travel like a controller's `capabilities`. |
 | `policies` | Name to `{rules: [...]}`. |
+| `context_builders` | (revision 1.4) Name to `{replies: [...]}`: a context builder (protocol section 7.9), invoked as `context:<name>`, provided in the provide that follows hello. |
+| `observers` | (revision 1.4) Name to `{replies?: [...]}`: an observer (protocol section 7.9), invoked as `observer:<name>` with batches of events, provided in the provide that follows hello. Without `replies` it answers every batch with `{}`. |
+| `deferred` | (revision 1.4) Names of items above, per kind (`controllers`, `tools`, `models`, `policies`, `context_builders`, `observers`), that the host does not provide when it connects: neither `hello` nor the provide that follows it names them, until a [`provide` step](#binding-steps-runtime-and-fake) does. |
 
 **Controllers.** A decide request for controller `c` is answered from `c.decisions`. The request's
 `state.step` (0 when the state has no `step`) selects decision `n`, and the reply's `state` is
@@ -443,9 +468,10 @@ host's remote worker, like the parent's. A step's `run` is not a template, so st
 by the IDs that the reference runtime derives, `<parent>/<revision>/<key>` (the child `a` of the
 `spawn` that run `fan` decided at revision 0 is `fan/0/a`). Runners need no new step for children.
 
-**Tools and models.** The n-th invocation of a handler (n counted from 0 over the whole scenario,
-across restarts) gets `replies[n]`, and once the list is exhausted every further invocation gets the
-last item. A reply:
+**Tools, models, context builders and observers.** The n-th invocation of a handler (n counted
+from 0 over the whole scenario, across restarts) gets `replies[n]`, and once the list is exhausted
+every further invocation gets the last item. A context builder's `value` is a `ContextValue`, and an
+observer's value is ignored by the runtime (protocol section 7.9). A reply:
 
 * `progress` (templates): sent first, in order, as stream items (`{"v": 1, "id": ..., "delta": ...}`).
 * Then exactly one of these:
@@ -459,6 +485,16 @@ last item. A reply:
   names this hold (at once when one already has), then reply. Meanwhile a `cancel` ends the
   invocation as with `block`. Over HTTP the invocation is a lease of the host's remote worker,
   which keeps it alive while it waits, across a `restart` too (see below).
+
+**Puts** (revision 1.4). A tool with `puts` creates those artifacts on every invocation, in order,
+after the progress items and before it replies or waits on a `hold`: each item is the `params` of a
+`put_artifact` without `invoke` (`kind` `json`, `text`, `log` or `binary`, `content`, `encoding?`,
+`media_type?`; protocol sections 7.10 and 8.16). On the pipe the binding sends the host operation
+`put_artifact` naming the invocation (host capability `artifacts`); over HTTP the host's remote
+worker sends the lease step `artifact_put`. The view of the invocation gains `puts`, the
+`ArtifactRef`s in order, which a reply's `value` reads with `$from` (`{"$from": "/puts/0/ref"}`), and
+the recorded view has them too. A put that fails is a problem, and the handler replies with its
+error.
 
 **Policies.** The first rule whose `when` pattern matches the policy query (the invocation's `args`,
 a PolicyQuery, protocol section 8.12) decides: the reply is `{decision, reason?, deadline_ms?}`
@@ -475,14 +511,18 @@ query's `deadline_ms` (at most 60 s). `permissions-host-policy-cancelled` and
 | Handler | View |
 |---|---|
 | controller | The decide request without `v` and `op`: `id`, `run`, `controller`, `state`, `event`, `budget`, and so on. |
-| tool | `{"args": ..., "workspace": ...}`. `workspace` is present when the invocation carries a workspace handle. |
+| tool | `{"args": ..., "workspace": ..., "puts": ...}`. `workspace` is present when the invocation carries a workspace handle, `puts` when the tool has `puts`. |
 | model | `{"args": ...}`. |
 | policy | The query, which is the invocation's `args`. |
+| context builder | `{"args": ..., "options": ..., "workspace": ...}` (revision 1.4): `args` is the `ContextArgs` (`role`, `args`, `max_tokens?`, `max_bytes?`), `options` the invocation's `options` and `workspace` its workspace handle, each present when the invocation carries it. |
+| observer | The batch, which is the invocation's `args`: `{"events": [...], "dropped"?: n}` (revision 1.4). |
 
 <a id="records"></a>**Records.** For each handler the runner keeps `{invoked, cancelled, requests}`:
 the number of invocations, the number of those that ended by cancellation (`block` replies and `block`
-policy rules only), and the views of the requests in arrival order. Records persist across
-`restart`, so `calls` sees both processes. A decide request is recorded before it is checked.
+policy rules only), and the views of the requests in arrival order. For an observer it also keeps
+`events`: the events of all its batches, in the order they arrived, so that a pattern need not know
+how the runtime cut them into batches. Records persist across `restart`, so `calls` sees both
+processes. A decide request is recorded before it is checked.
 
 **Problems.** Anything a correct runtime never does is a problem that fails the scenario after the
 current step: a decide request for a controller the host does not serve, one that `expect` refuses,
@@ -509,7 +549,9 @@ Recovery scenarios restart the runtime in the middle of a run (protocol section 
    (`workers-remote-durable-lease`).
 2. The runner connects again exactly as at the start: same binary, same `runtime.args` (which name
    the SQLite store and the state directory under `{tmp}`), same working directory, same host
-   (capabilities, `provides`, handlers). The new connection's handshake is not a step.
+   (capabilities, `provides`, handlers) and, when both sides list `provide`, the same
+   [provide that follows hello](#connecting), still without `deferred` items, even those that a
+   `provide` step added before the restart. The new connection's handshake is not a step.
 3. Saved variables and records are kept, and so are reply counters. The next step talks to the new
    process.
 
@@ -549,11 +591,60 @@ status 3 during the call. The runtime reconciles the interrupted effect at once 
 Every runner plays them through its own binding, so each worker SDK is checked with a Rust, Go,
 Python and TypeScript host. `worker_packages` names the SDKs a scenario runs, and MATRIX.md has a
 "Worker packages" table of them. The Go test workers live in
-`bindings/go/worker/internal/testworkers/{controller,texttool,remote}`: `texttool` serves
+`bindings/go/worker/internal/testworkers/{controller,texttool,remote,extensions}`: `texttool` serves
 `text.words` (`{"text"}` to `{"words", "served_by": "go"}` with the evidence `words`, summary
-`<n> words`), `remote` serves the same tool as a remote worker, and `controller` serves `go-words`.
+`<n> words`), `remote` serves the same tool as a remote worker, `controller` serves `go-words`, and
+`extensions` is the Go [extensions test worker](#the-extensions-test-worker).
 These scenarios need Python 3.10 or later, Node.js 22.18 or later and, for `{gobin}`, a Go toolchain
 wherever they run (see [placeholders](#the-scenario-directory-and-placeholders)).
+
+#### The extensions test worker
+
+The worker scenarios of protocol revision 1.4 (`workers-run-info`,
+`workers-controller-capabilities`, `workers-context-builder` and `workers-artifacts`) run one test
+worker of each worker SDK, the same program for all four, started by the runtime as a process
+(`config.workers`, protocol section 8.12) over pipes and over HTTP alike:
+
+| SDK | Command |
+|---|---|
+| Python | `{python} {repo}/bindings/python/tests/workers/extensions_worker.py`, with `env` `PYTHONPATH` `{repo}/bindings/python/src` |
+| TypeScript | `{node} {repo}/bindings/typescript/test/workers/extensions-worker.ts` |
+| Go | `{gobin}/extensions`, built from `bindings/go/worker/internal/testworkers/extensions` |
+
+Its hello result offers `model`, `tool`, `finish`, `fail` and `run_info` and the worker
+capabilities `provide` and `artifacts` (protocol sections 3.2 and 3.3). Every value it returns and
+every output it finishes with has a member `served_by`: `"python"`, `"typescript"` or `"go"`. It
+serves:
+
+* Controller `ext.run-info`, which declares no capabilities. At its first decide request it
+  finishes with `{"run_info": ..., "served_by": ...}`: the request's `run_info`, or `null` when the
+  request has none.
+* Controller `ext.signals`, which declares `input` and `signal` in the provide that follows its
+  hello. At its first decide request it asks for input (`{"type": "input", "prompt": "Steer?"}`).
+  At the decide request that carries the input's response it finishes with
+  `{"signals": [...], "value": ..., "served_by": ...}`: the `input` of each item of the request's
+  `signals`, in order (an empty list without them), and the response's value.
+* Controller `ext.plain`, which declares `input` only. It asks for input like `ext.signals` and
+  then finishes with `{"value": ..., "served_by": ...}`.
+* Tool `ext.capture` (`{"content": string}`, `effects` `[]`, `idempotent` `true`). It puts an
+  artifact of kind `json` whose content is `args.content`, media type `application/json`; puts an
+  artifact of kind `text` with the content `not for parity` and keeps its reference in memory for
+  the run; then tries to put an artifact of kind `diff`, which the runtime refuses, and keeps the
+  error's code (`invalid_message`; an SDK that refuses such a put before sending it uses the same
+  code). It returns `{"ref": <the json artifact's ref>, "diff_refused": <code>, "served_by": ...}`.
+* Tool `ext.parity` (`{"baseline": string}`, `effects` `[]`, `idempotent` `true`). It reads the
+  artifact `args.baseline` and parses its content as JSON, then reads the reference that
+  `ext.capture` kept for the run and keeps the error's code (`not_found`: no request of this call
+  names it, protocol section 7.10). It returns
+  `{"baseline": <the parsed content>, "secret": <code>, "served_by": ...}`.
+* Context builder `ext.context` (protocol section 7.9). It returns the invocation's `args.args`
+  with the message `{"role": "user", "content": "Context from <sdk>."}` before the first message
+  (`<sdk>` is the `served_by` value), and `items`
+  `[{"source": "worker", "ref": "<sdk>", "bytes": <the message's content length in UTF-8 bytes>, "selected": true}]`.
+
+A reference the worker reads or puts is checked by the runtime, not by the worker: the worker does
+not check what it reads, so a runtime that answered a read it must refuse fails the scenario through
+the values above.
 
 #### Remote workers
 

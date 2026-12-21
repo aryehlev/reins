@@ -1,0 +1,55 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-artifacts",
+  "category": "workers",
+  "title": "Two tools of one worker of each worker SDK create and read artifacts during their calls",
+  "description": "The extensions test worker of each worker SDK (conformance/README.md, \"The extensions test worker\") negotiates the worker capability artifacts (revision 1.4). Its tool ext.capture puts the json baseline it is given and a text artifact it keeps to itself, tries a put of kind diff, which fails with invalid_message, and returns the baseline's reference. The host's controller passes that reference to ext.parity, which reads the baseline (the reference is in its args) and then the kept artifact, which another call created and its request does not name: not_found. For a worker of each SDK the host reads the baseline back. Played over pipes (worker requests artifact and put_artifact) and over HTTP (the worker is still a process; section 7.10).",
+  "spec": ["7.10", "3.3", "8.11", "5.4"],
+  "capabilities": ["artifacts", "tool", "finish"],
+  "worker_packages": ["python", "typescript", "go"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "pair": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "ext.capture", "args": {"content": "{\"failed\":[\"empty-input\"]}"}}},
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "ext.capture",
+                "value": {"ref": {"$type": "string"}, "diff_refused": "invalid_message"}
+              }
+            },
+            "action": {"type": "tool", "name": "ext.parity", "args": {"baseline": {"$from": "/event/value/ref"}}}
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "ext.parity",
+                "value": {"baseline": {"$exact": {"failed": ["empty-input"]}}, "secret": "not_found"}
+              }
+            },
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "start", "run": "artifacts-python", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "pair"}, "tools": ["ext.capture", "ext.parity"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{python}", "{repo}/bindings/python/tests/workers/extensions_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}}}},
+    {"op": "await", "run": "artifacts-python", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"baseline": {"failed": ["empty-input"]}, "secret": "not_found", "served_by": "python"}}}},
+    {"op": "await", "run": "artifacts-python", "event": {"type": "tool.completed", "tool": "ext.capture"}, "save": {"baseline_python": "/value/ref"}},
+    {"op": "read_artifact", "run": "artifacts-python", "ref": {"$var": "baseline_python"}, "expect": {"artifact": {"kind": "json", "media_type": "application/json"}, "json": {"$exact": {"failed": ["empty-input"]}}}},
+    {"op": "start", "run": "artifacts-typescript", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "pair"}, "tools": ["ext.capture", "ext.parity"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/extensions-worker.ts"]}}}},
+    {"op": "await", "run": "artifacts-typescript", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"baseline": {"failed": ["empty-input"]}, "secret": "not_found", "served_by": "typescript"}}}},
+    {"op": "await", "run": "artifacts-typescript", "event": {"type": "tool.completed", "tool": "ext.capture"}, "save": {"baseline_typescript": "/value/ref"}},
+    {"op": "read_artifact", "run": "artifacts-typescript", "ref": {"$var": "baseline_typescript"}, "expect": {"artifact": {"kind": "json", "media_type": "application/json"}, "json": {"$exact": {"failed": ["empty-input"]}}}},
+    {"op": "start", "run": "artifacts-go", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "pair"}, "tools": ["ext.capture", "ext.parity"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{gobin}/extensions"]}}}},
+    {"op": "await", "run": "artifacts-go", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"$exact": {"baseline": {"failed": ["empty-input"]}, "secret": "not_found", "served_by": "go"}}}},
+    {"op": "await", "run": "artifacts-go", "event": {"type": "tool.completed", "tool": "ext.capture"}, "save": {"baseline_go": "/value/ref"}},
+    {"op": "read_artifact", "run": "artifacts-go", "ref": {"$var": "baseline_go"}, "expect": {"artifact": {"kind": "json", "media_type": "application/json"}, "json": {"$exact": {"failed": ["empty-input"]}}}}
+  ]
+}

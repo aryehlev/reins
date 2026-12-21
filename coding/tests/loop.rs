@@ -167,17 +167,14 @@ impl Driver {
     }
 
     fn call(&self, event: ControllerEvent) -> DecideCall {
-        DecideCall {
-            id: Id::new(format!("run_1/{}", self.revision)).unwrap(),
-            run: Id::new("run_1").unwrap(),
-            revision: self.revision,
-            controller: None,
-            input: self.input.clone(),
-            state: self.state.clone(),
+        DecideCall::new(
+            Id::new(format!("run_1/{}", self.revision)).unwrap(),
+            Id::new("run_1").unwrap(),
+            self.revision,
+            self.input.clone(),
+            self.state.clone(),
             event,
-            signals: None,
-            budget: None,
-        }
+        )
     }
 
     fn step(&mut self, event: ControllerEvent) -> Action {
@@ -1394,16 +1391,15 @@ async fn configure_turns_the_agents_verify_into_checks_of_the_loop() {
     Repair::new().max_repairs(2).configure(&mut config).unwrap();
     // lint: no known tool produces it (no tool named lint, no check tool); it stays the gate's.
     assert_eq!(config.verify, ["parity", "lint"]);
-    let decide = |event: ControllerEvent, state: Map<String, Value>, revision: u64| DecideCall {
-        id: Id::new(format!("run_1/{revision}")).unwrap(),
-        run: Id::new("run_1").unwrap(),
-        revision,
-        controller: None,
-        input: task(),
-        state,
-        event,
-        signals: None,
-        budget: None,
+    let decide = |event: ControllerEvent, state: Map<String, Value>, revision: u64| {
+        DecideCall::new(
+            Id::new(format!("run_1/{revision}")).unwrap(),
+            Id::new("run_1").unwrap(),
+            revision,
+            task(),
+            state,
+            event,
+        )
     };
     let first = config
         .controller

@@ -1,0 +1,12 @@
+{
+  "tools": [],
+  "models": [
+    {
+      "role": "coder",
+      "features": [
+        "audio"
+      ]
+    }
+  ],
+  "grants": []
+}

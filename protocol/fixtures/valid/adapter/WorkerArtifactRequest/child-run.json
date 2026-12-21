@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "w2",
+  "op": "artifact",
+  "params": {
+    "invoke": "port/4",
+    "ref": "log_5f0c2a9e41b7d3c8",
+    "run": "port.lexer",
+    "offset": 65536,
+    "limit": 65536
+  }
+}

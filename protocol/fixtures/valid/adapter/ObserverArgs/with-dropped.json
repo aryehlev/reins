@@ -1,0 +1,29 @@
+{
+  "events": [
+    {
+      "type": "step.decided",
+      "run": "run_42",
+      "seq": 27,
+      "ts": "2026-12-14T09:30:00.250Z",
+      "revision": 9,
+      "effect": "run_42/9",
+      "action": {
+        "type": "finish"
+      }
+    },
+    {
+      "type": "tool.completed",
+      "run": "run_42",
+      "seq": 22,
+      "call": "call_5",
+      "effect": "run_42/5",
+      "tool": "parity",
+      "value": {
+        "passed": 410,
+        "failed": 2
+      },
+      "duration_ms": 18
+    }
+  ],
+  "dropped": 12
+}

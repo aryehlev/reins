@@ -1,0 +1,84 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/0",
+  "run": "port",
+  "controller": "port.loop",
+  "input": {
+    "task": "Port the lexer and keep the parity suite green."
+  },
+  "state": {},
+  "event": {
+    "type": "start"
+  },
+  "deadline_ms": 30000,
+  "run_info": {
+    "tools": [
+      {
+        "name": "workspace.read",
+        "description": "Read a file of the workspace.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "effects": [
+          "fs.read"
+        ],
+        "idempotent": true,
+        "path_args": [
+          "/path"
+        ]
+      },
+      {
+        "name": "parity",
+        "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "package": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "package"
+          ],
+          "additionalProperties": false
+        },
+        "effects": [
+          "fs.read",
+          "exec"
+        ],
+        "idempotent": true,
+        "isolation": "process"
+      }
+    ],
+    "models": [
+      {
+        "role": "coder",
+        "features": [
+          "structured"
+        ]
+      }
+    ],
+    "verify": {
+      "require": [
+        "tests"
+      ]
+    },
+    "grants": [
+      "fs.read",
+      "exec"
+    ],
+    "options": {
+      "max_attempts": 3
+    }
+  }
+}

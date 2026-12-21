@@ -1,0 +1,53 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "ci-runner",
+      "version": "1.4.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "provide"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "script",
+          "capabilities": [
+            "input",
+            "checkpoint",
+            "signal",
+            "run_info"
+          ]
+        },
+        {
+          "name": "triage"
+        }
+      ],
+      "models": [
+        {
+          "name": "vision",
+          "features": [
+            "image"
+          ]
+        }
+      ],
+      "context_builders": [
+        {
+          "name": "repo-map",
+          "description": "Adds the files the task names."
+        }
+      ],
+      "observers": [
+        {
+          "name": "audit"
+        }
+      ]
+    }
+  }
+}

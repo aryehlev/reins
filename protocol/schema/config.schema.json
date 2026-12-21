@@ -18,7 +18,7 @@
           "description": "Key in `workers`. Required when `kind` is `worker`, forbidden otherwise.",
           "$ref": "common.schema.json#/$defs/Name"
         },
-        "options": {"description": "Settings for a built-in controller. Not sent on the wire.", "type": "object"}
+        "options": {"description": "Settings for the controller. Passed to a built-in controller when it is constructed; sent on the wire only as `run_info.options`, to a controller that negotiated `run_info` (revision 1.4).", "type": "object"}
       },
       "required": ["kind", "name"],
       "additionalProperties": false,
@@ -102,7 +102,7 @@
           "additionalProperties": {"$ref": "#/$defs/EnvValue"}
         },
         "provides": {
-          "description": "What the worker serves. Required when `handshake` is false, forbidden otherwise.",
+          "description": "What the worker serves. Required when `handshake` is false, forbidden otherwise. Without a handshake nothing is negotiated, so the runtime ignores the members that require the worker capability `provide` (section 3.4).",
           "$ref": "adapter.schema.json#/$defs/WorkerProvides"
         }
       },
@@ -201,7 +201,7 @@
       "type": "object",
       "properties": {
         "builder": {
-          "description": "Context builder to use. Absent means the runtime's default.",
+          "description": "Context builder to use: a built-in builder, or one a host or a worker provides (section 7.9, revision 1.4). A name provided by more than one source refuses the run. Absent means the runtime's default.",
           "$ref": "common.schema.json#/$defs/Name"
         },
         "max_tokens": {"description": "Upper bound on the assembled context, in tokens.", "type": "integer", "minimum": 1},

@@ -18,7 +18,10 @@
 //!   exits cleanly, or is killed) is resolved by a host in another process, and the approved
 //!   effect happens exactly once, with the same result either way;
 //! * a parent run killed with its process while it waits to join its children (revision 1.4) is
-//!   completed by another process: each child is created once, started once and joined once.
+//!   completed by another process: each child is created once, started once and joined once;
+//! * two processes that cancel such a parent at the same moment, and recover what they can, cascade
+//!   the end to the children together: each child ends once, cancelled for its parent, and
+//!   nothing stays leased.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -136,6 +139,7 @@ async fn child() {
         "appender" => append(&path).await,
         "requester" => request_approval(&path).await,
         "joiner" => join_then_wait(&path).await,
+        "cascader" => cascade_on_go(&path).await,
         other => panic!("unknown role {other}"),
     }
 }
@@ -1012,4 +1016,152 @@ async fn a_killed_process_during_a_join_is_completed_by_another() {
         assert_eq!(head.lease, None, "{run}");
     }
     assert!(store.active_runs().await.unwrap().is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Two processes cascade one tree at once (revision 1.4, section 10.11)
+
+/// Process B or C: on `go`, cancel the parent, resume it (which cascades its end when it is
+/// final) and recover what can be recovered until every run of the tree has ended, as two
+/// runtimes on one file do; then report and wait for `exit`.
+async fn cascade_on_go(path: &Path) {
+    let check = Arc::new(SchemaCheck::new());
+    let engine = family_engine(path, check.clone()).await;
+    let parent = run_id("family");
+    say(&json!({"ready": std::process::id()}));
+    assert_eq!(read_line().await.as_deref(), Some("go"));
+    let outcome = |result: reins_core::Result<reins_protocol::host::RunSnapshot>| match result {
+        Ok(snapshot) => json!(snapshot.status.as_str()),
+        Err(error) => json!(error.code().as_str()),
+    };
+    let cancelled = outcome(
+        engine
+            .cancel(&parent, Some("the family is not needed".into()))
+            .await,
+    );
+    let resumed = outcome(engine.resume(&parent).await);
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        assert!(std::time::Instant::now() < deadline, "the tree never ended");
+        let mut ended = true;
+        for run in std::iter::once(parent.clone()).chain(FAMILY.iter().map(|key| family_child(key)))
+        {
+            let status = engine.result(&run, None).await.map(|result| result.status);
+            ended &= status.is_ok_and(RunStatus::is_final);
+        }
+        if ended {
+            break;
+        }
+        // Runs leased by the other process are refused; that is the point.
+        let _ = engine.recover_all().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    check.assert_clean();
+    say(&json!({"cancel": cancelled, "resume": resumed, "pid": std::process::id()}));
+    read_line().await;
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_processes_cascade_one_tree_at_once() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("runs.db");
+    // Process A builds the tree to its join (`a` and `b` wait for answers, `c` for a slot) and is
+    // killed there.
+    let mut first = Process::spawn("joiner", &path, &[]);
+    assert_eq!(first.receive()["joining"], true);
+    first.send("hold");
+    first.kill();
+
+    // B and C cancel the parent at the same moment and cascade.
+    let mut cascaders: Vec<Process> = (0..2)
+        .map(|_| Process::spawn("cascader", &path, &[]))
+        .collect();
+    for process in &cascaders {
+        assert!(process.receive()["ready"].is_u64());
+    }
+    for process in &mut cascaders {
+        process.send("go");
+    }
+    let reports: Vec<Value> = cascaders.iter().map(Process::receive).collect();
+    for process in &mut cascaders {
+        process.send("exit");
+    }
+    for process in cascaders {
+        process.finish();
+    }
+    assert_ne!(reports[0]["pid"], reports[1]["pid"]);
+
+    // The file alone tells the rest.
+    let store = SqliteStore::open(&path).await.unwrap();
+    let mut runs: Vec<String> = store
+        .runs()
+        .await
+        .unwrap()
+        .iter()
+        .map(|run| run.as_str().to_owned())
+        .collect();
+    runs.sort();
+    assert_eq!(
+        runs,
+        ["family", "family/0/a", "family/0/b", "family/0/c"],
+        "{reports:?}"
+    );
+    let parent = run_id("family");
+    let log = |events: &[Value]| -> Vec<String> {
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let ends = ["run.completed", "run.failed", "run.cancelled"];
+    for run in &runs {
+        let id = run_id(run);
+        let events = store.events(&id, 0, usize::MAX).await.unwrap();
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(
+                event["seq"],
+                json!(index as u64 + 1),
+                "{run}: a contiguous log"
+            );
+        }
+        let types = log(&events);
+        let ended: Vec<&String> = types
+            .iter()
+            .filter(|kind| ends.contains(&kind.as_str()))
+            .collect();
+        assert_eq!(
+            ended,
+            ["run.cancelled"],
+            "{run}: one end, a cancel: {types:?}"
+        );
+        assert_eq!(
+            types.last().map(String::as_str),
+            Some("run.cancelled"),
+            "{run}"
+        );
+        assert_eq!(
+            types.iter().filter(|kind| *kind == "run.started").count(),
+            1,
+            "{run}: {types:?}"
+        );
+        let head = store.head(&id).await.unwrap().unwrap();
+        assert_eq!(head.status, Some(RunStatus::Cancelled), "{run}");
+        assert_eq!(head.lease, None, "{run}: nothing stays leased");
+        if id != parent {
+            let cancelled = events.last().unwrap();
+            let reason = serde_json::to_string(cancelled).unwrap();
+            assert!(
+                reason.contains("the parent run family ended"),
+                "{run}: cancelled for its parent: {cancelled}"
+            );
+        }
+    }
+    assert!(store.active_runs().await.unwrap().is_empty());
+    // The parent's end was committed once (its log above), and each process saw it cancelled
+    // after its own cancel and its resume, which cascaded it.
+    for report in &reports {
+        assert_eq!(report["cancel"], "cancelled", "{reports:?}");
+        assert_eq!(report["resume"], "cancelled", "{reports:?}");
+    }
 }

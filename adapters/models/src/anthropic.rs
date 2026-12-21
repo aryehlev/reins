@@ -587,10 +587,13 @@ fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
                 TextOr::Text(text) if blank(text) => None,
                 TextOr::Text(text) => Some(Value::from(text.clone())),
                 TextOr::Blocks(parts) => {
+                    // Image parts (revision 1.4) are left out until this adapter declares the
+                    // chat feature `image`; the runtime sends them only to a model that does.
                     let parts: Vec<Value> = parts
                         .iter()
-                        .filter(|part| !blank(&part.text))
-                        .map(|part| serde_json::to_value(part).unwrap_or(Value::Null))
+                        .filter_map(|part| part.as_text())
+                        .filter(|text| !blank(text))
+                        .map(|text| json!({"type": "text", "text": text}))
                         .collect();
                     (!parts.is_empty()).then_some(Value::Array(parts))
                 }
@@ -603,6 +606,10 @@ fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
             }
             Some(result)
         }
+        // Image and document blocks (revision 1.4) are left out until this adapter declares
+        // the chat features `image` and `document`; the runtime sends them only to a model that
+        // declares the feature (section 7.7).
+        ContentBlock::Image { .. } | ContentBlock::Document { .. } => None,
     }
 }
 
@@ -1044,6 +1051,9 @@ impl Decoder for AnthropicDecoder {
             stop: stop_reason(self.stop_reason.as_deref()),
             usage,
             raw: Some(raws),
+            // Structured output (revision 1.4) is not requested until this adapter declares
+            // the chat feature `structured`.
+            structured: None,
         };
         let value = serde_json::to_value(&output).map_err(|error| {
             Failure::new(

@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "h7",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "run_42/call_3",
+    "kind": "binary",
+    "encoding": "utf8",
+    "content": "PNG"
+  }
+}

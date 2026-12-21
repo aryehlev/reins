@@ -1,0 +1,45 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-observer",
+  "category": "host-extensions",
+  "title": "An observer served by the host receives the run's committed events without payloads",
+  "description": "The host provides the observer audit in the provide that follows its hello (revision 1.4). It receives the events of the runs the host serves, in batches of invoke observer:audit, redacted as the runtime's own observers see them: the tool's args and value and the run's output are removed. Its replies are ignored, and nothing about it affects the run. The run's queue is flushed when it ends, so the batches hold run.completed.",
+  "spec": ["7.9", "8.15", "10.13"],
+  "capabilities": ["provide", "tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "The host provides observers with provide, a host operation of the pipe only (protocol section 8.15); over HTTP a remote worker provides them in its second announcement."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "provide"],
+    "controllers": {
+      "act": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "note", "args": {"text": "watched"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "note"}},
+            "action": {"type": "finish", "output": {"answer": 42}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": {"$from": "/args/text"}}}]
+      }
+    },
+    "observers": {"audit": {}}
+  },
+  "steps": [
+    {"op": "start", "run": "watched", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "act"}, "tools": ["note"], "policy": {"default": "allow"}}},
+    {"op": "await", "run": "watched", "status": "completed", "expect": {"output": {"$exact": {"answer": 42}}}},
+    {"op": "calls", "kind": "observer", "name": "audit", "timeout_ms": 15000, "expect": {"events": {"$contains": {"type": "run.completed", "run": "watched", "output": {"$absent": true}}}}},
+    {"op": "calls", "kind": "observer", "name": "audit", "expect": {"events": {"$contains": {"type": "tool.started", "tool": "note", "args": {"$absent": true}}}}},
+    {"op": "calls", "kind": "observer", "name": "audit", "expect": {"events": {"$contains": {"type": "tool.completed", "tool": "note", "value": {"$absent": true}}}, "requests": {"$contains": {"events": {"$contains": {"type": "run.started", "seq": 1}}}}}}
+  ]
+}

@@ -24,6 +24,7 @@ use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
 
+use crate::artifacts::Artifacts;
 use crate::call::{CancelToken, ProgressSink};
 use crate::error::errors;
 use crate::time::BoxFuture;
@@ -72,6 +73,11 @@ pub struct ToolCall {
     /// Discards workspaces of the run (section 10.10, revision 1.4). Only tools linked into the
     /// engine can discard workspaces.
     pub discards: Option<Discards>,
+    /// The run's artifacts, for tools linked into the engine (revision 1.4, section 5.5): put
+    /// content and read artifacts of this run and its descendants, within the call's bounds.
+    /// The handle is closed when the call ends; later use answers `conflict` `not_in_flight`.
+    /// `None` for calls made outside an engine and for [`Tool::reconcile`].
+    pub artifacts: Option<Artifacts>,
 }
 
 impl fmt::Debug for ToolCall {
@@ -91,8 +97,8 @@ impl fmt::Debug for ToolCall {
 
 impl ToolCall {
     /// A call of `tool` with `args`, for tests: call `call_1`, effect `run_1/1`, run `run_1`,
-    /// a deadline of 60 000 ms, and no handle, workspace, patch, base hashes, forks or discards. Set
-    /// the members a test needs on the result.
+    /// a deadline of 60 000 ms, and no handle, workspace, patch, base hashes, forks, discards or
+    /// artifacts. Set the members a test needs on the result.
     pub fn for_test(tool: Name, args: Map<String, Value>) -> Self {
         Self {
             call: crate::ids::id("call_1"),
@@ -107,6 +113,7 @@ impl ToolCall {
             base_hashes: None,
             forks: None,
             discards: None,
+            artifacts: None,
         }
     }
 

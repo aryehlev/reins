@@ -163,8 +163,13 @@ func validateOutbound(line []byte) error {
 			"hello": "HostHelloRequest", "start": "StartRequest", "events": "EventsRequest",
 			"subscribe": "SubscribeRequest", "unsubscribe": "UnsubscribeRequest", "signal": "SignalRequest",
 			"resolve": "ResolveRequest", "cancel": "CancelRequest", "resume": "ResumeRequest",
-			"result": "ResultRequest", "artifact": "ArtifactRequest",
+			"result": "ResultRequest", "artifact": "ArtifactRequest", "provide": "ProvideRequest",
+			"put_artifact": "PutArtifactRequest",
 		}[fmt.Sprint(message["op"])])
+		if params, _ := message["params"].(map[string]any); message["op"] == "artifact" && params["invoke"] != nil {
+			// A worker's read of an artifact of its call in flight (section 7.10).
+			definition = schema.Def("adapter.schema.json", "WorkerArtifactRequest")
+		}
 	case hasError:
 		definition = schema.Def("common.schema.json", "ErrorReply")
 	case hasAction:

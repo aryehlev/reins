@@ -143,6 +143,9 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Common, "ToolSpec") => through::<common::ToolSpec>(value),
         (Common, "WorkspaceSpec") => through::<common::WorkspaceSpec>(value),
         (Common, "WorkspaceHandle") => through::<common::WorkspaceHandle>(value),
+        (Common, "ProvidedController") => through::<common::ProvidedController>(value),
+        (Common, "ProvidedModel") => through::<common::ProvidedModel>(value),
+        (Common, "ArtifactPut") => through::<common::ArtifactPut>(value),
 
         (Controller, "DecideRequest" | "DecideRequestBase") => {
             through::<controller::DecideRequest>(value)
@@ -150,6 +153,7 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Controller, "DecideReply" | "DecideReplyBase") => {
             through::<controller::DecideReply>(value)
         }
+        (Controller, "RunInfo") => through::<controller::RunInfo>(value),
         (Controller, "ScriptState") => through::<journal::ScriptState>(value),
         (Controller, "JournalEntry") => through::<journal::JournalEntry>(value),
         (Controller, "JournalPending") => through::<journal::JournalPending>(value),
@@ -167,6 +171,15 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Adapter, "LeaseParams") => through::<adapter::LeaseParams>(value),
         (Adapter, "Lease") => through::<adapter::Lease>(value),
         (Adapter, "LeaseRenewal") => through::<adapter::LeaseRenewal>(value),
+        (Adapter, "ContextArgs") => through::<adapter::ContextArgs>(value),
+        (Adapter, "ContextValue") => through::<adapter::ContextValue>(value),
+        (Adapter, "ObserverArgs") => through::<adapter::ObserverArgs>(value),
+        (Adapter, "WorkerArtifactRequest") => through::<adapter::WorkerArtifactRequest>(value),
+        (Adapter, "WorkerArtifactReply") => through::<adapter::WorkerArtifactReply>(value),
+        (Adapter, "WorkerPutArtifactRequest") => {
+            through::<adapter::WorkerPutArtifactRequest>(value)
+        }
+        (Adapter, "WorkerPutArtifactReply") => through::<adapter::WorkerPutArtifactReply>(value),
 
         (Config, "RunConfig") => through::<config::RunConfig>(value),
 
@@ -229,6 +242,10 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Host, "ResultReply") => through::<host::ResultReply>(value),
         (Host, "ArtifactRequest") => through::<host::ArtifactRequest>(value),
         (Host, "ArtifactReply") => through::<host::ArtifactReply>(value),
+        (Host, "ProvideRequest") => through::<host::ProvideRequest>(value),
+        (Host, "ProvideReply") => through::<host::ProvideReply>(value),
+        (Host, "PutArtifactRequest") => through::<host::PutArtifactRequest>(value),
+        (Host, "PutArtifactReply") => through::<host::PutArtifactReply>(value),
         (Host, "EventNotification") => through::<host::EventNotification>(value),
         (Host, "EndNotification") => through::<host::EndNotification>(value),
         (Host, "SignalBody") => through::<host::SignalBody>(value),
@@ -238,6 +255,10 @@ pub fn typed_round_trip(definition: Definition, value: &Value) -> Option<Result<
         (Model, "ChatRequest") => through::<model::ChatRequest>(value),
         (Model, "ChatOutput") => through::<model::ChatOutput>(value),
         (Model, "ChatDelta") => through::<model::ChatDelta>(value),
+        (Model, "MediaSource") => through::<model::MediaSource>(value),
+        (Model, "ImageBlock") => through::<model::ImageBlock>(value),
+        (Model, "DocumentBlock") => through::<model::DocumentBlock>(value),
+        (Model, "StructuredRequest") => through::<model::StructuredRequest>(value),
 
         _ => return None,
     })

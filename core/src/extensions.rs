@@ -41,6 +41,7 @@ use crate::context::ContextBuilder;
 use crate::controller::Controller;
 use crate::error::errors;
 use crate::model::ModelProvider;
+use crate::observer::Observer;
 use crate::policy::Policy;
 use crate::tool::Tool;
 
@@ -138,6 +139,21 @@ pub trait Extensions: Send + Sync {
         _name: &Name,
     ) -> Option<Arc<dyn ContextBuilder>> {
         None
+    }
+
+    /// The observers of the run, each with the name it is served under (revision 1.4, section
+    /// 7.9): a host's observers for the runs it serves, a worker's for the runs whose
+    /// `config.workers` names it. The engine asks once per activation, after the other
+    /// extensions, and dispatches each committed event of the run to them, redacted as for the
+    /// engine's own observers ([`EngineBuilder::observer`](crate::engine::EngineBuilder::observer)).
+    /// An error refuses `start` with `validation_failed`, stage `config`, and the error as
+    /// `data.cause`; at a recovery, where nothing can be refused, the run has no observers of the
+    /// resolver. Default: none.
+    async fn observers(
+        &self,
+        _run: RunInfo<'_>,
+    ) -> Result<Vec<(Name, Arc<dyn Observer>)>, ErrorObject> {
+        Ok(Vec::new())
     }
 
     /// The run is no longer active in this engine: it ended, another engine took it over, a store

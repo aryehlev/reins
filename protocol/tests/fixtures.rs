@@ -498,10 +498,24 @@ fn the_typed_layer_alone_refuses_what_it_can() {
             // layer; that each is an object is a schema rule.
             let free_form = issue.keyword == "type" && issue.path.starts_with("/options/");
             // A member that a worker capability permits relates two members (`capabilities`
-            // and `provides`), which the typed layer leaves to the schema (revision 1.4).
-            let gated =
-                issue.keyword == "falseSchema" && issue.path.ends_with("/provides/policies");
-            if !(free_form || gated || LEFT_TO_THE_SCHEMA.contains(&issue.keyword.as_str())) {
+            // and `provides`), which the typed layer leaves to the schema (revision 1.4): the
+            // policies of `policies`, and the controller capabilities, model features, context
+            // builders and observers of `provide`.
+            let gated = issue.keyword == "falseSchema" && issue.path.contains("/provides/");
+            // A binary artifact put is base64 (`kind` decides `encoding`), and an image or
+            // document block takes the media types and sources of its feature (section 7.7):
+            // rules between members, or between a block and its source, that the typed layer
+            // leaves to the schema. `MediaSource::accepted_by` states the second.
+            let related = matches!(issue.keyword.as_str(), "const" | "enum")
+                && (issue.path.ends_with("/source/media_type")
+                    || issue.path.ends_with("/source/type")
+                    || (issue.path.ends_with("/encoding")
+                        && fixture.definition.name().contains("PutArtifact")));
+            if !(free_form
+                || gated
+                || related
+                || LEFT_TO_THE_SCHEMA.contains(&issue.keyword.as_str()))
+            {
                 failures.push(format!(
                     "{}: the type accepts what the schema refuses with `{}` at {:?}",
                     fixture.path, issue.keyword, issue.path
@@ -521,8 +535,8 @@ fn the_typed_layer_alone_refuses_what_it_can() {
 #[test]
 fn typed_enumerations_match_the_schemas() {
     use reins_protocol::common::{
-        ActionType, AdapterKind, ApprovalDecision, ArtifactKind, ChangeKind, EffectClass,
-        IsolationLevel, PolicyDecisionKind, RunStatus, TerminalStatus,
+        ActionType, AdapterKind, ApprovalDecision, ArtifactKind, ChangeKind, ChatFeature,
+        EffectClass, IsolationLevel, PolicyDecisionKind, PutKind, RunStatus, TerminalStatus,
     };
     use reins_protocol::config::{ControllerKind, WorkerKind};
     use reins_protocol::events::{ActiveStatus, BudgetLimit, Event, ReconcileOutcome};
@@ -577,6 +591,14 @@ fn typed_enumerations_match_the_schemas() {
     assert_eq!(
         &names(ArtifactKind::ALL),
         schema(common, "/$defs/ArtifactRef/properties/kind/enum")
+    );
+    assert_eq!(
+        &names(PutKind::ALL),
+        schema(common, "/$defs/ArtifactPut/properties/kind/enum")
+    );
+    assert_eq!(
+        &names(ChatFeature::ALL),
+        schema(common, "/$defs/ChatFeature/enum")
     );
     assert_eq!(
         &names(ChangeKind::ALL),

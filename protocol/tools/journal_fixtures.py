@@ -621,6 +621,7 @@ def fixtures() -> dict[str, tuple[list[dict], dict]]:
     files["echo-bad-arguments"] = (lines, {})
     files.update(children_fixtures())
     files.update(mcp_fixtures())
+    files.update(structured_fixtures())
     return files
 
 
@@ -768,6 +769,39 @@ def mcp_fixtures() -> dict[str, tuple[list[dict], dict]]:
     return files
 
 
+def structured_request(fields, name: str, schema) -> dict:
+    """The `args` of `ctx.structured(role, name, fields, schema)` (section 7.7, revision 1.4)."""
+    return {"messages": [{"role": "user", "content": canonical_json(fields)}],
+            "structured": {"name": name, "schema": schema}}
+
+
+STRUCTURED_FIELDS = {"title": "Rename parse to read", "files": ["src/lib.rs", "src/main.rs"]}
+STRUCTURED_SCHEMA = {
+    "type": "object",
+    "properties": {"risk": {"enum": ["low", "high"]}, "steps": {"type": "array", "items": {"type": "string"}}},
+    "required": ["risk", "steps"],
+}
+
+
+def structured_fixtures() -> dict[str, tuple[list[dict], dict]]:
+    """Section 6.8.3: a structured model call is an ordinary `model` entry (revision 1.4, phase 4)."""
+    files: dict[str, tuple[list[dict], dict]] = {}
+    request = structured_request(STRUCTURED_FIELDS, "plan", STRUCTURED_SCHEMA)
+    run = Run("echo-structured", [
+        {"do": "model", "name": "planner", "args": request},
+        {"do": "model", "name": "reviewer", "args": structured_request({"risk": "low"}, "verdict", {"type": "boolean"})},
+    ])
+    run.send(START)
+    run.send(model("planner", {"text": "", "tool_calls": [], "stop": "end",
+                               "usage": {"input_tokens": 61, "output_tokens": 19},
+                               "structured": {"risk": "low", "steps": ["rename", "test"]}}))
+    run.send(model("reviewer", error={
+        "code": "validation_failed", "message": "the role reviewer has no model with the feature structured",
+        "data": {"stage": "input", "path": "/structured", "reason": "unsupported_feature", "feature": "structured"}}))
+    files["echo-structured"] = (run.lines, {})
+    return files
+
+
 def args_digests() -> list[dict]:
     cases = [
         {"type": "model", "name": "plan", "args": None},
@@ -790,6 +824,7 @@ def args_digests() -> list[dict]:
                                        {"key": "lexer", "input": [1, "\u00e9"]}]},
         {"type": "join", "runs": ["port/3/lexer", "port/3/ast"]},
         {"type": "join"},
+        {"type": "model", "name": "planner", "args": structured_request(STRUCTURED_FIELDS, "plan", STRUCTURED_SCHEMA)},
     ]
     for case in cases:
         kind = case["type"]

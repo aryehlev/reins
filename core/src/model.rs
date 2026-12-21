@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use reins_protocol::common::ModelUsage;
+use reins_protocol::common::{ChatFeatureSet, ModelUsage};
 use reins_protocol::ident::{CallId, EffectId, Name, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{Map, Value};
@@ -91,6 +91,15 @@ pub trait ModelProvider: Send + Sync {
         deltas: DeltaSink,
         cancel: CancelToken,
     ) -> Result<ModelOutput, ErrorObject>;
+
+    /// The chat features (section 7.7) this provider supports: `structured`, `image`,
+    /// `document`. The engine refuses a model call whose canonical request uses a feature that
+    /// one of the role's bindings does not declare, before the provider sees it, and reports a
+    /// role's features in `run_info.models`. Default: none, so a provider written before revision
+    /// 1.4 never receives the new members.
+    fn chat_features(&self) -> ChatFeatureSet {
+        ChatFeatureSet::empty()
+    }
 }
 
 /// One scripted answer.
@@ -159,6 +168,7 @@ struct ScriptState {
 pub struct ScriptedProvider {
     state: Mutex<ScriptState>,
     fallback: Option<ScriptedResponse>,
+    features: ChatFeatureSet,
 }
 
 impl ScriptedProvider {
@@ -172,7 +182,15 @@ impl ScriptedProvider {
         Self {
             state: Mutex::default(),
             fallback: Some(response),
+            features: ChatFeatureSet::empty(),
         }
+    }
+
+    /// Declare chat features ([`ModelProvider::chat_features`]). Default: none.
+    #[must_use]
+    pub fn with_features(mut self, features: ChatFeatureSet) -> Self {
+        self.features = features;
+        self
     }
 
     /// Append a response for `role`.
@@ -248,6 +266,10 @@ impl ModelProvider for ScriptedProvider {
                 Err(errors::cancelled("the model call"))
             }
         }
+    }
+
+    fn chat_features(&self) -> ChatFeatureSet {
+        self.features
     }
 }
 

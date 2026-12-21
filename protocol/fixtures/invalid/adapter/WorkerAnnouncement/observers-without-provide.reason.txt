@@ -1,0 +1,1 @@
+observers are announced only together with the worker capability provide

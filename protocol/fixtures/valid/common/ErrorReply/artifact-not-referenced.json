@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "w1",
+  "error": {
+    "code": "not_found",
+    "message": "no artifact log_5f0c2a9e41b7d3c8 for this call",
+    "data": {
+      "ref": "log_5f0c2a9e41b7d3c8"
+    }
+  }
+}

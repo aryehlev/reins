@@ -1,0 +1,33 @@
+{
+  "args": {
+    "system": "Files of the repository follow.",
+    "messages": [
+      {
+        "role": "user",
+        "content": "lexer.py:\n<contents>"
+      },
+      {
+        "role": "user",
+        "content": "Return an empty string if the input is empty."
+      }
+    ],
+    "max_tokens": 1024
+  },
+  "items": [
+    {
+      "source": "file",
+      "ref": "lexer.py",
+      "bytes": 1840,
+      "tokens": 512,
+      "selected": true
+    },
+    {
+      "source": "file",
+      "ref": "vendor/big.json",
+      "bytes": 912000,
+      "selected": false,
+      "reason": "over max_bytes"
+    }
+  ],
+  "tokens": 640
+}

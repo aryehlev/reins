@@ -1,0 +1,56 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-put-artifact",
+  "category": "host-extensions",
+  "title": "A host-served tool creates an artifact during its call; the host reads it back",
+  "description": "The host offers the host capability artifacts (revision 1.4). During its call the tool pytest puts a log twice with put_artifact, naming the invoke in flight; references are content-addressed, so both puts give the same reference. The tool's value names the reference, the controller finishes with it, and the host reads the artifact with artifact: kind log, its media type, its size and the SHA-256 of its content.",
+  "spec": ["8.16", "7.10", "8.11", "5.4"],
+  "capabilities": ["artifacts", "tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "put_artifact is a host operation of the pipe (protocol section 8.16); over HTTP a remote worker puts artifacts with the lease step artifact_put, which workers-artifacts and workers-image-content check."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "artifacts"],
+    "controllers": {
+      "test": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "pytest", "args": {}}},
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "pytest",
+                "value": {"log": {"$type": "string"}, "again": {"$type": "string"}}
+              }
+            },
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "pytest": {
+        "description": "Run the tests and keep their log.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "puts": [
+          {"kind": "log", "content": "collected 2 items\n2 passed\n", "media_type": "text/plain"},
+          {"kind": "log", "content": "collected 2 items\n2 passed\n", "media_type": "text/plain"}
+        ],
+        "replies": [{"value": {"log": {"$from": "/puts/0/ref"}, "again": {"$from": "/puts/1/ref"}, "passed": 2}}]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "artifacts"}}},
+    {"op": "start", "run": "tests", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "test"}, "tools": ["pytest"], "policy": {"default": "allow"}}},
+    {"op": "await", "run": "tests", "status": "completed", "expect": {"output": {"passed": 2}}, "save": {"log": "/output/log"}},
+    {"op": "result", "run": "tests", "expect": {"output": {"log": {"$var": "log"}, "again": {"$var": "log"}}}},
+    {"op": "read_artifact", "run": "tests", "ref": {"$var": "log"}, "expect": {"artifact": {"ref": {"$var": "log"}, "kind": "log", "bytes": 27, "media_type": "text/plain", "digest": "sha256:dcb30446640fa3aed41e154a32adca421b58a8e6a4e113f8b21a3aeab3d76b24"}, "size": 27, "text": "collected 2 items\n2 passed\n"}},
+    {"op": "artifact", "run": "tests", "ref": {"$var": "log"}, "offset": 0, "limit": 9, "expect": {"offset": 0, "next": 9, "eof": false}},
+    {"op": "calls", "kind": "tool", "name": "pytest", "expect": {"invoked": 1, "requests": [{"puts": [{"ref": {"$var": "log"}, "kind": "log", "bytes": 27}, {"ref": {"$var": "log"}}]}]}}
+  ]
+}

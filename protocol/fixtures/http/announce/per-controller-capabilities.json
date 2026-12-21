@@ -1,0 +1,117 @@
+{
+  "operation": "announce",
+  "description": "A second announcement after a response that listed provide: one controller declares its own capabilities, a model its features (sections 3.2 and 11.6; revision 1.4).",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/hello",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "protocol": {
+        "min": 1,
+        "max": 1
+      },
+      "worker": {
+        "name": "ci-runner",
+        "version": "1.4.0"
+      },
+      "capabilities": [
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "provide",
+        "artifacts"
+      ],
+      "provides": {
+        "controllers": [
+          {
+            "name": "script",
+            "capabilities": [
+              "input",
+              "checkpoint",
+              "signal",
+              "run_info"
+            ]
+          },
+          {
+            "name": "triage"
+          }
+        ],
+        "tools": [
+          {
+            "name": "parity",
+            "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+            "input_schema": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "package"
+              ],
+              "additionalProperties": false
+            },
+            "effects": [
+              "fs.read",
+              "exec"
+            ],
+            "idempotent": true
+          }
+        ],
+        "models": [
+          {
+            "name": "vision",
+            "features": [
+              "structured",
+              "image"
+            ]
+          }
+        ],
+        "context_builders": [
+          {
+            "name": "repo-map"
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "protocol": 1,
+      "runtime": {
+        "name": "reins-runtime",
+        "version": "0.1.0"
+      },
+      "capabilities": [
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "input",
+        "checkpoint",
+        "signal",
+        "emit",
+        "children",
+        "verify",
+        "workspaces",
+        "budget",
+        "deadline",
+        "run_info",
+        "durable_leases",
+        "policies",
+        "provide",
+        "artifacts"
+      ]
+    }
+  }
+}

@@ -268,6 +268,33 @@ pub async fn descendants(store: &dyn Store, run: &RunId) -> Result<Vec<RunId>, S
     Ok(found)
 }
 
+/// Whether `run` is a descendant of `ancestor`: walking up from `run`, each run's record names
+/// its parent and that parent's record lists it among its children, until `ancestor` (at most
+/// 1024 levels). False for `run` equal to `ancestor`, and for a run that is not stored.
+pub async fn is_descendant(
+    store: &dyn Store,
+    ancestor: &RunId,
+    run: &RunId,
+) -> Result<bool, StoreError> {
+    let mut current = run.clone();
+    for _ in 0..1024 {
+        let Some(stored) = store.load(&current).await? else {
+            return Ok(false);
+        };
+        let Some(parent) = parent_of(&stored.record) else {
+            return Ok(false);
+        };
+        if !children_of(store, &parent).await?.contains(&current) {
+            return Ok(false);
+        }
+        if &parent == ancestor {
+            return Ok(true);
+        }
+        current = parent;
+    }
+    Ok(false)
+}
+
 /// The parent a stored record names, if any.
 fn parent_of(record: &Value) -> Option<RunId> {
     record.get("parent")?.get("run")?.as_str()?.parse().ok()

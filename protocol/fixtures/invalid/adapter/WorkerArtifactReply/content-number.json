@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "id": "w1",
+  "result": {
+    "artifact": {
+      "ref": "art_12",
+      "kind": "json",
+      "bytes": 114,
+      "media_type": "application/json"
+    },
+    "offset": 0,
+    "next": 114,
+    "eof": true,
+    "encoding": "utf8",
+    "content": 42
+  }
+}

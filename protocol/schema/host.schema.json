@@ -26,13 +26,17 @@
     {"$ref": "#/$defs/ResultReply"},
     {"$ref": "#/$defs/ArtifactRequest"},
     {"$ref": "#/$defs/ArtifactReply"},
+    {"$ref": "#/$defs/ProvideRequest"},
+    {"$ref": "#/$defs/ProvideReply"},
+    {"$ref": "#/$defs/PutArtifactRequest"},
+    {"$ref": "#/$defs/PutArtifactReply"},
     {"$ref": "#/$defs/EventNotification"},
     {"$ref": "#/$defs/EndNotification"},
     {"$ref": "common.schema.json#/$defs/ErrorReply"}
   ],
   "$defs": {
     "HostProvides": {
-      "description": "What the host serves on its own connection.",
+      "description": "What the host serves on its own connection, as its `hello` states it. With the host capability `provide` the host changes it later (section 8.15, revision 1.4); `hello` never carries the members that `provide` adds.",
       "type": "object",
       "properties": {
         "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}},
@@ -669,6 +673,122 @@
         "v": {"$ref": "common.schema.json#/$defs/Version"},
         "id": {"$ref": "common.schema.json#/$defs/MessageId"},
         "result": {"$ref": "#/$defs/ArtifactResult"}
+      },
+      "required": ["v", "id", "result"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "HostProvision": {
+      "description": "Items a host adds with `provide` (section 8.15). An item whose kind and name the host already provides replaces it. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/ProvidedController"}},
+        "tools": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/ToolSpec"}},
+        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/ProvidedModel"}},
+        "policies": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/NamedItem"}},
+        "context_builders": {
+          "description": "Context builders the host serves as adapter capability `context:<name>` (section 7.9).",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/NamedItem"}
+        },
+        "observers": {
+          "description": "Observers the host serves as adapter capability `observer:<name>` (section 7.9).",
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/NamedItem"}
+        }
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "HostWithdrawal": {
+      "description": "Names a host stops providing with `provide`, per kind (section 8.15). A name the host does not provide is ignored. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "tools": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "policies": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "context_builders": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "observers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true}
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "ProvideParams": {
+      "description": "Parameters of `provide` (section 8.15). Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "provides": {"description": "Items to add or replace.", "$ref": "#/$defs/HostProvision"},
+        "withdraw": {"description": "Names to stop providing.", "$ref": "#/$defs/HostWithdrawal"}
+      },
+      "minProperties": 1,
+      "additionalProperties": false
+    },
+    "ProvidedNames": {
+      "description": "The names a host connection provides, per kind, each list sorted. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "controllers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "tools": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "models": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "policies": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "context_builders": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true},
+        "observers": {"type": "array", "items": {"$ref": "common.schema.json#/$defs/Name"}, "uniqueItems": true}
+      },
+      "required": ["controllers", "tools", "models", "policies", "context_builders", "observers"],
+      "additionalProperties": false
+    },
+    "ProvideResult": {
+      "type": "object",
+      "properties": {"provides": {"description": "What the connection provides after the request.", "$ref": "#/$defs/ProvidedNames"}},
+      "required": ["provides"],
+      "additionalProperties": false
+    },
+    "ProvideRequest": {
+      "description": "Change what the host serves on its connection. Host capability `provide`; pipe only. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "op": {"const": "provide"},
+        "params": {"$ref": "#/$defs/ProvideParams"}
+      },
+      "required": ["v", "id", "op", "params"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "ProvideReply": {
+      "description": "Successful reply to `provide`. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "result": {"$ref": "#/$defs/ProvideResult"}
+      },
+      "required": ["v", "id", "result"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "PutArtifactRequest": {
+      "description": "Create an artifact during an `invoke` in flight on the host connection (sections 7.10 and 8.16). Host capability `artifacts`; pipe only. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "op": {"const": "put_artifact"},
+        "params": {"$ref": "adapter.schema.json#/$defs/PutArtifactParams"}
+      },
+      "required": ["v", "id", "op", "params"],
+      "patternProperties": {"^x_": {}},
+      "additionalProperties": false
+    },
+    "PutArtifactReply": {
+      "description": "Successful reply to `put_artifact`: the descriptor of the stored artifact. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "v": {"$ref": "common.schema.json#/$defs/Version"},
+        "id": {"$ref": "common.schema.json#/$defs/MessageId"},
+        "result": {"$ref": "common.schema.json#/$defs/ArtifactRef"}
       },
       "required": ["v", "id", "result"],
       "patternProperties": {"^x_": {}},

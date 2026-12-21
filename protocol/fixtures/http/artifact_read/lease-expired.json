@@ -1,0 +1,28 @@
+{
+  "operation": "artifact_read",
+  "description": "Reads are valid only while the lease is (revision 1.4).",
+  "request": {
+    "method": "GET",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts/art_12",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 410,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "lease_expired",
+        "message": "the lease expired",
+        "data": {
+          "reason": "expired",
+          "lease": "lease_Qm3nB8xY1cZ5vD0aL6tR2e"
+        }
+      }
+    }
+  }
+}

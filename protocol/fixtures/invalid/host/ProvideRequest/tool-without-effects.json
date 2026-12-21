@@ -1,0 +1,29 @@
+{
+  "v": 1,
+  "id": "p1",
+  "op": "provide",
+  "params": {
+    "provides": {
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package"
+            ],
+            "additionalProperties": false
+          },
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ]
+    }
+  }
+}

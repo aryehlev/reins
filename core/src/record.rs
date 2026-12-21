@@ -659,6 +659,8 @@ impl RunRecord {
             } else {
                 None
             },
+            run_info: None,
+            artifacts: None,
         })
     }
 }

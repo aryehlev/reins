@@ -79,6 +79,13 @@ type Options struct {
 	// (package worker, or ConnectHTTP's remote worker) serves them when the runtime negotiates the
 	// worker capability policies; runs then refer to one with WorkerPolicy(worker, name).
 	Policies map[string]Policy
+	// ContextBuilders this host serves, by name, as the adapter capability context:<name>
+	// (section 7.9, revision 1.4); runs name one in RunConfig.Context.Builder. hello never lists
+	// them: the runtime learns of them from Provide (host capability provide).
+	ContextBuilders map[string]ContextBuilder
+	// Observers this host serves, by name, as the adapter capability observer:<name> (section
+	// 7.9, revision 1.4). hello never lists them: the runtime learns of them from Provide.
+	Observers map[string]Observer
 
 	// Logf receives the binding's diagnostics: late and unknown replies, messages that did not
 	// validate, handler panics. Nil discards them.
@@ -125,10 +132,12 @@ type Client struct {
 	// hostNegotiated are the host capabilities the hello negotiated (section 3.3).
 	hostNegotiated []string
 
-	controllers map[string]Controller
-	tools       map[string]Tool
-	models      map[string]Model
-	policies    map[string]Policy
+	controllers     map[string]Controller
+	tools           map[string]Tool
+	models          map[string]Model
+	policies        map[string]Policy
+	contextBuilders map[string]ContextBuilder
+	observers       map[string]Observer
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -236,6 +245,9 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 		tools:       map[string]Tool{},
 		models:      map[string]Model{},
 		policies:    map[string]Policy{},
+
+		contextBuilders: map[string]ContextBuilder{},
+		observers:       map[string]Observer{},
 	}
 	for name, controller := range opts.Controllers {
 		if controller == nil {
@@ -264,6 +276,18 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 			return nil, fmt.Errorf("reins: the policy %q is nil", name)
 		}
 		c.policies[name] = policy
+	}
+	for name, builder := range opts.ContextBuilders {
+		if builder == nil {
+			return nil, fmt.Errorf("reins: the context builder %q is nil", name)
+		}
+		c.contextBuilders[name] = builder
+	}
+	for name, observer := range opts.Observers {
+		if observer == nil {
+			return nil, fmt.Errorf("reins: the observer %q is nil", name)
+		}
+		c.observers[name] = observer
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.out = newOutbox()
@@ -956,6 +980,10 @@ var replyDefinitions = map[string]string{
 	"resume":      "ResumeReply",
 	"result":      "ResultReply",
 	"artifact":    "ArtifactReply",
+	"provide":     "ProvideReply",
+	// A worker's put_artifact and artifact replies (WorkerPutArtifactReply, WorkerArtifactReply)
+	// have the shapes of the host's.
+	"put_artifact": "PutArtifactReply",
 }
 
 // reply routes a reply to the request it answers.
@@ -1178,6 +1206,7 @@ func (c *Client) decide(line []byte, id string) {
 		Signals    []Signal         `json:"signals"`
 		Budget     *BudgetRemaining `json:"budget"`
 		DeadlineMS int64            `json:"deadline_ms"`
+		RunInfo    *RunInfo         `json:"run_info"`
 	}
 	if err := json.Unmarshal(line, &request); err != nil {
 		c.sendError(id, invalid(err))
@@ -1211,10 +1240,11 @@ func (c *Client) decide(line []byte, id string) {
 	call := DecideCall{
 		ID: request.ID, Run: request.Run, Controller: request.Controller, Input: request.Input,
 		State: request.State, Event: request.Event, Signals: request.Signals, Budget: request.Budget,
-		DeadlineMS: request.DeadlineMS, Deadline: deadline,
+		DeadlineMS: request.DeadlineMS, Deadline: deadline, RunInfo: request.RunInfo,
 	}
+	artifacts := c.callArtifacts(id, request.Run, false)
 	c.serve(id, deadline, CodeInternal, "the controller", func(ctx context.Context, _ func(any)) (any, error) {
-		decision, err := controller.Decide(ctx, call)
+		decision, err := controller.Decide(withArtifacts(ctx, artifacts), call)
 		if err != nil {
 			return nil, err
 		}
@@ -1268,8 +1298,9 @@ func (c *Client) invoke(line []byte, id string) {
 		if request.Handles != nil {
 			call.Workspace = request.Handles.Workspace
 		}
+		artifacts := c.callArtifacts(id, request.Run, true)
 		c.serve(id, deadline, CodeToolFailed, "the tool "+name, func(ctx context.Context, progress func(any)) (any, error) {
-			result, err := tool.Invoke(ctx, call, progress)
+			result, err := tool.Invoke(withArtifacts(ctx, artifacts), call, progress)
 			if err != nil {
 				return nil, err
 			}
@@ -1303,8 +1334,9 @@ func (c *Client) invoke(line []byte, id string) {
 			ID: request.ID, Run: request.Run, Effect: request.Effect, Provider: name, Role: options.Role,
 			Model: options.Model, Options: options.Options, Args: request.Args, Deadline: deadline,
 		}
+		artifacts := c.callArtifacts(id, request.Run, false)
 		c.serve(id, deadline, CodeModelFailed, "the model "+name, func(ctx context.Context, progress func(any)) (any, error) {
-			output, err := model.Call(ctx, call, progress)
+			output, err := model.Call(withArtifacts(ctx, artifacts), call, progress)
 			if err != nil {
 				return nil, err
 			}
@@ -1338,9 +1370,77 @@ func (c *Client) invoke(line []byte, id string) {
 			}
 			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value}, nil
 		})
+	case "context":
+		builder := c.contextBuilders[name]
+		if builder == nil {
+			unsupported()
+			return
+		}
+		if err := c.validator.ValidateJSON(schema.Def("adapter.schema.json", "ContextArgs"), request.Args); err != nil {
+			c.sendError(id, invalid(fmt.Errorf("the args of %s: %w", request.Capability, err)))
+			return
+		}
+		var contextRequest ContextRequest
+		if err := json.Unmarshal(request.Args, &contextRequest); err != nil {
+			c.sendError(id, invalid(err))
+			return
+		}
+		contextRequest.ID, contextRequest.Run, contextRequest.Effect = request.ID, request.Run, request.Effect
+		contextRequest.Builder, contextRequest.Options, contextRequest.Deadline = name, request.Options, deadline
+		if request.Handles != nil {
+			contextRequest.Workspace = request.Handles.Workspace
+		}
+		artifacts := c.callArtifacts(id, request.Run, false)
+		c.serve(id, deadline, CodeInternal, "the context builder "+name, func(ctx context.Context, _ func(any)) (any, error) {
+			assembled, err := builder.Assemble(withArtifacts(ctx, artifacts), contextRequest)
+			if err != nil {
+				return nil, err
+			}
+			value, err := json.Marshal(assembled)
+			if err == nil {
+				err = c.validator.ValidateJSON(schema.Def("adapter.schema.json", "ContextValue"), value)
+			}
+			if err != nil {
+				return nil, &Error{Code: CodeInternal, Message: "the value of the context builder " + name + " is not a context value: " + err.Error()}
+			}
+			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value}, nil
+		})
+	case "observer":
+		observer := c.observers[name]
+		if observer == nil {
+			unsupported()
+			return
+		}
+		if err := c.validator.ValidateJSON(schema.Def("adapter.schema.json", "ObserverArgs"), request.Args); err != nil {
+			c.sendError(id, invalid(fmt.Errorf("the args of %s: %w", request.Capability, err)))
+			return
+		}
+		var batch ObserverBatch
+		if err := json.Unmarshal(request.Args, &batch); err != nil {
+			c.sendError(id, invalid(err))
+			return
+		}
+		batch.ID, batch.Run, batch.Observer, batch.Deadline = request.ID, request.Run, name, deadline
+		c.serve(id, deadline, CodeInternal, "the observer "+name, func(ctx context.Context, _ func(any)) (any, error) {
+			if err := observer.Observe(ctx, batch); err != nil {
+				return nil, err
+			}
+			// The value is ignored; {} is conventional (section 7.9).
+			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: json.RawMessage("{}")}, nil
+		})
 	default:
 		unsupported()
 	}
+}
+
+// callArtifacts are the artifacts of the request in flight with the id (section 7.10): created
+// only by a tool call. A worker leased over HTTP gets none yet: its artifacts go through the
+// lease steps (leaseArtifactRead, leaseArtifactPut), which its lease loop does not route.
+func (c *Client) callArtifacts(id, run string, create bool) *CallArtifacts {
+	if c.worker == nil && c.gated {
+		return nil
+	}
+	return &CallArtifacts{client: c, invoke: id, run: run, create: create}
 }
 
 // deadlineIn is the time ms milliseconds from now. A deadline_ms may be up to 2^53-1; one beyond

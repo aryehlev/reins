@@ -1,1 +1,1 @@
-observers cannot be provided over the wire in version 1.
+observers cannot be provided in a host's `hello`.

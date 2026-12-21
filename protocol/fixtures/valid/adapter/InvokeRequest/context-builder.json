@@ -1,0 +1,36 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "run_42/c3",
+  "capability": "context:repo-map",
+  "run": "run_42",
+  "args": {
+    "role": "coder",
+    "args": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return an empty string if the input is empty."
+        }
+      ],
+      "max_tokens": 1024
+    },
+    "max_tokens": 32000
+  },
+  "deadline_ms": 120000,
+  "effect": "run_42/3",
+  "options": {
+    "max_files": 20
+  },
+  "handles": {
+    "workspace": {
+      "id": "ws_1",
+      "kind": "local",
+      "root": "/srv/checkouts/parser",
+      "revision": "rev_5",
+      "grants": [
+        "fs.read"
+      ]
+    }
+  }
+}

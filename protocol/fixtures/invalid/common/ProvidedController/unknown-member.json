@@ -1,0 +1,6 @@
+{
+  "name": "script",
+  "options": {
+    "max_attempts": 3
+  }
+}

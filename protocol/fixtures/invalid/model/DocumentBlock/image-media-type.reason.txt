@@ -1,0 +1,1 @@
+a document block takes application/pdf or text/plain

@@ -1,0 +1,9 @@
+{
+  "name": "vision",
+  "description": "Reads screenshots.",
+  "features": [
+    "structured",
+    "image",
+    "document"
+  ]
+}

@@ -1,0 +1,92 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-run-info",
+  "category": "host-extensions",
+  "title": "A host controller that negotiated run_info sees the run's tools, roles, verify, grants and options",
+  "description": "The host offers run_info (revision 1.4). Every decide request of its controller carries run_info: the specifications of the run's tools in the order of config.tools, one entry per model role with the chat features of its bindings (none for a host model that declares none), config.verify, config.grants and config.controller.options. The controller reads the evidence it must produce from run_info.verify, calls the tool that produces it and finishes with what run_info told it. run_info is an input, never an event member.",
+  "spec": ["3.3", "6.1", "9"],
+  "capabilities": ["run_info", "tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "This scenario checks the decide requests of the host connection (protocol section 8.12); over HTTP a controller's run information reaches the leased decide requests of a remote worker, which workers-run-info checks with worker controllers."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "run_info"],
+    "controllers": {
+      "planner": {
+        "decisions": [
+          {
+            "expect": {
+              "event": {"type": "start"},
+              "run_info": {
+                "tools": [
+                  {"name": "note", "effects": [], "idempotent": true},
+                  {"name": "parity", "description": "Run the parity suite.", "idempotent": true}
+                ],
+                "models": {"$exact": [{"role": "coder", "features": []}]},
+                "verify": {"$exact": {"require": ["parity"]}},
+                "grants": {"$exact": ["fs.read"]},
+                "options": {"$exact": {"max_attempts": 2}}
+              }
+            },
+            "action": {"type": "tool", "name": "parity", "args": {"suite": {"$from": "/run_info/verify/require/0"}}}
+          },
+          {
+            "expect": {
+              "event": {"type": "tool", "name": "parity", "evidence": [{"name": "parity", "passed": true}]},
+              "run_info": {"tools": {"$len": 2}, "verify": {"require": ["parity"]}}
+            },
+            "action": {
+              "type": "finish",
+              "output": {"verify": {"$from": "/run_info/verify"}, "options": {"$from": "/run_info/options"}}
+            }
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": {"$from": "/args/text"}}}]
+      },
+      "parity": {
+        "description": "Run the parity suite.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [
+          {
+            "value": {"suite": {"$from": "/args/suite"}, "passed": 3},
+            "evidence": [{"name": "parity", "passed": true, "summary": "3 passed"}]
+          }
+        ]
+      }
+    },
+    "models": {
+      "coder": {
+        "replies": [
+          {
+            "value": {
+              "text": "unused",
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"negotiated": {"$contains": "run_info"}}},
+    {"op": "start", "run": "info", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "planner", "options": {"max_attempts": 2}}, "models": {"coder": {"provider": "coder"}}, "tools": ["note", "parity"], "grants": ["fs.read"], "policy": {"default": "allow"}, "verify": {"require": ["parity"]}}},
+    {"op": "await", "run": "info", "status": "completed", "expect": {"output": {"$exact": {"verify": {"require": ["parity"]}, "options": {"max_attempts": 2}}}, "evidence": [{"name": "parity", "passed": true}]}},
+    {"op": "calls", "kind": "tool", "name": "parity", "expect": {"invoked": 1, "requests": [{"args": {"$exact": {"suite": "parity"}}}]}},
+    {"op": "calls", "kind": "controller", "name": "planner", "expect": {"invoked": 2, "requests": [{"run_info": {"options": {"max_attempts": 2}}}, {"run_info": {"options": {"max_attempts": 2}}}]}},
+    {"op": "events", "run": "info", "after": 0, "limit": 1, "note": "run.started records the configuration, not run_info.", "expect": {"events": [{"type": "run.started", "run_info": {"$absent": true}}]}}
+  ]
+}

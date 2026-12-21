@@ -29,13 +29,97 @@
       "properties": {
         "type": {"const": "tool_result"},
         "tool_use_id": {"type": "string", "minLength": 1},
-        "content": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"$ref": "#/$defs/TextBlock"}}]},
+        "content": {
+          "description": "A string, or an array of text blocks and (revision 1.4) image blocks.",
+          "anyOf": [
+            {"type": "string"},
+            {"type": "array", "items": {"oneOf": [{"$ref": "#/$defs/TextBlock"}, {"$ref": "#/$defs/ImageBlock"}]}}
+          ]
+        },
         "is_error": {"type": "boolean"}
       },
       "required": ["type", "tool_use_id", "content"],
       "additionalProperties": false
     },
-    "ContentBlock": {"oneOf": [{"$ref": "#/$defs/TextBlock"}, {"$ref": "#/$defs/ToolUseBlock"}, {"$ref": "#/$defs/ToolResultBlock"}]},
+    "MediaSource": {
+      "description": "Where the bytes of an image or a document block come from (section 7.7). Revision 1.4.",
+      "oneOf": [
+        {
+          "description": "The bytes themselves.",
+          "type": "object",
+          "properties": {
+            "type": {"const": "base64"},
+            "media_type": {"description": "Media type of the bytes. The block restricts it.", "type": "string", "minLength": 1},
+            "data": {"description": "RFC 4648 base64 of the bytes.", "type": "string"}
+          },
+          "required": ["type", "media_type", "data"],
+          "additionalProperties": false
+        },
+        {
+          "description": "An artifact of the run or of a descendant. The runtime replaces it with a `base64` source before the call, so a provider never sees it.",
+          "type": "object",
+          "properties": {
+            "type": {"const": "artifact"},
+            "ref": {"$ref": "common.schema.json#/$defs/ArtifactId"},
+            "run": {"description": "The run of the artifact. Absent means the run of the call.", "$ref": "common.schema.json#/$defs/RunId"}
+          },
+          "required": ["type", "ref"],
+          "additionalProperties": false
+        },
+        {
+          "description": "Plain text. For a document block only.",
+          "type": "object",
+          "properties": {
+            "type": {"const": "text"},
+            "media_type": {"const": "text/plain"},
+            "data": {"description": "The text.", "type": "string"}
+          },
+          "required": ["type", "media_type", "data"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ImageBlock": {
+      "description": "An image, in a `user` message or in the content of a `tool_result` block. Chat feature `image`. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "image"},
+        "source": {
+          "description": "A `base64` source with an image media type, or an `artifact` source.",
+          "$ref": "#/$defs/MediaSource",
+          "if": {"properties": {"type": {"const": "base64"}}, "required": ["type"]},
+          "then": {"properties": {"media_type": {"enum": ["image/png", "image/jpeg", "image/gif", "image/webp"]}}},
+          "else": {"properties": {"type": {"const": "artifact"}}}
+        }
+      },
+      "required": ["type", "source"],
+      "additionalProperties": false
+    },
+    "DocumentBlock": {
+      "description": "A document, in a `user` message. Chat feature `document`. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "type": {"const": "document"},
+        "source": {
+          "description": "A `base64` source of a PDF or plain text, a `text` source, or an `artifact` source.",
+          "$ref": "#/$defs/MediaSource",
+          "if": {"properties": {"type": {"const": "base64"}}, "required": ["type"]},
+          "then": {"properties": {"media_type": {"enum": ["application/pdf", "text/plain"]}}}
+        },
+        "title": {"description": "Title of the document, for the model.", "type": "string"}
+      },
+      "required": ["type", "source"],
+      "additionalProperties": false
+    },
+    "ContentBlock": {
+      "oneOf": [
+        {"$ref": "#/$defs/TextBlock"},
+        {"$ref": "#/$defs/ToolUseBlock"},
+        {"$ref": "#/$defs/ToolResultBlock"},
+        {"$ref": "#/$defs/ImageBlock"},
+        {"$ref": "#/$defs/DocumentBlock"}
+      ]
+    },
     "Message": {
       "description": "One message of the conversation.",
       "type": "object",
@@ -102,9 +186,32 @@
           "description": "Provider-specific options, one member per provider name. An adapter reads only its own member.",
           "type": "object",
           "additionalProperties": {"type": "object"}
+        },
+        "structured": {
+          "description": "Ask for one JSON value that satisfies a schema, returned as the output's `structured`. Chat feature `structured`. It cannot be combined with `tools`. Revision 1.4.",
+          "$ref": "#/$defs/StructuredRequest"
         }
       },
       "required": ["messages"],
+      "additionalProperties": false,
+      "if": {"required": ["structured"]},
+      "then": {
+        "description": "`structured` cannot be combined with `tools`. Written with keywords every binding's validator implements.",
+        "not": {"required": ["tools"]}
+      }
+    },
+    "StructuredRequest": {
+      "description": "The answer a chat request with `structured` asks for (section 7.7). Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "name": {"description": "Name of the answer, for the provider.", "$ref": "common.schema.json#/$defs/Name"},
+        "description": {"description": "What the answer is, for the model.", "type": "string"},
+        "schema": {
+          "description": "The schema the answer must satisfy. It MUST NOT reference resources outside itself.",
+          "$ref": "common.schema.json#/$defs/JsonSchema"
+        }
+      },
+      "required": ["name", "schema"],
       "additionalProperties": false
     },
     "ChatOutput": {
@@ -122,7 +229,10 @@
           "enum": ["end", "tool_calls", "max_tokens", "stop_sequence", "refusal"]
         },
         "usage": {"$ref": "common.schema.json#/$defs/ModelUsage"},
-        "raw": {"description": "Provider-specific output, one member per provider name.", "type": "object"}
+        "raw": {"description": "Provider-specific output, one member per provider name.", "type": "object"},
+        "structured": {
+          "description": "The answer of a request with `structured`: one JSON value that satisfies its schema. Present exactly when the request had `structured` and the call succeeded. Revision 1.4."
+        }
       },
       "required": ["text", "tool_calls", "stop", "usage"],
       "additionalProperties": false

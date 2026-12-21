@@ -1,0 +1,60 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-run-info-not-negotiated",
+  "category": "host-extensions",
+  "title": "Without run_info a decide request carries neither run_info nor the controller's options",
+  "description": "The host offers the base capabilities only. The run's configuration has tools, a model role, grants and controller options, but no decide request has a run_info member (revision 1.4): a controller that did not negotiate it sees requests exactly as in revision 1.3, and config.controller.options never reaches it.",
+  "spec": ["3.3", "6.1", "9"],
+  "capabilities": ["run_info", "tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "This scenario checks the decide requests of the host connection (protocol section 8.12); over HTTP the same rule holds for the leased decide requests of a remote worker that does not offer run_info, which runtime tests check."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail"],
+    "controllers": {
+      "plain": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}, "run_info": {"$absent": true}, "options": {"$absent": true}},
+            "action": {"type": "tool", "name": "note", "args": {"text": "plain"}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "note"}, "run_info": {"$absent": true}},
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "note": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": {"$from": "/args/text"}}}]
+      }
+    },
+    "models": {
+      "coder": {
+        "replies": [
+          {
+            "value": {
+              "text": "unused",
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"negotiated": {"$exact": ["model", "tool", "finish", "fail"]}}},
+    {"op": "start", "run": "plain", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "plain", "options": {"max_attempts": 2}}, "models": {"coder": {"provider": "coder"}}, "tools": ["note"], "grants": ["fs.read"], "policy": {"default": "allow"}}},
+    {"op": "await", "run": "plain", "status": "completed", "expect": {"output": {"$exact": {"noted": "plain"}}}},
+    {"op": "calls", "kind": "controller", "name": "plain", "expect": {"invoked": 2, "requests": [{"run_info": {"$absent": true}}, {"run_info": {"$absent": true}}]}}
+  ]
+}

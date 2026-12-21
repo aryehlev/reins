@@ -1545,6 +1545,7 @@ async fn empty_and_white_space_text_is_never_sent() {
         stop: StopReason::End,
         usage: Default::default(),
         raw: None,
+        structured: None,
     };
     let args = json!({
         "system": "  ",

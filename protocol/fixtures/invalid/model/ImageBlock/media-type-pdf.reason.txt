@@ -1,0 +1,1 @@
+an image block takes image/png, image/jpeg, image/gif or image/webp

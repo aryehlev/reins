@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "h8",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "run_42/call_3",
+    "kind": "text",
+    "encoding": "utf8",
+    "content": "Two cases fail: empty-input and unicode-escape."
+  }
+}

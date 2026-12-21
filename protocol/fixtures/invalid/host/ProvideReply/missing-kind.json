@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "p1",
+  "result": {
+    "provides": {
+      "controllers": [],
+      "tools": [],
+      "models": [],
+      "policies": [],
+      "context_builders": []
+    }
+  }
+}

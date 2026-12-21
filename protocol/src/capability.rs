@@ -48,6 +48,8 @@ string_enum! {
         Budget = "budget",
         /// Member `deadline_ms` of the decide request. Revision 1.4.
         Deadline = "deadline",
+        /// Member `run_info` of the decide request (section 6.1). Revision 1.4.
+        RunInfo = "run_info",
     }
 }
 
@@ -158,6 +160,27 @@ impl CapabilitySet {
         B: AsRef<str>,
     {
         Self::from_names(request).intersection(Self::from_names(reply))
+    }
+
+    /// The set that governs the runs of a controller a host or a worker provides (section 3.2,
+    /// revision 1.4): with `declared`, its `ProvidedController.capabilities`, the base set plus
+    /// the names in both `declared` and `runtime`, the list the runtime gave in the negotiation
+    /// that provided the controller (its `hello`, or its response to `provide` or to an
+    /// announcement). It may hold capabilities `connection` lacks. Without `declared`, the set
+    /// of the connection or announcement, `connection`.
+    pub fn for_controller<A, B>(
+        connection: CapabilitySet,
+        declared: Option<&[A]>,
+        runtime: &[B],
+    ) -> Self
+    where
+        A: AsRef<str>,
+        B: AsRef<str>,
+    {
+        match declared {
+            Some(declared) => Self::negotiate(declared, runtime),
+            None => connection,
+        }
     }
 
     /// The capabilities in both sets. The base capabilities are in every set, so they stay.
@@ -278,8 +301,8 @@ impl CapabilitySet {
     }
 
     /// Check that a decide request stays inside this set: the event type, then the members
-    /// `signals`, `budget` and `deadline_ms`. The runtime runs it before it sends a request; a controller can
-    /// run it on what it receives.
+    /// `signals`, `budget`, `deadline_ms` and `run_info`. The runtime runs it before it sends a
+    /// request; a controller can run it on what it receives.
     pub fn check_decide_request(self, request: &DecideRequest) -> Result<(), ErrorObject> {
         self.check_event(&request.event)?;
         if request.signals.is_some() {
@@ -298,6 +321,12 @@ impl CapabilitySet {
             self.require(
                 Capability::Deadline,
                 "the member `deadline_ms` of a decide request",
+            )?;
+        }
+        if request.run_info.is_some() {
+            self.require(
+                Capability::RunInfo,
+                "the member `run_info` of a decide request",
             )?;
         }
         Ok(())
@@ -330,6 +359,12 @@ impl CapabilitySet {
             self.require(
                 Capability::Deadline,
                 "the member `deadline_ms` of a decide request",
+            )?;
+        }
+        if request.get("run_info").is_some() {
+            self.require(
+                Capability::RunInfo,
+                "the member `run_info` of a decide request",
             )?;
         }
         Ok(())
@@ -399,6 +434,13 @@ string_enum! {
         /// `provides.policies` in a worker entry with `handshake: false` (sections 7.8 and 9;
         /// revision 1.4).
         WorkerPolicies = "worker_policies",
+        /// The operation `provide`, which changes what the host serves on its connection, and
+        /// the member `capabilities` of a controller it provides (sections 3.2 and 8.15; revision
+        /// 1.4). Pipe only.
+        Provide = "provide",
+        /// The operation `put_artifact` during an `invoke` in flight on the host connection
+        /// (sections 7.10 and 8.16; revision 1.4). Pipe only.
+        Artifacts = "artifacts",
     }
 }
 
@@ -442,6 +484,14 @@ string_enum! {
         /// Member `policies` of the worker's `provides`, and policy queries (`invoke` with
         /// `capability` `policy:<name>`) to that worker (sections 7.2 and 7.8; revision 1.4).
         Policies = "policies",
+        /// The members `capabilities` of a provided controller, `features` of a provided model,
+        /// `context_builders` and `observers` of the worker's `provides`, and a second
+        /// announcement of a remote worker that changes them (sections 3.2, 7.2, 7.9 and 11.6;
+        /// revision 1.4).
+        Provide = "provide",
+        /// The worker requests `artifact` and `put_artifact` during a call in flight, and over
+        /// HTTP the lease paths `artifacts` (sections 7.10 and 11.6; revision 1.4).
+        Artifacts = "artifacts",
     }
 }
 
@@ -520,7 +570,13 @@ mod tests {
         );
         for worker in WorkerCapability::ALL {
             assert_eq!(Capability::from_wire(worker.as_str()), None);
-            assert_eq!(HostCapability::from_wire(worker.as_str()), None);
+            // `provide` and `artifacts` are both a host and a worker capability (revision 1.4);
+            // every other name belongs to one kind.
+            let shared = matches!(
+                worker,
+                WorkerCapability::Provide | WorkerCapability::Artifacts
+            );
+            assert_eq!(HostCapability::from_wire(worker.as_str()).is_some(), shared);
             assert_eq!(worker.name().as_str(), worker.as_str());
         }
         assert_eq!(
@@ -559,6 +615,75 @@ mod tests {
         assert!(with.check_decide_request(&typed).is_ok());
         assert!(CapabilitySet::all().contains(Capability::Deadline));
         assert!(!Capability::Deadline.is_base());
+    }
+
+    #[test]
+    fn run_info_needs_the_capability_run_info() {
+        let request = json!({
+            "v": 1, "id": "r/0", "run": "r", "input": {}, "state": {},
+            "event": {"type": "start"},
+            "run_info": {"tools": [], "models": [], "grants": []}
+        });
+        let typed: DecideRequest = serde_json::from_value(request.clone()).unwrap();
+        assert!(typed.run_info.is_some());
+        for error in [
+            CapabilitySet::base()
+                .check_decide_request_value(&request)
+                .unwrap_err(),
+            CapabilitySet::base()
+                .check_decide_request(&typed)
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.code, ErrorCode::UnsupportedCapability);
+            assert_eq!(error.data_member("capability"), Some(&json!("run_info")));
+        }
+        let with = CapabilitySet::base().with(Capability::RunInfo);
+        assert!(with.check_decide_request_value(&request).is_ok());
+        assert!(with.check_decide_request(&typed).is_ok());
+        assert!(!Capability::RunInfo.is_base());
+        assert_eq!(Capability::RunInfo.as_str(), "run_info");
+    }
+
+    #[test]
+    fn a_provided_controller_has_its_own_set() {
+        let connection = CapabilitySet::negotiate(&["input"], &["input", "children", "emit"]);
+        let runtime = ["input", "children", "emit", "run_info"];
+        let declared = ["children", "run_info", "x_unknown"];
+        let own = CapabilitySet::for_controller(connection, Some(&declared[..]), &runtime);
+        let names: Vec<&str> = own.iter().map(Capability::as_str).collect();
+        // The base, plus what both the controller and the runtime list: wider than the
+        // connection, which lacks `children` and `run_info`, and without its `input`.
+        assert_eq!(
+            names,
+            ["model", "tool", "finish", "fail", "children", "run_info"]
+        );
+        let none: Option<&[&str]> = None;
+        assert_eq!(
+            CapabilitySet::for_controller(connection, none, &runtime),
+            connection
+        );
+        let empty: [&str; 0] = [];
+        assert_eq!(
+            CapabilitySet::for_controller(connection, Some(&empty[..]), &runtime),
+            CapabilitySet::base()
+        );
+    }
+
+    #[test]
+    fn provide_and_artifacts_are_host_and_worker_capabilities() {
+        for name in ["provide", "artifacts"] {
+            assert_eq!(HostCapability::from_wire(name).unwrap().as_str(), name);
+            assert_eq!(WorkerCapability::from_wire(name).unwrap().as_str(), name);
+            assert_eq!(Capability::from_wire(name), None);
+        }
+        assert!(HostCapability::Provide.negotiated(&["provide"], &["model", "provide"]));
+        assert!(!HostCapability::Artifacts.negotiated(&["artifacts"], &["provide"]));
+        assert!(WorkerCapability::Artifacts.negotiated(&["artifacts"], &["artifacts"]));
+        // Not part of a run's set.
+        assert_eq!(
+            CapabilitySet::from_names(["provide", "artifacts"]),
+            CapabilitySet::base()
+        );
     }
 
     #[test]

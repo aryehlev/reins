@@ -120,7 +120,8 @@ pub enum Role {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Operation {
     /// The name of section 11: the host operation (`start`, `events`, ...) or the remote-worker
-    /// step (`announce`, `lease`, `stream`, `renew`, `reply`).
+    /// step (`announce`, `lease`, `stream`, `renew`, `reply`, and with revision 1.4
+    /// `artifact_read` and `artifact_put`).
     pub name: &'static str,
     /// Who calls it.
     pub role: Role,
@@ -307,10 +308,36 @@ impl Operation {
         ],
         response: Some(def(Common, "Empty")),
     };
+    /// The remote-worker step `artifact_read`: `GET
+    /// /v1/workers/{worker}/leases/{lease}/artifacts/{ref}`. Worker capability `artifacts`
+    /// (sections 7.10 and 11.6, revision 1.4). `run` defaults to the run of the leased request.
+    pub const ARTIFACT_READ: Operation = Operation {
+        name: "artifact_read",
+        role: Role::Worker,
+        method: Method::Get,
+        path: "/v1/workers/{worker}/leases/{lease}/artifacts/{ref}",
+        query: &["offset", "limit", "run"],
+        params: None,
+        body: &[],
+        response: Some(def(Host, "ArtifactResult")),
+    };
+    /// The remote-worker step `artifact_put`: `POST
+    /// /v1/workers/{worker}/leases/{lease}/artifacts`. Worker capability `artifacts` (sections
+    /// 7.10 and 11.6, revision 1.4).
+    pub const ARTIFACT_PUT: Operation = Operation {
+        name: "artifact_put",
+        role: Role::Worker,
+        method: Method::Post,
+        path: "/v1/workers/{worker}/leases/{lease}/artifacts",
+        query: &[],
+        params: None,
+        body: &[def(Common, "ArtifactPut")],
+        response: Some(def(Common, "ArtifactRef")),
+    };
 
     /// Every operation of section 11, in the order of its tables. `events` comes before
     /// `subscribe`, which shares its method and path.
-    pub const ALL: [Operation; 14] = [
+    pub const ALL: [Operation; 16] = [
         Operation::START,
         Operation::EVENTS,
         Operation::SUBSCRIBE,
@@ -325,6 +352,8 @@ impl Operation {
         Operation::STREAM,
         Operation::RENEW,
         Operation::REPLY,
+        Operation::ARTIFACT_READ,
+        Operation::ARTIFACT_PUT,
     ];
 
     /// The operation of a name of section 11.
@@ -591,6 +620,40 @@ mod tests {
         .unwrap();
         assert_eq!(operation, Operation::REPLY);
         assert_eq!(parameters[0], ("worker", "ci-runner".to_owned()));
+        // The lease artifact paths of revision 1.4: the read names the artifact, the put does not.
+        let (operation, parameters) = route(
+            Method::Get,
+            "/v1/workers/ci-runner/leases/lease_1/artifacts/log_0a1b2c3d4e5f6071",
+        )
+        .unwrap();
+        assert_eq!(operation, Operation::ARTIFACT_READ);
+        assert_eq!(
+            parameters,
+            [
+                ("worker", "ci-runner".to_owned()),
+                ("lease", "lease_1".to_owned()),
+                ("ref", "log_0a1b2c3d4e5f6071".to_owned())
+            ]
+        );
+        assert_eq!(
+            route(
+                Method::Post,
+                "/v1/workers/ci-runner/leases/lease_1/artifacts"
+            )
+            .unwrap()
+            .0,
+            Operation::ARTIFACT_PUT
+        );
+        assert!(route(
+            Method::Get,
+            "/v1/workers/ci-runner/leases/lease_1/artifacts"
+        )
+        .is_none());
+        assert!(route(
+            Method::Post,
+            "/v1/workers/ci-runner/leases/lease_1/artifacts/log_1"
+        )
+        .is_none());
         for identifier in ["run_42/0", "a b", "%", "?#&=+", "~.-_", "é", ".", ".."] {
             let path = Operation::RESULT.path_for(&[identifier]);
             assert_eq!(

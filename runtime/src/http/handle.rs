@@ -887,6 +887,12 @@ async fn worker(
             let value = remote.step(&worker, &principal.name, lease, step).await?;
             Ok(json_response(StatusCode::OK, &value))
         }
+        // Revision 1.4: the lease artifact paths need the worker capability `artifacts`, which
+        // this runtime does not offer yet (sections 7.10 and 11.6).
+        "artifact_read" | "artifact_put" => Err(ErrorObject::unsupported_capability(
+            "artifacts",
+            "the lease path `artifacts`",
+        )),
         other => unreachable!("{other} is not a remote-worker step"),
     }
 }

@@ -1,0 +1,1 @@
+capabilities is an array of capability names

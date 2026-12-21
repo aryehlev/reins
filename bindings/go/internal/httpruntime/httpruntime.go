@@ -8,14 +8,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -134,6 +133,7 @@ func (s *Server) launch(listen string) error {
 	}, s.opts.Args...)
 	cmd := exec.Command(s.opts.Runtime, args...)
 	cmd.Env = s.opts.Env
+	newProcessGroup(cmd)
 	s.mu.Lock()
 	s.stderr.Reset()
 	cmd.Stderr = &lockedWriter{mu: &s.mu, buffer: &s.stderr}
@@ -197,7 +197,7 @@ func (s *Server) Stderr() string {
 	return s.stderr.String()
 }
 
-// Kill kills the runtime with SIGKILL, as a crash would.
+// Kill kills the runtime (SIGKILL; TerminateProcess on Windows), as a crash would.
 func (s *Server) Kill() {
 	s.mu.Lock()
 	cmd, exited := s.cmd, s.exited
@@ -209,8 +209,13 @@ func (s *Server) Kill() {
 	<-exited
 }
 
-// Stop ends the runtime with SIGTERM and returns an error unless it exited with status 0 within
-// 10 seconds (it is killed then).
+// stopGrace is how long Stop waits for the runtime to exit after asking it to stop.
+const stopGrace = 10 * time.Second
+
+// Stop asks the runtime to stop (SIGTERM; on Windows a Ctrl-Break event, see stopPlan) and
+// returns an error unless it exited with status 0 within stopGrace (it is killed then). When the
+// request cannot be sent (on Windows, a process without a console) and the runtime is still
+// running a second later, it is killed at once and Stop says why.
 func (s *Server) Stop() error {
 	s.mu.Lock()
 	cmd, exited := s.cmd, s.exited
@@ -223,13 +228,23 @@ func (s *Server) Stop() error {
 		return s.exitErr()
 	default:
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	method := stopPlan(runtime.GOOS)
+	if err := processStopActions(cmd).request(runtime.GOOS); err != nil {
+		// The process may have exited just now, which is not an error.
+		select {
+		case <-exited:
+		case <-time.After(time.Second):
+			_ = cmd.Process.Kill()
+			<-exited
+			return fmt.Errorf("the runtime could not be asked to stop with %s (%v) and was killed", method, err)
+		}
+	}
 	select {
 	case <-exited:
-	case <-time.After(10 * time.Second):
+	case <-time.After(stopGrace):
 		_ = cmd.Process.Kill()
 		<-exited
-		return errors.New("the runtime did not exit within 10s of SIGTERM")
+		return fmt.Errorf("the runtime did not exit within %s of %s", stopGrace, method)
 	}
 	if err := s.exitErr(); err != nil {
 		return fmt.Errorf("the runtime exited with %v\n%s", err, s.Stderr())

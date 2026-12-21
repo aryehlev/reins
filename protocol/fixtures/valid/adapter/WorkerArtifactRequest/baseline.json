@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "w1",
+  "op": "artifact",
+  "params": {
+    "invoke": "call_7",
+    "ref": "art_12"
+  }
+}

@@ -55,17 +55,14 @@ fn build(
     options: &Value,
 ) -> Result<(), reins_protocol::ErrorObject> {
     let controller = factory(Some(&object(options)))?;
-    let call = DecideCall {
-        id: Id::new("run_1/0").unwrap(),
-        run: Id::new("run_1").unwrap(),
-        revision: 0,
-        controller: None,
-        input: json!({"task": "Fix it."}),
-        state: Map::new(),
-        event: ControllerEvent::Start,
-        signals: None,
-        budget: None,
-    };
+    let call = DecideCall::new(
+        Id::new("run_1/0").unwrap(),
+        Id::new("run_1").unwrap(),
+        0,
+        json!({"task": "Fix it."}),
+        Map::new(),
+        ControllerEvent::Start,
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

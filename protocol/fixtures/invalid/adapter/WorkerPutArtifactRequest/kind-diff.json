@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "id": "w3",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "call_7",
+    "kind": "diff",
+    "content": "diff --git a/x b/x\n"
+  }
+}

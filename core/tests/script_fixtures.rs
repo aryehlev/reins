@@ -235,8 +235,13 @@ fn the_script_controller_replays_every_journal_conversation() {
         conversations += 1;
     }
     assert!(
-        conversations >= 26,
+        conversations >= 27,
         "only {conversations} journal conversations"
+    );
+    // A structured model call is an ordinary `model` entry (section 6.8.3, revision 1.4).
+    assert!(
+        manifest_journal().contains_key("fixtures/journal/echo-structured.jsonl"),
+        "MANIFEST.json lists the structured conversation"
     );
 }
 
@@ -251,7 +256,7 @@ fn action_digests_match_the_fixture() {
     let path = protocol_dir().join(&file);
     let cases: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("a JSON array");
-    assert!(cases.len() >= 18, "{file} has {} cases", cases.len());
+    assert!(cases.len() >= 19, "{file} has {} cases", cases.len());
     for kind in ["model", "tool", "input", "checkpoint", "spawn", "join"] {
         assert!(
             cases.iter().any(|case| case["type"] == kind),

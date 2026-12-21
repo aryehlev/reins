@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "ci-runner",
+      "version": "1.4.0"
+    },
+    "capabilities": [
+      "provide"
+    ],
+    "provides": {
+      "context_builders": [
+        {
+          "description": "Adds the files the task names."
+        }
+      ]
+    }
+  }
+}

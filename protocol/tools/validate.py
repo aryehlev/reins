@@ -1651,6 +1651,12 @@ def check_http_shape(key: str, document, problems: Problems) -> bool:
     return good
 
 
+def query_is_integer(context: HttpContext, pointer: str) -> bool:
+    """Whether the query parameter at `pointer` of openapi.yaml takes a decimal integer."""
+    schema = terminal_schema(context.schemas, "", context.binding.node(f"{pointer}/schema"))
+    return isinstance(schema, dict) and schema.get("type") == "integer"
+
+
 def request_refusals(context: HttpContext, key: str, name: str, operation: str, raw_params: dict, query_text: str,
                      request: dict, problems: Problems) -> list[tuple[str, object, str]]:
     """Why a server refuses a routed, authenticated request at steps 6 and 7 of section 11.3:
@@ -1674,10 +1680,21 @@ def request_refusals(context: HttpContext, key: str, name: str, operation: str, 
     for part in query_text.split("&") if query_text else []:
         member, _, value = part.partition("=")
         pointer = f"/{escape_token(member)}"
+        declared = parameters.get((member, "query"))
         if member not in allowed:
             refusals.append((pointer, None, f"query parameter {member!r} is not allowed for {name}"))
         elif member in seen:
             refusals.append((pointer, None, f"query parameter {member} is repeated"))
+        elif declared and not query_is_integer(context, declared):
+            # A query parameter that is not a number (the `run` of `artifact_read`, revision 1.4) is
+            # percent-encoded like a path parameter and checked against its schema.
+            text = decode_segment(value)
+            if text is None:
+                refusals.append((pointer, None, f"query parameter {member} is not percent-encoded UTF-8"))
+            else:
+                for error in binding.validator(f"{declared}/schema").iter_errors(text):
+                    refusals.append((pointer, None, f"query parameter {member}: {describe(error)}"))
+                params[member] = text
         elif not QUERY_INTEGER.fullmatch(value) or int(value) > MAX_SAFE_INTEGER:
             refusals.append((pointer, None, f"query parameter {member} is not a decimal integer"))
         else:

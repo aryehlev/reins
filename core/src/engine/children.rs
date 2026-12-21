@@ -854,7 +854,7 @@ impl Inner {
         for spec in specs {
             let name = controller_of(record, spec);
             if !facts.controllers.contains_key(name.as_str()) {
-                let declared = self.declared(record, &name).await;
+                let declared = self.declared(active, record, &name).await;
                 facts.controllers.insert(name.as_str().to_owned(), declared);
             }
         }
@@ -903,7 +903,12 @@ impl Inner {
     /// What the controller `name` of the parent's controller configuration declares, `None`
     /// when the configuration does not provide it (section 10.11, check 4). The resolver is
     /// asked as for the parent's run, with the child's controller name.
-    async fn declared(&self, record: &RunRecord, name: &Name) -> Option<CapabilitySet> {
+    async fn declared(
+        &self,
+        active: &ActiveRun,
+        record: &RunRecord,
+        name: &Name,
+    ) -> Option<CapabilitySet> {
         let info = RunInfo {
             run: &record.run,
             task: &record.task,
@@ -915,12 +920,29 @@ impl Inner {
         let controller = match self.extensions.controller(info).await {
             Ok(Some(controller)) => controller,
             Ok(None) if record.config.controller.kind == ControllerKind::Builtin => {
-                let factory = self.controllers.get(name.as_str())?;
                 let options = record.config.controller.options.as_ref();
-                CatchUnwind::new(async { factory(options) })
-                    .await
-                    .ok()?
-                    .ok()?
+                match self.controllers.get(name.as_str())? {
+                    super::Factory::Options(factory) => {
+                        CatchUnwind::new(async { factory(options) })
+                            .await
+                            .ok()?
+                            .ok()?
+                    }
+                    // A run-aware factory sees the parent's resolution: the child shares the
+                    // parent's configuration and is resolved like it (revision 1.4).
+                    super::Factory::Run(factory) => {
+                        let setup = crate::controller::ControllerSetup::new(
+                            options,
+                            info,
+                            &active.ext.info.tools,
+                            &active.ext.info.models,
+                        );
+                        CatchUnwind::new(async { factory(setup) })
+                            .await
+                            .ok()?
+                            .ok()?
+                    }
+                }
             }
             _ => return None,
         };

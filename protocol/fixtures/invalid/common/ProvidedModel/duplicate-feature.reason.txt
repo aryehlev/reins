@@ -1,0 +1,1 @@
+features is a set: image is listed twice

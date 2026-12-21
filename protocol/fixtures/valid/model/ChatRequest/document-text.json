@@ -1,0 +1,23 @@
+{
+  "system": "Answer from the document only.",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "document",
+          "title": "CHANGELOG",
+          "source": {
+            "type": "text",
+            "media_type": "text/plain",
+            "data": "1.4: run_info, provide, artifacts."
+          }
+        },
+        {
+          "type": "text",
+          "text": "Which revision added provide?"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "operation": "artifact_read",
+  "description": "An artifact the leased request does not reference cannot be told from a missing one (revision 1.4).",
+  "request": {
+    "method": "GET",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts/diff_21",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "not_found",
+        "message": "no artifact diff_21 for this lease",
+        "data": {
+          "ref": "diff_21"
+        }
+      }
+    }
+  }
+}

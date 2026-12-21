@@ -1,0 +1,33 @@
+{
+  "operation": "artifact_put",
+  "description": "A decide lease reads artifacts but creates none (revision 1.4).",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Hk2pW9sT4uV7xZ1bC3dF5g/artifacts",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "kind": "text",
+      "content": "notes"
+    }
+  },
+  "response": {
+    "status": 409,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "conflict",
+        "message": "the leased request is not a tool call",
+        "data": {
+          "reason": "not_in_flight",
+          "lease": "lease_Hk2pW9sT4uV7xZ1bC3dF5g"
+        }
+      }
+    }
+  }
+}

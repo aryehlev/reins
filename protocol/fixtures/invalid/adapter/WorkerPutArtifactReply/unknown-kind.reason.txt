@@ -1,0 +1,1 @@
+image is not an artifact kind

@@ -32,16 +32,18 @@ use std::sync::Arc;
 use reins_protocol::common::{
     Budget, EffectClass, IsolationLevel, PolicyDecisionKind, RunStatus, WorkspaceSpec,
 };
-use reins_protocol::config::{Context, Deadlines, ModelBinding, RunConfig, StaticPolicy};
+use reins_protocol::config::{
+    Context, ControllerKind, Deadlines, ModelBinding, RunConfig, StaticPolicy, Verify,
+};
 use reins_protocol::host::{
     EventsResult, PendingRequest, ResolveResponse, ResultResult, RunSnapshot, SignalResult,
     StartParams,
 };
-use reins_protocol::ident::{RequestId, RunId};
+use reins_protocol::ident::{Name, RequestId, RunId};
 use serde_json::{json, Map, Value};
 
 use crate::context::ContextBuilder;
-use crate::controller::Controller;
+use crate::controller::{Controller, RunControllerFactory};
 use crate::engine::{Engine, Subscription, MAX_WAIT_MS};
 use crate::error::{errors, Error, Result};
 use crate::ids::IdSource;
@@ -90,8 +92,18 @@ impl std::fmt::Debug for AgentPolicy {
 #[derive(Clone)]
 pub struct AgentConfig {
     /// The loop. Default: the reference controller `repair` (model role `coder`, tool
-    /// `check_patch`, input `{"task", "max_attempts"}`).
+    /// `check_patch`, input `{"task", "max_attempts"}`). Unused when `controller_factory` is
+    /// present.
     pub controller: Arc<dyn Controller>,
+    /// Makes the loop per run (revision 1.4): it receives the run's controller options, its
+    /// tools, the features of its model roles and its gate ([`ControllerSetup`]). When present
+    /// it is registered in place of `controller`.
+    ///
+    /// [`ControllerSetup`]: crate::controller::ControllerSetup
+    pub controller_factory: Option<Arc<RunControllerFactory>>,
+    /// The default `config.controller.options` of every run; [`Agent::start_with`] can replace
+    /// them for one run.
+    pub controller_options: Option<Map<String, Value>>,
     /// A model provider per model role. The provider is registered under the role's name, and
     /// the role is bound to it (`{"provider": role}`) unless `bindings` binds the role.
     pub models: BTreeMap<String, Arc<dyn ModelProvider>>,
@@ -140,6 +152,8 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             controller: Arc::new(Repair),
+            controller_factory: None,
+            controller_options: None,
             models: BTreeMap::new(),
             providers: BTreeMap::new(),
             bindings: BTreeMap::new(),
@@ -166,6 +180,8 @@ impl std::fmt::Debug for AgentConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AgentConfig")
+            .field("controller_factory", &self.controller_factory.is_some())
+            .field("controller_options", &self.controller_options)
             .field("models", &self.models.keys().collect::<Vec<_>>())
             .field(
                 "tools",
@@ -224,6 +240,50 @@ impl Task {
     }
 }
 
+/// How [`Agent::start_with`] starts one run, beyond the agent's configuration.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct StartOptions {
+    /// The run's ID, chosen by the caller (as `StartParams.run`). Default: one from the
+    /// engine's ID source.
+    pub run: Option<RunId>,
+    /// The run's `config.controller.options`, in place of the agent's
+    /// [`controller_options`](AgentConfig::controller_options).
+    pub controller_options: Option<Map<String, Value>>,
+    /// Evidence names added to the agent's `verify.require` for this run, after the agent's own;
+    /// a name already required is not added again.
+    pub require: Vec<String>,
+}
+
+impl StartOptions {
+    /// No options: the run starts as [`Agent::start`] starts it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// With the run's ID.
+    pub fn with_run(mut self, run: RunId) -> Self {
+        self.run = Some(run);
+        self
+    }
+
+    /// With the run's controller options.
+    pub fn with_controller_options(mut self, options: Map<String, Value>) -> Self {
+        self.controller_options = Some(options);
+        self
+    }
+
+    /// With evidence names added to the gate.
+    pub fn with_require<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.require.extend(names.into_iter().map(Into::into));
+        self
+    }
+}
+
 /// An engine with one composed configuration.
 pub struct Agent {
     engine: Arc<Engine>,
@@ -243,9 +303,11 @@ impl Agent {
     /// Build the engine and the run configuration. Fails with `validation_failed` when the
     /// configuration is not valid (for example a tool whose schemas do not compile).
     pub fn new(config: AgentConfig) -> Result<Self> {
-        let mut builder = Engine::builder()
-            .controller(AGENT, config.controller.clone())
-            .isolation(&config.isolation);
+        let mut builder = match &config.controller_factory {
+            Some(factory) => Engine::builder().run_controller_factory(AGENT, factory.clone()),
+            None => Engine::builder().controller(AGENT, config.controller.clone()),
+        }
+        .isolation(&config.isolation);
         if let Some(store) = config.store.clone() {
             builder = builder.store(store);
         }
@@ -293,16 +355,78 @@ impl Agent {
         &self.config
     }
 
-    /// Start a task.
+    /// Start a task with the agent's configuration.
     pub async fn start(&self, task: Task) -> Result<Run> {
+        self.start_with(task, StartOptions::default()).await
+    }
+
+    /// Start a task with the agent's configuration and `options` (revision 1.4): the run's ID,
+    /// its controller options (in place of the agent's) and evidence names its gate requires
+    /// besides the agent's. Fails with `validation_failed` stage `config` path `/verify/require`
+    /// for a name that is not a valid evidence name.
+    pub async fn start_with(&self, task: Task, options: StartOptions) -> Result<Run> {
+        let mut config = self.config.clone();
+        if let Some(controller_options) = options.controller_options {
+            config.controller.options = Some(controller_options);
+        }
+        if !options.require.is_empty() {
+            let mut require = config
+                .verify
+                .take()
+                .map(|verify| verify.require)
+                .unwrap_or_default();
+            for name in options.require {
+                let name = Name::new(name.as_str()).map_err(|_| {
+                    Error::from(errors::validation_failed_at(
+                        "config",
+                        "/verify/require",
+                        format!("the evidence name {name:?} is not a valid name"),
+                    ))
+                })?;
+                if !require.contains(&name) {
+                    require.push(name);
+                }
+            }
+            config.verify = Some(Verify { require });
+        }
+        self.start_run(task, config, options.run).await
+    }
+
+    /// Start a task with a configuration of the caller's (revision 1.4), for what
+    /// [`start_with`](Agent::start_with) does not cover. Its controller must be this agent's
+    /// (`{"kind": "builtin", "name": "agent"}`), so that an agent never starts a run of another
+    /// controller by accident; otherwise it fails with `validation_failed` stage `config` path
+    /// `/config/controller`.
+    pub async fn start_config(
+        &self,
+        task: Task,
+        config: RunConfig,
+        run: Option<RunId>,
+    ) -> Result<Run> {
+        if config.controller.kind != ControllerKind::Builtin
+            || config.controller.name.as_str() != AGENT
+        {
+            return Err(errors::validation_failed_at(
+                "config",
+                "/config/controller",
+                format!(
+                    "an agent starts runs of its own controller only: the builtin controller {AGENT}"
+                ),
+            )
+            .into());
+        }
+        self.start_run(task, config, run).await
+    }
+
+    async fn start_run(&self, task: Task, config: RunConfig, run: Option<RunId>) -> Result<Run> {
         let mut start = reins_protocol::host::Task::new(task.controller_input()?);
         start.workspace = task.workspace;
         let snapshot = self
             .engine
             .start(StartParams {
                 task: start,
-                config: self.config.clone(),
-                run: None,
+                config,
+                run,
             })
             .await?;
         Ok(Run {
@@ -332,6 +456,9 @@ impl Agent {
 
 fn run_config(config: &AgentConfig) -> Result<RunConfig> {
     let mut value = json!({"version": 1, "controller": {"kind": "builtin", "name": AGENT}});
+    if let Some(options) = &config.controller_options {
+        value["controller"]["options"] = Value::Object(options.clone());
+    }
     let mut models: Map<String, Value> = config
         .models
         .keys()

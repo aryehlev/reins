@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "id": "p1",
+  "result": {
+    "provides": {
+      "controllers": [
+        "repair",
+        "script"
+      ],
+      "tools": [
+        "parity"
+      ],
+      "models": [
+        "vision"
+      ],
+      "policies": [],
+      "context_builders": [
+        "repo-map"
+      ],
+      "observers": []
+    }
+  }
+}

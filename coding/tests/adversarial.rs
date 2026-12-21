@@ -1553,7 +1553,18 @@ impl reins_core::extensions::Extensions for PerRunTools {
 /// `parity` tool comes from a resolver and the engine's own `check` is the real one of
 /// `reins-tools` (no profile named parity). Returns the result, how often parity ran and how
 /// many model calls were made.
-async fn parity_from_a_resolver(resolver_builds: bool) -> (ResultResult, usize, usize) {
+/// Where the loop of `parity_from_a_resolver` comes from.
+#[derive(Clone, Copy, PartialEq)]
+enum Built {
+    /// `register()`: the factories over the engine's static tools.
+    Register,
+    /// The resolver, with `register::builtin` and the specifications of the run's tools.
+    Resolver,
+    /// `register_run_aware()`: the run-aware factories, given the run's resolved tools.
+    RunAware,
+}
+
+async fn parity_from_a_resolver(built: Built, checks: Value) -> (ResultResult, usize, usize) {
     use std::sync::atomic::AtomicUsize;
 
     use reins_core::tool::{FnTool, ToolOutput};
@@ -1591,13 +1602,19 @@ async fn parity_from_a_resolver(resolver_builds: bool) -> (ResultResult, usize, 
     let static_specs = vec![check.spec()];
     let resolver = PerRunTools {
         parity,
-        specs: resolver_builds.then(|| vec![check.spec(), parity_spec]),
+        specs: (built == Built::Resolver).then(|| vec![check.spec(), parity_spec]),
     };
     let workspaces = DirWorkspaces::builder(&repo.state)
         .executor(executor.clone())
         .build()
         .unwrap();
-    let engine = reins_coding::register(Engine::builder(), &static_specs)
+    let builder = match built {
+        Built::RunAware => reins_coding::register::register_run_aware(Engine::builder()),
+        Built::Register | Built::Resolver => {
+            reins_coding::register(Engine::builder(), &static_specs)
+        }
+    };
+    let engine = builder
         .store(Arc::new(MemoryStore::new()))
         .workspaces(Arc::new(workspaces) as Arc<dyn reins_core::workspace::WorkspaceProvider>)
         .isolation(&executor.available().await)
@@ -1609,7 +1626,7 @@ async fn parity_from_a_resolver(resolver_builds: bool) -> (ResultResult, usize, 
     let config: RunConfig = serde_json::from_value(json!({
         "version": 1,
         "controller": {"kind": "builtin", "name": "coding.repair",
-                       "options": {"checks": ["parity"], "max_repairs": 0}},
+                       "options": {"checks": checks, "max_repairs": 0}},
         "models": {"coder": {"provider": "scripted"}},
         "tools": ["check", "parity"],
         "policy": {"default": "allow"},
@@ -1643,7 +1660,8 @@ async fn a_check_whose_tool_comes_from_a_resolver_fails_loudly_through_register(
     // The factories of register() know only the engine's static tools, so the evidence name
     // parity maps to the check tool, which has no such profile: the loop stops at the baseline
     // and says why, instead of spending its attempts and reporting failing checks.
-    let (result, parity_runs, model_calls) = parity_from_a_resolver(false).await;
+    let (result, parity_runs, model_calls) =
+        parity_from_a_resolver(Built::Register, json!(["parity"])).await;
     assert_eq!(result.status, RunStatus::Failed, "{result:?}");
     let error = result.error.unwrap();
     assert_eq!(error.code, ErrorCode::Blocked);
@@ -1670,7 +1688,8 @@ async fn a_check_whose_tool_comes_from_a_resolver_fails_loudly_through_register(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_resolver_that_builds_the_loop_with_the_runs_tools_runs_the_right_check() {
-    let (result, parity_runs, model_calls) = parity_from_a_resolver(true).await;
+    let (result, parity_runs, model_calls) =
+        parity_from_a_resolver(Built::Resolver, json!(["parity"])).await;
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
     assert_eq!(
         parity_runs, 2,
@@ -1684,4 +1703,25 @@ async fn a_resolver_that_builds_the_loop_with_the_runs_tools_runs_the_right_chec
         .evidence
         .iter()
         .any(|item| item.name.as_str() == "parity" && item.passed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn run_aware_repair_uses_the_runs_check_tool() {
+    // register_run_aware(): the engine gives the factory the run's resolved tools, the resolver's
+    // parity among them, so the check runs the parity tool without the resolver building the
+    // loop; and the gate's evidence name becomes a check even when the options name none.
+    for checks in [json!(["parity"]), json!([])] {
+        let (result, parity_runs, model_calls) =
+            parity_from_a_resolver(Built::RunAware, checks.clone()).await;
+        assert_eq!(result.status, RunStatus::Completed, "{checks}: {result:?}");
+        assert_eq!(
+            parity_runs, 2,
+            "{checks}: the baseline and the check after the attempt"
+        );
+        assert_eq!(model_calls, 1);
+        let output = result.output.unwrap();
+        assert_eq!(output["checks"][0]["name"], "parity");
+        assert_eq!(output["checks"][0]["passed"], true);
+    }
 }

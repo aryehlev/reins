@@ -22,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use reins_core::agent::{Agent, AgentConfig, AgentPolicy, Run, Task};
+use reins_core::agent::{Agent, AgentConfig, AgentPolicy, Run, StartOptions, Task};
 use reins_core::context::ContextBuilder;
 use reins_core::error::errors;
 use reins_core::ids::IdSource;
@@ -33,8 +33,8 @@ use reins_core::time::Clock;
 use reins_core::tool::Tool;
 use reins_core::workspace::WorkspaceProvider;
 use reins_protocol::common::{EffectClass, WorkspaceKind};
-use reins_protocol::config::{StaticPolicy, Verify as VerifyConfig};
-use reins_protocol::host::{ResultResult, StartParams};
+use reins_protocol::config::StaticPolicy;
+use reins_protocol::host::ResultResult;
 use reins_protocol::{ErrorObject, Name};
 use reins_tools::filter::{self, EntryKind, Rules};
 use reins_tools::{
@@ -43,7 +43,8 @@ use reins_tools::{
 };
 use serde_json::{json, Value};
 
-use crate::checks::Verify;
+use crate::checks::{Check, Verify};
+use crate::options::RepairOptions;
 use crate::repair::Repair;
 use crate::review::Review;
 
@@ -452,61 +453,44 @@ impl CodingAgent {
     }
 
     /// Start a task on the repository at `repo` (unless `task.workspace` names a workspace).
+    ///
+    /// The checks of the repository's verification preset ([`verify_for`](Self::verify_for))
+    /// travel as the run's controller options (revision 1.4): they join the loop's own checks in
+    /// `config.controller.options.checks`, and their evidence names join `verify.require`
+    /// ([`Agent::start_with`]). The task's input is passed as it is; checks it names
+    /// (`input.checks`) still add to the loop's.
     pub async fn start(&self, task: Task, repo: impl AsRef<Path>) -> Result<Run, ErrorObject> {
         let repo = repo.as_ref();
         let verify = self.verify_for(repo)?;
-        let mut config = self.agent.run_config().clone();
-        let mut require = config
-            .verify
-            .as_ref()
-            .map(|verify| verify.require.clone())
-            .unwrap_or_default();
-        let mut extra = Vec::new();
+        let mut names = Vec::new();
         for name in verify.names() {
             let name = Name::new(name.as_str()).map_err(|error| {
                 errors::validation_failed("task", format!("bad check name {name}: {error}"))
             })?;
-            if !require.contains(&name) {
-                require.push(name.clone());
-                extra.push(Value::String(name.to_string()));
+            names.push(name.to_string());
+        }
+        let mut options =
+            RepairOptions::from_json(self.agent.run_config().controller.options.as_ref())?;
+        for name in &names {
+            if !options.checks.iter().any(|check| check.evidence() == name) {
+                options.checks.push(Check::Evidence(name.clone()));
             }
         }
-        if !require.is_empty() {
-            config.verify = Some(VerifyConfig { require });
+        let mut task = task;
+        if task.workspace.is_none() {
+            task.workspace = Some(DirWorkspaces::spec(
+                self.kind.clone(),
+                repo,
+                self.grants.clone(),
+            ));
         }
-        let mut input = task
-            .controller_input()
-            .map_err(|error| error.into_object())?;
-        if !extra.is_empty() {
-            if let Value::Object(members) = &mut input {
-                // The task's own checks come first; a member that is not an array is left as
-                // it is, for the loop to refuse (validation_failed at /checks), rather than
-                // replaced without a word.
-                match members.get_mut("checks") {
-                    None | Some(Value::Null) => {
-                        members.insert("checks".into(), Value::Array(extra));
-                    }
-                    Some(Value::Array(items)) => items.extend(extra),
-                    Some(_) => {}
-                }
-            }
-        }
-        let mut start = reins_protocol::host::Task::new(input);
-        start.workspace =
-            Some(task.workspace.unwrap_or_else(|| {
-                DirWorkspaces::spec(self.kind.clone(), repo, self.grants.clone())
-            }));
-        let snapshot = self
-            .agent
-            .engine()
-            .start(StartParams {
-                task: start,
-                config,
-                run: None,
-            })
+        let start = StartOptions::new()
+            .with_controller_options(options.to_json())
+            .with_require(names);
+        self.agent
+            .start_with(task, start)
             .await
-            .map_err(|error| error.into_object())?;
-        Ok(self.agent.run(snapshot.run))
+            .map_err(|error| error.into_object())
     }
 
     /// The verified diff of a finished run (`result.diffs[0]`), to apply to the checkout with
@@ -669,7 +653,7 @@ impl ReviewAgent {
             ));
         }
         self.agent
-            .start(task)
+            .start_with(task, StartOptions::new())
             .await
             .map_err(|error| error.into_object())
     }

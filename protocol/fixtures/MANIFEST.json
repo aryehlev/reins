@@ -23,14 +23,14 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "kind": "message",
-      "valid": 4,
-      "invalid": 6
+      "valid": 5,
+      "invalid": 8
     },
     {
       "schema": "schema/adapter.schema.json",
       "definition": "InvokeRequest",
       "kind": "message",
-      "valid": 7,
+      "valid": 9,
       "invalid": 11
     },
     {
@@ -79,8 +79,8 @@
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
       "kind": "type",
-      "valid": 3,
-      "invalid": 4
+      "valid": 4,
+      "invalid": 6
     },
     {
       "schema": "schema/adapter.schema.json",
@@ -104,6 +104,69 @@
       "invalid": 2
     },
     {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextArgs",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextValue",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ObserverArgs",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedController",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedModel",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
       "schema": "schema/common.schema.json",
       "definition": "Error",
       "kind": "type",
@@ -114,7 +177,7 @@
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "kind": "message",
-      "valid": 8,
+      "valid": 12,
       "invalid": 7
     },
     {
@@ -151,6 +214,13 @@
       "kind": "type",
       "valid": 2,
       "invalid": 3
+    },
+    {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactPut",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
     },
     {
       "schema": "schema/common.schema.json",
@@ -191,8 +261,15 @@
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
       "kind": "message",
-      "valid": 23,
-      "invalid": 26
+      "valid": 24,
+      "invalid": 27
+    },
+    {
+      "schema": "schema/controller.schema.json",
+      "definition": "RunInfo",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
     },
     {
       "schema": "schema/controller.schema.json",
@@ -206,7 +283,7 @@
       "definition": "DecideRequestBase",
       "kind": "type",
       "valid": 4,
-      "invalid": 6
+      "invalid": 7
     },
     {
       "schema": "schema/controller.schema.json",
@@ -651,6 +728,34 @@
     },
     {
       "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "kind": "message",
+      "valid": 3,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactRequest",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactReply",
+      "kind": "message",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/host.schema.json",
       "definition": "EventNotification",
       "kind": "message",
       "valid": 4,
@@ -665,16 +770,44 @@
     },
     {
       "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "kind": "type",
+      "valid": 3,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 3
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "DocumentBlock",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
+    },
+    {
+      "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
       "kind": "message",
-      "valid": 5,
-      "invalid": 9
+      "valid": 9,
+      "invalid": 11
+    },
+    {
+      "schema": "schema/model.schema.json",
+      "definition": "StructuredRequest",
+      "kind": "type",
+      "valid": 2,
+      "invalid": 2
     },
     {
       "schema": "schema/model.schema.json",
       "definition": "ChatOutput",
       "kind": "message",
-      "valid": 4,
+      "valid": 5,
       "invalid": 6
     },
     {
@@ -699,6 +832,26 @@
     "fixtures/valid/adapter/CancelNotification/extension-member.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "CancelNotification",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ContextArgs/chat-request.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextArgs",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ContextArgs/with-bounds.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextArgs",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ContextValue/two-items.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextValue",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ContextValue/unchanged.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextValue",
       "expected": "valid"
     },
     "fixtures/valid/adapter/InvokeDelta/text.json": {
@@ -746,12 +899,22 @@
       "definition": "InvokeReply",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/InvokeRequest/context-builder.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/InvokeRequest/large-args-by-reference.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "InvokeRequest",
       "expected": "valid"
     },
     "fixtures/valid/adapter/InvokeRequest/model-call.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "InvokeRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/InvokeRequest/observer-batch.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "InvokeRequest",
       "expected": "valid"
@@ -826,6 +989,16 @@
       "definition": "ModelCallOptions",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/ObserverArgs/one-event.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ObserverArgs",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/ObserverArgs/with-dropped.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ObserverArgs",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/PolicyDecision/allow.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "PolicyDecision",
@@ -871,9 +1044,34 @@
       "definition": "WorkerAnnouncement",
       "expected": "valid"
     },
+    "fixtures/valid/adapter/WorkerAnnouncement/per-controller-capabilities.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "valid"
+    },
     "fixtures/valid/adapter/WorkerAnnouncement/policies.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerArtifactReply/chunk.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerArtifactReply/descriptor-only.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerArtifactRequest/baseline.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerArtifactRequest/child-run.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactRequest",
       "expected": "valid"
     },
     "fixtures/valid/adapter/WorkerHelloReply/controller-and-model.json": {
@@ -882,6 +1080,11 @@
       "expected": "valid"
     },
     "fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerHelloReply/per-controller-capabilities.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloReply",
       "expected": "valid"
@@ -909,6 +1112,36 @@
     "fixtures/valid/adapter/WorkerHelloRequest/newer-runtime.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerHelloRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerPutArtifactReply/binary-ref.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerPutArtifactReply/ref.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerPutArtifactRequest/binary-base64.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/adapter/WorkerPutArtifactRequest/json.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ArtifactPut/binary-base64.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactPut",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ArtifactPut/text.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactPut",
       "expected": "valid"
     },
     "fixtures/valid/common/ArtifactRef/diff-with-digest.json": {
@@ -976,6 +1209,11 @@
       "definition": "ErrorReply",
       "expected": "valid"
     },
+    "fixtures/valid/common/ErrorReply/artifact-not-referenced.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
     "fixtures/valid/common/ErrorReply/conflict-run-owned.json": {
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
@@ -992,6 +1230,21 @@
       "expected": "valid"
     },
     "fixtures/valid/common/ErrorReply/isolation-unavailable-not-contained.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/provide-unsupported-capability.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/put-artifact-not-in-flight.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ErrorReply/put-artifact-too-large.json": {
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "expected": "valid"
@@ -1019,6 +1272,26 @@
     "fixtures/valid/common/Evidence/with-data.json": {
       "schema": "schema/common.schema.json",
       "definition": "Evidence",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ProvidedController/name-only.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedController",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ProvidedController/with-capabilities.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedController",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ProvidedModel/name-only.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedModel",
+      "expected": "valid"
+    },
+    "fixtures/valid/common/ProvidedModel/with-features.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedModel",
       "expected": "valid"
     },
     "fixtures/valid/common/ToolSpec/apply-patch.json": {
@@ -1288,6 +1561,11 @@
       "expected": "valid",
       "sha256": "d36089c749c29c22acf703687ca0d84345ec6dbe7ea5282552cf12a53fa35be9"
     },
+    "fixtures/valid/controller/DecideRequest/run-info.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/controller/DecideRequest/signals-and-budget.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -1396,6 +1674,16 @@
     "fixtures/valid/controller/JournalPending/model.json": {
       "schema": "schema/controller.schema.json",
       "definition": "JournalPending",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/RunInfo/full.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "RunInfo",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/RunInfo/minimal.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "RunInfo",
       "expected": "valid"
     },
     "fixtures/valid/controller/ScriptState/empty.json": {
@@ -1984,6 +2272,51 @@
       "definition": "HostHelloRequest",
       "expected": "valid"
     },
+    "fixtures/valid/host/ProvideReply/names.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ProvideReply/nothing-provided.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ProvideRequest/add-and-withdraw.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ProvideRequest/context-builder.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/ProvideRequest/withdraw-only.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/PutArtifactReply/ref.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/PutArtifactReply/same-content-again.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactReply",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/PutArtifactRequest/log.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/host/PutArtifactRequest/text.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/host/ResolveBody/allow.json": {
       "schema": "schema/host.schema.json",
       "definition": "ResolveBody",
@@ -2224,6 +2557,11 @@
       "definition": "ChatOutput",
       "expected": "valid"
     },
+    "fixtures/valid/model/ChatOutput/structured.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatOutput",
+      "expected": "valid"
+    },
     "fixtures/valid/model/ChatOutput/text-end.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatOutput",
@@ -2244,12 +2582,32 @@
       "definition": "ChatRequest",
       "expected": "valid"
     },
+    "fixtures/valid/model/ChatRequest/document-text.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/image-base64.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/model/ChatRequest/provider-options.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
       "expected": "valid"
     },
     "fixtures/valid/model/ChatRequest/simple.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/structured.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ChatRequest/tool-result-with-image.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
       "expected": "valid"
@@ -2262,6 +2620,51 @@
     "fixtures/valid/model/ChatRequest/unicode.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/DocumentBlock/pdf-base64.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "DocumentBlock",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/DocumentBlock/text-source.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "DocumentBlock",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ImageBlock/artifact-source.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/ImageBlock/base64-webp.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/MediaSource/artifact.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/MediaSource/base64.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/MediaSource/text.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/StructuredRequest/object-schema.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "StructuredRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/model/StructuredRequest/scalar-schema.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "StructuredRequest",
       "expected": "valid"
     },
     "fixtures/invalid/adapter/CancelNotification/missing-id.json": {
@@ -2287,6 +2690,30 @@
       "definition": "CancelNotification",
       "expected": "invalid",
       "reason": "abort is not an op."
+    },
+    "fixtures/invalid/adapter/ContextArgs/max-tokens-zero.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextArgs",
+      "expected": "invalid",
+      "reason": "max_tokens is at least 1"
+    },
+    "fixtures/invalid/adapter/ContextArgs/missing-role.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextArgs",
+      "expected": "invalid",
+      "reason": "context arguments name the model role"
+    },
+    "fixtures/invalid/adapter/ContextValue/item-without-source.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextValue",
+      "expected": "invalid",
+      "reason": "a context item needs source"
+    },
+    "fixtures/invalid/adapter/ContextValue/missing-items.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ContextValue",
+      "expected": "invalid",
+      "reason": "the value reports items, [] when nothing was added"
     },
     "fixtures/invalid/adapter/InvokeDelta/delta-and-value.json": {
       "schema": "schema/adapter.schema.json",
@@ -2492,6 +2919,18 @@
       "expected": "invalid",
       "reason": "The options do not name the role the controller asked for."
     },
+    "fixtures/invalid/adapter/ObserverArgs/dropped-zero.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ObserverArgs",
+      "expected": "invalid",
+      "reason": "dropped is absent when nothing was dropped, otherwise at least 1"
+    },
+    "fixtures/invalid/adapter/ObserverArgs/empty-events.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "ObserverArgs",
+      "expected": "invalid",
+      "reason": "a batch holds at least one event"
+    },
     "fixtures/invalid/adapter/PolicyDecision/deadline-zero.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "PolicyDecision",
@@ -2534,6 +2973,18 @@
       "expected": "invalid",
       "reason": "The worker does not say what it provides."
     },
+    "fixtures/invalid/adapter/WorkerAnnouncement/model-features-without-provide.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "a model item lists features only together with the worker capability provide"
+    },
+    "fixtures/invalid/adapter/WorkerAnnouncement/observers-without-provide.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerAnnouncement",
+      "expected": "invalid",
+      "reason": "observers are announced only together with the worker capability provide"
+    },
     "fixtures/invalid/adapter/WorkerAnnouncement/policies-without-capability.json": {
       "schema": "schema/adapter.schema.json",
       "definition": "WorkerAnnouncement",
@@ -2551,6 +3002,42 @@
       "definition": "WorkerAnnouncement",
       "expected": "invalid",
       "reason": "A remote worker lists policies without the worker capability policies, which permits them (revision 1.4)."
+    },
+    "fixtures/invalid/adapter/WorkerArtifactReply/content-number.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactReply",
+      "expected": "invalid",
+      "reason": "content is a string"
+    },
+    "fixtures/invalid/adapter/WorkerArtifactReply/missing-eof.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactReply",
+      "expected": "invalid",
+      "reason": "an artifact result says whether it reached the end"
+    },
+    "fixtures/invalid/adapter/WorkerArtifactRequest/limit-over-1mib.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactRequest",
+      "expected": "invalid",
+      "reason": "limit is at most 1048576"
+    },
+    "fixtures/invalid/adapter/WorkerArtifactRequest/missing-ref.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerArtifactRequest",
+      "expected": "invalid",
+      "reason": "an artifact request names the ref"
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/context-builder-without-name.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "a context builder needs a name"
+    },
+    "fixtures/invalid/adapter/WorkerHelloReply/controller-capabilities-without-provide.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerHelloReply",
+      "expected": "invalid",
+      "reason": "a controller item lists capabilities only together with the worker capability provide"
     },
     "fixtures/invalid/adapter/WorkerHelloReply/missing-provides.json": {
       "schema": "schema/adapter.schema.json",
@@ -2629,6 +3116,42 @@
       "definition": "WorkerHelloRequest",
       "expected": "invalid",
       "reason": "v is 2; a version 1 worker answers unsupported_version."
+    },
+    "fixtures/invalid/adapter/WorkerPutArtifactReply/missing-bytes.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactReply",
+      "expected": "invalid",
+      "reason": "an artifact descriptor carries its size"
+    },
+    "fixtures/invalid/adapter/WorkerPutArtifactReply/unknown-kind.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactReply",
+      "expected": "invalid",
+      "reason": "image is not an artifact kind"
+    },
+    "fixtures/invalid/adapter/WorkerPutArtifactRequest/kind-diff.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactRequest",
+      "expected": "invalid",
+      "reason": "a peer cannot create a diff artifact"
+    },
+    "fixtures/invalid/adapter/WorkerPutArtifactRequest/missing-invoke.json": {
+      "schema": "schema/adapter.schema.json",
+      "definition": "WorkerPutArtifactRequest",
+      "expected": "invalid",
+      "reason": "put_artifact names the invoke in flight"
+    },
+    "fixtures/invalid/common/ArtifactPut/binary-without-encoding.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactPut",
+      "expected": "invalid",
+      "reason": "binary content needs encoding base64"
+    },
+    "fixtures/invalid/common/ArtifactPut/unknown-kind.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ArtifactPut",
+      "expected": "invalid",
+      "reason": "image is not a kind a peer can create"
     },
     "fixtures/invalid/common/ArtifactRef/bad-digest.json": {
       "schema": "schema/common.schema.json",
@@ -2785,6 +3308,30 @@
       "definition": "Evidence",
       "expected": "invalid",
       "reason": "passed is a string instead of a boolean."
+    },
+    "fixtures/invalid/common/ProvidedController/capabilities-string.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedController",
+      "expected": "invalid",
+      "reason": "capabilities is an array of capability names"
+    },
+    "fixtures/invalid/common/ProvidedController/unknown-member.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedController",
+      "expected": "invalid",
+      "reason": "a provided controller has no member options"
+    },
+    "fixtures/invalid/common/ProvidedModel/duplicate-feature.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedModel",
+      "expected": "invalid",
+      "reason": "features is a set: image is listed twice"
+    },
+    "fixtures/invalid/common/ProvidedModel/unknown-feature.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ProvidedModel",
+      "expected": "invalid",
+      "reason": "audio is not a chat feature"
     },
     "fixtures/invalid/common/ToolSpec/duplicate-effects.json": {
       "schema": "schema/common.schema.json",
@@ -3296,6 +3843,12 @@
       "expected": "invalid",
       "reason": "A decide request carries op invoke."
     },
+    "fixtures/invalid/controller/DecideRequest/run-info-without-grants.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "invalid",
+      "reason": "run_info needs grants, [] when the configuration has none"
+    },
     "fixtures/invalid/controller/DecideRequest/run-non-ascii.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -3374,6 +3927,12 @@
       "expected": "invalid",
       "reason": "An input event requires the capability input."
     },
+    "fixtures/invalid/controller/DecideRequestBase/run-info-not-negotiated.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequestBase",
+      "expected": "invalid",
+      "reason": "run_info requires the capability run_info"
+    },
     "fixtures/invalid/controller/DecideRequestBase/signals-not-negotiated.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequestBase",
@@ -3445,6 +4004,18 @@
       "definition": "JournalPending",
       "expected": "invalid",
       "reason": "value is not a member of a pending action."
+    },
+    "fixtures/invalid/controller/RunInfo/missing-tools.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "RunInfo",
+      "expected": "invalid",
+      "reason": "run_info needs tools, [] when the run has none"
+    },
+    "fixtures/invalid/controller/RunInfo/unknown-feature.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "RunInfo",
+      "expected": "invalid",
+      "reason": "audio is not a chat feature"
     },
     "fixtures/invalid/controller/ScriptState/extra-member.json": {
       "schema": "schema/controller.schema.json",
@@ -4266,13 +4837,67 @@
       "schema": "schema/host.schema.json",
       "definition": "HostHelloRequest",
       "expected": "invalid",
-      "reason": "observers cannot be provided over the wire in version 1."
+      "reason": "observers cannot be provided in a host's `hello`."
     },
     "fixtures/invalid/host/HostHelloRequest/version-2.json": {
       "schema": "schema/host.schema.json",
       "definition": "HostHelloRequest",
       "expected": "invalid",
       "reason": "v is 2; a version 1 runtime answers unsupported_version."
+    },
+    "fixtures/invalid/host/ProvideReply/missing-kind.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideReply",
+      "expected": "invalid",
+      "reason": "the result lists every kind, observers included"
+    },
+    "fixtures/invalid/host/ProvideReply/result-and-error.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideReply",
+      "expected": "invalid",
+      "reason": "a reply has a result or an error, not both"
+    },
+    "fixtures/invalid/host/ProvideRequest/empty-params.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "invalid",
+      "reason": "provide needs provides or withdraw"
+    },
+    "fixtures/invalid/host/ProvideRequest/tool-without-effects.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "invalid",
+      "reason": "a tool specification needs effects"
+    },
+    "fixtures/invalid/host/ProvideRequest/withdraw-unknown-kind.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "ProvideRequest",
+      "expected": "invalid",
+      "reason": "stores is not a kind a host provides"
+    },
+    "fixtures/invalid/host/PutArtifactReply/missing-result.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactReply",
+      "expected": "invalid",
+      "reason": "a successful reply carries the descriptor"
+    },
+    "fixtures/invalid/host/PutArtifactReply/result-is-ref-string.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactReply",
+      "expected": "invalid",
+      "reason": "the result is a descriptor, not a ref"
+    },
+    "fixtures/invalid/host/PutArtifactRequest/binary-utf8.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactRequest",
+      "expected": "invalid",
+      "reason": "binary content is base64"
+    },
+    "fixtures/invalid/host/PutArtifactRequest/missing-params.json": {
+      "schema": "schema/host.schema.json",
+      "definition": "PutArtifactRequest",
+      "expected": "invalid",
+      "reason": "put_artifact needs params"
     },
     "fixtures/invalid/host/ResolveBody/decision-and-value.json": {
       "schema": "schema/host.schema.json",
@@ -4724,6 +5349,18 @@
       "expected": "invalid",
       "reason": "system is not a message role; the system prompt is the top-level member system."
     },
+    "fixtures/invalid/model/ChatRequest/structured-missing-schema.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "structured needs a schema"
+    },
+    "fixtures/invalid/model/ChatRequest/structured-with-tools.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ChatRequest",
+      "expected": "invalid",
+      "reason": "structured cannot be combined with tools"
+    },
     "fixtures/invalid/model/ChatRequest/tool-missing-schema.json": {
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
@@ -4734,7 +5371,61 @@
       "schema": "schema/model.schema.json",
       "definition": "ChatRequest",
       "expected": "invalid",
-      "reason": "image is not a content block type of version 1."
+      "reason": "an image block needs `source` and has no member `text` (before revision 1.4 `image` was not a block type)."
+    },
+    "fixtures/invalid/model/DocumentBlock/image-media-type.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "DocumentBlock",
+      "expected": "invalid",
+      "reason": "a document block takes application/pdf or text/plain"
+    },
+    "fixtures/invalid/model/DocumentBlock/text-source-wrong-media-type.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "DocumentBlock",
+      "expected": "invalid",
+      "reason": "a text source is text/plain"
+    },
+    "fixtures/invalid/model/ImageBlock/media-type-pdf.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "expected": "invalid",
+      "reason": "an image block takes image/png, image/jpeg, image/gif or image/webp"
+    },
+    "fixtures/invalid/model/ImageBlock/missing-source.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "expected": "invalid",
+      "reason": "an image block needs a source"
+    },
+    "fixtures/invalid/model/ImageBlock/text-source.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "ImageBlock",
+      "expected": "invalid",
+      "reason": "a text source is for documents only"
+    },
+    "fixtures/invalid/model/MediaSource/artifact-without-ref.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "expected": "invalid",
+      "reason": "an artifact source names the ref"
+    },
+    "fixtures/invalid/model/MediaSource/unknown-type.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "MediaSource",
+      "expected": "invalid",
+      "reason": "url is not a media source; nothing is fetched"
+    },
+    "fixtures/invalid/model/StructuredRequest/missing-name.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "StructuredRequest",
+      "expected": "invalid",
+      "reason": "a structured answer is named"
+    },
+    "fixtures/invalid/model/StructuredRequest/name-with-space.json": {
+      "schema": "schema/model.schema.json",
+      "definition": "StructuredRequest",
+      "expected": "invalid",
+      "reason": "the name of a structured answer is a Name, without spaces"
     }
   },
   "malformed": {
@@ -4816,6 +5507,11 @@
       "status": 401,
       "sha256": "e2960815d7bf32460d2c997bbb20b907b9198da85060458f22c41c668e7c627b"
     },
+    "fixtures/http/announce/per-controller-capabilities.json": {
+      "operation": "announce",
+      "status": 200,
+      "sha256": "ed3d3ed1a6afe9459940420650de58890e5b8fed37caf3df8181707761f7565a"
+    },
     "fixtures/http/announce/policies.json": {
       "operation": "announce",
       "status": 200,
@@ -4845,6 +5541,46 @@
       "operation": "artifact",
       "status": 400,
       "sha256": "c44d42414cb2e6f43f03a9c4f070384053f3951aebddd5cdeb008faccee2a8bf"
+    },
+    "fixtures/http/artifact_put/decide-lease.json": {
+      "operation": "artifact_put",
+      "status": 409,
+      "sha256": "5d3d4035d4d0ac569a973a6c8c4dcd3d6f60644decd71cac5632360c8aa0d020"
+    },
+    "fixtures/http/artifact_put/json.json": {
+      "operation": "artifact_put",
+      "status": 200,
+      "sha256": "41e7beded9155e2e045aa2bdcad68a0771cd1ae9a487ee6403ee47e33b2d35fe"
+    },
+    "fixtures/http/artifact_put/kind-diff.json": {
+      "operation": "artifact_put",
+      "status": 400,
+      "sha256": "76c8aa6ea8eddaf5ca2512d0e0a3e00a319007ee5a5f804c9b8e15a711cfbee3"
+    },
+    "fixtures/http/artifact_put/too-large.json": {
+      "operation": "artifact_put",
+      "status": 422,
+      "sha256": "f19df336dea830332b279f32dffaca773745829b0669f67e173079a0394be908"
+    },
+    "fixtures/http/artifact_read/child-run.json": {
+      "operation": "artifact_read",
+      "status": 200,
+      "sha256": "5cb23900a753714fbb99be186a241a416d0804f2c19bde442f8617baa66c05dc"
+    },
+    "fixtures/http/artifact_read/lease-expired.json": {
+      "operation": "artifact_read",
+      "status": 410,
+      "sha256": "2d8e5c0249e1a07b3b9f8f845a620f12002c58003eaf856df4062185ee07615e"
+    },
+    "fixtures/http/artifact_read/not-referenced.json": {
+      "operation": "artifact_read",
+      "status": 404,
+      "sha256": "02545209b713133cb55c240c4a20fc8ecfad5e5e7fc24e727193bae3bb797ac5"
+    },
+    "fixtures/http/artifact_read/referenced.json": {
+      "operation": "artifact_read",
+      "status": 200,
+      "sha256": "39335743907b4bb0dea380814fabc577e5eed99b1ca2acce3767bd979ec7589b"
     },
     "fixtures/http/cancel/cancelled.json": {
       "operation": "cancel",
@@ -5230,7 +5966,7 @@
   "journal": {
     "fixtures/journal/args-digests.json": {
       "kind": "args-digests",
-      "sha256": "478a9a7f584f530dd79031b61b3ed7e82febe3c265cd24b2c1c12daf8c307220"
+      "sha256": "6f232f4e30fd9f5945695c9271495d25f35c6a73e865f2aba07fc3d84ef97b44"
     },
     "fixtures/journal/bad-children-not-deterministic.jsonl": {
       "schema": "schema/controller.schema.json",
@@ -5389,6 +6125,12 @@
       "script": "journal-echo",
       "pairs": 4,
       "sha256": "ae3f9b0189d162842483ec2cc897724c498ca40fcc12ba195208987d9e799385"
+    },
+    "fixtures/journal/echo-structured.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "07652b737ee1e439f2cceb942bbb9666fa330a5487afbf52de3ce7c88ef41267"
     }
   },
   "vdiff": {

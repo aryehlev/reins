@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "obs_9",
+  "capability": "observer:audit",
+  "run": "run_42",
+  "args": {
+    "events": [
+      {
+        "type": "custom",
+        "run": "run_42",
+        "seq": 12,
+        "name": "parity.checked",
+        "data": {
+          "passed": false,
+          "mismatches": 3
+        }
+      }
+    ],
+    "dropped": 3
+  },
+  "deadline_ms": 10000
+}

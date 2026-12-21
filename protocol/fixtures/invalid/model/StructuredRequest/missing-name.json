@@ -1,0 +1,24 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": {
+      "verdict": {
+        "enum": [
+          "approve",
+          "revise"
+        ]
+      },
+      "reasons": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "verdict",
+      "reasons"
+    ],
+    "additionalProperties": false
+  }
+}

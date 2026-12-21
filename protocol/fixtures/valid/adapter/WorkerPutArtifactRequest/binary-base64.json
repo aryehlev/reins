@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "w4",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "call_7",
+    "kind": "binary",
+    "encoding": "base64",
+    "content": "iVBORw0KGgo=",
+    "media_type": "image/png"
+  }
+}

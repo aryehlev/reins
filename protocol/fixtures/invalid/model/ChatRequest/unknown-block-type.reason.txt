@@ -1,1 +1,1 @@
-image is not a content block type of version 1.
+an image block needs `source` and has no member `text` (before revision 1.4 `image` was not a block type).

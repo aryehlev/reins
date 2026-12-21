@@ -1,0 +1,16 @@
+{
+  "args": {
+    "system": "Files of the repository follow.",
+    "messages": [
+      {
+        "role": "user",
+        "content": "lexer.py:\n<contents>"
+      },
+      {
+        "role": "user",
+        "content": "Return an empty string if the input is empty."
+      }
+    ],
+    "max_tokens": 1024
+  }
+}

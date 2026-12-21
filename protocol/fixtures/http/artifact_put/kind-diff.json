@@ -1,0 +1,32 @@
+{
+  "operation": "artifact_put",
+  "description": "A peer cannot create a diff artifact: the body fails its schema (revision 1.4).",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "kind": "diff",
+      "content": "diff --git a/x b/x\n"
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "error": {
+        "code": "invalid_message",
+        "message": "kind: diff is not one of json, text, log, binary",
+        "data": {
+          "path": "/kind"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-update",
+  "category": "workers",
+  "title": "A remote worker announces again to add and withdraw a tool; runs see the announcement in effect",
+  "description": "Over HTTP the host's controllers and tools are served by its remote worker conformance-host (conformance/README.md). Its first announcement provides the controller late and the tool first; the tool added is deferred. A start that names added fails with validation_failed (stage config). The provide step is the binding's update of a remote worker: it announces again with added (protocol section 11.6), and a run started afterwards calls it. A second update withdraws it, and a start that names it fails again. Every binding's HTTP option serves the host as a remote worker, so all four runners play it.",
+  "spec": ["11.6", "8.15", "9"],
+  "capabilities": ["provide", "tool", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "pipes": "A remote worker announces itself only over HTTP; over pipes the host changes what it serves with provide (host-extensions-provide)."
+  },
+  "host": {
+    "controllers": {
+      "late": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "added", "args": {"text": "added"}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "added"}},
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "first": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": {"$from": "/args/text"}}}]
+      },
+      "added": {
+        "description": "Record a note.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"noted": {"$from": "/args/text"}}}]
+      }
+    },
+    "deferred": {"tools": ["added"]}
+  },
+  "steps": [
+    {"op": "start", "run": "before", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "late"}, "tools": ["added"], "policy": {"default": "allow"}}, "error": {"code": "validation_failed", "data": {"stage": "config"}}},
+    {"op": "provide", "provides": {"tools": ["added"]}, "expect": {"provides": {"$exact": {"controllers": ["late"], "tools": ["added", "first"], "models": [], "policies": [], "context_builders": [], "observers": []}}}},
+    {"op": "start", "run": "after", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "late"}, "tools": ["added"], "policy": {"default": "allow"}}},
+    {"op": "await", "run": "after", "status": "completed", "expect": {"output": {"$exact": {"noted": "added"}}}},
+    {"op": "provide", "withdraw": {"tools": ["added"]}, "expect": {"provides": {"$exact": {"controllers": ["late"], "tools": ["first"], "models": [], "policies": [], "context_builders": [], "observers": []}}}},
+    {"op": "start", "run": "withdrawn", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "late"}, "tools": ["added"], "policy": {"default": "allow"}}, "error": {"code": "validation_failed", "data": {"stage": "config"}}},
+    {"op": "calls", "kind": "tool", "name": "added", "expect": {"invoked": 1}}
+  ]
+}

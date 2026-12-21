@@ -16,5 +16,6 @@
   {"type": "spawn", "children": [{"key": "lexer", "input": {"part": "lexer"}}], "digest": "sha256:dd487e4e33e5f2ad4e7a6435529241390ef0f3d54980445446f990bc2ac4cb73"},
   {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": null, "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]}, {"key": "lexer", "input": [1, "\u00e9"]}], "digest": "sha256:eb7829003d6bd68b9790589be920a36165fb529b2c58d7b1ab9c24d91b357d05"},
   {"type": "join", "runs": ["port/3/lexer", "port/3/ast"], "digest": "sha256:a5062459423fc9ff9ab705ef3be90c24dc17d6b73b9192f6e949a6617ddd4091"},
-  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
+  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{\"files\":[\"src/lib.rs\",\"src/main.rs\"],\"title\":\"Rename parse to read\"}"}], "structured": {"name": "plan", "schema": {"type": "object", "properties": {"risk": {"enum": ["low", "high"]}, "steps": {"type": "array", "items": {"type": "string"}}}, "required": ["risk", "steps"]}}}, "digest": "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29"}
 ]

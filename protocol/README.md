@@ -51,7 +51,7 @@ Terms used throughout:
 | host | The application that embeds Reins. It owns the user experience and all authorization decisions. |
 | runtime | The Reins engine. It may be linked into the host (Rust), run as a private child process, or be reached over HTTP. |
 | controller | The function `decide(input, state, event) → (next_state, action)`. It selects the next action and the stopping condition. |
-| adapter | Something the runtime invokes by name: a tool, a model provider or a policy. |
+| adapter | Something the runtime invokes by name: a tool, a model provider, a policy, and from revision 1.4 a context builder or an observer. |
 | worker | A process, other than the host, that serves controllers or adapters to the runtime. |
 | peer | The other end of a connection. |
 | run | One execution of a task. It has a run ID, a status, a controller state and an ordered event log. |
@@ -124,8 +124,11 @@ A receiver classifies a parsed object as follows.
   a reply otherwise.
 * A worker or a host: an object with `op` equal to `event`, `end` or `cancel` is a notification; an object with
   any other `op` is a request. An object without `op` that has `event` is a `decide` request. For a host, any
-  other object without `op` is a reply to a request the host sent. A worker sends no requests in version 1, so
-  for a worker such an object is invalid and it answers `invalid_message`.
+  other object without `op` is a reply to a request the host sent. A worker sends no requests, except the
+  requests of the worker capability `artifacts` (section 7.10, revision 1.4): for a worker that negotiated it,
+  such an object is the reply to one of its requests; for any other worker it is invalid and the worker answers
+  `invalid_message`. A runtime that did not negotiate `artifacts` with a worker answers a request from it with
+  `unsupported_capability` and `data.capability` `artifacts`.
 
 The word `cancel` therefore names two different messages, distinguished by who sends them. Sent by a host to the
 runtime it is the host operation of section 8.8, a request with `params`. Sent by the runtime it is the
@@ -339,6 +342,18 @@ where base is `model`, `tool`, `finish`, `fail`. The base capabilities are alway
 lists them or not. A peer SHOULD list them anyway. A receiver MUST ignore capability names it does not know;
 this is how a newer peer offers features to an older one.
 
+A controller that a host or a worker serves MAY declare the capabilities it handles
+(`ProvidedController.capabilities`, section 7.2), once the runtime has listed `provide` (section 3.3): a host
+in `provide` (section 8.15), a process worker in its `hello` result, a remote worker in an announcement
+(section 11.6). The set that governs the runs of such a controller is
+
+    base ∪ (capabilities the controller declares ∩ capabilities the runtime listed in that negotiation)
+
+It may contain capabilities the connection did not negotiate. A peer that declares per-controller sets SHOULD
+offer in its `hello` only the capabilities that every controller it serves handles, so that a runtime without
+`provide` governs every controller by a set each of them handles. A controller without `capabilities` keeps
+the set of the connection or announcement. Revision 1.4.
+
 So that a mismatch can always be reported, the `hello` request is framed with `v` set to the lowest version
 its sender speaks (`protocol.min`). Its reply is framed with the selected version, and an
 `unsupported_version` reply with the highest version the responder speaks. Every later message on the
@@ -361,14 +376,22 @@ connection carries the selected version. With only version 1 in existence all of
 | `workspaces` | optional | Member `workspace` of the `tool` and `finish` actions. |
 | `budget` | optional | Member `budget` of the decide request. |
 | `deadline` | optional | Member `deadline_ms` of the decide request. Added in revision 1.4. |
+| `run_info` | optional | Member `run_info` of the decide request: the run's tools, its model roles' chat features, `verify`, `grants` and the controller's `options` (section 6.1). Added in revision 1.4. |
 | `remote_workers` | host | Worker entries of kind `remote` in the run configuration of `start` (sections 9 and 11.6). Added in revision 1.3. |
 | `worker_policies` | host | A policy of kind `worker` in the run configuration of `start`, and `provides.policies` in a worker entry with `handshake: false` (sections 7.8 and 9). Added in revision 1.4. |
 | `durable_leases` | worker | A lease of a call of a tool that is not idempotent survives a restart of the runtime (section 11.6). Added in revision 1.4. |
 | `policies` | worker | Member `policies` of the worker's `provides`, and policy queries (`invoke` with `capability` `policy:<name>`) to that worker (sections 7.2 and 7.8). Added in revision 1.4. |
+| `provide` | host | The host operation `provide` (section 8.15). Added in revision 1.4. |
+| `provide` | worker | The members `capabilities` of a controller item, `features` of a model item, and `context_builders` and `observers` in the worker's `provides` (sections 7.2, 7.9 and 11.6). Added in revision 1.4. |
+| `artifacts` | host | The host operation `put_artifact` for an `invoke` in flight on the host connection (sections 7.10 and 8.16). Added in revision 1.4. |
+| `artifacts` | worker | The worker requests `artifact` and `put_artifact`, and the lease steps `artifact_read` and `artifact_put` (sections 7.10 and 11.6). Added in revision 1.4. |
 
 The capability set that governs a run is the one negotiated with whoever serves the run's controller: the
-worker's connection, or the host's connection for a host-provided controller. A controller built into the
-runtime supports every capability.
+controller's own set when it declared one (section 3.2, revision 1.4), otherwise the set of the worker's
+connection or announcement, or of the host's connection for a host-provided controller. A controller built into
+the runtime supports every capability. `provide` and `artifacts` exist as a host and as a worker capability:
+the kind is the connection's, so a host's `provide` permits the host operation and a worker's `provide` the
+members of the worker's `provides`.
 
 A capability of kind *host* is negotiated only in the `hello` of a host connection (section 8.2), by the same
 rule, and governs only what the host may send in its own requests. The runtime never offers it to a worker, it
@@ -402,6 +425,9 @@ controller needs nothing else.
 A worker configured with `handshake: false` never receives `hello`. The connection speaks version 1 with the
 base capabilities only, and what the worker provides is taken from the run configuration (section 9). This
 exists so that a filter program with no notion of a session, such as a `jq` script, can be a controller.
+Nothing is negotiated, so no worker capability is in effect: the runtime takes the names of what the
+configured `provides` lists and ignores the members that require `provide` (a controller's `capabilities`, a
+model's `features`, `context_builders` and `observers`; revision 1.4).
 
 ## 4. Errors
 
@@ -464,24 +490,25 @@ provides them at all, and SHOULD provide whenever it has the information.
 
 | Code | Member | Content |
 |---|---|---|
-| `invalid_message` | `path`, `reason`, `limit`, `bound`, `size` | JSON Pointer to the offending member. Over HTTP (section 11.3) `reason` is `content_type`, `not_json` or `too_large`, and `limit` is the size limit in bytes for `too_large`. `reason` `too_deep` (revision 1.4): a free-form value nests deeper than the runtime accepts (section 12, rule 8); `limit` is the number of levels and `path` points to the first array or object nested too deeply. |
+| `invalid_message` | `path`, `reason`, `limit`, `bound`, `size` | JSON Pointer to the offending member. Over HTTP (section 11.3) `reason` is `content_type`, `not_json` or `too_large`, and `limit` is the size limit in bytes for `too_large`. `reason` `too_deep` (revision 1.4): a free-form value nests deeper than the runtime accepts (section 12, rule 8); `limit` is the number of levels and `path` points to the first array or object nested too deeply. A `provide` that would exceed a bound of the runtime (section 8.15; revision 1.4) has `reason` `too_large`, `limit` the bound, `bound` its setting and `path` the kind. |
 | `unsupported_version` | `received`, `supported` | The `v` that was received; `{min, max}` of the emitter. |
 | `unsupported_op` | `op` | The unknown `op`. Over HTTP, the method and path that match no operation (section 11.3). |
 | `unsupported_action` | `type` | The action type. |
 | `unsupported_capability` | `capability` | The protocol capability or adapter capability name. |
 | `not_found` | `run`, `request`, `ref`, `tool`, `sub`, `controller`, `revision`, `workspace` | Whichever identifies what was not found. `controller` is the controller a `decide` named that the worker or host does not provide (section 13). `revision` is a revision a tool cannot reach, for example one of another run whose workspace had another `root`, and `workspace` a workspace that a `tool` action names and the run does not have or has discarded (section 10.10; revision 1.4). |
-| `conflict` | `reason`, `run`, `status`, `retry_after_ms` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final` or `run_owned`; `status` is the run status for `run_final`. `retry_after_ms`, for `run_owned`: milliseconds until the owning process's lease expires as this runtime sees it; absent when unknown (section 10.3; revision 1.4). |
+| `conflict` | `reason`, `run`, `status`, `retry_after_ms`, `invoke`, `lease` | `reason` is `hello_required`, `hello_repeated`, `run_exists`, `run_final`, `run_owned` or (revision 1.4) `not_in_flight`; `status` is the run status for `run_final`. `retry_after_ms`, for `run_owned`: milliseconds until the owning process's lease expires as this runtime sees it; absent when unknown (section 10.3; revision 1.4). `not_in_flight`: an `artifact` or `put_artifact` names an `invoke` or `decide` that is not in flight on that connection, or one that does not allow it, for example a `put_artifact` during a `decide` (section 7.10); `invoke` is the id it named, and over HTTP `lease` the lease. |
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
 | `denied` | `source`, `request`, `rule`, `reason`, `path` | `policy`, `host`, `grants`, `previous` or `settings`; the request ID for `host`; the rule index for `policy`; for `settings`, `reason` is one of `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed`, `remote_worker_not_allowed`, and `path` points into the params of `start` (section 8.3; revision 1.4). |
 | `budget_exceeded` | `limit`, `max`, `used`, `reserved` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). `reserved` (revision 1.4): the part of `used` that the run holds in reserve for its children that have not ended (section 10.8). |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
 | `isolation_unavailable` | `isolation`, `tool`, `reason` | The level a tool requires; the tool; and (revision 1.4) why the level is not provided: `machine` (it is not available on this machine), `not_contained` (the process that serves the tool is not contained at that level, section 10.12) or `workspace` (the kind of workspace a `start` asks for is not available, section 8.3; `isolation` and `tool` are then absent). |
-| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, or with a reason of its own for a limit of its own or of its platform (the appliers of this repository use `too_large` with `limit` and `size`, `links_unsupported` and `windows_name`), and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). For a `spawn` or a `join` (sections 6.2 and 10.11; revision 1.4), `stage` is `input`, `path` points into the action, and `reason` is one of `duplicate_key`, `grant_not_held`, `unknown_controller`, `budget`, `fan_out` and `run_exists` (`spawn`) or `not_a_child`, `already_joined` and `too_large` (`join`). With `budget`, `bound` is the member of `Budget` and `limit` the largest value the parent could give; with `fan_out`, `bound` names the bound of the runtime that the `spawn` exceeds, `limit` is its value and `size` the number the `spawn` would reach; with `too_large`, `limit` and `size` are bytes. A child whose `finish` output is larger than the runtime accepts fails with `controller_failed`, whose `cause` is `validation_failed` with `stage` `output`, `path` `/output`, `reason` `too_large`, `limit` and `size`. |
+| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file`, `feature` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, or with a reason of its own for a limit of its own or of its platform (the appliers of this repository use `too_large` with `limit` and `size`, `links_unsupported` and `windows_name`), and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). For a `spawn` or a `join` (sections 6.2 and 10.11; revision 1.4), `stage` is `input`, `path` points into the action, and `reason` is one of `duplicate_key`, `grant_not_held`, `unknown_controller`, `budget`, `fan_out` and `run_exists` (`spawn`) or `not_a_child`, `already_joined` and `too_large` (`join`). Revision 1.4 also adds: `too_large` with `limit`, `bound` and `size` for a `run_info` over `controllers.run_info_bytes` (at `start`, `stage` `config` and `path` `/config/tools`; section 6.1), an artifact over `artifacts.put_bytes`, `artifacts.call_bytes` or `artifacts.run_bytes` (section 7.10) and media over `media.item_bytes` or `media.call_bytes` (section 7.7); `too_many` with `limit` and `bound` for puts over `artifacts.call_puts` and reads over `artifacts.call_reads` (section 7.10) and context items over `context.items` (section 7.9); and `unsupported_feature` with `feature`, the chat feature (section 7.7) that a model call uses and its role's bindings do not all declare (`stage` `input`, `path` the member or block that uses it). With `budget`, `bound` is the member of `Budget` and `limit` the largest value the parent could give; with `fan_out`, `bound` names the bound of the runtime that the `spawn` exceeds, `limit` is its value and `size` the number the `spawn` would reach; with `too_large`, `limit` and `size` are bytes. A child whose `finish` output is larger than the runtime accepts fails with `controller_failed`, whose `cause` is `validation_failed` with `stage` `output`, `path` `/output`, `reason` `too_large`, `limit` and `size`. |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
 | `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
 | `tool_failed`, `model_failed` | `reason`, `limit`, `path` | `reason` `too_deep` (revision 1.4): the `data` of a tool's or model adapter's error reply nests deeper than `limit` levels (section 12, rule 8); `path` points into that error (`/data/…`) and `cause` is the error without its `data`. |
+| `model_failed` | `reason` | `no_structured_output` (revision 1.4): the request had `structured` and the output has none (section 7.7). |
 | `unknown_outcome` | `effect`, `cause` | The effect whose outcome is unknown; the error that interrupted the call, when there is one (section 10.3; revision 1.4). |
 | `tool_failed` | `missing` | What a call lacked (section 7.6, obligation 3): the effect classes its workspace handle does not grant, or `["workspace"]` when it has no usable workspace handle. |
 | `lease_expired` | `reason`, `lease` | `unknown`, `answered` or `expired` (section 11.6); the lease. |
@@ -730,9 +757,14 @@ The runtime MUST NOT inline a payload whose serialized form exceeds 65 536 bytes
 as an artifact of kind `json` and sets the `_ref` member instead. It MAY do the same for smaller payloads. At
 most one of the pair is present. A host reads the content with the `artifact` operation (section 8.11).
 
-In version 1 only the runtime and the adapters linked into it create artifacts. A worker returns its result
-inline, bounded by the line limit; a worker that produces large output SHOULD return a summary and write the
-bulk to the workspace.
+The runtime, the adapters linked into it, and, with the capability `artifacts` (sections 7.10 and 8.16;
+revision 1.4), the tools of hosts and workers create artifacts. A peer creates only `json`, `text`, `log` and
+`binary`, never `diff`: a diff artifact is a change the runtime produced from a workspace (section 5.6). A peer
+reads an artifact only if its reference appears in the request it is answering, or if it created it in the
+same call. A worker without `artifacts` returns its result inline, bounded by the line limit; a worker that
+produces large output SHOULD return a summary and write the bulk to the workspace. For example, the
+`"baseline": "art_12"` in the arguments of `fixtures/valid/adapter/InvokeRequest/tool-with-workspace.json` is
+readable by a worker that negotiated `artifacts`, for as long as that call is in flight.
 
 <!-- fixture: fixtures/valid/common/DiffRef/large-diff.json -->
 ```json
@@ -1001,6 +1033,7 @@ messages are the same in the last two cases.
 | `signals` | array of Signal | no | Signals accepted since the previous decision, oldest first. Capability `signal`. |
 | `budget` | BudgetRemaining | no | Capability `budget`. |
 | `deadline_ms` | integer ≥ 1 | no | Milliseconds the runtime waits for the reply. Capability `deadline`. |
+| `run_info` | RunInfo | no | What the run offers the controller, as the runtime that sends the request resolved it. Capability `run_info` (revision 1.4). |
 
 Rules:
 
@@ -1014,6 +1047,129 @@ Rules:
 * `deadline_ms` is present in every request once the capability is negotiated. It is measured from the moment
   the runtime writes the request; a leased request carries what is left when the lease is granted (section
   11.6). A controller that cannot answer in time can fail fast instead of answering late (revision 1.4).
+* `run_info` is present in every request once the capability is negotiated (revision 1.4). It is computed when
+  the run becomes active in the runtime that sends the request, from the run configuration and what that runtime
+  resolved, and it is never stored: a request sent again after a recovery has the same `id`, `state` and
+  `event`, and its `run_info` describes the run as the recovering runtime resolved it (section 10.3). It is
+  sent in every request, not only with `start`, because a controller keeps nothing between requests but its
+  `state`, and a leased request can reach another instance.
+
+**`RunInfo`** (revision 1.4):
+
+<!-- members: schema/controller.schema.json#/$defs/RunInfo -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `tools` | array of ToolSpec | yes | The tools of the run as resolved by the runtime that sends the request, in the order of `config.tools`: built-in, host, worker and MCP tools alike. A tool the configuration names but this runtime could not resolve is absent. |
+| `models` | array of RoleFeatures | yes | One entry per model role of `config.models`, in the order of its members. |
+| `verify` | Verify | no | `config.verify`, when present. Its `require` lists the evidence names the gate demands (section 10.9). |
+| `grants` | EffectClasses | yes | `config.grants`; `[]` when absent. |
+| `options` | object | no | `config.controller.options`, when present (section 9). |
+
+**`RoleFeatures`** (revision 1.4):
+
+<!-- members: schema/controller.schema.json#/$defs/RoleFeatures -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `role` | Name | yes | The role, a member of `config.models`. |
+| `features` | array of ChatFeature | yes | The chat features (section 7.7) that every binding of the role supports: the primary and every fallback. `[]` when one of them declares none. |
+
+`run_info` carries no credential and no other member of the configuration: not the `env` of a worker, not the
+`options` of a model binding. Its serialized form is bounded by the runtime (the reference runtime's setting
+`controllers.run_info_bytes`, 2 MiB by default). A `start` whose `run_info` would exceed the bound fails with
+`validation_failed`, `data.stage` `config`, `data.path` `/config/tools`, `data.reason` `too_large`, `data.limit`
+the bound and `data.bound` its setting, and no run is created. At a recovery, where nothing can be refused, the
+run fails at its next decision with `controller_failed` whose `cause` is that `validation_failed`. A controller
+built into the runtime gets the same value when it declares the capability.
+
+A request of a run whose controller negotiated `run_info`:
+
+<!-- fixture: fixtures/valid/controller/DecideRequest/run-info.json -->
+```json
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/0",
+  "run": "port",
+  "controller": "port.loop",
+  "input": {
+    "task": "Port the lexer and keep the parity suite green."
+  },
+  "state": {},
+  "event": {
+    "type": "start"
+  },
+  "deadline_ms": 30000,
+  "run_info": {
+    "tools": [
+      {
+        "name": "workspace.read",
+        "description": "Read a file of the workspace.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "additionalProperties": false
+        },
+        "effects": [
+          "fs.read"
+        ],
+        "idempotent": true,
+        "path_args": [
+          "/path"
+        ]
+      },
+      {
+        "name": "parity",
+        "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "package": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "package"
+          ],
+          "additionalProperties": false
+        },
+        "effects": [
+          "fs.read",
+          "exec"
+        ],
+        "idempotent": true,
+        "isolation": "process"
+      }
+    ],
+    "models": [
+      {
+        "role": "coder",
+        "features": [
+          "structured"
+        ]
+      }
+    ],
+    "verify": {
+      "require": [
+        "tests"
+      ]
+    },
+    "grants": [
+      "fs.read",
+      "exec"
+    ],
+    "options": {
+      "max_attempts": 3
+    }
+  }
+}
+```
 
 This is the first request of a run, exactly as the plan of the project gives it. Note that it omits `op`.
 
@@ -1515,6 +1671,10 @@ input and the same outcomes it asks for the same actions in the same order. It M
 journal does not record (the clock, random numbers, the environment, files, the network). A replay that asks
 for something other than what the journal records is detected, not continued (section 6.8.7).
 
+The task input and the decide request's `run_info` (capability `run_info`, section 6.1; revision 1.4) are the
+script's inputs. `run_info` is an input like `input`, not journaled; a script that branches on it fails replay
+with the journal's mismatch error if it differs after a recovery.
+
 #### 6.8.2 The state
 
 The `state` of a script controller is a `ScriptState`. Its schema is in `controller.schema.json`; no message
@@ -1571,6 +1731,15 @@ evidence items (revision 1.4, phase 3).
 The journal records only actions that have an outcome: `finish` and `fail` end the run and are not recorded.
 Entries of `spawn` and `join` are those of section 6.8.9 (revision 1.4, phase 3).
 
+A structured model call (`structured`, section 7.7; revision 1.4, phase 4) is an ordinary `model` action: its
+`args` are the chat request with `structured`, and its entry records the model's output, whose member
+`structured` the script reads, or the error. The helper the bindings offer for it, `structured(role, name,
+fields, schema)`, asks with `{"messages": [{"role": "user", "content": <the RFC 8785 JSON of fields>}],
+"structured": {"name": <name>, "schema": <schema>}}`, so that the same call digests the same in every language.
+[`fixtures/journal/echo-structured.jsonl`](fixtures/journal/echo-structured.jsonl) records one such call and
+one refused for a role without the feature `structured`, and the last case of `args-digests.json` pins the
+digest of such a request.
+
 #### 6.8.4 The arguments digest
 
 `args` is `sha256:` followed by the lowercase hexadecimal SHA-256 of the UTF-8 bytes of the RFC 8785 canonical
@@ -1609,7 +1778,8 @@ strings included:
   {"type": "spawn", "children": [{"key": "lexer", "input": {"part": "lexer"}}], "digest": "sha256:dd487e4e33e5f2ad4e7a6435529241390ef0f3d54980445446f990bc2ac4cb73"},
   {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": null, "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]}, {"key": "lexer", "input": [1, "\u00e9"]}], "digest": "sha256:eb7829003d6bd68b9790589be920a36165fb529b2c58d7b1ab9c24d91b357d05"},
   {"type": "join", "runs": ["port/3/lexer", "port/3/ast"], "digest": "sha256:a5062459423fc9ff9ab705ef3be90c24dc17d6b73b9192f6e949a6617ddd4091"},
-  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
+  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"},
+  {"type": "model", "name": "planner", "args": {"messages": [{"role": "user", "content": "{\"files\":[\"src/lib.rs\",\"src/main.rs\"],\"title\":\"Rename parse to read\"}"}], "structured": {"name": "plan", "schema": {"type": "object", "properties": {"risk": {"enum": ["low", "high"]}, "steps": {"type": "array", "items": {"type": "string"}}}, "required": ["risk", "steps"]}}}, "digest": "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29"}
 ]
 ```
 
@@ -1755,17 +1925,21 @@ refuses them from a controller that did not negotiate the capability (section 6.
 ## 7. Contract 3: runtime and adapter
 
 The runtime invokes adapters by name. An adapter linked into the runtime is called as a function. An adapter in
-a worker, or in the host, is called with the messages of this section. Version 1 defines three kinds of adapter
+a worker, or in the host, is called with the messages of this section. Version 1 defines these kinds of adapter
 that can be reached over the wire:
 
 | Kind | Adapter capability name | Provided by |
 |---|---|---|
 | tool | `tool:<name>` | workers, hosts |
 | model | `model:<name>` | workers, hosts |
-| policy | `policy:<name>` | hosts only |
+| policy | `policy:<name>` | hosts; workers with the worker capability `policies` (revision 1.4) |
+| context builder | `context:<name>` | hosts with the host capability `provide`, workers with the worker capability `provide` (section 7.9, revision 1.4) |
+| observer | `observer:<name>` | hosts with the host capability `provide`, workers with the worker capability `provide` (section 7.9, revision 1.4) |
 
-The names `context:<name>`, `verifier:<name>` and `observer:<name>` are reserved. In version 1 they identify
-extension points inside the runtime and are never the target of an `invoke` on the wire.
+The names `context:<name>` and `observer:<name>` are targets of `invoke` when a host or a worker provides a
+context builder or an observer (section 7.9, protocol 1.4). `verifier:<name>` stays reserved. A verifier is a
+tool that returns evidence; the runtime binds that evidence to the candidate revision and gates `finish` on it
+(sections 5.3 and 10.9).
 
 Do not confuse an *adapter capability* (`tool:parity`, the target of an `invoke`) with a *protocol capability*
 (`input`, a negotiated feature of section 3).
@@ -1843,10 +2017,90 @@ Reply:
 
 | Member | Items | Invoked as |
 |---|---|---|
-| `controllers` | `{name, description?}` | `decide` with `controller` set to the name when the worker provides more than one |
+| `controllers` | ProvidedController: `{name, description?, capabilities?}` | `decide` with `controller` set to the name when the worker provides more than one |
 | `tools` | tool specifications (section 5.2) | `invoke` with `capability` `tool:<name>` |
-| `models` | `{name, description?}` | `invoke` with `capability` `model:<name>`; the name is what `config.models.<role>.provider` refers to |
+| `models` | ProvidedModel: `{name, description?, features?}` | `invoke` with `capability` `model:<name>`; the name is what `config.models.<role>.provider` refers to |
 | `policies` | `{name, description?}` | `invoke` with `capability` `policy:<name>` (section 7.8); only with the worker capability `policies` (revision 1.4) |
+| `context_builders` | `{name, description?}` | `invoke` with `capability` `context:<name>` (section 7.9); only with the worker capability `provide` (revision 1.4) |
+| `observers` | `{name, description?}` | `invoke` with `capability` `observer:<name>` (section 7.9); only with the worker capability `provide` (revision 1.4) |
+
+The members of an item beyond `name` and `description` (a controller's `capabilities`, a model's `features`)
+and the members `context_builders` and `observers` require the worker capability `provide` (revision 1.4): the
+worker lists `provide` in its result, which it may do only when the runtime's request listed it, and a result
+that carries them without it is not valid. `capabilities` of a controller are the capabilities it handles
+(section 3.2): the set that governs its runs is the base set plus the names in both that list and the runtime's
+request. `features` of a model are the chat features it supports (section 7.7).
+
+<!-- members: schema/common.schema.json#/$defs/ProvidedController -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | The controller's name. |
+| `description` | string | no | What the controller does, for people. |
+| `capabilities` | Capabilities | no | The capabilities this controller handles (section 3.2). Sent only once the runtime listed `provide`. |
+
+<!-- members: schema/common.schema.json#/$defs/ProvidedModel -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | The model provider's name, which `config.models.<role>.provider` refers to. |
+| `description` | string | no | What the model is, for people. |
+| `features` | ChatFeatures | no | The chat features this model supports (section 7.7). Absent means none. Sent only once the runtime listed `provide`. |
+
+<!-- fixture: fixtures/valid/adapter/WorkerHelloReply/per-controller-capabilities.json -->
+```json
+{
+  "v": 1,
+  "id": "hello",
+  "result": {
+    "protocol": 1,
+    "worker": {
+      "name": "ci-runner",
+      "version": "1.4.0"
+    },
+    "capabilities": [
+      "model",
+      "tool",
+      "finish",
+      "fail",
+      "provide"
+    ],
+    "provides": {
+      "controllers": [
+        {
+          "name": "script",
+          "capabilities": [
+            "input",
+            "checkpoint",
+            "signal",
+            "run_info"
+          ]
+        },
+        {
+          "name": "triage"
+        }
+      ],
+      "models": [
+        {
+          "name": "vision",
+          "features": [
+            "image"
+          ]
+        }
+      ],
+      "context_builders": [
+        {
+          "name": "repo-map",
+          "description": "Adds the files the task names."
+        }
+      ],
+      "observers": [
+        {
+          "name": "audit"
+        }
+      ]
+    }
+  }
+}
+```
 
 <!-- fixture: fixtures/valid/adapter/WorkerHelloReply/controller-and-tool.json -->
 ```json
@@ -2117,6 +2371,7 @@ The live adapters and the default coding loop use the following shapes, defined 
 | `temperature` | number ≥ 0 | no | Sampling temperature. Omitted from the provider request when the bound model does not accept it. |
 | `stop` | array of string | no | Stop sequences. |
 | `options` | object of object | no | Provider-specific options, one member per provider name. An adapter reads only its own member. |
+| `structured` | StructuredRequest | no | Ask for one JSON value that satisfies a schema instead of free text (below). Cannot be combined with `tools`. Needs the chat feature `structured`. Revision 1.4. |
 
 A message, `Message`:
 
@@ -2133,7 +2388,9 @@ The blocks of `content`:
 |---|---|
 | `text` | `text` |
 | `tool_use` | `id`, `name`, `input`: a tool call the model proposed in an earlier turn |
-| `tool_result` | `tool_use_id`, `content` (a string or `text` blocks), `is_error` (optional) |
+| `tool_result` | `tool_use_id`, `content` (a string, or `text` and `image` blocks), `is_error` (optional) |
+| `image` | `source`: an image (revision 1.4) |
+| `document` | `source`, `title` (optional): a document (revision 1.4) |
 
 `raw` mirrors `raw` of `ChatOutput`. Some providers return content the canonical blocks cannot express and
 require it back unchanged on later requests: signed reasoning blocks are the common case, and a provider can
@@ -2164,6 +2421,7 @@ provider that does not accept them) MUST omit it from the provider request rathe
 | `stop` | `"end"` \| `"tool_calls"` \| `"max_tokens"` \| `"stop_sequence"` \| `"refusal"` | yes | Why the model stopped. |
 | `usage` | ModelUsage | yes | Resources consumed by one model call. |
 | `raw` | object | no | Provider-specific output, one member per provider name. |
+| `structured` | any JSON | no | The answer of a request with `structured`: one JSON value that satisfies its schema. Present exactly when the request had `structured` and the call succeeded. Revision 1.4. |
 
 `tool_calls` items are `{id, name, args}`. They are proposals written by the model: `name` and `args` are
 untrusted and unvalidated. `stop` says why the model stopped. An adapter maps its provider's reasons onto the
@@ -2208,6 +2466,185 @@ Deltas of a model adapter, `ChatDelta`, carry at least one of `text` (the next f
 
 If the bound provider fails with `model_failed` or `deadline_exceeded` and the role has `fallback` bindings,
 the runtime tries them in order. Each attempt is its own call. The controller sees only the final outcome.
+
+**Images and documents (revision 1.4).** A `user` message may carry `image` and `document` blocks, and the
+`content` of a `tool_result` block may carry `image` blocks. An `assistant` message never carries them: the
+runtime refuses such a request with `validation_failed`, stage `input`, and `data.path` the block (the schema
+allows them, because `Message` serves both roles; `raw` covers what a provider replays).
+
+<!-- members: schema/model.schema.json#/$defs/ImageBlock -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"image"` | yes | Always `"image"`. |
+| `source` | MediaSource | yes | The image: base64 with `media_type` `image/png`, `image/jpeg`, `image/gif` or `image/webp`, or an artifact. |
+
+<!-- members: schema/model.schema.json#/$defs/DocumentBlock -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `type` | `"document"` | yes | Always `"document"`. |
+| `source` | MediaSource | yes | The document: base64 with `media_type` `application/pdf` or `text/plain`, plain text, or an artifact. |
+| `title` | string | no | A title for the document, which some providers show the model. |
+
+`MediaSource` is one of three closed objects, told apart by `type`:
+
+| `type` | Members | Meaning |
+|---|---|---|
+| `base64` | `media_type`, `data` | The bytes, in RFC 4648 base64, and their media type. |
+| `artifact` | `ref`, `run` (optional) | An artifact of the run, or with `run` of one of its descendants (section 5.4). |
+| `text` | `media_type` (`text/plain`), `data` | Plain text, for a `document` only. |
+
+The media types an `image` and a `document` accept are in the schema, so a block with another one is not valid.
+The runtime does not inspect the bytes: a `media_type` that claims PNG for other bytes is passed on as
+claimed. Before the call, after the feature check below and before the model effect is marked started, the
+runtime replaces each `artifact` source with a `base64` source holding the artifact's bytes and media type, so
+a provider, whether in the runtime, the host or a worker, only ever sees `base64` and `text` sources and needs
+no access to artifacts. An artifact that is not in the run's scope (section 5.4) fails the call with
+`validation_failed`, stage `input`, and `data.cause` the `not_found` error; one whose media type the block does
+not accept fails it the same way, with `data.path` the source. The action's recorded `args` keep the reference.
+The runtime bounds the decoded bytes of one block (`media.item_bytes`, default 5 MiB, at most 8 MiB) and of all
+blocks of one call (`media.call_bytes`, default 8 MiB, at most 10 MiB); a request over either fails with
+`validation_failed`, stage `input`, `data.reason` `too_large`, `data.limit` and `data.bound` the setting.
+
+<!-- fixture: fixtures/valid/model/ChatRequest/tool-result-with-image.json -->
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "Take a screenshot of the failing page."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_1",
+          "name": "browser.screenshot",
+          "input": {
+            "url": "http://127.0.0.1:8000/"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_1",
+          "content": [
+            {
+              "type": "text",
+              "text": "Screenshot of the page."
+            },
+            {
+              "type": "image",
+              "source": {
+                "type": "artifact",
+                "ref": "binary_0a1b2c3d4e5f6071"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "browser.screenshot",
+      "description": "Take a screenshot.",
+      "input_schema": {
+        "type": "object"
+      }
+    }
+  ]
+}
+```
+
+**Structured output (revision 1.4).** A request with `structured` asks for one JSON value that satisfies a
+schema, instead of free text or tool calls:
+
+<!-- members: schema/model.schema.json#/$defs/StructuredRequest -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `name` | Name | yes | A name for the answer, which providers that answer through a forced tool use as the tool's name. |
+| `description` | string | no | What the answer is, for the model. |
+| `schema` | JsonSchema | yes | The JSON Schema the answer must satisfy. |
+
+`structured` cannot be combined with `tools`: providers implement it as a forced tool, which would make the
+other tools unusable. A controller that wants the model to choose between tools and an answer uses tools. The
+answer is the output's `structured`; `text` is then `""` and `tool_calls` `[]`, unless the provider also
+produced text, which is kept, and `stop` is `end`. The runtime checks the answer: an output without
+`structured` fails the call with `model_failed` and `data.reason` `no_structured_output`, which fallback
+bindings retry like any `model_failed`; a `structured` that fails the schema fails it with `validation_failed`,
+stage `output`, and `data.path` under `/structured`. A schema that does not compile fails the call before it is
+made, with `validation_failed`, stage `input`, and `data.path` `/structured/schema`. A schema whose check would
+be too costly still decides the answer exactly, but the failure is reported without detail.
+
+<!-- fixture: fixtures/valid/model/ChatRequest/structured.json -->
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "{\"diff\":\"art_31\",\"task\":\"Review the patch.\"}"
+    }
+  ],
+  "structured": {
+    "name": "review",
+    "description": "The verdict on the patch.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "enum": [
+            "approve",
+            "revise"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "reasons"
+      ],
+      "additionalProperties": false
+    }
+  }
+}
+```
+
+**Chat features (revision 1.4).** `structured`, `image` and `document` are *chat features*, which a provider
+declares it supports:
+
+| Feature | A request uses it when it has |
+|---|---|
+| `structured` | the member `structured` |
+| `image` | an `image` block, in a message or in a `tool_result` |
+| `document` | a `document` block |
+
+A model served by a host or a worker declares its features in `ProvidedModel.features` (sections 7.2 and 8.12);
+a built-in provider declares them in its implementation. The features of a role are those every binding of the
+role (the provider and each fallback) declares. The runtime refuses a `model` action whose `args` are a
+`ChatRequest` that uses a feature the role lacks, with `validation_failed`, stage `input`, `data.path` the
+first member or block that uses it, `data.reason` `unsupported_feature` and `data.feature` the feature. The
+check runs after the context builder (a builder that adds an image is checked too) and before the model effect
+is marked started, so no provider sees a request it did not declare it can handle. A provider of revision 1.3
+declares no features and so never receives the new members or blocks. A controller learns the features of each
+role from `run_info.models` (section 6.1).
+
+**The tool convention.** For a provider without the feature `structured`, the Python and TypeScript script
+helpers (`ctx.model(role).<method>(**fields)` and `ctx.ask`) use a tool instead: one `user` message whose
+`content` is the RFC 8785 JSON of the fields, and one tool named after the method, with `input_schema`
+`{"type": "object"}`; the answer is the `args` of the model's call of that tool, and a model that does not call
+it fails the helper with `validation_failed`. These helpers are unchanged, so journals written with them keep
+replaying. The helper `structured(role, name, fields, schema)` of every binding uses `structured` instead
+(section 6.8.3).
 
 ### 7.8 Policies
 
@@ -2278,6 +2715,249 @@ deadline, or a cancellation of the run) it sends `cancel` for the query (section
 }
 ```
 
+### 7.9 Context builders and observers served on the wire
+
+A host (host capability `provide`, section 8.15) or a worker (worker capability `provide`, section 7.2; a remote
+worker in its second announcement, section 11.6) may provide context builders and observers (revision 1.4).
+
+**Context builders.** `config.context.builder` names the builder of a run (section 9): one built into the
+runtime, or one a host or a worker provides. The runtime looks the name up among its own builders, the pipe
+host's (under the origin rule of section 8.12) and the run's workers. A name provided by more than one source
+refuses the run with `validation_failed`, stage `config`, and `data.path` `/config/context/builder`, as for any
+name without an order of precedence.
+
+The runtime invokes a served builder once per model attempt, where it would call a built-in one: before the
+model effect is marked started. The `invoke` has `capability` `context:<name>`, `run`, `effect` the model
+action's effect, `deadline_ms` what remains of the model call's deadline, `options` the run's
+`config.context.options`, and `handles` the run's default workspace with the grants
+`config.grants ∩ the workspace's grants ∩ {fs.read}`. A run without `fs.read` sends no handle. Only the default
+workspace is sent, so a builder never writes and never sees a fork the controller did not name. `args` is a
+`ContextArgs`:
+
+<!-- members: schema/adapter.schema.json#/$defs/ContextArgs -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `role` | Name | yes | The model role of the action. |
+| `args` | object | yes | The model action's `args`, usually a ChatRequest (section 7.7). |
+| `max_tokens` | integer ≥ 1 | no | `config.context.max_tokens`, when present. |
+| `max_bytes` | integer ≥ 1 | no | `config.context.max_bytes`, when present. |
+
+<!-- fixture: fixtures/valid/adapter/InvokeRequest/context-builder.json -->
+```json
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "run_42/c3",
+  "capability": "context:repo-map",
+  "run": "run_42",
+  "args": {
+    "role": "coder",
+    "args": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "Return an empty string if the input is empty."
+        }
+      ],
+      "max_tokens": 1024
+    },
+    "max_tokens": 32000
+  },
+  "deadline_ms": 120000,
+  "effect": "run_42/3",
+  "options": {
+    "max_files": 20
+  },
+  "handles": {
+    "workspace": {
+      "id": "ws_1",
+      "kind": "local",
+      "root": "/srv/checkouts/parser",
+      "revision": "rev_5",
+      "grants": [
+        "fs.read"
+      ]
+    }
+  }
+}
+```
+
+The value of the reply is a `ContextValue`:
+
+<!-- members: schema/adapter.schema.json#/$defs/ContextValue -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `args` | object | yes | The assembled `args` of the model call. A ChatRequest stays a ChatRequest. |
+| `items` | array of ContextItem | yes | What the builder put into the context, as `context.assembled` reports it. |
+| `tokens` | integer ≥ 0 | no | Estimated size of the assembled context in tokens. |
+
+The runtime checks the value: at most `context.items` items (default 4 096, at most 65 536); assembled `args`
+that are still a `ChatRequest` when the original was one; and the chat features they use against the role's
+(section 7.7). A value that fails a check fails the model attempt with `model_failed`, `data.cause` a
+`validation_failed` error with stage `output`. A builder that fails or does not answer before its deadline fails
+the attempt as a built-in builder does; fallback bindings retry, and each attempt assembles again. A builder
+only reads, so its `invoke` is idempotent, and over a lease it may be leased again. The event `context.assembled`
+names the served builder in `builder` and records the items it returned (section 10.13). Nothing new is
+written: the assembled `args` are the model call's, and `context.assembled` commits with `model.started`. After
+a crash the recovered run assembles again.
+
+**Observers.** An observer receives the committed events of runs, redacted as the runtime's own observers see
+them: payloads removed and credential-like strings masked. It never receives ephemeral deltas. Its scope has no
+configuration member:
+
+* an observer a host provides receives the events of every run the pipe host serves under the origin rule
+  (section 8.12): the runs a pipe operation started or recovered;
+* an observer a worker provides receives the events of the runs whose `config.workers` names that worker.
+
+The runtime delivers events in batches, with an `invoke` whose `capability` is `observer:<name>`, `run` the run,
+`deadline_ms` `observers.deadline_ms` (default 10 000), and no `effect` and no `handles`. `args` is an
+`ObserverArgs`:
+
+<!-- members: schema/adapter.schema.json#/$defs/ObserverArgs -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `events` | array of AnyEvent | yes | Events of the run of the `invoke`, oldest first. |
+| `dropped` | integer ≥ 1 | no | Events of the run dropped since the previous batch because the queue was full. Absent means none. |
+
+The reply's value is ignored (`{}` is conventional), and an error reply is logged without its content. One batch
+per observer and run is in flight at a time. A batch holds at most `observers.batch_events` events (default 256)
+and `observers.batch_bytes` bytes (default 1 MiB); the queue per observer and run holds at most
+`observers.queue_events` events (default 1 024) and `observers.queue_bytes` bytes (default 4 MiB), and when it is
+full the oldest events are dropped and counted in the next batch's `dropped`. Delivery is best effort, at most
+once, and in order within a run. Nothing about an observer affects a run: no store write, no error reaches the
+run, and a slow observer only loses events. When a run reaches a final status its queue is flushed for at most
+`observers.flush_ms` (default 5 000) and then discarded. After a crash, events committed but not yet delivered
+are lost, and a recovery in another process delivers from the next commit. Over a lease an observer `invoke` is
+not leased again after its lease expires; its events count as dropped. For a complete record, read `events`
+(section 8.4).
+
+<!-- fixture: fixtures/valid/adapter/InvokeRequest/observer-batch.json -->
+```json
+{
+  "v": 1,
+  "op": "invoke",
+  "id": "obs_9",
+  "capability": "observer:audit",
+  "run": "run_42",
+  "args": {
+    "events": [
+      {
+        "type": "custom",
+        "run": "run_42",
+        "seq": 12,
+        "name": "parity.checked",
+        "data": {
+          "passed": false,
+          "mismatches": 3
+        }
+      }
+    ],
+    "dropped": 3
+  },
+  "deadline_ms": 10000
+}
+```
+
+### 7.10 Artifacts of a call
+
+A worker with the worker capability `artifacts` (section 3.3; revision 1.4) may read and create artifacts of a
+run while a call of that run is in flight on its connection. It sends the runtime two requests, which the runtime
+answers like any request (section 2.3). The worker's ids share the id space of the requests it sends; the
+runtime's ids are not involved, because correlation is per direction.
+
+**`artifact`** reads an artifact. `params` is a `WorkerArtifactParams`, and the result an `ArtifactResult`
+(section 8.11):
+
+<!-- members: schema/adapter.schema.json#/$defs/WorkerArtifactParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `invoke` | MessageId | yes | The `id` of the `invoke` or `decide` request in flight on this connection that the read belongs to. |
+| `ref` | ArtifactId | yes | The artifact. |
+| `run` | RunId | no | The run of the artifact: the run of the request, or a descendant. Absent means the run of the request. |
+| `offset` | integer ≥ 0 | no | First byte to return. Absent means 0. |
+| `limit` | integer 0 to 1 048 576 | no | Maximum number of bytes. Absent means 65536. 0 returns the descriptor only. |
+
+<!-- fixture: fixtures/valid/adapter/WorkerArtifactRequest/baseline.json -->
+```json
+{
+  "v": 1,
+  "id": "w1",
+  "op": "artifact",
+  "params": {
+    "invoke": "call_7",
+    "ref": "art_12"
+  }
+}
+```
+
+**`put_artifact`** creates one. `params` is a `PutArtifactParams`, and the result the new `ArtifactRef`:
+
+<!-- members: schema/adapter.schema.json#/$defs/PutArtifactParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `invoke` | MessageId | yes | The `id` of the `invoke` in flight that creates the artifact: on a worker connection the `id` of the request, on the host connection the host-connection invoke id (section 8.12). |
+| `kind` | `"json"` \| `"text"` \| `"log"` \| `"binary"` | yes | What the artifact holds. `json` content is one JSON text; `text` and `log` content is UTF-8. Never `diff`. |
+| `content` | string | yes | The content, encoded as `encoding` says. |
+| `encoding` | `"utf8"` \| `"base64"` | no | `utf8` (absent means `utf8`): `content` is the text itself. `base64`: `content` is RFC 4648 base64 of the bytes. `binary` requires `base64`. |
+| `media_type` | string | no | Media type of the content, when known. |
+
+<!-- fixture: fixtures/valid/adapter/WorkerPutArtifactRequest/json.json -->
+```json
+{
+  "v": 1,
+  "id": "w3",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "call_7",
+    "kind": "json",
+    "content": "{\"failed\":[\"empty-input\"]}",
+    "media_type": "application/json"
+  }
+}
+```
+
+The same rules hold for every peer: a worker on a pipe, a remote worker over HTTP (the lease steps
+`artifact_read` and `artifact_put`, section 11.6) and a host-served tool (host capability `artifacts`, the host
+operation `put_artifact`, section 8.16; a host reads with `artifact`, section 8.11).
+
+* **When.** Only while the request named by `invoke` is in flight on that connection or lease. A `decide`
+  request in flight allows reads only; an `invoke` of a tool allows both; an `invoke` of a model, a context
+  builder, an observer or a policy allows neither. Otherwise the answer is `conflict` with `data.reason`
+  `not_in_flight` and `data.invoke` (over HTTP, `lease_expired` once the lease is gone, and `conflict`
+  `not_in_flight` with `data.lease` for a lease that does not allow it).
+* **Kinds.** A peer creates `json`, `text`, `log` and `binary` artifacts, never `diff`: a diff artifact is a
+  verified change that the runtime produced from a workspace (sections 5.4 and 5.6), and a peer-made one would
+  be indistinguishable from it. `json` content must be one JSON text and `text` and `log` content UTF-8, or the
+  request fails with `validation_failed`, stage `input`. References are content-addressed (section 5.4): putting
+  the same content twice gives the same reference and one stored artifact.
+* **Scope, by reference.** A peer reads an artifact only if its reference appears as a string anywhere in the
+  request in flight (the `invoke`'s `args`, or the `decide` request's `input`, `state`, `event` or `run_info`),
+  or if the same call created it. The runtime collects the strings of the request that have the form of an
+  `ArtifactId`, at most `artifacts.call_reads` of them, when it sends the request; a reference beyond those is
+  not readable. `run` may name the request's run or a descendant of it (section 10.11). A reference outside this
+  scope, a reference beginning with `x-` (records private to the runtime), and an artifact that does not exist
+  all answer `not_found` with `data.ref`, so that an unreferenced artifact cannot be told from a missing one.
+* **Bounds.** The runtime bounds what one call may do:
+
+  | Setting | Default | Bounds | Over it |
+  |---|---|---|---|
+  | `artifacts.put_bytes`: the bytes of one put | 4 194 304 | 4 096 to 8 388 608 | `validation_failed`, `reason` `too_large` |
+  | `artifacts.call_puts`: puts per call | 64 | 1 to 1 024 | `validation_failed`, `reason` `too_many` |
+  | `artifacts.call_bytes`: bytes put per call | 33 554 432 | 1 048 576 to 268 435 456 | `validation_failed`, `reason` `too_large` |
+  | `artifacts.call_reads`: reads per call | 1 024 | 1 to 65 536 | `validation_failed`, `reason` `too_many` |
+  | `artifacts.run_bytes`: bytes put per run and activation | 268 435 456 | 1 048 576 to 4 294 967 296 | `validation_failed`, `reason` `too_large` |
+
+  Each error has stage `input`, `data.limit` the bound and `data.bound` the setting, and `data.size` for
+  `too_large`. The count per run starts again when the run is activated again (section 10.3), so the bound per
+  run holds per activation. A read returns at most 1 MiB, as `artifact` does (section 8.11).
+* **Durability.** The runtime answers a `put_artifact` only after the artifact is durably stored. A put happens
+  inside a call whose start is already committed; nothing else is written. A call executed again after a crash
+  that puts the same content gets the same reference, so the repeated put is harmless.
+
+A runtime that did not negotiate `artifacts` with the worker answers these requests with
+`unsupported_capability` and `data.capability` `artifacts`; a runtime of revision 1.3 answers them with
+`unsupported_op`. A worker never sends them before it has negotiated the capability.
+
 ## 8. Contract 1: host and runtime
 
 The host API is deliberately small. A host can consume a final result, follow progress, or suspend and resume
@@ -2302,6 +2982,8 @@ Over pipes every host operation is a request with `params` and a reply with `res
 | `resume` | Recover a run from the store. | 8.9 |
 | `result` | Read status, output, diffs, evidence, usage and error. | 8.10 |
 | `artifact` | Read part of an artifact. | 8.11 |
+| `provide` | Add or withdraw what the host serves on its connection (host capability `provide`, revision 1.4). | 8.15 |
+| `put_artifact` | Create an artifact for a call in flight on the connection (host capability `artifacts`, revision 1.4). | 8.16 |
 
 Errors common to all operations: `invalid_message`, `unsupported_version`, `unsupported_op`; `conflict` with
 `data.reason` `hello_required` for any operation before a successful `hello`; `not_found` when the named run
@@ -2322,7 +3004,11 @@ holds or the wait is over, while other requests are served in between.
 | `provides` | HostProvides | no | What the host serves on its own connection. |
 
 `provides` announces controllers, tools, models and policies that the host itself serves on this connection
-(section 8.12). Each list is optional.
+(section 8.12). Each list is optional. What a host provides can be changed later with `provide` (section 8.15)
+when both sides list the host capability `provide` (revision 1.4). `hello` never carries what needs that
+capability (a controller's `capabilities`, a model's `features`, context builders and observers): it is sent
+before the host knows the runtime's list. A host that has them sends `provide` right after `hello` and before
+its first `start`.
 
 <!-- members: schema/host.schema.json#/$defs/HostHelloResult -->
 | Member | Type | Required | Meaning |
@@ -2884,17 +3570,22 @@ the end.
 
 ### 8.12 Controllers and adapters served by the host
 
-A host that listed something under `provides` in `hello` serves it on the same connection. The runtime then
-sends requests *to the host*: `decide` (section 6) for a provided controller, `invoke` (section 7) for a
-provided tool, model or policy, and `cancel` notifications for them. The host answers with the replies of
-those sections.
+A host that listed something under `provides` in `hello`, or provided it later with `provide` (section 8.15;
+revision 1.4), serves it on the same connection. The runtime then sends requests *to the host*: `decide`
+(section 6) for a provided controller, `invoke` (section 7) for a provided tool, model, policy, context builder
+or observer (section 7.9), and `cancel` notifications for them. The host answers with the replies of those
+sections. A model's `features` (`ProvidedModel`, section 7.2) are the chat features it supports (section 7.7).
 
 The connection therefore carries two independent request streams, one per direction, each with its own
 identifier space (section 2.3). The host tells inbound messages apart by `op`: an inbound object without `op`
 is a reply to one of the host's requests; `decide` and `invoke` are requests to answer; `event`, `end` and
 `cancel` are notifications. The runtime always sends `"op":"decide"` to a host.
 
-The capability set for these `decide` exchanges is the one negotiated in the host's `hello`.
+The capability set for these `decide` exchanges is the one negotiated in the host's `hello`, or, for a controller
+that declared its own capabilities in `provide`, the set of section 3.2 (revision 1.4).
+
+What a host withdraws with `provide` is missing for the runs that use it from then on, even those already
+active (section 8.15).
 
 One host connection carries the requests of every run the host started, and call IDs are unique within a run
 only (section 7.3). The `id` of an `invoke` on this connection is therefore not the bare call ID: the reference
@@ -2905,6 +3596,9 @@ call by `id`.
 
 None of this exists over HTTP: an HTTP host serves nothing, and obtains controllers, tools and models through
 remote workers instead (section 11.4).
+
+A host-served tool creates artifacts with `put_artifact` (section 8.16) and reads them with `artifact` (section
+8.11), with host capability `artifacts` (revision 1.4).
 
 ### 8.13 The event stream
 
@@ -3053,6 +3747,177 @@ And one that uses every binding member:
 }
 ```
 
+### 8.15 provide
+
+`provide` changes what the host serves on its connection (revision 1.4). It needs the host capability `provide`,
+and exists on the pipe only: an HTTP host serves nothing (section 11.4), and a remote worker changes what it
+provides by announcing again (section 11.6).
+
+<!-- members: schema/host.schema.json#/$defs/ProvideParams -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `provides` | HostProvision | no | Items to add. An item whose kind and name the host already provides replaces it; the latest wins. |
+| `withdraw` | HostWithdrawal | no | Names to stop providing, per kind. A name the host does not provide is ignored. |
+
+`params` has at least one of the two.
+
+<!-- members: schema/host.schema.json#/$defs/HostProvision -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `controllers` | array of ProvidedController | no | Controllers, invoked with `decide` (section 8.12), each with the capabilities it handles when it declares them (section 3.2). |
+| `tools` | array of ToolSpec | no | Tools, invoked as `tool:<name>`. |
+| `models` | array of ProvidedModel | no | Models, invoked as `model:<name>`, each with its chat features (section 7.7). |
+| `policies` | array of NamedItem | no | Policies, invoked as `policy:<name>` (section 7.8). |
+| `context_builders` | array of NamedItem | no | Context builders, invoked as `context:<name>` (section 7.9). |
+| `observers` | array of NamedItem | no | Observers, invoked as `observer:<name>` (section 7.9). |
+
+`HostProvision` has at least one member.
+
+<!-- members: schema/host.schema.json#/$defs/HostWithdrawal -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `controllers` | array of Name | no | Controllers to withdraw. |
+| `tools` | array of Name | no | Tools to withdraw. |
+| `models` | array of Name | no | Models to withdraw. |
+| `policies` | array of Name | no | Policies to withdraw. |
+| `context_builders` | array of Name | no | Context builders to withdraw. |
+| `observers` | array of Name | no | Observers to withdraw. |
+
+`HostWithdrawal` has at least one member, and no name twice in one kind.
+
+The result is a `ProvideResult`, what the connection provides afterwards:
+
+<!-- members: schema/host.schema.json#/$defs/ProvideResult -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `provides` | ProvidedNames | yes | What the connection provides after the request. |
+
+<!-- members: schema/host.schema.json#/$defs/ProvidedNames -->
+| Member | Type | Required | Meaning |
+|---|---|---|---|
+| `controllers` | array of Name | yes | The controllers, sorted. |
+| `tools` | array of Name | yes | The tools, sorted. |
+| `models` | array of Name | yes | The models, sorted. |
+| `policies` | array of Name | yes | The policies, sorted. |
+| `context_builders` | array of Name | yes | The context builders, sorted. |
+| `observers` | array of Name | yes | The observers, sorted. |
+
+<!-- fixture: fixtures/valid/host/ProvideRequest/add-and-withdraw.json -->
+```json
+{
+  "v": 1,
+  "id": "p1",
+  "op": "provide",
+  "params": {
+    "provides": {
+      "controllers": [
+        {
+          "name": "script",
+          "capabilities": [
+            "input",
+            "signal",
+            "run_info"
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "name": "parity",
+          "description": "Run the parity suite on the workspace and report each mismatch as evidence.",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "package": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "package"
+            ],
+            "additionalProperties": false
+          },
+          "effects": [
+            "fs.read",
+            "exec"
+          ],
+          "idempotent": true,
+          "isolation": "process"
+        }
+      ],
+      "models": [
+        {
+          "name": "vision",
+          "features": [
+            "image"
+          ]
+        }
+      ]
+    },
+    "withdraw": {
+      "tools": [
+        "ci.run"
+      ],
+      "policies": [
+        "strict"
+      ]
+    }
+  }
+}
+```
+
+The rules:
+
+* **All or nothing.** The request is refused with `invalid_message` and `data.path`, changing nothing, when a
+  name appears twice within one kind of `provides`, when a name is both added and withdrawn in one request, or
+  when a tool specification fails the checks `hello` applies to it. A request that would make the connection
+  provide more than a bound of the runtime fails with `invalid_message`, `data.reason` `too_large`,
+  `data.limit` the bound and `data.bound` the setting: `host.max_controllers` (default 256), `host.max_tools`
+  (1 024), `host.max_models` (256), `host.max_policies` (64), `host.max_context_builders` (64) and
+  `host.max_observers` (16), counted per connection.
+* **Negotiation.** Before `hello`, `provide` fails with `conflict` `hello_required`, like every operation.
+  Without the negotiated capability it fails with `unsupported_capability` and `data.capability` `provide`. A
+  runtime of revision 1.3 answers `unsupported_op`, which tells a host to fall back to what its `hello`
+  provided.
+* **Effect on runs.** What the host serves is taken when a run becomes active (start or recovery), as for
+  `hello`; runs that become active after the reply see the change. An active run keeps its resolved controller,
+  tools, models, policy, context builder and observers, and a replaced item (same name, new specification) is
+  not resolved again for it. But for every request the runtime forms for an active run, it checks that the
+  host still provides the item, as for a remote worker (section 11.6). A withdrawn item is missing for the run:
+  a `decide` for a withdrawn controller fails the run with `controller_failed`, `data.cause` `not_found` with
+  `data.controller`; a withdrawn tool fails the call with `unsupported_capability` and `data.capability`
+  `tool:<name>`; a withdrawn model fails the call with `model_failed`, `data.cause` the same error; a query to a
+  withdrawn policy fails closed (`denied`, `data.source` `policy`, `data.reason` `withdrawn`); a withdrawn
+  context builder fails the model call as an unknown builder does; and a withdrawn observer receives nothing
+  more.
+* **Order.** `provide` requests are applied in the order the runtime reads them, and each is atomic: a `start`
+  sent at the same time sees what the connection provided before or after it, never a mixture.
+* **Durability.** What a connection provides is held in memory only. When the connection ends it is gone; a
+  host that connects again says `hello` and `provide` again, and its runs recover under the origin rule.
+
+### 8.16 put_artifact
+
+`put_artifact` creates an artifact for a call of a host-served tool in flight on the connection (host capability
+`artifacts`, revision 1.4). `params` is a `PutArtifactParams` (section 7.10), whose `invoke` is the `id` of the
+`invoke` on the host connection (section 8.12), and the result is the new `ArtifactRef`. The kinds, the bounds,
+the errors and the durability are those of section 7.10; a host reads artifacts with `artifact` (section 8.11),
+which needs no call in flight. `put_artifact` for an `invoke` that is not in flight on the connection, or for a
+call that may not create artifacts, fails with `conflict`, `data.reason` `not_in_flight` and `data.invoke`.
+
+<!-- fixture: fixtures/valid/host/PutArtifactRequest/log.json -->
+```json
+{
+  "v": 1,
+  "id": "h7",
+  "op": "put_artifact",
+  "params": {
+    "invoke": "run_42/call_3",
+    "kind": "log",
+    "content": "collected 412 items\n410 passed, 2 failed\n",
+    "media_type": "text/plain"
+  }
+}
+```
+
 ## 9. Run configuration
 
 `start` takes a versioned configuration document. It is persisted with the run, so a run can be resumed by a
@@ -3088,12 +3953,13 @@ validate and is refused with `invalid_message`.
 | `kind` | `"builtin"` \| `"host"` \| `"worker"` | yes | `builtin`: compiled into the runtime. `host`: served by the host on its connection. `worker`: served by a worker, a process or a remote worker. |
 | `name` | Name | yes | Name of a controller, tool, model role, model provider, policy, worker, evidence item or custom event: 1 to 128 characters from A-Z a-z 0-9 _ . - and not starting with . or -. |
 | `worker` | Name | no | Key in `workers`. Required when `kind` is `worker`, forbidden otherwise. |
-| `options` | object | no | Settings for a built-in controller. Not sent on the wire. |
+| `options` | object | no | Settings for a built-in controller. Sent on the wire only as `run_info.options` (revision 1.4). |
 
 `builtin` selects a controller compiled into the runtime. `host` selects a controller the host listed under
 `provides.controllers`; it is not available to a host that uses HTTP (section 11.4). `worker` selects a
 controller served by the worker named in `worker`, a process worker or a remote worker. `options` is
-passed to a built-in controller when it is constructed; it is not sent on the wire, so a host or worker
+passed to a built-in controller when it is constructed. On the wire it is sent only as `run_info.options`, to a
+controller that negotiated the capability `run_info` (section 6.1; revision 1.4); any other host or worker
 controller takes its settings from the task input.
 
 **`models`** maps role names to bindings.
@@ -3198,6 +4064,10 @@ fails with `validation_failed`, `data.stage` `config` and `data.path` `/config/p
 | `max_tokens` | integer ≥ 1 | no | Upper bound on the assembled context, in tokens. |
 | `max_bytes` | integer ≥ 1 | no | Upper bound on the assembled context, in bytes. |
 | `options` | object | no | Settings for the builder. |
+
+`builder` names a built-in builder, or one a host or a worker provides (section 7.9; revision 1.4). A name
+provided by more than one source refuses the run with `validation_failed`, stage `config`, and `data.path`
+`/config/context/builder`. A served builder receives `options` in its `invoke`.
 
 **`budget`**
 
@@ -3414,7 +4284,7 @@ When a run is recovered, the runtime looks at what is recorded for its current r
 
 | Recorded | The runtime |
 |---|---|
-| a controller event, no decision for it | sends the decide request again, with the same content (apart from `deadline_ms`) |
+| a controller event, no decision for it | sends the decide request again, with the same content (apart from `deadline_ms`, and `run_info`, which describes the run as the recovering runtime resolved it and may differ; section 6.1, revision 1.4) |
 | an intent, no started mark | continues the permission check where the record ends, then executes; a recorded policy decision or approval response is used, not asked for again |
 | a pending approval or input request | keeps waiting; deadlines are evaluated against the wall clock, so a request may have expired meanwhile |
 | a started mark without a result, for a model call or an idempotent tool | executes again, with a new call ID and the same effect ID |
@@ -3849,7 +4719,12 @@ code: the runtime places itself in a job that ends every process in it when the 
 and every process it starts, with everything that process starts, is ended when its call ends or its deadline
 passes; a job reaches every descendant, so on Windows `process` also ends a descendant that leaves its process
 group. On Linux and macOS `process` uses the process group, which a `setsid` descendant leaves; the Linux
-`sandbox` reaches it through its own process namespace. The runtime enforces no resource limits on Windows:
+`sandbox` reaches it through its own process namespace. On Linux the runtime's resident launcher is also a
+child subreaper (revision 1.4, phase 4): a descendant that leaves the group with `setsid` is reparented to the
+launcher once the process that started it has ended, and the launcher ends every such descendant when the
+call's process ends, when its deadline passes and when its group is ended. A `setsid` descendant whose
+starting process is still running when the call ends, or that outlives a launcher killed outright, is not
+reached this way. macOS has no subreaper, so there `process` reaches the process group only. The runtime enforces no resource limits on Windows:
 its settings `workers.limits` and `tools.limits` are refused there when the settings are loaded, naming the
 member. A sandboxed worker of the reference runtime writes its run's directory of workspace copies,
 `<state_dir>/workspaces/runs/<run>`, and the root of the run's `local` workspace; a run whose `start` fails
@@ -3859,7 +4734,8 @@ after its sandboxed worker started keeps that directory, empty.
 
 When a context builder assembles the input of a model call, the runtime records for every candidate item its
 provenance (`source`, `ref`), its size and whether it was selected, in the event `context.assembled`. The
-event never contains the content itself.
+event never contains the content itself. A context builder served by a host or a worker (section 7.9; revision
+1.4) reports the items; the runtime records them as given, after checking their form.
 
 ## 11. HTTP mapping and remote workers
 
@@ -4101,6 +4977,9 @@ Bodies, by definition in the schemas:
 Each operation fails with the codes section 8 gives it, and with the codes of sections 11.2 and 11.3. `unsubscribe`
 is closing the event stream. `hello` does not exist: there is nothing to negotiate, because a host that sends no
 `hello` provides nothing (section 8.12) and every host capability (section 3.3) is in effect over HTTP.
+`provide` and `put_artifact` (revision 1.4) do not exist either. A host that uses HTTP provides nothing; a remote
+worker changes what it provides by announcing again (section 11.6), and creates artifacts with the lease step
+`artifact_put`.
 
 **Host-served extensions are not available over HTTP.** An HTTP request is answered by the server and cannot
 carry requests from the runtime to the host, so an HTTP host serves no controller, tool, model or policy, and
@@ -4187,6 +5066,8 @@ requests.
 | stream | `POST /v1/workers/{worker}/leases/{lease}/delta` | The body is a stream item. |
 | renew | `POST /v1/workers/{worker}/leases/{lease}/renew` | Extends the lease. The response is `{expires_in_ms}`. |
 | reply | `POST /v1/workers/{worker}/leases/{lease}/reply` | The body is the reply message. |
+| artifact_read | `GET /v1/workers/{worker}/leases/{lease}/artifacts/{ref}?offset=&limit=&run=` | Reads part of an artifact for the leased request: the worker request `artifact` of section 7.10. Worker capability `artifacts`. Revision 1.4. |
+| artifact_put | `POST /v1/workers/{worker}/leases/{lease}/artifacts` | Creates an artifact during the leased `invoke` of a tool: the worker request `put_artifact` of section 7.10. Worker capability `artifacts`. Revision 1.4. |
 
 * A lease gives one worker the exclusive right to answer one request until the lease expires.
 * **A reply, a delta or a renewal is accepted only while its lease is valid.** Afterwards it fails with
@@ -4211,6 +5092,8 @@ Bodies, by definition in the schemas (`Empty` responses are `{}`):
 | stream | `InvokeDelta` | 200 `Empty` |
 | renew | `Empty`, or none | 200 `LeaseRenewal` |
 | reply | `DecideReply`, `InvokeReply` or `ErrorReply` | 200 `Empty` |
+| artifact_read | none | 200 `ArtifactResult` |
+| artifact_put | `ArtifactPut` | 200 `ArtifactRef` |
 
 **Remote worker names and the run configuration.** `{worker}` is a Name. A remote worker name is global to
 the runtime process, not scoped to a run: the settings list the names principals may serve (section 11.2),
@@ -4247,17 +5130,24 @@ requests of runs active in that process are offered there only.
   announcement wins.
 * **Members that a worker capability permits** (revision 1.4). A worker first announces without the members
   that worker capabilities permit. When the response lists a capability, it announces again with those
-  members. Two announcements of one worker may differ only in such members. In revision 1.4 the one such member
-  is `provides.policies` (worker capability `policies`). A runtime that does not list the capability never
-  receives the members, and the worker cannot serve them there. An announcement that negotiates a worker
+  members. Two announcements of one worker may differ only in such members. In revision 1.4 such members are
+  `provides.policies` (worker capability `policies`), and, with the worker capability `provide` (phase 4), the
+  `capabilities` of a controller item, the `features` of a model item, `provides.context_builders` and
+  `provides.observers` (section 7.2). A runtime that does not list the capability never receives the members,
+  and the worker cannot serve them there. When the second announcement is refused with `invalid_message` whose
+  `data.path` points into such a member (a runtime that listed the capability but does not accept it, or a
+  proxy that removes it), the worker announces again without those members and keeps the set of the plain
+  announcement. A run created between the two announcements gets the plain set, which is the narrower one. An announcement that negotiates a worker
   capability but leaves out the members it permits does not withdraw them: when the announcement it replaces
   negotiated the same capability, its members stay in effect, so that the first announcement of a restarting
   instance does not take them from the other instances of its name. Only an announcement that lists the
   members (an empty list withdraws all of them) or that does not negotiate the capability replaces them.
 * A request is formed under the announcement in effect when it is leased, and its reply is checked against the
   negotiated set of that announcement. The runtime leases a `decide` request only under an announcement that
-  negotiated every capability of the run's set (section 3.3); otherwise the request fails, and the run fails
-  with `controller_failed` and `data.cause` `unsupported_capability`.
+  negotiated every capability of the run's set (section 3.3), or, when the announcement's item of the run's
+  controller declares `capabilities`, whose set for that controller (section 3.2) holds every capability of
+  the run's set (revision 1.4); otherwise the request fails, and the run fails with `controller_failed` and
+  `data.cause` `unsupported_capability`.
 * When the runtime needs what a remote worker provides and no announcement of it is in effect (for example
   after a restart of the runtime), it waits for one; the wait counts against the deadline of the request it is
   forming. A tool or model that the announcement in effect no longer provides is missing for the run, as for a
@@ -4438,6 +5328,52 @@ its next `renew`, `delta` or `reply`.
   it. A transport failure leaves the outcome unknown: the worker sends the same reply again until the lease
   would have expired, and a duplicate is answered `answered`.
 
+**Artifacts** (revision 1.4). With the worker capability `artifacts` in the announcement under which a request
+was leased, the worker reads and creates artifacts for it with the lease steps `artifact_read` and
+`artifact_put`, which are the worker requests `artifact` and `put_artifact` of section 7.10 with the lease in
+place of `invoke`: the same scope by reference, kinds, bounds and errors. The query parameters of
+`artifact_read` are the members `offset`, `limit` and `run` of `WorkerArtifactParams`; the body of
+`artifact_put` is an `ArtifactPut`, `PutArtifactParams` without `invoke`. Both are examined like `renew`: valid
+only while the lease is active (`lease_expired` otherwise, with its reasons), and `cancelled` or
+`deadline_exceeded` once its request was closed. A `decide` lease may read; only the lease of an `invoke` of a
+tool may create; any other lease answers 409 `conflict` with `data.reason` `not_in_flight` and `data.lease`.
+Without the capability in that announcement both fail with 400 `unsupported_capability` and `data.capability`
+`artifacts`. A reference the lease may not read answers 404 `not_found` with `data.ref`, as a missing one does.
+
+<!-- fixture: fixtures/http/artifact_put/json.json -->
+```json
+{
+  "operation": "artifact_put",
+  "description": "A worker stores a JSON report during its leased tool call; the response follows the durable write (revision 1.4).",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "kind": "json",
+      "content": "{\"failed\":[\"empty-input\"]}",
+      "media_type": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "ref": "json_8c1d0e5a7f3b2946",
+      "kind": "json",
+      "bytes": 25,
+      "media_type": "application/json"
+    }
+  }
+}
+```
+
 **What a remote worker is trusted with.** A principal that may serve a worker name receives every request of
 every run that names it: task input, controller state and tool arguments. Workspace handles in an `invoke`
 name paths on the runtime's machine, so a remote tool that uses them must run where those paths are
@@ -4524,6 +5460,14 @@ status this section does not use.
     settings name, never from a request or a run configuration; they are compared in constant time and never
     appear in events, results, errors, logs or the store. A remote worker receives no environment and no
     credential from the runtime: it brings its own.
+12. **Served extensions see only what they are given** (revision 1.4). An observer served by a host or a worker
+    receives only redacted events (section 7.9). A context builder receives a workspace handle that grants at
+    most `fs.read`. `run_info` carries no credential and no member of the configuration beyond what section 6.1
+    lists.
+13. **Artifacts by reference** (revision 1.4). A host or a worker reads an artifact only while a request that
+    mentions its reference, or the call that created it, is in flight, and never a record private to the
+    runtime (section 7.10). A peer never creates a `diff` artifact: a diff artifact always records a change the
+    runtime produced from a workspace.
 
 ## 13. Implementing a worker from this document
 
@@ -4583,6 +5527,16 @@ odd line, compare the reply with the following even line as JSON values.
 2. answers `invoke` for `policy:<name>` with a `PolicyDecision` as `value` (section 7.8), within the request's
    `deadline_ms`; an error, or no answer in time, counts as `deny`.
 
+**A worker that uses the extensions of revision 1.4** (phase 4) additionally:
+
+1. lists the worker capability `provide` in its `hello` reply only when the runtime's `hello` offered it, and
+   only then sends a controller's `capabilities`, a model's `features`, `provides.context_builders` and
+   `provides.observers` (section 7.2);
+2. answers `invoke` for `context:<name>` with a `ContextValue` and for `observer:<name>` with any value
+   (section 7.9);
+3. lists the worker capability `artifacts` only when the runtime offered it, and only then sends the requests
+   `artifact` and `put_artifact`, while the request they name is in flight (section 7.10).
+
 A worker that has passed these points and validates what it sends against the schemas interoperates with a
 conforming runtime. No knowledge of the runtime's implementation, and no Reins package, is required.
 
@@ -4609,7 +5563,8 @@ conforming runtime. No knowledge of the runtime's implementation, and no Reins p
 
 Every request carries `Authorization: Bearer <token>`, and `{worker}` and `{lease}` are percent-encoded. A
 remote worker that serves policies announces without `provides.policies` first, listing `policies` in
-`capabilities`, and announces again with its policies when the response lists `policies` (section 11.6).
+`capabilities`, and announces again with its policies when the response lists `policies` (section 11.6); a
+remote worker that uses the members of the worker capability `provide` does the same with them (revision 1.4).
 
 ## 14. Schemas, fixtures and validation
 
@@ -4617,11 +5572,11 @@ remote worker that serves policies announces without `provides.policies` first, 
 |---|---|
 | [`schema/common.schema.json`](schema/common.schema.json) | identifiers, names, errors, usage, evidence, artifact and diff references, tool specification, workspace handle, budgets |
 | [`schema/controller.schema.json`](schema/controller.schema.json) | decide request and reply, controller events, actions, and the base profile |
-| [`schema/adapter.schema.json`](schema/adapter.schema.json) | worker `hello`, `invoke`, reply, delta, `cancel`, policy query and decision |
+| [`schema/adapter.schema.json`](schema/adapter.schema.json) | worker `hello`, `invoke`, reply, delta, `cancel`, policy query and decision, the arguments and values of served context builders and observers, and the worker's artifact requests (revision 1.4) |
 | [`schema/host.schema.json`](schema/host.schema.json) | every host operation with its params, result, request and reply; the two subscription notifications |
 | [`schema/events.schema.json`](schema/events.schema.json) | every host-facing event type |
 | [`schema/config.schema.json`](schema/config.schema.json) | the run configuration |
-| [`schema/model.schema.json`](schema/model.schema.json) | the canonical chat request, output and delta |
+| [`schema/model.schema.json`](schema/model.schema.json) | the canonical chat request, output and delta, structured output and media blocks (revision 1.4) |
 | [`fixtures/MANIFEST.json`](fixtures/MANIFEST.json) | what every fixture is and what is expected of it |
 | [`openapi.yaml`](openapi.yaml) | the HTTP binding of section 11 as an OpenAPI 3.1.1 document |
 | [`fixtures/http/`](fixtures/http) | HTTP request and response pairs for every operation of section 11 |
@@ -4709,7 +5664,9 @@ The script needs Python 3.9 or later and the `jsonschema` package, version 4.18 
 checks, besides the schemas and fixtures: that `openapi.yaml` parses and that every `$ref` in it resolves; that
 every operation of section 11 appears exactly once with the method and path of the tables there, with the same
 parameters as its params definition; that every code of the registry has exactly one status in section 11.1
-and in `x-reins-status`; and that every HTTP fixture matches its operation, its status and its schemas.
+and in `x-reins-status`; and that every HTTP fixture matches its operation, its status and its schemas,
+including a query parameter that is not an integer, such as the `run` of `artifact_read`, against the schema
+`openapi.yaml` declares for it (revision 1.4).
 
 ## 15. Decisions recorded by this specification
 
@@ -4731,11 +5688,11 @@ follows. Each is normative where it is stated above; the list is an index.
 | `DecideRequestBase` and `DecideReplyBase` define the base profile as schemas. | 3.3 |
 | `conflict` carries `data.reason` (`hello_required`, `hello_repeated`, `run_exists`, `run_final`, `run_owned`). | 4.3 |
 | The codes an adapter may return are restricted; others are wrapped as `tool_failed` or `model_failed`. | 4.4 |
-| Event payloads above 65 536 bytes are replaced by `args_ref` or `value_ref`. Workers cannot create artifacts in version 1. | 5.4 |
+| Event payloads above 65 536 bytes are replaced by `args_ref` or `value_ref`. Hosts and workers create artifacts only with the capability `artifacts` (revision 1.4). | 5.4 |
 | `finish` may omit `output`. An error reply from a controller fails the run. A reply with an unknown `id` rejects all decide requests in flight on that connection. | 6.4, 6.5 |
 | `invoke` carries `effect` (stable across attempts) and, for models, `options` `{role, model?, options?}`. | 7.3, 7.7 |
 | Two reference controllers, `one-pass` and `repair`, are defined so that recorded exchanges can test a controller in any language. | 6.7 |
-| `context`, `verifier` and `observer` adapters are not reachable over the wire in version 1. Workers provide controllers, tools and models, and, with the worker capability `policies`, policies (revision 1.4). | 7 |
+| `verifier` adapters are not reachable over the wire; `context` and `observer` adapters are, from revision 1.4, when a host or a worker provides them with the capability `provide`. Workers provide controllers, tools and models, and, with the worker capability `policies`, policies (revision 1.4). | 7 |
 | The shape of `ChatDelta`. A model adapter omits optional chat members that its provider does not accept. | 7.7 |
 | A policy query and decision are defined for host and worker policies; failure to answer means `deny`. | 7.8 |
 | `resolve`: an equal response to a resolved request is `already_resolved`; a different one is `request_not_pending` with `data.state` `resolved`. | 8.7 |
@@ -4792,3 +5749,12 @@ follows. Each is normative where it is stated above; the list is an index.
 | A final state recorded by a process that does not hold the run ends its lease; an approval's binding is verified before the first start of the call only (revision 1.4). | 10.3, 10.4 |
 | `grants: []` names no grant, an absent `grants` the parent's; a reader of a `spawn` or `join` entry treats nested `null` members as absent; an input request of a kind the client did not declare fails with `undeclared_input` (revision 1.4). | 6.4, 6.8.3, 6.8.8 |
 | `process` ends the descendants that stay in the call's process group; a descendant that leaves it is ended at `sandbox` (and on Windows by the job); *no network* does not cover Unix-domain sockets on readable paths (revision 1.4). | 10.12 |
+| A decide request carries `run_info` (capability `run_info`): the run's tools, its roles' chat features, `verify`, `grants` and the controller's `options`, in every request, without credentials and bounded; it is an input like `input`, not journaled, and is rebuilt when a run is activated again (revision 1.4). | 6.1, 6.8, 10.3 |
+| A controller served by a host or a worker may declare its own capabilities once the runtime listed `provide`; its runs are governed by the base set plus its declaration intersected with the runtime's list, which may be wider than the connection's set (revision 1.4). | 3.2, 7.2, 8.15, 11.6 |
+| A host changes what it serves with `provide`, on the pipe only; validation is all or nothing, active runs keep what they resolved, and a withdrawn item is missing for them from then on (revision 1.4). | 8.15 |
+| No verifier is invoked on the wire: a verifier is a tool that returns evidence, which the runtime binds to the candidate revision and gates `finish` on; a runtime-invoked verifier would give `finish` effects and bypass the policy and approvals (revision 1.4). | 7, 10.9 |
+| No store is served over the wire: recovery must reach the store without the peer that would serve it, every commit is a compare-and-swap the runtime cannot verify a peer performs, and a served store would see every payload unredacted (revision 1.4). | 10.3 |
+| A served observer's scope has no configuration member: a host's observer sees the runs the host serves under the origin rule, a worker's the runs that name the worker; delivery is redacted, best effort and at most once, and `events` is the complete record (revision 1.4). | 7.9 |
+| A served context builder reads the default workspace only, with at most `fs.read`; its value is checked before the model call and recorded in `context.assembled` (revision 1.4). | 7.9, 10.13 |
+| Artifacts by reference: a peer reads an artifact only when its reference appears in the request in flight or the same call created it; it creates `json`, `text`, `log` and `binary`, never `diff`; the reply to a put follows the durable write; the bounds are per call and per run and activation (revision 1.4). | 7.10, 8.16, 11.6 |
+| Structured output is a member of the chat request (`structured`), not combined with `tools`; chat features (`structured`, `image`, `document`) are declared by providers and checked for the role before the call; artifact sources of media are resolved by the runtime, so providers see base64 only (revision 1.4). | 7.7 |

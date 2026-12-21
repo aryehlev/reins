@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "id": "p2",
+  "op": "provide",
+  "params": {
+    "provides": {
+      "context_builders": [
+        {
+          "name": "repo-map",
+          "description": "Adds the files the task names."
+        }
+      ],
+      "observers": [
+        {
+          "name": "audit"
+        }
+      ]
+    }
+  }
+}

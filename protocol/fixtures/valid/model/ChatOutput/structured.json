@@ -1,0 +1,15 @@
+{
+  "text": "",
+  "tool_calls": [],
+  "stop": "end",
+  "usage": {
+    "input_tokens": 812,
+    "output_tokens": 41
+  },
+  "structured": {
+    "verdict": "revise",
+    "reasons": [
+      "empty input still raises"
+    ]
+  }
+}

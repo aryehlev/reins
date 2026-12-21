@@ -1,0 +1,34 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "content": "{\"diff\":\"art_31\",\"task\":\"Review the patch.\"}"
+    }
+  ],
+  "structured": {
+    "name": "review",
+    "description": "The verdict on the patch.",
+    "schema": {
+      "type": "object",
+      "properties": {
+        "verdict": {
+          "enum": [
+            "approve",
+            "revise"
+          ]
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "verdict",
+        "reasons"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

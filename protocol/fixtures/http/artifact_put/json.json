@@ -1,0 +1,30 @@
+{
+  "operation": "artifact_put",
+  "description": "A worker stores a JSON report during its leased tool call; the response follows the durable write (revision 1.4).",
+  "request": {
+    "method": "POST",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret",
+      "content-type": "application/json"
+    },
+    "body": {
+      "kind": "json",
+      "content": "{\"failed\":[\"empty-input\"]}",
+      "media_type": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "ref": "json_8c1d0e5a7f3b2946",
+      "kind": "json",
+      "bytes": 25,
+      "media_type": "application/json"
+    }
+  }
+}

@@ -1,0 +1,1 @@
+dropped is absent when nothing was dropped, otherwise at least 1

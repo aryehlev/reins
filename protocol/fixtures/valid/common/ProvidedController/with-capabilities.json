@@ -1,0 +1,14 @@
+{
+  "name": "script",
+  "description": "A script controller that replays its journal.",
+  "capabilities": [
+    "model",
+    "tool",
+    "finish",
+    "fail",
+    "input",
+    "checkpoint",
+    "emit",
+    "run_info"
+  ]
+}

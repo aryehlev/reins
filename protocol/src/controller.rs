@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use crate::common::{
-    ActionType, BoundEvidence, Budget, BudgetRemaining, DiffRef, EffectClasses, JsonSchema,
-    TerminalStatus,
+    ActionType, BoundEvidence, Budget, BudgetRemaining, ChatFeatureSet, ChatFeatures, DiffRef,
+    EffectClasses, JsonSchema, TerminalStatus, ToolSpec,
 };
+use crate::config::Verify;
 use crate::envelope::{Empty, Extensions, Version};
 use crate::error::ErrorObject;
 use crate::ident::{MessageId, Name, RunId, SignalId, WorkspaceId};
@@ -395,7 +396,9 @@ pub struct ChildSpec {
     pub controller: Option<Name>,
     /// Task input of the child.
     pub input: Value,
-    /// Limits of the child. They cannot exceed what the parent has left.
+    /// Limits of the child. They cannot exceed what the parent has left; for `max_steps` that is
+    /// its limit less what counts as used, less the two steps the parent keeps to join and to
+    /// act on the join (section 10.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget: Option<Budget>,
     /// Side-effect classes of the child. They cannot exceed the parent's.
@@ -600,9 +603,76 @@ pub struct DecideRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub deadline_ms: Option<u64>,
+    /// What the run offers the controller, as the runtime that sends the request resolved it.
+    /// Capability `run_info` (revision 1.4): present in every request once it is negotiated. It
+    /// is an input like `input` but not journaled: a request sent again after a recovery may
+    /// carry a different value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_info: Option<RunInfo>,
     /// Extension members.
     #[serde(flatten)]
     pub extensions: Extensions,
+}
+
+/// The member `run_info` of a decide request (section 6.1): the run as the runtime serving it
+/// resolved it. Computed when the run becomes active, never stored. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunInfo {
+    /// The tools of the run as resolved by the runtime that sends the request, in the order of
+    /// `config.tools`. A tool the configuration names but this runtime could not resolve is
+    /// absent.
+    pub tools: Vec<ToolSpec>,
+    /// One entry per model role of `config.models`, in the order of its members.
+    pub models: Vec<RoleFeatures>,
+    /// `config.verify`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<Verify>,
+    /// `config.grants`; empty when absent.
+    pub grants: EffectClasses,
+    /// `config.controller.options`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Map<String, Value>>,
+}
+
+impl RunInfo {
+    /// The resolved tool named `name`.
+    pub fn tool(&self, name: &str) -> Option<&ToolSpec> {
+        self.tools.iter().find(|tool| tool.name.as_str() == name)
+    }
+
+    /// The chat features of the model role `role`. `None` when the run has no such role.
+    pub fn features(&self, role: &str) -> Option<ChatFeatureSet> {
+        self.models
+            .iter()
+            .find(|entry| entry.role.as_str() == role)
+            .map(RoleFeatures::feature_set)
+    }
+
+    /// The evidence names `verify.require` lists; empty without `verify`.
+    pub fn verify_require(&self) -> &[Name] {
+        self.verify
+            .as_ref()
+            .map_or(&[][..], |verify| verify.require.as_slice())
+    }
+}
+
+/// The chat features of one model role (section 7.7): those every binding of the role, the
+/// primary and every fallback, supports. Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleFeatures {
+    /// The role, a member of `config.models`.
+    pub role: Name,
+    /// Its features.
+    pub features: ChatFeatures,
+}
+
+impl RoleFeatures {
+    /// The features as a set.
+    pub fn feature_set(&self) -> ChatFeatureSet {
+        self.features.iter().copied().collect()
+    }
 }
 
 impl DecideRequest {
@@ -626,6 +696,7 @@ impl DecideRequest {
             signals: None,
             budget: None,
             deadline_ms: None,
+            run_info: None,
             extensions: Extensions::new(),
         }
     }

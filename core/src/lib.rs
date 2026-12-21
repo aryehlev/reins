@@ -30,6 +30,7 @@
 //! | [`reference`](mod@reference) | The reference controllers `one-pass` and `repair` of section 6.7. |
 //! | [`model`] | [`model::ModelProvider`], its call and output, and the scripted provider. |
 //! | [`tool`] | [`tool::Tool`], its call and output, reconciliation, forks, `ScriptedTool` and `FnTool`. |
+//! | [`artifacts`] | [`artifacts::Artifacts`], the artifact handle of one call, and its bounds ([`artifacts::ArtifactLimits`]). |
 //! | [`policy`] | [`policy::Policy`] for host policies and the static rules of section 10.4. |
 //! | [`context`] | [`context::ContextBuilder`] and a builder that adds workspace files. |
 //! | [`workspace`] | [`workspace::Workspace`], [`workspace::WorkspaceProvider`] and the in-memory implementations. |
@@ -49,6 +50,7 @@
 //! The crate's `README.md` describes the durability model and the host API in prose.
 
 pub mod agent;
+pub mod artifacts;
 pub mod call;
 pub mod context;
 pub mod controller;

@@ -335,6 +335,22 @@ impl Repair {
         self.specs.values().cloned().collect()
     }
 
+    /// The gate's evidence names (`verify.require`) whose evidence a known tool produces (by the
+    /// rule of [`checks`](crate::checks)) become checks of the loop, after its own.
+    #[must_use]
+    pub fn gate<'a, I>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        for name in names {
+            let check = Check::Evidence(name.to_owned());
+            if self.specs.contains_key(&check.resolve(&self.specs).tool) {
+                self = self.check(check);
+            }
+        }
+        self
+    }
+
     /// The evidence names of the configured checks: what `verify.require` must hold.
     pub fn evidence_names(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
@@ -456,6 +472,11 @@ impl Repair {
     /// known tool produces stays a requirement of the gate only. When no specifications were
     /// given, those of `config.tools` are used; every offered tool and every check's tool must be
     /// among `config.tools`.
+    ///
+    /// Each run builds its own loop (revision 1.4): the loop's options become the agent's
+    /// `controller_options`, and `controller_factory` builds the loop from a run's options (these,
+    /// or those [`Agent::start_with`](reins_core::agent::Agent::start_with) passes) over the
+    /// run's tools, with [`register::repair_run_factory`](crate::register::repair_run_factory).
     pub fn configure(&self, config: &mut AgentConfig) -> Result<(), ErrorObject> {
         let available: BTreeSet<String> = config
             .tools
@@ -470,15 +491,7 @@ impl Repair {
         };
         // The gate's names the loop can produce become its checks (the plan's
         // `Verify: coding.Require("parity")` written as an agent-level member).
-        for name in &config.verify {
-            let check = Check::Evidence(name.clone());
-            if repair
-                .specs
-                .contains_key(&check.resolve(&repair.specs).tool)
-            {
-                repair = repair.check(check);
-            }
-        }
+        repair = repair.gate(config.verify.iter().map(String::as_str));
         let controller = repair.build_loop()?;
         for name in controller
             .offered
@@ -492,7 +505,11 @@ impl Repair {
                 ));
             }
         }
+        let options = controller.options.to_json();
         config.controller = Arc::new(controller);
+        config.controller_factory =
+            Some(crate::register::repair_run_factory(Some(options.clone())));
+        config.controller_options = Some(options);
         for name in repair.evidence_names() {
             if !config.verify.contains(&name) {
                 config.verify.push(name);

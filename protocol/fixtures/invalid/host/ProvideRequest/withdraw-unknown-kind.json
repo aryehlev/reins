@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "id": "p1",
+  "op": "provide",
+  "params": {
+    "withdraw": {
+      "stores": [
+        "sqlite"
+      ]
+    }
+  }
+}

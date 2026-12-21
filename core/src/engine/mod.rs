@@ -44,9 +44,13 @@ mod diff_ref;
 mod driver;
 mod guard;
 mod hub;
+mod media;
+mod structured;
 
 pub use self::bounds::ResultLimits;
 pub use self::children::{ChildSettings, InheritedMarks};
+pub use self::media::MediaLimits;
+pub use crate::artifacts::ArtifactLimits;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,9 +59,11 @@ use std::time::Duration;
 
 use reins_protocol::capability::{Capability, CapabilitySet};
 use reins_protocol::common::{
-    ArtifactKind, DiffRef, IsolationLevel, RunStatus, WorkspaceHandle, WorkspaceKind,
+    ArtifactKind, ChatFeatureSet, DiffRef, IsolationLevel, RunStatus, WorkspaceHandle,
+    WorkspaceKind,
 };
 use reins_protocol::config::{ControllerKind, Policy as ConfigPolicy};
+use reins_protocol::controller::{RoleFeatures, RunInfo as WireRunInfo};
 use reins_protocol::envelope::Reply;
 use reins_protocol::events::{AnyEvent, Event};
 use reins_protocol::host::{
@@ -76,10 +82,11 @@ use tokio::task::JoinHandle;
 
 use self::guard::{contained, CatchUnwind};
 use self::hub::{Hub, Queue};
+use crate::artifacts::RunUsage;
 use crate::call::CancelToken;
 use crate::context::ContextBuilder;
 use crate::context::WorkspaceFiles;
-use crate::controller::{Controller, ControllerFactory};
+use crate::controller::{Controller, ControllerFactory, ControllerSetup, RunControllerFactory};
 use crate::error::{errors, Error, Result};
 use crate::extensions::{Extensions, RunInfo, StaticOnly};
 use crate::ids::{IdSource, RandomIds};
@@ -161,19 +168,78 @@ impl RegisteredTool {
 
 /// The extensions of one run while it is active in an engine: resolved when it became active
 /// (see [`crate::extensions`]).
-#[derive(Default)]
 pub(crate) struct RunExtensions {
     /// The tools of `config.tools` that could be resolved.
     pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     pub(crate) providers: HashMap<String, Arc<dyn ModelProvider>>,
     pub(crate) policies: HashMap<String, Arc<dyn Policy>>,
     pub(crate) builders: HashMap<String, Arc<dyn ContextBuilder>>,
+    /// The run's observers from the resolver ([`Extensions::observers`]), revision 1.4.
+    pub(crate) observers: Vec<(Name, Arc<dyn Observer>)>,
+    /// The run as resolved here, as `run_info` describes it (revision 1.4): built once per
+    /// activation, whether or not the controller negotiated `run_info`.
+    pub(crate) info: Arc<WireRunInfo>,
+}
+
+impl Default for RunExtensions {
+    fn default() -> Self {
+        Self {
+            tools: BTreeMap::new(),
+            providers: HashMap::new(),
+            policies: HashMap::new(),
+            builders: HashMap::new(),
+            observers: Vec::new(),
+            info: Arc::new(WireRunInfo {
+                tools: Vec::new(),
+                models: Vec::new(),
+                verify: None,
+                grants: Vec::new(),
+                options: None,
+            }),
+        }
+    }
+}
+
+impl RunExtensions {
+    /// The chat features of the model role `role` of `config`: those every binding of the role
+    /// declares, as `run_info.models` reports them. A provider this activation could not
+    /// resolve declares none.
+    pub(crate) fn role_features(
+        &self,
+        config: &reins_protocol::config::RunConfig,
+        role: &str,
+    ) -> ChatFeatureSet {
+        let Some(binding) = config
+            .models
+            .as_ref()
+            .and_then(|models| models.iter().find(|(name, _)| name.as_str() == role))
+            .map(|(_, binding)| binding)
+        else {
+            return ChatFeatureSet::empty();
+        };
+        ChatFeatureSet::common(reducer::model_targets(binding).iter().map(|(provider, _)| {
+            self.providers
+                .get(provider.as_str())
+                .map_or(ChatFeatureSet::empty(), |found| found.chat_features())
+        }))
+    }
+}
+
+/// A controller registration: built from its options alone, or run-aware.
+#[derive(Clone)]
+pub(crate) enum Factory {
+    /// [`EngineBuilder::controller_factory`] (and [`EngineBuilder::controller`]).
+    Options(Arc<ControllerFactory>),
+    /// [`EngineBuilder::run_controller_factory`] (revision 1.4).
+    Run(Arc<RunControllerFactory>),
 }
 
 /// Builds an [`Engine`].
 pub struct EngineBuilder {
     store: Option<Arc<dyn Store>>,
-    controllers: HashMap<String, Arc<ControllerFactory>>,
+    controllers: HashMap<String, Factory>,
+    /// Names registered by `run_controller_factory` and by another registration.
+    clashes: Vec<String>,
     tools: Vec<Arc<dyn Tool>>,
     providers: HashMap<String, Arc<dyn ModelProvider>>,
     policies: HashMap<String, Arc<dyn Policy>>,
@@ -190,6 +256,10 @@ pub struct EngineBuilder {
     inherited_marks: Option<Arc<InheritedMarks>>,
     tap: Option<Arc<dyn Tap>>,
     extensions: Option<Arc<dyn Extensions>>,
+    run_info_limit: u64,
+    context_items: usize,
+    artifacts: ArtifactLimits,
+    media: MediaLimits,
 }
 
 impl Default for EngineBuilder {
@@ -197,6 +267,7 @@ impl Default for EngineBuilder {
         Self {
             store: None,
             controllers: HashMap::new(),
+            clashes: Vec::new(),
             tools: Vec::new(),
             providers: HashMap::new(),
             policies: HashMap::new(),
@@ -213,11 +284,32 @@ impl Default for EngineBuilder {
             inherited_marks: None,
             tap: None,
             extensions: None,
+            run_info_limit: Self::DEFAULT_RUN_INFO_BYTES,
+            context_items: Self::DEFAULT_CONTEXT_ITEMS,
+            artifacts: ArtifactLimits::default(),
+            media: MediaLimits::default(),
         }
     }
 }
 
 impl EngineBuilder {
+    /// Default of [`run_info_limit`](Self::run_info_limit): 2 MiB.
+    pub const DEFAULT_RUN_INFO_BYTES: u64 = 2_097_152;
+    /// Bounds of [`run_info_limit`](Self::run_info_limit).
+    pub const RUN_INFO_BYTES: std::ops::RangeInclusive<u64> = 65_536..=8_388_608;
+    /// The runtime setting of [`run_info_limit`](Self::run_info_limit), as `data.bound` names
+    /// it.
+    pub const RUN_INFO_BOUND: &'static str = "controllers.run_info_bytes";
+    /// Default of [`context_items`](Self::context_items).
+    pub const DEFAULT_CONTEXT_ITEMS: usize = 4_096;
+    /// Bounds of [`context_items`](Self::context_items).
+    pub const CONTEXT_ITEMS: std::ops::RangeInclusive<usize> = 1..=65_536;
+    /// The runtime setting of [`context_items`](Self::context_items).
+    pub const CONTEXT_ITEMS_BOUND: &'static str = "context.items";
+    /// What `controllers.run_info_bytes` and `children.join_bytes` may take together: the
+    /// engine lowers [`ChildSettings::join_bytes`] to this less the run-info bound.
+    pub const RUN_INFO_AND_JOIN_BYTES: u64 = 14_680_064;
+
     /// The store. Default: a new [`MemoryStore`].
     #[must_use]
     pub fn store(mut self, store: Arc<dyn Store>) -> Self {
@@ -244,7 +336,77 @@ impl EngineBuilder {
     /// refuses `start` with `validation_failed` (stage `config`).
     #[must_use]
     pub fn controller_factory(mut self, name: &str, factory: Arc<ControllerFactory>) -> Self {
-        self.controllers.insert(name.to_owned(), factory);
+        if let Some(Factory::Run(_)) = self
+            .controllers
+            .insert(name.to_owned(), Factory::Options(factory))
+        {
+            self.clashes.push(name.to_owned());
+        }
+        self
+    }
+
+    /// A native controller that is constructed for each run from a [`ControllerSetup`]: its
+    /// options, the run, and the tools and model features the engine resolved for it (revision
+    /// 1.4). The engine calls the factory after it resolved the run's other extensions, when the
+    /// run starts and whenever it becomes active again. An error of the factory refuses `start`
+    /// with `validation_failed` (stage `config`), as for
+    /// [`controller_factory`](Self::controller_factory). A name registered here and by any other
+    /// registration (this one included) makes [`build`](Self::build) fail.
+    #[must_use]
+    pub fn run_controller_factory(
+        mut self,
+        name: &str,
+        factory: Arc<RunControllerFactory>,
+    ) -> Self {
+        if self
+            .controllers
+            .insert(name.to_owned(), Factory::Run(factory))
+            .is_some()
+        {
+            self.clashes.push(name.to_owned());
+        }
+        self
+    }
+
+    /// The bound on the serialized `run_info` of a run (`controllers.run_info_bytes`, revision
+    /// 1.4): default [`DEFAULT_RUN_INFO_BYTES`](Self::DEFAULT_RUN_INFO_BYTES), clamped into
+    /// [`RUN_INFO_BYTES`](Self::RUN_INFO_BYTES). A `start` whose `run_info` is larger is refused
+    /// with `validation_failed`, stage `config`, path `/config/tools`, `data.reason` `too_large`,
+    /// `data.limit`, `data.bound` and `data.size`, and no run is created; a recovered run whose
+    /// `run_info` is larger fails at its next decision with `controller_failed` whose `cause` is
+    /// that error. Together with [`ChildSettings::join_bytes`] it may take at most
+    /// [`RUN_INFO_AND_JOIN_BYTES`](Self::RUN_INFO_AND_JOIN_BYTES): the engine lowers
+    /// `join_bytes` to fit.
+    #[must_use]
+    pub fn run_info_limit(mut self, bytes: u64) -> Self {
+        self.run_info_limit =
+            bytes.clamp(*Self::RUN_INFO_BYTES.start(), *Self::RUN_INFO_BYTES.end());
+        self
+    }
+
+    /// The most items a context builder may report for one model call (`context.items`,
+    /// revision 1.4): default [`DEFAULT_CONTEXT_ITEMS`](Self::DEFAULT_CONTEXT_ITEMS), clamped into
+    /// [`CONTEXT_ITEMS`](Self::CONTEXT_ITEMS). More fail the attempt with `model_failed` whose
+    /// `cause` is `validation_failed`, stage `output`, `data.reason` `too_many`.
+    #[must_use]
+    pub fn context_items(mut self, items: usize) -> Self {
+        self.context_items = items.clamp(*Self::CONTEXT_ITEMS.start(), *Self::CONTEXT_ITEMS.end());
+        self
+    }
+
+    /// The bounds on what one call may do with artifacts (revision 1.4, section 7.10). Default:
+    /// [`ArtifactLimits::default`], clamped.
+    #[must_use]
+    pub fn artifact_limits(mut self, limits: ArtifactLimits) -> Self {
+        self.artifacts = limits.clamped();
+        self
+    }
+
+    /// The bounds on the images and documents of one model call (revision 1.4, section 7.7).
+    /// Default: [`MediaLimits::default`], clamped.
+    #[must_use]
+    pub fn media_limits(mut self, limits: MediaLimits) -> Self {
+        self.media = limits.clamped();
         self
     }
 
@@ -383,6 +545,13 @@ impl EngineBuilder {
     /// Build the engine. Fails with `validation_failed` (stage `config`) when two tools have one
     /// name or a tool's schema does not compile.
     pub fn build(self) -> Result<Engine> {
+        if let Some(name) = self.clashes.first() {
+            return Err(errors::validation_failed(
+                "config",
+                format!("the controller {name} is registered twice"),
+            )
+            .into());
+        }
         let mut tools = BTreeMap::new();
         for tool in self.tools {
             let name = tool.spec().name.as_str().to_owned();
@@ -416,7 +585,19 @@ impl EngineBuilder {
             lease_ms: self.lease_ms,
             watch_ms: self.watch_ms,
             results: self.results,
-            children: self.children,
+            children: {
+                // `controllers.run_info_bytes + children.join_bytes` fit in 14 MiB together.
+                let mut children = self.children;
+                children.join_bytes = children
+                    .join_bytes
+                    .min(Self::RUN_INFO_AND_JOIN_BYTES - self.run_info_limit);
+                children
+            },
+            run_info_limit: self.run_info_limit,
+            context_items: self.context_items,
+            artifacts: self.artifacts,
+            media: self.media,
+            schemas: structured::Schemas::default(),
             inherited_marks: self.inherited_marks,
             tap: self.tap,
             extensions: self.extensions.unwrap_or_else(|| Arc::new(StaticOnly)),
@@ -437,7 +618,7 @@ impl EngineBuilder {
 
 pub(crate) struct Inner {
     pub(crate) store: Arc<dyn Store>,
-    pub(crate) controllers: HashMap<String, Arc<ControllerFactory>>,
+    pub(crate) controllers: HashMap<String, Factory>,
     pub(crate) tools: BTreeMap<String, Arc<RegisteredTool>>,
     pub(crate) providers: HashMap<String, Arc<dyn ModelProvider>>,
     pub(crate) policies: HashMap<String, Arc<dyn Policy>>,
@@ -453,6 +634,16 @@ pub(crate) struct Inner {
     pub(crate) results: ResultLimits,
     /// The bounds on child runs, already clamped.
     pub(crate) children: ChildSettings,
+    /// The bound on a run's serialized `run_info`, already clamped (revision 1.4).
+    pub(crate) run_info_limit: u64,
+    /// The most items a context builder may report, already clamped (revision 1.4).
+    pub(crate) context_items: usize,
+    /// The bounds of artifacts of a call, already clamped (revision 1.4).
+    pub(crate) artifacts: ArtifactLimits,
+    /// The bounds of the media of a model call, already clamped (revision 1.4).
+    pub(crate) media: MediaLimits,
+    /// The compiled schemas of structured model calls (revision 1.4).
+    pub(crate) schemas: structured::Schemas,
     /// The names of the marks a child copies from its parent.
     pub(crate) inherited_marks: Option<Arc<InheritedMarks>>,
     pub(crate) tap: Option<Arc<dyn Tap>>,
@@ -493,6 +684,13 @@ pub(crate) struct ActiveRun {
     /// Wakes the timer task to supervise the children: a child that this engine drives ended,
     /// or children were admitted (revision 1.4).
     pub(crate) children_changed: Notify,
+    /// What every decide request carries when the run negotiated `run_info` (revision 1.4).
+    pub(crate) run_info: Option<Arc<WireRunInfo>>,
+    /// Set at a recovery whose `run_info` exceeds the bound: the next decision fails the run
+    /// with `controller_failed` and this as its cause (revision 1.4).
+    pub(crate) run_info_refused: Option<ErrorObject>,
+    /// The bytes the run's calls put as artifacts in this activation (revision 1.4).
+    pub(crate) artifact_usage: Arc<RunUsage>,
 }
 
 impl ActiveRun {
@@ -737,6 +935,27 @@ impl Engine {
     /// The bounds on child runs this engine applies (after clamping).
     pub fn child_settings(&self) -> ChildSettings {
         self.inner.children
+    }
+
+    /// The bound on a run's `run_info` this engine applies, in bytes (after clamping), revision
+    /// 1.4.
+    pub fn run_info_limit(&self) -> u64 {
+        self.inner.run_info_limit
+    }
+
+    /// The most items a context builder may return (after clamping), revision 1.4.
+    pub fn context_items(&self) -> usize {
+        self.inner.context_items
+    }
+
+    /// The bounds on artifact puts and reads this engine applies (after clamping), revision 1.4.
+    pub fn artifact_limits(&self) -> ArtifactLimits {
+        self.inner.artifacts
+    }
+
+    /// The bounds on media in model requests this engine applies (after clamping), revision 1.4.
+    pub fn media_limits(&self) -> MediaLimits {
+        self.inner.media
     }
 
     fn reply<T: Serialize>(&self, op: &'static str, result: &T) {
@@ -999,6 +1218,73 @@ fn shut_down() -> ErrorObject {
     errors::internal("the engine has shut down")
 }
 
+/// The run as resolved here, as the member `run_info` of a decide request describes it
+/// (section 6.1, revision 1.4): the resolved tools in the order of `config.tools`, the chat
+/// features of each model role (those every binding of the role declares), `verify`, `grants`
+/// (`[]` when absent) and the controller's options. Nothing else of the configuration: no
+/// credential, no worker `env`, no model binding's `options`.
+fn build_run_info(config: &reins_protocol::config::RunConfig, ext: &RunExtensions) -> WireRunInfo {
+    let tools = config
+        .tools
+        .iter()
+        .flatten()
+        .filter_map(|name| ext.tools.get(name.as_str()))
+        .map(|registered| registered.spec.clone())
+        .collect();
+    let models = config
+        .models
+        .iter()
+        .flatten()
+        .map(|(role, _)| RoleFeatures {
+            role: role.clone(),
+            features: ext.role_features(config, role.as_str()).to_features(),
+        })
+        .collect();
+    WireRunInfo {
+        tools,
+        models,
+        verify: config.verify.clone(),
+        grants: config.grants.clone().unwrap_or_default(),
+        options: config.controller.options.clone(),
+    }
+}
+
+/// The error of a `run_info` over `controllers.run_info_bytes` (section 6.1, revision 1.4).
+fn run_info_too_large(limit: u64, size: u64) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ValidationFailed,
+        format!(
+            "the run information of the run exceeds {} ({size} bytes, at most {limit})",
+            EngineBuilder::RUN_INFO_BOUND
+        ),
+    )
+    .with_data("stage", "config")
+    .with_data("path", "/config/tools")
+    .with_data("reason", "too_large")
+    .with_data("limit", limit)
+    .with_data("bound", EngineBuilder::RUN_INFO_BOUND)
+    .with_data("size", size)
+}
+
+/// `run_info` for a run that negotiated it, measured against the bound: `Ok(None)` when the
+/// capability is not negotiated, `Err` with [`run_info_too_large`] when it is over the bound.
+fn negotiated_run_info(
+    capabilities: CapabilitySet,
+    info: &Arc<WireRunInfo>,
+    limit: u64,
+) -> std::result::Result<Option<Arc<WireRunInfo>>, ErrorObject> {
+    if !capabilities.contains(Capability::RunInfo) {
+        return Ok(None);
+    }
+    let size = serde_json::to_vec(info.as_ref())
+        .map_err(|error| errors::internal(format!("run_info does not serialize: {error}")))?
+        .len() as u64;
+    if size > limit {
+        return Err(run_info_too_large(limit, size));
+    }
+    Ok(Some(info.clone()))
+}
+
 /// The error of `start` for a controller factory that refused `config.controller.options`:
 /// `validation_failed` (stage `config`) with the factory's message, the factory's whole error as
 /// `data.cause`, and, when the factory's error has a JSON pointer in `data.path` (into the
@@ -1069,7 +1355,7 @@ fn any_event(event: Value) -> AnyEvent {
 /// `limit` is greater than 0. A text artifact whose stored bytes are not valid UTF-8 (a log of a
 /// command that printed Latin-1, say) is returned as `base64` for the chunks that hold such bytes,
 /// so a host that joins the chunks gets the stored bytes, of the descriptor's size and digest.
-fn chunk(artifact: &ArtifactRecord, offset: u64, limit: u64) -> Result<ArtifactResult> {
+pub(crate) fn chunk(artifact: &ArtifactRecord, offset: u64, limit: u64) -> Result<ArtifactResult> {
     let bytes = &artifact.content;
     let size = bytes.len() as u64;
     if offset > size {
@@ -1284,11 +1570,17 @@ impl Inner {
 
     /// Report committed events: tap, observers, hub.
     fn published(&self, run: &RunId, events: &[Value]) {
+        let active = self.active(run);
+        // The run's own observers (revision 1.4) see its events only while it is active here.
+        let own = active
+            .as_ref()
+            .map(|active| active.ext.observers.as_slice())
+            .unwrap_or_default();
         for event in events {
-            self.observe(event);
+            self.observe(own, event);
         }
         // A run that is not active here (a cancel of a stored run) only wakes existing readers.
-        let hub = if self.active(run).is_some() {
+        let hub = if active.is_some() {
             Some(self.hub(run))
         } else {
             self.existing_hub(run)
@@ -1301,13 +1593,17 @@ impl Inner {
         }
     }
 
-    /// An event to the tap and, redacted, to the observers. An observer that panics changes
-    /// nothing: the event is durable whatever it does.
-    pub(crate) fn observe(&self, event: &Value) {
+    /// An event to the tap and, redacted, to the engine's observers and to `own`, the observers
+    /// of the event's run from the resolver ([`Extensions::observers`]). An observer that
+    /// panics changes nothing: the event is durable whatever it does.
+    pub(crate) fn observe(&self, own: &[(Name, Arc<dyn Observer>)], event: &Value) {
         self.tap(MessageKind::Event, event);
-        if !self.observers.is_empty() {
+        if !self.observers.is_empty() || !own.is_empty() {
             if let Ok(typed) = serde_json::from_value::<Event>(redact(event)) {
                 for observer in &self.observers {
+                    contained(|| observer.observe(&typed));
+                }
+                for (_, observer) in own {
                     contained(|| observer.observe(&typed));
                 }
             }
@@ -1759,8 +2055,11 @@ impl Inner {
         let strict = !info.recovering;
         let config = info.config;
         let missing = |what: String| errors::validation_failed("config", what);
+        // The controller's name is checked first, so that the order of errors does not depend on
+        // the kind of factory; a run-aware factory is called once the rest is resolved.
+        let mut run_aware = None;
         let controller = match self.extensions.controller(info).await? {
-            Some(controller) => controller,
+            Some(controller) => Some(controller),
             None if config.controller.kind != ControllerKind::Builtin => {
                 return Err(missing(format!(
                     "no controller of kind {} named {} is available to this engine",
@@ -1768,17 +2067,20 @@ impl Inner {
                     info.controller
                 )));
             }
-            None => {
-                let factory = self
-                    .controllers
-                    .get(info.controller.as_str())
-                    .ok_or_else(|| missing(format!("unknown controller {}", info.controller)))?;
-                let options = config.controller.options.as_ref();
-                let built = CatchUnwind::new(async { factory(options) })
-                    .await
-                    .unwrap_or_else(|message| Err(errors::internal(message)));
-                built.map_err(|error| refused_options(info.controller, error))?
-            }
+            None => match self.controllers.get(info.controller.as_str()) {
+                None => return Err(missing(format!("unknown controller {}", info.controller))),
+                Some(Factory::Options(factory)) => {
+                    let options = config.controller.options.as_ref();
+                    let built = CatchUnwind::new(async { factory(options) })
+                        .await
+                        .unwrap_or_else(|message| Err(errors::internal(message)));
+                    Some(built.map_err(|error| refused_options(info.controller, error))?)
+                }
+                Some(Factory::Run(factory)) => {
+                    run_aware = Some(factory.clone());
+                    None
+                }
+            },
         };
         let mut ext = RunExtensions::default();
         for name in config.tools.iter().flatten() {
@@ -1890,6 +2192,42 @@ impl Inner {
                 None => {}
             }
         }
+        ext.observers = match self.extensions.observers(info).await {
+            Ok(observers) => observers,
+            Err(error) if strict => {
+                return Err(errors::validation_failed(
+                    "config",
+                    format!(
+                        "the observers of the run cannot be resolved: {}",
+                        error.message
+                    ),
+                )
+                .with_cause(&error))
+            }
+            Err(_) => Vec::new(),
+        };
+        ext.info = Arc::new(build_run_info(config, &ext));
+        let controller = match (controller, run_aware) {
+            (Some(controller), _) => controller,
+            (None, Some(factory)) => {
+                let setup = ControllerSetup::new(
+                    config.controller.options.as_ref(),
+                    info,
+                    &ext.info.tools,
+                    &ext.info.models,
+                );
+                let built = CatchUnwind::new(async { factory(setup) })
+                    .await
+                    .unwrap_or_else(|message| Err(errors::internal(message)));
+                built.map_err(|error| refused_options(info.controller, error))?
+            }
+            (None, None) => {
+                return Err(errors::internal(format!(
+                    "the controller {} was not resolved",
+                    info.controller
+                )))
+            }
+        };
         Ok((controller, ext))
     }
 
@@ -1993,6 +2331,22 @@ impl Inner {
         marks: Vec<ArtifactRecord>,
         activated: &mut bool,
     ) -> Result<RunSnapshot> {
+        // Negotiation: what the engine offers (`children` unless its settings turn child runs
+        // off) intersected with what the controller uses; the base set always.
+        let children = self.children.enabled;
+        let offered = CapabilitySet::all()
+            .iter()
+            .filter(|capability| children || *capability != Capability::Children)
+            .collect::<CapabilitySet>();
+        let capabilities = offered
+            .intersection(controller.capabilities())
+            .intersection(CapabilitySet::all());
+        let capabilities = CapabilitySet::base()
+            .iter()
+            .fold(capabilities, CapabilitySet::with);
+        // `run_info` is measured before anything is opened or created (section 6.1).
+        let run_info = negotiated_run_info(capabilities, &ext.info, self.run_info_limit)?;
+
         // The default workspace.
         let mut workspaces = HashMap::new();
         let workspace = match &task.workspace {
@@ -2023,20 +2377,6 @@ impl Inner {
                 Some(record)
             }
         };
-
-        // Negotiation: what the engine offers (`children` unless its settings turn child runs
-        // off) intersected with what the controller uses; the base set always.
-        let children = self.children.enabled;
-        let offered = CapabilitySet::all()
-            .iter()
-            .filter(|capability| children || *capability != Capability::Children)
-            .collect::<CapabilitySet>();
-        let capabilities = offered
-            .intersection(controller.capabilities())
-            .intersection(CapabilitySet::all());
-        let capabilities = CapabilitySet::base()
-            .iter()
-            .fold(capabilities, CapabilitySet::with);
 
         let now = self.clock.now_ms();
         let reduced = reducer::start(
@@ -2090,6 +2430,9 @@ impl Inner {
             released: AtomicBool::new(false),
             parent: None,
             children_changed: Notify::new(),
+            run_info,
+            run_info_refused: None,
+            artifact_usage: RunUsage::new(),
         });
         lock(&self.runs).insert(run.clone(), active.clone());
         *activated = true;
@@ -2287,6 +2630,13 @@ impl Inner {
             }
         };
         let capabilities = record.capability_set();
+        // Nothing can be refused at a recovery: a `run_info` over the bound fails the run at its
+        // next decision (section 6.1).
+        let (run_info, run_info_refused) =
+            match negotiated_run_info(capabilities, &ext.info, self.run_info_limit) {
+                Ok(run_info) => (run_info, None),
+                Err(error) => (None, Some(error)),
+            };
         let running = record.status == RunStatus::Running;
         let active = Arc::new(ActiveRun {
             id: run.clone(),
@@ -2306,6 +2656,9 @@ impl Inner {
             released: AtomicBool::new(false),
             parent,
             children_changed: Notify::new(),
+            run_info,
+            run_info_refused,
+            artifact_usage: RunUsage::new(),
         });
         {
             let mut cell = active.cell.lock().await;
@@ -3154,6 +3507,9 @@ mod tests {
             released: AtomicBool::new(false),
             parent: None,
             children_changed: Notify::new(),
+            run_info: None,
+            run_info_refused: None,
+            artifact_usage: RunUsage::new(),
         });
         active.cell.lock().await.record.status = RunStatus::AwaitingInput;
         let timer = {

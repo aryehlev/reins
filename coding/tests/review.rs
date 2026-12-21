@@ -308,17 +308,14 @@ impl Driver {
     }
 
     fn step(&mut self, event: ControllerEvent) -> Action {
-        let call = DecideCall {
-            id: Id::new(format!("run_1/{}", self.revision)).unwrap(),
-            run: Id::new("run_1").unwrap(),
-            revision: self.revision,
-            controller: None,
-            input: self.input.clone(),
-            state: self.state.clone(),
+        let call = DecideCall::new(
+            Id::new(format!("run_1/{}", self.revision)).unwrap(),
+            Id::new("run_1").unwrap(),
+            self.revision,
+            self.input.clone(),
+            self.state.clone(),
             event,
-            signals: None,
-            budget: None,
-        };
+        );
         let decision = self.lp.decide_now(&call).unwrap();
         match &decision.action {
             Action::Model { args, .. } => {

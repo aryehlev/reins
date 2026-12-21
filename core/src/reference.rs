@@ -253,6 +253,8 @@ mod tests {
             },
             signals: None,
             budget: None,
+            run_info: None,
+            artifacts: None,
         };
         assert_eq!(
             OnePass::decide_now(&call).unwrap_err().message,

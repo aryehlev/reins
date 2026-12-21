@@ -69,6 +69,11 @@ type DecideCall struct {
 	// the request arrived; zero without the capability. The context a served controller's
 	// Decide receives ends then.
 	Deadline time.Time
+	// RunInfo is the run as the runtime resolved it (capability run_info, revision 1.4): its
+	// tools, the chat features of its model roles, its verification gate, grants and the
+	// controller's options. Nil without the capability. It is computed when the run becomes
+	// active and never stored, so a request sent again after a recovery may carry another value.
+	RunInfo *RunInfo
 }
 
 // DecodeInput decodes the task input into v.

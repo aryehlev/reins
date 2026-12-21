@@ -57,25 +57,47 @@ type Summary struct {
 	Delivered *harness.Delivery `json:"delivered,omitempty"`
 }
 
+// ownedPoll is how long resumeWhenFree waits before it resumes again while another process owns
+// the run and the runtime does not say for how long; minOwnedWait is the shortest wait.
+const (
+	ownedPoll    = 250 * time.Millisecond
+	minOwnedWait = 10 * time.Millisecond
+)
+
+// ownedWait is how long to wait before resuming again after err; false unless another live
+// process owns the run (conflict, run_owned). The wait is the runtime's data.retry_after_ms when
+// it gives one (revision 1.4: until the owner's lease expires, at most reins.MaxRetryAfter, at
+// least minOwnedWait), else ownedPoll.
+func ownedWait(err error) (time.Duration, bool) {
+	if !reins.IsRunOwned(err) {
+		return 0, false
+	}
+	if wait, ok := reins.RetryAfter(err); ok {
+		return max(wait, minOwnedWait), true
+	}
+	return ownedPoll, true
+}
+
 // resumeWhenFree resumes the run. A process that died while the run was running (killed, or its
-// machine lost) still holds the run's ownership lease until it expires; the store then answers
-// conflict (run_owned), and the resume is tried again until the lease is free or ctx ends.
+// machine lost) still holds the run's ownership lease until it expires, unless the store can
+// prove the process has ended; the store then answers conflict (run_owned), and the resume is
+// tried again when the lease should have expired (ownedWait) until it succeeds or ctx ends.
 func resumeWhenFree(ctx context.Context, handle *reins.Run, stderr io.Writer) error {
 	waiting := false
 	for {
 		_, err := handle.Resume(ctx)
-		var failure *reins.Error
-		if !errors.As(err, &failure) || failure.Code != reins.CodeConflict || failure.Data["reason"] != "run_owned" {
+		wait, owned := ownedWait(err)
+		if !owned {
 			return err
 		}
 		if !waiting {
-			fmt.Fprintln(stderr, "port: another process owns the run; waiting for its lease to end")
+			fmt.Fprintf(stderr, "port: another process owns the run; waiting for its lease to end (trying again in %s)\n", wait)
 			waiting = true
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("%w (%v)", err, ctx.Err())
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(wait):
 		}
 	}
 }

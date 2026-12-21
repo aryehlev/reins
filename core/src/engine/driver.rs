@@ -22,7 +22,7 @@ use reins_protocol::host::PendingRequest;
 use reins_protocol::ident::{EffectId, MessageId, Name, WorkspaceId};
 use reins_protocol::schema::Definition;
 use reins_protocol::{ErrorCode, ErrorObject};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::MutexGuard;
 
@@ -40,6 +40,18 @@ use crate::time::timestamp;
 use crate::tool::{Discards, Forks, Reconciliation, ToolCall, ToolOutput};
 use crate::wire::MessageKind;
 use crate::workspace::DiscardedWorkspace;
+
+/// The args of a model action as a canonical chat request, when they are one.
+fn chat_request(
+    args: &mut serde_json::Map<String, Value>,
+) -> Option<reins_protocol::model::ChatRequest> {
+    let value = Value::Object(std::mem::take(args));
+    let parsed = reins_protocol::model::ChatRequest::deserialize(&value).ok();
+    if let Value::Object(members) = value {
+        *args = members;
+    }
+    parsed
+}
 
 /// What the driver does after a step.
 pub(crate) enum Flow {
@@ -507,12 +519,38 @@ impl Inner {
         }
         // The remaining budget is computed from the recorded usage, not the live clock, so that a
         // request sent again after a recovery has the same content (section 10.3).
-        let Some(call) = cell.record.decide_call(cell.record.usage.elapsed_ms) else {
+        let Some(mut call) = cell.record.decide_call(cell.record.usage.elapsed_ms) else {
             return Flow::Continue;
         };
+        // A recovery found `run_info` over the bound: nothing could be refused then, so the run
+        // fails at this decision (section 6.1, revision 1.4).
+        if let Some(cause) = &active.run_info_refused {
+            let cause = cause.clone();
+            let facts = self.facts(active, &cell.record, None).await;
+            return self
+                .commit(active, &mut cell, Input::DecideFailed { cause, facts })
+                .await;
+        }
         let phase = cell.record.phase.clone();
         let deadline = self.deadline(&cell, cell.record.decide_ms());
         drop(cell);
+        // Computed at activation and shared by every request of the run; not in the record.
+        if active
+            .capabilities
+            .contains(reins_protocol::capability::Capability::RunInfo)
+        {
+            call.run_info = active.run_info.clone();
+        }
+        // Reads only, while the request is in flight (section 7.10).
+        let artifacts = crate::artifacts::Artifacts::new(
+            self.store.clone(),
+            call.run.clone(),
+            call.id.as_str(),
+            self.artifacts,
+            active.artifact_usage.clone(),
+        )
+        .read_only();
+        call.artifacts = Some(artifacts.clone());
 
         // The remaining wait travels with the request when the run negotiated `deadline`
         // (section 6.1, revision 1.4); it is the only member a request sent again may change.
@@ -548,6 +586,7 @@ impl Inner {
             )
         };
         let outcome = self.race(deciding, deadline.at_ms, &token).await;
+        artifacts.close();
 
         let mut cell = active.cell.lock().await;
         if !Self::current(&cell, &phase) {
@@ -594,6 +633,10 @@ impl Inner {
         tool: bool,
     ) -> DeltaSink {
         let inner = Arc::downgrade(self);
+        let own = self
+            .active(run)
+            .map(|active| active.ext.observers.clone())
+            .unwrap_or_default();
         let (run, call, name) = (run.clone(), call.clone(), name.clone());
         DeltaSink::new(move |delta| {
             // A delta is a free-form value (section 2.5): one that nests deeper than the floor of
@@ -627,7 +670,7 @@ impl Inner {
             }
             .unwrap_or_default();
             event["ts"] = Value::from(timestamp(inner.clock.now_ms()).as_str());
-            inner.observe(&event);
+            inner.observe(&own, &event);
             hub.ephemeral(&event);
         })
     }
@@ -654,6 +697,58 @@ impl Inner {
             },
         )
         .await
+    }
+
+    /// The checks of what a context builder returned (section 7.9, revision 1.4): at most
+    /// `context.items` items, and assembled args that are still a chat request when the
+    /// original was one. A failed check is `model_failed` whose `cause` is `validation_failed`,
+    /// stage `output`.
+    fn check_assembled(
+        &self,
+        builder: &Name,
+        context: &crate::context::AssembledContext,
+        was_chat: bool,
+    ) -> Option<ErrorObject> {
+        let failed = |cause: ErrorObject| {
+            ErrorObject::new(
+                ErrorCode::ModelFailed,
+                format!(
+                    "the context builder {builder} returned a value that fails a check: {}",
+                    cause.message
+                ),
+            )
+            .with_cause(&cause)
+        };
+        let items = context.items.len();
+        if items > self.context_items {
+            return Some(failed(
+                ErrorObject::new(
+                    ErrorCode::ValidationFailed,
+                    format!(
+                        "the context has {items} items, more than {} ({})",
+                        self.context_items,
+                        super::EngineBuilder::CONTEXT_ITEMS_BOUND
+                    ),
+                )
+                .with_data("stage", "output")
+                .with_data("path", "/items")
+                .with_data("reason", "too_many")
+                .with_data("limit", self.context_items as u64)
+                .with_data("bound", super::EngineBuilder::CONTEXT_ITEMS_BOUND)
+                .with_data("size", items as u64),
+            ));
+        }
+        if was_chat {
+            let value = Value::Object(context.args.clone());
+            if let Err(error) = reins_protocol::model::ChatRequest::deserialize(&value) {
+                return Some(failed(errors::validation_failed_at(
+                    "output",
+                    "/args",
+                    format!("the assembled args are no longer a chat request: {error}"),
+                )));
+            }
+        }
+        None
     }
 
     async fn model(
@@ -723,10 +818,13 @@ impl Inner {
         let workspaces = super::lock(&active.workspaces).clone();
         let deadline = self.deadline(&cell, cell.record.model_ms());
         let run = cell.record.run.clone();
+        // The features every binding of the role declares (section 7.7, revision 1.4).
+        let features = active.ext.role_features(&cell.record.config, role.as_str());
         drop(cell);
 
         // The context builder, when the configuration has `context` (see crate::context).
         let mut call_args = args;
+        let was_chat = chat_request(&mut call_args).is_some();
         let mut assembled = None;
         if let Some(context) = context {
             let builder_name = context
@@ -766,6 +864,11 @@ impl Inner {
                 .await
             {
                 Raced::Done(Ok(context)) => {
+                    // What a builder returns is checked as a reply is (section 7.9): its items
+                    // are bounded, and a chat request stays one.
+                    if let Some(error) = self.check_assembled(&builder_name, &context, was_chat) {
+                        return self.model_failed(active, &phase, error, None, None).await;
+                    }
                     assembled = Some(Assembled {
                         builder: builder_name,
                         bytes: context.bytes(),
@@ -793,6 +896,46 @@ impl Inner {
                 .model_failed(active, &phase, error, Some(provider_name), model)
                 .await;
         };
+
+        // Revision 1.4 (section 7.7), before the started mark, so that no provider sees a
+        // request its role did not declare it can handle: the features, the structured schema,
+        // and the media, whose artifact sources become base64.
+        let mut structured = None;
+        if let Some(chat) = chat_request(&mut call_args) {
+            if let Err(error) = chat.check_features(role.as_str(), features) {
+                return self
+                    .model_failed(active, &phase, error, Some(provider_name), model)
+                    .await;
+            }
+            if let Some(request) = &chat.structured {
+                match self.schemas.compile(request.schema.as_value()) {
+                    Ok(compiled) => structured = Some(compiled),
+                    Err(error) => {
+                        return self
+                            .model_failed(active, &phase, error, Some(provider_name), model)
+                            .await
+                    }
+                }
+            }
+            if !chat.media().is_empty() {
+                let artifacts = crate::artifacts::Artifacts::new(
+                    self.store.clone(),
+                    run.clone(),
+                    effect.as_str(),
+                    self.artifacts,
+                    active.artifact_usage.clone(),
+                )
+                .read_only();
+                let resolved =
+                    super::media::resolve(&chat, &mut call_args, &artifacts, self.media).await;
+                artifacts.close();
+                if let Err(error) = resolved {
+                    return self
+                        .model_failed(active, &phase, error, Some(provider_name), model)
+                        .await;
+                }
+            }
+        }
 
         // The started mark, then the call.
         let mut cell = active.cell.lock().await;
@@ -907,11 +1050,18 @@ impl Inner {
                 .await
             }
             Raced::Done(Ok(output)) => {
-                if let Some(error) = super::bounds::output_too_deep(
+                let checked = super::bounds::output_too_deep(
                     &format!("the value of the model role {role}"),
                     &output.value,
                     &[],
-                ) {
+                )
+                .or_else(|| {
+                    // The answer of a structured request (section 7.7, revision 1.4).
+                    structured
+                        .as_ref()
+                        .and_then(|schema| super::structured::check(&output.value, schema).err())
+                });
+                if let Some(error) = checked {
                     return self
                         .commit(
                             active,
@@ -1455,6 +1605,15 @@ impl Inner {
         call.base_hashes = progress.base_hashes.clone();
         call.forks = Some(forks.clone());
         call.discards = Some(discards.clone());
+        // Puts and reads while the call is in flight (section 5.5, revision 1.4).
+        let artifacts = crate::artifacts::Artifacts::new(
+            self.store.clone(),
+            run.clone(),
+            call_id.as_str(),
+            self.artifacts,
+            active.artifact_usage.clone(),
+        );
+        call.artifacts = Some(artifacts.clone());
         if self.tap.is_some() {
             let mut request = InvokeRequest::new(
                 call_id.clone(),
@@ -1491,6 +1650,7 @@ impl Inner {
         };
         let outcome = self.race(invoking, deadline.at_ms, &token).await;
         sink.close();
+        artifacts.close();
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
         }

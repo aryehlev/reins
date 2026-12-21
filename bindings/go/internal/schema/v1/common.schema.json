@@ -48,7 +48,7 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "CapabilityName": {
-      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, deadline (revision 1.4), the host capability remote_workers, the host capability worker_policies (revision 1.4), the worker capability durable_leases (revision 1.4) and the worker capability policies (revision 1.4). Receivers MUST ignore names they do not know.",
+      "description": "Name of a protocol capability. Version 1 defines model, tool, finish, fail (base, always negotiated) and input, checkpoint, signal, emit, children, verify, workspaces, budget, deadline (revision 1.4), the host capability remote_workers, the host capability worker_policies (revision 1.4), the worker capability durable_leases (revision 1.4), the worker capability policies (revision 1.4), run_info (revision 1.4), the host capability provide, the host capability artifacts, the worker capability provide and the worker capability artifacts (revision 1.4; provide and artifacts are each both a host and a worker capability). Receivers MUST ignore names they do not know.",
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$"
     },
@@ -59,7 +59,7 @@
       "uniqueItems": true
     },
     "AdapterCapability": {
-      "description": "Target of an `invoke` request: `<kind>:<name>` with kind one of tool, model, policy, context, verifier, observer.",
+      "description": "Target of an `invoke` request: `<kind>:<name>` with kind one of tool, model, policy, context, verifier, observer. `context` and `observer` are targets on the wire from revision 1.4 (section 7.9); `verifier` stays reserved and is never the target of an `invoke` on the wire.",
       "type": "string",
       "pattern": "^(tool|model|policy|context|verifier|observer):[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
@@ -118,9 +118,47 @@
       "additionalProperties": false
     },
     "NamedItem": {
-      "description": "A named controller, model or policy that a peer provides.",
+      "description": "A named controller, model, policy, context builder or observer that a peer provides.",
       "type": "object",
       "properties": {"name": {"$ref": "#/$defs/Name"}, "description": {"description": "What it is, for people.", "type": "string"}},
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "ChatFeature": {
+      "description": "A feature of the canonical chat shapes (section 7.7) that a model provider declares it supports: `structured` (the member `structured` of a chat request), `image` (image blocks) or `document` (document blocks). Revision 1.4.",
+      "enum": ["structured", "image", "document"]
+    },
+    "ChatFeatures": {
+      "description": "Set of chat features. Revision 1.4.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/ChatFeature"},
+      "uniqueItems": true
+    },
+    "ProvidedController": {
+      "description": "A controller that a host or a worker provides. It accepts every NamedItem. `capabilities` requires the host or worker capability `provide` (sections 3.2 and 8.15). Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/Name"},
+        "description": {"description": "What it is, for people.", "type": "string"},
+        "capabilities": {
+          "description": "The capabilities this controller handles. The set that governs its runs is the base set plus the names in both this list and the runtime's list in that negotiation (section 3.2). Absent: the set of the connection or announcement.",
+          "$ref": "#/$defs/Capabilities"
+        }
+      },
+      "required": ["name"],
+      "additionalProperties": false
+    },
+    "ProvidedModel": {
+      "description": "A model that a host or a worker provides. It accepts every NamedItem. `features` requires the host or worker capability `provide` (sections 7.7 and 8.15). Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "name": {"$ref": "#/$defs/Name"},
+        "description": {"description": "What it is, for people.", "type": "string"},
+        "features": {
+          "description": "The chat features the model supports (section 7.7). Absent means none: the runtime never sends it a request that uses one.",
+          "$ref": "#/$defs/ChatFeatures"
+        }
+      },
       "required": ["name"],
       "additionalProperties": false
     },
@@ -285,6 +323,26 @@
       },
       "required": ["ref", "kind", "bytes"],
       "additionalProperties": false
+    },
+    "ArtifactPut": {
+      "description": "An artifact a host or a worker creates during a call (section 7.10): never `diff`, which only the runtime creates from a workspace. Revision 1.4.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "What the artifact holds. `json` content is one JSON text; `text` and `log` content is UTF-8.",
+          "enum": ["json", "text", "log", "binary"]
+        },
+        "content": {"description": "The content, encoded as `encoding` says.", "type": "string"},
+        "encoding": {
+          "description": "`utf8` (absent means `utf8`): `content` is the text itself. `base64`: `content` is RFC 4648 base64 of the bytes. `binary` requires `base64`.",
+          "enum": ["utf8", "base64"]
+        },
+        "media_type": {"description": "Media type of the content, when known.", "type": "string", "minLength": 1}
+      },
+      "required": ["kind", "content"],
+      "additionalProperties": false,
+      "if": {"properties": {"kind": {"const": "binary"}}, "required": ["kind"]},
+      "then": {"required": ["encoding"], "properties": {"encoding": {"const": "base64"}}}
     },
     "FileChange": {
       "description": "One file touched by a diff.",

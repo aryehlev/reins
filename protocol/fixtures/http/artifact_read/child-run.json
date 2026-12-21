@@ -1,0 +1,30 @@
+{
+  "operation": "artifact_read",
+  "description": "A decide lease reads a log of a child run that its event names; run selects the descendant (revision 1.4).",
+  "request": {
+    "method": "GET",
+    "target": "/v1/workers/ci-runner/leases/lease_Qm3nB8xY1cZ5vD0aL6tR2e/artifacts/log_5f0c2a9e41b7d3c8?offset=0&limit=0&run=port.lexer",
+    "headers": {
+      "authorization": "Bearer example-worker-token-not-a-real-secret"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "cache-control": "no-store"
+    },
+    "body": {
+      "artifact": {
+        "ref": "log_5f0c2a9e41b7d3c8",
+        "kind": "log",
+        "bytes": 204800
+      },
+      "offset": 0,
+      "next": 0,
+      "eof": false,
+      "encoding": "utf8",
+      "content": ""
+    }
+  }
+}

@@ -1,0 +1,1 @@
+a reply has a result or an error, not both

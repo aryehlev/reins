@@ -483,6 +483,186 @@ impl NamedItem {
     }
 }
 
+/// A controller that a host or a worker provides (revision 1.4). It accepts every [`NamedItem`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedController {
+    /// The name it is addressed by.
+    pub name: Name,
+    /// What it is, for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The capabilities this controller handles (section 3.2). Absent: the set of the
+    /// connection or announcement. Allowed only with the host or worker capability `provide`;
+    /// the schema checks that, this type does not. See
+    /// [`CapabilitySet::for_controller`](crate::capability::CapabilitySet::for_controller).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+}
+
+impl ProvidedController {
+    /// A controller without a description or capabilities of its own.
+    pub fn new(name: Name) -> Self {
+        Self {
+            name,
+            description: None,
+            capabilities: None,
+        }
+    }
+}
+
+impl From<NamedItem> for ProvidedController {
+    fn from(item: NamedItem) -> Self {
+        Self {
+            name: item.name,
+            description: item.description,
+            capabilities: None,
+        }
+    }
+}
+
+/// A model that a host or a worker provides (revision 1.4). It accepts every [`NamedItem`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidedModel {
+    /// The name it is addressed by.
+    pub name: Name,
+    /// What it is, for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The chat features the model supports (section 7.7). Absent means none. Allowed only with
+    /// the host or worker capability `provide`; the schema checks that, this type does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<ChatFeatures>,
+}
+
+impl ProvidedModel {
+    /// A model without a description or features.
+    pub fn new(name: Name) -> Self {
+        Self {
+            name,
+            description: None,
+            features: None,
+        }
+    }
+
+    /// The features it declares, as a set. Absent means none.
+    pub fn feature_set(&self) -> ChatFeatureSet {
+        self.features.iter().flatten().copied().collect()
+    }
+}
+
+impl From<NamedItem> for ProvidedModel {
+    fn from(item: NamedItem) -> Self {
+        Self {
+            name: item.name,
+            description: item.description,
+            features: None,
+        }
+    }
+}
+
+string_enum! {
+    /// A feature of the canonical chat shapes that a model provider declares it supports
+    /// (section 7.7). Revision 1.4.
+    ChatFeature, kind = "chat feature" {
+        /// The member `structured` of a chat request.
+        Structured = "structured",
+        /// `image` blocks, in a message or in the content of a `tool_result` block.
+        Image = "image",
+        /// `document` blocks.
+        Document = "document",
+    }
+}
+
+/// A set of chat features as the wire writes it: unique items, in the sender's order.
+pub type ChatFeatures = Vec<ChatFeature>;
+
+impl ChatFeature {
+    const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// A set of chat features, for computing the features of a role: those every binding of the
+/// role declares ([`ChatFeatureSet::common`]). Revision 1.4.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ChatFeatureSet(u8);
+
+impl ChatFeatureSet {
+    /// No feature: what a provider that declares none supports.
+    pub const fn empty() -> Self {
+        ChatFeatureSet(0)
+    }
+
+    /// Every feature of revision 1.4.
+    pub fn all() -> Self {
+        ChatFeature::ALL.iter().copied().collect()
+    }
+
+    /// The features in every one of `sets`: the features of a role whose bindings (the provider
+    /// and each fallback) declare `sets`. No set gives no feature.
+    pub fn common<I: IntoIterator<Item = ChatFeatureSet>>(sets: I) -> Self {
+        let mut sets = sets.into_iter();
+        match sets.next() {
+            Some(first) => sets.fold(first, ChatFeatureSet::intersection),
+            None => ChatFeatureSet::empty(),
+        }
+    }
+
+    /// The set with one more feature.
+    #[must_use]
+    pub const fn with(self, feature: ChatFeature) -> Self {
+        ChatFeatureSet(self.0 | feature.bit())
+    }
+
+    /// Whether the set holds the feature.
+    pub const fn contains(self, feature: ChatFeature) -> bool {
+        self.0 & feature.bit() != 0
+    }
+
+    /// The features in both sets.
+    #[must_use]
+    pub const fn intersection(self, other: ChatFeatureSet) -> Self {
+        ChatFeatureSet(self.0 & other.0)
+    }
+
+    /// Whether the set holds no feature.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The features of the set, in the order of the specification.
+    pub fn iter(self) -> impl Iterator<Item = ChatFeature> {
+        ChatFeature::ALL
+            .iter()
+            .copied()
+            .filter(move |feature| self.contains(*feature))
+    }
+
+    /// The set as the wire writes it, in the order of the specification.
+    pub fn to_features(self) -> ChatFeatures {
+        self.iter().collect()
+    }
+}
+
+impl FromIterator<ChatFeature> for ChatFeatureSet {
+    fn from_iter<I: IntoIterator<Item = ChatFeature>>(features: I) -> Self {
+        features
+            .into_iter()
+            .fold(ChatFeatureSet::empty(), ChatFeatureSet::with)
+    }
+}
+
+impl fmt::Debug for ChatFeatureSet {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_set()
+            .entries(self.iter().map(ChatFeature::as_str))
+            .finish()
+    }
+}
+
 /// Resources consumed by a run so far.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -697,6 +877,59 @@ pub struct ArtifactRef {
     /// Digest of the content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<Digest>,
+}
+
+string_enum! {
+    /// What an artifact that a host or a worker creates holds (section 7.10): every
+    /// [`ArtifactKind`] but `diff`, which only the runtime creates from a workspace. Revision 1.4.
+    PutKind, kind = "artifact kind of a put" {
+        /// One JSON text.
+        Json = "json",
+        /// UTF-8 text.
+        Text = "text",
+        /// Output of a command or tool, UTF-8.
+        Log = "log",
+        /// Bytes; the content is base64-encoded.
+        Binary = "binary",
+    }
+}
+
+impl PutKind {
+    /// The kind of the stored artifact.
+    pub const fn artifact_kind(self) -> ArtifactKind {
+        match self {
+            PutKind::Json => ArtifactKind::Json,
+            PutKind::Text => ArtifactKind::Text,
+            PutKind::Log => ArtifactKind::Log,
+            PutKind::Binary => ArtifactKind::Binary,
+        }
+    }
+}
+
+/// An artifact a host or a worker creates during a call (section 7.10): never `diff`. The body
+/// of the remote-worker step `artifact_put`, and with `invoke` the params of `put_artifact`.
+/// Revision 1.4.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactPut {
+    /// What the artifact holds.
+    pub kind: PutKind,
+    /// The content, encoded as `encoding` says.
+    pub content: String,
+    /// How `content` is written. Absent means `utf8`; `binary` requires `base64` (the schema
+    /// checks that, this type does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<crate::host::ArtifactEncoding>,
+    /// Media type of the content, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+impl ArtifactPut {
+    /// How `content` is written: `utf8` when `encoding` is absent.
+    pub fn encoding(&self) -> crate::host::ArtifactEncoding {
+        self.encoding.unwrap_or(crate::host::ArtifactEncoding::Utf8)
+    }
 }
 
 string_enum! {

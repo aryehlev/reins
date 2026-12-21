@@ -1,0 +1,1 @@
+an artifact descriptor carries its size

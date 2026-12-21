@@ -14,18 +14,25 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use reins_protocol::capability::CapabilitySet;
-use reins_protocol::common::BudgetRemaining;
+use reins_protocol::common::{BudgetRemaining, ToolSpec};
 use reins_protocol::controller::{
-    Action, ControllerEvent, DecideReply, DecideRequest, EmitItem, Signal,
+    Action, ControllerEvent, DecideReply, DecideRequest, EmitItem, RoleFeatures,
+    RunInfo as WireRunInfo, Signal,
 };
 use reins_protocol::ident::{MessageId, Name, RunId};
 use reins_protocol::ErrorObject;
 use serde_json::{Map, Value};
 
+use crate::artifacts::Artifacts;
 use crate::call::CancelToken;
+use crate::extensions::RunInfo;
 
 /// One decide request.
+///
+/// `#[non_exhaustive]`: build one with [`DecideCall::new`] (or [`DecideCall::from_request`]) and
+/// set the optional members.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DecideCall {
     /// The request ID, `<run>/<revision>`. It is also the effect ID of the action the decision
     /// proposes.
@@ -48,9 +55,49 @@ pub struct DecideCall {
     pub signals: Option<Vec<Signal>>,
     /// What is left of the run's limits (capability `budget`).
     pub budget: Option<BudgetRemaining>,
+    /// The run as the engine serving it resolved it: its tools, the chat features of its model
+    /// roles, `verify`, `grants` and the controller's options (capability `run_info`, revision
+    /// 1.4). Computed when the run becomes active and shared by every request of the run; not
+    /// part of the record, so a request sent again after a recovery may carry another value.
+    pub run_info: Option<Arc<WireRunInfo>>,
+    /// Read access to the artifacts of the run and its descendants while this request is in
+    /// flight (section 7.10): the engine sets a read-only handle on every call it makes, and the
+    /// runtime serves wire controllers with [`Artifacts::referenced`] derived from it. Not a
+    /// member of the wire request.
+    pub artifacts: Option<Artifacts>,
 }
 
 impl DecideCall {
+    /// A call with the required members; `controller`, `signals`, `budget`, `run_info` and
+    /// `artifacts` are `None`.
+    pub fn new(
+        id: MessageId,
+        run: RunId,
+        revision: u64,
+        input: Value,
+        state: Map<String, Value>,
+        event: ControllerEvent,
+    ) -> Self {
+        Self {
+            id,
+            run,
+            revision,
+            controller: None,
+            input,
+            state,
+            event,
+            signals: None,
+            budget: None,
+            run_info: None,
+            artifacts: None,
+        }
+    }
+
+    /// The tools of the run, as `run_info` lists them; `None` without `run_info`.
+    pub fn tools(&self) -> Option<&[ToolSpec]> {
+        self.run_info.as_deref().map(|info| info.tools.as_slice())
+    }
+
     /// The wire request this call corresponds to (with `"op":"decide"`, as the runtime always
     /// sends it).
     pub fn to_request(&self) -> DecideRequest {
@@ -64,6 +111,7 @@ impl DecideCall {
         request.controller = self.controller.clone();
         request.signals = self.signals.clone();
         request.budget = self.budget;
+        request.run_info = self.run_info.as_deref().cloned();
         request
     }
 
@@ -88,9 +136,65 @@ impl DecideCall {
             event: request.event,
             signals: request.signals,
             budget: request.budget,
+            run_info: request.run_info.map(Arc::new),
+            artifacts: None,
         }
     }
 }
+
+/// What a run-aware controller factory ([`RunControllerFactory`]) is given: the options and,
+/// unlike a [`ControllerFactory`], the run and what the engine resolved for it. The engine calls
+/// the factory after it has resolved the run's tools, model providers, policy and context
+/// builder, when the run starts and whenever it becomes active again (a recovery), and for the
+/// capability check of a `spawn` that names it.
+///
+/// `#[non_exhaustive]`: later revisions may add members without breaking factories.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct ControllerSetup<'a> {
+    /// `config.controller.options`.
+    pub options: Option<&'a Map<String, Value>>,
+    /// The run: its ID, task, configuration, controller name, whether it is being recovered and
+    /// its parent.
+    pub run: RunInfo<'a>,
+    /// The run's tools as the engine resolved them, in the order of `config.tools`: what
+    /// `run_info.tools` lists.
+    pub tools: &'a [ToolSpec],
+    /// The chat features of each model role of `config.models`: what `run_info.models` lists.
+    pub models: &'a [RoleFeatures],
+}
+
+impl<'a> ControllerSetup<'a> {
+    /// A setup, for tests of factories and for engines other than this crate's.
+    pub fn new(
+        options: Option<&'a Map<String, Value>>,
+        run: RunInfo<'a>,
+        tools: &'a [ToolSpec],
+        models: &'a [RoleFeatures],
+    ) -> Self {
+        Self {
+            options,
+            run,
+            tools,
+            models,
+        }
+    }
+
+    /// The evidence names `config.verify.require` lists: what the gate demands.
+    pub fn verify_require(&self) -> &'a [Name] {
+        self.run
+            .config
+            .verify
+            .as_ref()
+            .map_or(&[][..], |verify| verify.require.as_slice())
+    }
+}
+
+/// A run-aware controller factory: builds the built-in controller of one run from a
+/// [`ControllerSetup`]. Register one with
+/// [`EngineBuilder::run_controller_factory`](crate::engine::EngineBuilder::run_controller_factory).
+pub type RunControllerFactory =
+    dyn Fn(ControllerSetup<'_>) -> Result<Arc<dyn Controller>, ErrorObject> + Send + Sync;
 
 /// One decision: the next state, the action, and custom events to publish.
 #[derive(Clone, Debug, PartialEq)]
@@ -303,6 +407,8 @@ mod tests {
             event: ControllerEvent::Start,
             signals: None,
             budget: None,
+            run_info: None,
+            artifacts: None,
         }
     }
 

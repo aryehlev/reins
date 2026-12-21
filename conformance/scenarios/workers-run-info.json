@@ -1,0 +1,20 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "workers-run-info",
+  "category": "workers",
+  "title": "A worker controller of each worker SDK sees the run information of its run",
+  "description": "The extensions test worker of each worker SDK (conformance/README.md, \"The extensions test worker\") serves the controller ext.run-info, which finishes at its first decide request with {run_info, served_by}: the request's run_info, or null when it has none. Its worker offers run_info in its hello result (revision 1.4). For a worker of each SDK the run's output shows the run information the runtime sent: the specifications of the run's tools (two of the same worker) in the order of config.tools, no model roles, no verify, the grants and config.controller.options. Played over pipes and over HTTP; in both the worker is a process the runtime starts.",
+  "spec": ["3.3", "6.1", "7.2", "9"],
+  "capabilities": ["run_info", "finish"],
+  "worker_packages": ["python", "typescript", "go"],
+  "transport": "runtime",
+  "steps": [
+    {"op": "start", "run": "info-python", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "ext", "name": "ext.run-info", "options": {"max_attempts": 2}}, "tools": ["ext.capture", "ext.parity"], "grants": ["fs.read"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{python}", "{repo}/bindings/python/tests/workers/extensions_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}}}},
+    {"op": "await", "run": "info-python", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"served_by": "python", "run_info": {"tools": [{"name": "ext.capture", "effects": [], "idempotent": true}, {"name": "ext.parity", "effects": [], "idempotent": true}], "models": {"$exact": []}, "verify": {"$absent": true}, "grants": {"$exact": ["fs.read"]}, "options": {"$exact": {"max_attempts": 2}}}}}},
+    {"op": "start", "run": "info-typescript", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "ext", "name": "ext.run-info", "options": {"max_attempts": 2}}, "tools": ["ext.capture", "ext.parity"], "grants": ["fs.read"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{node}", "{repo}/bindings/typescript/test/workers/extensions-worker.ts"]}}}},
+    {"op": "await", "run": "info-typescript", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"served_by": "typescript", "run_info": {"tools": [{"name": "ext.capture", "effects": [], "idempotent": true}, {"name": "ext.parity", "effects": [], "idempotent": true}], "models": {"$exact": []}, "verify": {"$absent": true}, "grants": {"$exact": ["fs.read"]}, "options": {"$exact": {"max_attempts": 2}}}}}},
+    {"op": "start", "run": "info-go", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "worker", "worker": "ext", "name": "ext.run-info", "options": {"max_attempts": 2}}, "tools": ["ext.capture", "ext.parity"], "grants": ["fs.read"], "policy": {"default": "allow"}, "workers": {"ext": {"command": ["{gobin}/extensions"]}}}},
+    {"op": "await", "run": "info-go", "status": "completed", "timeout_ms": 60000, "expect": {"output": {"served_by": "go", "run_info": {"tools": [{"name": "ext.capture", "effects": [], "idempotent": true}, {"name": "ext.parity", "effects": [], "idempotent": true}], "models": {"$exact": []}, "verify": {"$absent": true}, "grants": {"$exact": ["fs.read"]}, "options": {"$exact": {"max_attempts": 2}}}}}}
+  ]
+}

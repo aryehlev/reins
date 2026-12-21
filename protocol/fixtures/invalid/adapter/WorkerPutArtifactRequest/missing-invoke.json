@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "id": "w3",
+  "op": "put_artifact",
+  "params": {
+    "kind": "text",
+    "content": "parity: 410 of 412 cases passed"
+  }
+}

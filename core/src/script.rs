@@ -111,12 +111,29 @@
 //! [`DEFAULT_MCP_ROUNDS`] rounds; [`ScriptContext::mcp_call_with_rounds`] sets another number,
 //! clamped into `1..=`[`MAX_MCP_ROUNDS`].
 //!
+//! # Structured model calls
+//!
+//! [`ScriptContext::structured`] asks a model role for one JSON value that satisfies a schema
+//! (section 7.7, revision 1.4): the request is `{"messages": [{"role": "user", "content": <the RFC
+//! 8785 JSON of the fields>}], "structured": {"name", "schema"}}`, journaled as an ordinary `model`
+//! entry (section 6.8.3), and the result is the output's `structured`. Every binding builds the
+//! same request, so the journals of one binding replay in another.
+//!
+//! # Run information
+//!
+//! With the capability `run_info` (revision 1.4) every decide request carries the run's tools,
+//! the chat features of each model role, `verify`, `grants` and the controller's `options`
+//! (section 6.1). [`ScriptContext::run_info`] returns it; [`ScriptContext::tools`],
+//! [`ScriptContext::verify_require`] and [`ScriptContext::features`] read parts of it. Like the
+//! task input it is not journaled (section 6.8.1): a replay reads the run information of the
+//! request being decided.
+//!
 //! # What a script can use
 //!
-//! The script controller negotiates `emit`, `input`, `checkpoint`, `workspaces` and `children`
-//! besides the base capabilities. It does not negotiate `signal` (a signal's arrival is not part of
-//! the journal), `verify` (a `finish` that the verification gate rejects fails the run with
-//! `verification_failed`) or `deadline` (a script decides at once).
+//! The script controller negotiates `emit`, `input`, `checkpoint`, `workspaces`, `children` and
+//! `run_info` besides the base capabilities. It does not negotiate `signal` (a signal's arrival is
+//! not part of the journal), `verify` (a `finish` that the verification gate rejects fails the run
+//! with `verification_failed`) or `deadline` (a script decides at once).
 
 use std::future::Future;
 use std::pin::pin;
@@ -125,7 +142,8 @@ use std::task::{Context, Poll, Waker};
 
 use async_trait::async_trait;
 use reins_protocol::capability::{Capability, CapabilitySet};
-use reins_protocol::common::{BoundEvidence, JsonSchema};
+use reins_protocol::common::{BoundEvidence, ChatFeatureSet, JsonSchema, ToolSpec};
+use reins_protocol::controller::RunInfo as WireRunInfo;
 use reins_protocol::controller::{
     Action, ChildResult, ChildSpec, ControllerEvent, Joined, Spawned, SpawnedChild, ToolOutput,
 };
@@ -383,6 +401,7 @@ impl Replay {
 pub struct ScriptContext {
     input: Arc<Value>,
     run: Arc<str>,
+    run_info: Option<Arc<WireRunInfo>>,
     replay: Arc<Mutex<Replay>>,
 }
 
@@ -462,6 +481,29 @@ impl ScriptContext {
         &self.run
     }
 
+    /// The run information of the request being decided (capability `run_info`, section 6.1);
+    /// `None` when the request carries none. Not journaled, like the task input.
+    pub fn run_info(&self) -> Option<&WireRunInfo> {
+        self.run_info.as_deref()
+    }
+
+    /// The run's tools, from the run information; empty without it.
+    pub fn tools(&self) -> &[ToolSpec] {
+        self.run_info().map_or(&[], |info| info.tools.as_slice())
+    }
+
+    /// The checks the verification gate requires (`verify.require`), from the run information;
+    /// empty without it or without `verify`.
+    pub fn verify_require(&self) -> &[Name] {
+        self.run_info().map_or(&[], WireRunInfo::verify_require)
+    }
+
+    /// The chat features of the model role `role`, from the run information; `None` without it
+    /// or for a role the run does not configure.
+    pub fn features(&self, role: &str) -> Option<ChatFeatureSet> {
+        self.run_info()?.features(role)
+    }
+
     /// Stop the replay with `error` (the decide call fails with it) and never resume.
     async fn refuse<T>(&self, error: ErrorObject) -> T {
         self.lock().break_with(error);
@@ -526,6 +568,43 @@ impl ScriptContext {
             (Err(error), _) | (_, Err(error)) => return self.refuse(error).await,
         };
         Ok(self.perform(Request::new(action)).await?.value)
+    }
+
+    /// Ask the model role `role` for one JSON value that satisfies `schema` (section 7.7,
+    /// revision 1.4); the output's `structured`.
+    ///
+    /// The request is `{"messages": [{"role": "user", "content": <the RFC 8785 JSON of
+    /// fields>}], "structured": {"name": name, "schema": schema}}`, journaled as an ordinary
+    /// `model` entry. A name that is not valid, or a schema that is neither an object nor a
+    /// boolean, is `bad_arguments`. An output without `structured` is `model_failed` with
+    /// `data.reason` `no_structured_output`, as the runtime answers a provider that wrote none.
+    pub async fn structured(
+        &self,
+        role: &str,
+        name: &str,
+        fields: Value,
+        schema: Value,
+    ) -> Result<Value, ErrorObject> {
+        if let Err(error) = parse_name(name) {
+            return self.refuse(error).await;
+        }
+        if !matches!(schema, Value::Object(_) | Value::Bool(_)) {
+            return self
+                .refuse(bad_arguments(format!(
+                    "the schema of the structured call {name} must be a JSON object or a boolean"
+                )))
+                .await;
+        }
+        let args = structured_request(&fields, name, schema);
+        let output = self.model(role, args).await?;
+        match output.get("structured") {
+            Some(value) if !value.is_null() => Ok(value.clone()),
+            _ => Err(ErrorObject::new(
+                ErrorCode::ModelFailed,
+                format!("the model role {role} answered the structured call {name} without a structured value"),
+            )
+            .with_data("reason", "no_structured_output")),
+        }
     }
 
     /// Execute the tool `name` on the run's default workspace; its value and evidence.
@@ -864,6 +943,15 @@ fn input_requests(data: &Map<String, Value>) -> Option<(String, Vec<(String, Inp
     Some((continuation, read))
 }
 
+/// The `args` of a structured model call (section 7.7): one user message whose content is the RFC
+/// 8785 JSON of `fields`, and `structured` with `name` and `schema`.
+pub fn structured_request(fields: &Value, name: &str, schema: Value) -> Value {
+    json!({
+        "messages": [{"role": "user", "content": canonical_json(fields)}],
+        "structured": {"name": name, "schema": schema},
+    })
+}
+
 type ScriptFn = dyn Fn(ScriptContext) -> std::pin::Pin<Box<dyn Future<Output = ScriptResult> + Send>>
     + Send
     + Sync;
@@ -951,6 +1039,17 @@ impl ScriptController {
 
     /// The decision for one call, synchronously.
     pub fn decide_now(&self, call: &DecideCall) -> Result<Decision, ErrorObject> {
+        self.decide_with_run_info(call, None)
+    }
+
+    /// The decision for one call whose request carries the run information `run_info`
+    /// (capability `run_info`, section 6.1), synchronously: what [`ScriptContext::run_info`]
+    /// returns. The journal records nothing of it.
+    pub fn decide_with_run_info(
+        &self,
+        call: &DecideCall,
+        run_info: Option<Arc<WireRunInfo>>,
+    ) -> Result<Decision, ErrorObject> {
         let (mut journal, pending) = read_state(&call.state)?;
         // The outcome of the previous action completes the pending journal entry (section 6.8.5).
         match (&call.event, pending) {
@@ -1012,6 +1111,7 @@ impl ScriptController {
         let ctx = ScriptContext {
             input: Arc::new(call.input.clone()),
             run: Arc::from(call.run.as_str()),
+            run_info,
             replay: replay.clone(),
         };
         let polled = {
@@ -1118,6 +1218,7 @@ impl Controller for ScriptController {
             .with(Capability::Checkpoint)
             .with(Capability::Workspaces)
             .with(Capability::Children)
+            .with(Capability::RunInfo)
     }
 }
 

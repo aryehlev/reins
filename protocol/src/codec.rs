@@ -350,12 +350,16 @@ pub enum Receiver {
     /// The runtime, reading what a host sent: host operations, and the replies of a host that
     /// serves a controller or adapters itself.
     RuntimeFromHost,
-    /// The runtime, reading what a worker sent: replies and stream items. A worker sends no
-    /// requests in version 1.
+    /// The runtime, reading what a worker sent: replies, stream items, and (revision 1.4) the
+    /// requests `artifact` and `put_artifact` of the worker capability `artifacts`.
     RuntimeFromWorker,
     /// A worker, reading what the runtime sent: `hello`, `decide`, `invoke`, and the
     /// notification `cancel`.
     Worker,
+    /// A worker that negotiated the worker capability `artifacts` (revision 1.4), reading what
+    /// the runtime sent: what [`Worker`](Receiver::Worker) reads, and the replies to its own
+    /// requests `artifact` and `put_artifact` (section 2.2).
+    WorkerWithArtifacts,
     /// A host, reading what the runtime sent: replies to its requests, the notifications
     /// `event`, `end` and `cancel`, and `decide` and `invoke` when it serves a controller or
     /// adapters.
@@ -375,8 +379,8 @@ impl Receiver {
     pub fn request_ops(self) -> &'static [&'static str] {
         match self {
             Receiver::RuntimeFromHost => HostRequest::OPS,
-            Receiver::RuntimeFromWorker => &[],
-            Receiver::Worker => &["hello", "decide", "invoke"],
+            Receiver::RuntimeFromWorker => &["artifact", "put_artifact"],
+            Receiver::Worker | Receiver::WorkerWithArtifacts => &["hello", "decide", "invoke"],
             Receiver::Host => &["decide", "invoke"],
         }
     }
@@ -385,7 +389,7 @@ impl Receiver {
     pub fn notification_ops(self) -> &'static [&'static str] {
         match self {
             Receiver::RuntimeFromHost | Receiver::RuntimeFromWorker => &[],
-            Receiver::Worker => &["cancel"],
+            Receiver::Worker | Receiver::WorkerWithArtifacts => &["cancel"],
             Receiver::Host => &["event", "end", "cancel"],
         }
     }
@@ -521,9 +525,21 @@ impl Frame {
         match (self.class, self.op) {
             (MessageClass::Request, Some(op)) => match (self.receiver, op) {
                 (Receiver::RuntimeFromHost, op) => Definition::host_request(op),
-                (Receiver::Worker, "hello") => Some(Definition::WORKER_HELLO_REQUEST),
-                (Receiver::Worker | Receiver::Host, "decide") => Some(Definition::DECIDE_REQUEST),
-                (Receiver::Worker | Receiver::Host, "invoke") => Some(Definition::INVOKE_REQUEST),
+                (Receiver::RuntimeFromWorker, "artifact") => {
+                    Some(Definition::WORKER_ARTIFACT_REQUEST)
+                }
+                (Receiver::RuntimeFromWorker, "put_artifact") => {
+                    Some(Definition::WORKER_PUT_ARTIFACT_REQUEST)
+                }
+                (Receiver::Worker | Receiver::WorkerWithArtifacts, "hello") => {
+                    Some(Definition::WORKER_HELLO_REQUEST)
+                }
+                (Receiver::Worker | Receiver::WorkerWithArtifacts | Receiver::Host, "decide") => {
+                    Some(Definition::DECIDE_REQUEST)
+                }
+                (Receiver::Worker | Receiver::WorkerWithArtifacts | Receiver::Host, "invoke") => {
+                    Some(Definition::INVOKE_REQUEST)
+                }
                 _ => None,
             },
             (MessageClass::Notification, Some("cancel")) => Some(Definition::CANCEL_NOTIFICATION),
@@ -595,13 +611,15 @@ fn known_op(op: &str, known: &[&'static str]) -> Option<&'static str> {
 ///   an integer, is `invalid_message` with `data.path` set to `/v`.
 /// * The `op` of a request must be one the receiver knows, otherwise `unsupported_op`. An `op`
 ///   that is not a string is `invalid_message` with `data.path` set to `/op`.
-/// * A worker sends no requests, so for a worker an object without `op` and without `event` is
-///   `invalid_message`.
+/// * A worker sends no requests, so for [`Receiver::Worker`] an object without `op` and without
+///   `event` is `invalid_message`. A worker that negotiated the worker capability `artifacts`
+///   sends `artifact` and `put_artifact` (revision 1.4): for [`Receiver::WorkerWithArtifacts`]
+///   such an object is a reply.
 pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame, Rejection> {
     let op_member = message.get("op");
     let op_text = op_member.and_then(Value::as_str);
     let notification_op = match receiver {
-        Receiver::Worker | Receiver::Host => {
+        Receiver::Worker | Receiver::WorkerWithArtifacts | Receiver::Host => {
             op_text.and_then(|op| known_op(op, &["event", "end", "cancel"]))
         }
         Receiver::RuntimeFromHost | Receiver::RuntimeFromWorker => None,
@@ -653,8 +671,8 @@ pub fn classify(message: Map<String, Value>, receiver: Receiver) -> Result<Frame
             }
         }
     };
-    // A worker sends no requests, so nothing it receives is a reply: section 2.2 has it answer
-    // such an object with `invalid_message`, as it would answer a request.
+    // A worker without `artifacts` sends no requests, so nothing it receives is a reply: section
+    // 2.2 has it answer such an object with `invalid_message`, as it would answer a request.
     let stray_reply = class == MessageClass::Reply && receiver == Receiver::Worker;
     let answered_as = if stray_reply {
         MessageClass::Request
@@ -1483,6 +1501,56 @@ mod tests {
             Receiver::Host,
         );
         assert_eq!(notification.unwrap_err().disposition, Disposition::Discard);
+    }
+
+    #[test]
+    fn workers_with_artifacts_send_requests_and_read_replies() {
+        // The runtime reads the two worker requests of revision 1.4 (section 7.10).
+        let read = classify(
+            object(json!({"v": 1, "id": "w1", "op": "artifact", "params": {
+                "invoke": "call_3", "ref": "log_0a1b2c3d4e5f6071"
+            }})),
+            Receiver::RuntimeFromWorker,
+        )
+        .unwrap();
+        assert_eq!(read.class(), MessageClass::Request);
+        assert_eq!(read.definition(), Some(Definition::WORKER_ARTIFACT_REQUEST));
+        read.validate(Definition::WORKER_ARTIFACT_REQUEST).unwrap();
+        let put = classify(
+            object(json!({"v": 1, "id": "w2", "op": "put_artifact", "params": {
+                "invoke": "call_3", "kind": "text", "content": "ok"
+            }})),
+            Receiver::RuntimeFromWorker,
+        )
+        .unwrap();
+        assert_eq!(
+            put.definition(),
+            Some(Definition::WORKER_PUT_ARTIFACT_REQUEST)
+        );
+        // Any other request of a worker is still unknown.
+        let other = classify(
+            object(json!({"v": 1, "id": "w3", "op": "resume", "params": {"run": "r"}})),
+            Receiver::RuntimeFromWorker,
+        )
+        .unwrap_err();
+        assert_eq!(other.error.code, ErrorCode::UnsupportedOp);
+        assert_eq!(other.disposition, Disposition::Reply("w3".parse().unwrap()));
+
+        // The reply of the runtime: a reply for a worker with `artifacts`, a stray message
+        // answered with `invalid_message` for a worker without.
+        let reply = json!({"v": 1, "id": "w2", "result": {"ref": "text_00ff00ff00ff00ff", "kind": "text", "bytes": 2}});
+        let frame = classify(object(reply.clone()), Receiver::WorkerWithArtifacts).unwrap();
+        assert_eq!(frame.class(), MessageClass::Reply);
+        assert_eq!(frame.op(), None);
+        let stray = classify(object(reply), Receiver::Worker).unwrap_err();
+        assert_eq!(stray.error.code, ErrorCode::InvalidMessage);
+        assert_eq!(stray.disposition, Disposition::Reply("w2".parse().unwrap()));
+        // Both read the same requests and notifications.
+        for receiver in [Receiver::Worker, Receiver::WorkerWithArtifacts] {
+            assert_eq!(receiver.request_ops(), ["hello", "decide", "invoke"]);
+            assert_eq!(receiver.notification_ops(), ["cancel"]);
+            assert!(!receiver.is_runtime());
+        }
     }
 
     #[test]

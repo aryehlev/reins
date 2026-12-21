@@ -336,3 +336,191 @@ async fn a_start_in_progress_at_shutdown_leaves_its_run_to_be_resumed() {
     let waiting = second.run(runs[0].clone()).result().await.unwrap();
     assert_eq!(waiting.status, RunStatus::AwaitingApproval, "{waiting:?}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Per-run options (revision 1.4)
+
+/// What a run-aware factory was given, per run.
+type Setups = Arc<std::sync::Mutex<Vec<(String, Option<Value>, Vec<String>)>>>;
+
+/// An agent whose controller is built per run by a factory that records its setup; the
+/// controller finishes at once with its options.
+fn per_run_agent(store: MemoryStore, setups: Setups, options: Option<Value>) -> Agent {
+    let factory: Arc<reins_core::controller::RunControllerFactory> =
+        Arc::new(move |setup: reins_core::controller::ControllerSetup<'_>| {
+            let options = setup.options.cloned().map(Value::Object);
+            setups.lock().unwrap().push((
+                setup.run.run.to_string(),
+                options.clone(),
+                setup
+                    .verify_require()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+            ));
+            let finish = json!({"type": "finish", "output": {"options": options}});
+            let controller = reins_core::controller::FnController::new(move |_call| {
+                Ok(reins_core::controller::Decision::new(
+                    serde_json::Map::new(),
+                    serde_json::from_value(finish.clone()).unwrap(),
+                ))
+            });
+            Ok(Arc::new(controller) as Arc<dyn reins_core::controller::Controller>)
+        });
+    Agent::new(AgentConfig {
+        controller_factory: Some(factory),
+        controller_options: options.map(|options| options.as_object().unwrap().clone()),
+        verify: vec!["lint".to_owned()],
+        store: Some(Arc::new(store) as Arc<dyn Store>),
+        clock: Some(Arc::new(ManualClock::at_example_time())),
+        ids: Some(Arc::new(SeqIds::new())),
+        ..AgentConfig::default()
+    })
+    .unwrap()
+}
+
+fn plain_task() -> Task {
+    Task {
+        goal: "say what you were given".to_owned(),
+        input: json!({}),
+        workspace: None,
+    }
+}
+
+async fn stored_config(store: &MemoryStore, run: &reins_protocol::ident::RunId) -> Value {
+    store.load(run).await.unwrap().unwrap().record["config"].clone()
+}
+
+#[tokio::test]
+async fn start_with_passes_per_run_options_to_the_factory() {
+    use reins_core::agent::StartOptions;
+    let store = MemoryStore::new();
+    let setups = Setups::default();
+    let agent = per_run_agent(
+        store.clone(),
+        setups.clone(),
+        Some(json!({"style": "agent"})),
+    );
+    assert_eq!(
+        serde_json::to_value(agent.run_config()).unwrap()["controller"],
+        json!({"kind": "builtin", "name": "agent", "options": {"style": "agent"}})
+    );
+
+    let first = agent
+        .start_with(
+            plain_task(),
+            StartOptions::new()
+                .with_run(run_id("first"))
+                .with_controller_options(json!({"style": "terse"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let second = agent
+        .start_with(
+            plain_task(),
+            StartOptions::new()
+                .with_run(run_id("second"))
+                .with_controller_options(json!({"style": "chatty"}).as_object().unwrap().clone()),
+        )
+        .await
+        .unwrap();
+    let third = agent.start(plain_task()).await.unwrap();
+    for (run, style) in [(&first, "terse"), (&second, "chatty"), (&third, "agent")] {
+        assert_eq!(
+            stored_config(&store, run.id()).await["controller"]["options"],
+            json!({"style": style})
+        );
+    }
+    let seen: Vec<(String, Option<Value>)> = setups
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(run, options, _)| (run.clone(), options.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("first".to_owned(), Some(json!({"style": "terse"}))),
+            ("second".to_owned(), Some(json!({"style": "chatty"}))),
+            (third.id().to_string(), Some(json!({"style": "agent"}))),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn start_with_require_extends_the_gate() {
+    use reins_core::agent::StartOptions;
+    let store = MemoryStore::new();
+    let setups = Setups::default();
+    let agent = per_run_agent(store.clone(), setups.clone(), None);
+    let run = agent
+        .start_with(
+            plain_task(),
+            StartOptions::new().with_run(run_id("gated")).with_require([
+                "python.test",
+                "lint",
+                "python.test",
+            ]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_config(&store, run.id()).await["verify"],
+        json!({"require": ["lint", "python.test"]})
+    );
+    assert_eq!(setups.lock().unwrap()[0].2, ["lint", "python.test"]);
+    // The agent's own configuration is unchanged.
+    assert_eq!(
+        serde_json::to_value(agent.run_config()).unwrap()["verify"],
+        json!({"require": ["lint"]})
+    );
+    // A name that is not an evidence name is refused before anything starts.
+    let error = agent
+        .start_with(
+            plain_task(),
+            StartOptions::new()
+                .with_run(run_id("bad"))
+                .with_require(["not a name"]),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "validation_failed");
+    assert_eq!(
+        error.object().data_member("path").unwrap(),
+        "/verify/require"
+    );
+    assert!(store.load(&run_id("bad")).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn start_config_refuses_another_controller() {
+    let store = MemoryStore::new();
+    let setups = Setups::default();
+    let agent = per_run_agent(store.clone(), setups.clone(), None);
+    let mut other = agent.run_config().clone();
+    other.controller =
+        serde_json::from_value(json!({"kind": "builtin", "name": "repair"})).unwrap();
+    let error = agent
+        .start_config(plain_task(), other, Some(run_id("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&error), "validation_failed");
+    assert_eq!(
+        error.object().data_member("path").unwrap(),
+        "/config/controller"
+    );
+    assert!(store.load(&run_id("other")).await.unwrap().is_none());
+    assert!(setups.lock().unwrap().is_empty());
+
+    // The agent's own controller with other settings is started as given.
+    let mut own = agent.run_config().clone();
+    own.verify = None;
+    own.controller.options = Some(json!({"style": "given"}).as_object().unwrap().clone());
+    let run = agent
+        .start_config(plain_task(), own, Some(run_id("own")))
+        .await
+        .unwrap();
+    let result = run.result().await.unwrap();
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(result.output.unwrap()["options"], json!({"style": "given"}));
+}

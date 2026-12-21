@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "id": "w2",
+  "result": {
+    "artifact": {
+      "ref": "log_5f0c2a9e41b7d3c8",
+      "kind": "log",
+      "bytes": 204800
+    },
+    "offset": 65536,
+    "next": 65536,
+    "eof": false,
+    "encoding": "utf8",
+    "content": ""
+  }
+}

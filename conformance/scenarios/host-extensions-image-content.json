@@ -1,0 +1,86 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-image-content",
+  "category": "host-extensions",
+  "title": "An image block with an artifact source reaches a model that declares image as base64",
+  "description": "The tool snapshot puts a PNG image as a binary artifact during its call and returns its reference (revision 1.4). The controller sends the model role eyes a user message with a text block and an image block whose source is that artifact. The model vision declares the chat feature image, so the runtime resolves the source before the call: the model receives the image as a base64 source with the artifact's media type and bytes, and never the artifact source. The host puts the artifact with put_artifact and declares the feature in the provide that follows its hello.",
+  "spec": ["7.7", "7.10", "8.16", "8.15"],
+  "capabilities": ["provide", "artifacts", "tool", "model", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "The host puts artifacts and declares features with host operations of the pipe (protocol sections 8.15 and 8.16); over HTTP its remote worker does both (workers-image-content)."
+  },
+  "host": {
+    "controllers": {
+      "look": {
+        "decisions": [
+          {"action": {"type": "tool", "name": "snapshot", "args": {}}},
+          {
+            "expect": {"event": {"type": "tool", "name": "snapshot", "value": {"image": {"$type": "string"}}}},
+            "action": {
+              "type": "model",
+              "name": "eyes",
+              "args": {
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": [
+                      {"type": "text", "text": "What is in the image?"},
+                      {"type": "image", "source": {"type": "artifact", "ref": {"$from": "/event/value/image"}}}
+                    ]
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "expect": {"event": {"type": "model", "name": "eyes", "value": {"text": "one pixel"}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value/text"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "snapshot": {
+        "description": "Take a picture of the page.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "puts": [
+          {
+            "kind": "binary",
+            "content": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP438AAAAQBAYD718vxAAAAAElFTkSuQmCC",
+            "encoding": "base64",
+            "media_type": "image/png"
+          }
+        ],
+        "replies": [{"value": {"image": {"$from": "/puts/0/ref"}}}]
+      }
+    },
+    "models": {
+      "vision": {
+        "features": ["image"],
+        "replies": [
+          {
+            "value": {
+              "text": "one pixel",
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    },
+    "capabilities": ["model", "tool", "finish", "fail", "provide", "artifacts"]
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "artifacts"}}},
+    {"op": "start", "run": "look", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "look"}, "tools": ["snapshot"], "models": {"eyes": {"provider": "vision"}}, "policy": {"default": "allow"}}},
+    {"op": "await", "run": "look", "status": "completed", "expect": {"output": "one pixel"}},
+    {"op": "await", "run": "look", "event": {"type": "tool.completed", "tool": "snapshot"}, "save": {"image": "/value/image"}},
+    {"op": "read_artifact", "run": "look", "ref": {"$var": "image"}, "expect": {"artifact": {"kind": "binary", "bytes": 69, "media_type": "image/png"}, "size": 69, "text": null}},
+    {"op": "calls", "kind": "model", "name": "vision", "expect": {"invoked": 1, "requests": [{"args": {"messages": [{"role": "user", "content": [{"type": "text", "text": "What is in the image?"}, {"$exact": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP438AAAAQBAYD718vxAAAAAElFTkSuQmCC"}}}]}]}}]}}
+  ]
+}

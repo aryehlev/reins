@@ -1,0 +1,74 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "host-extensions-context-builder",
+  "category": "host-extensions",
+  "title": "A context builder served by the host assembles the input of a model call",
+  "description": "The host provides the context builder notes in the provide that follows its hello (revision 1.4). The run's config.context names it, so before the model call the runtime invokes context:notes with the role, the model action's args, config.context.max_tokens and config.context.options; the builder prepends a message and reports one item. The host's model coder answers with the text of the first message it received, which is the builder's. context.assembled names the builder and records its items.",
+  "spec": ["7.9", "8.15", "9", "10.13"],
+  "capabilities": ["provide", "model", "finish"],
+  "transport": "runtime",
+  "not_applicable": {
+    "http": "The host provides context builders with provide, a host operation of the pipe only (protocol section 8.15); over HTTP a remote worker provides them in its second announcement, which workers-context-builder checks with worker builders."
+  },
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "provide"],
+    "controllers": {
+      "ask": {
+        "decisions": [
+          {
+            "action": {
+              "type": "model",
+              "name": "coder",
+              "args": {"messages": [{"role": "user", "content": "Summarize."}], "max_tokens": 64}
+            }
+          },
+          {
+            "expect": {"event": {"type": "model", "name": "coder", "value": {"text": {"$type": "string"}}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value/text"}}
+          }
+        ]
+      }
+    },
+    "models": {
+      "coder": {
+        "replies": [
+          {
+            "value": {
+              "text": {"$from": "/args/messages/0/content"},
+              "tool_calls": [],
+              "stop": "end",
+              "usage": {"input_tokens": 8, "output_tokens": 4}
+            }
+          }
+        ]
+      }
+    },
+    "context_builders": {
+      "notes": {
+        "replies": [
+          {
+            "value": {
+              "args": {
+                "messages": [
+                  {"role": "user", "content": "Notes: keep it short."},
+                  {"$from": "/args/args/messages/0"}
+                ],
+                "max_tokens": {"$from": "/args/args/max_tokens"}
+              },
+              "items": [{"source": "rule", "ref": "notes", "bytes": 21, "tokens": 5, "selected": true}],
+              "tokens": 5
+            }
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "start", "run": "notes", "task": {"input": {}}, "config": {"version": 1, "controller": {"kind": "host", "name": "ask"}, "models": {"coder": {"provider": "coder"}}, "context": {"builder": "notes", "max_tokens": 1000, "options": {"style": "short"}}}},
+    {"op": "await", "run": "notes", "status": "completed", "expect": {"output": "Notes: keep it short."}},
+    {"op": "await", "run": "notes", "event": {"type": "context.assembled", "name": "coder", "builder": "notes", "items": [{"source": "rule", "ref": "notes", "selected": true}]}},
+    {"op": "calls", "kind": "context_builder", "name": "notes", "expect": {"invoked": 1, "requests": [{"args": {"role": "coder", "args": {"messages": [{"role": "user", "content": "Summarize."}]}, "max_tokens": 1000}, "options": {"$exact": {"style": "short"}}}]}},
+    {"op": "calls", "kind": "model", "name": "coder", "expect": {"invoked": 1, "requests": [{"args": {"messages": [{"content": "Notes: keep it short."}, {"content": "Summarize."}], "max_tokens": 64}}]}}
+  ]
+}

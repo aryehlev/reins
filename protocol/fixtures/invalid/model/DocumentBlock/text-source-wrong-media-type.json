@@ -1,0 +1,8 @@
+{
+  "type": "document",
+  "source": {
+    "type": "text",
+    "media_type": "application/pdf",
+    "data": "%PDF"
+  }
+}

@@ -22,7 +22,12 @@ second phase (workspaces across runs, verified diffs, retention and ownership), 
 same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
 open from phase 2". The entries marked "1.4 phase 3" are its third phase (child runs and contained processes),
 which is also complete in the same sense; what it left open is listed in
-[`docs/missing-primitives.md`](docs/missing-primitives.md), "Still open from phase 3".
+[`docs/missing-primitives.md`](docs/missing-primitives.md), "Still open from phase 3". The entries marked
+"1.4 phase 4" are its fourth phase (what peers see and serve: run information, `provide`, served context builders
+and observers, artifacts of a call, structured output and media). Its specification, its fixtures, its conformance
+scenarios and the Rust script helper are written; the engine, the runtime, the adapters and the bindings that
+implement it are not, so until the phase closes a 1.4 runtime of this repository does not offer `run_info`,
+`provide` or `artifacts` and refuses the new requests with `unsupported_capability`.
 Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
@@ -197,6 +202,95 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   that a descendant which calls `setsid` is not guaranteed to be ended at the level `process` (`sandbox` ends it),
   what "no network" means for sockets and variables, what a sandboxed worker may write, and the platforms
   (Windows job objects, no `sandbox` outside Linux). Five rows in section 15.
+
+#### Protocol, revision 1.4, phase 4 (`protocol/`)
+
+- **Run information** (3.3, 6.1, 6.8.2, E1): the capability `run_info` and the decide-request member `run_info`
+  (`RunInfo`: the run's tool specifications in the order of `config.tools`, each model role's chat features as the
+  common features of its bindings, `verify`, `grants` and the controller's `options`). It is present in every
+  request once negotiated, is never journaled (a script that branches on it fails replay with `not_deterministic`),
+  carries no credential, and is bounded by `controllers.run_info_bytes` (2 MiB by default): a `start` whose
+  `run_info` would exceed it fails with `validation_failed`, `stage` `config`, `reason` `too_large`, `limit`,
+  `bound` and `size`. A controller that did not negotiate `run_info` still never sees `options`. Fixtures
+  `DecideRequest/run-info.json`, `RunInfo/*` and two invalid ones (`run-info-not-negotiated`,
+  `run-info-without-grants`).
+- **Capabilities per controller and the worker capabilities `provide` and `artifacts`** (3.2, 3.3, 7.2, E2): with
+  `provide`, a worker's (or host's) controller items may declare `capabilities`, and the set of a controller is the
+  base set together with what it declares and the runtime lists; a controller that declares nothing keeps the set of
+  its connection. A model item may declare its chat `features`. `ProvidedController` and `ProvidedModel` in
+  `common.schema.json`; `WorkerProvides` gains `context_builders` and `observers`; fixtures
+  `WorkerHelloReply/per-controller-capabilities.json`, `WorkerAnnouncement/per-controller-capabilities.json`
+  and invalid ones for each member sent without `provide`.
+- **`provide`** (8.15, E3): a host operation on the pipe, permitted by the host capability `provide` that the host
+  lists in its `hello`, that adds (`provides`, a `HostProvision`) and withdraws (`withdraw`, a `HostWithdrawal`)
+  controllers, tools, models, policies, context builders and observers; its result is a `ProvideResult` of every
+  name the connection provides afterwards, sorted, per kind. Runs that become active after the reply see the
+  change; an active run keeps what it resolved, but a withdrawn item is missing for it. A host that lists `provide` sends one `provide` right after `hello`
+  with what needs it. Over HTTP a remote worker announces again instead (11.6). Fixtures `ProvideRequest/*`,
+  `ProvideReply/*`, `ErrorReply/provide-unsupported-capability.json`.
+- **Context builders and observers served on the wire** (7.9, E4): the adapter capabilities `context:<name>`
+  (args `ContextArgs`, value `ContextValue` with `items`, bounded by `context.items`) and `observer:<name>` (args
+  `ObserverArgs`: a batch of committed events without payloads, and `dropped` when the runtime's queue
+  overflowed), their invocation, deadlines, batching and the redaction of observer events. A builder provided by
+  more than one source refuses the run with `validation_failed`, `stage` `config`. Fixtures
+  `InvokeRequest/context-builder.json`, `InvokeRequest/observer-batch.json`, `ContextArgs/*`, `ContextValue/*`,
+  `ObserverArgs/*`.
+- **Artifacts of a call** (5.4, 7.10, 8.16, 11.6, E5): a worker with the worker capability `artifacts` sends the
+  requests `artifact` (`WorkerArtifactParams`) and `put_artifact` (`PutArtifactParams`) for a call in flight; a
+  host with the host capability `artifacts` sends the host operation `put_artifact` for a host-served tool's
+  invocation; a remote worker uses the lease steps `artifact_read` (`GET
+  /v1/workers/{worker}/leases/{lease}/artifacts/{ref}`) and `artifact_put` (`POST
+  /v1/workers/{worker}/leases/{lease}/artifacts`). Kinds `json`, `text`, `log` and `binary` (never `diff`);
+  references are content-addressed; a peer reads only what the request in flight names or what the same call put,
+  and anything else is `not_found`; settings `artifacts.put_bytes`, `call_puts`, `call_bytes`, `call_reads` and
+  `run_bytes`. Fixtures `WorkerArtifactRequest/*`, `WorkerArtifactReply/*`, `WorkerPutArtifactRequest/*`,
+  `WorkerPutArtifactReply/*`, `PutArtifactRequest/*`, `PutArtifactReply/*`, `ArtifactPut/*`, the `ErrorReply`
+  fixtures `artifact-not-referenced`, `put-artifact-not-in-flight` and `put-artifact-too-large`, and the HTTP
+  fixtures `artifact_read/*` and `artifact_put/*`. `openapi.yaml` gains the two lease paths (E12).
+- **Structured output and media** (7.7, E6): the chat features `structured`, `image` and `document`; the request
+  member `structured` (`StructuredRequest`: `name` and `schema`; not with `tools`) and the output member
+  `structured`; the content blocks `image` and `document` and an image in a tool result, with `MediaSource`
+  (`base64`, `text`, or `artifact`, which the runtime resolves to `base64` or `text` before a provider sees it;
+  `media.item_bytes`, `media.call_bytes`). A call that uses a feature its role's bindings do not all declare fails
+  with `validation_failed`, `stage` `input`, `reason` `unsupported_feature`, `feature`; an output without
+  `structured` for a structured request is `model_failed` with `reason` `no_structured_output`. The script helper
+  `structured(role, name, fields, schema)` (6.8.3) builds `{"messages": [{"role": "user", "content": <JCS of
+  fields>}], "structured": {"name", "schema"}}`, so a structured call digests the same in every language. Fixtures
+  `ChatRequest/*` (structured, image, document), `ChatOutput/structured.json`, `StructuredRequest/*`,
+  `MediaSource/*`, `ImageBlock/*`, `DocumentBlock/*`; `journal/echo-structured.jsonl` (27 conversations) and the
+  nineteenth case of `args-digests.json`, written by `tools/journal_fixtures.py`.
+- **Error data** (4.3, E7): `validation_failed` gains `feature`, the reasons `too_many` and `unsupported_feature`,
+  and `too_large` with `limit`, `bound` and `size` for `run_info`, artifacts and media; `conflict` gains the reason
+  `not_in_flight` with `invoke` or `lease`; `model_failed` gains the reason `no_structured_output`.
+- **Workers without a handshake** (3.4, E8): the members that require `provide` are ignored for a worker with
+  `handshake: false`.
+- `VERSIONING.md` records phase 4 in the 1.4 entry (E1 to E12, each with why it is not breaking); section 15 of
+  `README.md` gains the decisions of phase 4 (E11). The phase-3 open items are settled in text: the description
+  of `ChildSpec.budget`, and in 10.12 that on Linux the reference runtime is a child subreaper, so a descendant
+  that leaves the group with `setsid` is still reached at the level `process` (macOS has none).
+
+#### Rust crates, 1.4 phase 4
+
+- `reins-protocol`: the types of phase 4: `Capability::RunInfo`; `WorkerCapability` and `HostCapability` gain
+  `Provide` and `Artifacts`; `CapabilitySet::for_controller`; `RunInfo` and `RoleFeatures` (`DecideRequest.run_info`);
+  `ProvidedController`, `ProvidedModel`, `NamedItem` members of `WorkerProvides` (`context_builders`,
+  `observers`); `ProvideParams`, `HostProvision`, `HostWithdrawal`, `ProvideResult`, `ProvidedNames` and the host
+  operations `provide` and `put_artifact`; `ContextArgs`, `ContextValue`, `ObserverArgs`; `ArtifactPut`, `PutKind`,
+  `WorkerArtifactParams`, `PutArtifactParams` and `Receiver::WorkerWithArtifacts` in the codec;
+  `http::Operation::ARTIFACT_READ` and `ARTIFACT_PUT`; `ChatFeature`, `ChatFeatureSet`, `ChatFeatures`,
+  `StructuredRequest`, `MediaSource`, `ContentBlock::Image` and `ContentBlock::Document`, `ToolResultPart`,
+  `ChatRequest::check_features`, `ChatRequest::media` and `unsupported_feature`. **Struct literals:**
+  `ChatRequest`, `ChatOutput`, `DecideRequest` and `WorkerProvides` have new members, and the content of a tool
+  result is a list of `ToolResultPart`.
+- `reins-core`, `script`: `ScriptContext::structured(role, name, fields, schema)` and `structured_request`
+  (section 6.8.3), journaled as an ordinary `model` entry; `ScriptContext::run_info`, `tools`, `verify_require` and
+  `features(role)` read the request's `run_info`, which is never journaled; a script controller declares
+  `run_info`; `decide_with_run_info`. `core/tests/script.rs` and `core/tests/script_fixtures.rs` play
+  `echo-structured.jsonl` and the new digest case. Until the engine supports it, the engine and the runtime do not
+  offer `run_info`.
+- Interim, until the packages of phase 4 land: `reins-runtime` answers `provide`, `put_artifact` and a worker's
+  artifact requests (and the lease steps `artifact_read` and `artifact_put`) with `unsupported_capability`;
+  `reins-models` sends no image or document block and no structured request.
 
 #### Rust crates, 1.4 phase 3
 
@@ -435,6 +529,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - The worker SDK READMEs say that a worker with one tool that declares `sandbox` runs in the sandbox as a whole,
   without network for any of its tools.
 
+#### Bindings, 1.4 phase 4
+
+- The schema copies of the Go, Python and TypeScript bindings are the schemas of phase 4, so their validators
+  accept the new members and messages; the bindings do not use them yet.
+
 #### Conformance, 1.4 phase 1
 
 - Scenarios `controller-decide-deadline`, `controller-decide-no-deadline`, `http-start-denied-settings`,
@@ -481,6 +580,23 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   approvals and the merge's, checks that the merge's approval carries the child's `patch_ref` and its paths, and
   that the second merge is refused with `stale_revision` before any approval is asked for it (spec 4.3, 6.2, 10.4,
   10.10, 10.11).
+
+#### Conformance, 1.4 phase 4
+
+- Seventeen scenarios: `host-extensions-run-info`, `host-extensions-run-info-not-negotiated`,
+  `host-extensions-controller-capabilities`, `host-extensions-provide`, `host-extensions-provide-not-negotiated`,
+  `host-extensions-context-builder`, `host-extensions-observer`, `host-extensions-put-artifact`,
+  `host-extensions-structured-model` and `host-extensions-image-content` (category `host-extensions`), and
+  `workers-run-info`, `workers-controller-capabilities`, `workers-update`, `workers-context-builder`,
+  `workers-artifacts`, `workers-structured-model` and `workers-image-content` (category `workers`). The worker
+  scenarios run one extensions test worker per worker SDK, whose contract `README.md` gives ("The extensions test
+  worker").
+- The scenario format (`scenario.schema.json`, `README.md`): the capabilities `run_info`, `provide` and
+  `artifacts`; host members `context_builders`, `observers` and `deferred`, a controller's `capabilities`, a
+  model's `features` and a tool's `puts`; the step `provide`; the kinds `context_builder` and `observer` of
+  `calls`, whose records of an observer keep its `events`; the provide that follows `hello`. `tools/matrix.py`
+  counts the new capabilities, the host operations `provide` and `put_artifact` and the served context builders
+  and observers. No runner plays the new scenarios yet, so `MATRIX.md` shows them as not run.
 
 #### Protocol, revision 1.3 (`protocol/`)
 

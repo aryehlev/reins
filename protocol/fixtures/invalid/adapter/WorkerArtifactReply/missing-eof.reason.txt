@@ -1,0 +1,1 @@
+an artifact result says whether it reached the end

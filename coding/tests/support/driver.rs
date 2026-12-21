@@ -136,17 +136,14 @@ impl<C: Decides> Driver<C> {
     }
 
     pub fn call(&self, event: ControllerEvent) -> DecideCall {
-        DecideCall {
-            id: Id::new(format!("run_1/{}", self.revision)).unwrap(),
-            run: Id::new("run_1").unwrap(),
-            revision: self.revision,
-            controller: None,
-            input: self.input.clone(),
-            state: self.state.clone(),
+        DecideCall::new(
+            Id::new(format!("run_1/{}", self.revision)).unwrap(),
+            Id::new("run_1").unwrap(),
+            self.revision,
+            self.input.clone(),
+            self.state.clone(),
             event,
-            signals: None,
-            budget: None,
-        }
+        )
     }
 
     /// One decision; the state moves on and the request or output is checked.

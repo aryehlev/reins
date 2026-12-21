@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "id": "w3",
+  "result": {
+    "ref": "json_8c1d0e5a7f3b2946",
+    "kind": "json",
+    "bytes": 25,
+    "media_type": "application/json",
+    "digest": "sha256:2b0f6f5c1f6c0d7c3c2a6c0a9b4f0f9b7a1c3e2d5f6a7b8c9d0e1f2a3b4c5d6e"
+  }
+}

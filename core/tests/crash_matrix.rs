@@ -445,6 +445,8 @@ struct Outcome {
     workspaces: Arc<MemoryWorkspaces>,
     /// The run record in the store at the end.
     record: Value,
+    /// The store.
+    store: reins_core::store::MemoryStore,
 }
 
 /// Run the case: one engine per entry of `faults` (each breaks at its write, counted from 1),
@@ -505,6 +507,7 @@ async fn run_case(faults: &[(usize, Fault)], deployment: &dyn Case) -> Outcome {
                 writes: first_writes.unwrap(),
                 workspaces: harness.workspaces.clone(),
                 record: harness.store.load(&run).await.unwrap().unwrap().record,
+                store: harness.store.clone(),
             };
         }
         if !faulty.tripped() {
@@ -2302,4 +2305,345 @@ async fn the_trees_survive_an_interrupted_recovery() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The case `artifacts` (revision 1.4, sections 7.5 and 7.10): an idempotent tool puts a PNG with
+// its call's handle (`ToolCall::artifacts`), a model call names it as an image source, which the
+// engine resolves before the provider sees the request, through a context builder that counts
+// its calls; then a tool that is not idempotent puts a snapshot and reconciles by looking for it
+// in the store. Every `put_artifact` is a write of the matrix. In every case the result is the
+// baseline's, both artifacts are stored and every reference an event names resolves, each model
+// call got the image's bytes, and each `model.started` has its one `context.assembled`.
+
+mod artifacts_case {
+    use super::*;
+
+    use async_trait::async_trait;
+    use reins_core::artifacts::decode_base64;
+    use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
+    use reins_core::store::MemoryStore;
+    use reins_protocol::common::{ChatFeature, PutKind};
+    use reins_protocol::events::ContextItem;
+    use reins_protocol::ident::Name;
+
+    /// A one-pixel PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg==";
+    const SNAPSHOT: &str = "the state after the answer\n";
+
+    fn capturing(call: DecideCall) -> Result<Decision, ErrorObject> {
+        let mut state = call.state.clone();
+        let next = match &call.event {
+            ControllerEvent::Start => json!({"type": "tool", "name": "capture", "args": {}}),
+            ControllerEvent::Tool {
+                name,
+                result: Ok(output),
+            } if name.as_str() == "capture" => {
+                let image = output.value["ref"].clone();
+                state.insert("image".into(), image.clone());
+                json!({"type": "model", "name": "coder", "args": {"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What does it show?"},
+                    {"type": "image", "source": {"type": "artifact", "ref": image}}
+                ]}]}})
+            }
+            ControllerEvent::Model { result: Ok(_), .. } => {
+                json!({"type": "tool", "name": "snapshot", "args": {}})
+            }
+            ControllerEvent::Tool {
+                result: Ok(output), ..
+            } => {
+                json!({"type": "finish", "output": {"image": state["image"], "snapshot": output.value["ref"]}})
+            }
+            other => {
+                json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {other:?}")}})
+            }
+        };
+        Ok(Decision::new(state, action(next)))
+    }
+
+    /// Puts the PNG with the call's handle. Idempotent: the reference is content-addressed.
+    fn capture(executions: Arc<AtomicUsize>) -> FnTool {
+        FnTool::new(
+            spec(json!({
+                "name": "capture",
+                "description": "Takes a screenshot.",
+                "input_schema": {"type": "object"},
+                "effects": [],
+                "idempotent": true
+            })),
+            move |call, _, _| {
+                executions.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let artifacts = call.artifacts.expect("an engine gives the call a handle");
+                    let put = artifacts
+                        .put(
+                            PutKind::Binary,
+                            Some("image/png"),
+                            decode_base64(PNG).unwrap(),
+                        )
+                        .await?;
+                    Ok(ToolOutput::new(json!({"ref": put.reference})))
+                }
+            },
+        )
+    }
+
+    fn snapshot_ref() -> String {
+        ArtifactRecord::new(ArtifactKind::Text, Some("text/plain"), SNAPSHOT.into())
+            .descriptor
+            .reference
+            .to_string()
+    }
+
+    /// Puts a snapshot. Not idempotent (as far as the engine knows); it reconciles by looking
+    /// for its artifact in the store, which is all a recovery has: a reconciliation has no
+    /// handle.
+    struct Snapshot {
+        executions: Arc<AtomicUsize>,
+        store: MemoryStore,
+    }
+
+    #[async_trait]
+    impl Tool for Snapshot {
+        fn spec(&self) -> ToolSpec {
+            spec(json!({
+                "name": "snapshot",
+                "description": "Keeps the state.",
+                "input_schema": {"type": "object"},
+                "effects": ["net"],
+                "idempotent": false
+            }))
+        }
+
+        async fn invoke(
+            &self,
+            call: ToolCall,
+            _progress: ProgressSink,
+            _cancel: CancelToken,
+        ) -> Result<ToolOutput, ErrorObject> {
+            self.executions.fetch_add(1, Ordering::SeqCst);
+            let artifacts = call.artifacts.expect("an engine gives the call a handle");
+            let put = artifacts
+                .put(PutKind::Text, Some("text/plain"), SNAPSHOT.into())
+                .await?;
+            Ok(ToolOutput::new(json!({"ref": put.reference})))
+        }
+
+        async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+            assert!(call.artifacts.is_none(), "a reconciliation has no handle");
+            match self.store.artifact(&call.run, &snapshot_ref()).await {
+                Ok(Some(_)) => {
+                    Reconciliation::Applied(ToolOutput::new(json!({"ref": snapshot_ref()})))
+                }
+                Ok(None) => Reconciliation::NotApplied,
+                Err(_) => Reconciliation::Unknown,
+            }
+        }
+    }
+
+    /// Passes the arguments through with one item, counting its calls.
+    struct Counting(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ContextBuilder for Counting {
+        async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(AssembledContext {
+                args: request.args,
+                items: vec![ContextItem {
+                    source: Name::new("task").unwrap(),
+                    reference: None,
+                    bytes: 18,
+                    tokens: None,
+                    selected: true,
+                    reason: None,
+                }],
+                tokens: None,
+            })
+        }
+    }
+
+    pub(super) struct Artifacts {
+        provider: Arc<ScriptedProvider>,
+        capture: Arc<AtomicUsize>,
+        snapshot: Arc<AtomicUsize>,
+        builder: Arc<AtomicUsize>,
+        requests: Arc<Requests>,
+    }
+
+    impl Artifacts {
+        pub(super) fn new() -> Self {
+            let answer = json!({"text": "One pixel.", "tool_calls": [], "stop": "end", "usage": {"input_tokens": 1, "output_tokens": 1}});
+            Self {
+                provider: Arc::new(
+                    ScriptedProvider::new()
+                        .with_features([ChatFeature::Image].into_iter().collect())
+                        .respond_value("coder", answer),
+                ),
+                capture: Arc::default(),
+                snapshot: Arc::default(),
+                builder: Arc::default(),
+                requests: Arc::default(),
+            }
+        }
+    }
+
+    impl Case for Artifacts {
+        fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine {
+            harness
+                .builder()
+                .store(store)
+                .tap(self.requests.clone())
+                .controller("capturing", controller(FnController::new(capturing)))
+                .model_provider("seeing", self.provider.clone())
+                .context_builder("counting", Arc::new(Counting(self.builder.clone())))
+                .tool(tool(capture(self.capture.clone())))
+                .tool(tool(Snapshot {
+                    executions: self.snapshot.clone(),
+                    store: harness.store.clone(),
+                }))
+                .build()
+                .unwrap()
+        }
+
+        fn params(&self) -> StartParams {
+            let config = config(json!({
+                "version": 1,
+                "controller": {"kind": "builtin", "name": "capturing"},
+                "models": {"coder": {"provider": "seeing"}},
+                "context": {"builder": "counting"},
+                "tools": ["capture", "snapshot"],
+                "policy": {"default": "allow"},
+                "grants": ["net"]
+            }));
+            start_params("matrix", json!({"task": TASK}), None, config)
+        }
+    }
+
+    /// Every string of `value` that has the form of an artifact reference.
+    fn references(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::String(text) => {
+                let looks = ["binary_", "text_", "json_", "log_", "diff_"]
+                    .iter()
+                    .any(|kind| {
+                        text.strip_prefix(kind).is_some_and(|hex| {
+                            hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    });
+                if looks {
+                    found.push(text.clone());
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| references(item, found)),
+            Value::Object(members) => members.values().for_each(|item| references(item, found)),
+            _ => {}
+        }
+    }
+
+    pub(super) async fn check(
+        case: &str,
+        outcome: &Outcome,
+        base: &ResultResult,
+        deployment: &Artifacts,
+    ) {
+        assert_eq!(
+            outcome.result.status,
+            RunStatus::Completed,
+            "{case}: {:?}",
+            outcome.result
+        );
+        assert_eq!(essence(&outcome.result), essence(base), "{case}");
+        let output = outcome.result.output.as_ref().unwrap();
+        assert_eq!(output["snapshot"], snapshot_ref(), "{case}");
+        let events = &outcome.events;
+        contiguous(events, case);
+        assert_eq!(count(events, "tool.failed"), 0, "{case}");
+        assert_eq!(count(events, "model.failed"), 0, "{case}");
+        assert_eq!(count(events, "model.completed"), 1, "{case}");
+        // One context per started model call, and a builder call for each of them at least
+        // (an attempt interrupted before its started mark built one that no event shows).
+        let started = count(events, "model.started");
+        assert!(started >= 1, "{case}");
+        assert_eq!(count(events, "context.assembled"), started, "{case}");
+        assert!(
+            deployment.builder.load(Ordering::SeqCst) >= started,
+            "{case}"
+        );
+        // Every model call got the image's bytes, never the reference.
+        let calls = deployment.provider.calls();
+        assert!(!calls.is_empty(), "{case}");
+        for call in &calls {
+            let source = &call.args["messages"][0]["content"][1]["source"];
+            assert_eq!(source["type"], "base64", "{case}");
+            assert_eq!(source["data"], PNG, "{case}");
+            assert_eq!(source["media_type"], "image/png", "{case}");
+        }
+        // The snapshot was taken at least once, and stored once whatever the reconciliation
+        // found; the capture likewise.
+        assert!(deployment.snapshot.load(Ordering::SeqCst) >= 1, "{case}");
+        assert!(deployment.capture.load(Ordering::SeqCst) >= 1, "{case}");
+        // Every reference an event or the record names is stored.
+        let store = &outcome.store;
+        let mut found = Vec::new();
+        references(&Value::Array(events.clone()), &mut found);
+        references(&outcome.record, &mut found);
+        references(output, &mut found);
+        assert!(found.len() >= 2, "{case}: {found:?}");
+        for reference in found {
+            assert!(
+                store
+                    .artifact(&run_id("matrix"), &reference)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{case}: {reference} is named but not stored"
+            );
+        }
+        deployment.requests.resent_unchanged(case);
+        deployment.requests.check.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn the_case_artifacts_survives_a_fault_at_every_write_and_in_recovery() {
+    use artifacts_case::Artifacts;
+    let deployment = Artifacts::new();
+    let base = run_case(&[], &deployment).await;
+    artifacts_case::check("artifacts: baseline", &base, &base.result, &deployment).await;
+    effects_match("artifacts: baseline", &base, &["snapshot"]);
+    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
+    for boundary in 1..=base.writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("artifacts: {fault:?} at write {boundary}");
+            let deployment = Artifacts::new();
+            let outcome = run_case(&[(boundary, fault)], &deployment).await;
+            artifacts_case::check(&case, &outcome, &base.result, &deployment).await;
+            effects_match(&case, &outcome, &["snapshot"]);
+            for event in outcome
+                .events
+                .iter()
+                .filter(|event| event["type"] == "effect.reconciled")
+            {
+                *tally
+                    .entry(format!("{} {}", event["tool"], event["outcome"]))
+                    .or_default() += 1;
+            }
+            // A crash during the recovery as well.
+            for second in [1, 2] {
+                let case = format!("{case}, then {fault:?} at write {second} of the recovery");
+                let deployment = Artifacts::new();
+                let outcome =
+                    run_case(&[(boundary, Fault::Crash), (second, fault)], &deployment).await;
+                artifacts_case::check(&case, &outcome, &base.result, &deployment).await;
+            }
+        }
+    }
+    // The snapshot's put was found by a reconciliation (an orphan that became the result) and
+    // missed by another (executed again).
+    assert!(tally.contains_key("\"snapshot\" \"applied\""), "{tally:?}");
+    assert!(
+        tally.contains_key("\"snapshot\" \"not_applied\""),
+        "{tally:?}"
+    );
 }

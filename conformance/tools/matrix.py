@@ -48,11 +48,14 @@ WORKER_PACKAGES = {
     "typescript": "`reins/worker` of bindings/typescript",
     "go": "the package `worker` of bindings/go",
 }
+# Protocol capabilities, then (revision 1.4) the host capabilities `provide` and `artifacts`, which
+# the same hello lists.
 CAPABILITIES = ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit",
-                "children", "verify", "workspaces", "budget", "deadline"]
+                "children", "verify", "workspaces", "budget", "deadline", "run_info", "provide",
+                "artifacts"]
 HOST_OPS = ["hello", "start", "events", "subscribe", "unsubscribe", "signal", "resolve", "cancel",
-            "resume", "result", "artifact"]
-SERVED = ["controllers", "tools", "models", "policies"]
+            "resume", "result", "artifact", "provide", "put_artifact"]
+SERVED = ["controllers", "tools", "models", "policies", "context_builders", "observers"]
 CATEGORIES = ["results", "signals", "resolution", "cancellation", "recovery", "permissions",
               "host-extensions", "workers", "children", "malformed", "unknown-types", "payloads", "version",
               "http"]
@@ -223,6 +226,12 @@ def host_ops(scenario: dict) -> set[str]:
             ops.add("artifact")
         elif op == "await":
             ops.add("result" if "status" in step else "events")
+        elif op == "provide":
+            ops.add("provide")
+    # A served tool with `puts` makes the binding send `put_artifact` while it runs (on the pipe; over
+    # HTTP the host's remote worker sends the lease step `artifact_put` instead).
+    if any("puts" in tool for tool in scenario.get("host", {}).get("tools", {}).values()):
+        ops.add("put_artifact")
     return ops
 
 
@@ -381,7 +390,9 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
     out += coverage(
         "Capabilities",
         "Protocol capabilities of version 1 (section 3.3), by the scenarios that declare they exercise them: passed "
-        "of the scenarios that exercise the capability. The runtime does not offer `children`.",
+        "of the scenarios that exercise the capability. The runtime offers `children` unless its setting "
+        "`children.enabled` is false. `provide` and `artifacts` are host capabilities (revision 1.4), listed in the "
+        "same hello.",
         "Capability", CAPABILITIES, lambda scenario, key: key in scenario.get("capabilities", []))
     out += [
         "Each coverage table counts a scenario once per transport it applies over (its own and HTTP).",
@@ -393,9 +404,10 @@ def generate(scenarios: dict[str, dict], digests: dict[str, str], results: list[
         "Operation", HOST_OPS, lambda scenario, key: key in host_ops(scenario))
     out += coverage(
         "Served extensions",
-        "What the host serves on its own connection (section 8.12), through the binding's API for it; over HTTP the "
-        "binding serves controllers, tools and models as a remote worker (section 11.6), and policies are not "
-        "applicable.",
+        "What the host serves on its own connection (section 8.12), through the binding's API for it; context "
+        "builders and observers (section 7.9, revision 1.4) are provided in the provide that follows hello. Over "
+        "HTTP the binding serves controllers, tools and models as a remote worker (section 11.6), and policies are "
+        "not applicable.",
         "Served by the host", SERVED, lambda scenario, key: key in served(scenario))
     out += coverage(
         "Worker packages",
