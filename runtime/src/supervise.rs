@@ -6,11 +6,11 @@
 //! ([`RuntimeOptions::kill_on_exit_job`](crate::RuntimeOptions::kill_on_exit_job)), so that the
 //! table is tested on every platform.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use reins_tools::launch::{Limits, Sandbox};
-use reins_tools::Executor;
+use reins_tools::{DirWorkspaces, Executor};
 
 use crate::log::Log;
 use crate::worker::{Containment, SandboxMemo};
@@ -105,29 +105,31 @@ pub(crate) fn contain_runtime(log: Log) -> bool {
 }
 
 /// The containment of worker processes: the launcher, `workers.limits`, and the sandbox when
-/// the executor's probe found that it works here. A sandboxed worker may write the workspace
-/// copies of the state directory (`<state>/runs`), which is created for it.
+/// the executor's probe found that it works here. A sandboxed worker may write the directory of
+/// its own run's workspace copies (`<state>/runs/<run>` of `workspaces`), which is created for
+/// it, and no other run's.
 pub(crate) async fn containment(
     launcher: Option<PathBuf>,
     limits: Limits,
     executor: &Executor,
-    workspaces: &Path,
+    workspaces: &DirWorkspaces,
 ) -> Containment {
     let mut sandbox = None;
     if launcher.is_some() && executor.sandbox_available().await {
-        sandbox = worker_sandbox(executor, workspaces);
+        sandbox = worker_sandbox(executor);
     }
     Containment {
         launcher,
         limits,
         sandbox,
+        workspaces: Some(workspaces.clone()),
         memo: Arc::new(SandboxMemo::default()),
     }
 }
 
-/// The sandbox template of workers: the executor's `unshare`, the parent's `HOME` hidden, a
-/// private `TMPDIR` (or `/tmp`), and the workspace copies writable.
-fn worker_sandbox(executor: &Executor, workspaces: &Path) -> Option<Sandbox> {
+/// The sandbox template of workers: the executor's `unshare`, the parent's `HOME` hidden and a
+/// private `TMPDIR` (or `/tmp`); nothing writable yet (each run adds its own directories).
+fn worker_sandbox(executor: &Executor) -> Option<Sandbox> {
     let config = executor.config();
     let path = std::env::var_os("PATH");
     let unshare = if config.unshare.is_absolute() {
@@ -145,12 +147,9 @@ fn worker_sandbox(executor: &Executor, workspaces: &Path) -> Option<Sandbox> {
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
     };
-    let copies = workspaces.join("runs");
-    std::fs::create_dir_all(&copies).ok()?;
-    let copies = copies.canonicalize().unwrap_or(copies);
     Some(Sandbox {
         unshare,
-        writable: vec![copies],
+        writable: Vec::new(),
         home: absolute("HOME").filter(|home| home.parent().is_some()),
         tmp: absolute("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp")),
     })

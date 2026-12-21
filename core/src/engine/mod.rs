@@ -40,6 +40,7 @@
 
 mod bounds;
 mod children;
+mod diff_ref;
 mod driver;
 mod guard;
 mod hub;

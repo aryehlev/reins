@@ -32,6 +32,10 @@ const TESTS: &[Test] = &[
         run: linux::sandbox_has_no_network,
     },
     Test {
+        name: "sandbox_hides_the_runtime_sockets",
+        run: linux::sandbox_hides_the_runtime_sockets,
+    },
+    Test {
         name: "sandbox_kills_everything_on_exit",
         run: linux::sandbox_kills_everything_on_exit,
     },
@@ -304,6 +308,120 @@ mod linux {
             inside.stdout.text(),
             inside.stderr.text()
         );
+    }
+
+    /// The sockets of the machine and the session are out of reach: a listener in the session's
+    /// runtime directory (`XDG_RUNTIME_DIR`, here outside the temporary and home directories)
+    /// and, when this process may create one, a listener under `/run` accept a connection
+    /// outside the sandbox and are not there inside it; the variables that name them are gone,
+    /// and the links at the top of `/run` stay (review finding S8P3-ROBUST-01: a session bus
+    /// under `/run/user` let a sandboxed command start processes outside it). Revert check:
+    /// without the `tmpfs` on the runtime directories, the command connects.
+    pub fn sandbox_hides_the_runtime_sockets() {
+        let has_python = std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if !has_python {
+            eprintln!("skipped: python3 is not installed");
+            return;
+        }
+        let home = outside_dir("home");
+        let Some(executor) = sandboxed(Some(parent_env(home.path(), None))) else {
+            return;
+        };
+        let session = outside_dir("xdg");
+        let bus = session.path().join("bus");
+        let mut listeners = vec![std::os::unix::net::UnixListener::bind(&bus).unwrap()];
+        let mut sockets = vec![bus.clone()];
+        let machine = PathBuf::from(format!("/run/reins-sandbox-test-{}", std::process::id()));
+        let _cleanup = Removed(machine.clone());
+        if std::fs::create_dir(&machine).is_ok() {
+            let socket = machine.join("daemon.sock");
+            listeners.push(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            sockets.push(socket);
+        } else {
+            eprintln!("/run is not writable here: only the session's directory is checked");
+        }
+        let links: Vec<(String, String)> = std::fs::read_dir("/run")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let target = std::fs::read_link(entry.path()).ok()?;
+                        Some((
+                            entry.path().display().to_string(),
+                            target.display().to_string(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let script = format!(
+            "import os,socket\n\
+             for path in {sockets:?}:\n\
+             \x20   client = socket.socket(socket.AF_UNIX)\n\
+             \x20   try:\n\
+             \x20       client.connect(path)\n\
+             \x20       print('connected')\n\
+             \x20   except OSError:\n\
+             \x20       print('refused')\n\
+             for name in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):\n\
+             \x20   print(name in os.environ)\n\
+             for path in {paths:?}:\n\
+             \x20   print(os.readlink(path))\n",
+            sockets = sockets
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>(),
+            paths = links.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let command = Command::new(
+            vec!["python3".to_owned(), "-c".to_owned(), script],
+            workspace.path(),
+        )
+        .timeout(Duration::from_secs(30))
+        .env("XDG_RUNTIME_DIR", &session.path().display().to_string())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            &format!("unix:path={}", bus.display()),
+        );
+        let expected = |connected: &str, named: &str| -> Vec<String> {
+            let mut lines = vec![connected.to_owned(); sockets.len()];
+            lines.extend([named.to_owned(), named.to_owned()]);
+            lines.extend(links.iter().map(|(_, target)| target.clone()));
+            lines
+        };
+        let outside = run(
+            &executor,
+            command.clone().isolation(IsolationLevel::Process),
+        );
+        let lines: Vec<String> = outside.stdout.text().lines().map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            expected("connected", "True"),
+            "{}",
+            outside.stderr.text()
+        );
+        let inside = run(&executor, command.isolation(IsolationLevel::Sandbox));
+        let lines: Vec<String> = inside.stdout.text().lines().map(str::to_owned).collect();
+        assert_eq!(
+            lines,
+            expected("refused", "False"),
+            "{}",
+            inside.stderr.text()
+        );
+        drop(listeners);
+    }
+
+    /// Removes a directory when dropped.
+    struct Removed(PathBuf);
+
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// A child that starts a new session leaves the command's process group, which a group

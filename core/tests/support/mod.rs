@@ -269,6 +269,17 @@ impl Tool for Counting {
         self.inner.patch(args)
     }
 
+    fn patch_ref(
+        &self,
+        args: &serde_json::Map<String, Value>,
+    ) -> Option<reins_core::tool::PatchRef> {
+        self.inner.patch_ref(args)
+    }
+
+    fn patch_paths(&self, text: &str) -> Option<Vec<String>> {
+        self.inner.patch_paths(text)
+    }
+
     async fn invoke(
         &self,
         call: reins_core::tool::ToolCall,

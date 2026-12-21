@@ -12,7 +12,7 @@ default methods core's `Workspace` gained for them: `read_limited` (read part of
 
 | Module | What it is |
 |---|---|
-| `workspace` | `DirWorkspaces` (provider of `local` and `disposable` workspaces, with `remove_run` and `collect_garbage`), `DirWorkspace`, `WorkspaceOptions`, `GcReport`. |
+| `workspace` | `DirWorkspaces` (provider of `local` and `disposable` workspaces, with `remove_run`, `collect_garbage` and `run_dir`, the directory of one run's copies, which a sandbox may make writable for that run alone), `DirWorkspace`, `WorkspaceOptions`, `GcReport`. |
 | `tools` | `ReadTool`, `ListTool`, `SearchTool`, `DiffTool`, `WriteTool`, `ApplyPatch`, `ForkTool`, `DiscardTool`, `GitStatus`, `GitDiff`, `GitLog`, `GitShow`, `ExecTool` (`ExecRule`), `CheckTool`, `CheckList`, and `Toolbox`, which builds them together. |
 | `exec` | `Executor`, `ExecConfig`, `Command`, `Output`, `ExecError`. |
 | `profiles` | `CheckProfile`, `PassRule`, `Counts`, `Detection`, `detect`, `prefix`, `parse_counts`. |
@@ -309,13 +309,17 @@ digests at the base revision (read from the revision's manifest, or `Workspace::
 other workspaces). Revisions are content-addressed across the runs of a state directory, so a
 parent whose workspace did not change since the spawn gets exactly the child's revision.
 
-*What the engine does not do yet.* The engine asks `Tool::paths` and `Tool::patch` before the
-policy, and both are synchronous: a `diff_ref` cannot be read there, so they return `None` for
-it. The policy therefore sees no paths (a rule with `paths` does not match the call), an approval
-has no `patch_ref` and binds only the workspace revision, and a conflicting call is approved (or
-deferred) before it fails at execution. The diff itself is immutable and applies only to its
-base content, and the child's own writes went through the policy it inherited. Resolving the
-reference before the policy is a change of reins-core (CH C11).
+*Resolved before the policy.* The tool declares the reference with `Tool::patch_ref`, and the
+engine (reins-core, `engine/diff_ref.rs`) resolves it before the policy is asked, with the same
+checks and refusals (`not_joined`, `unknown_diff`, `not_a_diff`, `too_large`) and the same overlap
+check (`stale_revision` with `paths`, `expected` and `actual`): a conflicting call is refused
+without an approval and nothing runs. Afterwards the call is a patch like any other: the policy
+sees the diff's paths (`Tool::patch_paths`, this tool's own parser), so a rule with `paths`
+applies to it; an approval names the diff as its `patch_ref` (stored in the parent) and is bound
+to the digest each touched file has (`base_hashes`); and the tool receives the text in
+`ToolCall::patch` and applies it bound to those digests. A call that reaches the tool without
+`ToolCall::patch` (built with `ToolCall::for_test`, or by an engine that does not resolve
+references) is resolved here through the artifact sink, as described above.
 
 **Reconciliation.** The two writing tools are not idempotent; after an interruption between the
 change and its record, the engine asks them what happened:
@@ -327,8 +331,10 @@ change and its record, the engine asks them what happened:
   digests and the patch turns it back into the current content → applied; otherwise unknown
   (someone else changed the files). A symbolic link is compared as a link (the digest of its
   target text), never through it, the same way `Workspace::hash` reports it.
-  With `diff_ref` the diff is read again (it is immutable) and compared the same way, against
-  the touched files' digests at its base revision.
+  With `diff_ref` the engine resolves the diff again (it is immutable) and the call is
+  compared the same way, against the digests it was bound to; without the engine's text the
+  tool reads the diff through its sink and compares against the touched files' digests at its
+  base revision.
 
 `tests/exit.rs` breaks the store at each of the run's writes in turn (refused, and taking effect
 without the engine learning of it) and checks that the patch is applied exactly once and the
@@ -492,9 +498,14 @@ the launcher's `--sandbox-exec` stage, which inside the new namespaces, before t
 2. opens the command's writable directories (`Command::writable`; by default its working directory;
    `exec.run` and `check` pass the workspace root) before anything is hidden; `/` is refused;
 3. remounts every mount read-only, keeping its `nosuid`, `nodev`, `noexec` and access-time flags;
-4. mounts an empty `tmpfs` on the temporary directory (`TMPDIR` of the host process, or `/tmp`) and
+4. mounts an empty `tmpfs` on the temporary directory (`TMPDIR` of the host process, or `/tmp`),
    on the home directory of the host process's user (`HOME`), which hides it (keys, credentials,
-   shell history);
+   shell history), on `/run` and `/var/run`, which hides the machine's and the users' runtime
+   sockets (the session and system buses, systemd, container daemons, ssh and gpg agents; only the
+   symbolic links at the top of `/run` are made again, `/run/current-system` on NixOS for example),
+   and on the directory the command's `XDG_RUNTIME_DIR` names; the variables that name a session's
+   sockets (`DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `SSH_AUTH_SOCK`,
+   `GPG_AGENT_INFO`, `XDG_RUNTIME_DIR`) are removed from the program's environment;
 5. binds each writable directory back over itself, writable;
 6. mounts a fresh `/proc` that shows only the sandbox's processes;
 7. drops every capability (bounding, ambient, effective, permitted, inheritable) and sets
@@ -503,8 +514,8 @@ the launcher's `--sandbox-exec` stage, which inside the new namespaces, before t
 
 So a sandboxed command has no network (only a loopback interface that is down), can write only its
 writable directories and its private temporary and home directories (both empty at start and gone
-when it ends), cannot read the host user's home directory, cannot mount anything or gain
-privileges, and everything it starts ends when it ends, including children that called `setsid`. When a step fails, the stage prints one line and exits 125:
+when it ends), cannot read the host user's home directory, cannot reach the runtime sockets of the machine or
+the session, cannot mount anything or gain privileges, and everything it starts ends when it ends, including children that called `setsid`. When a step fails, the stage prints one line and exits 125:
 the command never runs with less than it asked for.
 
 Whether `sandbox` works is detected by performing exactly that sequence once, through the launcher
@@ -567,10 +578,13 @@ with `validation_failed`.
   form.
 * The file-system race described under Confinement. The executor's sandbox makes the file system
   read-only and hides the host user's home directory, but every other path stays readable.
-* Outside the sandbox, a command's child that calls `setsid` can outlive the command (until the host
-  process ends, with a launcher).
-* In the sandbox, a Unix socket on a readable path (a daemon's socket under `/run`, for example)
-  stays reachable: connecting to a socket is not a write. The private temporary directory and home
+* Outside the sandbox, a command's child that calls `setsid` leaves the process group, so no group
+  kill reaches it: it can outlive the command, the launcher and the host process. In the sandbox it
+  is ended with the rest (the sandbox has its own PID namespace).
+* In the sandbox, a Unix socket on another readable path (outside `/run`, `/var/run`, the
+  temporary, home and session runtime directories) stays reachable: connecting to a socket is not a
+  write. Programs that need something under `/run` (the setuid wrappers of `/run/wrappers`, the
+  stub resolver's `resolv.conf`) find it missing. The private temporary directory and home
   directory are `tmpfs` bounded only by the kernel's default (half the memory) and by
   `limits.file_size_mb` per file. Programs installed under the hidden home directory (`~/.cargo/bin`,
   `~/.local/bin`) are not visible inside it. Replacing the launcher's binary while the host process
@@ -688,12 +702,12 @@ namespaces runs them.
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
 | `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
-| `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
+| `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between), listings that read no file, 100 000 files. |
-| `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage). |
+| `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage); a run's directory created ahead of its first workspace, or left empty by a crash, used as it is. |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. Child runs (revision 1.4): `children_produce_checked_patches_and_the_controller_resolves_a_conflict` (children C18: two children produce checked patches on a `local` repository, the parent applies them with `diff_ref` and gets the children's revisions, two more rewrite the same file, the second is a conflict with `paths`, `expected` and `actual`, a merging child resolves it and the parent finishes on the merge's joined evidence), and `diff_ref`s refused through `StoreArtifacts` (a run that is not a child, a child not joined yet, a diff its result does not list, a digest that does not match). |
 | `tests/diff_ref.rs` | `workspace.apply_patch` with `diff_ref`, called directly: the diff applies on the child's base revision and on a parent that moved on elsewhere; an overlap (also the same change on both sides, also the source of a rename) is `stale_revision` with `paths`, `expected` and `actual` and changes nothing, on directory and memory workspaces; a conflict resolved by a merging child; reconciliation of an interrupted call; argument checks, the schema's one-of, sinks that cannot read the diff, not a diff, outside paths and the 16 MiB bound. |

@@ -1321,7 +1321,7 @@ Each child:
 | `controller` | Name | no | Controller name. Absent means the parent's controller. |
 | `input` | any JSON | yes | Task input of the child. |
 | `budget` | Budget | no | Limits of the child. They cannot exceed what the parent has left. |
-| `grants` | EffectClasses | no | Side-effect classes of the child. They cannot exceed the parent's. |
+| `grants` | EffectClasses | no | Side-effect classes of the child. They cannot exceed the parent's. Absent means the parent's; an empty array means none, so an encoder MUST NOT drop an empty `grants`. |
 
 **`join`** (capability `children`) waits until the named children, or all children not yet joined, have ended,
 and returns their results.
@@ -1337,7 +1337,10 @@ and returns their results.
 names each with the run ID the runtime gave it. The runtime derives these IDs deterministically, so that a
 `spawn` executed again after a crash creates no run twice. Like every identifier, they are opaque: the
 reference runtime uses `<effect>/<key>` (for the key `tests` of the `spawn` whose effect ID is `fix-42/3`,
-`fix-42/3/tests`), and a host or controller MUST NOT parse them.
+`fix-42/3/tests`), and when that is longer than 179 characters the first 100 characters of the effect ID, then
+`/~`, then the first 16 hexadecimal digits of the SHA-256 of `<effect>/<key>`, so that the child's own effect
+IDs (`<run>/<revision>`) stay within the 200 characters of an identifier. A host or controller MUST NOT parse
+them.
 
 `join` (revision 1.4): waits until every child it names has ended. `runs` must name children of this run that
 were not joined yet. Without `runs`, it waits for every child not joined yet; with no such child it returns
@@ -1553,7 +1556,10 @@ members whose value is `null`, except `value`:
 
 Exactly one of `value` and `error` is present. `value: null` is a value. A reader treats a `null` `name`,
 `error` or `evidence`, a `null` `retryable` or `data` in an error, and a `null` `summary`, `workspace` or
-`revision` in an evidence item as absent.
+`revision` in an evidence item as absent. In the `value` of a `spawn` or `join` entry it likewise treats as
+absent, before it checks the value against the event's schema, a `null` `error` of a child result, a `null`
+`bytes`, `digest` or `files` of one of its diffs, and a `null` `summary`, `workspace` or `revision` of one of its
+evidence items (revision 1.4, phase 3).
 
 <!-- members: schema/controller.schema.json#/$defs/JournalPending -->
 | Member | Type | Required | Meaning |
@@ -1712,7 +1718,9 @@ clamped into 1 to 64):
 
 The outcome that ends the loop is the step's: what it adds to the results, or the error it raises with
 `"on_error": "raise"`. The data of `input_required` comes from the MCP server through the runtime's adapter, so
-no shape of it fails the decide request.
+no shape of it fails the decide request. An input request of a kind the client did not declare to the server
+(the reference adapter declares roots, elicitation and sampling only where the server's settings enable them)
+fails the call with `tool_failed` and `data.reason` `undeclared_input`, which the loop does not answer.
 
 Each file `fixtures/journal/<name>.jsonl` is a conversation: one line per decide request, `{"request": …,
 "reply": …}`, or `{"request": …, "error": {"code": "internal", "data": {…}}}` for a request that fails. A
@@ -3444,7 +3452,9 @@ live process owns; `resume` fails with `conflict` in that case (`data.reason` `r
 ends when it expires or is released. A runtime MAY also treat the lease of a process as released when the
 operating system guarantees that the process has ended: for example, the process took an exclusive file lock
 before its first lease write, and that lock is now free. A lease whose owner's state cannot be determined is
-honoured until it expires (revision 1.4).
+honoured until it expires (revision 1.4). A final state recorded by a process that does not hold the run (a
+`cancel` of a stored run, or the cancellation of the children of an ended parent, section 10.11) ends the lease
+as well.
 
 **Retention** (revision 1.4). A runtime MAY reclaim the workspaces of a final run, and MAY remove a final run
 from its store, after retention periods that it documents. Reclaiming workspaces does not change the run's
@@ -3538,9 +3548,10 @@ The lifecycle of a request:
 * Before executing an allowed action the runtime MUST verify that the binding still holds: every file in
   `base_hashes` still has the recorded digest, or, where there are no base hashes, the workspace still has
   the bound revision. If the binding does not hold, the action MUST NOT run and the controller receives
-  `request_invalidated`. The runtime SHOULD also verify when a response arrives and MAY verify at other
-  times. A pending request found invalid becomes invalidated (`approval.invalidated`), and a later `resolve`
-  for it fails with `request_not_pending`.
+  `request_invalidated`. This verification precedes the first start of the approved call; an idempotent
+  call executed again after a recovery (section 10.3) is not verified again (revision 1.4). The runtime SHOULD
+  also verify when a response arrives and MAY verify at other times. A pending request found invalid becomes
+  invalidated (`approval.invalidated`), and a later `resolve` for it fails with `request_not_pending`.
 * A deny, by policy or by the host, is recorded for rule 1 above.
 * `identity` is an opaque string that names who authorized the decision. The runtime records it and reports
   it in `approval.resolved`. Over pipes it is whatever the host supplies. Over HTTP section 11 applies.
@@ -3609,17 +3620,23 @@ Reaching one of the first four fails the run with `budget_exceeded` (`data.limit
 The consumption of a child run counts against the limits of its parent as well as its own (revision 1.4 says
 how):
 
-* When a `spawn` executes, each child's `max_steps`, `max_tokens` and `max_cost_usd` is the value in its
-  specification, capped by what the parent has left. Without a value, it is an equal share of what the parent
-  has left, of which the parent keeps one share, and for `max_steps` also two steps, to join and to act on the
-  join.
+* When a `spawn` executes, the runtime first computes, for each of `max_steps`, `max_tokens` and
+  `max_cost_usd` that the parent has, what the parent has left: its limit, less what counts as used against it
+  (its own consumption, that of its ended children and what its other children hold in reserve), and for
+  `max_steps` less two more steps, which the parent keeps to join and to act on the join. Taking the
+  specifications in order, a child that names a value gets it capped by what is still left, and what it gets
+  is no longer left for the children after it. Each child without a value gets an equal share of what remains then, of which the
+  parent keeps one share; integer shares are rounded down. A limit the parent does not have is, for each
+  child, the value its specification names, or none.
 * A child's `max_elapsed_ms` is capped by the parent's remaining active time, and its `max_concurrency` by the
   parent's.
 * The parent **reserves** these amounts: until it observes the child's end, they count as used by the parent.
   The child's actual consumption then replaces them.
 * A `spawn` for which a capped value or a share falls below a limit's minimum fails with `validation_failed`,
   `data.reason` `budget`, `data.bound` the member of `Budget` and `data.limit` the largest value the parent
-  could give.
+  could give (what was still left). For `max_cost_usd`, whose minimum is 0, a named value capped to 0 and a
+  share of 0 count as below it; a child that names 0 gets 0. The first such value, in the order of the members
+  of `Budget` and then of the children, is the one reported.
 * The parent's `usage` includes the steps, tokens and cost of its ended children. Its `elapsed_ms` is its own,
   because children run while the parent's time counts.
 * `budget_exceeded` of a parent carries the reserved part of `used` in `data.reserved`.
@@ -3704,8 +3721,9 @@ A `spawn` action creates one child run per item. A child is a run of its own: it
 event log and a result, and a host observes and resolves it under its own run ID, which the parent's
 `child.started` event announces. A child inherits the configuration of its parent with these restrictions:
 
-* Its grants are the parent's, or the subset named in the child specification. A specification that names a
-  grant the parent lacks is rejected: the `spawn` fails with `validation_failed` and creates no child.
+* Its grants are the parent's, or the subset named in the child specification (an empty `grants` names none;
+  an absent one, the parent's). A specification that names a grant the parent lacks is rejected: the `spawn`
+  fails with `validation_failed` and creates no child.
 * Its limits are those in the child specification, each capped by what the parent has left, or a share of it
   (section 10.8). Whatever a child consumes also counts against the parent.
 * Its task is the specification's `input`, and its controller the one the specification names, else the
@@ -3740,6 +3758,14 @@ The reference runtime's bounds are its settings `children.per_spawn`, `children.
 parent's log. At most `max_concurrency` children (section 10.8) are admitted and executed. The others wait
 until an admitted child ends: they are `running` with only `run.started` in their log. A waiting child
 consumes no active time, `resume` changes nothing for it, and a signal to it is queued for its first decision.
+The runtime itself activates only admitted children that are `running` (a child waiting for the host is
+recovered by `resolve`, as any run, section 10.3), never a waiting one. A child's first activation is not a
+recovery and appends no `run.resumed`; a child that cannot be activated (its controller cannot be created, for
+example) fails with that error, so that its parent does not wait for it forever.
+
+*While the parent waits for a decision*, nothing of its children is recorded in its log: a child's end and the
+admission of a waiting child are recorded once the decision is accepted. A decide request sent again after a
+recovery therefore has the same content (section 10.3).
 
 *Join.* `join` waits for children to end and returns one `ChildResult` each, with the child's diffs and
 evidence, so that the parent can resolve conflicts and verify (sections 6.2, 6.4).
@@ -3750,6 +3776,11 @@ evidence, so that the parent can resolve conflicts and verify (sections 6.2, 6.4
   `/runs` (also when the action has no `runs`), `data.reason` `too_large`, `data.limit` and `data.size` in
   bytes, and joins nothing; the controller can join fewer children at a time. The reference runtime's bound is
   its setting `children.join_bytes`.
+* The children's evidence joins the parent's ledger, so the bounds of section 5.3 apply to it: a `join` with an
+  evidence item larger than the runtime's bound on one item, or that would take the parent's evidence for one
+  revision over the bound on it, fails the same way (`data.path` `/runs`, `data.reason` `too_large`), with
+  `data.bound` naming the bound (`results.evidence_item_bytes` or `results.revision_evidence_bytes`),
+  `data.limit` and `data.size`, and joins nothing.
 * A child's `finish` output larger than the runtime's bound fails the child with `controller_failed`, whose
   `data.cause` is `validation_failed` with `data.stage` `output`, `data.path` `/output` and `data.reason`
   `too_large` (the reference runtime's bound: `children.output_bytes`).
@@ -3761,7 +3792,13 @@ requests.
 *End of the parent.* When a run ends, however it ends, the runtime cancels each of its children that has not
 ended: `run.cancelled`, with a `reason` that names the parent (the reference runtime: `the parent run <id>
 ended`). Cancelling a parent therefore cancels its children. A child that ends after its parent produces no
-`child.finished`, and what it consumes after the parent ended is not part of the parent's `usage`.
+`child.finished`, and what it consumes after the parent ended is not part of the parent's `usage`. A request a
+child had pending is invalidated with it: a later `resolve` of it fails with `request_not_pending`
+(section 8.7).
+
+*Recovery.* A child is recovered like any run (section 10.3). The children of a runtime process that died are
+taken over when their leases end: when they expire, or at once by `resume` or by a runtime that knows the owner
+ended.
 
 *What the host sees.* `child.started` and `child.finished` in the parent's log, `run.started` with `parent`
 in the child's log, and each child's own log and `result` under its run ID.
@@ -3774,7 +3811,7 @@ guarantees for a call at each level (revision 1.4):
 | Level | Guarantee |
 |---|---|
 | `none` | Nothing beyond the protocol. The tool may run inside a trusted process. |
-| `process` | The call runs in a separate process that the runtime started: a scrubbed environment, its own process group, a deadline after which the whole group is ended, and output caps. That process and everything it starts are ended with the runtime, however the runtime ends. |
+| `process` | The call runs in a separate process that the runtime started: a scrubbed environment, its own process group, a deadline after which the whole group is ended, and output caps. That process and everything it starts that stays in its process group are ended with the runtime, however the runtime ends. A descendant that leaves the group (on POSIX systems with `setsid`) is not guaranteed to be ended at this level, by the deadline or with the runtime; at `sandbox` it is. |
 | `sandbox` | Everything of `process`, and also: no network; its own process namespace, so that nothing it starts outlives it; a file system that is read-only except the call's workspace directories and a private temporary directory; the home directory of the runtime's user replaced by an empty one; and no gain of privileges by executing a program. |
 
 Who provides the level:
@@ -3784,12 +3821,19 @@ Who provides the level:
 * **Process workers** (section 9) are started by the runtime, which contains them: a worker runs, as a whole,
   at the highest level that the tools it provides declare. A worker that provides a `sandbox` tool therefore
   has no network for any of its tools; a tool that needs the network belongs in another worker. A sandboxed
-  worker can write only the workspaces of its run that exist when it starts and a private temporary directory.
+  worker can write only the workspaces of its own run, also those created after it starts, and a private
+  temporary directory.
 * **Tools served by a host** (section 8.12) **or a remote worker** (section 11.6) run in that peer, in a process
   the runtime did not start and cannot contain. By default the runtime accepts the level such a tool declares
   as the peer's claim about how it runs its tool, and that peer is responsible for providing it. A runtime's
   settings MAY refuse such claims: a tool served by a host or a remote worker that declares `process` or
   `sandbox` is then disabled with `isolation_unavailable` and `data.reason` `not_contained`.
+
+*No network* means no network interface: a Unix-domain socket on a path that the call can read is reached
+through the file system. The reference runtime hides the usual places of session sockets (on Linux `/run`,
+`/var/run` and the directory `XDG_RUNTIME_DIR` names) and removes the variables that name such sockets
+(`DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `XDG_RUNTIME_DIR`)
+from the environment; a socket bound on another readable path stays reachable.
 
 A level is available on a machine only if the runtime can provide every guarantee of it there; a runtime finds
 out by trying, and a level whose setup fails is not available. If the runtime cannot provide the level a tool
@@ -3803,8 +3847,13 @@ macOS, where a tool that requires it fails with `isolation_unavailable` and `dat
 `process` is provided with job objects, through the crate `reins-sys`, which wraps the `win32job` crate in safe
 code: the runtime places itself in a job that ends every process in it when the runtime ends, however it ends,
 and every process it starts, with everything that process starts, is ended when its call ends or its deadline
-passes. The runtime enforces no resource limits on Windows: its settings `workers.limits` and `tools.limits`
-are refused there when the settings are loaded, naming the member.
+passes; a job reaches every descendant, so on Windows `process` also ends a descendant that leaves its process
+group. On Linux and macOS `process` uses the process group, which a `setsid` descendant leaves; the Linux
+`sandbox` reaches it through its own process namespace. The runtime enforces no resource limits on Windows:
+its settings `workers.limits` and `tools.limits` are refused there when the settings are loaded, naming the
+member. A sandboxed worker of the reference runtime writes its run's directory of workspace copies,
+`<state_dir>/workspaces/runs/<run>`, and the root of the run's `local` workspace; a run whose `start` fails
+after its sandboxed worker started keeps that directory, empty.
 
 ### 10.13 Context provenance
 
@@ -4738,3 +4787,8 @@ follows. Each is normative where it is stated above; the list is an index.
 | Revision identifiers are comparable across a run and its descendants; joined evidence keeps the child's binding (revision 1.4). | 10.9, 10.10 |
 | Script controllers journal `spawn` and `join` like the other actions; `journal-echo` has steps for them and for the input loop of MCP tools (revision 1.4). | 6.8 |
 | The isolation levels are defined by what the runtime guarantees; process workers run contained at the highest level their tools declare; the levels that hosts and remote workers claim may be refused; `isolation_unavailable` says why a level is not provided; `sandbox` is not provided on Windows or macOS, and `process` on Windows uses job objects (revision 1.4). | 4.3, 5.2, 10.12, 12 |
+| What a parent has left for its children: its limit less what counts as used, and for `max_steps` less two steps it keeps; named values are capped in the order of the specifications, the others get equal shares of the rest; a `max_cost_usd` capped to 0 or a share of 0 refuses the `spawn` (revision 1.4). | 10.8 |
+| While a parent waits for a decision nothing of its children is recorded; a child's first activation appends no `run.resumed`; a pending request of a child whose parent ended is invalidated; the children's evidence is bounded at `join` like a tool's (revision 1.4). | 10.11 |
+| A final state recorded by a process that does not hold the run ends its lease; an approval's binding is verified before the first start of the call only (revision 1.4). | 10.3, 10.4 |
+| `grants: []` names no grant, an absent `grants` the parent's; a reader of a `spawn` or `join` entry treats nested `null` members as absent; an input request of a kind the client did not declare fails with `undeclared_input` (revision 1.4). | 6.4, 6.8.3, 6.8.8 |
+| `process` ends the descendants that stay in the call's process group; a descendant that leaves it is ended at `sandbox` (and on Windows by the job); *no network* does not cover Unix-domain sockets on readable paths (revision 1.4). | 10.12 |

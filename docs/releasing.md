@@ -11,6 +11,7 @@ commit; no automation here holds credentials or publishes anything.
 |---|---|---|---|---|
 | `reins-protocol` | crates.io | `protocol/` | cargo | Ships `README.md` (the specification), `VERSIONING.md` and `schema/`, not the fixtures (its `include` list). |
 | `reins-core` | crates.io | `core/` | cargo | |
+| `reins-sys` | crates.io | `sys/` | cargo | Windows job objects in safe code over `win32job` 2.1; empty on every other platform. `reins-tools`, `reins-mcp` and `reins-runtime` depend on it for Windows targets. It enforces no resource limits (`win32job` has none for memory or CPU time). |
 | `reins-models` | crates.io | `adapters/models/` | cargo | |
 | `reins-tools` | crates.io | `adapters/tools/` | cargo | |
 | `reins-sqlite` | crates.io | `adapters/sqlite/` | cargo | Compiles SQLite from C source: users need a C compiler. |
@@ -29,19 +30,23 @@ classifier `Private :: Do Not Upload`, which PyPI refuses, and the Go modules of
 fixtures and tools, which live in the repository.
 
 Every package is at **0.1.0** and speaks protocol version 1. The specification is at revision 1.4, which is
-unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phases 1 and 2
-are written and implemented by every package, phases 3 and 4 are not done yet. The last completed revision is 1.3
+unreleased and built over the four phases of step 8 ([`roadmap.md`](roadmap.md), section 4): phases 1 to 3
+are written and implemented by every package, phase 4 is not done yet. The last completed revision is 1.3
 (the HTTP binding, remote workers and `path_args` of step 7; revision 1.2 before it). The minimum Rust versions were verified with the lock file of
 the repository (section 6) before step 8: 1.85 for `reins-protocol`, `reins-core` and `reins-mcp`; 1.88 for
 `reins-models`; 1.89 for `reins-sqlite` and `reins-runtime`. Since phase 2 of step 8, `reins-tools` locks files
 with the standard library (`File::try_lock` and `File::try_lock_shared`, stable since Rust 1.89), and so does
-`reins-sqlite`. The manifests declare what follows from that: 1.85 for `reins-protocol`, `reins-core` and
+`reins-sqlite`. At the end of phase 2 the manifests declared what follows from that: 1.85 for `reins-protocol`, `reins-core` and
 `reins-mcp` (the workspace's `rust-version`); 1.88 for `reins-models`, which depends on neither; 1.89 for
 `reins-tools`, `reins-sqlite`, `reins-runtime`, and for `reins-coding`, `reins-bench` and the facade, which
 depend on `reins-tools`. The declared versions were checked against the code without the older toolchains:
 `cargo clippy` with the lint `clippy::incompatible_msrv` finds no standard library item newer than 1.85 in
 `reins-protocol`, `reins-core` and `reins-mcp`, and no dependency of theirs in the lock file declares a
-`rust-version` above 1.85. Run the checks of section 3 with the toolchains before a release.
+`rust-version` above 1.85. Since phase 3 of step 8, `reins-mcp` declares 1.88: its default feature `http` links
+`reins-models`, whose HTTP client needs 1.88 in the versions of the lock file, and cargo's `rust-version` is per
+package, with or without the feature. The new crate `reins-sys` declares the workspace's 1.85; its dependencies
+for Windows (`win32job` 2.1.0, which declares none, `windows` 0.62.2 with 1.82 and `thiserror` 1.0.69 with
+1.61) declare nothing above it. Run the checks of section 3 with the toolchains before a release.
 
 ## 2. Prerequisites only the owner can meet
 
@@ -129,8 +134,8 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
 
    ```sh
    export CARGO_TARGET_DIR=/tmp/reins-msrv
-   cargo +1.85.0 check --locked -p reins-protocol -p reins-core -p reins-mcp
-   cargo +1.88.0 check --locked -p reins-models
+   cargo +1.85.0 check --locked -p reins-protocol -p reins-core -p reins-sys
+   cargo +1.88.0 check --locked -p reins-models -p reins-mcp
    cargo +1.89.0 check --locked -p reins-tools -p reins-sqlite -p reins-coding -p reins
    cargo +1.89.0 check --locked --workspace --all-features
    rm -rf /tmp/reins-msrv; unset CARGO_TARGET_DIR
@@ -152,6 +157,42 @@ nothing). Every step must pass; a red step is fixed in a commit before the relea
    release, run `cargo test --workspace` on a Windows machine (the tests that need `python3` or POSIX are
    ignored there; `platform_gates` checks that each one is marked) and on a Mac. Until that has been done, the
    release notes say that Windows and macOS are built (Windows) or type-checked (macOS) but not tested.
+
+   **The owner's Windows test run** (step 8, phase 3). What phase 3 verified is: Windows: built and linked
+   (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only.
+   So the Windows code of phase 3 has never run: the job objects of `reins-sys`, the job the runtime
+   puts itself in at start, the console signals (Ctrl-C, Ctrl-Break, closing the console, log-off, shutdown),
+   the launcher's nested job and the Windows `kill_group` of `reins-tools` and `reins-mcp`. On a Windows machine
+   (Windows 8 or later, which nests jobs), with Python installed as `python`:
+
+   ```sh
+   cargo test -p reins-sys -p reins-tools
+   cargo test -p reins-runtime --test lifecycle workers_die_when_the_runtime_is_killed
+   cargo test --workspace
+   ```
+
+   The first runs the Windows-only tests of `sys/tests/job.rs` (`processes_in_a_job_end_when_its_handle_closes`,
+   `a_raw_handle_can_be_assigned`, `a_grandchild_ends_with_the_job`,
+   `closing_a_job_ends_only_its_own_processes`) and the `reins-tools` tests that run on Windows; the second, the
+   Windows twin of `adversarial_process.rs` (a runtime ended with `TerminateProcess` takes its worker along); it
+   needs `python` on `PATH`. Then check by hand that `reins-runtime` refuses `workers.limits` and `tools.limits`
+   at load, naming the member (`tools.limits.memory_mb: ...`): **Windows enforces no resource limits** (the
+   owner's decision for phase 3: `reins-sys` over `win32job`, which has no memory or CPU-time limit; point 5 of
+   section 10.2 of the build plan is not done), and the release notes must say so. There is no sandbox on
+   Windows or macOS.
+
+   **On a Mac**, the launcher's parent watch (`getppid` polling every 100 ms) has only been type-checked, and
+   its tests are Linux-only (they read `/proc`): `cargo test --workspace` runs the rest (in
+   `cargo test -p reins-tools --test launch`, the exit codes and signals, a parent already gone and the limits'
+   bounds). Check by hand that a worker started by `reins-runtime` ends within a second when the runtime is
+   killed with `kill -9`, and that `tools.limits.memory_mb` is refused at load (macOS cannot enforce it).
+
+   **On Linux**, the sandbox tests skip, saying so, where user namespaces are not available; on the release
+   machine make them fail instead:
+
+   ```sh
+   REINS_REQUIRE_SANDBOX=1 cargo test -p reins-tools --test sandbox
+   ```
 
 4. **Go** (Go 1.24 or later; the tests build `reins-runtime` themselves):
 
@@ -257,10 +298,13 @@ allow uploading a file name twice), so every command runs once.
    ```
 
    The order cargo uses, and the order to follow with an older cargo (`cargo publish -p <crate>`, one at a
-   time, each after the previous one appears on crates.io): `reins-protocol`; `reins-core`; `reins-mcp`,
-   `reins-models`, `reins-sqlite`, `reins-tools` (any order among them); `reins-coding` (it depends on
-   `reins-tools` and has `reins-models` as a dev-dependency, so both must be published first); then `reins` and
-   `reins-runtime`.
+   time, each after the previous one appears on crates.io): `reins-protocol`; `reins-core`; `reins-sys` (it
+   depends on no crate of the workspace, so it may also go first; `reins-tools`, `reins-mcp` and `reins-runtime`
+   depend on it for Windows targets); `reins-models`, `reins-sqlite`, `reins-tools` (any order among them);
+   `reins-mcp` (since phase 3 of step 8 it depends on `reins-models`, and has `reins-tools` as a
+   dev-dependency); `reins-coding` (it depends on `reins-tools` and has `reins-models` as a dev-dependency, so
+   both must be published first); then `reins` and `reins-runtime`. The dry runs of section 6 were made before
+   `reins-sys` existed.
 2. **Python.** Build in a virtual environment, from the clean checkout. The build writes `build/` and
    `src/reins.egg-info` into `bindings/python`; the last command removes them:
 
@@ -441,7 +485,7 @@ licence `Apache-2.0` (text in `LICENSE`, copied into every package directory), r
 
 * `Cargo.toml` (`[workspace.package]`, inherited by every crate): version, edition, `rust-version` 1.85,
   licence, repository, homepage, keywords, categories (`development-tools`). Each crate sets `description` and
-  `readme`; `reins-models` sets `rust-version` 1.88; `reins-tools`, `reins-sqlite`, `reins-runtime`,
+  `readme`; `reins-models` and `reins-mcp` set `rust-version` 1.88; `reins-tools`, `reins-sqlite`, `reins-runtime`,
   `reins-coding`, `reins-bench` and the facade set 1.89 (section 1). `reins-protocol`, the facade and `reins-bench` have `include` lists.
 * `bindings/python/pyproject.toml`: `license` as an SPDX expression and `license-files` (setuptools 77 or later), keywords,
   classifiers (development status alpha, Linux, typed), project URLs (home page, repository, documentation,

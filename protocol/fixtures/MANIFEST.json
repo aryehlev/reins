@@ -5375,8 +5375,8 @@
     "fixtures/journal/echo-spawn-join-bad-arguments.jsonl": {
       "schema": "schema/controller.schema.json",
       "script": "journal-echo",
-      "pairs": 3,
-      "sha256": "2242708a26ed234d875279ca6ed36856e52f62df256b69759b5bdbcb14989d73"
+      "pairs": 5,
+      "sha256": "cde436e450aa3b8fc41c3db2843c3c9ade12778ea60d0bf41098c393d6574a8e"
     },
     "fixtures/journal/echo-spawn-join-refused.jsonl": {
       "schema": "schema/controller.schema.json",

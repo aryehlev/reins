@@ -410,6 +410,73 @@ pub(crate) fn evidence_over(
     None
 }
 
+/// The evidence a `join` would record in this run (each joined item keeps its child's binding,
+/// section 10.9), against the bounds of section 5.3 here: each item, as its tool returned it,
+/// within `evidence_item_bytes`, and the evidence of each revision (what `ledger` holds for it,
+/// plus the joined items bound to it, in order) within `revision_evidence_bytes`. Evidence is
+/// never dropped to make it fit: the join is refused with `validation_failed`, stage `input`,
+/// path `/runs`, `data.reason` `too_large`, `limit`, `bound` and `size` (bytes).
+pub(crate) fn joined_evidence_over<'a>(
+    limits: &ResultLimits,
+    ledger: &[BoundEvidence],
+    joined: impl IntoIterator<Item = &'a BoundEvidence>,
+) -> Option<ErrorObject> {
+    let mut totals: Vec<(Option<&'a reins_protocol::ident::RevisionId>, u64)> = Vec::new();
+    for item in joined {
+        let unbound = Evidence {
+            name: item.name.clone(),
+            passed: item.passed,
+            summary: item.summary.clone(),
+            data: item.data.clone(),
+        };
+        let size = json_size(&unbound);
+        if size > limits.evidence_item_bytes {
+            return Some(join_evidence_limit(
+                limits.evidence_item_bytes,
+                ResultLimits::EVIDENCE_ITEM_BOUND,
+                size,
+            ));
+        }
+        let revision = item.revision.as_ref();
+        let index = match totals.iter().position(|(seen, _)| *seen == revision) {
+            Some(index) => index,
+            None => {
+                let recorded = ledger
+                    .iter()
+                    .filter(|recorded| recorded.revision.as_ref() == revision)
+                    .map(json_size)
+                    .fold(0u64, u64::saturating_add);
+                totals.push((revision, recorded));
+                totals.len() - 1
+            }
+        };
+        let total = totals[index].1.saturating_add(json_size(item));
+        totals[index].1 = total;
+        if total > limits.revision_evidence_bytes {
+            return Some(join_evidence_limit(
+                limits.revision_evidence_bytes,
+                ResultLimits::REVISION_EVIDENCE_BOUND,
+                total,
+            ));
+        }
+    }
+    None
+}
+
+fn join_evidence_limit(limit: u64, bound: &str, size: u64) -> ErrorObject {
+    errors::action_refused(
+        "/runs",
+        "too_large",
+        format!(
+            "the evidence the join would record exceeds {bound} ({size} bytes, at most {limit}): \
+             evidence is never dropped to make it fit"
+        ),
+    )
+    .with_data("limit", limit)
+    .with_data("bound", bound)
+    .with_data("size", size)
+}
+
 fn evidence_limit(tool: &str, index: usize, limit: u64, bound: &str, size: u64) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::ValidationFailed,

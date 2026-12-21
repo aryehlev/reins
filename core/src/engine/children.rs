@@ -967,6 +967,28 @@ impl Inner {
 
         let mut cell = active.cell.lock().await;
         if !Self::current(&cell, &phase) {
+            // The run moved on while its children were created. When it ended meanwhile (a
+            // cancel), the cascade of its end looked for children this loop had not created
+            // yet: cancel them now that every create is done (write C1 again; a child that
+            // ended already stays as it is). A run that ended in another engine is read from
+            // the store.
+            let (here, alive) = (cell.record.clone(), cell.alive);
+            drop(cell);
+            let ended = if here.status.is_final() {
+                Some(here)
+            } else if !alive {
+                match self.store.load(&record.run).await {
+                    Ok(Some(stored)) => serde_json::from_value::<RunRecord>(stored.record)
+                        .ok()
+                        .filter(|stored| stored.status.is_final()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(ended) = ended {
+                self.cascade(&ended).await;
+            }
             return Flow::Continue;
         }
         if let Err(failure) = outcome {
@@ -1375,6 +1397,17 @@ impl Inner {
             .with_data("bound", ChildSettings::JOIN_BOUND)
             .with_data("limit", limit)
             .with_data("size", size);
+            Input::JoinRefused { error }
+        } else if let Some(error) = super::bounds::joined_evidence_over(
+            &self.results,
+            &record.ledger,
+            value
+                .children
+                .iter()
+                .flat_map(|child| child.evidence.iter()),
+        ) {
+            // The joined evidence would exceed what this run records for one revision (or for
+            // one item): refused like a join too large, and nothing is recorded.
             Input::JoinRefused { error }
         } else {
             Input::Joined {

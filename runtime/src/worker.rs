@@ -172,17 +172,29 @@ pub(crate) struct Containment {
     /// `workers.limits`.
     pub limits: Limits,
     /// The sandbox, when this machine provides the level `sandbox` (Linux with the launcher
-    /// and `unshare`); its `writable` holds the directories every run may write (the state
-    /// directory's workspace copies), to which a run adds its own.
+    /// and `unshare`); its `writable` is empty: a run adds its own directories
+    /// ([`sandbox_for`](Self::sandbox_for)).
     pub sandbox: Option<Sandbox>,
+    /// The provider of the runs' workspace copies: a sandboxed worker may write the directory
+    /// of its own run there, and no other run's.
+    pub workspaces: Option<reins_tools::DirWorkspaces>,
     /// The sandbox memo.
     pub memo: Arc<SandboxMemo>,
 }
 
 impl Containment {
-    /// The sandbox of a worker of a run whose local workspace root (if any) is `root`.
-    pub(crate) fn sandbox_for(&self, root: Option<&Path>) -> Option<Sandbox> {
+    /// The sandbox of a worker of `run`, whose local workspace root (if any) is `root`: it may
+    /// write the run's directory of workspace copies (created now, as the sandbox binds it before
+    /// the run's first workspace exists) and that root. `None` (no sandbox) when the directory
+    /// cannot be created.
+    pub(crate) fn sandbox_for(&self, run: &RunId, root: Option<&Path>) -> Option<Sandbox> {
         let mut sandbox = self.sandbox.clone()?;
+        if let Some(workspaces) = &self.workspaces {
+            let dir = workspaces.run_dir(run);
+            std::fs::create_dir_all(&dir).ok()?;
+            let dir = dir.canonicalize().ok()?;
+            sandbox.writable.push(dir);
+        }
         if let Some(root) = root.filter(|root| root.is_absolute() && root.is_dir()) {
             let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
             if root.parent().is_some() && !sandbox.writable.contains(&root) {

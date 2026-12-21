@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::error::errors;
 use reins_core::hash::digest;
-use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
+use reins_core::tool::{PatchRef, Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_core::workspace::{Workspace, MAX_LIST_ENTRIES};
 use reins_protocol::common::{
     ArtifactKind, ArtifactRef, BaseHashes, ChangeKind, EffectClass, FileChange, ToolSpec,
@@ -985,17 +985,24 @@ fn diff_ref_arg(args: &Map<String, Value>) -> Result<Option<(RunId, ArtifactId)>
 
 /// A joined child's diff, parsed: `not_a_diff` when it is not a usable diff.
 fn parse_joined(joined: &JoinedDiff, child: &RunId) -> Result<vdiff::Parsed, ErrorObject> {
+    parse_child_diff(&joined.text, &joined.diff.reference, child)
+}
+
+/// The text of the diff `reference` of the child run `child`, parsed: `not_a_diff` when it is
+/// not a usable diff.
+fn parse_child_diff(
+    text: &str,
+    reference: &ArtifactId,
+    child: &RunId,
+) -> Result<vdiff::Parsed, ErrorObject> {
     let not_a_diff = |why: String| {
         errors::action_refused(
             "/diff_ref/ref",
             crate::artifacts::NOT_A_DIFF,
-            format!(
-                "the diff {} of the child run {child} {why}",
-                joined.diff.reference
-            ),
+            format!("the diff {reference} of the child run {child} {why}"),
         )
     };
-    let parsed = vdiff::parse(&joined.text)
+    let parsed = vdiff::parse(text)
         .map_err(|problem| not_a_diff(format!("is not a usable diff: {problem}")))?;
     for path in parsed.paths() {
         crate::path::normalize(&path).map_err(|reason| error::bad_path(&path, reason))?;
@@ -1115,7 +1122,56 @@ impl ApplyPatch {
         Ok(joined)
     }
 
-    /// Apply the diff of a joined child (`diff_ref`), after the overlap check.
+    /// Apply the diff of a joined child (`diff_ref`) that the engine resolved
+    /// ([`ToolCall::patch`]) and checked for overlaps before it asked the policy, bound to the
+    /// digests the call was authorized with.
+    async fn apply_resolved(
+        &self,
+        call: &ToolCall,
+        workspace: Arc<dyn Workspace>,
+        (child, reference): (&RunId, &ArtifactId),
+        text: &str,
+    ) -> Result<ToolOutput, ErrorObject> {
+        let parsed = parse_child_diff(text, reference, child)?;
+        let current = workspace.revision().await?;
+        if parsed.sections.is_empty() {
+            // The child changed nothing: there is nothing to apply.
+            return self
+                .output(
+                    call,
+                    workspace.as_ref(),
+                    &parsed,
+                    &BaseHashes::new(),
+                    (&current, &current),
+                    false,
+                )
+                .await;
+        }
+        let base = match &call.base_hashes {
+            Some(base) => base.clone(),
+            None => {
+                let mut base = BaseHashes::new();
+                for path in parsed.paths() {
+                    let digest = workspace.hash(&path).await?;
+                    base.insert(path, digest);
+                }
+                base
+            }
+        };
+        let revision = workspace.apply_diff(text, &base).await?;
+        self.output(
+            call,
+            workspace.as_ref(),
+            &parsed,
+            &base,
+            (&current, &revision),
+            false,
+        )
+        .await
+    }
+
+    /// Apply the diff of a joined child (`diff_ref`) read through the sink, after the overlap
+    /// check: for a call the engine did not resolve ([`ToolCall::patch`] is `None`).
     async fn apply_joined(
         &self,
         call: &ToolCall,
@@ -1419,6 +1475,21 @@ impl Tool for ApplyPatch {
         string(args, "patch").ok().flatten().map(str::to_owned)
     }
 
+    /// A `diff_ref` call names the diff of a joined child: the engine resolves it before the
+    /// policy is asked and gives the text in [`ToolCall::patch`].
+    fn patch_ref(&self, args: &Map<String, Value>) -> Option<PatchRef> {
+        diff_ref_arg(args)
+            .ok()
+            .flatten()
+            .map(|(run, reference)| PatchRef::new(run, reference))
+    }
+
+    /// The paths of a diff as this tool reads it (verified diffs, renames and binary sections
+    /// included).
+    fn patch_paths(&self, text: &str) -> Option<Vec<String>> {
+        vdiff::parse(text).ok().map(|parsed| parsed.paths())
+    }
+
     async fn invoke(
         &self,
         call: ToolCall,
@@ -1427,9 +1498,16 @@ impl Tool for ApplyPatch {
     ) -> Result<ToolOutput, ErrorObject> {
         let workspace = workspace(&call)?;
         if let Some((child, reference)) = diff_ref_arg(&call.args)? {
-            return self
-                .apply_joined(&call, workspace, &child, &reference)
-                .await;
+            return match &call.patch {
+                Some(text) => {
+                    self.apply_resolved(&call, workspace, (&child, &reference), text)
+                        .await
+                }
+                None => {
+                    self.apply_joined(&call, workspace, &child, &reference)
+                        .await
+                }
+            };
         }
         let parsed = parse_patch(&call.args)?;
         let text = required(&call.args, "patch")?;
@@ -1460,10 +1538,23 @@ impl Tool for ApplyPatch {
     async fn reconcile(&self, call: ToolCall) -> Reconciliation {
         match diff_ref_arg(&call.args) {
             Ok(Some((child, reference))) => {
-                return self
-                    .reconcile_joined(&call, &child, &reference)
-                    .await
-                    .unwrap_or(Reconciliation::Unknown);
+                let (Some(text), Some(workspace)) = (&call.patch, call.workspace.clone()) else {
+                    return self
+                        .reconcile_joined(&call, &child, &reference)
+                        .await
+                        .unwrap_or(Reconciliation::Unknown);
+                };
+                // The diff the engine resolved, against the digests the call was bound to.
+                let Ok(parsed) = parse_child_diff(text, &reference, &child) else {
+                    return Reconciliation::Unknown;
+                };
+                if parsed.sections.is_empty() {
+                    return Reconciliation::NotApplied;
+                }
+                let Some(base) = call.base_hashes.clone() else {
+                    return Reconciliation::Unknown;
+                };
+                return self.reconciled(&call, workspace, &parsed, &base).await;
             }
             Ok(None) => {}
             Err(_) => return Reconciliation::Unknown,

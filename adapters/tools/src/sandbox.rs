@@ -8,8 +8,12 @@
 //! 2. a descriptor (`O_PATH`) is opened on each writable directory, before anything hides it;
 //! 3. every mount of `/proc/self/mountinfo` is remounted read-only (a bind remount), keeping
 //!    its `nosuid`, `nodev`, `noexec` and access-time flags, which the kernel locks;
-//! 4. an empty `tmpfs` replaces the temporary directory (mode 1777) and the home directory
-//!    (mode 0700; unless it is `/` or does not exist), the outer one first;
+//! 4. an empty `tmpfs` replaces the temporary directory (mode 1777), the home directory
+//!    (mode 0700; unless it is `/` or does not exist), the directories of the machine's runtime
+//!    sockets ([`RUNTIME_DIRS`], mode 0755: the session and system buses, systemd, the users'
+//!    runtime directories, container daemons, agents), keeping only the symbolic links at their
+//!    top level, and the session's runtime directory named by `XDG_RUNTIME_DIR` (mode 0700), the
+//!    outer one first;
 //! 5. each writable directory is bound back from its descriptor (its mount point is created
 //!    first if a `tmpfs` now hides it) and that bind is remounted read-write;
 //! 6. a fresh `proc` is mounted on `/proc`, so the program sees its own PID namespace only;
@@ -20,14 +24,18 @@
 //!    file capabilities);
 //! 9. it returns to its working directory, through the new mounts.
 //!
+//! The program's environment loses the variables that name a session's sockets
+//! ([`SESSION_VARIABLES`]).
+//!
 //! Any failure ends the stage with one line on standard error and exit code 125
 //! ([`SETUP_FAILED`](crate::launch::SETUP_FAILED)), before the program ran: the executor's probe
 //! performs the whole sequence once, so a machine where a step fails does not offer `sandbox`.
 //!
-//! Limits: a Unix socket the host binds on a path the sandbox can read stays reachable (the
-//! network namespace removes network interfaces, not the file system's sockets); the `tmpfs`
-//! mounts are bounded only by the kernel's default (half the memory) and the program's
-//! `file_size_mb` limit; programs installed under the home directory are hidden with it.
+//! Limits: a Unix socket the host binds on another path the sandbox can read stays reachable
+//! (the network namespace removes network interfaces and abstract sockets, not the file
+//! system's sockets); the `tmpfs` mounts are bounded only by the kernel's default (half the
+//! memory) and the program's `file_size_mb` limit; programs installed under the home directory
+//! are hidden with it.
 
 use std::ffi::OsString;
 use std::fs;
@@ -38,6 +46,28 @@ use std::path::{Path, PathBuf};
 use rustix::fs::{Mode, OFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags};
 use rustix::thread::{CapabilitySet, CapabilitySets};
+
+/// The directories of the machine's runtime sockets, replaced by empty ones.
+pub(crate) const RUNTIME_DIRS: [&str; 2] = ["/run", "/var/run"];
+
+/// The variables that name a session's sockets, removed from the program's environment.
+pub(crate) const SESSION_VARIABLES: [&str; 5] = [
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "XDG_RUNTIME_DIR",
+];
+
+/// A directory replaced by an empty `tmpfs`.
+#[derive(Debug)]
+struct Private {
+    dir: PathBuf,
+    mode: &'static std::ffi::CStr,
+    /// The symbolic links at its top level, made again in the empty one (`/run/current-system`
+    /// on NixOS, `/run/shm`, ...).
+    links: Vec<(OsString, PathBuf)>,
+}
 
 /// What `--sandbox-exec` sets up.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +121,7 @@ pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
         .map_err(|error| format!("cannot make {} read-only: {error}", mount.point.display()))?;
     }
 
-    for (dir, mode) in private_dirs(setup)? {
+    for Private { dir, mode, links } in private_dirs(setup)? {
         if !dir.exists() {
             fs::create_dir_all(&dir).map_err(|error| {
                 format!("cannot create the mount point {}: {error}", dir.display())
@@ -105,6 +135,14 @@ pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
             Some(mode),
         )
         .map_err(|error| format!("cannot replace {} by an empty one: {error}", dir.display()))?;
+        for (name, target) in links {
+            std::os::unix::fs::symlink(&target, dir.join(&name)).map_err(|error| {
+                format!(
+                    "cannot make the link {} again: {error}",
+                    dir.join(&name).display()
+                )
+            })?;
+        }
     }
 
     for (path, fd) in &writable {
@@ -142,7 +180,7 @@ pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
 }
 
 /// The directories replaced by an empty `tmpfs`, outer first, with the mount data.
-fn private_dirs(setup: &Setup) -> Result<Vec<(PathBuf, &'static std::ffi::CStr)>, String> {
+fn private_dirs(setup: &Setup) -> Result<Vec<Private>, String> {
     let tmp = fs::canonicalize(&setup.tmp).map_err(|error| {
         format!(
             "cannot find the temporary directory {}: {error}",
@@ -150,8 +188,30 @@ fn private_dirs(setup: &Setup) -> Result<Vec<(PathBuf, &'static std::ffi::CStr)>
         )
     })?;
     let mut dirs = Vec::new();
+    let mut push = |dir: PathBuf, mode, links| {
+        dirs.push(Private { dir, mode, links });
+    };
     if tmp.parent().is_some() {
-        dirs.push((tmp, c"mode=1777"));
+        push(tmp, c"mode=1777", Vec::new());
+    }
+    for name in RUNTIME_DIRS {
+        // A link (`/var/run` to `/run`) is the directory it names; one that is missing has
+        // nothing to hide.
+        if let Some(dir) = fs::canonicalize(name)
+            .ok()
+            .filter(|dir| dir.is_dir() && dir.parent().is_some())
+        {
+            let links = top_links(&dir)?;
+            push(dir, c"mode=0755", links);
+        }
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .filter(|dir| dir.is_dir() && dir.parent().is_some())
+    {
+        push(dir, c"mode=0700", Vec::new());
     }
     if let Some(home) = &setup.home {
         match fs::canonicalize(home) {
@@ -170,12 +230,28 @@ fn private_dirs(setup: &Setup) -> Result<Vec<(PathBuf, &'static std::ffi::CStr)>
                     home.display()
                 ))
             }
-            Ok(home) => dirs.push((home, c"mode=0700")),
+            Ok(home) => push(home, c"mode=0700", Vec::new()),
         }
     }
-    dirs.sort_by_key(|(dir, _)| depth(dir));
-    dirs.dedup_by(|a, b| a.0 == b.0);
+    dirs.sort_by_key(|private| depth(&private.dir));
+    dirs.dedup_by(|a, b| a.dir == b.dir);
     Ok(dirs)
+}
+
+/// The symbolic links directly in `dir`, with their targets.
+fn top_links(dir: &Path) -> Result<Vec<(OsString, PathBuf)>, String> {
+    let entries =
+        fs::read_dir(dir).map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
+    let mut links = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("cannot list {}: {error}", dir.display()))?;
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            if let Ok(target) = fs::read_link(entry.path()) {
+                links.push((entry.file_name(), target));
+            }
+        }
+    }
+    Ok(links)
 }
 
 fn depth(path: &Path) -> usize {
@@ -424,8 +500,23 @@ mod tests {
             tmp: dir.clone(),
         })
         .unwrap();
-        let order: Vec<&Path> = dirs.iter().map(|(path, _)| path.as_path()).collect();
+        // The temporary and home directories, then (when they exist) the runtime directories.
+        let order: Vec<&Path> = dirs
+            .iter()
+            .map(|private| private.dir.as_path())
+            .filter(|dir| dir.starts_with(&real))
+            .collect();
         assert_eq!(order, [real.as_path(), inner.as_path()]);
+        let depths: Vec<usize> = dirs.iter().map(|private| depth(&private.dir)).collect();
+        assert!(depths.windows(2).all(|pair| pair[0] <= pair[1]), "{dirs:?}");
+        if let Ok(run) = fs::canonicalize("/run") {
+            let hidden = dirs
+                .iter()
+                .find(|private| private.dir == run)
+                .unwrap_or_else(|| panic!("{dirs:?}"));
+            assert_eq!(hidden.links, top_links(&run).unwrap());
+            assert_eq!(dirs.iter().filter(|private| private.dir == run).count(), 1);
+        }
         let file = inner.join("file");
         fs::write(&file, b"x").unwrap();
         let error = private_dirs(&Setup {
@@ -441,14 +532,18 @@ mod tests {
             tmp: dir.clone(),
         })
         .unwrap();
-        assert_eq!(missing.len(), 1);
+        let under = |dirs: &[Private]| dirs.iter().filter(|p| p.dir.starts_with(&real)).count();
+        assert_eq!(under(&missing), 1);
         let root_home = private_dirs(&Setup {
             writable: Vec::new(),
             home: Some(PathBuf::from("/")),
             tmp: dir,
         })
         .unwrap();
-        assert_eq!(root_home.len(), 1);
+        assert_eq!(under(&root_home), 1);
+        assert!(root_home
+            .iter()
+            .all(|private| private.dir != Path::new("/")));
         fs::remove_dir_all(&inner).unwrap();
     }
 }

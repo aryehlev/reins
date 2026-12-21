@@ -71,9 +71,9 @@
 //! `unexpected_event`, `bad_journal`, `bad_arguments`, `awaited_outside` and `journal_limit` (with
 //! `data.limit` and `data.size`). Messages are for people and not normative. Arguments that
 //! cannot be hashed (not a JSON object or `null`), a name or workspace ID that is not valid, an
-//! input schema that is not a schema, a `spawn` without children, or a `join` whose runs are
-//! empty or name a run twice are `bad_arguments`: the decide call fails, the script does not see
-//! an error it could catch.
+//! input schema that is not a schema, a `spawn` without children or with a child that is not a
+//! child specification (section 6.4), or a `join` whose runs are empty or name a run twice are
+//! `bad_arguments`: the decide call fails, the script does not see an error it could catch.
 //!
 //! # Cost
 //!
@@ -130,6 +130,7 @@ use reins_protocol::controller::{
     Action, ChildResult, ChildSpec, ControllerEvent, Joined, Spawned, SpawnedChild, ToolOutput,
 };
 use reins_protocol::ident::{Digest, Name, RunId, WorkspaceId};
+use reins_protocol::schema::Definition;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
 
@@ -609,8 +610,9 @@ impl ScriptContext {
 
     /// Create child runs (capability `children`, sections 6.8.9 and 10.11): the key and run ID of
     /// each, in the order of `children`. It does not wait for them; [`join`](Self::join) does. A
-    /// refusal, such as `validation_failed`, is the error. An empty `children` fails the decide
-    /// call (`bad_arguments`).
+    /// refusal, such as `validation_failed`, is the error. An empty `children`, or a child that the
+    /// schema of a child specification refuses (section 6.4: for example a budget member below its
+    /// minimum, or a grant named twice), fails the decide call (`bad_arguments`).
     pub async fn spawn(&self, children: Vec<ChildSpec>) -> Result<Vec<SpawnedChild>, ErrorObject> {
         if children.is_empty() {
             return self
@@ -618,6 +620,22 @@ impl ScriptContext {
                     "a spawn creates at least one child".to_owned(),
                 ))
                 .await;
+        }
+        for (index, child) in children.iter().enumerate() {
+            let problem = match serde_json::to_value(child) {
+                Ok(value) => Definition::CHILD_SPEC
+                    .validate(&value)
+                    .err()
+                    .map(|issues| issues.first().map(ToString::to_string).unwrap_or_default()),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(problem) = problem {
+                return self
+                    .refuse(bad_arguments(format!(
+                        "the child {index} of a spawn is not a child specification: {problem}"
+                    )))
+                    .await;
+            }
         }
         let recorded = self
             .perform(Request::new(Action::Spawn { children }))
@@ -1338,7 +1356,7 @@ mod tests {
             json!({"journal": null}),
             json!({"journal": ["not an entry"]}),
             json!({"journal": [{"type": "model", "name": "coder", "args": {"i": 0}, "value": 1}]}),
-            json!({"journal": [{"type": "spawn", "args": digest, "value": 1}]}),
+            json!({"journal": [{"type": "fail", "args": digest, "value": 1}]}),
             json!({"journal": [], "pending": null}),
             json!({"journal": [], "pending": {"type": "model", "name": "coder", "args": "sha256:00"}}),
             json!({"journal": [], "pending": {"type": "finish", "args": digest}}),

@@ -233,6 +233,8 @@ definitions! {
     JOURNAL_ENTRY = Controller / "JournalEntry",
     /// The action a script controller's reply proposes (section 6.8.3). Revision 1.4.
     JOURNAL_PENDING = Controller / "JournalPending",
+    /// A child run to create with a `spawn` action (section 6.4). Revision 1.4.
+    CHILD_SPEC = Controller / "ChildSpec",
 
     /// Handshake sent to a worker.
     WORKER_HELLO_REQUEST = Adapter / "WorkerHelloRequest",

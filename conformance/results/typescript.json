@@ -77,13 +77,13 @@
       "transport": "pipes"
     },
     {
-      "digest": "16996379e94099f9f06aac1ff7e7bdfdf30d4723c884e681e67da338f581d05e",
+      "digest": "597002f7383356eef5103abcb2bbdd441e138921d5cd34dca12f46245db81739",
       "name": "children-conflict",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "16996379e94099f9f06aac1ff7e7bdfdf30d4723c884e681e67da338f581d05e",
+      "digest": "597002f7383356eef5103abcb2bbdd441e138921d5cd34dca12f46245db81739",
       "name": "children-conflict",
       "outcome": "passed",
       "transport": "pipes"

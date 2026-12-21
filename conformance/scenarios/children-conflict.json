@@ -3,9 +3,9 @@
   "format": 1,
   "name": "children-conflict",
   "category": "children",
-  "title": "Two children edit the same file: the parent applies the first diff, the second is refused with stale_revision",
-  "description": "The parent works on a local repository and spawns two children (max_concurrency 1) that each patch notes.txt in their private copies, from the same base revision. The parent joins the first child and applies its diff with workspace.apply_patch and a diff_ref (the run and the DiffRef.ref of a joined child), which succeeds. It joins the rest and applies the second child's diff the same way: that diff overlaps a change made since its base revision, so the call is refused with stale_revision and data.paths [notes.txt] before the policy is asked, and nothing changes. The runtime does not merge; the parent decides, and here it finishes with the error code. The repository holds the first child's content (protocol sections 4.3, 10.10 and 10.11, revision 1.4; the diff_ref argument of the reference runtime's workspace.apply_patch).",
-  "spec": ["4.3", "6.2", "10.10", "10.11"],
+  "title": "Two children edit one file: the first diff applies, the second is refused with stale_revision before the policy",
+  "description": "The parent works on a local repository and spawns two children (max_concurrency 1) that each patch notes.txt in their private copies, from the same base revision. The policy, which the children inherit, defers every workspace.apply_patch, and the host approves each child's patch under the child's run ID. The parent joins the first child and applies its diff with workspace.apply_patch and a diff_ref (the run and the DiffRef.ref of a joined child): the runtime resolves the reference before it asks the policy, so the approval request names the paths of the resolved diff and a patch_ref, and the host allows it. The parent joins the rest and applies the second child's diff the same way: that diff overlaps a change made since its base revision, so the call is refused with stale_revision and data.paths [notes.txt] before the policy is asked. No approval is requested for it (the run completes without a further resolve), and nothing changes. The runtime does not merge; the parent decides, and here it finishes with the error code. The repository holds the first child's content (protocol sections 4.3, 10.4, 10.10 and 10.11, revision 1.4; the diff_ref argument of the reference runtime's workspace.apply_patch).",
+  "spec": ["4.3", "6.2", "10.4", "10.10", "10.11"],
   "capabilities": ["children", "tool", "finish"],
   "transport": "runtime",
   "runtime": {"args": ["--state-dir", "{tmp}/state"]},
@@ -84,11 +84,44 @@
         "controller": {"kind": "host", "name": "merge"},
         "tools": ["workspace.apply_patch"],
         "grants": ["fs.read", "fs.write"],
-        "policy": {"default": "allow"},
+        "policy": {"default": "allow", "rules": [{"tool": "workspace.apply_patch", "decision": "defer"}]},
         "budget": {"max_concurrency": 1}
       }
     },
-    {"op": "await", "run": "merge", "status": "completed", "expect": {"output": "stale_revision"}},
+    {"op": "await", "run": "merge", "note": "The children exist once the parent decides its first join.", "event": {"type": "step.decided", "action": {"type": "join"}}},
+    {
+      "op": "await",
+      "run": "merge/0/one",
+      "status": "awaiting_approval",
+      "expect": {"pending": [{"kind": "approval", "tool": "workspace.apply_patch", "paths": ["notes.txt"]}]},
+      "save": {"one": "/pending/0/id"}
+    },
+    {"op": "resolve", "run": "merge/0/one", "request": {"$var": "one"}, "response": {"decision": "allow", "identity": "operator"}, "expect": {"run": "merge/0/one", "request": {"$var": "one"}}},
+    {
+      "op": "await",
+      "run": "merge/0/two",
+      "note": "The second child is admitted when the first ends (max_concurrency 1).",
+      "status": "awaiting_approval",
+      "expect": {"pending": [{"kind": "approval", "tool": "workspace.apply_patch", "paths": ["notes.txt"]}]},
+      "save": {"two": "/pending/0/id"}
+    },
+    {
+      "op": "await",
+      "run": "merge",
+      "note": "The diff_ref is resolved before the policy is asked: the approval names the paths of the resolved diff and a patch_ref.",
+      "status": "awaiting_approval",
+      "expect": {"pending": [{"kind": "approval", "tool": "workspace.apply_patch", "paths": ["notes.txt"], "patch_ref": {"$type": "string"}}]},
+      "save": {"first": "/pending/0/id"}
+    },
+    {"op": "resolve", "run": "merge", "request": {"$var": "first"}, "response": {"decision": "allow", "identity": "operator"}, "expect": {"run": "merge", "request": {"$var": "first"}}},
+    {"op": "resolve", "run": "merge/0/two", "request": {"$var": "two"}, "response": {"decision": "allow", "identity": "operator"}, "expect": {"run": "merge/0/two", "request": {"$var": "two"}}},
+    {
+      "op": "await",
+      "run": "merge",
+      "note": "Had the policy been asked for the conflicting call, the run would wait here for an approval that never comes.",
+      "status": "completed",
+      "expect": {"output": "stale_revision", "pending": []}
+    },
     {"op": "files", "expect": {"repo/notes.txt": "one\n"}},
     {"op": "result", "run": "merge/0/one", "expect": {"status": "completed", "diffs": {"$len": 1}}},
     {"op": "result", "run": "merge/0/two", "expect": {"status": "completed", "diffs": {"$len": 1}}},

@@ -26,13 +26,14 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::MutexGuard;
 
+use super::diff_ref::{self, Unresolved};
 use super::{binding_broken, handle, ActiveRun, Cell, Inner, RegisteredTool};
 use crate::call::{CancelToken, DeltaSink, StopReason};
 use crate::context::ContextRequest;
 use crate::controller::Decision;
 use crate::error::{errors, WithDataObject};
 use crate::model::ModelCall;
-use crate::record::{Phase, Progress, RunRecord, Started, WorkspaceRecord};
+use crate::record::{ChildState, Phase, Progress, RunRecord, Started, WorkspaceRecord};
 use crate::reducer::{self, Assembled, Binding, Input};
 use crate::store::ArtifactRecord;
 use crate::time::timestamp;
@@ -1113,24 +1114,63 @@ impl Inner {
                     .commit(active, &mut cell, Input::ToolRejected { error })
                     .await;
             }
-            let patch = registered.tool.patch(&args);
-            let paths = registered
-                .tool
-                .paths(&args)
-                .or_else(|| patch.as_deref().and_then(crate::diff::paths));
-            if let Some(bad) = paths.iter().flatten().find(|path| !confined(path)) {
-                let error = errors::validation_failed_at(
-                    "input",
-                    "",
-                    format!("the call names a path outside its workspace: {bad:?}"),
-                );
+            // A call that names the diff of a joined child (revision 1.4) has its text and its
+            // paths once the reference is resolved, below.
+            let patch_ref = registered.tool.patch_ref(&args);
+            let mut patch = match &patch_ref {
+                Some(_) => None,
+                None => registered.tool.patch(&args),
+            };
+            let mut paths = match &patch_ref {
+                Some(_) => None,
+                None => registered.tool.paths(&args).or_else(|| {
+                    patch
+                        .as_deref()
+                        .and_then(|text| diff_ref::patch_paths(registered.tool.as_ref(), text))
+                }),
+            };
+            if let Some(error) = outside(paths.as_deref()) {
                 return self
                     .commit(active, &mut cell, Input::ToolRejected { error })
                     .await;
             }
+            let child_state = patch_ref
+                .as_ref()
+                .and_then(|reference| cell.record.child(&reference.run))
+                .map(|child| child.state);
             let policy = cell.record.config.policy.clone();
             let deadline = self.deadline(&cell, cell.record.decide_ms());
             drop(cell);
+
+            // The diff of a joined child is resolved, and checked against what changed here
+            // since its base revision, before the policy is asked: the host is never asked to
+            // approve a patch that cannot apply (revision 1.4).
+            if let Some(reference) = &patch_ref {
+                let resolved = match self
+                    .resolve_patch_ref(&active.id, child_state, reference, registered.tool.as_ref())
+                    .await
+                {
+                    Ok(resolved) => match &workspace {
+                        Some(workspace) => {
+                            diff_ref::overlap(workspace.as_ref(), &reference.run, &resolved)
+                                .await
+                                .map(|()| resolved)
+                                .map_err(Unresolved::Refused)
+                        }
+                        None => Ok(resolved),
+                    },
+                    Err(unresolved) => Err(unresolved),
+                };
+                let resolved = match resolved {
+                    Ok(resolved) => resolved,
+                    Err(unresolved) => return self.unresolved(active, &phase, unresolved).await,
+                };
+                if let Some(error) = outside(Some(resolved.touched.as_slice())) {
+                    return self.rejected(active, &phase, error).await;
+                }
+                paths = Some(resolved.touched);
+                patch = Some(resolved.text);
+            }
 
             // The binding of a possible approval, and the policy's decision.
             let revision = match &workspace {
@@ -1155,15 +1195,7 @@ impl Inner {
                         // A file whose digest cannot be read cannot be bound to an approval
                         // (reading it as absent would bind the call to the wrong content): the
                         // call is rejected with the workspace's error and nothing runs.
-                        Err(error) => {
-                            let mut cell = active.cell.lock().await;
-                            if !Self::current(&cell, &phase) {
-                                return Flow::Continue;
-                            }
-                            return self
-                                .commit(active, &mut cell, Input::ToolRejected { error })
-                                .await;
-                        }
+                        Err(error) => return self.rejected(active, &phase, error).await,
                     }
                 }
                 base_hashes = Some(hashes);
@@ -1341,6 +1373,19 @@ impl Inner {
                 }
             }
         }
+        // The diff the call applies: the one its authorization was bound to. A diff of a joined
+        // child is resolved again; it is immutable, so this gives the same text.
+        let child_state = Self::patch_child_state(&registered, &args, &cell.record);
+        let patch = match self
+            .call_patch(&active.id, &registered, &args, child_state)
+            .await
+        {
+            Ok(patch) => patch,
+            Err(unresolved) => {
+                drop(cell);
+                return self.unresolved(active, &phase, unresolved).await;
+            }
+        };
         let workspace = workspace_id.as_ref().and_then(|id| active.workspace(id));
         let run_grants = cell.record.config.grants.clone().unwrap_or_default();
         let handle = match &workspace {
@@ -1406,6 +1451,7 @@ impl Inner {
         call.deadline_ms = deadline.ms;
         call.handle = handle.clone();
         call.workspace = workspace.clone();
+        call.patch = patch;
         call.base_hashes = progress.base_hashes.clone();
         call.forks = Some(forks.clone());
         call.discards = Some(discards.clone());
@@ -1572,6 +1618,80 @@ impl Inner {
         }
     }
 
+    /// Reject the tool call of `phase` with `error`, after the run's lock was released while
+    /// the call was checked: nothing happens when the run moved on meanwhile.
+    async fn rejected(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        phase: &Phase,
+        error: ErrorObject,
+    ) -> Flow {
+        let mut cell = active.cell.lock().await;
+        if !Self::current(&cell, phase) {
+            return Flow::Continue;
+        }
+        self.commit(active, &mut cell, Input::ToolRejected { error })
+            .await
+    }
+
+    /// A diff reference that did not resolve: the call is rejected with the refusal; a store
+    /// that does not answer gives the run up here, to be recovered when it answers (the
+    /// resolution is made again then); any other store failure rejects the call.
+    async fn unresolved(
+        self: &Arc<Self>,
+        active: &Arc<ActiveRun>,
+        phase: &Phase,
+        unresolved: Unresolved,
+    ) -> Flow {
+        let error = match unresolved {
+            Unresolved::Refused(error) => error,
+            Unresolved::Store(crate::store::StoreError::Unavailable(_), _) => {
+                let mut cell = active.cell.lock().await;
+                if !Self::current(&cell, phase) {
+                    return Flow::Continue;
+                }
+                self.evict(active, &mut cell);
+                self.recover_later(&active.id);
+                self.stop_driving(active);
+                return Flow::Stop;
+            }
+            Unresolved::Store(error, run) => {
+                errors::internal(format!("the store failed for the run {run}: {error}"))
+            }
+        };
+        self.rejected(active, phase, error).await
+    }
+
+    /// The state the record gives the child whose diff a call of `registered` with `args`
+    /// names, if it names one.
+    fn patch_child_state(
+        registered: &RegisteredTool,
+        args: &serde_json::Map<String, Value>,
+        record: &RunRecord,
+    ) -> Option<ChildState> {
+        let reference = registered.tool.patch_ref(args)?;
+        record.child(&reference.run).map(|child| child.state)
+    }
+
+    /// The diff a call of `registered` with `args` applies ([`ToolCall::patch`]): the tool's
+    /// [`patch`](crate::tool::Tool::patch), or the resolved diff of a joined child (`state` is
+    /// the child's in the run's record).
+    async fn call_patch(
+        &self,
+        run: &reins_protocol::ident::RunId,
+        registered: &RegisteredTool,
+        args: &serde_json::Map<String, Value>,
+        state: Option<ChildState>,
+    ) -> Result<Option<String>, Unresolved> {
+        match registered.tool.patch_ref(args) {
+            None => Ok(registered.tool.patch(args)),
+            Some(reference) => self
+                .resolve_patch_ref(run, state, &reference, registered.tool.as_ref())
+                .await
+                .map(|resolved| Some(resolved.text)),
+        }
+    }
+
     /// Check what a tool returned where it enters, in this order: the nesting of its value and
     /// of its evidence `data` (section 12, rule 8), its output schema (section 10.4), and the
     /// evidence bounds (section 5.3): each item, and the evidence of the revision the call's
@@ -1672,7 +1792,7 @@ impl Inner {
             .workspace
             .as_ref()
             .and_then(|id| active.workspace(id));
-        let (run_grants, deadline, run) = {
+        let (run_grants, deadline, run, child_state) = {
             let cell = active.cell.lock().await;
             (
                 cell.record.config.grants.clone().unwrap_or_default(),
@@ -1685,8 +1805,16 @@ impl Inner {
                     None => self.deadline(&cell, cell.record.tool_ms()),
                 },
                 cell.record.run.clone(),
+                Self::patch_child_state(&registered, &args, &cell.record),
             )
         };
+        // The diff the call applies, as at its execution; a reference that no longer resolves
+        // leaves the tool without it (it can then only tell from what it reads itself).
+        let patch = self
+            .call_patch(&run, &registered, &args, child_state)
+            .await
+            .ok()
+            .flatten();
         let mut handle = match &workspace {
             Some(workspace) => handle(workspace.as_ref(), &run_grants, &registered.spec.effects)
                 .await
@@ -1703,6 +1831,7 @@ impl Inner {
         call.deadline_ms = deadline.ms;
         call.handle = handle;
         call.workspace = workspace.clone();
+        call.patch = patch;
         call.base_hashes = base_hashes;
         let tool = registered.tool.clone();
         // The reconciliation's own token: it says why the engine stopped waiting (section 7.5).
@@ -1768,6 +1897,16 @@ struct InCall {
     cause: ErrorObject,
     /// The call's deadline: the reconciliation gets what is left of it.
     deadline: Deadline,
+}
+
+/// `validation_failed` for the first of `paths` that leaves its workspace, if any.
+fn outside(paths: Option<&[String]>) -> Option<ErrorObject> {
+    let bad = paths?.iter().find(|path| !confined(path))?;
+    Some(errors::validation_failed_at(
+        "input",
+        "",
+        format!("the call names a path outside its workspace: {bad:?}"),
+    ))
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use reins_protocol::common::{
     BaseHashes, EffectClass, Evidence, IsolationLevel, JsonSchema, ToolSpec, WorkspaceHandle,
 };
-use reins_protocol::ident::{CallId, EffectId, Name, RunId, WorkspaceId};
+use reins_protocol::ident::{ArtifactId, CallId, EffectId, Name, RunId, WorkspaceId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{Map, Value};
 use tokio::sync::Notify;
@@ -53,6 +53,13 @@ pub struct ToolCall {
     pub handle: Option<WorkspaceHandle>,
     /// The workspace itself, for tools linked into the engine.
     pub workspace: Option<Arc<dyn Workspace>>,
+    /// For a patch tool: the diff the call applies, the one the engine bound the call to (its
+    /// approval's `patch_ref` and [`base_hashes`](ToolCall::base_hashes)). It is
+    /// [`Tool::patch`]'s text, or, for a call that names the diff of a joined child run instead
+    /// ([`Tool::patch_ref`]), the diff the engine resolved before the policy was asked (revision
+    /// 1.4). A patch tool applies this text, not one it reads itself. `None` for other tools and
+    /// for calls made outside an engine.
+    pub patch: Option<String>,
     /// For a tool that declares a [`patch`](Tool::patch): the digest every file the patch touches
     /// had when the call was authorized (`None`: the file did not exist), which an approval was
     /// bound to. A patch tool passes them to [`Workspace::apply_diff`], so the patch applies
@@ -84,7 +91,7 @@ impl fmt::Debug for ToolCall {
 
 impl ToolCall {
     /// A call of `tool` with `args`, for tests: call `call_1`, effect `run_1/1`, run `run_1`,
-    /// a deadline of 60 000 ms, and no handle, workspace, base hashes, forks or discards. Set
+    /// a deadline of 60 000 ms, and no handle, workspace, patch, base hashes, forks or discards. Set
     /// the members a test needs on the result.
     pub fn for_test(tool: Name, args: Map<String, Value>) -> Self {
         Self {
@@ -96,6 +103,7 @@ impl ToolCall {
             deadline_ms: 60_000,
             handle: None,
             workspace: None,
+            patch: None,
             base_hashes: None,
             forks: None,
             discards: None,
@@ -107,6 +115,24 @@ impl ToolCall {
         self.handle
             .as_ref()
             .is_some_and(|handle| handle.grants.contains(&effect))
+    }
+}
+
+/// The diff of a child run that a call of a patch tool names instead of the diff's text
+/// (revision 1.4): `workspace.apply_patch` with `diff_ref`. See [`Tool::patch_ref`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PatchRef {
+    /// The child run. It must be a child that the calling run has joined.
+    pub run: RunId,
+    /// The reference of a diff of the child's result (`DiffRef.ref`).
+    pub artifact: ArtifactId,
+}
+
+impl PatchRef {
+    /// The diff `artifact` of the child run `run`.
+    pub fn new(run: RunId, artifact: ArtifactId) -> Self {
+        Self { run, artifact }
     }
 }
 
@@ -166,6 +192,32 @@ pub trait Tool: Send + Sync {
     /// patch. The engine then stores it as the approval's `patch_ref` and binds the approval to
     /// the digest of every file in [`paths`](Tool::paths) (`base_hashes`).
     fn patch(&self, _args: &Map<String, Value>) -> Option<String> {
+        None
+    }
+
+    /// The diff of a joined child run a call with `args` applies instead of a text of its own
+    /// (revision 1.4; `workspace.apply_patch` with `diff_ref`). The default, `None`: the call
+    /// names none.
+    ///
+    /// For such a call the engine resolves the reference before the policy is asked. The child
+    /// must be a child of the run that the run has joined (else `validation_failed` at
+    /// `/diff_ref/run` with `data.reason` `not_joined`), its result must list a diff under that
+    /// reference (`/diff_ref/ref`, `unknown_diff`), and the artifact must be stored, be UTF-8
+    /// text with the digest the result names, and be a diff (`/diff_ref/ref`, `not_a_diff`).
+    /// When the call's workspace changed since the diff's base revision, the paths both changed
+    /// make it `stale_revision` (`data.paths`, `data.expected`, `data.actual`). Each refusal is
+    /// a rejected call: nothing runs and the policy is not asked. Then the call is a patch like
+    /// any other: its [`paths`](Tool::paths) are the diff's ([`patch_paths`](Tool::patch_paths)),
+    /// the diff is stored as the approval's `patch_ref`, the approval is bound to the digest of
+    /// each file, and the tool receives the text in [`ToolCall::patch`].
+    fn patch_ref(&self, _args: &Map<String, Value>) -> Option<PatchRef> {
+        None
+    }
+
+    /// The workspace-relative paths the diff `text` touches (both sides of a rename), for a
+    /// patch tool that understands more than unified diffs. The default, `None`, means
+    /// [`crate::diff::paths`].
+    fn patch_paths(&self, _text: &str) -> Option<Vec<String>> {
         None
     }
 
@@ -666,9 +718,11 @@ pub struct FnTool {
     invoke: Box<InvokeFn>,
     paths: Option<Box<PathsFn>>,
     patch: Option<Box<PatchFn>>,
+    patch_ref: Option<Box<PatchRefFn>>,
 }
 
 type PatchFn = dyn Fn(&Map<String, Value>) -> Option<String> + Send + Sync;
+type PatchRefFn = dyn Fn(&Map<String, Value>) -> Option<PatchRef> + Send + Sync;
 
 impl FnTool {
     /// A tool that runs `invoke`.
@@ -684,6 +738,7 @@ impl FnTool {
             }),
             paths: None,
             patch: None,
+            patch_ref: None,
         }
     }
 
@@ -704,6 +759,17 @@ impl FnTool {
         patch: impl Fn(&Map<String, Value>) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.patch = Some(Box::new(patch));
+        self
+    }
+
+    /// Tell the engine the diff of a joined child run a call applies (revision 1.4): the engine
+    /// resolves it and gives the text in [`ToolCall::patch`] (see [`Tool::patch_ref`]).
+    #[must_use]
+    pub fn with_patch_ref(
+        mut self,
+        patch_ref: impl Fn(&Map<String, Value>) -> Option<PatchRef> + Send + Sync + 'static,
+    ) -> Self {
+        self.patch_ref = Some(Box::new(patch_ref));
         self
     }
 }
@@ -732,6 +798,12 @@ impl Tool for FnTool {
 
     fn patch(&self, args: &Map<String, Value>) -> Option<String> {
         self.patch.as_ref().and_then(|patch| patch(args))
+    }
+
+    fn patch_ref(&self, args: &Map<String, Value>) -> Option<PatchRef> {
+        self.patch_ref
+            .as_ref()
+            .and_then(|patch_ref| patch_ref(args))
     }
 
     async fn invoke(

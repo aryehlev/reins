@@ -1714,6 +1714,13 @@ impl DirWorkspaces {
         &self.shared.state
     }
 
+    /// The directory of `run` (`<state>/runs/<run>`, the run's identifier encoded as one file
+    /// name): its workspace copies, use markers and metadata. It may not exist yet; whatever
+    /// creates it ahead of the run's first workspace leaves the provider working as before.
+    pub fn run_dir(&self, run: &RunId) -> PathBuf {
+        self.shared.run_dir(run)
+    }
+
     /// A workspace of a run, when this provider has it open.
     pub fn get(&self, run: &RunId, id: &WorkspaceId) -> Option<Arc<DirWorkspace>> {
         lock(&self.shared.open)

@@ -20,8 +20,9 @@ release tests and the benchmarks (see "Step 7" below). None of the open entries 
 through week 12. Step 8 closes the roadmap in four phases, which together make protocol revision 1.4; its first
 phase (contracts, deadlines and the lease plane) resolved R1, R3, R4, G4, G8, H2, H4, H5, H6 and H7, and recorded
 P5, S2 and S3 as by design (see "Step 8, phase 1"); its second phase (workspaces across runs, verified diffs,
-retention and ownership) resolved 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3 (see "Step 8, phase 2" at the end).
-Every other open entry is planned for a later phase of step 8 and is still open.
+retention and ownership) resolved 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3 (see "Step 8, phase 2"); its third
+phase (child runs and contained processes) resolved P2, S7 and G7 (see "Step 8, phase 3" at the end). The
+entries still open (1, 2, 3, G2, G3, P1, P8, S1, S4 and S5) are planned for phase 4 of step 8.
 
 ## Step 4: `reins-coding`
 
@@ -429,17 +430,28 @@ behaviour.
 * **Resolved in step 7** (protocol revision 1.3): section 8.5 says so, and the HTTP clients of the three bindings
   answer `unsubscribe` of their ended event streams by the same rules (see "Step 7" below, client gap b).
 
-### G7. Go cannot tell that a script waits on something other than its context
+### G7. Go cannot tell that a script waits on something other than its context (resolved in step 8)
 
 * **Needed:** the Rust script controller's check that a script awaited only its context
   ("the script awaited something other than its context", `core/src/script.rs`), which turns a script that
   waits on the outside world into an immediate `internal` error.
 * **Who:** the Go script controller (a limit of the language, not of the protocol).
-* **Workaround:** none that is reliable: a Go script runs on a goroutine that the controller cannot inspect, so a
-  script that blocks on a channel, a lock or the network holds its decide request until the runtime's decide
-  deadline cancels it (see G4), and the run fails with `controller_failed` (`deadline_exceeded`). The package
-  documentation says that scripts must reach every outside value through their `ScriptContext`.
+* **Workaround (before step 8):** none that is reliable: a Go script runs on a goroutine that the controller cannot
+  inspect, so a script that blocks on a channel, a lock or the network holds its decide request until the
+  runtime's decide deadline cancels it (see G4), and the run fails with `controller_failed` (`deadline_exceeded`).
 * **Proposed fix:** none in the protocol.
+* **Resolution (step 8, phase 3; Go binding only, a heuristic):** `ScriptController.WithBlockedLimit(d)`
+  (`bindings/go/script.go`, `bindings/go/scriptwatch.go`). While a decision runs longer than 10 ms, a watcher
+  samples the goroutine dump (`runtime.Stack`); when the script's goroutine and every live goroutine it created
+  stay parked for the limit, the decide call fails with `internal` and `data.reason` `awaited_outside`
+  (`ScriptAwaitedOutside`), naming the wait ("it was blocked in `chan receive` for 1s"). The limit is bounded:
+  `DefaultBlockedLimit` 1 s, clamped into `MinBlockedLimit` 10 ms to `MaxBlockedLimit` 10 min, and 0 turns the
+  detection off. It is a heuristic over the dump, not the Rust check: a goroutine whose creator has ended is no
+  longer known as the script's, a dump over 16 MiB or in a format the binding cannot read detects nothing (the
+  decide deadline applies as before), and the parked goroutine is not stopped (Go cannot stop one). Tests:
+  `bindings/go/script_blocked_test.go` (`TestBlockedScriptFailsPromptly`, `TestComputingScriptIsNotBlocked`,
+  `TestWaitingOnAComputingChildIsNotBlocked`, `TestBlockedAfterJournaledSteps`, `TestZeroLimitDisables`,
+  `TestDumpParser`, `TestDumpFormatOfThisToolchain`).
 
 ### G8. The script journal is a cross-language contract that only `core/src/script.rs` specifies (resolved in step 8)
 
@@ -523,20 +535,52 @@ Each entry was checked against the code as it stands after step 5, and against w
   then carry references, as the fixtures already show. Until then, the fixtures should say that a
   worker cannot dereference `art_12`, or use an inline value.
 
-### P2. A worker tool's isolation is the worker's own claim
+### P2. A worker tool's isolation is the worker's own claim (resolved in step 8)
 
 * **Needed:** `isolation` (section 10.12) is the isolation a tool requires, and the runtime disables
   what it cannot provide. For a worker tool, the commands run in the worker, which the runtime
   starts as a plain process with a cleared environment (`runtime/src/worker.rs`).
 * **Who:** runtimes that host workers running untrusted code. The parity worker runs model-written
   Rust.
-* **Workaround:** the parity worker declares `process` and provides it itself: its own process
+* **Workaround (before step 8):** the parity worker declares `process` and provides it itself: its own process
   group, an empty environment, a time limit and an output cap per program under test. A worker that
   declared `sandbox` would pass the engine's isolation check wherever `unshare` works, but nothing
   would contain it.
 * **Proposed fix:** the runtime starts a worker through the executor at the strictest isolation its
   tools declare (`sandbox` means the worker itself runs in the sandbox), or refuses a worker tool
   whose isolation it does not enforce with `isolation_unavailable`. Section 10.12 should say which.
+* **Resolution (step 8, phase 3):** both halves of the proposal, and section 10.12 says which applies where.
+  * *Process workers are contained by the runtime.* `reins_tools::launch` is a resident launcher (the runtime's
+    own binary, which calls `reins_tools::launch::dispatch()` first): every worker, MCP server and command of a
+    built-in tool is started through it, in a process group of its own that ends when the runtime ends, with
+    `workers.limits` and `tools.limits` (`memory_mb`, `cpu_seconds`, `open_files`, `file_size_mb`, applied before
+    the program runs). A worker whose tools declare `sandbox`, where the launcher's sandbox works (Linux, user
+    namespaces), answers `hello` at `process`, is started again in the sandbox and must answer `hello` the same
+    way; the runtime remembers it (`SANDBOX_MEMO`, 256 command lines) and starts it there at once next time. The
+    sandbox (`reins_tools::sandbox`, `--sandbox-exec`) has no network, its own PID namespace, a file system
+    read-only outside the call's workspaces (for a worker: the workspace directory of its own run and that run's
+    local root), a private temporary directory, the home directory and the session sockets under `/run`,
+    `/var/run` and `XDG_RUNTIME_DIR` hidden, the session variables removed, and no gain of privileges. The whole
+    worker is sandboxed, so it loses the network for all of its tools.
+  * *Tools of the host and of remote workers are the peer's claim.* `Tool::contained` (`reins-core`) says which
+    levels a tool's own process provides; with `isolation.peer_claims` `refuse` (`--isolation-claims refuse`) a
+    host or remote tool that declares `process` or `sandbox` is disabled with `isolation_unavailable` and
+    `data.reason` `not_contained` (the default `accept` keeps revision 1.3's behaviour). The reasons `machine` and
+    `workspace` tell the other causes apart (section 4.3).
+  * Tests: `runtime/tests/containment.rs` (the sandbox restart and its memo, a changed `hello`, a sandboxed
+    worker writing only its own run's workspaces and reaching no runtime socket, the limits of workers and MCP
+    servers, limits without a launcher refused), `adapters/tools/tests/launch.rs` and `tests/sandbox.rs`
+    (custom harnesses; the sandbox tests skip, saying so, where user namespaces are not available, and fail
+    instead under `REINS_REQUIRE_SANDBOX=1`), `core/tests/permissions.rs`
+    (`a_tool_that_is_not_contained_is_disabled_with_reason_not_contained`,
+    `machine_reason_is_kept_for_unavailable_levels`, `a_start_with_an_unavailable_workspace_kind_says_workspace`),
+    `runtime/tests/served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
+    `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`, and the
+    conformance scenario `permissions-isolation-not-contained` in all four runners.
+  * Limits of the resolution: the sandbox is Linux only; at `process`, a descendant that calls `setsid` leaves the
+    group and is not guaranteed to be ended (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_the_process_level`;
+    `sandbox` does end it); on Windows the runtime contains its processes with job objects but enforces no
+    limits (see "Platforms and adapters in phase 3").
 
 ### P3. Only Rust can apply a verified diff (resolved in step 8)
 
@@ -762,13 +806,22 @@ bindings describe in their READMEs.
   clarification of revision 1.2: waiting was allowed and still is). `core/tests/resilience.rs`
   (`reads_of_a_final_run_do_not_wait`) asserts that a 30 s wait returns at once with `done`.
 
-### S7. Host- and worker-served tools declare an isolation level the runtime does not provide (clarified in step 6)
+### S7. Host- and worker-served tools declare an isolation level the runtime does not provide (clarified in step 6, resolved in step 8)
 
 * **Needed:** knowing whether the runtime enforces the `isolation` a host-served tool declares.
 * **Who:** hosts and workers that serve tools, and the conformance suite's permission scenarios.
 * **Resolution:** section 10.12 now says it: the runtime checks the declared level against the machine (a level
   it cannot provide disables the tool with `isolation_unavailable`), but such a tool runs in the serving peer,
   which is responsible for the level it declares. Containing it is P2's proposed fix.
+* **Resolution (step 8, phase 3):** process workers are now contained by the runtime (P2). A tool of the host or
+  of a remote worker still runs where the runtime cannot reach it, so section 10.12 lets a runtime refuse such
+  claims, and section 4.3 gives the refusal its own reason: with `isolation.peer_claims` `refuse`
+  (`--isolation-claims refuse`), a host or remote tool that declares `process` or `sandbox` is disabled with
+  `isolation_unavailable`, `data.reason` `not_contained`, `data.tool` and `data.isolation`; the default `accept`
+  keeps the peer's claim, as in revision 1.3. Played by the scenario `permissions-isolation-not-contained` in all
+  four runners, and tested over a pipe and over HTTP
+  (`runtime/tests/served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
+  `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`).
 
 ### S8. Whether `cancel` follows a connection fault was unspecified (clarified in step 6)
 
@@ -1086,7 +1139,7 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
 | P5 | By design; the audit is specified and tested | [P5](#p5-effect-records-are-visible-only-in-the-store-by-design-documented-in-step-8) |
 | S2 | By design; now in section 8.10 | [S2](#s2-a-controller-cannot-put-a-diff-into-its-output-by-design-documented-in-step-8) |
 | S3 | By design (R5) | [S3](#s3-a-workers-environment-is-cleared-by-design) |
-| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open after phase 1, planned for phases 2 to 4 of step 8 (phase 2 closed 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, 5, 7, 8, 9, G1, G2, G3, G7, P1, P2, P3, P6, P7, P8, S1, S4, S5, S7, H1, H3 | Open after phase 1, planned for phases 2 to 4 of step 8 (phase 2 closed 5, 7, 8, 9, G1, P3, P6, P7, H1 and H3, and phase 3 closed G7, P2 and S7, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
 
 ### Platforms and adapters in phase 1 (not entries of this file)
 
@@ -1159,7 +1212,7 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
 | P7 | Resolved in step 8; the bindings' trial helpers do not discard their forks yet (trials in Python and TypeScript are phase 4) | [P7](#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
 | H1 | Resolved in step 8, with rule K of section 11.6 (a repeated announcement that negotiates `policies` but leaves out `provides.policies` keeps the policies of the one it replaces, when that one negotiated `policies` too) | [H1](#h1-host-served-policies-are-not-available-over-http-resolved-in-step-8) |
 | H3 | Resolved in step 8, for host principals | [H3](#h3-principals-are-not-scoped-to-runs-resolved-in-step-8) |
-| 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open, planned for phases 3 and 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+| 1, 2, 3, G2, G3, G7, P1, P2, P8, S1, S4, S5, S7 | Open after phase 2, planned for phases 3 and 4 of step 8 (phase 3 closed G7, P2 and S7, see below) | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
 
 ### Platforms and adapters in phase 2 (not entries of this file)
 
@@ -1244,3 +1297,139 @@ The manifests of `reins-coding`, `reins-bench` and the facade declared Rust 1.88
   (P6).
 * **`RevisionSource`** is a Rust API of the workspace provider; no member of `start` names it (8).
 * **Trial helpers** of the bindings do not discard the forks they make (P7).
+
+## Step 8, phase 3: child runs and contained processes
+
+Phase 3 added to protocol revision 1.4 (unreleased; [`protocol/VERSIONING.md`](../protocol/VERSIONING.md) says
+why each change is not breaking). A controller that negotiated `children` can `spawn` child runs and `join` them
+(sections 6.4 and 10.11), in Rust and in the script controllers of Go, Python and TypeScript, over pipes and over
+HTTP; a child can apply its diff to the parent's workspace through `workspace.apply_patch` with `diff_ref`, which
+is resolved and checked for conflicts before the policy is asked; the runtime contains every process it starts
+(a resident launcher with limits on Linux and macOS, a sandbox on Linux, job objects on Windows) and can refuse
+the isolation claims of its peers; MCP servers can be reached over Streamable HTTP and can ask for input; and the
+Go script controller detects a script that blocks. All four conformance runners pass every scenario over pipes
+and over HTTP where it applies (115 passed and 25 not applicable each, plus the 3 `raw` scenarios;
+[`conformance/MATRIX.md`](../conformance/MATRIX.md)). [`docs/roadmap.md`](roadmap.md), section 1, records how
+child runs were built and the answers to their eight open questions.
+
+### Status of the entries
+
+| Entry | Status | Where |
+|---|---|---|
+| P2 | Resolved in step 8: process workers are contained by the runtime (launcher, limits, sandbox on Linux); on Windows they are contained by job objects, without limits | [P2](#p2-a-worker-tools-isolation-is-the-workers-own-claim-resolved-in-step-8) |
+| S7 | Resolved in step 8: `isolation.peer_claims` `refuse` disables the claims of host and remote tools with `not_contained` | [S7](#s7-host--and-worker-served-tools-declare-an-isolation-level-the-runtime-does-not-provide-clarified-in-step-6-resolved-in-step-8) |
+| G7 | Resolved in step 8, in the Go binding, as a heuristic over goroutine dumps (`WithBlockedLimit`) | [G7](#g7-go-cannot-tell-that-a-script-waits-on-something-other-than-its-context-resolved-in-step-8) |
+| 1, 2, 3, G2, G3, P1, P8, S1, S4, S5 | Open, planned for phase 4 of step 8 | [`docs/roadmap.md`](roadmap.md#3-other-open-items-by-priority) |
+
+Child runs themselves (items C1 to C21 of the design) were never an entry of this file; they depended on entries
+8 and P7 (phase 2) and G8 (phase 1), which are resolved. Where each item landed:
+
+| Item | What was built | Where |
+|---|---|---|
+| C1 | The capability `children`, offered unless `children.enabled` is `false` | `core/src/engine/children.rs`; `runtime/tests/host.rs::children_are_not_offered_when_the_settings_turn_them_off`; scenario `children-not-negotiated` |
+| C2 | `spawn` as an effect: checks in a fixed order (`fan_out`, `duplicate_key`, `grant_not_held`, `unknown_controller`, `budget`, `run_exists`), all children or none, child run IDs `<effect>/<key>` (above 179 characters: the first 100 characters of the effect, `/~` and 16 hex digits of a SHA-256) | `core/src/ids.rs::child_run_id`, `core/src/engine/children.rs`; `core/tests/spawn.rs` |
+| C3 | `ChildSettings` and the runtime's `children.*`: `per_spawn` 8 (1 to 64), `per_run` 32 (1 to 256), `depth` 2 (1 to 8), `concurrency` 4 (1 to 64), `engine_active` 64 (1 to 1024), `output_bytes` 1 MiB (1024 to 8 MiB), `join_bytes` 8 MiB (64 KiB to 12 MiB) | `core/src/engine/children.rs`; `runtime/src/settings.rs` (an out-of-bounds value is refused at load, naming the path) |
+| C4 | Budget shares and reservations; `budget_exceeded.reserved` | `children.rs::integer_shares`, `::cost_shares`; section 10.8 |
+| C5 | A child's configuration and controller (any controller of the parent's source, `unknown_controller` otherwise) | `core/tests/spawn.rs`; scenario `children-validation` |
+| C6 | `Phase::Join`, the join errors (`not_a_child`, `already_joined`, `too_large`), no join deadline | `core/tests/spawn.rs`; fixture `join-error-not-a-child.json` |
+| C7 | Admission under `max_concurrency` and `children.engine_active`; a supervisor on the engine's watch tick | `core/tests/children.rs`; scenario `children-concurrency` |
+| C8 | The cancellation cascade, with the reason "the parent run <id> ended", also for children created while the parent ends | `core/tests/children.rs::a_cancel_while_children_are_created_reaches_every_child`; scenario `children-cancel-cascade` |
+| C9 | Recovery of every phase; crash coverage of every new write | `core/tests/crash_matrix.rs`, `adapters/sqlite/tests/crash_matrix.rs`, `core/tests/races.rs::two_engines_share_a_parent_and_its_children`, `adapters/sqlite/tests/multiprocess.rs::a_killed_process_during_a_join_is_completed_by_another`; scenario `children-recovery-kill-during-join` |
+| C10 | A child's default workspace opened from the parent's revision (`RevisionSource`), with the same identifier | `core/tests/children.rs`; scenario `children-child-approval` |
+| C11 | `workspace.apply_patch` with `diff_ref: {run, ref}`, resolved before the policy: its paths, `base_hashes` and a `patch_ref` reach the policy and the approval; a conflict with what the parent changed since the child's base is `stale_revision` with `data.paths` | `core/src/engine/diff_ref.rs`, `adapters/tools/src/tools/files.rs`; `adapters/tools/tests/diff_ref.rs`, `core/tests/children.rs::a_diff_ref_is_resolved_and_checked_before_the_policy_is_asked`; scenario `children-conflict` |
+| C12 | Joined evidence at the parent's gate, with its original binding, within `results.evidence_item_bytes` and `results.revision_evidence_bytes` | `core/src/engine/bounds.rs::joined_evidence_over`; `core/tests/children.rs::joined_evidence_counts_against_the_evidence_bound_of_its_revision` |
+| C13 | The runtime resolves a child's extensions and workers: inherited marks (`x-origin`, `x-owner`, `x-remote-worker/<w>`, never `x-lease/*`), `host_serves` from the run's own `x-origin` | `runtime/src/ops.rs`, `runtime/src/resolver.rs`; `runtime/tests/mixed_mode.rs::a_child_of_an_http_run_does_not_use_pipe_host_extensions` |
+| C14 | `child.started` and `child.finished` in the parent's log, `run.started.parent` in the child's, `RunInfo.parent`; `result` unchanged | scenario `children-spawn-join` |
+| C15 | Retention of trees: a child is never reclaimed alone; a root with all its descendants, children first | `runtime/src/retention.rs` (`a_tree_is_reclaimed_together_children_first`, `a_tree_interrupted_before_its_root_is_finished_by_the_next_sweep`) |
+| C16 | `spawn` and `join` in the four script controllers, journaled (section 6.8.9) | `core/src/script.rs`, `bindings/go/script_children.go`, `bindings/python/src/reins/script.py`, `bindings/typescript/src/script.ts`; the journal fixtures |
+| C17 | The category `children` and its nine scenarios, in all four runners | `conformance/scenarios/children-*.json` |
+| C18 | The plan's exit test: five children of a planner, a conflict resolved by the controller, a merge whose evidence counts at the parent's gate | `adapters/tools/tests/exit.rs::children_produce_checked_patches_and_the_controller_resolves_a_conflict`, and its twin on memory workspaces, `core/tests/children.rs::exit_test_on_memory_workspaces` |
+| C19 | The specification of revision 1.4 for child runs (4.3, 6.2, 6.4, 6.8.9, 8.14, 10.8 to 10.11, section 15), fixtures and `VERSIONING.md` | `protocol/` |
+| C20 | This documentation: [`docs/roadmap.md`](roadmap.md) section 1, `core/README.md` ("Child runs"), `runtime/README.md` ("Child runs"), `adapters/tools/README.md` (`diff_ref`), the bindings' READMEs, `conformance/README.md`, [`docs/release-tests.md`](release-tests.md), `CHANGELOG.md` | |
+| C21 | Long names in the state directory hashed | phase 2 (see above) |
+
+### Platforms and adapters in phase 3 (not entries of this file)
+
+* **Platforms.** Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
+  macOS: cargo check plus clippy only. Everything below that is specific to Windows or macOS is compiled, not run;
+  the tests that only Windows runs are listed in [`docs/releasing.md`](releasing.md), section 3, as a step for the
+  owner.
+* **Windows supervision (WIN-SUPERVISION), as the owner decided it.** A new crate, `reins-sys` (`sys/`), wraps
+  Windows job objects in safe code over `win32job` 2.1 (which brings `windows` 0.62 and `thiserror` 1.0): a
+  kill-on-close job (`KillOnCloseJob`) and `contain_current_process()`. The runtime puts itself in such a job at
+  start (`RuntimeOptions::with_kill_on_exit_job`), so every launcher, worker, MCP server and command it started
+  ends with it however it ends; if an outer job forbids it, it writes one line to standard error and workers end
+  when their input closes. The launcher creates a nested job for the tree it starts. Ctrl-C, Ctrl-Break, closing
+  the console, log-off and shutdown stop the runtime as SIGTERM does on Unix. **There are no resource limits on
+  Windows:** `win32job` has no memory or CPU-time limit, so `workers.limits` and `tools.limits` are refused when
+  the settings are loaded, naming the member, and point 5 of section 10.2 of the build plan (limits through a job
+  object) is not done. The sandbox is Linux only. See [`sys/README.md`](../sys/README.md).
+* **Killing a command's children on Windows (WIN-TOOLS `kill_group`).** With a launcher, the executor ends the
+  launcher, whose job ends the command's tree; without one, each command is put in a job of its own right after
+  it starts and the job is closed when the command ends, is cancelled or times out (a process the command starts
+  before the assignment escapes it; the launcher has no such window). MCP servers are contained the same way.
+* **Workers dying with the runtime on macOS (MACOS).** The launcher polls `getppid` every 100 ms and ends its
+  group when its parent is gone; this is the one Unix code path (Linux runs it in the tests). `memory_mb` is
+  refused on macOS, naming the member. Type-checked only.
+* **MCP over Streamable HTTP (MCP-HTTP).** `reins-mcp` reaches a server by `url` with a bearer token read from a
+  file or a variable at start (sent to that URL only, never in an event, error or log line), with the legacy
+  Streamable HTTP fallback and bounds on every answer (`mcp.http.max_response_bytes`, `max_notifications`,
+  `max_concurrent`, `connect_ms`); redirects are not followed, and the 2024-11-05 HTTP+SSE transport is refused.
+  `reins-mcp` needs Rust 1.88. Tests run offline against `adapters/mcp/tests/fixtures/http_server.py`.
+* **MCP servers that ask for input (MCP-INPUT).** Elicitation and sampling requests of a modern server reach the
+  run as a `tool_failed` with `data.reason` `input_required` (section 6.8.8); the controller answers with `input`
+  or `model` actions and the companion tool `mcp.<server>`, and the script helpers `mcp_call` (Rust, Python),
+  `MCPCall` (Go) and `mcpCall` (TypeScript) run that loop. Roots are answered by the client itself
+  (`input_rounds`). Continuations are bounded (`mcp.continuations`, `mcp.continuation_ms`), single-use and bound to
+  their run.
+
+### Found and fixed during phase 3
+
+The review of phase 3 found these; each was fixed with a test that fails without the fix:
+
+* a `workspace.apply_patch` with `diff_ref` reached the policy with no paths, no `base_hashes` and no `patch_ref`,
+  so path rules and path-bound approvals did not apply to it; the reference is now resolved before the policy is
+  asked (`core/src/engine/diff_ref.rs`; `core/tests/children.rs::a_diff_ref_is_resolved_and_checked_before_the_policy_is_asked`),
+  and the scenario `children-conflict` now defers `workspace.apply_patch` and checks that the merge's approval
+  carries the child's `patch_ref` and that the second merge is refused with `stale_revision`;
+* a sandboxed worker could write the workspace copies of every run; it now writes only its own run's directory and
+  local root (`runtime/tests/containment.rs::a_sandboxed_worker_writes_only_its_own_runs_workspaces`; the
+  directory created ahead of the start is covered by
+  `adapters/tools/tests/retention.rs::a_run_directory_created_ahead_is_used_as_it_is`);
+* the sandbox left the session sockets reachable; `/run`, `/var/run` and `XDG_RUNTIME_DIR` are now hidden and the
+  session variables removed (`adapters/tools/tests/sandbox.rs::sandbox_hides_the_runtime_sockets`,
+  `runtime/tests/containment.rs::a_sandboxed_worker_reaches_no_runtime_socket`);
+* children created while their parent was being cancelled could outlive it
+  (`core/tests/children.rs::a_cancel_while_children_are_created_reaches_every_child`);
+* joined evidence did not count against the evidence bounds of the parent's revision
+  (`core/tests/children.rs::joined_evidence_counts_against_the_evidence_bound_of_its_revision`);
+* answers to a legacy MCP server's requests were posted by unbounded tasks
+  (`adapters/mcp/tests/http.rs::answers_to_a_legacy_server_are_bounded`);
+* the crash matrices of trees now apply the children's diffs through `diff_ref` and give children inherited marks,
+  and check both after every fault (`core/tests/crash_matrix.rs`, `adapters/sqlite/tests/crash_matrix.rs`);
+* new tests that run `python3` had no Windows gate (`tests/platform_gates.rs`);
+* the Rust script's `spawn` accepted child specifications the schema refuses (a budget member out of range, a
+  grant given twice), so the four script controllers disagreed; it now refuses them with `bad_arguments`, naming
+  the child (`core/tests/script.rs::a_child_the_schema_refuses_fails_the_decide_call`, and the journal fixture
+  `echo-spawn-join-bad-arguments`, which every binding plays);
+* in the specification: section 10.12 promised that `process` ends everything a tool starts, which a descendant
+  that calls `setsid` escapes (now qualified; `sandbox` does end it), and section 10.8 now gives the share rule
+  the engine applies (the parent keeps two steps; a cost share of 0 refuses the spawn); the lib test of
+  `core/src/script.rs` that used a `spawn` entry as an example of a foreign state was wrong once `spawn` became an
+  entry type.
+
+### Still open from phase 3
+
+* **Windows limits.** No resource limits on Windows (see above); a release on Windows ships without them.
+* **Windows and macOS tests.** The Windows code of this phase (job objects, the runtime's job, the console
+  signals, the Windows `kill_group`) and the macOS parent watch are compiled, not run; `docs/releasing.md` lists
+  the owner's test runs.
+* **`setsid` at the level `process`.** A descendant that starts a new session leaves the process group and can
+  outlive the command and the runtime on Linux and macOS; only `sandbox` (its own PID namespace) ends it. A
+  subreaper or a cgroup would close this.
+* **The sandbox hides only the usual socket directories.** A socket bound on another readable path stays reachable
+  from the sandbox.
+* **A sandboxed worker whose run fails to start** leaves an empty directory under `<state_dir>/workspaces/runs`
+  until the run is reclaimed.
+* **The cascade under two processes.** The cancellation of children created while their parent ends is tested on
+  one engine and in memory; SQLite has no race test of its own for it.

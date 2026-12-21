@@ -36,14 +36,16 @@ use reins_core::model::ScriptedProvider;
 use reins_core::store::{ArtifactRecord, EffectRecord, Store};
 use reins_core::testing::{Fault, FaultyStore};
 use reins_core::tool::{
-    FnTool, Reconciliation, ScriptedOutcome, ScriptedTool, Tool, ToolCall, ToolOutput,
+    FnTool, PatchRef, Reconciliation, ScriptedOutcome, ScriptedTool, Tool, ToolCall, ToolOutput,
 };
 use reins_core::wire::{MessageKind, SchemaCheck, Tap};
 use reins_core::workspace::MemoryWorkspaces;
 use reins_protocol::capability::{Capability, CapabilitySet};
-use reins_protocol::common::{DiffRef, EffectClass, RunStatus, ToolSpec};
+use reins_protocol::common::{ArtifactKind, EffectClass, RunStatus, ToolSpec};
 use reins_protocol::controller::{Action, ControllerEvent};
-use reins_protocol::host::{ApprovalResponse, ResolveResponse, ResultResult, StartParams};
+use reins_protocol::host::{
+    ApprovalResponse, PendingRequest, ResolveResponse, ResultResult, StartParams,
+};
 use reins_protocol::ident::{RunId, WorkspaceId};
 use reins_protocol::ErrorObject;
 use serde_json::{json, Map, Value};
@@ -1518,14 +1520,17 @@ async fn effect_records_can_be_rebuilt_from_events() {
 // slots, so `c` waits for one. In `children` each child writes its file and checks it (`b`'s
 // write is deferred to the host, which allows it); the parent's join of all three is refused
 // (their results exceed `children.join_bytes`), so it joins `a` and `b`, then `c`, applies the
-// diffs of `a` and `b` with `take` (not idempotent; it reconciles from the content) and
-// finishes. In `children-cancel` `a` blocks in its call, `b`
+// diffs of `a` and `b` with `take` and `diff_ref` (not idempotent; it reconciles from the
+// content), which the engine resolves before the policy; the policy defers the one that touches
+// `a.txt` to the host, so its approval stores the diff as its `patch_ref` (T1), and finishes.
+// The parent is created with a mark, `x-owner`, that every child inherits in its creation (W1).
+// In `children-cancel` `a` blocks in its call, `b`
 // waits for its approval and `c` for a slot when the host cancels the parent; every child is
 // cancelled for it. The faults are counted over every write of the tree (the engines share the
 // faulty store), so a row is a different write as the children interleave differently: what is
 // checked holds for any interleaving. After a fault, a new engine is given only `resume` of the
 // parent (and, for `children-cancel`, the startup `recover_all`), and its host answers the
-// children's approvals by their run IDs.
+// children's approvals by their run IDs, and the parent's once its `patch_ref` reads back.
 
 const TREE: [&str; 3] = ["a", "b", "c"];
 const LEFT: &str = "a, written by a child\n";
@@ -1554,7 +1559,7 @@ fn tree_parent(call: DecideCall) -> Result<Decision, ErrorObject> {
         "write"
     };
     let leaf = |key: &str, tool: &str, path: &str, content: &str| json!({"key": key, "controller": "leaf", "input": {"tool": tool, "path": path, "content": content}});
-    let take = |joined: &Value| json!({"type": "tool", "name": "take", "args": {"diff": joined["diffs"][0]}});
+    let take = |joined: &Value| json!({"type": "tool", "name": "take", "args": {"diff_ref": {"run": joined["run"], "ref": joined["diffs"][0]["ref"]}}});
     let refused = |reason: &str| event["error"]["data"]["reason"] == reason;
     let join = |keys: &[&str]| json!({"type": "join", "runs": keys.iter().map(|key| tree_child(key).as_str().to_owned()).collect::<Vec<_>>()});
     let next = match (step, event.get("error")) {
@@ -1667,47 +1672,35 @@ fn tree_block() -> FnTool {
     })
 }
 
-/// Applies a joined child's diff (`args.diff`, its `DiffRef`) where the workspace still holds
-/// the base content, reading both sides at their revisions. Not idempotent; it reconciles from
-/// the content: the files at the diff's revision mean applied, at its base not applied.
+/// Applies the diff of a joined child that `args.diff_ref` names, as `workspace.apply_patch` with
+/// `diff_ref` does: the engine resolves it before the policy and gives the text in `call.patch`,
+/// bound to the digests in `call.base_hashes`. Not idempotent; it reconciles from the content:
+/// the base digests mean not applied, content that the diff turns back into the base and then
+/// into itself means applied.
 struct Take {
     executions: Arc<AtomicUsize>,
 }
 
 impl Take {
-    /// The content of the diff's files at its base revision and at its revision.
-    async fn sides(
+    /// The content of the files the diff `text` touches, as the workspace holds them.
+    async fn current(
         workspace: &dyn reins_core::workspace::Workspace,
-        diff: &DiffRef,
-    ) -> Result<(Files, Files), ErrorObject> {
-        let (mut before, mut after) = (Files::new(), Files::new());
-        for change in diff.files.iter().flatten() {
-            for (revision, side) in [
-                (&diff.base_revision, &mut before),
-                (&diff.revision, &mut after),
-            ] {
-                if let Some((bytes, _)) = workspace.read_at(revision, &change.path, 1 << 20).await?
-                {
-                    side.insert(change.path.clone(), bytes);
-                }
+        text: &str,
+    ) -> Option<Files> {
+        let mut files = Files::new();
+        for path in reins_core::diff::paths(text)? {
+            if let Some(bytes) = workspace.read(&path).await.ok()? {
+                files.insert(path, bytes);
             }
         }
-        Ok((before, after))
+        Some(files)
     }
 
-    /// Whether the workspace holds `side` for every file of the diff.
-    async fn holds(
-        workspace: &dyn reins_core::workspace::Workspace,
-        diff: &DiffRef,
-        side: &Files,
-    ) -> bool {
-        for change in diff.files.iter().flatten() {
-            match workspace.read(&change.path).await {
-                Ok(content) if content.as_ref() == side.get(&change.path) => {}
-                _ => return false,
-            }
-        }
-        true
+    /// Whether `files` has exactly the digests of `hashes` (absent files as `None`).
+    fn holds(files: &Files, hashes: &reins_protocol::common::BaseHashes) -> bool {
+        hashes.iter().all(|(path, digest)| {
+            files.get(path).map(|bytes| reins_core::hash::digest(bytes)) == *digest
+        })
     }
 }
 
@@ -1716,9 +1709,17 @@ impl Tool for Take {
     fn spec(&self) -> ToolSpec {
         spec(json!({
             "name": "take", "description": "Applies a child's diff.",
-            "input_schema": {"type": "object", "properties": {"diff": {"type": "object"}}, "required": ["diff"]},
+            "input_schema": {"type": "object", "properties": {"diff_ref": {"type": "object"}}, "required": ["diff_ref"]},
             "effects": ["fs.read", "fs.write"], "idempotent": false
         }))
+    }
+
+    fn patch_ref(&self, args: &Map<String, Value>) -> Option<PatchRef> {
+        let reference = args.get("diff_ref")?;
+        Some(PatchRef::new(
+            reference["run"].as_str()?.parse().ok()?,
+            reference["ref"].as_str()?.parse().ok()?,
+        ))
     }
 
     async fn invoke(
@@ -1729,46 +1730,47 @@ impl Tool for Take {
     ) -> Result<ToolOutput, ErrorObject> {
         self.executions.fetch_add(1, Ordering::SeqCst);
         let workspace = call.workspace.unwrap();
-        let diff: DiffRef = serde_json::from_value(call.args["diff"].clone()).unwrap();
-        let (before, after) = Self::sides(workspace.as_ref(), &diff).await?;
-        let expected = before
-            .keys()
-            .chain(after.keys())
-            .map(|path| {
-                (
-                    path.clone(),
-                    before
-                        .get(path)
-                        .map(|bytes| reins_core::hash::digest(bytes)),
-                )
-            })
-            .collect();
-        let (text, _) = reins_core::diff::diff_files(&before, &after).unwrap();
+        let text = call.patch.expect("the engine resolves the diff_ref");
+        let expected = call.base_hashes.expect("the digests the call is bound to");
         let revision = workspace.apply_diff(&text, &expected).await?;
         Ok(ToolOutput::new(json!({"revision": revision})))
     }
 
     async fn reconcile(&self, call: ToolCall) -> Reconciliation {
-        let Some(workspace) = call.workspace else {
+        let (Some(workspace), Some(text), Some(base)) =
+            (call.workspace, call.patch, call.base_hashes)
+        else {
             return Reconciliation::Unknown;
         };
-        let diff: DiffRef = serde_json::from_value(call.args["diff"].clone()).unwrap();
-        let Ok((before, after)) = Self::sides(workspace.as_ref(), &diff).await else {
+        let Some(current) = Self::current(workspace.as_ref(), &text).await else {
             return Reconciliation::Unknown;
         };
-        if Self::holds(workspace.as_ref(), &diff, &after).await {
-            match workspace.revision().await {
-                Ok(revision) => {
-                    Reconciliation::Applied(ToolOutput::new(json!({"revision": revision})))
-                }
-                Err(_) => Reconciliation::Unknown,
-            }
-        } else if Self::holds(workspace.as_ref(), &diff, &before).await {
-            Reconciliation::NotApplied
-        } else {
-            Reconciliation::Unknown
+        if Self::holds(&current, &base) {
+            return Reconciliation::NotApplied;
+        }
+        let undone = reins_core::diff::reverse(&text)
+            .and_then(|reverse| reins_core::diff::apply(&current, &reverse));
+        let redone = undone
+            .as_ref()
+            .ok()
+            .filter(|before| Self::holds(before, &base))
+            .and_then(|before| reins_core::diff::apply(before, &text).ok());
+        if redone.as_ref() != Some(&current) {
+            return Reconciliation::Unknown;
+        }
+        match workspace.revision().await {
+            Ok(revision) => Reconciliation::Applied(ToolOutput::new(json!({"revision": revision}))),
+            Err(_) => Reconciliation::Unknown,
         }
     }
+}
+
+/// The mark the parent of the trees is created with, and its children inherit (W1).
+fn owner_mark() -> ArtifactRecord {
+    let mut mark =
+        ArtifactRecord::new(ArtifactKind::Text, None, b"the matrix's principal".to_vec());
+    mark.descriptor.reference = "x-owner".parse().unwrap();
+    mark
 }
 
 /// One of the two deployments; every engine of a case uses the same instances.
@@ -1803,6 +1805,7 @@ impl Case for Tree {
             .store(store)
             .watch_ms(5)
             .children(ChildSettings::default().with_join_bytes(JOIN_BYTES))
+            .inherited_marks(Arc::new(|_| vec!["x-owner".to_owned()]))
             .tap(self.requests.clone())
             .controller(
                 "tree",
@@ -1828,7 +1831,10 @@ impl Case for Tree {
             "version": 1,
             "controller": {"kind": "builtin", "name": "tree"},
             "tools": ["write", "ask", "check", "block", "take"],
-            "policy": {"default": "allow", "rules": [{"tool": "ask", "decision": "defer"}]},
+            "policy": {"default": "allow", "rules": [
+                {"tool": "ask", "decision": "defer"},
+                {"tool": "take", "paths": ["a.txt"], "decision": "defer"}
+            ]},
             "grants": ["fs.read", "fs.write"],
             "budget": {"max_steps": 60, "max_concurrency": 2}
         }));
@@ -1899,6 +1905,37 @@ async fn tree_host(engine: &Engine, tree: &Tree, faulty: Option<&FaultyStore>) -
                 }
             }
         } else {
+            // The parent's approval of a diff of a child: its patch_ref reads back (T1).
+            if status == RunStatus::AwaitingApproval {
+                let pending = match engine.pending(&parent).await {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        assert!(tripped(), "pending failed without a fault: {error}");
+                        return false;
+                    }
+                };
+                for request in pending {
+                    let PendingRequest::Approval(approval) = &request else {
+                        panic!("the parent asks only for approvals: {request:?}");
+                    };
+                    let patch = approval.patch_ref.as_ref().expect("a patch_ref");
+                    match engine.artifact(&parent, patch, None, None).await {
+                        Ok(artifact) => assert!(!artifact.content.is_empty()),
+                        Err(error) => {
+                            assert!(tripped(), "the patch_ref does not read back: {error}");
+                            return false;
+                        }
+                    }
+                    match engine.resolve(&parent, request.id(), allow()).await {
+                        Ok(_) => {}
+                        Err(error) if code(&error) == "already_resolved" => {}
+                        Err(error) => {
+                            assert!(tripped(), "resolve failed without a fault: {error}");
+                            return false;
+                        }
+                    }
+                }
+            }
             for (key, page) in TREE.iter().zip(&pages) {
                 if !page
                     .as_ref()
@@ -1945,6 +1982,10 @@ struct TreeOutcome {
     files: Vec<Option<String>>,
     /// Writes of the first engine (for the baseline: of the whole tree).
     writes: usize,
+    /// The content of each `patch_ref` of the parent's approvals, as the store holds it.
+    patches: Vec<Option<Vec<u8>>>,
+    /// The content of the diff of `a`, as `a`'s result names it.
+    diff_of_a: Option<Vec<u8>>,
 }
 
 fn tree_runs() -> Vec<RunId> {
@@ -1970,7 +2011,7 @@ async fn run_tree(faults: &[(usize, Fault)], tree: &Tree) -> TreeOutcome {
         let engine = tree.engine(&harness, faulty.clone());
         let case = format!("{}: {faults:?}, engine {}", tree.name(), stage + 1);
         let alive = if harness.store.load(&parent).await.unwrap().is_none() {
-            let started = engine.start(tree.params()).await;
+            let started = engine.start_marked(tree.params(), vec![owner_mark()]).await;
             assert_eq!(
                 started.is_err(),
                 matches!(fault, Some((1, _))),
@@ -1997,6 +2038,11 @@ async fn run_tree(faults: &[(usize, Fault)], tree: &Tree) -> TreeOutcome {
         };
         let finished = alive && tree_host(&engine, tree, fault.map(|_| faulty.as_ref())).await;
         first_writes.get_or_insert(faulty.writes());
+        // Whatever was interrupted, every run of the tree that exists has the parent's mark
+        // (created with it, or inherited in the same write), and none that does not.
+        for run in tree_runs() {
+            marked(&harness, &run, &[owner_mark()], &case).await;
+        }
         if fault.is_none() {
             assert!(finished, "{case}: the last engine finishes the tree");
             let mut outcome = TreeOutcome {
@@ -2006,6 +2052,8 @@ async fn run_tree(faults: &[(usize, Fault)], tree: &Tree) -> TreeOutcome {
                 runs: harness.store.runs().await.unwrap(),
                 files: Vec::new(),
                 writes: first_writes.unwrap(),
+                patches: Vec::new(),
+                diff_of_a: None,
             };
             for run in tree_runs() {
                 outcome
@@ -2016,6 +2064,20 @@ async fn run_tree(faults: &[(usize, Fault)], tree: &Tree) -> TreeOutcome {
             }
             for path in ["a.txt", "b.txt", "c.txt"] {
                 outcome.files.push(file(&harness, &parent, path).await);
+            }
+            for event in &outcome.logs[0] {
+                if event["type"] == "approval.requested" {
+                    let reference = event["patch_ref"].as_str().unwrap_or("none");
+                    let stored = harness.store.artifact(&parent, reference).await.unwrap();
+                    outcome
+                        .patches
+                        .push(stored.map(|artifact| artifact.content));
+                }
+            }
+            if let Some(diff) = outcome.results[1].diffs.first() {
+                let a = tree_child("a");
+                let stored = harness.store.artifact(&a, diff.reference.as_str()).await;
+                outcome.diff_of_a = stored.unwrap().map(|artifact| artifact.content);
             }
             outcome.runs.sort();
             return outcome;
@@ -2122,6 +2184,7 @@ fn check_tree(case: &str, outcome: &TreeOutcome, baseline: &TreeOutcome, tree: &
         assert_eq!(count(&outcome.logs[2], "approval.requested"), 1, "{case}");
         assert_eq!(count(&outcome.logs[2], "approval.invalidated"), 1, "{case}");
         assert_eq!(tree.takes.load(Ordering::SeqCst), 0, "{case}");
+        assert!(outcome.patches.is_empty(), "{case}");
     } else {
         assert_eq!(count(parent, "child.finished"), 3, "{case}");
         assert_eq!(count(&outcome.logs[2], "approval.requested"), 1, "{case}");
@@ -2130,6 +2193,15 @@ fn check_tree(case: &str, outcome: &TreeOutcome, baseline: &TreeOutcome, tree: &
             tree.takes.load(Ordering::SeqCst),
             2,
             "{case}: each diff was applied exactly once"
+        );
+        // The take of `a`'s diff (it touches a.txt) was deferred once; its approval's patch_ref
+        // is `a`'s diff, stored in the parent and readable after any recovery (T1).
+        assert_eq!(count(parent, "approval.requested"), 1, "{case}");
+        assert!(outcome.diff_of_a.is_some(), "{case}");
+        assert_eq!(
+            outcome.patches,
+            std::slice::from_ref(&outcome.diff_of_a),
+            "{case}"
         );
     }
     assert_eq!(outcome.files, baseline.files, "{case}");

@@ -10,13 +10,13 @@ The plan's section 6 names the tests a release must pass:
 
 This page maps each of these release tests to the tests that cover it in each package, per transport where
 the transport matters. It also lists where coverage is missing, with the reason, and says where the exit
-test of weeks 9–12 is proven. The tested transport and capability matrix of the bindings is
+test of weeks 9–12 and that of child runs are proven. The tested transport and capability matrix of the bindings is
 [`conformance/MATRIX.md`](../conformance/MATRIX.md). The four runners regenerate it, and
 `python3 conformance/tools/matrix.py --check` fails when it is out of date.
 
 Every test named here runs in the pre-release checklist of [releasing.md](releasing.md#3-pre-release-checklist),
-without a terminal, network access, API keys or interactive input. The only exceptions are the live tests named under
-[Gaps](#gaps).
+without a terminal, network access, API keys or interactive input. The only exceptions are the live tests and the
+Windows-only tests named under [Gaps](#gaps).
 
 ## How to read the tables
 
@@ -175,19 +175,21 @@ requires nothing.
 
 The engine and the SQLite store are injected with a fault at **every** store write, as an error and as a
 crash, and recovery is checked after each one. The runtime, the bindings and the examples kill or close
-real processes at chosen points. See [Gaps](#gaps).
+real processes at chosen points. Since step 8, phase 3, the matrices also cover trees of child runs: a
+fault at every write of a spawn, an admission, a child's end, a join and a cascade, then recovery of the
+whole tree. See [Gaps](#gaps).
 
 | Package | Tests | Transport |
 |---|---|---|
-| core | `core/tests/crash_matrix.rs::a_fault_at_every_single_write_changes_nothing_but_the_log` (since step 8, phase 2, also with marks created with the run and a discarded fork), `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `core/tests/recovery.rs::a_fresh_engine_finishes_the_run_after_a_fault_at_every_persistence_boundary`, `core/tests/races.rs::two_engines_resuming_a_waiting_run_at_once_still_apply_the_approval_once`, `core/tests/discards.rs::discarding_a_fork_marks_it_and_recovery_skips_it` | in-process |
-| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice`, `adapters/tools/tests/workspace.rs::workspaces_reopen_after_a_restart`; phase 2: `adapters/tools/tests/across_runs.rs::a_snapshot_interrupted_at_each_write_leaves_a_readable_state`, `::a_source_open_interrupted_at_each_write_reopens`, `adapters/tools/tests/retention.rs::a_discard_interrupted_at_each_write_finishes_when_repeated`, `::a_release_interrupted_at_each_write_finishes_later`, `::gc_interrupted_at_each_deletion_deletes_the_rest` | in-process |
-| sqlite | `adapters/sqlite/tests/crash_matrix.rs::a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `::delete_run_and_reclaim_are_whole_or_absent_at_a_fault`, `adapters/sqlite/tests/adversarial.rs::a_process_killed_while_committing_leaves_every_commit_whole_or_absent`, `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once`, `adapters/sqlite/tests/owners.rs::a_lease_of_an_ended_process_is_taken_over_at_once` | in-process, processes |
+| core | `core/tests/crash_matrix.rs::a_fault_at_every_single_write_changes_nothing_but_the_log` (since step 8, phase 2, also with marks created with the run and a discarded fork), `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `core/tests/recovery.rs::a_fresh_engine_finishes_the_run_after_a_fault_at_every_persistence_boundary`, `core/tests/races.rs::two_engines_resuming_a_waiting_run_at_once_still_apply_the_approval_once`, `core/tests/discards.rs::discarding_a_fork_marks_it_and_recovery_skips_it`; phase 3 (child runs): `core/tests/crash_matrix.rs::the_trees_survive_a_fault_at_every_write`, `::the_trees_survive_an_interrupted_recovery`, `core/tests/races.rs::two_engines_share_a_parent_and_its_children` (the engine that drives the parent dies while it waits for the join), `core/tests/children.rs::exit_test_on_memory_workspaces` | in-process |
+| tools | `adapters/tools/tests/exit.rs::a_crash_at_any_write_never_applies_the_patch_twice`, `adapters/tools/tests/workspace.rs::workspaces_reopen_after_a_restart`; phase 2: `adapters/tools/tests/across_runs.rs::a_snapshot_interrupted_at_each_write_leaves_a_readable_state`, `::a_source_open_interrupted_at_each_write_reopens`, `adapters/tools/tests/retention.rs::a_discard_interrupted_at_each_write_finishes_when_repeated`, `::a_release_interrupted_at_each_write_finishes_later`, `::gc_interrupted_at_each_deletion_deletes_the_rest`; phase 3: `adapters/tools/tests/exit.rs::children_produce_checked_patches_and_the_controller_resolves_a_conflict` (the exit test of child runs, on directory workspaces) | in-process |
+| sqlite | `adapters/sqlite/tests/crash_matrix.rs::a_fault_at_every_single_write_then_a_reopened_file_changes_nothing_but_the_log`, `::a_recovery_that_is_itself_interrupted_changes_nothing_either`, `::delete_run_and_reclaim_are_whole_or_absent_at_a_fault`, `adapters/sqlite/tests/adversarial.rs::a_process_killed_while_committing_leaves_every_commit_whole_or_absent`, `adapters/sqlite/tests/multiprocess.rs::a_run_waiting_for_approval_is_finished_by_another_process_once`, `adapters/sqlite/tests/owners.rs::a_lease_of_an_ended_process_is_taken_over_at_once`; phase 3 (child runs): `adapters/sqlite/tests/crash_matrix.rs::the_trees_survive_a_fault_at_every_write_of_a_file`, `::a_tree_whose_recovery_is_interrupted_survives_on_a_file`, `adapters/sqlite/tests/multiprocess.rs::a_killed_process_during_a_join_is_completed_by_another` | in-process, processes |
 | coding | `coding/tests/crash.rs::a_failure_or_crash_at_any_write_gives_the_same_verified_fix` | in-process |
-| runtime | `runtime/tests/recovery_takeover.rs::a_killed_runtime_s_run_is_taken_over_at_once`, `::the_takeover_completes_the_run_wherever_the_tool_step_was_killed` (phase 2), `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted`, `runtime/tests/lifecycle.rs::the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run`, `runtime/tests/remote_workers.rs::leases_do_not_survive_a_restart_of_the_runtime` | pipes, http |
+| runtime | `runtime/tests/recovery_takeover.rs::a_killed_runtime_s_run_is_taken_over_at_once`, `::the_takeover_completes_the_run_wherever_the_tool_step_was_killed` (phase 2), `runtime/tests/adversarial_process.rs::sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over`, `runtime/tests/http_process.rs::an_http_client_resolves_an_approval_after_the_runtime_was_killed_and_restarted`, `runtime/tests/lifecycle.rs::the_end_of_input_stops_the_workers_and_a_new_connection_recovers_the_run`, `runtime/tests/remote_workers.rs::leases_do_not_survive_a_restart_of_the_runtime`; phase 3: `runtime/src/retention.rs::a_tree_interrupted_before_its_root_is_finished_by_the_next_sweep`, `runtime/tests/adversarial_process.rs::a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild` (Linux; a killed runtime leaves no worker acting on a workspace while another process recovers the run) | pipes, http |
 | go | `bindings/go/recovery_test.go::TestResumeAfterTheOwnerWasKilled`, `::TestResumeOnAnotherProcessAfterClose`, `bindings/go/http_test.go::TestHTTPSubscriptionResumesAcrossARestart`; conformance rows | pipes, http |
 | python | `bindings/python/tests/test_adversarial.py::test_the_runtime_killed_under_a_subscription_a_stream_and_the_sync_client`, `bindings/python/tests/test_http.py::test_a_subscription_resumes_across_a_restart`; conformance rows | pipes, http |
 | typescript | `bindings/typescript/test/process.test.ts::"another process resumes a run after its owner was killed"`, `::"another process resumes a run after a clean close"`, `bindings/typescript/test/http.test.ts::"a subscription resumes across a restart"`; conformance rows | pipes, http |
-| conformance | `recovery-kill-awaiting-approval`, `recovery-kill-during-tool`, `recovery-close-awaiting-input`, `recovery-kill-takeover` (pipes, http), `http-subscribe-resume` (http) | pipes, http |
+| conformance | `recovery-kill-awaiting-approval`, `recovery-kill-during-tool`, `recovery-close-awaiting-input`, `recovery-kill-takeover`, `children-recovery-kill-during-join` (pipes, http; phase 3: the runtime is killed while a parent waits in its join, and a new process resumes it without creating a child twice), `http-subscribe-resume` (http) | pipes, http |
 | port | `examples/port/exit_test.go::TestResumeInAnotherProcess`, `examples/port/exit_kill_test.go::TestKillTheHostAtOtherPoints` | pipes |
 | protocol, models, mcp | n/a: they persist nothing (an MCP server is restarted, see `adapters/mcp/tests/adversarial.rs::the_tool_list_can_change_from_one_process_to_the_next`) | |
 | harness_demo | n/a: an in-memory prototype with no store | |
@@ -242,10 +244,11 @@ real processes at chosen points. See [Gaps](#gaps).
 | Package | Tests | Transport |
 |---|---|---|
 | protocol | `protocol/fixtures/invalid/common/ToolSpec/unknown-isolation.json`, `protocol/src/common.rs::workspace_kinds` | — |
-| core | `core/tests/permissions.rs::a_tool_that_needs_isolation_this_engine_lacks_never_runs`, `::an_approval_resolved_on_an_engine_without_the_isolation_does_not_run_the_tool` | in-process |
-| tools | `adapters/tools/tests/exec.rs::an_unavailable_sandbox_runs_nothing`, `adapters/tools/tests/workspace.rs::other_kinds_and_bad_specs_are_refused` | in-process |
-| runtime, go, python, typescript | conformance rows | pipes, http |
-| conformance | `permissions-isolation-unavailable` (pipes, http): `start` with a workspace kind the runtime lacks fails with `isolation_unavailable`, and nothing is created | pipes, http |
+| core | `core/tests/permissions.rs::a_tool_that_needs_isolation_this_engine_lacks_never_runs`, `::an_approval_resolved_on_an_engine_without_the_isolation_does_not_run_the_tool`; phase 3 (P2): `::a_tool_that_is_not_contained_is_disabled_with_reason_not_contained`, `::machine_reason_is_kept_for_unavailable_levels`, `::a_start_with_an_unavailable_workspace_kind_says_workspace` | in-process |
+| tools | `adapters/tools/tests/exec.rs::an_unavailable_sandbox_runs_nothing`, `adapters/tools/tests/workspace.rs::other_kinds_and_bad_specs_are_refused`; phase 3 (P2, Linux): `adapters/tools/tests/sandbox.rs::the_probe_fails_closed_when_a_mount_fails`, `::a_failing_unshare_means_no_sandbox`, `::executor_tools_are_contained_at_the_probed_levels`, and the tests of what the sandbox withholds (`sandbox_cannot_write_outside_the_workspace`, `sandbox_hides_home`, `sandbox_has_no_network`, `sandbox_hides_the_runtime_sockets`, `sandbox_kills_everything_on_exit`, `sandbox_drops_every_privilege`) | in-process |
+| runtime | phase 3 (S7, P2): `runtime/tests/served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`, `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`, `runtime/tests/containment.rs::a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered`, `::a_sandboxed_worker_writes_only_its_own_runs_workspaces`, `::a_sandboxed_worker_reaches_no_runtime_socket`, `::a_changed_hello_fails_the_worker_start`, `::limits_without_the_launcher_are_refused` (Linux); conformance rows | pipes, http |
+| go, python, typescript | conformance rows | pipes, http |
+| conformance | `permissions-isolation-unavailable` (pipes, http): `start` with a workspace kind the runtime lacks fails with `isolation_unavailable`, and nothing is created. `permissions-isolation-not-contained` (pipes, http; phase 3): with peer claims refused (`--isolation-claims refuse`), a host tool that declares `process` isolation fails with `isolation_unavailable` and reason `not_contained` before the policy is asked, and the host is never invoked | pipes, http |
 | models, sqlite, mcp, coding | n/a: isolation is checked by the engine and the executor before their code runs | |
 | harness_demo | n/a: the prototype has no executor | |
 | port, raw | n/a: they use local and disposable workspaces, which are always available | |
@@ -406,17 +409,25 @@ What needs real hardware or a real network file system, and was **not** verified
 
 These are the limits of the coverage above, and the reasons for them.
 
-1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. What step 8,
-   phases 1 and 2 verify instead:
+1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. At the end
+   of phase 3: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
+   macOS: cargo check plus clippy only. What step 8, phases 1 to 3 verify instead:
 
    | Platform | Verified | Not verified |
    |---|---|---|
-   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that the 87 tests that need `python3` or POSIX are ignored on Windows. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. A command's children are not killed with it on Windows (no job objects yet). |
-   | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). | Linking and running: there is no macOS SDK, so nothing is linked or run. |
+   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`) and of phase 3 (`reins-sys`, the job objects of `reins-tools` `kill_group`, of the runtime's workers and of `reins-mcp` server processes, and the refusal of `workers.limits` and `tools.limits`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that every test that needs `python3` or POSIX is ignored on Windows or sits in a file compiled only on Unix: at the end of phase 3, 98 tests in the adapters and `coding/` and 40 in the runtime are marked, and 6 test files are Unix-only or Linux-only. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. That includes the Windows-only tests of phase 3: `sys/tests/job.rs` (`processes_in_a_job_end_when_its_handle_closes`, `a_raw_handle_can_be_assigned`, `a_grandchild_ends_with_the_job`, `closing_a_job_ends_only_its_own_processes`) and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`. Resource limits: Windows enforces none. `win32job` has no memory or CPU-time limits, so `workers.limits` and `tools.limits` are refused when the settings are loaded, naming the member (an owner decision; [`releasing.md`](releasing.md), section 3). |
+   | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). Phase 3: the launcher's parent watch (it polls `getppid` every 100 ms) and its limits are type-checked and pass clippy; the rule that macOS refuses `memory_mb` (it does not enforce `RLIMIT_AS`) is a pure function tested on Linux (`Platform::MacOs`). | Linking and running: there is no macOS SDK, so nothing is linked or run. Of the launcher tests, only `exit_codes_and_signals_are_forwarded`, `the_launcher_refuses_a_parent_that_is_already_gone` and `limits_need_a_launcher_and_their_bounds` would run on a Mac; the parent-death tests are Linux-only, so a worker's end with a killed runtime on macOS is checked by hand ([`releasing.md`](releasing.md), section 3). The sandbox is Linux-only, so on a Mac a tool that declares `sandbox` fails with `isolation_unavailable`. |
 
    Running `cargo test --workspace` on a Windows machine and on a Mac is a release step
-   ([`releasing.md`](releasing.md), section 3). These Linux specifics also apply:
-   * `PR_SET_PDEATHSIG` cleans up workers on Linux only;
+   ([`releasing.md`](releasing.md), section 3). These platform specifics also apply:
+   * since phase 3 every worker, MCP server and command starts through the resident launcher, which kills its
+     process group when its parent dies (it polls `getppid` every 100 ms on Linux and macOS; on Windows the
+     launcher and what it starts are in a kill-on-close job object). A process that leaves the launcher's
+     process group with `setsid` is not followed at the `process` level
+     (`adapters/tools/tests/exec.rs::children_in_a_new_session_outlive_the_process_level`); only the `sandbox`
+     level, whose PID namespace ends with the command, contains it;
+   * the sandbox (`--sandbox-exec`: user, mount, PID and network namespaces) is Linux-only; it hides `/run`,
+     `/var/run` and `XDG_RUNTIME_DIR`, not every socket a machine may have elsewhere;
    * the runtime's no-terminal test reads `/proc` and uses `setsid(1)`, so it is Linux-only;
    * the Go headless test needs `Setsid` (Linux and macOS).
 2. **Interruption at each persistence boundary, for processes** (the `part` cells). Faults are injected at
@@ -501,3 +512,25 @@ HTTP: the Go, Python and TypeScript bindings, with the `rust` runner for the run
   * `permissions-host-denies-writes`.
 
 `python3 conformance/tools/matrix.py --check` fails if a committed result is missing, stale or failed.
+
+## The exit test of child runs (step 8, phase 3)
+
+> Later: Parallel workers, remote execution, richer retrieval, language-specific tooling and optional learning.
+> Exit test: Independent workers produce checked patches. Overlapping edits trigger explicit conflict handling.
+
+How child runs were built is in [roadmap.md, section 1](roadmap.md#1-parallel-workers-child-runs-done-in-step-8-phase-3).
+
+This is proven by `adapters/tools/tests/exit.rs::children_produce_checked_patches_and_the_controller_resolves_a_conflict`,
+on directory workspaces with the built-in `workspace.write`, `workspace.apply_patch` and `check` tools, and by
+its twin on memory workspaces, `core/tests/children.rs::exit_test_on_memory_workspaces`:
+* two children edit different files and finish with passing evidence; the parent applies both through
+  `diff_ref`, without a conflict;
+* two more children rewrite the same file; the second patch fails with `stale_revision` naming the path, and
+  no approval is asked for it;
+* the controller resolves the conflict: it spawns a `merge` child with both versions and applies its patch.
+  The parent runs no check of its own; `merge`'s joined evidence, bound to the parent's final revision,
+  passes the parent's gate.
+
+In every binding the same tree runs end to end against the real runtime, over pipes and HTTP, through the
+conformance category `children` (nine scenarios, among them `children-conflict` for the conflict, and
+`children-recovery-kill-during-join` for a runtime killed during the join).

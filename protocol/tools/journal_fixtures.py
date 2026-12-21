@@ -32,6 +32,8 @@ ID = re.compile(r"^[!-~]{1,200}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 ENTRY_TYPES = ("model", "tool", "input", "checkpoint", "spawn", "join")
 CHILD_MEMBERS = {"key", "controller", "input", "budget", "grants"}
+BUDGET_COUNTS = ("max_steps", "max_tokens", "max_elapsed_ms", "max_concurrency")
+EFFECT_CLASSES = ("fs.read", "fs.write", "exec", "net", "model")
 DEFAULT_MCP_ROUNDS, MAX_MCP_ROUNDS = 8, 64
 
 
@@ -66,9 +68,24 @@ def child_spec(value) -> bool:
         return False
     if "controller" in value and not (isinstance(value["controller"], str) and NAME.match(value["controller"])):
         return False
-    if "budget" in value and not isinstance(value["budget"], dict):
+    if "budget" in value and not budget(value["budget"]):
         return False
-    return "grants" not in value or (isinstance(value["grants"], list) and all(isinstance(g, str) for g in value["grants"]))
+    grants = value.get("grants", [])
+    return isinstance(grants, list) and all(grant in EFFECT_CLASSES for grant in grants) \
+        and len(set(grants)) == len(grants)
+
+
+def number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def budget(value) -> bool:
+    """Is `value` a Budget (common.schema.json): counts of at least 1 and a cost of at least 0?"""
+    if not isinstance(value, dict) or set(value) - {*BUDGET_COUNTS, "max_cost_usd"}:
+        return False
+    counts = all(number(value[name]) and value[name] == int(value[name]) and value[name] >= 1
+                 for name in BUDGET_COUNTS if name in value)
+    return counts and ("max_cost_usd" not in value or (number(value["max_cost_usd"]) and value["max_cost_usd"] >= 0))
 
 
 def action_args(kind: str, *, name=None, args=None, workspace=None, prompt=None, schema=None, label=None,
@@ -663,6 +680,12 @@ def children_fixtures() -> dict[str, tuple[list[dict], dict]]:
         ("echo-spawn-none", [{"do": "spawn", "children": []}]),
         ("echo-join-none", [{"do": "join", "runs": []}]),
         ("echo-join-twice", [{"do": "join", "runs": ["echo-join-twice/0/a", "echo-join-twice/0/a"]}]),
+        # A child the schema of ChildSpec refuses (section 6.4): a budget member below its minimum,
+        # or a side-effect class granted twice. Only values every binding's typed API can hold.
+        ("echo-spawn-bad-budget", [{"do": "spawn", "children": [
+            {"key": "a", "input": {}}, {"key": "b", "input": {}, "budget": {"max_cost_usd": -1}}]}]),
+        ("echo-spawn-grant-twice", [{"do": "spawn", "children": [
+            {"key": "a", "input": {}, "grants": ["net", "net"]}]}]),
     ]:
         run = Run(name, steps)
         run.send(START)

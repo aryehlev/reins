@@ -11,7 +11,10 @@
 //!   requests) that ends with the response. A body, and each event, is bounded by
 //!   [`HttpOptions::max_response_bytes`]; the notifications of a stream by
 //!   [`HttpOptions::max_notifications`]; the requests in flight by
-//!   [`HttpOptions::max_concurrent`].
+//!   [`HttpOptions::max_concurrent`], and so are the messages without a response in flight
+//!   (notifications, `notifications/cancelled`, answers to a legacy server's requests), which
+//!   wait for a turn within [`HttpOptions::connect_ms`]. An answer is posted by the stream that
+//!   carried the request before that stream is read further.
 //! * Giving up on a request drops its response, which closes the connection: for a modern
 //!   server that *is* the cancellation; a legacy server also gets `notifications/cancelled`.
 //! * Redirects are never followed: the bearer token goes to the configured URL only.
@@ -126,6 +129,8 @@ struct Inner {
     diagnostics: Option<Diagnostics>,
     limits: HttpOptions,
     permits: Arc<Semaphore>,
+    /// The messages without a response in flight ([`HttpOptions::max_concurrent`] of them).
+    quiet: Arc<Semaphore>,
     state: Mutex<State>,
 }
 
@@ -180,6 +185,7 @@ impl HttpLink {
                 label,
                 diagnostics,
                 permits: Arc::new(Semaphore::new(limits.max_concurrent)),
+                quiet: Arc::new(Semaphore::new(limits.max_concurrent)),
                 limits,
                 state: Mutex::new(State {
                     next_id: 1,
@@ -457,6 +463,8 @@ fn valid_session_id(id: &str) -> bool {
 struct Stream {
     notifications: usize,
     dropped: usize,
+    /// Answers to requests of a legacy server, posted before the stream is read further.
+    answers: Vec<(Value, String)>,
 }
 
 impl Inner {
@@ -550,12 +558,26 @@ impl Inner {
     }
 
     /// Post a message that has no response (a notification, an answer to a server request):
-    /// a failure is a diagnostic.
+    /// a failure is a diagnostic. At most [`HttpOptions::max_concurrent`] are in flight; one
+    /// that gets no turn within [`HttpOptions::connect_ms`] is not sent.
     async fn post_quietly(&self, body: Value, headers: Vec<(String, String)>, what: &str) {
-        let request = self.post(body.to_string().into_bytes(), &headers);
         let bound = Duration::from_millis(self.limits.connect_ms);
         let what = cut(what, SHOWN_NAME_BYTES);
-        match tokio::time::timeout(bound, request.send()).await {
+        let deadline = tokio::time::Instant::now() + bound;
+        let _permit = match tokio::time::timeout_at(deadline, self.quiet.acquire()).await {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                self.say(&format!(
+                    "the message {what:?} was not sent: {} messages were being sent for {} ms",
+                    self.limits.max_concurrent,
+                    bound.as_millis()
+                ));
+                return;
+            }
+        };
+        let request = self.post(body.to_string().into_bytes(), &headers);
+        match tokio::time::timeout_at(deadline, request.send()).await {
             Ok(Ok(response)) if response.status().is_success() => {}
             Ok(Ok(response)) => self.say(&format!(
                 "answered the message {what:?} with HTTP status {}",
@@ -767,7 +789,9 @@ impl Inner {
         };
         let mut stream = Stream::default();
         for message in messages {
-            if let Some(reply) = self.message(message, outgoing, &mut stream) {
+            let reply = self.message(message, outgoing, &mut stream);
+            self.answer(&mut stream).await;
+            if let Some(reply) = reply {
                 return reply;
             }
         }
@@ -804,10 +828,12 @@ impl Inner {
                 Ok(events) => events,
                 Err(SseError::TooLarge { .. }) => break Some(self.too_large("an event", status)),
             };
-            if let Some(reply) = events
+            let reply = events
                 .into_iter()
-                .find_map(|event| self.event(event, outgoing, &mut stream, status))
-            {
+                .find_map(|event| self.event(event, outgoing, &mut stream, status));
+            // The server may wait for the answers before it goes on.
+            self.answer(&mut stream).await;
+            if let Some(reply) = reply {
                 break Some(reply);
             }
         };
@@ -816,6 +842,7 @@ impl Inner {
                 .finish()
                 .and_then(|event| self.event(event, outgoing, &mut stream, status))
         });
+        self.answer(&mut stream).await;
         if stream.dropped > 0 {
             self.say(&format!(
                 "sent {} more notifications on the stream of one request than the {} that are handled; they were dropped",
@@ -823,6 +850,18 @@ impl Inner {
             ));
         }
         reply.unwrap_or(Reply::Gone(Ended::Dropped))
+    }
+
+    /// Post the answers to the requests a legacy server sent on `stream`, one at a time.
+    async fn answer(&self, stream: &mut Stream) {
+        if stream.answers.is_empty() {
+            return;
+        }
+        let legacy = self.lock().legacy.clone();
+        for (answer, method) in std::mem::take(&mut stream.answers) {
+            let headers = self.headers("", legacy.as_ref());
+            self.post_quietly(answer, headers, &method).await;
+        }
     }
 
     fn event(
@@ -943,12 +982,7 @@ impl Inner {
                             "message": format!("the client does not serve {method}")}})
                     }
                 };
-                let legacy = self.lock().legacy.clone();
-                let headers = self.headers("", legacy.as_ref());
-                let inner = self.clone();
-                tokio::spawn(async move {
-                    inner.post_quietly(answer, headers, &method).await;
-                });
+                stream.answers.push((answer, method));
                 None
             }
         }

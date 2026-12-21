@@ -15,19 +15,21 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::diff::Files;
-use reins_core::engine::{ChildSettings, Engine, EngineBuilder};
+use reins_core::engine::{ChildSettings, Engine, EngineBuilder, ResultLimits};
 use reins_core::store::{
     ArtifactRecord, Commit, EffectRecord, FinalRuns, MemoryStore, Reclaimed, RunHead, Store,
     StoreError, StoredRun,
 };
 use reins_core::testing::{revision_of_files, Fault, FaultyStore};
-use reins_core::tool::{FnTool, ToolOutput};
+use reins_core::tool::{FnTool, PatchRef, ToolOutput};
 use reins_core::workspace::MemoryWorkspaces;
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{DiffRef, EffectClass, RunStatus, WorkspaceSpec};
 use reins_protocol::config::RunConfig;
 use reins_protocol::controller::{Action, ControllerEvent};
-use reins_protocol::host::{ApprovalResponse, InputResponse, ResolveResponse, ResultResult};
+use reins_protocol::host::{
+    ApprovalResponse, InputResponse, PendingRequest, ResolveResponse, ResultResult,
+};
 use reins_protocol::ident::{EffectId, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
@@ -294,6 +296,39 @@ fn take_tool() -> FnTool {
     })
 }
 
+/// The diff of a joined child that `args.diff_ref` names (`{"run", "ref"}`).
+fn patch_ref_of(args: &Map<String, Value>) -> Option<PatchRef> {
+    let reference = args.get("diff_ref")?;
+    Some(PatchRef::new(
+        reference["run"].as_str()?.parse().ok()?,
+        reference["ref"].as_str()?.parse().ok()?,
+    ))
+}
+
+/// `apply` applies the diff of a joined child that `args.diff_ref` names, as
+/// `workspace.apply_patch` with `diff_ref` does (C11): the engine resolves the reference before
+/// the policy is asked and gives the tool the diff in `call.patch`, bound to the digests in
+/// `call.base_hashes`.
+fn apply_tool() -> FnTool {
+    let declaration = spec(json!({
+        "name": "apply", "description": "Applies the diff of a joined child.",
+        "input_schema": {"type": "object", "properties": {"diff_ref": {"type": "object"}}, "required": ["diff_ref"]},
+        "effects": ["fs.read", "fs.write"], "idempotent": false
+    }));
+    FnTool::new(declaration, |call, _progress, _cancel| async move {
+        let workspace = call.workspace.clone().unwrap();
+        let (Some(text), Some(expected)) = (call.patch.clone(), call.base_hashes.clone()) else {
+            return Err(ErrorObject::new(
+                ErrorCode::ToolFailed,
+                "the engine gave no diff, or no digests",
+            ));
+        };
+        let revision = workspace.apply_diff(&text, &expected).await?;
+        Ok(ToolOutput::new(json!({"revision": revision})))
+    })
+    .with_patch_ref(patch_ref_of)
+}
+
 /// `await_end` returns once its run's record shows its first child as ended: a tool that is
 /// still running when the parent records the end of a child (W3).
 fn await_end_tool(store: MemoryStore) -> FnTool {
@@ -344,11 +379,13 @@ fn blocking_builder(harness: &Harness, actions: Vec<Value>, blocks: Arc<Blocks>)
         .controller("approver", controller(approver()))
         .controller("editor", controller(editor()))
         .controller("exit", controller(exit_parent()))
+        .controller("applier", controller(applier()))
         .tool(tool(block_tool(blocks)))
         .tool(tool(write_tool("ask")))
         .tool(tool(write_tool("write")))
         .tool(tool(check_tool()))
         .tool(tool(take_tool()))
+        .tool(tool(apply_tool()))
         .tool(tool(await_end_tool(harness.store.clone())))
 }
 
@@ -362,7 +399,7 @@ fn bare(harness: &Harness, store: Arc<dyn Store>) -> Engine {
 fn tree_config(extra: Value) -> RunConfig {
     let mut value = json!({
         "version": 1, "controller": {"kind": "builtin", "name": "planner"},
-        "tools": ["block", "ask", "write", "check", "take", "await_end"],
+        "tools": ["block", "ask", "write", "check", "take", "apply", "await_end"],
         "policy": {"default": "allow", "rules": [{"tool": "ask", "decision": "defer"}]},
         "grants": ["fs.read", "fs.write"], "budget": {"max_steps": 100}
     });
@@ -482,8 +519,9 @@ fn crashing(harness: &Harness) -> Engine {
 // A store that misbehaves on purpose
 
 /// A memory store that can hide runs (their head and record are not found), fail some head
-/// reads of child runs with `Unavailable`, and count the watched children that are driven (their
-/// log has more than `run.started`) and not ended, after every write: the most at once.
+/// reads of child runs with `Unavailable`, count the watched children that are driven (their
+/// log has more than `run.started`) and not ended, after every write: the most at once, hold the
+/// creation of one run at a gate, and list the runs it loaded.
 struct Probe {
     inner: MemoryStore,
     hidden: Mutex<HashSet<RunId>>,
@@ -491,6 +529,17 @@ struct Probe {
     watched: Mutex<Vec<RunId>>,
     most: AtomicUsize,
     writes: tokio::sync::Mutex<()>,
+    gate: Mutex<Option<Gate>>,
+    loaded: Mutex<Vec<RunId>>,
+}
+
+/// The creation of `run` waits at the gate: `reached` is notified when it arrives, and it goes
+/// on once `open` has a permit.
+#[derive(Clone)]
+struct Gate {
+    run: RunId,
+    reached: Arc<tokio::sync::Notify>,
+    open: Arc<tokio::sync::Semaphore>,
 }
 
 impl Probe {
@@ -502,7 +551,25 @@ impl Probe {
             watched: Mutex::default(),
             most: AtomicUsize::new(0),
             writes: tokio::sync::Mutex::new(()),
+            gate: Mutex::default(),
+            loaded: Mutex::default(),
         })
+    }
+
+    /// Hold the creation of `run` at a gate.
+    fn gate(&self, run: &RunId) -> Gate {
+        let gate = Gate {
+            run: run.clone(),
+            reached: Arc::default(),
+            open: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        *self.gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Whether `run` was loaded.
+    fn was_loaded(&self, run: &RunId) -> bool {
+        self.loaded.lock().unwrap().contains(run)
     }
 
     fn hide(&self, run: &RunId) {
@@ -541,12 +608,18 @@ impl Probe {
 #[async_trait]
 impl Store for Probe {
     async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
+        let gate = self.gate.lock().unwrap().clone();
+        if let Some(gate) = gate.filter(|gate| gate.run == commit.run) {
+            gate.reached.notify_one();
+            gate.open.acquire().await.unwrap().forget();
+        }
         let _serial = self.writes.lock().await;
         let created = self.inner.create(commit).await;
         self.count().await;
         created
     }
     async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
+        self.loaded.lock().unwrap().push(run.clone());
         if self.hidden(run) {
             return Ok(None);
         }
@@ -1229,6 +1302,60 @@ async fn the_cascade_reaches_grandchildren() {
 // ---------------------------------------------------------------------------------------------
 // Stores and timing that misbehave (C9)
 
+/// A cancel of the parent while its children are being created (between two writes W1): the
+/// cascade of the cancel finds only the children that exist by then, and the ones created after
+/// it are cancelled once the creation ends. No child is left running for a parent that ended.
+#[tokio::test]
+async fn a_cancel_while_children_are_created_reaches_every_child() {
+    let harness = Harness::new();
+    let probe = Probe::new(harness.store.clone());
+    let keys = ["a", "b", "c"];
+    let runs: Vec<RunId> = keys.iter().map(|key| child("hurried", 0, key)).collect();
+    let gate = probe.gate(&runs[1]);
+    let specs: Vec<Value> = keys
+        .iter()
+        .map(|key| json!({"key": key, "controller": "asker", "input": 0}))
+        .collect();
+    let engine = builder(&harness, vec![spawn(json!(specs)), join(), finish()])
+        .store(probe.clone() as Arc<dyn Store>)
+        .build()
+        .unwrap();
+    let parent = start(&engine, "hurried", tree_config(json!({}))).await;
+    // `a` exists; `b` waits at the gate, `c` comes after it.
+    gate.reached.notified().await;
+    engine.cancel(&parent, Some("enough".into())).await.unwrap();
+    assert_eq!(cancelled_because(&engine, &parent).await, "enough");
+    // The cascade of the cancel cancels `a` and finds neither `b` nor `c` (it reads `c` last).
+    assert_eq!(
+        cancelled_because(&engine, &runs[0]).await,
+        parent_ended("hurried")
+    );
+    for _ in 0..PATIENCE {
+        if probe.was_loaded(&runs[2]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(probe.was_loaded(&runs[2]), "the cascade looked for c");
+    assert!(harness.store.load(&runs[2]).await.unwrap().is_none());
+    gate.open.add_permits(1);
+    // The creation goes on: `b` and `c` are created, then cancelled for their parent.
+    for run in &runs[1..] {
+        for _ in 0..PATIENCE {
+            if harness.store.load(run).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            cancelled_because(&engine, run).await,
+            parent_ended("hurried"),
+            "{run}"
+        );
+    }
+    harness.check.assert_clean();
+}
+
 #[tokio::test]
 async fn a_child_missing_from_the_store_is_a_failed_result() {
     let harness = Harness::new();
@@ -1498,6 +1625,276 @@ async fn exit_test_on_memory_workspaces() {
             own.evidence[0].revision.as_ref(),
             "{run}"
         );
+    }
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diffs of joined children named by reference (C11, the engine's side)
+
+/// `{"run", "ref"}` of the first diff of the joined child `joined`.
+fn diff_ref(joined: &Value) -> Value {
+    json!({"run": joined["run"], "ref": joined["diffs"][0]["ref"]})
+}
+
+fn apply(diff_ref: Value) -> Value {
+    json!({"type": "tool", "name": "apply", "args": {"diff_ref": diff_ref}})
+}
+
+/// The parent of the diff_ref test: three children edit `c.txt` (two of them) and
+/// `protected/p.txt`; the parent joins them and applies, in order, the diff of `one`, the diff
+/// of `two` (it overlaps), the diff of `guarded` (the policy denies paths under `protected/`),
+/// a diff of a run that is not its child, and a reference the child's result does not list.
+/// It finishes with every event it received.
+fn applier() -> FnController {
+    FnController::new(|call: DecideCall| -> Result<Decision, ErrorObject> {
+        let mut state = call.state.clone();
+        let step = state.get("step").and_then(Value::as_u64).unwrap_or(0);
+        let mut events = state.get("events").cloned().unwrap_or_else(|| json!([]));
+        if step > 0 {
+            events
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::to_value(&call.event).unwrap());
+        }
+        state.insert("step".into(), json!(step + 1));
+        if step == 2 {
+            state.insert("children".into(), events[1]["value"]["children"].clone());
+        }
+        let children = state.get("children").cloned().unwrap_or(Value::Null);
+        let next = match step {
+            0 => spawn(json!([
+                edit("one", "c.txt", ONE),
+                edit("two", "c.txt", TWO),
+                edit("guarded", "protected/p.txt", "p\n")
+            ])),
+            1 => join(),
+            2 => apply(diff_ref(&children[0])),
+            3 => apply(diff_ref(&children[1])),
+            4 => apply(diff_ref(&children[2])),
+            5 => apply(json!({"run": "stranger", "ref": children[0]["diffs"][0]["ref"]})),
+            6 => apply(json!({"run": children[0]["run"], "ref": children[1]["diffs"][0]["ref"]})),
+            _ => json!({"type": "finish", "output": events}),
+        };
+        state.insert("events".into(), events);
+        Ok(Decision::new(state, action(next)))
+    })
+    .with_capabilities(CapabilitySet::all())
+}
+
+/// The engine resolves a `diff_ref` before the policy is asked: the policy's path rules see the
+/// diff's paths, an overlapping diff is `stale_revision` without an approval, references that do
+/// not name a joined child's diff are refused, and the approval of the one that applies names
+/// the child's diff as its `patch_ref`, bound to the digests of the files it touches. The tool
+/// receives the diff in `call.patch`.
+#[tokio::test]
+async fn a_diff_ref_is_resolved_and_checked_before_the_policy_is_asked() {
+    let harness = Harness::new();
+    let engine = builder(&harness, Vec::new()).build().unwrap();
+    let files = [("c.txt", "c\n")];
+    let parent = engine
+        .start(start_params(
+            "applies",
+            json!({}),
+            Some(workspace(&files)),
+            tree_config(json!({
+                "controller": {"kind": "builtin", "name": "applier"},
+                "policy": {"default": "allow", "rules": [
+                    {"tool": "apply", "paths": ["protected/**"], "decision": "deny"},
+                    {"tool": "apply", "decision": "defer"}
+                ]}
+            })),
+        ))
+        .await
+        .unwrap()
+        .run;
+
+    // The diff of `one` asks for an approval: its patch_ref is the child's diff, stored in the
+    // parent, and it is bound to the digest c.txt has in the parent (the diff's base content).
+    let waiting = wait_for_status(&engine, &parent, RunStatus::AwaitingApproval).await;
+    let PendingRequest::Approval(approval) = &waiting.pending[0] else {
+        panic!("an approval: {waiting:?}");
+    };
+    let one = child("applies", 0, "one");
+    let own = engine.result(&one, None).await.unwrap();
+    let stored = engine
+        .artifact(
+            &parent,
+            approval.patch_ref.as_ref().expect("a patch_ref"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let theirs = engine
+        .artifact(&one, &own.diffs[0].reference, None, None)
+        .await
+        .unwrap();
+    assert_eq!(stored.content, theirs.content);
+    assert_eq!(
+        approval.paths.as_deref(),
+        Some(["c.txt".to_owned()].as_slice())
+    );
+    let hashes = approval.base_hashes.as_ref().expect("base_hashes");
+    assert_eq!(
+        hashes.get("c.txt"),
+        Some(&Some(reins_core::hash::digest(b"c\n")))
+    );
+    engine
+        .resolve(
+            &parent,
+            waiting.pending[0].id(),
+            ResolveResponse::Approval(ApprovalResponse::allow()),
+        )
+        .await
+        .unwrap();
+
+    let result = ended(&engine, &parent).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let events = received(&result);
+    let r1 = revision_of_files(&[("c.txt", ONE)]);
+    assert_eq!(events[2]["value"]["revision"], r1.as_str(), "{}", events[2]);
+    // The diff of `two` overlaps what `one` changed since their base revision.
+    let conflict = &events[3]["error"];
+    assert_eq!(conflict["code"], "stale_revision", "{conflict}");
+    assert_eq!(conflict["data"]["paths"], json!(["c.txt"]));
+    assert_eq!(conflict["data"]["actual"], r1.as_str());
+    assert_eq!(
+        conflict["data"]["expected"],
+        revision_of_files(&files).as_str()
+    );
+    // The policy's path rule sees the diff's paths.
+    let denied = &events[4]["error"];
+    assert_eq!(denied["code"], "denied", "{denied}");
+    assert_eq!(denied["data"]["source"], "policy", "{denied}");
+    // References that do not name the diff of a joined child.
+    let stranger = &events[5]["error"];
+    assert_eq!(stranger["code"], "validation_failed", "{stranger}");
+    assert_eq!(stranger["data"]["reason"], "not_joined", "{stranger}");
+    assert_eq!(stranger["data"]["path"], "/diff_ref/run", "{stranger}");
+    let unknown = &events[6]["error"];
+    assert_eq!(unknown["code"], "validation_failed", "{unknown}");
+    assert_eq!(unknown["data"]["reason"], "unknown_diff", "{unknown}");
+    assert_eq!(unknown["data"]["path"], "/diff_ref/ref", "{unknown}");
+
+    // One approval only, and the tool ran once: every other call stopped before the policy
+    // asked the host, or at the policy.
+    let log = all_events(&engine, &parent).await;
+    assert_eq!(count(&log, "approval.requested"), 1);
+    assert_eq!(count(&log, "tool.started"), 1);
+    assert_eq!(file(&harness, &parent, "c.txt").await.unwrap(), ONE);
+    assert_eq!(file(&harness, &parent, "protected/p.txt").await, None);
+    harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The evidence a join records (section 5.3 in the parent)
+
+/// The size of the padding of each `fat` evidence item: three of them exceed the least
+/// `results.revision_evidence_bytes`, two do not.
+const FAT: usize = 25_000;
+
+/// `fat` reports the evidence `tests`, passed, with `FAT` bytes of data.
+fn fat_tool() -> FnTool {
+    let declaration = spec(json!({
+        "name": "fat", "description": "Runs the tests, verbosely.",
+        "input_schema": {"type": "object"}, "effects": ["fs.read"], "idempotent": true
+    }));
+    FnTool::new(declaration, |_call, _progress, _cancel| async move {
+        let mut output = ToolOutput::new(json!({"passed": true})).with_evidence(
+            "tests".parse().unwrap(),
+            true,
+            Some("all tests passed"),
+        );
+        output.evidence[0].data = Some(json!({"log": "x".repeat(FAT)}));
+        Ok(output)
+    })
+}
+
+/// Runs `fat` and finishes: a child that changes nothing, so its evidence is bound to the
+/// revision its parent had at the spawn.
+fn checker() -> FnController {
+    reacting(|call| match &call.event {
+        ControllerEvent::Start => json!({"type": "tool", "name": "fat", "args": {}}),
+        ControllerEvent::Tool { result: Ok(_), .. } => {
+            json!({"type": "finish", "output": "checked"})
+        }
+        other => unexpected(other),
+    })
+}
+
+/// Joined evidence keeps its child's binding and counts against this run's bound of the
+/// evidence of one revision: a join that would record more is refused as `too_large`, naming
+/// `results.revision_evidence_bytes`, and records nothing; joins within the bound record theirs.
+#[tokio::test]
+async fn joined_evidence_counts_against_the_evidence_bound_of_its_revision() {
+    let harness = Harness::new();
+    let keys = ["a", "b", "c"];
+    let runs: Vec<RunId> = keys.iter().map(|key| child("verbose", 0, key)).collect();
+    let specs: Vec<Value> = keys
+        .iter()
+        .map(|key| json!({"key": key, "controller": "checker", "input": 0}))
+        .collect();
+    let join = |runs: &[RunId]| json!({"type": "join", "runs": runs.iter().map(RunId::as_str).collect::<Vec<_>>()});
+    let engine = builder(
+        &harness,
+        vec![
+            spawn(json!(specs)),
+            join(&runs),
+            join(&runs[..2]),
+            join(&runs[2..]),
+            finish(),
+        ],
+    )
+    .result_limits(ResultLimits::default().with_revision_evidence_bytes(65_536))
+    .controller("checker", controller(checker()))
+    .tool(tool(fat_tool()))
+    .build()
+    .unwrap();
+    let parent = start(
+        &engine,
+        "verbose",
+        tree_config(json!({"tools": ["fat"], "budget": {"max_steps": 100}})),
+    )
+    .await;
+    let result = ended(&engine, &parent).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let events = received(&result);
+    // All three: refused, nothing recorded.
+    let refused = &events[1]["error"];
+    assert_eq!(refused["code"], "validation_failed", "{refused}");
+    assert_eq!(refused["data"]["reason"], "too_large", "{refused}");
+    assert_eq!(refused["data"]["path"], "/runs", "{refused}");
+    assert_eq!(
+        refused["data"]["bound"], "results.revision_evidence_bytes",
+        "{refused}"
+    );
+    assert_eq!(refused["data"]["limit"], 65_536, "{refused}");
+    assert!(
+        refused["data"]["size"].as_u64().unwrap() > 65_536,
+        "{refused}"
+    );
+    // Two: joined, both items recorded.
+    assert_eq!(
+        events[2]["value"]["children"].as_array().unwrap().len(),
+        2,
+        "{}",
+        events[2]
+    );
+    // The third would bring the revision's evidence over the bound.
+    let over = &events[3]["error"];
+    assert_eq!(over["data"]["reason"], "too_large", "{over}");
+    assert_eq!(
+        over["data"]["bound"], "results.revision_evidence_bytes",
+        "{over}"
+    );
+    let log = all_events(&engine, &parent).await;
+    assert_eq!(count(&log, "evidence.recorded"), 2);
+    // Each child recorded its own evidence within its own bound.
+    for run in &runs {
+        let own = engine.result(run, None).await.unwrap();
+        assert_eq!(own.status, RunStatus::Completed, "{run}");
+        assert_eq!(own.evidence.len(), 1, "{run}");
     }
     harness.check.assert_clean();
 }

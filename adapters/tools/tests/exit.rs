@@ -1210,14 +1210,45 @@ async fn children_produce_checked_patches_and_the_controller_resolves_a_conflict
     assert_eq!(failed[0]["error"]["data"]["paths"], json!(["c.txt"]));
     assert_eq!(count(&log, "child.started"), 5);
     assert_eq!(count(&log, "child.finished"), 5);
-    // Every apply_patch asked for an approval, the conflicting one too: a diff_ref is resolved
-    // when the call executes, after the policy (the engine does not resolve it before the
-    // policy yet). The approval binds the workspace revision; the patch has no patch_ref.
-    assert_eq!(approvals.len(), 5);
-    for approval in &approvals {
+    // Every apply_patch that applied asked for an approval; the conflicting one did not: the
+    // engine resolves a diff_ref and checks it for overlaps before it asks the policy. Each
+    // approval names the child's diff as its patch_ref, stored in the parent, and is bound to
+    // the digest each file it touches had (the base content of the child's diff).
+    assert_eq!(approvals.len(), 4);
+    let applied = [&first[0], &first[1], &second[0], &merge];
+    for (approval, joined) in approvals.iter().zip(applied) {
         assert_eq!(approval.tool.as_str(), "workspace.apply_patch");
-        assert_eq!(approval.patch_ref, None);
-        assert_eq!(approval.base_hashes, None);
+        let patch_ref = approval
+            .patch_ref
+            .as_ref()
+            .expect("the approval's patch_ref");
+        let stored = engine.artifact(&run, patch_ref, None, None).await.unwrap();
+        let child = RunId::new(joined["run"].as_str().unwrap()).unwrap();
+        let reference: ArtifactId = joined["diffs"][0]["ref"].as_str().unwrap().parse().unwrap();
+        let own = engine
+            .artifact(&child, &reference, None, None)
+            .await
+            .unwrap();
+        assert_eq!(stored.content, own.content, "{child}");
+        let files: Vec<&str> = joined["diffs"][0]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["path"].as_str().unwrap())
+            .collect();
+        let hashes = approval
+            .base_hashes
+            .as_ref()
+            .expect("the approval's base_hashes");
+        assert_eq!(
+            hashes.keys().map(String::as_str).collect::<Vec<_>>(),
+            files,
+            "{child}"
+        );
+        assert_eq!(
+            approval.paths.as_deref().map(|paths| paths.len()),
+            Some(files.len())
+        );
     }
     // Every child completed on its own, with evidence at its own final revision.
     for joined in first.iter().chain(second).chain([&merge]) {
@@ -1236,6 +1267,7 @@ async fn children_produce_checked_patches_and_the_controller_resolves_a_conflict
 
 /// `diff_ref` names a child the run joined and a diff of its result; `StoreArtifacts` reads
 /// it from the store and checks its digest.
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn diff_refs_name_the_diffs_of_joined_children_only() {
     let repo = tree_repo();

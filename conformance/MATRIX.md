@@ -19,10 +19,10 @@ package, and counts apart.
 
 | Runner | Package | Version | Language | `pipes` | `attach` | `http` | passed | failed | xfail | unsupported | stale | not run | n/a | runtime only (`raw`) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 42/52 (10 not run) | 9/9 | 44/54 (10 not run) | 95 | 0 | 0 | 0 | 0 | 20 | 25 | 3/3 |
-| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 42/52 (10 not run) | 9/9 | 44/54 (10 not run) | 95 | 0 | 0 | 0 | 0 | 20 | 25 | 3/3 |
-| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 42/52 (10 not run) | 9/9 | 44/54 (10 not run) | 95 | 0 | 0 | 0 | 0 | 20 | 25 | 3/3 |
-| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 42/52 (10 not run) | 9/9 | 44/54 (10 not run) | 95 | 0 | 0 | 0 | 0 | 20 | 25 | 3/3 |
+| `rust` | reins-runtime (binary) with a reins-protocol host | 0.1.0 | Rust | 52/52 | 9/9 | 54/54 | 115 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `go` | github.com/aryehlev/reins/bindings/go | 0.1.0 | Go 1.24.7 | 52/52 | 9/9 | 54/54 | 115 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `python` | reins (bindings/python) | 0.1.0 | Python 3.13.18 | 52/52 | 9/9 | 54/54 | 115 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
+| `typescript` | reins (bindings/typescript) | 0.1.0 | Node.js 22.23.5 | 52/52 | 9/9 | 54/54 | 115 | 0 | 0 | 0 | 0 | 0 | 25 | 3/3 |
 
 The counts are of the 70 scenarios the runner plays through its package (transports `runtime` and `fake`), each over its own transport and over HTTP: a transport column is passed of the scenarios that apply over it, `n/a` counts the pairs a scenario declares not applicable. The last column is of the 3 scenarios of transport `raw`, which the runner writes to the runtime itself (over HTTP they are not applicable).
 
@@ -90,7 +90,7 @@ Transports of the packages:
 | [`permissions-host-defers`](scenarios/permissions-host-defers.json) | A host policy that defers to a person | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`permissions-host-denies-writes`](scenarios/permissions-host-denies-writes.json) | A host policy that denies every write leaves the files unchanged | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
 | [`permissions-host-policy-cancelled`](scenarios/permissions-host-policy-cancelled.json) | Cancelling a run while its host policy decides sends the policy query a cancel | `runtime` | pass · n/a | pass · n/a | pass · n/a | pass · n/a |
-| [`permissions-isolation-not-contained`](scenarios/permissions-isolation-not-contained.json) | With peer claims refused, a host tool that declares process isolation is disabled with not_contained | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
+| [`permissions-isolation-not-contained`](scenarios/permissions-isolation-not-contained.json) | With peer claims refused, a host tool that declares process isolation is disabled with not_contained | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-isolation-unavailable`](scenarios/permissions-isolation-unavailable.json) | A workspace kind the runtime cannot provide is refused with isolation_unavailable | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-allows`](scenarios/permissions-static-allows.json) | A static policy that authorizes everything | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 | [`permissions-static-defers`](scenarios/permissions-static-defers.json) | A static policy that defers writes outside a path to a person | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
@@ -124,15 +124,15 @@ Transports of the packages:
 
 | Scenario | What it checks | Transport | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|---|
-| [`children-cancel-cascade`](scenarios/children-cancel-cascade.json) | Cancelling a parent cancels its children, with a reason that names the parent | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-child-approval`](scenarios/children-child-approval.json) | A child's deferred patch is approved under the child's run ID; the parent stays running and gets the diff in its join | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-concurrency`](scenarios/children-concurrency.json) | max_concurrency 2 admits two of three children; the third starts when a slot frees, and the join keeps spawn order | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-conflict`](scenarios/children-conflict.json) | Two children edit the same file: the parent applies the first diff, the second is refused with stale_revision | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-join-failed-cancelled`](scenarios/children-join-failed-cancelled.json) | A child that failed and a child the host cancelled are results of the join, not errors of it | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-not-negotiated`](scenarios/children-not-negotiated.json) | A spawn from a controller whose connection did not negotiate children fails the run | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-recovery-kill-during-join`](scenarios/children-recovery-kill-during-join.json) | Kill the runtime while a parent waits in its join; a new process resumes it and no child is created twice | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-spawn-join`](scenarios/children-spawn-join.json) | Spawn two child runs, answer their inputs under their own run IDs, join them and finish with their outputs | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
-| [`children-validation`](scenarios/children-validation.json) | Refused spawns and joins are validation_failed events the controller handles; no child is created | `runtime` | not run · not run | not run · not run | not run · not run | not run · not run |
+| [`children-cancel-cascade`](scenarios/children-cancel-cascade.json) | Cancelling a parent cancels its children, with a reason that names the parent | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-child-approval`](scenarios/children-child-approval.json) | A child's deferred patch is approved under the child's run ID; the parent stays running and gets the diff in its join | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-concurrency`](scenarios/children-concurrency.json) | max_concurrency 2 admits two of three children; the third starts when a slot frees, and the join keeps spawn order | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-conflict`](scenarios/children-conflict.json) | Two children edit one file: the first diff applies, the second is refused with stale_revision before the policy | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-join-failed-cancelled`](scenarios/children-join-failed-cancelled.json) | A child that failed and a child the host cancelled are results of the join, not errors of it | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-not-negotiated`](scenarios/children-not-negotiated.json) | A spawn from a controller whose connection did not negotiate children fails the run | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-recovery-kill-during-join`](scenarios/children-recovery-kill-during-join.json) | Kill the runtime while a parent waits in its join; a new process resumes it and no child is created twice | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-spawn-join`](scenarios/children-spawn-join.json) | Spawn two child runs, answer their inputs under their own run IDs, join them and finish with their outputs | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
+| [`children-validation`](scenarios/children-validation.json) | Refused spawns and joins are validation_failed events the controller handles; no child is created | `runtime` | pass · pass | pass · pass | pass · pass | pass · pass |
 
 ### malformed
 
@@ -186,14 +186,14 @@ Protocol capabilities of version 1 (section 3.3), by the scenarios that declare 
 | Capability | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
 | `model` | 7 | 13/13 | 13/13 | 13/13 | 13/13 |
-| `tool` | 44 | 67/73 (6 not run) | 67/73 (6 not run) | 67/73 (6 not run) | 67/73 (6 not run) |
-| `finish` | 50 | 70/86 (16 not run) | 70/86 (16 not run) | 70/86 (16 not run) | 70/86 (16 not run) |
-| `fail` | 2 | 2/4 (2 not run) | 2/4 (2 not run) | 2/4 (2 not run) | 2/4 (2 not run) |
-| `input` | 14 | 17/27 (10 not run) | 17/27 (10 not run) | 17/27 (10 not run) | 17/27 (10 not run) |
+| `tool` | 44 | 73/73 | 73/73 | 73/73 | 73/73 |
+| `finish` | 50 | 86/86 | 86/86 | 86/86 | 86/86 |
+| `fail` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
+| `input` | 14 | 27/27 | 27/27 | 27/27 | 27/27 |
 | `checkpoint` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `signal` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
 | `emit` | 4 | 6/6 | 6/6 | 6/6 | 6/6 |
-| `children` | 9 | 0/18 (18 not run) | 0/18 (18 not run) | 0/18 (18 not run) | 0/18 (18 not run) |
+| `children` | 9 | 18/18 | 18/18 | 18/18 | 18/18 |
 | `verify` | 2 | 4/4 | 4/4 | 4/4 | 4/4 |
 | `workspaces` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `budget` | 1 | 1/1 | 1/1 | 1/1 | 1/1 |
@@ -207,16 +207,16 @@ Host operations (section 8) the binding sends in each scenario's steps, through 
 
 | Operation | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `hello` | 70 | 95/115 (20 not run) | 95/115 (20 not run) | 95/115 (20 not run) | 95/115 (20 not run) |
-| `start` | 61 | 86/106 (20 not run) | 86/106 (20 not run) | 86/106 (20 not run) | 86/106 (20 not run) |
-| `events` | 59 | 78/98 (20 not run) | 78/98 (20 not run) | 78/98 (20 not run) | 78/98 (20 not run) |
+| `hello` | 70 | 115/115 | 115/115 | 115/115 | 115/115 |
+| `start` | 61 | 106/106 | 106/106 | 106/106 | 106/106 |
+| `events` | 59 | 98/98 | 98/98 | 98/98 | 98/98 |
 | `subscribe` | 5 | 6/6 | 6/6 | 6/6 | 6/6 |
 | `unsubscribe` | 1 | 2/2 | 2/2 | 2/2 | 2/2 |
 | `signal` | 3 | 6/6 | 6/6 | 6/6 | 6/6 |
-| `resolve` | 22 | 30/40 (10 not run) | 30/40 (10 not run) | 30/40 (10 not run) | 30/40 (10 not run) |
-| `cancel` | 11 | 14/18 (4 not run) | 14/18 (4 not run) | 14/18 (4 not run) | 14/18 (4 not run) |
-| `resume` | 7 | 9/11 (2 not run) | 9/11 (2 not run) | 9/11 (2 not run) | 9/11 (2 not run) |
-| `result` | 60 | 85/105 (20 not run) | 85/105 (20 not run) | 85/105 (20 not run) | 85/105 (20 not run) |
+| `resolve` | 23 | 42/42 | 42/42 | 42/42 | 42/42 |
+| `cancel` | 11 | 18/18 | 18/18 | 18/18 | 18/18 |
+| `resume` | 7 | 11/11 | 11/11 | 11/11 | 11/11 |
+| `result` | 60 | 105/105 | 105/105 | 105/105 | 105/105 |
 | `artifact` | 3 | 5/5 | 5/5 | 5/5 | 5/5 |
 
 ## Served extensions
@@ -225,8 +225,8 @@ What the host serves on its own connection (section 8.12), through the binding's
 
 | Served by the host | Scenarios | `rust` | `go` | `python` | `typescript` |
 |---|---|---|---|---|---|
-| `controllers` | 58 | 80/100 (20 not run) | 80/100 (20 not run) | 80/100 (20 not run) | 80/100 (20 not run) |
-| `tools` | 26 | 42/44 (2 not run) | 42/44 (2 not run) | 42/44 (2 not run) | 42/44 (2 not run) |
+| `controllers` | 58 | 100/100 | 100/100 | 100/100 | 100/100 |
+| `tools` | 26 | 44/44 | 44/44 | 44/44 | 44/44 |
 | `models` | 7 | 13/13 | 13/13 | 13/13 | 13/13 |
 | `policies` | 8 | 8/8 | 8/8 | 8/8 | 8/8 |
 

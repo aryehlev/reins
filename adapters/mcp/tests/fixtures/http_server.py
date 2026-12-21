@@ -37,6 +37,7 @@ parser.add_argument("--token-file", default=None)
 parser.add_argument("--no-discover", action="store_true", help="answer server/discover with 404 and -32601")
 parser.add_argument("--expire-after", type=int, default=0, help="legacy: forget the session after N calls")
 parser.add_argument("--bad-session", action="store_true", help="legacy: set a session ID that is not visible ASCII")
+parser.add_argument("--answer-hold-ms", type=int, default=0, help="hold each answer of the client this long")
 args = parser.parse_args()
 
 TOKEN = None
@@ -45,7 +46,7 @@ if args.token_file:
         TOKEN = handle.read().strip()
 
 lock = threading.Lock()
-state = {"active": 0, "peak": 0, "session": None, "sessions": 0, "calls": 0}
+state = {"active": 0, "peak": 0, "session": None, "sessions": 0, "calls": 0, "answering": 0}
 
 
 def record(event, name="events.jsonl"):
@@ -220,9 +221,18 @@ class Handler(BaseHTTPRequestHandler):
         id_ = message.get("id")
         params = message.get("params") or {}
         if method is None:
-            # An answer of the client to a request of the server.
-            record({"event": "answer", "id": id_, "message": message, "headers": headers})
-            self.send_empty(202)
+            # An answer of the client to a request of the server; "answering" counts the answers
+            # being received at once.
+            with lock:
+                state["answering"] += 1
+                answering = state["answering"]
+            record({"event": "answer", "id": id_, "message": message, "headers": headers, "answering": answering})
+            try:
+                time.sleep(args.answer_hold_ms / 1000.0)
+                self.send_empty(202)
+            finally:
+                with lock:
+                    state["answering"] -= 1
             return
         record(
             {
@@ -361,8 +371,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_empty(404)
                 return
             arguments = params.get("arguments") or {}
+            # "pings" (default 1, at most 64): how many pings come before the result.
+            pings = arguments.get("pings", 1)
+            pings = pings if isinstance(pings, int) and 0 <= pings <= 64 else 1
             self.start_stream()
-            self.event({"jsonrpc": "2.0", "id": "ping-%s" % id_, "method": "ping"})
+            for k in range(pings):
+                suffix = "-%d" % k if k else ""
+                self.event({"jsonrpc": "2.0", "id": "ping-%s%s" % (id_, suffix), "method": "ping"})
             self.event(self.result(id_, text(str(arguments.get("text", "")))))
         else:
             self.rpc_error(200, id_, -32601, "Method not found: " + str(method))

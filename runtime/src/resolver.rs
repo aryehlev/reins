@@ -580,7 +580,7 @@ impl Extensions for Resolver {
             .check(config, |provider| self.builtin.live.contains(provider))?;
         let host = self.host_serves(&info).await;
         let mut workers = RunWorkers::new();
-        // A sandboxed worker may write the run's local workspace root.
+        // A sandboxed worker may write the run's workspace copies and its local workspace root.
         let local_root = info
             .task
             .workspace
@@ -604,7 +604,9 @@ impl Extensions for Resolver {
                     }
                 }
             }
-            let sandbox = self.containment.sandbox_for(local_root.as_deref());
+            let sandbox = self
+                .containment
+                .sandbox_for(info.run, local_root.as_deref());
             let started =
                 match Launch::prepare(info.run, name, worker, &|key| std::env::var_os(key)) {
                     Ok(launch) => WorkerHandle::start(

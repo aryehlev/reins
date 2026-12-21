@@ -352,6 +352,44 @@ async fn release_run_moves_to_trash_then_deletes() {
     assert!(reopened.is_err(), "a released run has no workspaces");
 }
 
+/// A run's directory created ahead of its first workspace (`DirWorkspaces::run_dir`: the
+/// runtime creates it before it starts a sandboxed worker, which may write only there), or left
+/// empty by a crash right after: the provider uses it as it is, a collection ignores it, and a
+/// release removes it.
+#[tokio::test]
+async fn a_run_directory_created_ahead_is_used_as_it_is() {
+    let fixture = Fixture::new();
+    let provider = fixture.provider();
+    let dir = provider.run_dir(&run("run_a"));
+    assert_eq!(dir, fixture.run_dir("run_a"));
+    fs::create_dir_all(&dir).unwrap();
+    // An empty one of a run that never opened a workspace.
+    fs::create_dir_all(provider.run_dir(&run("never_opened"))).unwrap();
+    provider.collect_garbage().unwrap();
+    assert!(dir.is_dir());
+
+    let workspace = fixture
+        .open(&provider, WorkspaceKind::Disposable, "run_a")
+        .await;
+    let written = workspace
+        .write("a.txt", Some(b"in run_a\n".to_vec()))
+        .await
+        .unwrap();
+    provider.collect_garbage().unwrap();
+    assert_eq!(
+        workspace.read_at(&written, "a.txt", 100).await.unwrap(),
+        Some((b"in run_a\n".to_vec(), 9))
+    );
+    let reopened = fixture.reopen("run_a", "ws_1").await.unwrap();
+    assert_eq!(
+        reopened.read("a.txt").await.unwrap(),
+        Some(b"in run_a\n".to_vec())
+    );
+    assert!(provider.release_run(&run("run_a")).await.unwrap());
+    assert!(provider.release_run(&run("never_opened")).await.unwrap());
+    assert!(!dir.exists() && !fixture.run_dir("never_opened").exists());
+}
+
 /// A removal a crash interrupted is finished when a provider starts, and by a collection.
 #[test]
 fn a_trash_left_by_a_crash_is_emptied_at_start() {

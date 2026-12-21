@@ -21,15 +21,21 @@ TypeScript bindings, the platforms and the conformance results). The entries mar
 second phase (workspaces across runs, verified diffs, retention and ownership), which is also complete in the
 same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
 open from phase 2". The entries marked "1.4 phase 3" are its third phase (child runs and contained processes),
-which is in progress: they record the specification, the reference script helpers and the conformance
-scenarios of that phase.
+which is also complete in the same sense; what it left open is listed in
+[`docs/missing-primitives.md`](docs/missing-primitives.md), "Still open from phase 3".
 Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
 type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
 The same holds for phase 2: Windows: built and linked (`x86_64-pc-windows-gnu`) plus clippy, no test run (Wine
 does not start); macOS: `cargo check` plus clippy only. The Windows code of phase 2 (the partition lock of
-`reins-tools`, UNC paths and the owner locks of `reins-sqlite`) is compiled, not run.
+`reins-tools`, UNC paths and the owner locks of `reins-sqlite`) is compiled, not run. The same holds for phase 3:
+Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo
+check plus clippy only. The Windows code of phase 3 (the job objects of `reins-sys`, the runtime's job and console
+signals, the Windows `kill_group` of `reins-tools` and `reins-mcp`) and the macOS parent watch of the launcher are
+compiled, not run, and **Windows enforces no resource limits**: `workers.limits` and `tools.limits` are refused
+there when the settings are loaded ([`docs/releasing.md`](docs/releasing.md), section 3, lists the owner's test
+runs).
 **Two readings of 1.4 are borderline** and are shipped as written:
 the nesting floor of free-form values (a runtime accepts at least 100 levels, controller `state` 112, and may
 refuse a deeper value where it enters, so a deployment where a 101 to 124-level value used to get through now
@@ -180,6 +186,17 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   unchanged.
 - `VERSIONING.md` records phase 3 in the 1.4 entry, with why each change is not breaking and the borderline
   reading of sandboxed process workers; section 15 of `README.md` gains the rows of these changes.
+- Settled at the close of phase 3 (text only, to match what the packages do): an empty `grants` means none and
+  an encoder must not drop it, and a child's run ID has a long form above 179 characters (6.4); a reader treats
+  nested nulls in `spawn` and `join` journal values as absent (6.8.3); `undeclared_input` (6.8.8); a final state
+  recorded by a process that does not hold the run ends its lease (10.3); the binding of an approval is verified
+  before the first start only (10.4); the shares of 10.8 (what counts as used, the two steps the parent keeps,
+  equal shares rounded down, a cost share of 0 refused, the order of the budget refusals); in 10.11, nothing of
+  the children is recorded while the parent waits for a decision, which children the runtime activates, the
+  evidence bound of a join, a child's pending request invalidated when its parent ends, and recovery; in 10.12,
+  that a descendant which calls `setsid` is not guaranteed to be ended at the level `process` (`sandbox` ends it),
+  what "no network" means for sockets and variables, what a sandboxed worker may write, and the platforms
+  (Windows job objects, no `sandbox` outside Linux). Five rows in section 15.
 
 #### Rust crates, 1.4 phase 3
 
@@ -190,7 +207,57 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   actions (section 6.8.9); `ScriptContext::mcp_call(server, tool, args)` and `mcp_call_with_rounds(..,
   max_rounds)` run the input loop of an MCP tool (section 6.8.8), with `DEFAULT_MCP_ROUNDS` (8) and
   `MAX_MCP_ROUNDS` (64); a script controller declares the capability `children`. `core/tests/script.rs` and
-  `core/tests/script_fixtures.rs` play the new conversations and digest cases.
+  `core/tests/script_fixtures.rs` play the new conversations and digest cases. A `spawn` whose child is not a
+  child specification (`Definition::CHILD_SPEC`, new in `reins-protocol`: a budget member out of range, a grant
+  given twice) fails the decide call with `bad_arguments`, naming the child, as in the other three languages.
+- `reins-core`, child runs (see "Child runs" in `core/README.md`): the engine executes `spawn` and `join`
+  (`ChildSettings` with its defaults, bounds and `clamped()`, `EngineBuilder::children`,
+  `Engine::child_settings`; `ids::child_run_id`; `Phase::Join`; `ParentLink`, `ChildState`, `ChildPlan`,
+  `ChildRecord` and the `RunRecord` members `parent`, `children` and `child_usage`; budget reservations and
+  shares; admission, the supervisor, the cascade and recovery of every phase); `EngineBuilder::inherited_marks`
+  (`InheritedMarks`); `store::eligible` and `store::descendants` for trees; joined evidence bounded by
+  `results.evidence_item_bytes` and `results.revision_evidence_bytes` (`ResultLimits`); a `workspace.apply_patch` with `diff_ref` resolved before the
+  policy (`Tool::patch_ref`, `Tool::patch_paths`, `PatchRef`, `ToolCall.patch`, `FnTool::with_patch_ref`); the
+  isolation of a tool's own process (`Tool::contained`) and the reasons of `isolation_unavailable`
+  (`IsolationReason`: `machine`, `not_contained`, `workspace`). Every new write is in the crash matrix
+  (`core/tests/crash_matrix.rs`, trees). **Struct literals:** `extensions::RunInfo` has the new member `parent`
+  and `RunRecord` the members above; `ToolCall` is `#[non_exhaustive]` already.
+- `reins-sqlite`: child runs persist with no migration (the record is JSON); the tree sections of
+  `tests/crash_matrix.rs`, and `tests/multiprocess.rs` (a process killed during a join is completed by another).
+- `reins-sys` (new crate, `sys/`): Windows job objects in safe code over `win32job` 2.1 (`job::KillOnCloseJob`,
+  `job::contain_current_process`); empty on other platforms. It adds no unsafe code. **No resource limits:**
+  `win32job` has none for memory or CPU time.
+- `reins-tools`: the resident launcher `launch` (`dispatch()`, `Limits` with `memory_mb`, `cpu_seconds`,
+  `open_files` and `file_size_mb` and their bounds, `Platform`, `Launch`, `Sandbox`, `SANDBOX_ARGS`,
+  `PARENT_POLL`): a process group, a watch of the parent (`getppid` every 100 ms; on Windows a nested
+  kill-on-close job), limits applied before the program runs, core dumps off; the Linux sandbox
+  (`--sandbox-exec`: no network, its own PID namespace, read-only outside its writable directories, a private
+  `/tmp`, the home directory and `/run`, `/var/run` and `XDG_RUNTIME_DIR` hidden, the session variables removed,
+  no new privileges), probed by running it once; `ExecConfig::launcher` and `ExecConfig::limits`,
+  `Executor::contained`, and `Tool::contained` for `exec.run`, `check` and the `git.*` tools; on Windows a
+  command's tree is ended through the launcher's job or a job of its own. `workspace.apply_patch` takes
+  `diff_ref: {run, ref}` (a joined child's diff, read through `ArtifactSink::joined_diff`, `JoinedDiff`;
+  `artifacts::MAX_JOINED_DIFF_BYTES`, `NOT_JOINED`, `UNKNOWN_DIFF`, `NOT_A_DIFF`), refused as `stale_revision`
+  with `data.paths` when it overlaps what changed since its base; `DirWorkspaces::run_dir`.
+- `reins-mcp`: servers reached over Streamable HTTP (`ServerConfig.url` and `token`, `TokenSource`,
+  `HttpOptions` with its bounds; the legacy fallback; redirects never followed; the 2024-11-05 HTTP+SSE
+  transport refused), behind the default feature `http`, which links `reins-models`; input requests
+  (`ServerConfig` `elicitation`, `sampling` (`SamplingConfig`), `roots`, `input_rounds`; the `input_required`
+  data of section 6.8.8, with `schema/input-required.schema.json`; `McpCompanion`, `companion_name`,
+  `companion_server`); servers started through a launcher (`McpOptions::launcher`, `Launcher`), and on Windows
+  without one in a job of their own. **Rust 1.88 or newer** (was 1.85). **Struct literals:** `ServerConfig` has
+  new members (it implements `Default`).
+- `reins-runtime`: child runs (`children.*` settings, `children` offered unless `children.enabled` is `false`,
+  inherited marks, tree retention); the binary is its own resident launcher, and every worker, MCP server and
+  command of a built-in tool is started through it (`RuntimeOptions::with_worker_launcher`); `workers.limits`
+  and `tools.limits`; a worker whose tools declare `sandbox` is restarted into the sandbox after `hello`
+  (`SANDBOX_MEMO`); `isolation.peer_claims` and `--isolation-claims`; on Windows a kill-on-close job at start
+  (`RuntimeOptions::with_kill_on_exit_job`, `supervision_plan`, `Os`, `Supervision`) and the console signals;
+  MCP servers by `url` with `token`, `mcp.http.*`, `elicitation`, `sampling`, `roots`, `input_rounds`,
+  `mcp.continuations`, `mcp.continuation_ms` and the companion tools `mcp.<server>`. On Windows,
+  `workers.limits` and `tools.limits` are refused at load, naming the member; `memory_mb` is refused on macOS.
+- `Cargo.lock` gains `reins-sys`, `win32job` 2.1.0, `windows` 0.62.2 (with its `windows-*` crates) and
+  `thiserror` 1.0.69, all for Windows targets only.
 
 #### Rust crates, 1.4 phase 2
 
@@ -344,6 +411,30 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - The name of the tool `workspace.discard`: Go `tools.Discard`, Python `reins.tools.DISCARD`, TypeScript
   `tools.DISCARD`. The trial helpers do not discard their forks yet.
 
+#### Bindings, 1.4 phase 3
+
+- Child runs in the script controllers (sections 6.8.9 and 10.11): Go `ScriptContext.Spawn` and `Join`
+  (`SpawnedChild`, `ChildResult`; `CapChildren` is in `ScriptCapabilities`), Python `ctx.spawn` and `ctx.join`,
+  TypeScript `ctx.spawn` and `ctx.join`, journaled and replayed like the other actions; a child that is not a
+  child specification is `bad_arguments`. A `ChildSpec` keeps an empty list of grants apart from an absent one
+  (an empty `grants` means none, section 6.4), in the three bindings. The fixture runners play the 26 journal conversations and 18 digest cases.
+  End-to-end tests against the runtime over a pipe and over HTTP, including a runtime killed while the parent
+  waits in its join and a new process resuming the tree: Go `children_test.go`, Python
+  `tests/test_children_runtime.py`, TypeScript `test/children.test.ts`.
+- The input loop of MCP tools (section 6.8.8): Go `MCPCall` and `MCPCallWithRounds`, Python `mcp_call`,
+  TypeScript `mcpCall`, tested against the runtime's MCP wiring with the offline fixture server of
+  `adapters/mcp` (an elicitation answered as an input, a sampling request served by a host model, both through
+  the companion tool).
+- Go: `ScriptController.WithBlockedLimit` and `BlockedLimit` (`DefaultBlockedLimit` 1 s, clamped into
+  `MinBlockedLimit` 10 ms to `MaxBlockedLimit` 10 min, 0 turns it off): a script blocked on something other than
+  its context fails its decide call with `internal` and `data.reason` `awaited_outside`
+  (`ScriptAwaitedOutside`), a heuristic over goroutine dumps (G7).
+- The runtime flag `--isolation-claims`: Python `isolation_claims=` of `aio.runtime_args`, `aio.connect` and
+  `reins.Client`; TypeScript `isolationClaims` of `RuntimeFlags` and `runtimeArgs` (Go passes `Options.Args`
+  through).
+- The worker SDK READMEs say that a worker with one tool that declares `sandbox` runs in the sandbox as a whole,
+  without network for any of its tools.
+
 #### Conformance, 1.4 phase 1
 
 - Scenarios `controller-decide-deadline`, `controller-decide-no-deadline`, `http-start-denied-settings`,
@@ -383,8 +474,13 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `children-not-negotiated`, `children-recovery-kill-during-join` and `children-join-failed-cancelled` (a
   failed and a cancelled child are results of the join). Also `permissions-isolation-not-contained` (with
   `--isolation-claims refuse`, a host tool that declares `process` is disabled with `not_contained`). The
-  scenario format is otherwise unchanged; the README says how child runs reach the host. `MATRIX.md` is
-  regenerated: 73 scenarios, the ten new ones not run yet.
+  scenario format is otherwise unchanged; the README says how child runs reach the host. All four runners play
+  them; the results and `MATRIX.md` are regenerated: 73 scenarios, and every runner passes every one that applies
+  to its transports (115 plays passed and 25 not applicable of 140 each, and the 3 `raw` scenarios).
+- `children-conflict` (revised at the close of phase 3) defers `workspace.apply_patch`, resolves both children's
+  approvals and the merge's, checks that the merge's approval carries the child's `patch_ref` and its paths, and
+  that the second merge is refused with `stale_revision` before any approval is asked for it (spec 4.3, 6.2, 10.4,
+  10.10, 10.11).
 
 #### Protocol, revision 1.3 (`protocol/`)
 
@@ -473,6 +569,14 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Rust crates, 1.4 phase 3: `reins_tools::Executor::available()` lists `sandbox` only when the executor has a
+  launcher (`ExecConfig::launcher`) and the sandbox works on this machine; before, it listed it wherever
+  `unshare` worked, though nothing contained the command. `reins-mcp` declares `rust-version` 1.88 (was 1.85),
+  because its default feature `http` links `reins-models`. The runtime starts its workers through the resident
+  launcher of `reins-tools` (`reins_tools::launch`), which replaces its own worker launcher, and a process
+  worker whose tools declare `sandbox` now runs in the sandbox (the borderline reading of 1.4 named above).
+  `DirWorkspaces` refuses a workspace kind it does not provide with `isolation_unavailable` and `data.reason`
+  `workspace`.
 - Protocol 1.4, phase 1, `reins-core`: the call of a tool that is not idempotent and that fails with
   `unknown_outcome` is now reconciled during the call. For a tool linked into the engine that does not restrict
   its own errors, the call used to fail with `tool_failed` and `data.cause`; now `applied` completes it,
@@ -739,7 +843,8 @@ version 1 (`min` 1, `max` 1), at revision 1.2.
 
 - Child runs (capability `children`, actions `spawn` and `join`) and `budget.max_concurrency` are specified but
   not implemented: the engine does not offer `children` and rejects `spawn` and `join` with
-  `unsupported_action`. See [`docs/roadmap.md`](docs/roadmap.md).
+  `unsupported_action`. See [`docs/roadmap.md`](docs/roadmap.md). (Step 8, phase 3 under Unreleased
+  implements them.)
 - The HTTP binding and remote workers of protocol section 11 are specified in prose only; the runtime speaks
   JSON Lines over standard input and output. (Step 7 work under Unreleased addresses this; the release
   procedure reconciles this entry with it.)
@@ -748,7 +853,9 @@ version 1 (`min` 1, `max` 1), at revision 1.2.
 - Tested on Linux only. `reins-tools` does not support Windows; workers are tied to the runtime's lifetime
   (`PR_SET_PDEATHSIG`) on Linux only; macOS and Windows are not tested. (Step 8 work under Unreleased gives
   `reins-tools` its Windows rules, tested on Linux, and builds and links every crate for Windows and
-  type-checks macOS; no test has been run on either yet.)
+  type-checks macOS; no test has been run on either yet. Since phase 3 every worker starts through a
+  resident launcher that ends with the runtime: by a parent poll on Linux and macOS, by kill-on-close job
+  objects on Windows.)
 - The live smoke tests against model APIs are opt-in and were not run for this version; every other test is
   offline and deterministic.
 - The gaps in the public API that are still open are listed in

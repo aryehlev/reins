@@ -510,6 +510,50 @@ fn spawn_and_join_arguments_that_cannot_be_journaled_fail_the_decide_call() {
 }
 
 #[test]
+fn a_child_the_schema_refuses_fails_the_decide_call() {
+    // Section 6.8.7: a child that is not a child specification (section 6.4) is `bad_arguments`,
+    // as in the bindings, which check each child against the schema of `ChildSpec`.
+    let budget = |value: Value| serde_json::from_value(value).unwrap();
+    let mut children = Vec::new();
+    for bad in [
+        json!({"max_steps": 0}),
+        json!({"max_cost_usd": -1.0}),
+        json!({"max_concurrency": 0}),
+    ] {
+        let mut spec = child("a");
+        spec.budget = Some(budget(bad));
+        children.push(spec);
+    }
+    let mut twice = child("a");
+    twice.grants = Some(serde_json::from_value(json!(["net", "net"])).unwrap());
+    children.push(twice);
+    for spec in children {
+        let script = script::controller(move |ctx: ScriptContext| {
+            let spec = spec.clone();
+            async move {
+                ctx.spawn(vec![child("ok"), spec]).await?;
+                ctx.success(Value::Null)
+            }
+        });
+        let error = Drive::new(script).next(ControllerEvent::Start).unwrap_err();
+        assert_eq!(reason(&error), Some("bad_arguments"), "{error:?}");
+        assert!(error.message.contains("child 1"), "{error:?}");
+    }
+    // A child the schema accepts is proposed.
+    let mut spec = child("a");
+    spec.budget = Some(budget(json!({"max_steps": 1, "max_cost_usd": 0})));
+    spec.grants = Some(Vec::new());
+    let script = script::controller(move |ctx: ScriptContext| {
+        let spec = spec.clone();
+        async move {
+            ctx.spawn(vec![spec]).await?;
+            ctx.success(Value::Null)
+        }
+    });
+    Drive::new(script).next(ControllerEvent::Start).unwrap();
+}
+
+#[test]
 fn a_child_entry_that_is_not_a_spawn_or_join_value_is_a_bad_journal() {
     let mut drive = Drive::new(fan_out());
     drive.next(ControllerEvent::Start).unwrap();

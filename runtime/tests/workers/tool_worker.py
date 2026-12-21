@@ -37,6 +37,7 @@ the policies `review` and `silent`:
 
 import json
 import os
+import socket
 import sys
 import time
 
@@ -95,7 +96,10 @@ TOOLS = [
 # worker runs in the sandbox (its network namespace is not WORKER_OUTSIDE_NET) and its process
 # ID; with `declare` the worker also declares the tool `boxed` (isolation sandbox), which answers
 # the same; with `differ` it does, and outside the sandbox it declares a tool `outside` too (a
-# worker whose hello changes in the sandbox). Each start is logged with where it runs.
+# worker whose hello changes in the sandbox). Each start is logged with where it runs. Both tools
+# also try what their arguments ask: `write` (paths: append a line to each, answered under
+# `written` with true or the error) and `connect` (paths of Unix sockets: connect to each,
+# answered under `connected` the same way).
 SANDBOX = os.environ.get("WORKER_SANDBOX")
 
 
@@ -172,7 +176,25 @@ def invoke(request):
             answer["runtime"] = environment_of(parent_of(parent))
         return value(request, answer)
     if name in ("where", "boxed"):
-        return value(request, {"sandboxed": sandboxed(), "pid": os.getpid()})
+        args = request.get("args") or {}
+        answer = {"sandboxed": sandboxed(), "pid": os.getpid(), "written": {}, "connected": {}}
+        for path in args.get("write", []):
+            try:
+                with open(path, "a", encoding="utf-8") as file:
+                    file.write("written by %d\n" % os.getpid())
+                answer["written"][path] = True
+            except OSError as error:
+                answer["written"][path] = error.strerror or str(error)
+        for path in args.get("connect", []):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                client.connect(path)
+                answer["connected"][path] = True
+            except OSError as error:
+                answer["connected"][path] = error.strerror or str(error)
+            finally:
+                client.close()
+        return value(request, answer)
     if name == "progress":
         send({"v": 1, "id": request["id"], "delta": {"step": 1}})
         send({"v": 1, "id": request["id"], "delta": {"step": 2}})

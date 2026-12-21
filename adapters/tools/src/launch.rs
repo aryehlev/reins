@@ -614,6 +614,13 @@ fn stage_main(args: &[OsString], sandboxed: bool) -> ! {
     // Everything the exec needs is allocated before the limits are set.
     let mut command = std::process::Command::new(&options.program);
     command.args(&options.args);
+    #[cfg(target_os = "linux")]
+    if sandboxed {
+        // The sockets they name are hidden; a program should not look for them.
+        for name in crate::sandbox::SESSION_VARIABLES {
+            command.env_remove(name);
+        }
+    }
     unix::apply(&options.limits).unwrap_or_else(|error| fail(error));
     let error = command.exec();
     cannot_start(&options.program, &error)

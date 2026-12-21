@@ -426,13 +426,8 @@ impl Process {
             workspaces,
             executor,
         } = builtins::engine_builder(&settings, store.clone(), &state, launcher.clone()).await?;
-        let containment = supervise::containment(
-            launcher.clone(),
-            worker_limits,
-            &executor,
-            workspaces.state_dir(),
-        )
-        .await;
+        let containment =
+            supervise::containment(launcher.clone(), worker_limits, &executor, &workspaces).await;
         let mcp_launcher = launcher.clone().map(|program| reins_mcp::Launcher {
             program,
             args: reins_tools::launch::Launch::new(worker_limits).args(),

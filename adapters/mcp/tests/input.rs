@@ -113,6 +113,7 @@ fn input_required(error: &ErrorObject) -> Value {
     data
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn capabilities_follow_settings() {
     if !python() {
@@ -160,6 +161,7 @@ async fn capabilities_follow_settings() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn roots_only_is_answered_inside_the_call() {
     if !python() {
@@ -192,6 +194,7 @@ async fn roots_only_is_answered_inside_the_call() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn undeclared_input_is_a_protocol_violation() {
     if !python() {
@@ -213,6 +216,7 @@ async fn undeclared_input_is_a_protocol_violation() {
     fx2.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn elicitation_fails_with_the_structured_shape() {
     if !python() {
@@ -298,6 +302,7 @@ async fn elicitation_fails_with_the_structured_shape() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn companion_retries_with_exact_request_state_and_a_new_id() {
     if !python() {
@@ -342,6 +347,7 @@ async fn companion_retries_with_exact_request_state_and_a_new_id() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn continuation_is_single_use_run_bound_and_validated() {
     if !python() {
@@ -415,6 +421,7 @@ async fn continuation_is_single_use_run_bound_and_validated() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn continuations_expire() {
     if !python() {
@@ -439,6 +446,7 @@ async fn continuations_expire() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn continuations_are_bounded_oldest_first() {
     if !python() {
@@ -465,6 +473,7 @@ async fn continuations_are_bounded_oldest_first() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn sampling_maps_to_a_canonical_request_and_back() {
     if !python() {
@@ -551,6 +560,7 @@ async fn sampling_maps_to_a_canonical_request_and_back() {
     fx2.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn sampling_with_tools_or_images_is_unsupported() {
     if !python() {
@@ -567,6 +577,7 @@ async fn sampling_with_tools_or_images_is_unsupported() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn invalid_url_or_schema_is_declined_automatically() {
     if !python() {
@@ -601,6 +612,7 @@ async fn invalid_url_or_schema_is_declined_automatically() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn request_bounds_are_enforced() {
     if !python() {
@@ -619,6 +631,7 @@ async fn request_bounds_are_enforced() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn rounds_the_adapter_answers_are_bounded() {
     if !python() {
@@ -639,6 +652,7 @@ async fn rounds_the_adapter_answers_are_bounded() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn a_state_alone_is_echoed_and_missing_responses_are_asked_again() {
     if !python() {
@@ -674,6 +688,7 @@ async fn a_state_alone_is_echoed_and_missing_responses_are_asked_again() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn mixed_requests_are_split_between_the_adapter_and_the_controller() {
     if !python() {
@@ -713,6 +728,7 @@ async fn mixed_requests_are_split_between_the_adapter_and_the_controller() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn legacy_sampling_and_elicitation_stay_method_not_found() {
     if !python() {
@@ -734,6 +750,7 @@ async fn legacy_sampling_and_elicitation_stay_method_not_found() {
     fx.server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn the_companion_is_described_like_any_tool() {
     if !python() {

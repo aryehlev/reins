@@ -37,21 +37,26 @@ fn sandbox_works() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// A state directory, and the worker's log inside the directory a sandboxed worker may write
-/// (`<state>/workspaces/runs`).
+/// A state directory, and the worker's log in the directory every run of a test uses as the
+/// root of its `local` workspace, which a sandboxed worker may write.
 struct Scratch {
     _dir: tempfile::TempDir,
     state: PathBuf,
+    root: PathBuf,
     log: PathBuf,
 }
 
 fn scratch() -> Scratch {
-    let dir = tempfile::tempdir().unwrap();
+    scratch_in(tempfile::tempdir().unwrap())
+}
+
+fn scratch_in(dir: tempfile::TempDir) -> Scratch {
     let state = dir.path().join("state");
-    let logs = state.join("workspaces").join("runs").join("test-logs");
-    std::fs::create_dir_all(&logs).unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
     Scratch {
-        log: logs.join("worker.log"),
+        log: root.join("worker.log"),
+        root,
         state,
         _dir: dir,
     }
@@ -82,7 +87,7 @@ fn worker(scratch: &Scratch, mode: &str) -> Value {
     })
 }
 
-fn driven(run: &str, worker: Value, tools: &[&str]) -> Value {
+fn driven(scratch: &Scratch, run: &str, worker: Value, tools: &[&str]) -> Value {
     start_params(
         run,
         json!({}),
@@ -93,7 +98,7 @@ fn driven(run: &str, worker: Value, tools: &[&str]) -> Value {
             "tools": tools,
             "policy": {"default": "allow"},
         }),
-        None,
+        Some(json!({"kind": "local", "root": scratch.root})),
     )
 }
 
@@ -110,10 +115,15 @@ fn starts(log: &Path) -> Vec<bool> {
 
 /// Call `tool` and return the next decide request's event.
 async fn call(host: &Host, decide: &Value, tool: &str) -> Value {
+    call_with(host, decide, tool, json!({})).await
+}
+
+/// Call `tool` with `args` and return the next decide request's event.
+async fn call_with(host: &Host, decide: &Value, tool: &str, args: Value) -> Value {
     host.decide(
         decide,
         json!({}),
-        json!({"type": "tool", "name": tool, "args": {}}),
+        json!({"type": "tool", "name": tool, "args": args}),
     )
     .await;
     let next = host.next_request().await;
@@ -155,7 +165,12 @@ async fn a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered() {
         .await;
     host.ok(
         "start",
-        driven("r1", worker(&scratch, "declare"), &["boxed", "where"]),
+        driven(
+            &scratch,
+            "r1",
+            worker(&scratch, "declare"),
+            &["boxed", "where"],
+        ),
     )
     .await;
     // Started outside, the worker declared a sandbox tool in its hello: it was started again
@@ -171,7 +186,7 @@ async fn a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered() {
     // The next run with the same worker starts it in the sandbox at once.
     host.ok(
         "start",
-        driven("r2", worker(&scratch, "declare"), &["where"]),
+        driven(&scratch, "r2", worker(&scratch, "declare"), &["where"]),
     )
     .await;
     assert_eq!(starts(&scratch.log), [false, true, true]);
@@ -182,13 +197,106 @@ async fn a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered() {
 
     // A worker that declares no sandbox tool runs outside, once.
     std::fs::remove_file(&scratch.log).unwrap();
-    host.ok("start", driven("r3", worker(&scratch, "no"), &["where"]))
-        .await;
+    host.ok(
+        "start",
+        driven(&scratch, "r3", worker(&scratch, "no"), &["where"]),
+    )
+    .await;
     assert_eq!(starts(&scratch.log), [false]);
     let decide = host.next_request().await;
     let decide = call(&host, &decide, "where").await;
     assert_eq!(decide["event"]["value"]["sandboxed"], false, "{decide}");
     finish(&host, &decide, "r3").await;
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A sandboxed worker may write its own run's directory of workspace copies and the run's
+/// local root, and nothing of another run (section 10.12): before review finding
+/// S8P3-ROBUST-03, every run's copies (`<state>/workspaces/runs`) were writable.
+#[tokio::test]
+async fn a_sandboxed_worker_writes_only_its_own_runs_workspaces() {
+    if !python() || !sandbox_works() {
+        eprintln!("skipped: python3 or user namespaces are not available");
+        return;
+    }
+    // Outside the temporary directory, which the sandbox replaces: the worker sees the real
+    // state directory, read-only.
+    let scratch = scratch_in(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let runs = scratch.state.join("workspaces").join("runs");
+    // Another run's copy, laid out as the provider lays it out.
+    let theirs = runs.join("other").join("workspaces").join("w").join("tree");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let host = runtime(&scratch, json!({}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+    host.ok(
+        "start",
+        driven(&scratch, "r1", worker(&scratch, "declare"), &["boxed"]),
+    )
+    .await;
+    let own = runs.join("r1").join("probe.txt");
+    let local = scratch.root.join("probe.txt");
+    let other = theirs.join("lib.rs");
+    let beside = runs.join("beside.txt");
+    let paths = [&own, &local, &other, &beside].map(|path| path.to_str().unwrap().to_owned());
+    let decide = host.next_request().await;
+    let decide = call_with(&host, &decide, "boxed", json!({"write": paths})).await;
+    let value = &decide["event"]["value"];
+    assert_eq!(value["sandboxed"], true, "{decide}");
+    let written = &value["written"];
+    assert_eq!(written[&paths[0]], true, "{decide}");
+    assert_eq!(written[&paths[1]], true, "{decide}");
+    assert_ne!(written[&paths[2]], true, "{decide}");
+    assert_ne!(written[&paths[3]], true, "{decide}");
+    assert!(own.is_file() && local.is_file());
+    assert!(!other.exists() && !beside.exists());
+    finish(&host, &decide, "r1").await;
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A sandboxed worker reaches none of the machine's or the session's sockets: a listener in
+/// the directory its `XDG_RUNTIME_DIR` names and, when this process may create one, a listener
+/// under `/run` (review finding S8P3-ROBUST-01).
+#[tokio::test]
+async fn a_sandboxed_worker_reaches_no_runtime_socket() {
+    if !python() || !sandbox_works() {
+        eprintln!("skipped: python3 or user namespaces are not available");
+        return;
+    }
+    let scratch = scratch_in(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let session = scratch.state.parent().unwrap().join("xdg");
+    std::fs::create_dir_all(&session).unwrap();
+    let bus = session.join("bus");
+    let mut listeners = vec![std::os::unix::net::UnixListener::bind(&bus).unwrap()];
+    let mut sockets = vec![bus.to_str().unwrap().to_owned()];
+    let machine = PathBuf::from(format!(
+        "/run/reins-containment-test-{}",
+        std::process::id()
+    ));
+    if std::fs::create_dir(&machine).is_ok() {
+        let socket = machine.join("daemon.sock");
+        listeners.push(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        sockets.push(socket.to_str().unwrap().to_owned());
+    }
+    let mut boxed = worker(&scratch, "declare");
+    boxed["env"]["XDG_RUNTIME_DIR"] = json!(session);
+    let host = runtime(&scratch, json!({}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+    host.ok("start", driven(&scratch, "r1", boxed, &["boxed"]))
+        .await;
+    let decide = host.next_request().await;
+    let decide = call_with(&host, &decide, "boxed", json!({"connect": sockets})).await;
+    let _ = std::fs::remove_dir_all(&machine);
+    drop(listeners);
+    let value = &decide["event"]["value"];
+    assert_eq!(value["sandboxed"], true, "{decide}");
+    for socket in &sockets {
+        assert_ne!(value["connected"][socket], true, "{decide}");
+    }
+    finish(&host, &decide, "r1").await;
     host.close().await;
     host.assert_clean();
 }
@@ -206,7 +314,7 @@ async fn a_changed_hello_fails_the_worker_start() {
     let error = host
         .err(
             "start",
-            driven("r1", worker(&scratch, "differ"), &["boxed"]),
+            driven(&scratch, "r1", worker(&scratch, "differ"), &["boxed"]),
         )
         .await;
     assert_eq!(error["code"], "validation_failed", "{error}");
@@ -244,7 +352,12 @@ async fn workers_and_mcp_servers_get_the_limits() {
         .await;
     host.ok(
         "start",
-        driven("r1", worker(&scratch, "no"), &["where", "mcp.fx.pid"]),
+        driven(
+            &scratch,
+            "r1",
+            worker(&scratch, "no"),
+            &["where", "mcp.fx.pid"],
+        ),
     )
     .await;
     let decide = host.next_request().await;

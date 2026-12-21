@@ -158,6 +158,7 @@ fn said(lines: &Arc<Mutex<Vec<String>>>, text: &str) -> bool {
     lines.lock().unwrap().iter().any(|line| line.contains(text))
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn modern_server_tools_are_called_over_json_and_sse() {
     if !python() {
@@ -204,6 +205,7 @@ async fn modern_server_tools_are_called_over_json_and_sse() {
     asking.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn headers_mirror_the_body() {
     if !python() {
@@ -232,6 +234,7 @@ async fn headers_mirror_the_body() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn param_headers_follow_x_mcp_header_and_encode_unsafe_values() {
     if !python() {
@@ -279,6 +282,7 @@ async fn param_headers_follow_x_mcp_header_and_encode_unsafe_values() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn invalid_x_mcp_header_tools_are_skipped() {
     if !python() {
@@ -300,6 +304,7 @@ async fn invalid_x_mcp_header_tools_are_skipped() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn progress_on_sse_reaches_the_sink() {
     if !python() {
@@ -329,6 +334,7 @@ async fn progress_on_sse_reaches_the_sink() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn cancel_closes_the_stream_and_the_fixture_sees_the_disconnect() {
     if !python() {
@@ -368,6 +374,7 @@ async fn cancel_closes_the_stream_and_the_fixture_sees_the_disconnect() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn deadline_closes_the_stream() {
     if !python() {
@@ -387,6 +394,7 @@ async fn deadline_closes_the_stream() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn endless_sse_is_bounded_by_the_deadline() {
     if !python() {
@@ -400,6 +408,7 @@ async fn endless_sse_is_bounded_by_the_deadline() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn redirect_is_not_followed_and_the_token_never_leaves() {
     if !python() {
@@ -433,6 +442,7 @@ async fn redirect_is_not_followed_and_the_token_never_leaves() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn oversized_body_fails_with_response_too_large() {
     if !python() {
@@ -463,6 +473,7 @@ async fn oversized_body_fails_with_response_too_large() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn server_request_on_a_modern_stream_is_ignored_and_reported() {
     if !python() {
@@ -485,6 +496,7 @@ async fn server_request_on_a_modern_stream_is_ignored_and_reported() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn unauthorized_is_reported_without_the_token() {
     if !python() {
@@ -535,6 +547,7 @@ async fn unauthorized_is_reported_without_the_token() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn legacy_streamable_http_session_ping_and_delete() {
     if !python() {
@@ -574,6 +587,7 @@ async fn legacy_streamable_http_session_ping_and_delete() {
     assert!(said(&lines, "legacy server"), "{:?}", lines.lock().unwrap());
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn legacy_session_expired_404_reopens() {
     if !python() {
@@ -597,6 +611,7 @@ async fn legacy_session_expired_404_reopens() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn legacy_session_ids_must_be_visible_ascii() {
     if !python() {
@@ -609,6 +624,7 @@ async fn legacy_session_ids_must_be_visible_ascii() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn http_sse_2024_transport_is_refused() {
     if !python() {
@@ -626,6 +642,7 @@ async fn http_sse_2024_transport_is_refused() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn a_modern_server_without_discover_is_still_modern() {
     if !python() {
@@ -642,6 +659,7 @@ async fn a_modern_server_without_discover_is_still_modern() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn wrong_content_type_is_invalid_message() {
     if !python() {
@@ -659,6 +677,7 @@ async fn wrong_content_type_is_invalid_message() {
     server.stop().await;
 }
 
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
 async fn concurrency_is_bounded() {
     if !python() {
@@ -686,6 +705,50 @@ async fn concurrency_is_bounded() {
         .max()
         .unwrap();
     assert_eq!(peak, 4);
+    server.stop().await;
+}
+
+/// A legacy server that sends many requests on its response streams does not get more answers
+/// in flight at once than `max_concurrent`: each stream posts its answers one at a time before it
+/// is read further, and every message without a response waits for one of the
+/// `max_concurrent` turns.
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[tokio::test]
+async fn answers_to_a_legacy_server_are_bounded() {
+    if !python() {
+        return;
+    }
+    let fixture = HttpFixture::start(&["--mode", "legacy", "--answer-hold-ms", "100"]);
+    let (server, _) = connect(&fixture, json!({}), |options| {
+        options.http.max_concurrent = 2;
+    });
+    server.start().await.unwrap();
+    let tool = server.tool("echo").unwrap();
+    let calls: Vec<_> = (0..3)
+        .map(|n| {
+            let tool = tool.clone();
+            tokio::spawn(async move {
+                invoke(&tool, json!({"text": format!("t{n}"), "pings": 8})).await
+            })
+        })
+        .collect();
+    for (n, call) in calls.into_iter().enumerate() {
+        assert_eq!(text(&call.await.unwrap().unwrap()), format!("t{n}"));
+    }
+    let at_results = fixture.of_kind("answer").len();
+    eventually("every ping is answered", || {
+        fixture.of_kind("answer").len() == 24
+    })
+    .await;
+    let peak = fixture
+        .of_kind("answer")
+        .iter()
+        .map(|event| event["answering"].as_u64().unwrap())
+        .max()
+        .unwrap();
+    assert!(peak <= 2, "{peak} answers were in flight at once");
+    // The answers of a stream are posted before its result is read.
+    assert_eq!(at_results, 24);
     server.stop().await;
 }
 
