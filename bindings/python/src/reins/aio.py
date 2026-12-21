@@ -22,6 +22,7 @@ import hashlib
 import os
 import re
 import shutil
+import sys
 import time
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Sequence
 
@@ -102,6 +103,8 @@ def find_runtime(path: str | os.PathLike[str] | None = None) -> str:
             )
         return found
     if os.sep in text or (os.altsep and os.altsep in text):
+        if sys.platform == "win32" and not os.path.exists(text) and os.path.isfile(text + ".exe"):
+            text += ".exe"
         if not os.path.exists(text):
             raise FileNotFoundError(f"the runtime {text} does not exist")
         if os.path.isdir(text):

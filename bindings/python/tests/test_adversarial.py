@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import os
 import random
 import threading
 import time
@@ -23,7 +24,7 @@ import reins
 from reins import _json, _peer, _schema, aio
 from reins.events import EventsPage
 
-from conftest import Tracer, run
+from conftest import KILLED, Tracer, run
 from test_fake import USAGE, FakeRuntime, attach_fake, error_code
 
 
@@ -255,20 +256,18 @@ def test_the_runtime_killed_under_a_subscription_a_stream_and_the_sync_client(ru
     waiter.start()
     time.sleep(0.2)
     process = client.aio._proc.process  # type: ignore[union-attr]
-    import os
-
     os.kill(process.pid, 9)
     waiter.join(10)
     assert not waiter.is_alive()
-    assert isinstance(outcome["wait"], reins.ConnectionClosed) and "killed by signal 9" in str(outcome["wait"]), outcome
+    assert isinstance(outcome["wait"], reins.ConnectionClosed) and KILLED in str(outcome["wait"]), outcome
     with pytest.raises(reins.ConnectionClosed):
         while True:
             subscription.next(timeout=10)
     assert stopped.wait(10)
     loop_thread = client._loop.thread
-    with pytest.raises(reins.Error, match="killed by signal 9"):
+    with pytest.raises(reins.Error, match=KILLED):
         client.close()
-    assert process.returncode == -9 and not loop_thread.is_alive()
+    assert process.returncode == (9 if os.name == "nt" else -9) and not loop_thread.is_alive()
 
 
 # --- many concurrent calls --------------------------------------------------------------------------------------
@@ -955,7 +954,6 @@ class Worker:
     """tests/workers/adversarial_worker.py with pipes, driven line by line; a thread reads its output."""
 
     def __init__(self) -> None:
-        import os
         import queue
         import subprocess
         import sys

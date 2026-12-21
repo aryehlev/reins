@@ -26,6 +26,7 @@ import {
   tool,
   value,
 } from "../src/index.ts";
+import { programFiles } from "../src/client.ts";
 import { connect, deferred, eventually, needRuntime, noRuntime, programFile, sleep, step, tempDir } from "./helpers.ts";
 
 const skip = noRuntime;
@@ -295,6 +296,12 @@ describe("the runtime process", () => {
       if (saved.runtime === undefined) delete process.env["REINS_RUNTIME"];
       else process.env["REINS_RUNTIME"] = saved.runtime;
     }
+  });
+
+  test("on Windows the runtime's name stands for its .exe file too", () => {
+    assert.deepEqual(programFiles("reins-runtime", true), ["reins-runtime.exe", "reins-runtime"]);
+    assert.deepEqual(programFiles("C:\\bin\\reins-runtime.EXE", true), ["C:\\bin\\reins-runtime.EXE"]);
+    assert.deepEqual(programFiles("/bin/reins-runtime", false), ["/bin/reins-runtime"]);
   });
 
   test("the runtime's flags", () => {

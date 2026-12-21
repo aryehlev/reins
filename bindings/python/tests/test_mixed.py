@@ -46,7 +46,7 @@ def test_a_python_controller_worker_uses_a_typescript_tool_worker_and_the_builti
     node = node_for_typescript()
     source = tmp_path / "source"
     source.mkdir()
-    (source / "notes.txt").write_text(NOTES)
+    (source / "notes.txt").write_text(NOTES, newline="\n")
 
     async def main() -> None:
         client = await reins.aio.connect(runtime, trace=tracer, logger=lambda text: None)

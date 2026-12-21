@@ -797,6 +797,14 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- **Tests on Windows and macOS.** `.github/workflows/ci.yml` runs the tests of every crate and binding on Linux,
+  Windows and macOS, the Linux sandbox tests, the Go race detector, the oldest supported Python and the minimum Rust
+  versions. It uses no secret, calls no model provider and publishes nothing.
+- Go worker SDK, Windows: `Serve` no longer calls `SetStdHandle`. `os.Stdout` and `syscall.Stdout` still go to
+  standard error, so Go code and child processes cannot write into the protocol; C code linked into a worker can.
+  No package of this repository makes a foreign call of its own any more.
+- Conformance: a scenario can set the lease of remote workers (`runtime.http_lease_ms`);
+  `workers-remote-durable-lease` uses it, because a restart on a slow machine took longer than the default lease.
 - Rust crates, 1.4 phase 4: `reins_core::DecideCall` is `#[non_exhaustive]`; code outside `reins-core` builds one
   with `DecideCall::new`. `ToolCall`, `ChatRequest`, `ChatOutput`, `DecideRequest`, `WorkerProvides` and
   `reins_core::context::ContextRequest` (`deadline_ms`) have new members, and the content of a tool result is text
@@ -894,6 +902,29 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Fixed
 
+- Found by the first test runs on Windows and macOS machines and by a newer Linux kernel and Rust toolchain in
+  CI, each with a test:
+  - `reins-tools`: on a Linux machine whose `core_pattern` pipes core dumps to a program (Ubuntu, Fedora), the
+    launcher did not turn them off: there the kernel ignores a core size limit of 0 and only a limit of 1 refuses
+    the dump. The launcher now sets 1 on Linux (`adapters/tools/tests/launch.rs`).
+  - `reins-tools`, Windows: a disposable workspace of a git repository was a plain copy without its history,
+    because `git clone` does not understand the `\\?\` prefix of a canonical path. Paths that go to other programs
+    (git, the working directory of a command) are now given in their ordinary form.
+  - `reins-runtime` over HTTP: a request body over the limit was answered and the connection closed at once, so
+    on Windows (and now and then elsewhere) the client could lose the answer to a connection reset. The runtime
+    now reads and drops the rest of a refused request's body for at most 2 s
+    (`http_hardening.rs::a_refused_body_is_read_until_the_client_closes`).
+  - `reins-core`: a lease renewal that waited while its run finished or began to wait for a person could take the
+    lease back. Another engine then could not resume the run until that lease ran out
+    (`resilience.rs::a_renewal_does_not_take_back_a_lease_that_was_given_up`).
+  - `reins-runtime` and `reins-mcp`, Windows: a worker or server program named by its path without `.exe` was not
+    found. `program.exe` is now tried too.
+  - Python: a plain-function handler that was cancelled before a thread took it was counted as running for ever, so
+    `serve` and `serve_http` waited their whole grace and reported an unclean stop
+    (`test_a_handler_cancelled_before_its_thread_starts_is_not_counted_as_running`).
+  - The script controllers of every language quoted names in messages as Rust's `Debug` does, which depends on the
+    toolchain's Unicode version. One rule now holds in all four: printable ASCII as it is, everything else as
+    `\u{…}`.
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

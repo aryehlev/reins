@@ -313,7 +313,7 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 	c.ctx, c.cancel = context.WithCancel(context.Background())
 	c.out = newOutbox()
 	go c.out.run(w, opts.Trace, func(err error) {
-		c.fail(fmt.Errorf("%w: writing to the runtime failed: %w", ErrClosed, err))
+		c.fail(c.describeEnd(fmt.Errorf("%w: writing to the runtime failed: %w", ErrClosed, err)))
 	})
 	go c.readLoop()
 	if proc != nil {
@@ -872,14 +872,20 @@ func decodeOutcome(outcome replyOutcome, out any) error {
 func (c *Client) readLoop() {
 	cause := c.readLines()
 	close(c.readerDone)
-	if c.proc != nil {
-		select {
-		case <-c.proc.exited:
-		case <-time.After(2 * time.Second):
-		}
-		cause = c.proc.describe(cause)
+	c.fail(c.describeEnd(cause))
+}
+
+// describeEnd adds to why the connection ended how the runtime's process did, when it exits
+// within a moment.
+func (c *Client) describeEnd(cause error) error {
+	if c.proc == nil {
+		return cause
 	}
-	c.fail(cause)
+	select {
+	case <-c.proc.exited:
+	case <-time.After(2 * time.Second):
+	}
+	return c.proc.describe(cause)
 }
 
 // readLines handles lines until the input ends, and returns why it ended. After a connection

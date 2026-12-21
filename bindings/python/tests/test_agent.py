@@ -212,7 +212,7 @@ class Fixer:
 def test_the_composed_agent_repairs_in_a_disposable_workspace(runtime: str, tracer: Tracer, tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
-    (source / "calc.py").write_text(BROKEN_CALC)
+    (source / "calc.py").write_text(BROKEN_CALC, newline="\n")
     model = Fixer()
     tool_set = tools.combine(tools.editing(), tools.host(parity_tool))
 
@@ -255,7 +255,7 @@ def test_the_composed_agent_repairs_in_a_disposable_workspace(runtime: str, trac
 
 
 def test_the_reviewer_starts_with_its_options(runtime: str, tracer: Tracer, tmp_path: Path) -> None:
-    (tmp_path / "calc.py").write_text(BROKEN_CALC)
+    (tmp_path / "calc.py").write_text(BROKEN_CALC, newline="\n")
     roles: list[str | None] = []
 
     def unavailable(call: reins.ModelCall, delta: Any) -> Any:

@@ -3,7 +3,7 @@
 // operations, and the decide and invoke requests the runtime sends to what this host serves.
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { delimiter, join, sep } from "node:path";
 import type { Readable, Writable } from "node:stream";
 
@@ -294,14 +294,15 @@ export function findRuntime(path?: string): string {
     return found;
   }
   if (named.includes(sep) || named.includes("/")) {
+    const file = programFiles(named).find((candidate) => existsSync(candidate)) ?? named;
     let info;
     try {
-      info = statSync(named);
+      info = statSync(file);
     } catch (error) {
       throw new Error(`reins: the runtime ${named}: ${(error as Error).message}`);
     }
     if (info.isDirectory()) throw new Error(`reins: the runtime ${named} is a directory`);
-    return named;
+    return file;
   }
   const found = lookPath(named);
   if (found === undefined) throw new Error(`reins: the runtime ${named} is not in PATH`);
@@ -311,17 +312,25 @@ export function findRuntime(path?: string): string {
 function lookPath(name: string): string | undefined {
   for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
     if (dir === "") continue;
-    const candidate = join(dir, name);
-    try {
-      if (statSync(candidate).isFile()) {
-        accessSync(candidate, constants.X_OK);
-        return candidate;
+    for (const file of programFiles(name)) {
+      const candidate = join(dir, file);
+      try {
+        if (statSync(candidate).isFile()) {
+          accessSync(candidate, constants.X_OK);
+          return candidate;
+        }
+      } catch {
+        // not here
       }
-    } catch {
-      // not here
     }
   }
   return undefined;
+}
+
+/** The files a program's name may stand for, the preferred one first: on Windows also with `.exe`. */
+export function programFiles(name: string, windows = process.platform === "win32"): string[] {
+  if (!windows || name.toLowerCase().endsWith(".exe")) return [name];
+  return [`${name}.exe`, name];
 }
 
 /** The arguments of the runtime for the flags. */
@@ -486,7 +495,7 @@ export class Client implements SubscriptionOwner {
       );
     };
     output?.on("error", (error: Error) => {
-      this.fail(new ClosedError(`writing to the runtime failed: ${error.message}`, { cause: error }));
+      void this.end(new ClosedError(`writing to the runtime failed: ${error.message}`, { cause: error }));
     });
     this.readerDone = input === undefined ? Promise.resolve() : this.read();
   }
@@ -1208,6 +1217,11 @@ export class Client implements SubscriptionOwner {
     } catch (error) {
       cause = new ClosedError(`reading from the runtime failed: ${(error as Error).message}`, { cause: error });
     }
+    await this.end(cause);
+  }
+
+  /** Ends the connection, saying how the runtime's process ended when it does within a moment. */
+  private async end(cause: Error): Promise<void> {
     if (this.proc !== undefined) {
       await within(this.proc.exited, 2000);
       cause = this.describe(cause);

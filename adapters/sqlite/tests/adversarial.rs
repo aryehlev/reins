@@ -57,18 +57,20 @@ fn reason(error: &reins_protocol::ErrorObject) -> String {
 
 /// Before the fix, about one in twenty rounds had a handle fail at once with "database is
 /// locked": two connections switching one new file to WAL mode at the same moment make SQLite
-/// answer one of them SQLITE_BUSY without waiting for the busy timeout.
+/// answer one of them SQLITE_BUSY without waiting for the busy timeout. The timeout is long here, so
+/// that a slow disk cannot pass for such a failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn handles_racing_to_create_a_file_never_fail_as_busy() {
+    let options = SqliteOptions::default().with_busy_timeout(Duration::from_secs(60));
     let directory = TempDir::new().unwrap();
     let mut failures = Vec::new();
     for round in 0..100 {
         let path = directory.path().join(format!("raced_{round}.db"));
         let tasks: Vec<_> = (0..12)
             .map(|index| {
-                let path = path.clone();
+                let (path, options) = (path.clone(), options.clone());
                 tokio::spawn(async move {
-                    let store = SqliteStore::open(&path).await?;
+                    let store = SqliteStore::open_with(&path, options).await?;
                     let run = run_id(&format!("run_{index}"));
                     store
                         .create(commit(&run, 0, "racer", vec![event(&run, 1, json!(index))]))
@@ -85,11 +87,11 @@ async fn handles_racing_to_create_a_file_never_fail_as_busy() {
                 Err(error) => failures.push(format!("round {round}: {error:?}")),
             }
         }
+        assert!(failures.is_empty(), "{failures:#?}");
         for store in stores {
             assert_eq!(store.runs().await.unwrap().len(), 12, "round {round}");
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]

@@ -23,7 +23,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { describe, test } from "node:test";
 
 import {
@@ -186,7 +186,7 @@ const capture = tool(
   { name: "capture", description: "Runs legacy/slug.sh over every file of corpus/.", input_schema: { type: "object" }, effects: ["fs.read", "exec"], idempotent: true },
   (call) => {
     const root = rootOf(call);
-    const cases = corpus(root).map((path) => ({ name: path.slice(path.lastIndexOf("/") + 1), ...runCase(["sh", "legacy/slug.sh"], root, readFileSync(path)) }));
+    const cases = corpus(root).map((path) => ({ name: basename(path), ...runCase(["sh", "legacy/slug.sh"], root, readFileSync(path)) }));
     return { value: { cases } };
   },
 );
@@ -211,7 +211,7 @@ const parity = tool(
     const want = new Map(((call.args as unknown as { baseline: { cases: Case[] } }).baseline.cases ?? []).map((item) => [item.name, item]));
     const mismatches = [];
     for (const path of corpus(root)) {
-      const name = path.slice(path.lastIndexOf("/") + 1);
+      const name = basename(path);
       const input = readFileSync(path);
       const got = runCase([process.execPath, "port/slug.mjs"], root, input);
       const expected = want.get(name);

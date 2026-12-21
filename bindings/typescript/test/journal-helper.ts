@@ -8,12 +8,11 @@
 //
 // Run it with node 22.18 or later (type stripping): node test/journal-helper.ts.
 
-import { createInterface } from "node:readline";
-
 import { ReinsError } from "../src/errors.ts";
 import { type TreeObject, isTreeObject, parseTree, toTree, writeWire } from "../src/json.ts";
 import { decideCall, decisionReply } from "../src/served.ts";
 import { SCRIPTS } from "./journal-scripts.ts";
+import { readLines } from "./lines.ts";
 
 async function decide(line: string): Promise<string> {
   const message = parseTree(line, Number.MAX_SAFE_INTEGER).value;
@@ -34,8 +33,7 @@ async function decide(line: string): Promise<string> {
   return writeWire(out);
 }
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const line of lines) {
+for await (const line of readLines(process.stdin)) {
   if (line.trim() === "") continue;
   process.stdout.write((await decide(line)) + "\n");
 }

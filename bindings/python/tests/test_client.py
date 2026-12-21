@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -133,7 +134,7 @@ def test_a_host_program_runs_without_a_terminal_or_input(runtime, tmp_path):
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        env={},
+        env={name: os.environ[name] for name in ("SYSTEMROOT",) if os.name == "nt"},  # Windows sockets need it
         start_new_session=True,
         timeout=120,
     )

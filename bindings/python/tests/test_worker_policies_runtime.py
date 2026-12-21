@@ -255,7 +255,7 @@ def test_a_remote_worker_serves_the_policy_of_a_run(server: HttpRuntime, tmp_pat
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert process.stdout is not None
-        assert process.stdout.readline() == b"ready\n"
+        assert process.stdout.readline().rstrip() == b"ready"
         workers = {"py-guard": reins.remote_worker()}
 
         async def main() -> None:

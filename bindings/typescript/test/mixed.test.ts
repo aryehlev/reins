@@ -27,7 +27,7 @@ function findPython(): { path?: string; missing?: string } {
     const out = execFileSync("python3", ["-c", "import sys; print(sys.executable); print(sys.version_info >= (3, 10))"], {
       encoding: "utf8",
     });
-    const [path, recent] = out.trim().split("\n");
+    const [path, recent] = out.trim().split(/\r?\n/);
     if (recent !== "True") return { missing: "python3 is older than 3.10" };
     return { path: path! };
   } catch {

@@ -221,14 +221,14 @@ def snapshot(root: Path) -> dict[str, str]:
             elif os.path.isdir(full):
                 entries[relative] = "dir"
             else:
-                entries[relative] = Path(full).read_text()
+                entries[relative] = Path(full).read_bytes().decode()
     return entries
 
 
 def fresh(root: Path) -> Path:
     root.mkdir()
-    (root / "a.txt").write_text("one\n")
-    (root / "gone.txt").write_text("bye\n")
+    (root / "a.txt").write_text("one\n", newline="\n")
+    (root / "gone.txt").write_text("bye\n", newline="\n")
     return root
 
 
@@ -364,9 +364,9 @@ def test_the_sync_client_applies_a_runs_diff(runtime: str, tmp_path: Path) -> No
     the source; the source itself is untouched, and the copy at the result is stale for the diff."""
     source = tmp_path / "source"
     source.mkdir()
-    (source / "notes.txt").write_text("one\ntwo\n")
-    (source / "old.txt").write_text("old\n")
-    (source / "keep.txt").write_text("keep\n")
+    (source / "notes.txt").write_text("one\ntwo\n", newline="\n")
+    (source / "old.txt").write_text("old\n", newline="\n")
+    (source / "keep.txt").write_text("keep\n", newline="\n")
     with reins.Client(runtime, controllers={"edit": reins.Script(edit_files)}, logger=lambda text: None) as client:
         snapshot = client.start(
             reins.Task(goal="edit", workspace=reins.disposable(str(source), reins.Effect.FS_READ, reins.Effect.FS_WRITE)),
@@ -489,8 +489,8 @@ def test_each_write_rechecks_the_directories(
     root, outside = tmp_path / "root", tmp_path / "outside"
     (root / "src").mkdir(parents=True)
     outside.mkdir()
-    (root / "src" / "a.txt").write_text("one\n")
-    (root / "src" / "gone.txt").write_text("bye\n")
+    (root / "src" / "a.txt").write_text("one\n", newline="\n")
+    (root / "src" / "gone.txt").write_text("bye\n", newline="\n")
     moved = outside / "moved"
     swapped = []
 

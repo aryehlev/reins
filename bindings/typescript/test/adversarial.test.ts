@@ -32,7 +32,7 @@ import {
 } from "../src/index.ts";
 import { MAX_LINE, parseMessage, toPlain } from "../src/json.ts";
 import { def, validator } from "../src/internal/schema.ts";
-import { type FakeRuntime, attachFake, connect, deferred, eventually, needRuntime, noRuntime, op, sleep, step } from "./helpers.ts";
+import { type FakeRuntime, KILLED, attachFake, connect, deferred, eventually, needRuntime, noRuntime, op, sleep, step } from "./helpers.ts";
 import { packageDir } from "./paths.ts";
 
 type Message = Record<string, unknown>;
@@ -571,7 +571,7 @@ describe("the runtime", { skip: noRuntime }, () => {
     assert.ok(sawDelta);
     const pid = (client as unknown as { proc: { child: { pid: number } } }).proc.child.pid;
     process.kill(pid, "SIGKILL");
-    const killed = (error: unknown) => error instanceof ClosedError && /killed by SIGKILL/.test(error.message);
+    const killed = (error: unknown) => error instanceof ClosedError && KILLED.test(error.message);
     await assert.rejects(waiting, killed);
     for (;;) {
       try {
@@ -584,7 +584,7 @@ describe("the runtime", { skip: noRuntime }, () => {
     assert.ok((await modelAborted.promise) instanceof ClosedError);
     await assert.rejects(client.events(snapshot.run, 0), killed);
     assert.ok(killed(client.error));
-    await assert.rejects(client.close(), /killed by SIGKILL/);
+    await assert.rejects(client.close(), KILLED);
   });
 
   test("a slow reader resubscribes against the runtime's log", async (t) => {
@@ -607,7 +607,8 @@ describe("the runtime", { skip: noRuntime }, () => {
     assert.deepEqual(seqs, page.events.map((event) => event.seq));
     assert.ok(seqs.length > 100, String(seqs.length));
     assert.ok(subscription.ended);
-    assert.ok(tracer.sent(`"op":"subscribe"`).length > 10, String(tracer.sent(`"op":"subscribe"`).length));
+    // It fell behind and subscribed again; how often depends on how fast the machine is.
+    assert.ok(tracer.sent(`"op":"subscribe"`).length > 1);
   });
 });
 

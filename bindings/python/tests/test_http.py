@@ -702,7 +702,7 @@ def test_serve_http_in_a_worker_process(server: HttpRuntime) -> None:
     )
     try:
         assert process.stdout is not None
-        assert process.stdout.readline() == b"ready\n"
+        assert process.stdout.readline().rstrip() == b"ready"
         client = reins.Client.connect_http(server.endpoint, server.tokens["host"], worker="py-host",
                                            controllers={"stats": stats_then_finish}, logger=lambda text: None)
         try:

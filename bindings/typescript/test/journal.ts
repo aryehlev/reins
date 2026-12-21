@@ -14,11 +14,11 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 
 import { ReinsError } from "../src/errors.ts";
 import { type Tree, type TreeObject, isTreeObject, jsonEqual, parseTree, toTree, writeWire } from "../src/json.ts";
 import { decideCall, decisionReply } from "../src/served.ts";
+import { readLines } from "./lines.ts";
 import { packageDir, repoRoot } from "./paths.ts";
 import { programFile, validateOutbound } from "./helpers.ts";
 
@@ -103,16 +103,20 @@ export class Helper {
     this.#child.stderr.on("data", (chunk: string) => {
       this.#stderr = (this.#stderr + chunk).slice(-8192);
     });
-    const reader = createInterface({ input: this.#child.stdout, crlfDelay: Infinity });
-    reader.on("line", (line) => {
-      const waiter = this.#waiting.shift();
-      if (waiter !== undefined) waiter(line);
-      else this.#lines.push(line);
-    });
-    reader.on("close", () => {
+    void this.#read();
+  }
+
+  async #read(): Promise<void> {
+    try {
+      for await (const line of readLines(this.#child.stdout)) {
+        const waiter = this.#waiting.shift();
+        if (waiter !== undefined) waiter(line);
+        else this.#lines.push(line);
+      }
+    } finally {
       this.#ended = true;
       for (const waiter of this.#waiting.splice(0)) waiter(undefined);
-    });
+    }
   }
 
   async decide(script: string, request: string): Promise<Decided> {

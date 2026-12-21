@@ -63,7 +63,7 @@ jobs:
         run: cargo test --locked ${{ matrix.packages }} --no-fail-fast
 
   bindings:
-    name: ${{ matrix.binding }} (${{ matrix.os }})
+    name: ${{ matrix.binding }}${{ matrix.node == '24' && ' with node 24' || '' }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -71,6 +71,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         binding: [go, python, typescript]
+        node: ["22"]
+        include:
+          - os: ubuntu-latest
+            binding: typescript
+            node: "24"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -84,7 +89,7 @@ jobs:
           cache: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
       - name: Build the runtime
         run: cargo build --locked -p reins-runtime --bin reins-runtime
       # Every binding compares its script journals with the Python helper, which imports pytest.
@@ -204,6 +209,9 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.10"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
       - run: |
           cargo build --locked -p reins-runtime --bin reins-runtime
           python -m pip install --quiet pytest jsonschema setuptools build

@@ -183,8 +183,12 @@ func New(opts Options) (*Harness, error) {
 }
 
 // toolchainVariables are the toolchains' own settings, which the parity worker gets with
-// {"from": NAME} when they are set: none of them is a secret.
-var toolchainVariables = []string{"GOCACHE", "GOPATH", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME"}
+// {"from": NAME} when they are set: none of them is a secret. The second line is where the
+// toolchains find their caches and the linker on Windows.
+var toolchainVariables = []string{
+	"GOCACHE", "GOPATH", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME",
+	"USERPROFILE", "LOCALAPPDATA", "APPDATA", "ProgramData", "ProgramFiles", "SystemDrive",
+}
 
 // Policy is the static policy of the runs: reads are allowed, the parity worker's tools are
 // allowed, a patch is deferred to the host when every path it touches is in the crate, and

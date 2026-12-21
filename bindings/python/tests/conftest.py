@@ -152,6 +152,9 @@ def tracer() -> Tracer:
 #: process ends at once with status 1.
 TERMINATED = 1 if os.name == "nt" else 0
 
+#: What an error says of a runtime ended by ``os.kill(pid, 9)``: Windows makes the number its exit status.
+KILLED = "exited with status 9" if os.name == "nt" else "was killed by signal 9"
+
 
 if sys.version_info >= (3, 11):
     time_limit = asyncio.timeout

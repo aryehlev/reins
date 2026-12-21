@@ -1132,7 +1132,7 @@ class Runner:
             files: dict[str, Any] = {}
             for path in step.get("expect", {}):
                 target = Path(self.tmp, *path.split("/"))
-                files[path] = target.read_text(encoding="utf-8") if target.exists() else None
+                files[path] = target.read_bytes().decode("utf-8") if target.exists() else None
             return Outcome(value=files)
         if op == "transcript":
             if self.fake is None:
@@ -1499,7 +1499,7 @@ async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) ->
         for path, content in doc.get("files", {}).items():
             target = Path(tmp, *path.split("/"))
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="\n")
         args = list(doc.get("runtime", {}).get("args", []))
         host = Host(doc.get("host"))
         runner = Runner(runtime, tmp, args, host, http=http, remote=doc.get("remote_workers"),

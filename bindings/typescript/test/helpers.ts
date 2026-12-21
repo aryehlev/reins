@@ -197,6 +197,9 @@ export function tempDir(t: TestContext, prefix: string): string {
 /** The exit status of a worker that serves over HTTP after `kill("SIGTERM")`: Windows has no such signal, and it ends at once. */
 export const TERMINATED: number | null = process.platform === "win32" ? null : 0;
 
+/** What an error says of a runtime ended by `kill("SIGKILL")`: Windows ends it with exit code 1. */
+export const KILLED: RegExp = process.platform === "win32" ? /exited with code 1/ : /killed by SIGKILL/;
+
 /** The name of a program's file: with `.exe` on Windows. */
 export function programFile(name: string): string {
   return process.platform === "win32" ? `${name}.exe` : name;

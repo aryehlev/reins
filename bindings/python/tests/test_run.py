@@ -16,7 +16,7 @@ import reins
 from reins import aio
 from reins.events import ApprovalRequested, CheckpointSaved, Custom, InputRequested, RunCancelled
 
-from conftest import Tracer, run
+from conftest import KILLED, Tracer, run
 
 
 def finisher(call: reins.DecideCall) -> reins.Decision:
@@ -455,7 +455,7 @@ def test_finding_the_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     other.chmod(0o755)
     monkeypatch.setenv(aio.RUNTIME_ENV, "")
     monkeypatch.setenv("PATH", str(tmp_path))
-    assert aio.find_runtime() == str(binary)
+    assert os.path.normcase(aio.find_runtime()) == os.path.normcase(binary)  # which() may answer .EXE
     monkeypatch.setenv(aio.RUNTIME_ENV, str(other))
     assert aio.find_runtime() == str(other)
     assert aio.find_runtime(binary) == str(binary)
@@ -586,6 +586,27 @@ def test_isolation_claims_reach_the_runtime(runtime: str) -> None:
     assert ran == [{}]
 
 
+def test_a_failed_write_says_how_the_runtime_ended(runtime: str, tracer: Tracer) -> None:
+    """When the runtime dies, writing to it can fail before its output ends: the error still says how it ended."""
+
+    async def main() -> None:
+        client = await connect(runtime, tracer)
+
+        async def broken(line: bytes) -> None:
+            raise BrokenPipeError("broken pipe")
+
+        client._conn.transport.write = broken  # type: ignore[method-assign]
+        waiting = asyncio.create_task(client.result("run", wait=30))
+        await asyncio.sleep(0.05)
+        os.kill(client._proc.process.pid, 9)  # type: ignore[union-attr]
+        with pytest.raises(reins.ConnectionClosed, match=KILLED):
+            await asyncio.wait_for(waiting, 10)
+        with pytest.raises(reins.Error, match=KILLED):
+            await client.close()
+
+    run(main())
+
+
 def test_the_runtime_dying_mid_call(runtime: str, tracer: Tracer) -> None:
     """The runtime is killed (by the PID of the process this test started) while a call waits: the call
     fails at once with ConnectionClosed, which says how the runtime ended, once; served handlers in flight
@@ -607,7 +628,7 @@ def test_the_runtime_dying_mid_call(runtime: str, tracer: Tracer) -> None:
             await asyncio.wait_for(waiting, 10)
         assert time.monotonic() - began < 5
         text = str(closed.value)
-        assert text.count("was killed by signal 9") == 1, text
+        assert text.count(KILLED) == 1, text
         for _ in range(200):
             if block.ended:
                 break
@@ -615,8 +636,8 @@ def test_the_runtime_dying_mid_call(runtime: str, tracer: Tracer) -> None:
         assert block.ended == ["cancelled"]
         with pytest.raises(reins.ConnectionClosed) as later:
             await client.events(snapshot.run)
-        assert "was killed by signal 9" not in str(later.value) or str(later.value).count("signal 9") == 1
-        with pytest.raises(reins.Error, match="killed by signal 9"):
+        assert str(later.value).count(KILLED) <= 1
+        with pytest.raises(reins.Error, match=KILLED):
             await client.close()
         tracer.check()
 

@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import type { Writable } from "node:stream";
 import { describe, test } from "node:test";
 
 import {
@@ -22,7 +23,7 @@ import {
   tool,
   value,
 } from "../src/index.ts";
-import { Tracer, connect, deferred, needRuntime, noRuntime, sleep, step, tempDir } from "./helpers.ts";
+import { KILLED, Tracer, connect, deferred, needRuntime, noRuntime, sleep, step, tempDir } from "./helpers.ts";
 
 /** Asks for input on start and finishes with the answer. */
 const asker: ControllerFunction = (call: DecideCall): Decision => {
@@ -34,6 +35,16 @@ const asker: ControllerFunction = (call: DecideCall): Decision => {
 const durable = (dir: string) => ({ store: `sqlite:${join(dir, "runs.db")}`, stateDir: join(dir, "state") });
 
 describe("the runtime process", { skip: noRuntime }, () => {
+  test("a failed write says how the runtime ended", async () => {
+    const client = await Client.connect({ runtime: needRuntime(), log: () => undefined });
+    const waiting = client.result("run", { waitMs: 60_000 });
+    // Writing can fail before the runtime's output ends.
+    (client as unknown as { output: Writable }).output.destroy(new Error("broken pipe"));
+    process.kill(client.pid!, "SIGKILL");
+    await assert.rejects(waiting, KILLED);
+    await assert.rejects(client.close(), KILLED);
+  });
+
   for (const signal of ["SIGKILL", "SIGTERM"] as const) {
     test(`the runtime ended by ${signal} in the middle of calls`, async (t) => {
       const deciding = deferred();
@@ -77,7 +88,7 @@ describe("the runtime process", { skip: noRuntime }, () => {
       for (const [name, call] of Object.entries(calls)) {
         await assert.rejects(call, (error) => {
           assert.ok(error instanceof ClosedError, `${name}: ${String(error)}`);
-          if (signal === "SIGKILL") assert.match((error as Error).message, /killed by SIGKILL/, name);
+          if (signal === "SIGKILL") assert.match((error as Error).message, KILLED, name);
           return true;
         });
       }
@@ -89,7 +100,7 @@ describe("the runtime process", { skip: noRuntime }, () => {
       assert.ok(reason instanceof ClosedError || (reason as DOMException).name === "AbortError", String(reason));
       assert.ok((await client.done) instanceof ClosedError);
       await assert.rejects(client.result(snapshot.run, step()), ClosedError);
-      if (signal === "SIGKILL") await assert.rejects(client.close(), /the runtime was killed by SIGKILL/);
+      if (signal === "SIGKILL") await assert.rejects(client.close(), KILLED);
       else await client.close().catch((error: Error) => assert.match(error.message, /the runtime/));
       tracer.check();
     });

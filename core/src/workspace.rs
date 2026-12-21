@@ -1218,7 +1218,6 @@ impl WorkspaceProvider for MemoryWorkspaces {
 #[cfg(test)]
 mod tests {
     use reins_protocol::common::EffectClass;
-    use sha2::{Digest as _, Sha256};
 
     use super::*;
     use crate::testing::revision_of_files;

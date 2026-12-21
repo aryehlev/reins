@@ -301,7 +301,7 @@ def test_a_trial_discards_its_fork_on_exit(runtime: str, tmp_path: Path, transpo
     workspace.discard; without the tool in the run the fork stays (nothing is called)."""
     source = tmp_path / "source"
     source.mkdir()
-    (source / "a.txt").write_text("a\n")
+    (source / "a.txt").write_text("a\n", newline="\n")
 
     async def trial(ctx: reins.ScriptContext) -> reins.Outcome:
         async with ctx.workspace.trial() as attempt:
@@ -393,7 +393,7 @@ def test_the_worker_sdk_serves_extensions(runtime: str, tmp_path: Path, transpor
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert process.stdout is not None
-        assert process.stdout.readline() == b"ready\n"
+        assert process.stdout.readline().rstrip() == b"ready"
         check(*run(main(server.endpoint, server.tokens["host"]), timeout=120))
         process.terminate()
         assert process.wait(15) == TERMINATED

@@ -202,19 +202,19 @@ def unit_tool(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
 
 def make_repo(root: Path) -> Path:
     root.mkdir()
-    (root / "calc.py").write_text(BROKEN_CALC)
-    (root / "test_calc.py").write_text(TEST_CALC)
+    (root / "calc.py").write_text(BROKEN_CALC, newline="\n")
+    (root / "test_calc.py").write_text(TEST_CALC, newline="\n")
     return root
 
 
 def make_port(root: Path) -> Path:
     (root / "legacy").mkdir(parents=True)
-    (root / "legacy" / "slug.sh").write_text(LEGACY_SLUG)
+    (root / "legacy" / "slug.sh").write_text(LEGACY_SLUG, newline="\n")
     (root / "port").mkdir()
-    (root / "port" / "slug.py").write_text(SLUG_SKELETON)
+    (root / "port" / "slug.py").write_text(SLUG_SKELETON, newline="\n")
     (root / "corpus").mkdir()
     for name, text in CORPUS.items():
-        (root / "corpus" / name).write_text(text)
+        (root / "corpus" / name).write_text(text, newline="\n")
     return root
 
 

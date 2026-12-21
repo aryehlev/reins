@@ -749,7 +749,10 @@ class Connection:
                     self._trace("send", line.rstrip(b"\n"))
                 await self.transport.write(line)
         except (OSError, RuntimeError, ConnectionError) as exc:
-            self.fail(ConnectionClosed(f"writing to {self.peer} failed: {exc}"))
+            cause: Error = ConnectionClosed(f"writing to {self.peer} failed: {exc}")
+            if self.describe is not None:
+                cause = await self.describe(cause)
+            self.fail(cause)
         finally:
             self._sealed = True
             try:

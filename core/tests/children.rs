@@ -630,14 +630,16 @@ impl Store for Probe {
             return Ok(None);
         }
         let child = run.as_str().contains('/');
-        if child
+        // Newer toolchains call it `try_update`, which the minimum version does not have.
+        #[allow(deprecated)]
+        let flaky = child
             && self
                 .flaky
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
-                .is_ok()
-        {
+                .is_ok();
+        if flaky {
             return Err(StoreError::Unavailable("the store did not answer".into()));
         }
         self.inner.head(run).await

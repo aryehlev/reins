@@ -430,6 +430,8 @@ impl Store for Refusing {
         self.inner.artifact(run, reference).await
     }
     async fn put_artifact(&self, run: &RunId, artifact: ArtifactRecord) -> Result<(), StoreError> {
+        // Newer toolchains call it `try_update`, which the minimum version does not have.
+        #[allow(deprecated)]
         let refused = self
             .refusals
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {

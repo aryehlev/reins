@@ -7,7 +7,6 @@ edition.workspace = true
 rust-version = "1.89"
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 # A measuring tool of this repository, not a library: never published. `cargo package --workspace`
 # still packages and verifies it, so the package holds what the build needs and nothing else: not the
 # scripts, the corpus, the outputs of run.sh (a Go binary among them) or caches.

@@ -531,8 +531,8 @@ behaviour.
   digest (sha256 of the RFC 8785 form), the size bound as `serde_json` writes the state (`jsonx.Ryu`,
   `jsonx.SerdeText`), serde's reading of `null` as an absent member (`withoutNulls` in `script.go`), and Rust's
   `Debug` escaping in the determinism and validation messages, Grapheme_Extend characters included
-  (`jsonx.RustDebug`). Messages still differ for a character that only one of Go's and Rust's Unicode versions
-  assigns. Evidence whose `workspace` and `revision` are not both present was read by Rust and dropped by Go,
+  (since step 9 one ASCII-only quoting rule in every language, `jsonx.Quote` in Go, because `Debug` changed between
+  two Rust toolchains). Evidence whose `workspace` and `revision` are not both present was read by Rust and dropped by Go,
   until `reins_protocol::common::BoundEvidence` refused it as the schema does (step 5).
 * **Proposed fix:** either specify the journal in the protocol (state layout, entry shapes, the argument digest,
   the size measure) with fixtures, and make the error messages non-normative (compare the code and a structured

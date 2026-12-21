@@ -70,6 +70,10 @@ BUILD_LOG_BYTES = 4000
 # for the editor, and the report travels in the controller's journal on every later decision.
 EXCERPT_BYTES = 16 << 10
 TOOLCHAIN_VARIABLES = ("GOCACHE", "GOPATH", "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME")
+# On Windows: the system's own, and where the toolchains find their caches and the linker.
+if os.name == "nt":
+    TOOLCHAIN_VARIABLES += ("SystemRoot", "SystemDrive", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
+                            "APPDATA", "ProgramData", "ProgramFiles")
 # A baseline read by reference is at most this large: capture_go puts it in one put, and the
 # runtime's artifacts.put_bytes is at most 8 MiB (protocol section 7.10). One read returns at most
 # READ_BYTES, the most an artifact read may return.
@@ -361,10 +365,16 @@ def parent_death_signal():
 
 DIE_WITH_WORKER = parent_death_signal()
 
+#: What the name of a built program ends with.
+EXE = ".exe" if os.name == "nt" else ""
+
 
 def kill_group(process):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        if os.name == "posix":
+            os.killpg(process.pid, signal.SIGKILL)
+        elif process.poll() is None:
+            process.kill()  # what it started ends with the worker, which the runtime holds in a job object
     except (ProcessLookupError, PermissionError):
         pass
 
@@ -586,7 +596,7 @@ def capture_go(call, request, workspace):
     try:
         module = os.path.join(scratch, "module")
         copy_tree(manifest["go_module"], module)
-        binary = os.path.join(scratch, "go-command")
+        binary = os.path.join(scratch, "go-command" + EXE)
         env = environment({"GOTOOLCHAIN": "local", "GOPROXY": "off", "GOFLAGS": "-mod=mod", "CGO_ENABLED": "0"})
         code, _, stderr, reason = run(call, [go, "build", "-o", binary, manifest["go_command"]], module, env, 600)
         if code != 0:
@@ -773,7 +783,7 @@ def parity(call, request, workspace):
             }
             evidence = {"name": "parity", "passed": False, "summary": summary, "data": {"compared": 0, "build": mismatch}}
             return value, [evidence]
-        binary = os.path.join(scratch, "target", "debug", manifest["rust_bin"])
+        binary = os.path.join(scratch, "target", "debug", manifest["rust_bin"] + EXE)
         actual = run_corpus(call, binary, [(name, expected[name][2][0]) for name in sorted(expected)])
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
