@@ -293,14 +293,14 @@ var (
 
 func checkName(text string) *Error {
 	if !namePattern.MatchString(text) {
-		return badArguments("%s is not a valid name", jsonx.RustDebug(text))
+		return badArguments("%s is not a valid name", jsonx.Quote(text))
 	}
 	return nil
 }
 
 func checkWorkspace(workspace string) *Error {
 	if !idPattern.MatchString(workspace) {
-		return badArguments("%s is not a workspace ID", jsonx.RustDebug(workspace))
+		return badArguments("%s is not a workspace ID", jsonx.Quote(workspace))
 	}
 	return nil
 }
@@ -751,7 +751,7 @@ func readState(stateData json.RawMessage) (journal []any, pending any, hasPendin
 	}
 	if len(stray) > 0 {
 		sort.Strings(stray)
-		return nil, nil, false, badJournal("the script state has the member %s; it holds journal and pending only", jsonx.RustDebug(stray[0]))
+		return nil, nil, false, badJournal("the script state has the member %s; it holds journal and pending only", jsonx.Quote(stray[0]))
 	}
 	journal = []any{}
 	if recorded, present := state["journal"]; present {

@@ -13,7 +13,9 @@ import { after, before, describe, test } from "node:test";
 import { packageDir } from "./paths.ts";
 
 const tsc = join(packageDir, "node_modules", "typescript", "bin", "tsc");
-const npm = process.platform === "win32" ? "npm.cmd" : "npm";
+// npm is a batch file on Windows, which only a shell runs.
+const windows = process.platform === "win32";
+const npm = windows ? "npm.cmd" : "npm";
 const consumer = mkdtempSync(join(tmpdir(), "reins-ts-consumer-"));
 
 describe("the built package", () => {
@@ -22,10 +24,10 @@ describe("the built package", () => {
     // prepack runs) must not let it ship.
     mkdirSync(join(packageDir, "dist"), { recursive: true });
     writeFileSync(join(packageDir, "dist", "removed-since-the-last-build.js"), "export {};\n");
-    execFileSync(npm, ["run", "--silent", "build"], { cwd: packageDir, stdio: ["ignore", "pipe", "pipe"] });
+    execFileSync(npm, ["run", "--silent", "build"], { cwd: packageDir, stdio: ["ignore", "pipe", "pipe"], shell: windows });
     mkdirSync(join(consumer, "node_modules", "@types"), { recursive: true });
-    symlinkSync(packageDir, join(consumer, "node_modules", "reins"), "dir");
-    symlinkSync(join(packageDir, "node_modules", "@types", "node"), join(consumer, "node_modules", "@types", "node"), "dir");
+    symlinkSync(packageDir, join(consumer, "node_modules", "reins"), "junction");
+    symlinkSync(join(packageDir, "node_modules", "@types", "node"), join(consumer, "node_modules", "@types", "node"), "junction");
     writeFileSync(join(consumer, "package.json"), JSON.stringify({ name: "consumer", private: true, type: "module" }));
   });
   after(() => rmSync(consumer, { recursive: true, force: true }));
@@ -71,7 +73,7 @@ describe("the built package", () => {
   });
 
   test("npm pack holds dist, the README, the licence and package.json, and nothing else", () => {
-    const output = execFileSync(npm, ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: packageDir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const output = execFileSync(npm, ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: packageDir, shell: windows, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const files = (JSON.parse(output) as { files: { path: string }[] }[])[0]!.files.map((file) => file.path);
     for (const needed of ["README.md", "LICENSE", "package.json", "dist/index.js", "dist/index.d.ts", "dist/worker.js", "dist/worker.d.ts", "dist/tools.js", "dist/coding.js"]) {
       assert.ok(files.includes(needed), `${needed} is not packed: ${files.join(" ")}`);

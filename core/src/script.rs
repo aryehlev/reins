@@ -425,14 +425,36 @@ fn object(args: Value, what: &str) -> Result<Map<String, Value>, ErrorObject> {
     }
 }
 
+/// `text` in double quotes, for a message: printable ASCII as it is, `\0`, `\t`, `\r`, `\n`, `\\`
+/// and `\"` escaped, every other character as `\u{hex}`. The bindings quote the same way, so the
+/// languages write the same message; `{:?}` depends on the Unicode tables of the toolchain.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\0' => out.push_str("\\0"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            ' '..='~' => out.push(character),
+            other => out.push_str(&format!("\\u{{{:x}}}", u32::from(other))),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn parse_name(text: &str) -> Result<Name, ErrorObject> {
     text.parse()
-        .map_err(|_| bad_arguments(format!("{text:?} is not a valid name")))
+        .map_err(|_| bad_arguments(format!("{} is not a valid name", quoted(text))))
 }
 
 fn parse_workspace(text: &str) -> Result<WorkspaceId, ErrorObject> {
     text.parse()
-        .map_err(|_| bad_arguments(format!("{text:?} is not a workspace ID")))
+        .map_err(|_| bad_arguments(format!("{} is not a workspace ID", quoted(text))))
 }
 
 /// What a journal entry records, or why it cannot be read.
@@ -1003,7 +1025,8 @@ fn read_state(state: &Map<String, Value>) -> Result<(Vec<Value>, Option<&Value>)
         .find(|member| !matches!(member.as_str(), "journal" | "pending"))
     {
         return Err(bad_journal(format!(
-            "the script state has the member {member:?}; it holds journal and pending only"
+            "the script state has the member {}; it holds journal and pending only",
+            quoted(member)
         )));
     }
     let journal = match state.get("journal") {
@@ -1637,6 +1660,20 @@ mod tests {
             .unwrap_err();
         assert_eq!(reason(&error), ScriptErrorReason::AwaitedOutside);
         assert!(error.message.contains("only await ctx calls"));
+    }
+
+    /// The bindings test the same strings: a message is the same in every language, whatever the
+    /// Unicode tables of its toolchain.
+    #[test]
+    fn quoted_text_is_ascii() {
+        assert_eq!(
+            quoted("a\"b\\\n\t\r\0'~\u{7f}\u{1f}"),
+            r#""a\"b\\\n\t\r\0'~\u{7f}\u{1f}""#
+        );
+        assert_eq!(
+            quoted("\u{e9}\u{ff9e}\u{1f3fb}"),
+            r#""\u{e9}\u{ff9e}\u{1f3fb}""#
+        );
     }
 
     #[test]

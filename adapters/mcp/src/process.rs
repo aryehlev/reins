@@ -154,21 +154,36 @@ fn own_job(child: &Child) -> Option<reins_sys::job::KillOnCloseJob> {
     Some(job)
 }
 
+/// The files a server's program at `path` may be, in order, as `reins_tools::exec` tries them for a
+/// worker's: on Windows a name without an extension with `.exe` first, and any other name with
+/// `.exe` after it; elsewhere the name as it is.
+fn candidates(path: PathBuf) -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return vec![path];
+    }
+    let mut with_exe = path.clone().into_os_string();
+    with_exe.push(".exe");
+    if path.extension().is_none() {
+        vec![with_exe.into(), path]
+    } else {
+        vec![path, with_exe.into()]
+    }
+}
+
 /// Look `program` up on `path` unless it holds a path separator.
 pub(crate) fn find_program(program: &str, path: Option<OsString>) -> Option<PathBuf> {
     let separator = program.contains('/') || (cfg!(windows) && program.contains('\\'));
     if separator {
-        return Some(PathBuf::from(program));
+        let path = PathBuf::from(program);
+        // One that is not there is reported when it is started.
+        let found = candidates(path.clone())
+            .into_iter()
+            .find(|candidate| is_executable(candidate));
+        return Some(found.unwrap_or(path));
     }
     std::env::split_paths(&path?)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .flat_map(|dir| {
-            let mut candidates = vec![dir.join(program)];
-            if cfg!(windows) {
-                candidates.push(dir.join(format!("{program}.exe")));
-            }
-            candidates
-        })
+        .flat_map(|dir| candidates(dir.join(program)))
         .find(|candidate| is_executable(candidate))
 }
 

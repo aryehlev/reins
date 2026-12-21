@@ -270,6 +270,46 @@ async fn pipelined_requests_are_answered_in_order_and_http_1_0_is_served() {
     server.stop().await;
 }
 
+/// A client that is still sending a body the server refused gets the answer: the server goes on
+/// reading what it drops, because closing with unread bytes resets the connection, and Windows
+/// then drops the answer too. Revert check: without the lingering close, the bytes sent after
+/// the answer are reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_body_is_read_until_the_client_closes() {
+    let server = Server::start().await;
+    let auth = server.host_auth();
+    let head = format!(
+        "POST /v1/runs HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        reins_protocol::http::MAX_BODY_BYTES + 1
+    );
+    let mut connection = TcpStream::connect(server.address).await.unwrap();
+    connection.write_all(head.as_bytes()).await.unwrap();
+    // The whole answer, and the end of what the server sends.
+    let mut answer = String::new();
+    tokio::time::timeout(EXCHANGE, connection.read_to_string(&mut answer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(statuses(&answer), vec![400], "{answer}");
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..16 {
+        connection.write_all(&chunk).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(connection);
+    // Not for ever: a client that never closes is let go.
+    let (text, _) = exchange(server.address, head.as_bytes(), EXCHANGE).await;
+    assert_eq!(statuses(&text), vec![400], "{text}");
+    let mut connection = TcpStream::connect(server.address).await.unwrap();
+    connection.write_all(head.as_bytes()).await.unwrap();
+    let began = Instant::now();
+    while connection.write_all(b"x").await.is_ok() {
+        assert!(began.elapsed() < Duration::from_secs(10), "never closed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.stop().await;
+}
+
 /// Every host operation and remote-worker step, with a path and a body that would be refused
 /// at step 6 or 7 if it got there.
 fn every_route() -> Vec<(&'static str, String, bool)> {

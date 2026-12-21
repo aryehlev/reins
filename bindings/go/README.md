@@ -641,7 +641,7 @@ they drift, and `go generate ./internal/schema` copies them again.
 | `script_helpers_test.go` | `RunInfo` read from the request and never journaled; `Structured` against the journal fixture `echo-structured` and its digest, without a value (`no_structured_output`) and with bad arguments; `Ask` and `Trial` replaying `protocol/fixtures/journal/echo-trial-ask.jsonl` with digest cases 20 to 24 of `args-digests.json` (an explicit discard, and the discard at the deferred `Close` with run information that lists `workspace.discard`), `Ask` with no fields (case 21), a model that does not call the method, string arguments; `Trial` forks and applies, keeps the fork without run information, discards when offered, not when selected, not again after the script discarded the fork with the tool (the journal Python and TypeScript write for the same script), follows the journal on replay and does nothing while the script is suspended. |
 | `retry_after_test.go` | `RetryAfter` and `IsRunOwned` on the fixture `conflict-run-owned`, wrapped errors, absent, negative, fractional and huge values, and other errors. |
 | `internal/httpruntime/stop_test.go` | How the tests' HTTP runtime is stopped on each platform: SIGTERM on Unix; on Windows the end of its input (`--stdio` on a pipe never written), both plans run here against the real runtime. |
-| `internal/jsonx` | RFC 8785, `serde_json` number text and Rust `Debug` escaping; `args_hash` of every hashed fixture of `protocol/fixtures`. |
+| `internal/jsonx` | RFC 8785, `serde_json` number text and the quoting of the messages; `args_hash` of every hashed fixture of `protocol/fixtures`. |
 
 ## Gaps
 

@@ -234,13 +234,13 @@ def _unexpected_event(message: str) -> Error:
 
 def _check_name(text: Any) -> str:
     if not isinstance(text, str) or not _NAME.match(text):
-        raise _bad_arguments(f"{_json.rust_debug(str(text))} is not a valid name")
+        raise _bad_arguments(f"{_json.quote(str(text))} is not a valid name")
     return text
 
 
 def _check_workspace(workspace: Any) -> str:
     if not isinstance(workspace, str) or not _WORKSPACE.match(workspace):
-        raise _bad_arguments(f"{_json.rust_debug(str(workspace))} is not a workspace ID")
+        raise _bad_arguments(f"{_json.quote(str(workspace))} is not a workspace ID")
     return workspace
 
 
@@ -323,7 +323,7 @@ def _read_state(state: Any) -> tuple[list[Any], dict[str, Any] | None]:
     # With several stray members, the first in code point order is named, as Rust's sorted map lists them.
     for key in sorted(state):
         if key not in ("journal", "pending"):
-            raise _bad_journal(f"the script state has the member {_json.rust_debug(key)}; it holds journal and pending only")
+            raise _bad_journal(f"the script state has the member {_json.quote(key)}; it holds journal and pending only")
     if "journal" not in state:
         journal: list[Any] = []
     elif isinstance(state["journal"], list):
@@ -971,9 +971,9 @@ class ScriptContext:
                 tree = _tree(schema, "the schema of an input")
                 if not isinstance(tree, (dict, bool)):
                     text = _json.serde_text(tree)
-                    shown = text[:80] + ("\u2026" if len(text) > 80 else "")
+                    shown = _json.quote(text[:80]) + ("\u2026" if len(text) > 80 else "")
                     raise _bad_arguments(
-                        f"the schema of an input: invalid JSON Schema {_json.rust_debug(shown)}: "
+                        f"the schema of an input: invalid JSON Schema {shown}: "
                         "expected a JSON object or a boolean"
                     )
                 keyed["schema"] = tree
@@ -1048,7 +1048,7 @@ class ScriptContext:
             seen: set[str] = set()
             for run in runs:
                 if not isinstance(run, str) or _WORKSPACE.match(run) is None:
-                    raise _bad_arguments(f"{_json.rust_debug(str(run))} is not a run ID")
+                    raise _bad_arguments(f"{_json.quote(str(run))} is not a run ID")
                 if run in seen:
                     raise _bad_arguments(f"the join names the run {run} twice")
                 seen.add(run)

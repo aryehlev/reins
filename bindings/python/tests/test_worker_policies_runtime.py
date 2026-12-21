@@ -21,7 +21,7 @@ import reins
 from reins import aio, worker
 from reins.events import PolicyDecided
 
-from conftest import TESTS, run
+from conftest import TERMINATED, TESTS, run
 from http_runtime import HttpRuntime, Principal
 
 WORKER = TESTS / "workers" / "policy_worker.py"
@@ -272,7 +272,7 @@ def test_a_remote_worker_serves_the_policy_of_a_run(server: HttpRuntime, tmp_pat
 
         run(main(), timeout=180)
         process.terminate()
-        assert process.wait(15) == 0
+        assert process.wait(15) == TERMINATED
     finally:
         if process.poll() is None:
             process.kill()

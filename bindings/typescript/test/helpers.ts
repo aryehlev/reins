@@ -34,7 +34,7 @@ function locate(): Located {
   if (!existsSync(join(repoRoot, "runtime", "Cargo.toml"))) {
     return { path: undefined, missing: `the Rust workspace is not at ../.. and ${RUNTIME_ENV} is not set`, broken: false };
   }
-  const binary = join(repoRoot, "target", "debug", "reins-runtime");
+  const binary = join(repoRoot, "target", "debug", programFile("reins-runtime"));
   let cargo = true;
   try {
     execFileSync("cargo", ["--version"], { stdio: "ignore" });
@@ -172,11 +172,34 @@ export async function connect(t: TestContext, options: ClientOptions = {}): Prom
   return { client, tracer };
 }
 
-/** A new directory under the system's temporary directory, removed when the test ends. */
+const tempDirs: string[] = [];
+
+/**
+ * A new directory under the system's temporary directory, removed when the test ends; on Windows,
+ * where a file in use cannot be removed, when the test file ends (the hooks of a test run in the
+ * order they were added, so this one before the one that ends a runtime working in the directory).
+ */
 export function tempDir(t: TestContext, prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  if (process.platform !== "win32") {
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  }
+  if (tempDirs.length === 0) {
+    process.once("exit", () => {
+      for (const path of tempDirs) rmSync(path, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    });
+  }
+  tempDirs.push(dir);
   return dir;
+}
+
+/** The exit status of a worker that serves over HTTP after `kill("SIGTERM")`: Windows has no such signal, and it ends at once. */
+export const TERMINATED: number | null = process.platform === "win32" ? null : 0;
+
+/** The name of a program's file: with `.exe` on Windows. */
+export function programFile(name: string): string {
+  return process.platform === "win32" ? `${name}.exe` : name;
 }
 
 /** A signal for one step of a test. */

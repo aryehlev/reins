@@ -301,6 +301,8 @@ async fn a_worker_gets_the_baseline_environment_and_its_env_only() {
         "WORKER_LOG",
         "COPIED",
         "LC_CTYPE",
+        // macOS sets it in every process.
+        "__CF_USER_TEXT_ENCODING",
     ]
     .into_iter()
     .collect();

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -104,7 +105,7 @@ func locateRuntime(t testing.TB) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	binary := filepath.Join(root, "target", "debug", "reins-runtime")
+	binary := filepath.Join(root, "target", "debug", runtimeName())
 	cargo, err := exec.LookPath("cargo")
 	if err != nil {
 		if _, statErr := os.Stat(binary); statErr == nil {
@@ -409,6 +410,8 @@ type runner struct {
 	runtime string
 	tmp     string
 	args    []string
+	// leaseMS is the setting http.lease_ms, over HTTP.
+	leaseMS int64
 	host    *host
 	saved   vars
 
@@ -451,13 +454,19 @@ func runScenario(doc map[string]any, runtimePath string, overHTTP bool) (err err
 			return err
 		}
 	}
-	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}, http: overHTTP,
+	r := &runner{runtime: runtimePath, tmp: tmp, saved: vars{}, http: overHTTP, leaseMS: 1000,
 		principals: map[string]*reins.Client{}, background: map[string]*collector{}}
 	r.remote, _ = doc["remote_workers"].(map[string]any)
 	if runtimeSpec, ok := doc["runtime"].(map[string]any); ok {
 		args, _ := runtimeSpec["args"].([]any)
 		for _, arg := range args {
 			r.args = append(r.args, arg.(string))
+		}
+		if value, ok := runtimeSpec["http_lease_ms"]; ok {
+			var err error
+			if r.leaseMS, err = strconv.ParseInt(fmt.Sprint(value), 10, 64); err != nil {
+				return err
+			}
 		}
 	}
 	hostSpec, _ := doc["host"].(map[string]any)
@@ -1308,6 +1317,11 @@ func (c *rawConn) close() error {
 // inputGone reports whether a write to the runtime failed because the runtime no longer reads
 // its input: a broken pipe or a reset, or a pipe already closed on this side.
 func inputGone(err error) bool {
+	// Windows: ERROR_BROKEN_PIPE and ERROR_NO_DATA ("the pipe is being closed").
+	var code syscall.Errno
+	if runtime.GOOS == "windows" && errors.As(err, &code) && (code == 109 || code == 232) {
+		return true
+	}
 	return errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
 }
@@ -1412,4 +1426,12 @@ func (r *runner) rawStep(op string, step map[string]any) (outcome, error) {
 		return outcome{none: true}, nil
 	}
 	return outcome{}, fmt.Errorf("unknown raw step %q", op)
+}
+
+// runtimeName is the file name of the runtime's binary on this system.
+func runtimeName() string {
+	if runtime.GOOS == "windows" {
+		return "reins-runtime.exe"
+	}
+	return "reins-runtime"
 }

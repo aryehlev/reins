@@ -22,6 +22,9 @@ fn has_git() -> bool {
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .args([
+            // Newer versions of git start maintenance in the background after a commit.
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Test",
             "-c",

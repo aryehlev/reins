@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -54,7 +55,7 @@ func locateRuntime() (string, string) {
 	if _, err := os.Stat(filepath.Join(root, "runtime", "Cargo.toml")); err != nil {
 		return "", "the Rust workspace is not at ../.. and " + reins.RuntimeEnv + " is not set"
 	}
-	binary := filepath.Join(root, "target", "debug", "reins-runtime")
+	binary := filepath.Join(root, "target", "debug", runtimeName())
 	cargo, err := exec.LookPath("cargo")
 	if err != nil {
 		if _, statErr := os.Stat(binary); statErr == nil {
@@ -250,4 +251,12 @@ func timeout(t testing.TB) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	t.Cleanup(cancel)
 	return ctx
+}
+
+// runtimeName is the file name of the runtime's binary on this system.
+func runtimeName() string {
+	if runtime.GOOS == "windows" {
+		return "reins-runtime.exe"
+	}
+	return "reins-runtime"
 }

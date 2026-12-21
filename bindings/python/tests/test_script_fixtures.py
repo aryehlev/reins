@@ -392,5 +392,5 @@ def test_a_state_with_stray_members_names_the_first_in_code_point_order(state: d
     )
     with pytest.raises(reins.Error) as raised:
         reins.Script(journal_echo).decide_now(call)
-    assert raised.value.message == f"the script state has the member {_json.rust_debug(named)}; it holds journal and pending only"
+    assert raised.value.message == f"the script state has the member {_json.quote(named)}; it holds journal and pending only"
     assert raised.value.data == {"reason": "bad_journal"}

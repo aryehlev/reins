@@ -262,7 +262,10 @@ func TestVerifiedDiffRefusesGitAliases(t *testing.T) {
 	for _, path := range []string{".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"} {
 		t.Run("applies "+path, func(t *testing.T) {
 			root := t.TempDir()
-			if err := mustParse(t, buildDiff(t, []diffLine{{path: path, result: text("x\n")}}, createText(path, "x"))).ApplyTo(root); err != nil {
+			err := mustParse(t, buildDiff(t, []diffLine{{path: path, result: text("x\n")}}, createText(path, "x"))).ApplyTo(root)
+			if runtime.GOOS == "windows" && strings.Contains(path, ":") {
+				checkVdiffError(t, err, "validation_failed", map[string]any{"stage": "input", "reason": "windows_name", "file": path})
+			} else if err != nil {
 				t.Fatal(err)
 			}
 		})

@@ -350,18 +350,18 @@ impl Launch {
 
 fn find_program(program: &str, path: Option<OsString>) -> Option<PathBuf> {
     let separator = program.contains('/') || (cfg!(windows) && program.contains('\\'));
+    let candidates = |path| reins_tools::exec::program_candidates(path, cfg!(windows));
     if separator {
-        return Some(PathBuf::from(program));
+        let path = PathBuf::from(program);
+        // One that is not there is reported when it is started.
+        let found = candidates(path.clone())
+            .into_iter()
+            .find(|candidate| is_executable(candidate));
+        return Some(found.unwrap_or(path));
     }
     std::env::split_paths(&path?)
         .filter(|dir| !dir.as_os_str().is_empty())
-        .flat_map(|dir| {
-            let mut candidates = vec![dir.join(program)];
-            if cfg!(windows) {
-                candidates.push(dir.join(format!("{program}.exe")));
-            }
-            candidates
-        })
+        .flat_map(|dir| candidates(dir.join(program)))
         .find(|candidate| is_executable(candidate))
 }
 

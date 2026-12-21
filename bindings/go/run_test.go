@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -609,7 +610,7 @@ func TestSignalsReachTheController(t *testing.T) {
 
 func TestFindingTheRuntime(t *testing.T) {
 	dir := t.TempDir()
-	binary := filepath.Join(dir, "reins-runtime")
+	binary := filepath.Join(dir, runtimeName())
 	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -618,8 +619,11 @@ func TestFindingTheRuntime(t *testing.T) {
 	if found, err := reins.FindRuntime(""); err != nil || found != binary {
 		t.Fatalf("from PATH: %q %v", found, err)
 	}
-	other := filepath.Join(dir, "other")
-	if err := os.WriteFile(other, []byte("#!/bin/sh\nexit 3\n"), 0o755); err != nil {
+	other, script := filepath.Join(dir, "other"), "#!/bin/sh\nexit 3\n"
+	if runtime.GOOS == "windows" {
+		other, script = other+".cmd", "@exit 3\n"
+	}
+	if err := os.WriteFile(other, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(reins.RuntimeEnv, other)

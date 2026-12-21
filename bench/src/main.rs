@@ -107,7 +107,7 @@ fn options() -> BenchResult<Options> {
     let mut runtime = here
         .parent()
         .ok_or("the bench binary has no directory")?
-        .join("reins-runtime");
+        .join(format!("reins-runtime{}", std::env::consts::EXE_SUFFIX));
     let mut corpus = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("corpus");
     let mut out = None;
     let mut only = Vec::new();

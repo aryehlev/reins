@@ -16,7 +16,7 @@ import pytest
 import reins
 from reins import _http, aio
 
-from conftest import run
+from conftest import run, time_limit
 from http_runtime import new_token
 
 ZERO_USAGE = {"steps": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "elapsed_ms": 0}
@@ -386,7 +386,7 @@ def test_oversized_event_streams_are_refused() -> None:
                     part[0] = text
                     subscription = await client.subscribe("r")
                     with pytest.raises(reins.Error) as failure:
-                        async with asyncio.timeout(60):
+                        async with time_limit(60):
                             async for _ in subscription:
                                 pass
                     assert failure.value.code == reins.Code.INVALID_MESSAGE, name
@@ -455,7 +455,7 @@ class LeaseServer(RawServer):
             self.posted.set()
 
     async def wait_post(self, key: str) -> list[bytes]:
-        async with asyncio.timeout(30):
+        async with time_limit(30):
             while key not in self.posts:
                 self.posted.clear()
                 await self.posted.wait()
@@ -520,7 +520,7 @@ def test_leases_under_slow_late_stuck_unicode_and_huge_handlers() -> None:
 
                 server.renew = renew
                 server.offer("l-late", 200, invoke("c2", "late", {}))
-                async with asyncio.timeout(30):
+                async with time_limit(30):
                     while not late:
                         await asyncio.sleep(0.02)
                 server.offer("l-stuck", 200, invoke("c3", "stuck", {}))
@@ -574,7 +574,7 @@ def test_renewals_are_bounded() -> None:
                 assert 2 <= server.renewals["l-tiny"] <= 20, server.renewals
                 # Hung: the renewal of a 400 ms lease is never answered (the request timeout is 120 s).
                 server.offer("l-hung", 400, invoke("c2", "hung", {}))
-                async with asyncio.timeout(15):
+                async with time_limit(15):
                     await stopped.wait()
                 assert "l-hung/reply" not in server.posts
             finally:
@@ -664,7 +664,7 @@ def test_a_lease_keeps_a_bounded_backlog_of_deltas_while_the_runtime_does_not_ta
                     release.clear()
                     server.fail[lease + "/delta"] = 1 << 30
                     server.offer(lease, 30000, invoke("c-" + lease, "chatty", {"count": count, "pad": pad}))
-                    async with asyncio.timeout(30):
+                    async with time_limit(30):
                         while len(server.attempts.get(lease + "/delta", [])) < 3:
                             await asyncio.sleep(0.01)
                     server.fail[lease + "/delta"] = 0
@@ -738,7 +738,7 @@ def test_a_lease_counts_its_time_from_its_answer() -> None:
             client = await aio.connect_http(server.url, new_token(), worker="w", tools=[steady], leases=1,
                                            shutdown_timeout=0.5, logger=lambda text: None)
             try:
-                async with asyncio.timeout(20):
+                async with time_limit(20):
                     while "reply" not in state and not state["late"]:
                         await asyncio.sleep(0.01)
                 assert not state["late"], (f"the {state['late'][0]} came after the lease expired; the renewals came "

@@ -9,13 +9,14 @@ are skipped only when none of these is available.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, AsyncIterator, Awaitable, Callable
 
 import pytest
 
@@ -40,7 +41,7 @@ def _locate_runtime() -> None:
             raise RuntimeError(f"REINS_RUNTIME={explicit} does not exist")
         _runtime = explicit
         return
-    binary = ROOT / "target" / "debug" / "reins-runtime"
+    binary = ROOT / "target" / "debug" / ("reins-runtime.exe" if os.name == "nt" else "reins-runtime")
     cargo = shutil.which("cargo")
     if cargo is not None:
         build = subprocess.run(
@@ -147,11 +148,45 @@ def tracer() -> Tracer:
     return Tracer()
 
 
+#: The exit status of a worker that serves over HTTP after ``Popen.terminate``: Windows has no SIGTERM, and the
+#: process ends at once with status 1.
+TERMINATED = 1 if os.name == "nt" else 0
+
+
+if sys.version_info >= (3, 11):
+    time_limit = asyncio.timeout
+else:
+
+    @contextlib.asynccontextmanager
+    async def time_limit(seconds: float) -> AsyncIterator[None]:
+        """``asyncio.timeout`` for Python 3.10: the body is cancelled after that long and TimeoutError raised."""
+        task = asyncio.current_task()
+        assert task is not None
+        expired = False
+
+        def expire() -> None:
+            nonlocal expired
+            expired = True
+            task.cancel()
+
+        timer = asyncio.get_running_loop().call_later(seconds, expire)
+        try:
+            yield
+        except asyncio.CancelledError:
+            if expired:
+                raise TimeoutError from None
+            raise
+        finally:
+            timer.cancel()
+
+
 def run(coroutine: Awaitable[Any], timeout: float = 60) -> Any:
     """Run a coroutine to completion with a timeout."""
 
     async def main() -> Any:
-        return await asyncio.wait_for(coroutine, timeout)
+        # In this task (asyncio.wait_for uses another one before Python 3.12): tests look at the tasks left.
+        async with time_limit(timeout):
+            return await coroutine
 
     return asyncio.run(main())
 

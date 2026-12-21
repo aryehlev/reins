@@ -87,6 +87,9 @@ jobs:
           node-version: "22"
       - name: Build the runtime
         run: cargo build --locked -p reins-runtime --bin reins-runtime
+      # Every binding compares its script journals with the Python helper, which imports pytest.
+      - name: Python packages
+        run: python -m pip install --quiet pytest jsonschema setuptools build
       - name: Go
         if: matrix.binding == 'go'
         run: |
@@ -94,9 +97,8 @@ jobs:
           (cd examples/port && go vet ./... && go test -count=1 ./...)
       - name: Python
         if: matrix.binding == 'python'
-        run: |
-          python -m pip install --quiet pytest jsonschema setuptools build
-          (cd bindings/python && python -m pytest -q -rs)
+        working-directory: bindings/python
+        run: python -m pytest -q -rs
       - name: TypeScript
         if: matrix.binding == 'typescript'
         working-directory: bindings/typescript
@@ -104,3 +106,105 @@ jobs:
           npm ci --no-audit --no-fund
           npx tsc --noEmit
           npm test
+
+  checks:
+    name: checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+      - name: Protocol
+        run: |
+          python -m pip install --quiet pytest jsonschema pyyaml
+          python protocol/tools/validate.py --quiet
+          python protocol/tools/journal_fixtures.py --check
+      - name: Format, clippy and documentation
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+          test -z "$(cd bindings/go && gofmt -l .)" && test -z "$(cd examples/port && gofmt -l .)"
+      - name: Facade features
+        run: |
+          cargo build --locked -p reins --no-default-features
+          cargo test --locked -p reins --all-features
+      - name: Sandbox (must run, not skip)
+        run: |
+          # Ubuntu's AppArmor policy denies unprivileged user namespaces, which the sandbox needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          REINS_REQUIRE_SANDBOX=1 cargo test --locked -p reins-tools --test sandbox
+      # The conformance suite itself runs with the runtime's and the bindings' tests, in the jobs above.
+      - name: Conformance results are up to date
+        run: python conformance/tools/matrix.py --check
+      - name: Examples and benchmark scripts
+        run: |
+          cargo build --locked -p reins-runtime --bin reins-runtime
+          (cd examples && python -m pytest -q -rs harness_demo raw)
+          python -m pytest -q -rs bench
+
+  race:
+    name: go race (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.24"
+          cache: false
+      - run: cd bindings/go && go test -count=1 -race ./...
+
+  msrv:
+    name: rust ${{ matrix.rust }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust: "1.85.0"
+            packages: -p reins-protocol -p reins-core -p reins-sys
+          - rust: "1.88.0"
+            packages: -p reins-models -p reins-mcp
+          - rust: "1.89.0"
+            packages: --workspace --all-features
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup toolchain install ${{ matrix.rust }} --profile minimal
+          cargo +${{ matrix.rust }} check --locked ${{ matrix.packages }}
+
+  oldest-python:
+    name: python 3.10 (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.10"
+      - run: |
+          cargo build --locked -p reins-runtime --bin reins-runtime
+          python -m pip install --quiet pytest jsonschema setuptools build
+          cd bindings/python && python -m pytest -q -rs

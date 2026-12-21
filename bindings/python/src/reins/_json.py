@@ -7,8 +7,8 @@
 * JSON value equality, where ``1`` equals ``1.0`` and ``true`` is not ``1``;
 * the RFC 8785 canonical form that ``args_hash`` is computed over (section 10.4), and its digest;
 * the text the Rust reference implementation's serde_json writes (:func:`serde_text`), which script
-  controllers use to measure their journal exactly as the Rust controller does, and Rust's ``{:?}`` quoting
-  of a string (:func:`rust_debug`), which appears in the script controller's messages.
+  controllers use to measure their journal exactly as the Rust controller does, and the quoting of a string
+  (:func:`quote`) in the script controller's messages.
 
 Decoded values are the trees :func:`json.loads` produces: ``dict``, ``list``, ``str``, ``int``, ``float``,
 ``bool`` and ``None``. ``-0`` is decoded as the float ``-0.0`` so that its sign survives, as it does in the
@@ -20,7 +20,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import unicodedata
 from decimal import Decimal
 from typing import Any, Iterator
 
@@ -43,7 +42,7 @@ __all__ = [
     "serde_text",
     "serde_number",
     "ryu",
-    "rust_debug",
+    "quote",
 ]
 
 #: The longest line the protocol allows, line feed included (section 2.1).
@@ -474,46 +473,24 @@ def utf8_length(text: str) -> int:
     return len(text.encode("utf-8", "surrogatepass"))
 
 
-# --- Rust's {:?} --------------------------------------------------------------------------------------------
+# --- quoting ------------------------------------------------------------------------------------------------
 
-# Other_Grapheme_Extend, as the Go binding's tables (Unicode 15) list it.
-_OTHER_GRAPHEME_EXTEND = (
-    (0x09BE, 0x09BE), (0x09D7, 0x09D7), (0x0B3E, 0x0B3E), (0x0B57, 0x0B57), (0x0BBE, 0x0BBE),
-    (0x0BD7, 0x0BD7), (0x0CC2, 0x0CC2), (0x0CD5, 0x0CD6), (0x0D3E, 0x0D3E), (0x0D57, 0x0D57),
-    (0x0DCF, 0x0DCF), (0x0DDF, 0x0DDF), (0x1B35, 0x1B35), (0x200C, 0x200C), (0x302E, 0x302F),
-    (0xFF9E, 0xFF9F), (0x1133E, 0x1133E), (0x11357, 0x11357), (0x114B0, 0x114B0), (0x114BD, 0x114BD),
-    (0x115AF, 0x115AF), (0x11930, 0x11930), (0x1D165, 0x1D165), (0x1D16E, 0x1D172), (0xE0020, 0xE007F),
-)
+_QUOTE_ESCAPES = {"\0": "\\0", "\t": "\\t", "\r": "\\r", "\n": "\\n", "\\": "\\\\", '"': '\\"'}
 
 
-def _escaped_by_debug(character: str) -> bool:
-    category = unicodedata.category(character)
-    if category in ("Mn", "Me"):
-        return True
-    code = ord(character)
-    if any(low <= code <= high for low, high in _OTHER_GRAPHEME_EXTEND):
-        return True
-    if character == " ":
-        return False
-    return category[0] in ("C", "Z")
-
-
-_DEBUG_ESCAPES = {"\0": "\\0", "\t": "\\t", "\r": "\\r", "\n": "\\n", "\\": "\\\\", '"': '\\"'}
-
-
-def rust_debug(text: str) -> str:
-    """Quote text the way Rust's ``{:?}`` formats a str: ``\\0 \\t \\r \\n \\\\ \\"`` escaped, characters that
-    are not printable or that extend a grapheme as ``\\u{hex}``, the rest as it is. Characters that one
-    language's Unicode tables assign and the other's do not are escaped differently."""
+def quote(text: str) -> str:
+    """Put text in double quotes for a message: printable ASCII as it is, ``\\0 \\t \\r \\n \\\\ \\"`` escaped,
+    every other character as ``\\u{hex}``. Every language writes the messages of the script controller this
+    way, whatever its Unicode tables are."""
     out = ['"']
     for character in text:
-        escaped = _DEBUG_ESCAPES.get(character)
+        escaped = _QUOTE_ESCAPES.get(character)
         if escaped is not None:
             out.append(escaped)
-        elif _escaped_by_debug(character):
-            out.append(f"\\u{{{ord(character):x}}}")
-        else:
+        elif " " <= character <= "~":
             out.append(character)
+        else:
+            out.append(f"\\u{{{ord(character):x}}}")
     out.append('"')
     return "".join(out)
 

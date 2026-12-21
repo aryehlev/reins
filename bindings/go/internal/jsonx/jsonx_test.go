@@ -159,13 +159,12 @@ func TestSerdeNumbersMatchTheRustImplementation(t *testing.T) {
 	if got := SerdeText(value); got != want {
 		t.Errorf("SerdeText: %s, want %s", got, want)
 	}
-	if got := RustDebug("a\"b\\\n\t\x00é́"); got != `"a\"b\\\n\t\0é\u{301}"` {
-		t.Errorf("RustDebug: %s", got)
+	if got := Quote("a\"b\\\n\t\r\x00'~\x7f\x1f"); got != `"a\"b\\\n\t\r\0'~\u{7f}\u{1f}"` {
+		t.Errorf("Quote: %s", got)
 	}
-	// Other_Grapheme_Extend characters that are not marks (U+09BE is Mc, U+FF9E is Lm) are
-	// escaped by Rust too; an emoji modifier is not.
-	if got := RustDebug("a\u09be\uff9e\u200bx\U0001F3FB\u00ad"); got != `"a\u{9be}\u{ff9e}\u{200b}x`+"\U0001F3FB"+`\u{ad}"` {
-		t.Errorf("RustDebug: %s", got)
+	// Everything outside ASCII is escaped, so no Unicode table decides.
+	if got := Quote("é\uff9e\U0001F3FB"); got != `"\u{e9}\u{ff9e}\u{1f3fb}"` {
+		t.Errorf("Quote: %s", got)
 	}
 }
 

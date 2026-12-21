@@ -123,7 +123,7 @@ def test_valid_inputs_parse() -> None:
 def test_format_characters_in_paths_apply(tmp_path: Path) -> None:
     """Section 5.6 refuses control characters, line and paragraph separators and backslashes in a path,
     not the other format characters: a path with U+202E applies; one ending with U+00A0 does not."""
-    path = "abc\u202etxt.exe"
+    path = "abc\u202etxt.dat"
     VerifiedDiff.parse(build([(path, None, "x\n")], create_text(path, "x"))).apply_to(tmp_path)
     assert read_tree(tmp_path) == {path: ("file", b"x\n")}
     for bad in ("a\u00a0", "a\u0085", "a\u3000", "x/.Git/y", "c:x", "a\\b"):
@@ -432,7 +432,11 @@ def test_git_aliases_are_refused_as_link_targets(target: str, tmp_path: Path) ->
 
 @pytest.mark.parametrize("path", [".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"])
 def test_names_that_only_look_like_git_apply(path: str, tmp_path: Path) -> None:
-    VerifiedDiff.parse(build([(path, None, "x\n")], create_text(path, "x"))).apply_to(tmp_path)
+    diff = VerifiedDiff.parse(build([(path, None, "x\n")], create_text(path, "x")))
+    if os.name == "nt" and ":" in path:
+        check_error(refusal(diff.apply_to, tmp_path), "validation_failed", {"stage": "input", "reason": "windows_name", "file": path})
+        return
+    diff.apply_to(tmp_path)
     assert read_tree(tmp_path) == {path: ("file", b"x\n")}
 
 

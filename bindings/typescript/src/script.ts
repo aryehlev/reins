@@ -13,7 +13,7 @@ import {
   digest,
   isTreeObject,
   parseTree,
-  rustDebug,
+  quote,
   serdeText,
   toPlain,
   toTree,
@@ -335,14 +335,14 @@ const JOURNALED: readonly string[] = ["model", "tool", "input", "checkpoint", "s
 
 function checkName(text: unknown): string {
   if (typeof text !== "string" || !NAME.test(text)) {
-    throw badArguments(`${rustDebug(String(text))} is not a valid name`);
+    throw badArguments(`${quote(String(text))} is not a valid name`);
   }
   return text;
 }
 
 function checkWorkspace(workspace: unknown): string {
   if (typeof workspace !== "string" || !WORKSPACE.test(workspace)) {
-    throw badArguments(`${rustDebug(String(workspace))} is not a workspace ID`);
+    throw badArguments(`${quote(String(workspace))} is not a workspace ID`);
   }
   return workspace;
 }
@@ -458,7 +458,7 @@ function readState(state: Tree | undefined): [Tree[], TreeObject | undefined] {
     .filter((key) => key !== "journal" && key !== "pending")
     .sort(byCodePoint);
   if (extra.length > 0) {
-    throw badJournal(`the script state has the member ${rustDebug(extra[0]!)}; it holds journal and pending only`);
+    throw badJournal(`the script state has the member ${quote(extra[0]!)}; it holds journal and pending only`);
   }
   let journal: Tree[];
   if (!Object.hasOwn(state, "journal")) journal = [];
@@ -977,8 +977,8 @@ export class ScriptContext {
     const tree = encode(schema, "the schema of an input");
     if (!isTreeObject(tree) && typeof tree !== "boolean") {
       const written = Array.from(serdeText(tree));
-      const shown = written.slice(0, 80).join("") + (written.length > 80 ? "\u2026" : "");
-      throw badArguments(`the schema of an input: invalid JSON Schema ${rustDebug(shown)}: expected a JSON object or a boolean`);
+      const shown = quote(written.slice(0, 80).join("")) + (written.length > 80 ? "\u2026" : "");
+      throw badArguments(`the schema of an input: invalid JSON Schema ${shown}: expected a JSON object or a boolean`);
     }
     keyed["schema"] = tree;
     return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt, schema: tree } };
@@ -1061,7 +1061,7 @@ export class ScriptContext {
         if (runs.length === 0) throw badArguments("a join that names runs names at least one");
         const seen = new Set<string>();
         for (const run of runs as unknown[]) {
-          if (typeof run !== "string" || !WORKSPACE.test(run)) throw badArguments(`${rustDebug(String(run))} is not a run ID`);
+          if (typeof run !== "string" || !WORKSPACE.test(run)) throw badArguments(`${quote(String(run))} is not a run ID`);
           if (seen.has(run)) throw badArguments(`the join names the run ${run} twice`);
           seen.add(run);
         }

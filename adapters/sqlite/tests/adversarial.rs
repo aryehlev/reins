@@ -363,7 +363,13 @@ async fn a_process_killed_while_committing_leaves_every_commit_whole_or_absent()
     let path = directory.path().join("killed.db");
     let run = run_id("crash");
     let mut total = 0;
-    for delay in [2u64, 5, 9, 14, 20, 27, 35, 44, 54, 65] {
+    // Then for longer, where a commit takes long (a slow disk), until enough were made.
+    let longer = std::iter::successors(Some(100u64), |delay| Some((delay * 2).min(2_000))).take(20);
+    let delays = [2u64, 5, 9, 14, 20, 27, 35, 44, 54, 65].into_iter();
+    for (round, delay) in delays.chain(longer).enumerate() {
+        if round >= 10 && total > 10 {
+            break;
+        }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["child", "--exact", "--nocapture", "--test-threads=1", "-q"])
             .env(ROLE, "committer")

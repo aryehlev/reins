@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -128,7 +129,7 @@ func locateRuntime(example string) (string, error) {
 	if err := build.Run(); err != nil {
 		return "", fmt.Errorf("porttest: cargo build -p reins-runtime failed: %v\n%s", err, strings.TrimSpace(output.String()))
 	}
-	return filepath.Join(root, "target", "debug", "reins-runtime"), nil
+	return filepath.Join(root, "target", "debug", runtimeName()), nil
 }
 
 // Log is a goroutine-safe buffer for the diagnostics of runtimes and child processes; Attach
@@ -191,4 +192,12 @@ func (l *Log) Attach(t testing.TB, what string) {
 			t.Logf("%s:\n%s", what, l.String())
 		}
 	})
+}
+
+// runtimeName is the file name of the runtime's binary on this system.
+func runtimeName() string {
+	if runtime.GOOS == "windows" {
+		return "reins-runtime.exe"
+	}
+	return "reins-runtime"
 }

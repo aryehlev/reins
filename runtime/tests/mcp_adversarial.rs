@@ -598,7 +598,10 @@ async fn the_binary_gives_a_server_the_baseline_and_its_env_only() {
         .collect();
     for name in &names {
         assert!(
-            BASELINE.contains(name) || name.starts_with("REINS_FX_"),
+            BASELINE.contains(name)
+                || name.starts_with("REINS_FX_")
+                // macOS sets it in every process.
+                || *name == "__CF_USER_TEXT_ENCODING",
             "the server sees {name}: {env}"
         );
     }

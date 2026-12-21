@@ -447,7 +447,8 @@ The executor starts `<launcher> --launch <its pid> [limits] [sandbox] -- <progra
 process group of its own. The launcher
 
 * leads its process group and stays resident while the command runs;
-* sets `RLIMIT_CORE` to 0, so neither it nor the command dumps core;
+* sets `RLIMIT_CORE` so that neither it nor the command dumps core: 0, and on Linux 1, which also stops a
+  `core_pattern` that pipes crashes to a handler (the kernel ignores 0 there);
 * refuses to start anything (exit 125) when the process that started it is already gone;
 * asks for its parent process every 100 ms (`getppid` through the standard library, the same code on
   Linux, macOS and the BSDs) and, when the parent is gone however it ended (`SIGKILL` included),

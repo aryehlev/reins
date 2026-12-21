@@ -21,6 +21,7 @@ import argparse
 import base64
 import json
 import os
+import socketserver
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -520,8 +521,16 @@ class Trap(BaseHTTPRequestHandler):
     do_POST = handle_any
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # As HTTPServer does, without its reverse lookup of the host's name, which takes several
+        # seconds on some machines (seen on macOS).
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def serve(handler, port_file):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server = Server(("127.0.0.1", 0), handler)
     server.daemon_threads = True
     temporary = port_file + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:

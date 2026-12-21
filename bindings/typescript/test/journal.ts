@@ -20,7 +20,7 @@ import { ReinsError } from "../src/errors.ts";
 import { type Tree, type TreeObject, isTreeObject, jsonEqual, parseTree, toTree, writeWire } from "../src/json.ts";
 import { decideCall, decisionReply } from "../src/served.ts";
 import { packageDir, repoRoot } from "./paths.ts";
-import { validateOutbound } from "./helpers.ts";
+import { programFile, validateOutbound } from "./helpers.ts";
 
 export { SCRIPTS, asI64, field, resetUnstable } from "./journal-scripts.ts";
 import { SCRIPTS } from "./journal-scripts.ts";
@@ -203,7 +203,7 @@ serde_json = "1"
         stdio: ["ignore", "pipe", "pipe"],
         maxBuffer: 64 << 20,
       });
-      rustBuilt = { path: join(repoRoot, "target", "debug", "reins-ts-journal-check") };
+      rustBuilt = { path: join(repoRoot, "target", "debug", programFile("reins-ts-journal-check")) };
     } catch (error) {
       throw new Error(`building the Rust script runner failed:\n${String((error as { stderr?: unknown }).stderr ?? error)}`);
     }
@@ -220,7 +220,7 @@ export function goHelperPath(): Built {
   } else if (!existsSync(join(repoRoot, "bindings", "go", "go.mod"))) {
     goBuilt = { skip: "the Go binding is not at bindings/go" };
   } else {
-    const output = join(repoRoot, "target", "reins-ts-journal-go", "reins-ts-journal-go");
+    const output = join(repoRoot, "target", "reins-ts-journal-go", programFile("reins-ts-journal-go"));
     try {
       execFileSync(go, ["build", "-o", output, "."], {
         cwd: join(packageDir, "test", "gojournal"),

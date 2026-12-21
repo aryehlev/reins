@@ -1055,7 +1055,9 @@ async fn the_program_gets_its_arguments_verbatim_and_only_the_baseline_environme
         ["$HOME; echo injected | cat", "*", "`id`"]
     );
     let env = reported["env"].as_object().unwrap();
-    let keys: BTreeSet<&str> = env.keys().map(String::as_str).collect();
+    let mut keys: BTreeSet<&str> = env.keys().map(String::as_str).collect();
+    // macOS sets it in every process.
+    keys.remove("__CF_USER_TEXT_ENCODING");
     assert_eq!(
         keys,
         BTreeSet::from(["PATH", "HOME", "LANG", "LC_ALL", "LITERAL", "COPIED"]),

@@ -86,9 +86,6 @@ func TestParityWorkerOnTrickyCorpora(t *testing.T) {
 	basic := []byte("[s]\nkey = value\n")
 
 	refused := map[string]func(root string){
-		"a name that is not UTF-8": func(root string) {
-			replaceCorpus(t, root, map[string][]byte{"ok.ini": basic, "bad\xff\xfe.ini": basic})
-		},
 		"a link": func(root string) {
 			replaceCorpus(t, root, map[string][]byte{"ok.ini": basic})
 			if err := os.Symlink("/etc/hostname", filepath.Join(root, "corpus", "link.ini")); err != nil {
@@ -110,6 +107,12 @@ func TestParityWorkerOnTrickyCorpora(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+	}
+	if runtime.GOOS != "darwin" {
+		// APFS refuses to create such a name.
+		refused["a name that is not UTF-8"] = func(root string) {
+			replaceCorpus(t, root, map[string][]byte{"ok.ini": basic, "bad\xff\xfe.ini": basic})
+		}
 	}
 	for name, prepare := range refused {
 		t.Run(name, func(t *testing.T) {

@@ -208,9 +208,9 @@ Over HTTP, the runner:
 
 1. Writes `settings.json` and one token file for each principal (mode 0600) under `{tmp}/.http`.
    The tokens are random strings generated for the run (`test-token-` and 56 hex digits), written
-   nowhere else, and never printed. The settings are `http.principals` (below), `lease_ms` 1000 and
-   `heartbeat_ms` 1000 (short leases make a served handler learn of a cancellation within half a
-   second).
+   nowhere else, and never printed. The settings are `http.principals` (below), `lease_ms` 1000 (or
+   the scenario's `runtime.http_lease_ms`) and `heartbeat_ms` 1000 (short leases make a served
+   handler learn of a cancellation within half a second).
 2. Starts `reins-runtime` in the scenario directory with `runtime.args` and `--settings
    {tmp}/.http/settings.json --http 127.0.0.1:0 --http-address-file {tmp}/.http/address`, and
    reads the endpoint's address once that file holds a whole line. Then it starts the scenario's

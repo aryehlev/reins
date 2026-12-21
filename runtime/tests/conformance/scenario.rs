@@ -71,6 +71,9 @@ fn run_with(
                 .collect()
         })
         .unwrap_or_default();
+    let http_lease_ms = scenario["runtime"]["http_lease_ms"]
+        .as_u64()
+        .unwrap_or(1000);
     let host = Arc::new(Host::new(
         scenario.get("host").cloned().unwrap_or(json!({})),
     ));
@@ -79,6 +82,7 @@ fn run_with(
         runtime: runtime.to_owned(),
         mutation,
         args,
+        http_lease_ms,
         host,
         vars: Vars::new(),
         conn: None,
@@ -256,7 +260,9 @@ fn missing_program(scenario: &Value, placeholders: &[(&str, String)]) -> Option<
             continue;
         };
         let named = format!("{placeholder}{rest}");
-        if !Path::new(word).exists() && !missing.contains(&named) {
+        let found = Path::new(word).exists()
+            || (cfg!(windows) && Path::new(&format!("{word}.exe")).exists());
+        if !found && !missing.contains(&named) {
             missing.push(named);
         }
     }
@@ -362,6 +368,8 @@ struct Runner {
     /// Applied to the runtime's output (not to a fake runtime's).
     mutation: Option<Mutation>,
     args: Vec<String>,
+    /// The setting `http.lease_ms`, over HTTP.
+    http_lease_ms: u64,
     host: Arc<Host>,
     vars: Vars,
     conn: Option<Conn>,
@@ -824,7 +832,7 @@ impl Runner {
                 &self.tmp,
                 &self.args,
                 &principals,
-                json!({"lease_ms": 1000, "heartbeat_ms": 1000}),
+                json!({"lease_ms": self.http_lease_ms, "heartbeat_ms": 1000}),
             )
             .map_err(|problem| format!("starting the runtime: {problem}"))?;
             for name in remote {
@@ -1687,15 +1695,17 @@ mod tests {
             ("{gobin}", gobin.to_string_lossy().into_owned()),
         ];
         let worker = |command: Vec<String>| serde_json::json!({"command": command});
+        // As a scenario writes it: the placeholder, a `/` and the name.
+        let remote = format!("{}/remote", gobin.to_string_lossy());
         let scenario = serde_json::json!({
-            "remote_workers": {"remote": worker(vec![format!("{root}/target/gobin/remote")])},
+            "remote_workers": {"remote": worker(vec![remote.clone()])},
             "steps": [
                 {"op": "start", "config": {"workers": {
                     "a": worker(vec!["/usr/bin/python3".into(), format!("{root}/present.py")]),
                     "b": worker(vec!["/usr/bin/python3".into(), format!("{root}/absent.py")]),
                 }}},
                 {"op": "start", "config": {"workers": {
-                    "c": worker(vec![format!("{root}/target/gobin/remote")]),
+                    "c": worker(vec![remote.clone()]),
                 }}},
             ],
         });

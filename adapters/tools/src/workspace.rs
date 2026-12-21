@@ -1407,7 +1407,7 @@ impl Shared {
         }) else {
             return Vec::new();
         };
-        let safe = format!("safe.directory={}", root.to_string_lossy());
+        let safe = format!("safe.directory={}", path::for_git(root));
         let argv = [
             "git",
             "-c",
@@ -1471,7 +1471,8 @@ impl Shared {
         fs::create_dir_all(parent).map_err(io_error("creating the state directory"))?;
         let mut cloned = false;
         if options.git == GitMode::Clone && src.join(".git").is_dir() {
-            let (source, target) = (src.to_string_lossy(), dst.to_string_lossy());
+            let (source, target) = (path::for_programs(src), path::for_programs(dst));
+            let (source, target) = (source.to_string_lossy(), target.to_string_lossy());
             cloned = self
                 .git(
                     &[
@@ -1504,7 +1505,8 @@ impl Shared {
                 errors::internal(format!("copying the workspace failed: {reason}"))
             })?;
         if cloned {
-            let target = dst.to_string_lossy();
+            let target = path::for_programs(dst);
+            let target = target.to_string_lossy();
             self.git(&["-C", &target, "reset", "--quiet"], parent).await;
         }
         Ok(cloned)
@@ -2515,7 +2517,8 @@ impl DirWorkspace {
         })))
     }
 
-    /// The working directory.
+    /// The working directory, canonical: on Windows with the verbatim prefix, which many programs
+    /// do not understand ([`path::for_programs`] and [`Workspace::root`] are without it).
     pub fn path(&self) -> &Path {
         &self.core.root
     }
@@ -2653,7 +2656,8 @@ impl Workspace for DirWorkspace {
     }
 
     fn root(&self) -> Option<String> {
-        Some(self.core.root.to_string_lossy().into_owned())
+        let root = path::for_programs(&self.core.root);
+        Some(root.to_string_lossy().into_owned())
     }
 
     fn grants(&self) -> EffectClasses {

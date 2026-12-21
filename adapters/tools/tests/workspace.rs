@@ -77,7 +77,7 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
                 .strip_prefix(dir)
                 .unwrap()
                 .to_string_lossy()
-                .into_owned();
+                .replace(std::path::MAIN_SEPARATOR, "/");
             let kind = entry.file_type().unwrap();
             if rel == ".git" {
                 continue;
@@ -430,13 +430,16 @@ async fn disposable_copies_retarget_links_into_the_copy() {
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
+            // Newer versions of git start maintenance in the background after a commit.
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Test",
             "-c",
             "user.email=test@example.invalid",
         ])
         .args(args)
-        .current_dir(dir)
+        .current_dir(reins_tools::path::for_programs(dir))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir)
         .output()
@@ -1143,7 +1146,9 @@ async fn disposable_copies_keep_tracked_files_and_odd_names() {
     // Untracked and ignored: stays out.
     fs::write(fixture.root.join("debug.log"), "noise\n").unwrap();
     let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
-    fs::write(fixture.root.join("fixtures").join(odd), "latin-1\n").unwrap();
+    // APFS refuses names that are not UTF-8.
+    let refused = fs::write(fixture.root.join("fixtures").join(odd), "latin-1\n").is_err();
+    assert!(!refused || cfg!(target_os = "macos"));
     fs::write(fixture.root.join("fixtures/trailing "), "space\n").unwrap();
 
     for kind in [WorkspaceKind::Local, WorkspaceKind::Disposable] {
@@ -1169,17 +1174,19 @@ async fn disposable_copies_keep_tracked_files_and_odd_names() {
         );
         let mut skipped = workspace.skipped();
         skipped.sort();
-        assert_eq!(
-            skipped,
-            vec!["fixtures/caf\u{fffd}.txt", "fixtures/trailing "],
-            "{kind}"
-        );
+        let mut names = vec!["fixtures/caf\u{fffd}.txt", "fixtures/trailing "];
+        if refused {
+            names.remove(0);
+        }
+        assert_eq!(skipped, names, "{kind}");
         let copy = workspace.path().to_path_buf();
         assert_eq!(fs::read(copy.join("dist/index.js")).unwrap(), b"built\n");
-        assert_eq!(
-            fs::read(copy.join("fixtures").join(odd)).unwrap(),
-            b"latin-1\n"
-        );
+        if !refused {
+            assert_eq!(
+                fs::read(copy.join("fixtures").join(odd)).unwrap(),
+                b"latin-1\n"
+            );
+        }
         assert_eq!(
             fs::read(copy.join("fixtures/trailing ")).unwrap(),
             b"space\n"
@@ -1308,10 +1315,12 @@ async fn a_case_collision_is_refused_when_folding() {
             .collect::<Vec<_>>(),
         ["Docs/readme.md", "a.txt", "b.txt"]
     );
-    // Without folding (this platform's file system) the two names are two files.
+    // This platform's file system: the two names are two files, unless it folds them (APFS, NTFS).
+    let folds = fixture.root.join("A.TXT").exists();
     let native = open(&fixture, WorkspaceKind::Disposable).await;
-    assert!(!native.name_folding());
-    native.write("A.txt", Some(b"b\n".to_vec())).await.unwrap();
+    assert_eq!(native.name_folding(), folds);
+    let written = native.write("A.txt", Some(b"b\n".to_vec())).await;
+    assert_eq!(written.is_err(), folds, "{written:?}");
 }
 
 /// APFS and HFS+ also ignore the difference between composed and decomposed characters.

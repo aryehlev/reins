@@ -171,7 +171,7 @@ def runtime_bin() -> str:
     if explicit:
         assert os.access(explicit, os.X_OK), f"REINS_RUNTIME={explicit} is not an executable"
         return explicit
-    binary = REPO / "target" / "debug" / "reins-runtime"
+    binary = REPO / "target" / "debug" / ("reins-runtime.exe" if os.name == "nt" else "reins-runtime")
     if not binary.exists():
         cargo = shutil.which("cargo")
         assert cargo, f"{binary} is missing and cargo is not on PATH to build it"

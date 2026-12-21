@@ -226,7 +226,7 @@ describe("the script controller", () => {
         recorded,
         { type: "start" },
       ),
-      internal(`"x é" is not a valid name`, "bad_arguments"),
+      internal(`"x \\u{e9}" is not a valid name`, "bad_arguments"),
     );
   });
 
@@ -428,11 +428,11 @@ describe("scripts that misuse their context", () => {
       );
       assert.equal(after, false, message);
     }
-    // A schema of more than 80 characters is shown cut, as Rust shows it.
+    // A schema of more than 80 characters is shown cut.
     const long = Array.from({ length: 50 }, (_, index) => index);
     await assert.rejects(
       decide(async (ctx) => ctx.success(await ctx.input("p", long)), {}, start),
-      internal(`invalid JSON Schema "${JSON.stringify(long).slice(0, 80)}\u2026": expected`, "bad_arguments"),
+      internal(`invalid JSON Schema "${JSON.stringify(long).slice(0, 80)}"\u2026: expected`, "bad_arguments"),
     );
     // An action the script creates but never awaits is never described.
     const decision = await decide(async (ctx) => {
@@ -500,7 +500,7 @@ describe("scripts that misuse their context", () => {
     // Rust reads the state into a sorted map: it names the first stray member in code point order.
     await assert.rejects(
       run({ "\u{1F600}": 1, journal: [], "\u{ff21}": 2 }, start),
-      internal(`the script state has the member "\u{ff21}"; it holds journal and pending only`, "bad_journal"),
+      internal(`the script state has the member "\\u{ff21}"; it holds journal and pending only`, "bad_journal"),
     );
     await assert.rejects(run({ journal: [7] }, start), internal("an entry of the script journal is not an entry", "bad_journal"));
     await assert.rejects(

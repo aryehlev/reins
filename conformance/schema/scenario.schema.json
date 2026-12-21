@@ -161,6 +161,11 @@
           "items": {
             "type": "string"
           }
+        },
+        "http_lease_ms": {
+          "description": "The setting `http.lease_ms` when the scenario is played over HTTP (1000 when absent): how long a remote worker holds a lease without renewing it. A scenario in which a worker has to outlast a restart of the runtime sets one that a slow machine's restart fits in.",
+          "type": "integer",
+          "minimum": 1000
         }
       },
       "additionalProperties": false

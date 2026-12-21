@@ -19,7 +19,7 @@ import reins
 from reins import _json, _schema, aio
 from reins.events import RunStarted, UnknownEvent
 
-from conftest import run, validate_outbound
+from conftest import run, time_limit, validate_outbound
 
 USAGE = {"steps": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0, "elapsed_ms": 0}
 FAKE_CAPABILITIES = ["model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "verify", "workspaces", "budget"]
@@ -221,7 +221,9 @@ def test_a_slow_reader_loses_ephemeral_events_only() -> None:
             "type": "run.completed", "run": "run_1", "seq": 5, "ts": "2026-01-01T00:00:00Z", "output": None,
             "diffs": [], "evidence": [], "usage": USAGE}})
         fake.send({"v": 1, "op": "end", "sub": "sub_1"})
-        await asyncio.sleep(0.5)
+        async with time_limit(30):
+            while not (subscription.ended and subscription.dropped >= 10):
+                await asyncio.sleep(0.01)
         events = [event async for event in subscription]
         assert subscription.dropped == 10 and len(events) == aio.MAX_QUEUED_EPHEMERAL + 1
         assert events[-1].type == "run.completed" and subscription.cursor == 5 and subscription.ended

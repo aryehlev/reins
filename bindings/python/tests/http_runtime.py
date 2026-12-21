@@ -5,6 +5,7 @@ are generated for the test and written to files the settings name (the tokens ne
 from __future__ import annotations
 
 import json
+import os
 import secrets
 import signal
 import subprocess
@@ -94,6 +95,8 @@ class HttpRuntime:
 
     def _launch(self, listen: str, extra: Sequence[str]) -> None:
         self.address_file.unlink(missing_ok=True)
+        # Windows has no SIGTERM: there the runtime also serves a pipe (--stdio), and stops at its end.
+        close_input = os.name == "nt"
         argv = [
             self.runtime,
             "--settings",
@@ -102,12 +105,13 @@ class HttpRuntime:
             listen,
             "--http-address-file",
             str(self.address_file),
+            *(["--stdio"] if close_input else []),
             *self.args,
             *extra,
         ]
         with open(self.stderr_file, "ab") as stderr:
             self._process = subprocess.Popen(
-                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, cwd=self.cwd
+                argv, stdin=subprocess.PIPE if close_input else subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr, cwd=self.cwd
             )
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -132,17 +136,20 @@ class HttpRuntime:
             self._process.wait()
 
     def stop(self) -> int:
-        """SIGTERM; the exit status (the runtime exits 0)."""
+        """SIGTERM, or on Windows the end of its input; the exit status (the runtime exits 0)."""
         if self._process is None:
             return 0
         if self._process.poll() is None:
-            self._process.send_signal(signal.SIGTERM)
+            if self._process.stdin is not None:
+                self._process.stdin.close()
+            else:
+                self._process.send_signal(signal.SIGTERM)
             try:
                 self._process.wait(10)
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
-                raise RuntimeError("the runtime did not exit within 10s of SIGTERM") from None
+                raise RuntimeError("the runtime did not exit within 10s of the request to stop") from None
         return self._process.returncode
 
     def restart(self, *extra: str) -> None:

@@ -10,12 +10,13 @@ import asyncio
 import json
 import os
 import socket
+import threading
 from typing import Any
 
 import reins
 from reins import _json, _schema, aio, worker
 
-from conftest import run, validate_outbound
+from conftest import run, time_limit, validate_outbound
 from http_runtime import new_token
 from test_fake import FakeRuntime
 from test_http_faults import Conn, LeaseServer, answer
@@ -41,39 +42,37 @@ def review(query: reins.PolicyQuery) -> reins.PolicyDecision:
 
 class PipeRuntime:
     """The runtime's side of a worker served by worker.serve_async on two pipes. The worker's output is read
-    without a thread (a thread blocked in a read would keep the interpreter from exiting after a failed
-    assertion); close() ends everything, also after a failure."""
+    in a daemon thread, which ends when the worker's end of the pipe is closed; close() ends everything, also
+    after a failure."""
 
     def __init__(self, **options: Any):
         self.to_worker_read, self.to_worker = os.pipe()
         self.from_worker, self.from_worker_write = os.pipe()
-        os.set_blocking(self.from_worker, False)
         self.logs: list[str] = []
         self.task = asyncio.get_running_loop().create_task(worker.serve_async(
             read_fd=self.to_worker_read, write_fd=self.from_worker_write, log=self.logs.append, grace=2.0, **options))
         self.buffer = b""
         self.open = [self.to_worker, self.to_worker_read, self.from_worker, self.from_worker_write]
+        self.loop = asyncio.get_running_loop()
+        self.output: asyncio.Queue[bytes] = asyncio.Queue()
+        self.reader = threading.Thread(target=self._read_output, daemon=True)
+        self.reader.start()
 
     def send(self, message: Any) -> None:
         os.write(self.to_worker, _json.dumps_text(message).encode() + b"\n")
 
-    async def _read(self) -> bytes:
-        loop = asyncio.get_running_loop()
+    def _read_output(self) -> None:
+        # In a thread: the event loop of Windows cannot wait for a pipe's descriptor.
         while True:
-            try:
-                return os.read(self.from_worker, 1 << 16)
-            except BlockingIOError:
-                ready = loop.create_future()
-                loop.add_reader(self.from_worker, lambda: ready.done() or ready.set_result(None))
-                try:
-                    await ready
-                finally:
-                    loop.remove_reader(self.from_worker)
+            chunk = os.read(self.from_worker, 1 << 16)
+            self.loop.call_soon_threadsafe(self.output.put_nowait, chunk)
+            if not chunk:
+                return
 
     async def next(self, timeout: float = 10) -> dict[str, Any]:
-        async with asyncio.timeout(timeout):
+        async with time_limit(timeout):
             while b"\n" not in self.buffer:
-                chunk = await self._read()
+                chunk = await self.output.get()
                 assert chunk, f"the worker closed its output ({self.logs})"
                 self.buffer += chunk
         line, _, self.buffer = self.buffer.partition(b"\n")
@@ -98,6 +97,8 @@ class PipeRuntime:
         if not self.task.done():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        self._close(self.from_worker_write)
+        await asyncio.to_thread(self.reader.join)
         for fd in list(self.open):
             self._close(fd)
 
@@ -177,14 +178,14 @@ def test_policy_queries_end_at_their_deadline_and_on_cancel() -> None:
         runtime.send(policy_query("run_1/3/policy", "waits", deadline_ms=300))
         late = await runtime.next()
         assert late["id"] == "run_1/3/policy" and late["error"]["code"] == "deadline_exceeded" and loop.time() - began < 5, late
-        async with asyncio.timeout(10):
+        async with time_limit(10):
             while not ended:
                 await asyncio.sleep(0.01)
 
         runtime.send(policy_query("run_1/4/policy", "waits", deadline_ms=600000))
         await asyncio.sleep(0.1)
         runtime.send({"v": 1, "op": "cancel", "id": "run_1/4/policy"})
-        async with asyncio.timeout(10):
+        async with time_limit(10):
             while len(ended) < 2:
                 await asyncio.sleep(0.01)
         runtime.send(policy_query("run_1/5/policy", "review"))
@@ -305,7 +306,7 @@ def test_a_leased_policy_query_ends_at_its_deadline_and_on_cancel() -> None:
 
                 # The renewal, at half of the 400 ms lease, answers cancelled: the handler is cancelled.
                 server.offer("l-cancel", 400, policy_query("run_1/l-cancel/policy", "waits", deadline_ms=600000))
-                async with asyncio.timeout(10):
+                async with time_limit(10):
                     while len(ended) < 2:
                         await asyncio.sleep(0.01)
                 await asyncio.sleep(0.2)

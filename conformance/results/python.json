@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "language": "Python 3.13.18",
+  "language": "Python 3.12.3",
   "package": "reins (bindings/python)",
   "runner": "python",
   "scenarios": [
@@ -1025,14 +1025,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
+      "digest": "95b5a9695fc07faece19d8b7ed7a03e9cf0584c651dde350fa215f635731641e",
       "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
-      "digest": "95a4a1dd99f75320ac595e17db09644676b298626d8f1e37e20adfaa5ac4f95a",
+      "digest": "95b5a9695fc07faece19d8b7ed7a03e9cf0584c651dde350fa215f635731641e",
       "name": "workers-remote-durable-lease",
       "outcome": "not_applicable",
       "transport": "pipes"

@@ -100,7 +100,7 @@ func (r *runner) startServer() error {
 		Dir:        dir,
 		Principals: principals,
 		// Short leases make a served handler learn of a cancellation within half a second.
-		HTTP: map[string]any{"lease_ms": 1000, "heartbeat_ms": 1000},
+		HTTP: map[string]any{"lease_ms": r.leaseMS, "heartbeat_ms": 1000},
 		Args: r.args,
 	})
 	if err != nil {

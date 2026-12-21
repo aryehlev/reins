@@ -291,7 +291,12 @@ describe("aliases of .git", () => {
   for (const path of [".github/x", "git~a/x", "git~/x", "x.git/y", "git~1x/y", ".gitignore", "ab:.git/x", "git/x"]) {
     test(`${JSON.stringify(path)} only looks alike and applies`, async (t) => {
       const root = tempDir(t, "reins-ts-vdiff-");
-      await VerifiedDiff.parse(build([[path, null, "x\n"]], createText(path, "x"))).applyTo(root);
+      const diff = VerifiedDiff.parse(build([[path, null, "x\n"]], createText(path, "x")));
+      if (process.platform === "win32" && path.includes(":")) {
+        checkError(await rejection(diff.applyTo(root)), "validation_failed", { stage: "input", reason: "windows_name", file: path });
+        return;
+      }
+      await diff.applyTo(root);
       assert.deepEqual(readTree(root), { [path]: ["file", hex("x\n")] });
     });
   }

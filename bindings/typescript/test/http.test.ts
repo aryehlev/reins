@@ -39,7 +39,7 @@ import {
 } from "../src/index.ts";
 import { hostRequest } from "../src/http.ts";
 import { TOKEN_ENV, TOKEN_FILE_ENV, serveHTTP } from "../src/worker.ts";
-import { deferred, eventually, needRuntime, noRuntime, sleep, step, tempDir } from "./helpers.ts";
+import { TERMINATED, deferred, eventually, needRuntime, noRuntime, sleep, step, tempDir } from "./helpers.ts";
 import { HttpRuntime, newToken } from "./http-runtime.ts";
 import { packageDir } from "./paths.ts";
 
@@ -525,7 +525,7 @@ describe("HTTP with the runtime", { skip }, () => {
     assert.deepEqual(result.output, { text: "QUIET", served_by: "typescript" });
     await client.close();
     child.kill("SIGTERM");
-    assert.equal(await exited, 0, stderr);
+    assert.equal(await exited, TERMINATED, stderr);
     logs.check(server);
     for (const token of server.tokens.values()) assert.ok(!stderr.includes(token), "a token is in the worker's diagnostics");
   });

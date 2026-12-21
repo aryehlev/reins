@@ -25,11 +25,13 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use hyper::body::Body as _;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -46,6 +48,10 @@ pub(crate) use auth::Principals;
 
 /// How long the requests in flight have to finish when the endpoint shuts down.
 const DRAIN: Duration = Duration::from_secs(5);
+
+/// How long a connection that ends after a refused request goes on reading the client's body,
+/// which it drops, before it closes.
+const LINGER: Duration = Duration::from_secs(2);
 
 /// The most bytes hyper buffers for one request head. A head beyond it is refused by hyper
 /// with 431.
@@ -312,14 +318,21 @@ struct Guarded {
     stall: Duration,
     /// Set while a write waits; reset by every write that makes progress.
     waiting: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Whether the last request had a body and was refused, so that part of the body may be
+    /// unread when the connection closes.
+    refused: Arc<AtomicBool>,
+    /// Set once the write side is shut down after such a refusal, for [`LINGER`].
+    lingering: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Guarded {
-    fn new(stream: tokio::net::TcpStream, stall: Duration) -> Self {
+    fn new(stream: tokio::net::TcpStream, stall: Duration, refused: Arc<AtomicBool>) -> Self {
         Self {
             stream,
             stall,
             waiting: None,
+            refused,
+            lingering: None,
         }
     }
 
@@ -391,18 +404,51 @@ impl tokio::io::AsyncWrite for Guarded {
 
     fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let polled = Pin::new(&mut this.stream).poll_shutdown(context);
-        this.guard(context, polled)
+        if this.lingering.is_none() {
+            let polled = Pin::new(&mut this.stream).poll_shutdown(context);
+            match this.guard(context, polled) {
+                Poll::Ready(Ok(())) if this.refused.load(Ordering::Relaxed) => {}
+                polled => return polled,
+            }
+        }
+        // Closing a socket with unread bytes resets the connection, and a client that is still
+        // sending the refused body may then lose the answer (Windows drops what it has not read
+        // yet). So what still comes is read and dropped until the client closes.
+        let lingering = this
+            .lingering
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(LINGER)));
+        let mut dropped = [0; 8 * 1024];
+        while lingering.as_mut().poll(context).is_pending() {
+            let mut buffer = tokio::io::ReadBuf::new(&mut dropped);
+            match tokio::io::AsyncRead::poll_read(Pin::new(&mut this.stream), context, &mut buffer)
+            {
+                Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {}
+                Poll::Ready(_) => break,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
 async fn serve(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
     let limits = &shared.settings.limits;
-    let stream = Guarded::new(stream, Duration::from_millis(limits.write_stall_ms));
+    let refused = Arc::new(AtomicBool::new(false));
+    let stall = Duration::from_millis(limits.write_stall_ms);
+    let stream = Guarded::new(stream, stall, refused.clone());
     let service_shared = shared.clone();
-    let service = service_fn(move |request| {
+    let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
         let shared = service_shared.clone();
-        async move { handle::handle(shared, request).await }
+        let refused = refused.clone();
+        async move {
+            let body = !request.body().is_end_stream();
+            let answer = handle::handle(shared, request).await;
+            let error = answer
+                .as_ref()
+                .is_ok_and(|answer| !answer.status().is_success());
+            refused.store(body && error, Ordering::Relaxed);
+            answer
+        }
     });
     let mut builder = http1::Builder::new();
     builder

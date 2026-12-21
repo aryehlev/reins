@@ -4,6 +4,7 @@ module and the Windows modules, so the Windows branches run on Linux. No test ma
 from __future__ import annotations
 
 import asyncio
+import os
 import signal
 from typing import Any
 
@@ -180,4 +181,5 @@ def test_posix_protect_stdout_moves_the_descriptor_only() -> None:
     assert worker._protect_stdout(platform="linux", os_module=os_module, winapi=winapi, log=logs.append) == 7
     assert os_module.calls == [("dup", 1, None), ("dup2", 2, 1)] and winapi.asked == [] and logs == []
     # Without the Windows modules the check answers None (cannot be told).
-    assert worker._std_output_follows_descriptor() is None
+    if os.name != "nt":
+        assert worker._std_output_follows_descriptor() is None

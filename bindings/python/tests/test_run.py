@@ -445,11 +445,13 @@ def test_scripts_and_the_verification_gate(runtime: str, tracer: Tracer, capabil
 
 
 def test_finding_the_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    binary = tmp_path / "reins-runtime"
+    windows = os.name == "nt"
+    binary = tmp_path / ("reins-runtime.exe" if windows else "reins-runtime")
     binary.write_text("#!/bin/sh\nexit 3\n")
     binary.chmod(0o755)
-    other = tmp_path / "other"
-    other.write_text("#!/bin/sh\necho 'a diagnostic line' >&2\nexit 3\n")
+    other = tmp_path / ("other.cmd" if windows else "other")
+    script = "@echo a diagnostic line>&2\n@exit 3\n" if windows else "#!/bin/sh\necho 'a diagnostic line' >&2\nexit 3\n"
+    other.write_text(script)
     other.chmod(0o755)
     monkeypatch.setenv(aio.RUNTIME_ENV, "")
     monkeypatch.setenv("PATH", str(tmp_path))

@@ -361,8 +361,12 @@ async fn a_run_directory_created_ahead_is_used_as_it_is() {
     let fixture = Fixture::new();
     let provider = fixture.provider();
     let dir = provider.run_dir(&run("run_a"));
-    assert_eq!(dir, fixture.run_dir("run_a"));
     fs::create_dir_all(&dir).unwrap();
+    // Compared canonical: the temporary directory is a link on macOS.
+    assert_eq!(
+        fs::canonicalize(&dir).unwrap(),
+        fs::canonicalize(fixture.run_dir("run_a")).unwrap()
+    );
     // An empty one of a run that never opened a workspace.
     fs::create_dir_all(provider.run_dir(&run("never_opened"))).unwrap();
     provider.collect_garbage().unwrap();
@@ -700,7 +704,13 @@ async fn two_partitions(fixture: &Fixture) -> [(Arc<DirWorkspace>, PathBuf); 2] 
 
 /// Whether another process holds the lock of `partition` exclusively.
 fn held(partition: &Path) -> bool {
-    let file = fs::File::open(partition.join("lock")).unwrap();
+    let file = match fs::File::open(partition.join("lock")) {
+        // On Windows an exclusive lock refuses other handles (a sharing or lock violation).
+        Err(error) if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) => {
+            return true;
+        }
+        file => file.unwrap(),
+    };
     match file.try_lock_shared() {
         Ok(()) => false,
         Err(fs::TryLockError::WouldBlock) => true,

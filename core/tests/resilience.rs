@@ -35,6 +35,7 @@ use reins_protocol::ident::{Digest, EffectId, RevisionId, RunId, WorkspaceId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
 use support::*;
+use tokio::sync::Notify;
 
 fn action(value: Value) -> Action {
     serde_json::from_value(value).unwrap()
@@ -64,8 +65,16 @@ struct Switches {
     conflicting: AtomicBool,
     /// The next `acquire` is preceded by a cancel of the stored run by "another process".
     cancel_on_acquire: AtomicBool,
+    /// The next commit that gives the lease up says so, and waits until it is let go.
+    held: Mutex<Option<Arc<Held>>>,
     loads: AtomicUsize,
     heads: AtomicUsize,
+}
+
+#[derive(Default)]
+struct Held {
+    reached: Notify,
+    go: Notify,
 }
 
 struct Switched {
@@ -122,6 +131,13 @@ impl Store for Switched {
                 expected: commit.expected_version,
                 actual: commit.expected_version + 1,
             });
+        }
+        if commit.lease == LeaseChange::Release {
+            let held = self.switches.held.lock().unwrap().take();
+            if let Some(held) = held {
+                held.reached.notify_one();
+                held.go.notified().await;
+            }
         }
         let n = self.switches.commits.fetch_add(1, Ordering::SeqCst) + 1;
         let blip = self.switches.blips.lock().unwrap().remove(&n);
@@ -1120,4 +1136,64 @@ async fn reads_of_a_final_run_do_not_wait() {
         "the read waited {:?}",
         started.elapsed()
     );
+}
+
+/// A renewal that waits for the run's lock while a commit ends the run, or makes it wait for the
+/// host, does not take the lease that commit gave up: a final run would keep a lease for ever,
+/// and no other engine could resume a waiting run until it expired. Found on Windows, where the
+/// two met by chance. Revert check: without the look at the run's status under the lock, both
+/// runs hold a lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_does_not_take_back_a_lease_that_was_given_up() {
+    for (name, next, status) in [
+        (
+            "finishes",
+            json!({"type": "finish", "output": 1}),
+            RunStatus::Completed,
+        ),
+        (
+            "asks",
+            json!({"type": "input", "prompt": "?"}),
+            RunStatus::AwaitingInput,
+        ),
+    ] {
+        let harness = Harness::new();
+        let (store, switches) = Switched::new(harness.store.clone());
+        let held = Arc::new(Held::default());
+        *switches.held.lock().unwrap() = Some(held.clone());
+        let engine = harness
+            .builder()
+            .store(store)
+            .lease_ms(3_000)
+            .controller(
+                "c",
+                controller(
+                    FnController::new(move |_call: DecideCall| {
+                        Ok(Decision::new(Map::new(), action(next.clone())))
+                    })
+                    .with_capabilities(CapabilitySet::base().with(Capability::Input)),
+                ),
+            )
+            .build()
+            .unwrap();
+        let config = config(json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}}));
+        let run = engine
+            .start(start_params(name, json!({}), None, config))
+            .await
+            .unwrap()
+            .run;
+        // The commit holds the run's lock. A third of the lease passes: the timer wakes, decides
+        // to renew and waits for the lock.
+        held.reached.notified().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        harness.clock.advance(1_000);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        held.go.notify_one();
+        assert_eq!(settle(&engine, &run).await.status, status, "{name}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let head = harness.store.head(&run).await.unwrap().unwrap();
+        assert_eq!(head.lease, None, "{name}");
+        engine.shutdown().await;
+        harness.check.assert_clean();
+    }
 }

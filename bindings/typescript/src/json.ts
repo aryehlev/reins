@@ -654,14 +654,12 @@ export function utf8Length(text: string): number {
   return bytes;
 }
 
-const PRINTABLE = /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$/u;
-const GRAPHEME_EXTEND = /^\p{Grapheme_Extend}$/u;
-
 /**
- * Quotes text the way Rust's {:?} formats a str: \0 \t \r \n \\ \" escaped, characters that are
- * not printable or that extend a grapheme as \u{hex}, the rest as it is.
+ * Puts text in double quotes for a message: printable ASCII as it is, \0 \t \r \n \\ \" escaped,
+ * every other character as \u{hex}. Every language writes the messages of the script controller
+ * this way, whatever its Unicode tables are.
  */
-export function rustDebug(text: string): string {
+export function quote(text: string): string {
   let out = '"';
   for (const character of text) {
     switch (character) {
@@ -684,11 +682,7 @@ export function rustDebug(text: string): string {
         out += '\\"';
         break;
       default:
-        if (!PRINTABLE.test(character) || GRAPHEME_EXTEND.test(character)) {
-          out += `\\u{${character.codePointAt(0)!.toString(16)}}`;
-        } else {
-          out += character;
-        }
+        out += character >= " " && character <= "~" ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`;
     }
   }
   return out + '"';

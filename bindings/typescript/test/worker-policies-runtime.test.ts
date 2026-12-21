@@ -34,7 +34,7 @@ import {
   tool,
   workerPolicy,
 } from "../src/index.ts";
-import { connect, eventually, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
+import { TERMINATED, connect, eventually, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
 import { HttpRuntime } from "./http-runtime.ts";
 import { packageDir } from "./paths.ts";
 
@@ -251,7 +251,7 @@ describe("worker policies under the runtime", { skip }, () => {
     await playCancel(client, workerPolicy("ts-guard", "slow"), workers, () => existsSync(join(dir, "slow.log")), dir);
     await client.close();
     child.kill("SIGTERM");
-    assert.equal(await exited, 0, stderr);
+    assert.equal(await exited, TERMINATED, stderr);
     for (const token of server.tokens.values()) assert.ok(!stderr.includes(token), "a token is in the worker's diagnostics");
   });
 

@@ -20,7 +20,7 @@ import reins
 from reins import _http, aio, worker
 from reins.events import ApprovalRequested
 
-from conftest import TESTS, run
+from conftest import TERMINATED, TESTS, run
 from http_runtime import HttpRuntime, Principal, new_token
 
 
@@ -721,7 +721,7 @@ def test_serve_http_in_a_worker_process(server: HttpRuntime) -> None:
         finally:
             client.close()
         process.terminate()
-        assert process.wait(15) == 0
+        assert process.wait(15) == TERMINATED
         stderr = process.stderr.read().decode() if process.stderr else ""
         for token in server.tokens.values():
             assert token not in stderr

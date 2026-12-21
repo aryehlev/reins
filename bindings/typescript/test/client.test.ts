@@ -26,7 +26,7 @@ import {
   tool,
   value,
 } from "../src/index.ts";
-import { connect, deferred, eventually, needRuntime, noRuntime, sleep, step, tempDir } from "./helpers.ts";
+import { connect, deferred, eventually, needRuntime, noRuntime, programFile, sleep, step, tempDir } from "./helpers.ts";
 
 const skip = noRuntime;
 
@@ -277,7 +277,7 @@ describe("the runtime process", () => {
     assert.throws(() => findRuntime(join(dir, "missing")), /missing/);
     mkdirSync(join(dir, "folder"));
     assert.throws(() => findRuntime(join(dir, "folder")), /is a directory/);
-    const fake = join(dir, "reins-runtime");
+    const fake = join(dir, programFile("reins-runtime"));
     writeFileSync(fake, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     assert.equal(findRuntime(fake), fake);
     const saved = { path: process.env["PATH"], runtime: process.env["REINS_RUNTIME"] };

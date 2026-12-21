@@ -24,7 +24,7 @@ import reins
 from reins import aio, tools, worker
 from reins.events import ToolCompleted
 
-from conftest import TESTS, run
+from conftest import TERMINATED, TESTS, run
 from test_http import Logs, start_http
 
 TRANSPORTS = ["pipes", "http"]
@@ -396,7 +396,7 @@ def test_the_worker_sdk_serves_extensions(runtime: str, tmp_path: Path, transpor
         assert process.stdout.readline() == b"ready\n"
         check(*run(main(server.endpoint, server.tokens["host"]), timeout=120))
         process.terminate()
-        assert process.wait(15) == 0
+        assert process.wait(15) == TERMINATED
     finally:
         if process.poll() is None:
             process.kill()

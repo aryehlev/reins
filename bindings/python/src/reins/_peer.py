@@ -258,15 +258,43 @@ def running_threads() -> int:
         return _threads_running
 
 
-def _counted(fn: Callable[..., Any], *args: Any) -> Any:
+def _thread_ended() -> None:
+    """One handler less in a thread; the caller holds the lock."""
     global _threads_running
-    try:
-        return fn(*args)
-    finally:
+    _threads_running -= 1
+    if _threads_running == 0:
+        _threads_idle.notify_all()
+
+
+class _ThreadCall:
+    """One plain-function handler, counted from the moment it is handed to the executor until it returns or is
+    given up before a thread took it: an executor drops a cancelled call it has not started, so the call itself
+    would never say that it ended."""
+
+    def __init__(self) -> None:
+        global _threads_running
+        self._started = False
+        self._given_up = False
+        with _threads_lock:
+            _threads_running += 1
+
+    def run(self, fn: Callable[..., Any], *args: Any) -> Any:
+        with _threads_lock:
+            if self._given_up:
+                return None
+            self._started = True
+        try:
+            return fn(*args)
+        finally:
+            with _threads_idle:
+                _thread_ended()
+
+    def give_up(self) -> None:
+        """Nobody waits for the handler any more: one that no thread took yet does not run."""
         with _threads_idle:
-            _threads_running -= 1
-            if _threads_running == 0:
-                _threads_idle.notify_all()
+            if not self._started and not self._given_up:
+                self._given_up = True
+                _thread_ended()
 
 
 async def threads_stopped(limit: float) -> bool:
@@ -295,13 +323,15 @@ async def threads_stopped(limit: float) -> bool:
 
 async def call_handler(fn: Callable[..., Any], *args: Any) -> Any:
     """Call a handler: coroutine functions on the loop, plain functions in a thread."""
-    global _threads_running
     if is_async(fn):
         result = fn(*args)
     else:
-        with _threads_lock:
-            _threads_running += 1
-        result = await asyncio.to_thread(_counted, fn, *args)
+        call = _ThreadCall()
+        try:
+            result = await asyncio.to_thread(call.run, fn, *args)
+        except BaseException:
+            call.give_up()
+            raise
     if inspect.isawaitable(result):
         result = await result
     return result

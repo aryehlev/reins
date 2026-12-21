@@ -1083,6 +1083,9 @@ async fn discard_removes_a_fork_and_refuses_the_default_workspace() {
 fn git(dir: &Path, args: &[&str]) {
     let status = std::process::Command::new("git")
         .args([
+            // Newer versions of git start maintenance in the background after a commit.
+            "-c",
+            "maintenance.auto=false",
             "-c",
             "user.name=Test Author",
             "-c",
@@ -1375,10 +1378,9 @@ async fn exec_run_runs_only_allowlisted_commands() {
     let pwd = invoke(&tool, ws, json!({"argv": ["pwd"], "cwd": "sub"}))
         .await
         .unwrap();
-    assert_eq!(
-        pwd["stdout"],
-        format!("{}\n", ws.path().join("sub").display())
-    );
+    // The last `inline_bytes` of it, where the temporary directory has a long name (macOS).
+    let whole = format!("{}\n", ws.path().join("sub").display());
+    assert_eq!(pwd["stdout"], whole[whole.len().saturating_sub(64)..]);
     assert_eq!(pwd["exit_code"], 0);
     let escape = invoke(&tool, ws, json!({"argv": ["pwd"], "cwd": ".."}))
         .await

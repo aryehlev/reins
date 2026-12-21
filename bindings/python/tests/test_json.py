@@ -129,9 +129,10 @@ def test_serde_numbers_match_the_rust_implementation():
     assert _json.serde_text(value) == '{"a":[true,null,{"Z":2.5,"z":1}],"b":"\\u0001\u007fé \\"\\\\\\n"}'
 
 
-def test_rust_debug():
-    assert _json.rust_debug('a"b\\\n\t\x00é\u0301') == '"a\\"b\\\\\\n\\t\\0é\\u{301}"'
-    assert _json.rust_debug("a\u09be\uff9e\u200bx\U0001F3FB\u00ad") == '"a\\u{9be}\\u{ff9e}\\u{200b}x\U0001F3FB\\u{ad}"'
+def test_quote():
+    assert _json.quote("a\"b\\\n\t\r\x00'~\x7f\x1f") == '"a\\"b\\\\\\n\\t\\r\\0\'~\\u{7f}\\u{1f}"'
+    # Everything outside ASCII is escaped, so no Unicode table decides.
+    assert _json.quote("é\uff9e\U0001F3FB\ud800") == '"\\u{e9}\\u{ff9e}\\u{1f3fb}\\u{d800}"'
 
 
 def test_lines_up_to_16_mib_with_their_line_feed():

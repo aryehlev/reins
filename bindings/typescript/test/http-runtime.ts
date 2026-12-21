@@ -118,14 +118,18 @@ export class HttpRuntime {
       ...(this.options.args ?? []),
       ...extra,
     ];
+    // Windows has no SIGTERM: there the runtime also serves a pipe (--stdio), and stops at its end.
+    const closeInput = process.platform === "win32";
+    if (closeInput) argv.push("--stdio");
     const stderr = openSync(this.stderrFile, "a");
     let child: ChildProcess;
     try {
-      child = spawn(this.options.runtime, argv, { stdio: ["ignore", "ignore", stderr], ...(this.options.cwd === undefined ? {} : { cwd: this.options.cwd }) });
+      child = spawn(this.options.runtime, argv, { stdio: [closeInput ? "pipe" : "ignore", "ignore", stderr], ...(this.options.cwd === undefined ? {} : { cwd: this.options.cwd }) });
     } finally {
       closeSync(stderr);
     }
     this.child = child;
+    child.stdin?.on("error", () => undefined); // it ended already; its exit tells
     let status: number | null | undefined;
     this.exited = new Promise((resolve) => {
       child.once("exit", (code) => {
@@ -162,15 +166,18 @@ export class HttpRuntime {
     await this.exited;
   }
 
-  /** SIGTERM; the exit status (the runtime exits 0). */
+  /** SIGTERM, or on Windows the end of its input; the exit status (the runtime exits 0). */
   async stop(): Promise<number | null> {
     const child = this.child;
     if (child === undefined) return 0;
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    if (child.exitCode === null && child.signalCode === null) {
+      if (child.stdin !== null) child.stdin.end();
+      else child.kill("SIGTERM");
+    }
     const status = await Promise.race([this.exited, delay(10_000).then(() => "timeout" as const)]);
     if (status === "timeout") {
       await this.kill();
-      throw new Error("the runtime did not exit within 10s of SIGTERM");
+      throw new Error("the runtime did not exit within 10s of the request to stop");
     }
     return status;
   }

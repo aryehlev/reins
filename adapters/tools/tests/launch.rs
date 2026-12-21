@@ -219,7 +219,7 @@ mod unix {
             limit_line(&text, "Max address space"),
             ("4294967296", "4294967296")
         );
-        assert_eq!(limit_line(&text, "Max core file size"), ("0", "0"));
+        assert_eq!(limit_line(&text, "Max core file size"), ("1", "1"));
         // The limit bites: a 2 MiB write stops at 1 MiB.
         let output = block_on(executor.run(
             reins_tools::Command::new(sh("head -c 2097152 /dev/zero > big").to_vec(), dir.path()),
@@ -272,9 +272,10 @@ mod unix {
     }
 
     /// Core dumps are disabled even when the caller allows them: the launcher sets the soft and
-    /// hard `RLIMIT_CORE` to 0, so a crashing program leaves no core file. Revert check:
-    /// without that, the program inherits this process's limit and the crash dumps core
-    /// (`core_pattern` is a file name here).
+    /// hard `RLIMIT_CORE` to 1, so a crashing program neither leaves a core file nor is piped to
+    /// the handler `core_pattern` may name. Revert checks: without that, the program inherits
+    /// this process's limit and the crash dumps core; with 0, it dumps core where `core_pattern`
+    /// is a pipe (Ubuntu's default).
     #[cfg(target_os = "linux")]
     pub fn core_dumps_are_disabled() {
         use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
@@ -290,7 +291,7 @@ mod unix {
         .output()
         .unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert_eq!(limit_line(&text, "Max core file size"), ("0", "0"));
+        assert_eq!(limit_line(&text, "Max core file size"), ("1", "1"));
         let status = launch(Limits::default(), dir.path(), &sh("kill -SEGV $$"))
             .status()
             .unwrap();

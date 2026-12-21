@@ -167,7 +167,8 @@ def missing_programs(doc: Any, values: dict[str, str]) -> list[str]:
             if isinstance(command, list) and command and all(isinstance(item, str) for item in command):
                 for index, item in enumerate(command):
                     named = os.path.isabs(item) and (index == 0 or any(item.startswith(root + os.sep) for root in roots))
-                    if named and not os.path.exists(item):
+                    # Windows: the runtime finds a program named without its ``.exe`` too.
+                    if named and not os.path.exists(item) and not (os.name == "nt" and os.path.exists(item + ".exe")):
                         missing.add(item)
             for member in value.values():
                 walk(member)
@@ -946,10 +947,11 @@ class RemoteWorker:
 
 class Runner:
     def __init__(self, runtime: str, tmp: str, args: list[str], host: Host, *, http: bool = False,
-                 remote: dict[str, Any] | None = None):
+                 remote: dict[str, Any] | None = None, http_lease_ms: int = 1000):
         self.runtime = runtime
         self.tmp = tmp
         self.args = args
+        self.http_lease_ms = http_lease_ms
         self.host = host
         self.saved: dict[str, Any] = {}
         self.client: aio.Client | None = None
@@ -1007,7 +1009,7 @@ class Runner:
             dir=Path(self.tmp, ".http"),
             principals=principals,
             # Short leases make a served handler learn of a cancellation within half a second.
-            http={"lease_ms": 1000, "heartbeat_ms": 1000},
+            http={"lease_ms": self.http_lease_ms, "heartbeat_ms": 1000},
             args=self.args,
             cwd=self.tmp,
         )
@@ -1500,7 +1502,8 @@ async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) ->
             target.write_text(content, encoding="utf-8")
         args = list(doc.get("runtime", {}).get("args", []))
         host = Host(doc.get("host"))
-        runner = Runner(runtime, tmp, args, host, http=http, remote=doc.get("remote_workers"))
+        runner = Runner(runtime, tmp, args, host, http=http, remote=doc.get("remote_workers"),
+                        http_lease_ms=doc.get("runtime", {}).get("http_lease_ms", 1000))
         failure: str | None = None
         try:
             await runner.play(doc)

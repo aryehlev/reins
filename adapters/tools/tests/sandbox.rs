@@ -502,8 +502,11 @@ mod linux {
             [IsolationLevel::None, IsolationLevel::Process]
         );
         let problem = block_on(executor.sandbox_problem()).unwrap();
+        // Where the machine refuses user namespaces, the setup fails before it gets to the mount.
         assert!(
-            problem.contains("home directory") || problem.contains("user namespace"),
+            ["home directory", "user namespace", "unshare:"]
+                .iter()
+                .any(|reason| problem.contains(reason)),
             "{problem}"
         );
         let workspace = tempfile::tempdir().unwrap();

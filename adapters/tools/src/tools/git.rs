@@ -46,7 +46,7 @@ fn git_command(root: &Path, args: Vec<String>) -> Command {
         "-c".to_owned(),
         "log.showSignature=false".to_owned(),
         "-c".to_owned(),
-        format!("safe.directory={}", root.display()),
+        format!("safe.directory={}", crate::path::for_git(root)),
         "-c".to_owned(),
         "core.quotePath=false".to_owned(),
     ];

@@ -897,6 +897,8 @@ async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_wo
         "WORKER_LOG",
         "COPIED",
         "LC_CTYPE",
+        // macOS sets it in every process.
+        "__CF_USER_TEXT_ENCODING",
     ]
     .into_iter()
     .collect();

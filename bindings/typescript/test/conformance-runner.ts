@@ -132,11 +132,11 @@ export function knownFailure(doc: JsonMap, runner: string): boolean {
 /** The repository's root. */
 const REPO = realpathSync(repoRoot);
 
-/** The first executable file called `program` in a directory of PATH. */
+/** The first executable file called `program` (`program.exe` on Windows) in a directory of PATH. */
 function onPath(program: string): string | undefined {
   for (const dir of (process.env["PATH"] ?? "").split(delimiter)) {
     if (dir === "") continue;
-    const candidate = resolve(dir, program);
+    const candidate = resolve(dir, process.platform === "win32" ? `${program}.exe` : program);
     try {
       accessSync(candidate, constants.X_OK);
       if (statSync(candidate).isFile()) return candidate;
@@ -158,7 +158,7 @@ let goTestWorkersBuild: Promise<string> | undefined;
  */
 function goTestWorkers(): Promise<string> {
   goTestWorkersBuild ??= new Promise<string>((resolvePromise, reject) => {
-    const go = onPath(process.platform === "win32" ? "go.exe" : "go");
+    const go = onPath("go");
     if (go === undefined) {
       reject(new Problem("the scenario needs a Go toolchain for {gobin}, and there is no go on PATH"));
       return;
@@ -227,7 +227,9 @@ export function missingPrograms(doc: JsonMap, values: [string, string][]): strin
     if (Array.isArray(command) && command.length > 0 && command.every((item) => typeof item === "string")) {
       (command as string[]).forEach((item, index) => {
         const named = isAbsolute(item) && (index === 0 || roots.some((root) => item.startsWith(root + sep)));
-        if (named && !existsSync(item)) missing.add(item);
+        // Windows: the runtime finds a program named without its .exe too.
+        const found = existsSync(item) || (process.platform === "win32" && existsSync(`${item}.exe`));
+        if (named && !found) missing.add(item);
       });
     }
     for (const member of Object.values(value)) walk(member);
@@ -906,7 +908,7 @@ export class RawConnection {
     await new Promise<void>((resolve, reject) => {
       stdin.write(data, (error) => {
         const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
-        if (code === "EPIPE" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED") {
+        if (code === "EPIPE" || code === "EOF" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED") {
           // The runtime stopped reading, as it does after a connection fault (conformance/README.md:
           // "the runtime stops reading and exits 0"), before it read all of this (a line of 16 MiB and
           // one byte, say). What it did not read is dropped; the next step (closed, receive) says
@@ -1164,6 +1166,7 @@ class Runner {
   private readonly runtime: string;
   private readonly tmp: string;
   private readonly args: string[];
+  private readonly httpLeaseMs: number;
   readonly host: Host;
   // Over HTTP: the runtime serving the endpoint, the clients of the other principals, the
   // background subscriptions and the remote worker processes.
@@ -1174,10 +1177,11 @@ class Runner {
   private readonly background = new Map<string, Collector>();
   private readonly workers: RemoteWorker[] = [];
 
-  constructor(runtime: string, tmp: string, args: string[], host: Host, http = false, remote: JsonMap = {}) {
+  constructor(runtime: string, tmp: string, args: string[], host: Host, http = false, remote: JsonMap = {}, httpLeaseMs = 1000) {
     this.runtime = runtime;
     this.tmp = tmp;
     this.args = args;
+    this.httpLeaseMs = httpLeaseMs;
     this.host = host;
     this.http = http;
     this.remote = remote;
@@ -1225,7 +1229,7 @@ class Runner {
       dir: join(this.tmp, ".http"),
       principals,
       // Short leases make a served handler learn of a cancellation within half a second.
-      http: { lease_ms: 1000, heartbeat_ms: 1000 },
+      http: { lease_ms: this.httpLeaseMs, heartbeat_ms: 1000 },
       args: this.args,
       cwd: this.tmp,
     });
@@ -1748,7 +1752,8 @@ export async function runScenario(source: JsonMap, runtime: string, http = false
     const runtimeSpec = isObject(doc["runtime"]) ? doc["runtime"] : {};
     const args = Array.isArray(runtimeSpec["args"]) ? (runtimeSpec["args"] as string[]) : [];
     const host = new Host(doc["host"]);
-    const runner = new Runner(runtime, tmp, args, host, http, isObject(doc["remote_workers"]) ? doc["remote_workers"] : {});
+    const leaseMs = typeof runtimeSpec["http_lease_ms"] === "number" ? runtimeSpec["http_lease_ms"] : undefined;
+    const runner = new Runner(runtime, tmp, args, host, http, isObject(doc["remote_workers"]) ? doc["remote_workers"] : {}, leaseMs);
     let failure: string | undefined;
     try {
       await runner.play(doc);

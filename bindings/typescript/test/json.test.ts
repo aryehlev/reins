@@ -15,7 +15,7 @@ import {
   jsonEqual,
   parseMessage,
   parseTree,
-  rustDebug,
+  quote,
   serdeNumber,
   serdeText,
   stringify,
@@ -194,12 +194,11 @@ describe("serde text", () => {
     assert.equal(utf8Length("aé€😀"), 1 + 2 + 3 + 4);
   });
 
-  test("Rust's Debug quoting", () => {
-    assert.equal(rustDebug("a\"b\\\n\t\x00é\u0301"), `"a\\"b\\\\\\n\\t\\0é\\u{301}"`);
-    // Other_Grapheme_Extend characters that are not marks (U+09BE is Mc, U+FF9E is Lm) are
-    // escaped by Rust too; an emoji modifier is not.
-    assert.equal(rustDebug("a\u09be\uff9e\u200bx\u{1F3FB}\u00ad"), `"a\\u{9be}\\u{ff9e}\\u{200b}x\u{1F3FB}\\u{ad}"`);
-    assert.equal(rustDebug("tab\there ok"), `"tab\\there ok"`);
+  test("the quoting of the messages", () => {
+    assert.equal(quote("a\"b\\\n\t\r\x00'~\x7f\x1f"), `"a\\"b\\\\\\n\\t\\r\\0'~\\u{7f}\\u{1f}"`);
+    // Everything outside ASCII is escaped, so no Unicode table decides.
+    assert.equal(quote("é\uff9e\u{1F3FB}\ud800"), `"\\u{e9}\\u{ff9e}\\u{1f3fb}\\u{d800}"`);
+    assert.equal(quote("tab\there ok"), `"tab\\there ok"`);
   });
 });
 

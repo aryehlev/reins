@@ -66,12 +66,17 @@ func runtimeBinary(t *testing.T) string {
 }
 
 // TestEachStopPlanStopsARealRuntime runs the stop plan of each system against the real runtime
-// on this one: the Windows plan starts it serving the pipe as well (--stdio) on an input that
+// on this one (where it can run): the Windows plan starts it serving the pipe as well (--stdio) on an input that
 // is never written, and Stop closes that input; the runtime serves HTTP meanwhile and exits
 // with status 0 well within the grace period, as it does on SIGTERM.
 func TestEachStopPlanStopsARealRuntime(t *testing.T) {
 	binary := runtimeBinary(t)
-	for _, goos := range []string{"windows", "linux"} {
+	plans := []string{"windows"}
+	if runtime.GOOS != "windows" {
+		// Windows has no SIGTERM to send.
+		plans = append(plans, "linux")
+	}
+	for _, goos := range plans {
 		t.Run(goos, func(t *testing.T) {
 			server, err := start(Options{Runtime: binary, Dir: t.TempDir(), Principals: []Principal{{Name: "host", Host: true}}}, goos)
 			if err != nil {

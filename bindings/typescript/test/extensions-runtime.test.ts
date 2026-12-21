@@ -42,7 +42,7 @@ import {
   value,
 } from "../src/index.ts";
 import * as tools from "../src/tools.ts";
-import { connect, eventually, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
+import { TERMINATED, connect, eventually, needRuntime, noRuntime, step, tempDir } from "./helpers.ts";
 import { HttpRuntime } from "./http-runtime.ts";
 import { packageDir } from "./paths.ts";
 
@@ -357,7 +357,7 @@ for (const transport of TRANSPORTS) {
         t.after(async () => {
           if (child.exitCode === null && child.signalCode === null) {
             child.kill("SIGTERM");
-            assert.equal(await exited, 0);
+            assert.equal(await exited, TERMINATED);
           }
         });
         let stdout = "";

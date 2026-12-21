@@ -1943,6 +1943,11 @@ impl Inner {
                 if !cell.alive || self.closed.load(Ordering::SeqCst) {
                     return;
                 }
+                // The commit that held the lock may have ended the run, or made it wait for the
+                // host: it gave the lease up, and a run nobody executes holds none.
+                if cell.record.status != RunStatus::Running {
+                    continue;
+                }
                 match self
                     .store
                     .acquire(&active.id, &self.owner, now, now + self.lease_ms)
@@ -1954,6 +1959,7 @@ impl Inner {
                     }
                     Ok(version) if version != cell.version => {
                         self.evict(active, &mut cell);
+                        let _ = self.store.release(&active.id, &self.owner).await;
                         return;
                     }
                     _ => {}

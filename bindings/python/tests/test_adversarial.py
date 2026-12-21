@@ -14,12 +14,13 @@ import json
 import random
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
 import reins
-from reins import _json, _schema, aio
+from reins import _json, _peer, _schema, aio
 from reins.events import EventsPage
 
 from conftest import Tracer, run
@@ -121,12 +122,14 @@ def test_close_with_calls_handlers_and_subscriptions_in_flight() -> None:
     """close fails every call in flight at once with ConnectionClosed, ends subscriptions (a reader waiting
     in another task gets the error), cancels served handlers (coroutines and threads see it), refuses later
     calls, and leaves no task behind."""
+    thread_started = threading.Event()
     thread_saw_cancel = threading.Event()
 
     async def blocks(call: reins.ToolCall, progress: Any) -> Any:
         await asyncio.sleep(3600)
 
     def threaded(call: reins.ToolCall, progress: Any) -> Any:
+        thread_started.set()
         if call.cancelled.wait(30):
             thread_saw_cancel.set()
         return None
@@ -151,6 +154,7 @@ def test_close_with_calls_handlers_and_subscriptions_in_flight() -> None:
             if len(client._conn._handler_tasks) == 2:
                 break
             await asyncio.sleep(0.01)
+        assert await asyncio.to_thread(thread_started.wait, 10)
         began = time.monotonic()
         await client.close()
         assert time.monotonic() - began < 2
@@ -169,6 +173,44 @@ def test_close_with_calls_handlers_and_subscriptions_in_flight() -> None:
             await asyncio.sleep(0.01)
         assert other_tasks() == [], other_tasks()
         fake.check()
+
+    run(main())
+
+
+def test_a_handler_cancelled_before_its_thread_starts_is_not_counted_as_running() -> None:
+    """An executor drops a cancelled call that no thread took yet. The handler never runs, and nothing waits for
+    it: a worker that counted it as running would never report a clean stop. Found by running the test suites
+    side by side on a busy machine."""
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+        entered, release = threading.Event(), threading.Event()
+        ran: list[str] = []
+
+        def holds() -> None:
+            entered.set()
+            release.wait(30)
+            ran.append("holds")
+
+        before = _peer.running_threads()
+        first = asyncio.create_task(_peer.call_handler(holds))
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        second = asyncio.create_task(_peer.call_handler(ran.append, "second"))
+        await asyncio.sleep(0.05)
+        assert _peer.running_threads() == before + 2
+        second.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        assert _peer.running_threads() == before + 1
+        # One that a thread took is counted until it returns, also after its cancellation.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert _peer.running_threads() == before + 1
+        release.set()
+        assert before > 0 or await _peer.threads_stopped(10)
+        assert ran == ["holds"] and _peer.running_threads() == before
 
     run(main())
 

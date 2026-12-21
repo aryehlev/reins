@@ -646,7 +646,7 @@ impl Executor {
         };
         process
             .args(&command.argv[1..])
-            .current_dir(&command.cwd)
+            .current_dir(crate::path::for_programs(&command.cwd))
             .env_clear()
             .envs(&env)
             .stdin(Stdio::null())
@@ -936,6 +936,24 @@ pub fn windows_candidates(name: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The files a worker's or an MCP server's program at `path` may be, in order. On Windows a name
+/// without an extension is tried with `.exe` first (the directory of Node.js, for one, holds a
+/// shell script `npm` too), and any other name with `.exe` after it (`python3.13`); elsewhere
+/// the name is taken as it is.
+pub fn program_candidates(path: PathBuf, windows: bool) -> Vec<PathBuf> {
+    if !windows {
+        return vec![path];
+    }
+    let mut with_exe = path.clone().into_os_string();
+    with_exe.push(".exe");
+    let with_exe = PathBuf::from(with_exe);
+    if path.extension().is_none() {
+        vec![with_exe, path]
+    } else {
+        vec![path, with_exe]
+    }
+}
+
 /// Whether `program` is an absolute Windows path: `C:\x`, `C:/x`, `\\server\share\x`, or
 /// rooted on the current drive (`\x`). A drive-relative `C:x` counts as absolute too: it is
 /// never looked up on `PATH`.
@@ -1022,6 +1040,25 @@ mod tests {
         assert_eq!(refused.code, reins_protocol::ErrorCode::ValidationFailed);
     }
 
+    /// Found on Windows: a worker named by its path without `.exe` was not started.
+    #[test]
+    fn worker_program_candidates() {
+        let candidates = |name: &str, windows| program_candidates(PathBuf::from(name), windows);
+        assert_eq!(candidates("bin/x", false), [PathBuf::from("bin/x")]);
+        assert_eq!(
+            candidates("bin/x", true),
+            [PathBuf::from("bin/x.exe"), PathBuf::from("bin/x")]
+        );
+        assert_eq!(
+            candidates("bin/x.exe", true),
+            [PathBuf::from("bin/x.exe"), PathBuf::from("bin/x.exe.exe")]
+        );
+        assert_eq!(
+            candidates("python3.13", true),
+            [PathBuf::from("python3.13"), PathBuf::from("python3.13.exe")]
+        );
+    }
+
     /// WIN-TOOLS: how a Windows command's program is found, run on every platform through the
     /// pure resolver. Revert check: without the batch refusal `.\gradlew.bat` resolves.
     #[test]
@@ -1045,7 +1082,8 @@ mod tests {
         let dirs = [PathBuf::from("/path/a"), PathBuf::from("/path/b")];
         let cwd = Path::new("/repo");
         let resolve = |program: &str| resolve_windows(program, cwd, &dirs, &exists);
-        let found = |program: &str| resolve(program).unwrap().map(PathBuf::into_os_string);
+        // Compared as paths: on Windows itself `join` separates with `\\`.
+        let found = |program: &str| resolve(program).unwrap();
         // `.exe` first, then `.com`, along `PATH` in order.
         assert_eq!(found("cargo"), Some("/path/b/cargo.exe".into()));
         assert_eq!(found("edit"), Some("/path/a/edit.com".into()));

@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
 // SerdeText writes a decoded value (see Decode) the way the Rust reference implementation's
@@ -179,11 +178,10 @@ func writeExponent(out *strings.Builder, exponent int) {
 	out.WriteString(strconv.Itoa(exponent))
 }
 
-// RustDebug quotes text the way Rust's {:?} formats a str: \0 \t \r \n \\ \" escaped,
-// characters that are not printable or that extend a grapheme (Grapheme_Extend: Mn, Me and
-// Other_Grapheme_Extend, such as U+09BE or U+FF9E) as \u{hex}, the rest as it is. Characters
-// that one language's Unicode tables assign and the other's do not are escaped differently.
-func RustDebug(text string) string {
+// Quote puts text in double quotes for a message: printable ASCII as it is, \0 \t \r \n \\ \"
+// escaped, every other character as \u{hex}. Every language writes the messages of the script
+// controller this way, whatever its Unicode tables are.
+func Quote(text string) string {
 	var out strings.Builder
 	out.WriteByte('"')
 	for _, r := range text {
@@ -201,7 +199,7 @@ func RustDebug(text string) string {
 		case '"':
 			out.WriteString(`\"`)
 		default:
-			if !unicode.IsPrint(r) && r != ' ' || unicode.In(r, unicode.Mn, unicode.Me, unicode.Other_Grapheme_Extend) {
+			if r < ' ' || r > '~' {
 				fmt.Fprintf(&out, `\u{%x}`, r)
 			} else {
 				out.WriteRune(r)

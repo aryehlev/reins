@@ -17,7 +17,10 @@
 //!
 //! * it leads its own process group (it creates one if its parent did not), so that it never
 //!   signals its parent's group;
-//! * it sets `RLIMIT_CORE` to 0 on itself, so neither it nor anything it starts dumps core;
+//! * it sets `RLIMIT_CORE` on itself so that neither it nor anything it starts dumps core: 1 on
+//!   Linux, 0 elsewhere. On Linux 0 stops only core files; where `core_pattern` pipes crashes to
+//!   a handler, the kernel ignores it and treats 1 as the refusal. No core file fits in one byte,
+//!   so 1 stops both;
 //! * it refuses to start anything when its parent is already gone;
 //! * it starts the program in its process group with its own standard input, output and error,
 //!   environment and working directory. With [`Limits`], it starts it through an exec stage, a
@@ -124,7 +127,7 @@ pub const SANDBOX_ARGS: [&str; 7] = [
 /// Resource limits of a launched process (settings `workers.limits` and `tools.limits`). Each
 /// member is optional; an absent one leaves the limit the launcher inherited. A limit is set as
 /// both the soft and the hard limit, lowered to the inherited hard limit when that is lower.
-/// `RLIMIT_CORE` is always 0 and is not a member.
+/// `RLIMIT_CORE` is not a member: core dumps are always disabled.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// The address space in MiB (`RLIMIT_AS`). Linux and the BSDs; refused on macOS, which
@@ -564,7 +567,7 @@ fn launch_main(args: &[OsString]) -> ! {
         setpgid(None, None)
             .unwrap_or_else(|error| fail(format!("cannot start a process group: {error}")));
     }
-    unix::set_limit(rustix::process::Resource::Core, 0)
+    unix::set_limit(rustix::process::Resource::Core, unix::NO_CORE)
         .unwrap_or_else(|error| fail(format!("cannot disable core dumps: {error}")));
     // Orphaned descendants (a `setsid` child whose parent ended) are reparented here, where
     // they are reaped and, when the program ends, killed.
@@ -752,6 +755,11 @@ mod unix {
         command
     }
 
+    /// The `RLIMIT_CORE` that disables core dumps. Linux applies 0 only to core files: with a
+    /// `core_pattern` that pipes crashes to a program it would still dump, unless the limit is 1
+    /// (`do_coredump` in the kernel; `core(5)`), which is also too small for any core file.
+    pub(super) const NO_CORE: u64 = if cfg!(target_os = "linux") { 1 } else { 0 };
+
     /// Set `resource` to `value` as both limits, lowered to the current hard limit.
     pub(super) fn set_limit(resource: Resource, value: u64) -> rustix::io::Result<()> {
         let value = match rustix::process::getrlimit(resource).maximum {
@@ -767,10 +775,10 @@ mod unix {
         )
     }
 
-    /// Set `limits` and `RLIMIT_CORE` 0 on this process.
+    /// Set `limits` on this process and disable its core dumps.
     pub(super) fn apply(limits: &Limits) -> Result<(), String> {
         const MIB: u64 = 1024 * 1024;
-        set_limit(Resource::Core, 0)
+        set_limit(Resource::Core, NO_CORE)
             .map_err(|error| format!("cannot disable core dumps: {error}"))?;
         for (member, value) in limits.members() {
             let (resource, value) = match member {
@@ -1006,6 +1014,20 @@ mod tests {
         parts.iter().map(OsString::from).collect()
     }
 
+    /// An absolute path of this platform.
+    #[cfg(not(windows))]
+    macro_rules! abs {
+        ($path:literal) => {
+            $path
+        };
+    }
+    #[cfg(windows)]
+    macro_rules! abs {
+        ($path:literal) => {
+            concat!("C:", $path)
+        };
+    }
+
     #[test]
     fn launch_arguments_round_trip() {
         let mut limits = Limits::default();
@@ -1015,10 +1037,10 @@ mod tests {
             parent: 42,
             limits,
             sandbox: Some(Sandbox {
-                unshare: PathBuf::from("/usr/bin/unshare"),
-                writable: vec![PathBuf::from("/w/a b"), PathBuf::from("/w/c")],
-                home: Some(PathBuf::from("/home/me")),
-                tmp: PathBuf::from("/tmp"),
+                unshare: PathBuf::from(abs!("/usr/bin/unshare")),
+                writable: vec![PathBuf::from(abs!("/w/a b")), PathBuf::from(abs!("/w/c"))],
+                home: Some(PathBuf::from(abs!("/home/me"))),
+                tmp: PathBuf::from(abs!("/tmp")),
             }),
         };
         let args = launch.args();
@@ -1032,15 +1054,15 @@ mod tests {
                 "--open-files",
                 "64",
                 "--sandbox",
-                "/usr/bin/unshare",
+                abs!("/usr/bin/unshare"),
                 "--write",
-                "/w/a b",
+                abs!("/w/a b"),
                 "--write",
-                "/w/c",
+                abs!("/w/c"),
                 "--home",
-                "/home/me",
+                abs!("/home/me"),
                 "--tmp",
-                "/tmp",
+                abs!("/tmp"),
                 "--",
             ])
         );
@@ -1073,21 +1095,27 @@ mod tests {
                 &["1", "--open-files", "many", "--", "p"][..],
                 "needs a number",
             ),
-            (&["1", "--write", "/w", "--", "p"][..], "go with --sandbox"),
-            (&["1", "--sandbox", "/u", "--", "p"][..], "needs --tmp"),
             (
-                &["1", "--sandbox", "u", "--tmp", "/t", "--", "p"][..],
+                &["1", "--write", abs!("/w"), "--", "p"][..],
+                "go with --sandbox",
+            ),
+            (
+                &["1", "--sandbox", abs!("/u"), "--", "p"][..],
+                "needs --tmp",
+            ),
+            (
+                &["1", "--sandbox", "u", "--tmp", abs!("/t"), "--", "p"][..],
                 "absolute path",
             ),
             (
                 &[
                     "1",
                     "--sandbox",
-                    "/u",
+                    abs!("/u"),
                     "--tmp",
-                    "/t",
+                    abs!("/t"),
                     "--write",
-                    "/",
+                    abs!("/"),
                     "--",
                     "p",
                 ][..],
@@ -1098,7 +1126,7 @@ mod tests {
             assert!(error.contains(wanted), "{args:?}: {error}");
         }
         // The exec stages take no unshare program.
-        let error = Options::parse(&os(&["--sandbox", "/u", "--", "p"]), false).unwrap_err();
+        let error = Options::parse(&os(&["--sandbox", abs!("/u"), "--", "p"]), false).unwrap_err();
         assert!(error.contains("unknown option --sandbox"), "{error}");
     }
 

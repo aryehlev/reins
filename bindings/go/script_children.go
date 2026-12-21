@@ -75,7 +75,7 @@ func (s *ScriptContext) Join(runs ...string) ([]ChildResult, error) {
 		listed := make([]any, len(runs))
 		for index, run := range runs {
 			if !idPattern.MatchString(run) {
-				s.refuse(badArguments("%s is not a run ID", jsonx.RustDebug(run)))
+				s.refuse(badArguments("%s is not a run ID", jsonx.Quote(run)))
 			}
 			if seen[run] {
 				s.refuse(badArguments("the join names the run %s twice", run))

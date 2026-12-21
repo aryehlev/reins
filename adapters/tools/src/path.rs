@@ -176,6 +176,27 @@ pub fn is_git_alias(name: &str) -> bool {
         && trimmed[4..].bytes().all(|byte| byte.is_ascii_digit())
 }
 
+/// `path` as other programs are given it: on Windows without the verbatim prefix that
+/// `std::fs::canonicalize` adds and that many programs (git among them) do not understand, where
+/// Win32 can express the path without it ([`simplify_verbatim`]); elsewhere as it is.
+pub fn for_programs(path: &Path) -> PathBuf {
+    match path.to_str() {
+        Some(text) if cfg!(windows) => PathBuf::from(simplify_verbatim(text).as_ref()),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `root` as a value of git's `safe.directory`: [`for_programs`], with `/` on Windows, as git
+/// writes the paths it compares it with.
+pub(crate) fn for_git(root: &Path) -> String {
+    let root = for_programs(root).to_string_lossy().into_owned();
+    if cfg!(windows) {
+        root.replace('\\', "/")
+    } else {
+        root
+    }
+}
+
 /// A Windows path without its verbatim prefix where Win32 can express it: `\\?\C:\x` becomes
 /// `C:\x` and `\\?\UNC\server\share\x` becomes `\\server\share\x`. A path that Win32 would
 /// read differently without the prefix (a component it rewrites, such as `x.` or `aux`, or `.`
