@@ -527,6 +527,38 @@ async fn a_server_that_exits_while_a_child_holds_its_pipes() {
     fx.server.stop().await;
 }
 
+/// The child has a session of its own, so killing the server's group does not reach it and its
+/// copies of the pipes stay open: the calls end all the same, soon after the server did.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_exits_while_a_detached_child_holds_its_pipes() {
+    if !python() {
+        return;
+    }
+    let fx = hostile(&[]);
+    fx.server.start().await.unwrap();
+    let began = Instant::now();
+    let error = invoke_within(&fx.tool("orphan"), json!({"detached": true}), 60_000)
+        .await
+        .unwrap_err();
+    let child = recorded(&fx, "orphan")[0]["child"].as_u64().unwrap();
+    let ended = std::process::Command::new("kill")
+        .args(["-KILL", &child.to_string()])
+        .status()
+        .unwrap();
+    assert!(ended.success(), "the detached child was still running");
+    assert_eq!(error.code, ErrorCode::UnknownOutcome, "{}", error.message);
+    assert!(error.message.contains("exited"), "{}", error.message);
+    assert!(
+        began.elapsed() < Duration::from_secs(10),
+        "the call waited {:?} for a server that had exited",
+        began.elapsed()
+    );
+    assert!(fx.said("a process it started still holds its output"));
+    still_works(&fx).await;
+    fx.server.stop().await;
+}
+
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 async fn a_server_that_closes_its_input_fails_its_calls_at_once() {

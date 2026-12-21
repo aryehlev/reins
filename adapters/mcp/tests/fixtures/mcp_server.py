@@ -59,6 +59,10 @@ if args.ignore_term:
 
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
+# MCP is UTF-8, whatever the locale says (on Windows Python would use the ANSI code page).
+sys.stdin.reconfigure(encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+
 out_lock = threading.Lock()
 record_lock = threading.Lock()
 cancelled = {}  # request id -> threading.Event

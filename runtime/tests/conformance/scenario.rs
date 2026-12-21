@@ -46,10 +46,7 @@ fn run_with(
     over_http: bool,
 ) -> Result<(), String> {
     let tmp = tempfile::tempdir().map_err(|error| format!("a scratch directory: {error}"))?;
-    let root = tmp
-        .path()
-        .canonicalize()
-        .map_err(|error| format!("the scratch directory: {error}"))?;
+    let root = canonical(tmp.path()).map_err(|error| format!("the scratch directory: {error}"))?;
     let values = placeholders(scenario, &root)?;
     let scenario = substitute(scenario, &values);
     if let Some(missing) = missing_program(&scenario, &values) {
@@ -109,6 +106,12 @@ fn run_with(
     }
 }
 
+/// `path` without links. On Windows also without the `\\?\` prefix, which Go's file patterns do not
+/// understand and which takes the `/` of the scenarios' paths literally.
+fn canonical(path: &Path) -> std::io::Result<PathBuf> {
+    Ok(reins_tools::path::for_programs(&path.canonicalize()?))
+}
+
 /// The values of the placeholders a scenario uses: `{tmp}` (the scenario directory), `{repo}`
 /// (the repository's root), the interpreters `{python}` and `{node}`, looked up on `PATH` only
 /// when the scenario names them, and `{gobin}`, the Go test workers, built the first time a
@@ -116,11 +119,12 @@ fn run_with(
 fn placeholders(scenario: &Value, tmp: &Path) -> Result<Vec<(&'static str, String)>, String> {
     let text = scenario.to_string();
     let mut values = vec![("{tmp}", tmp.to_string_lossy().into_owned())];
-    let repo = crate::conformance_dir()
-        .parent()
-        .expect("conformance/ is inside the repository")
-        .canonicalize()
-        .map_err(|error| format!("the repository's root: {error}"))?;
+    let repo = canonical(
+        crate::conformance_dir()
+            .parent()
+            .expect("conformance/ is inside the repository"),
+    )
+    .map_err(|error| format!("the repository's root: {error}"))?;
     values.push(("{repo}", repo.to_string_lossy().into_owned()));
     for (placeholder, program, what) in [
         ("{python}", "python3", "a Python 3.10 or later"),
@@ -167,7 +171,7 @@ fn go_test_workers(repo: &Path) -> Result<PathBuf, String> {
                     }
                 }
             }
-            let go = on_path(&format!("go{}", std::env::consts::EXE_SUFFIX)).ok_or(
+            let go = on_path("go").ok_or(
                 "the scenario needs a Go toolchain for {gobin}, and there is no go on PATH",
             )?;
             let dir = scratch.join(name);
@@ -211,9 +215,10 @@ fn build_go_mains(go: &Path, module: &Path, pattern: &str, dir: &Path) -> Result
     Ok(())
 }
 
-/// `program` on `PATH`, as an absolute path.
+/// `program` (on Windows `program.exe`) on `PATH`, as an absolute path.
 fn on_path(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
+    let program = &format!("{program}{}", std::env::consts::EXE_SUFFIX);
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
@@ -1649,7 +1654,7 @@ mod tests {
     /// its own directory (without a Go toolchain on `PATH` there is nothing to check).
     #[test]
     fn go_main_packages_are_built_into_one_directory() {
-        let Some(go) = super::on_path(&format!("go{}", std::env::consts::EXE_SUFFIX)) else {
+        let Some(go) = super::on_path("go") else {
             return;
         };
         let module = tempfile::tempdir().unwrap();

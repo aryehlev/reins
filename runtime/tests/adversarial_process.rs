@@ -26,6 +26,14 @@ const OPENAI_KEY: &str = "reins-planted-openai-value-9e2b";
 const OTHER_SECRET: &str = "reins-planted-other-value-77aa";
 const SECRETS: [&str; 3] = [ANTHROPIC_KEY, OPENAI_KEY, OTHER_SECRET];
 
+/// What the baseline environment of a worker holds on Windows besides the names of Unix. (Python
+/// shows every name in capitals there.)
+const WINDOWS_BASELINE: &[&str] = if cfg!(windows) {
+    &["SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "USERPROFILE"]
+} else {
+    &[]
+};
+
 struct Process {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -928,6 +936,7 @@ async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_wo
         "__CF_USER_TEXT_ENCODING",
     ]
     .into_iter()
+    .chain(WINDOWS_BASELINE.iter().copied())
     .collect();
     assert!(names.is_subset(&allowed), "{names:?}");
     process

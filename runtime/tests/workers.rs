@@ -13,6 +13,14 @@ use reins_runtime::{RuntimeOptions, Settings};
 use serde_json::{json, Value};
 use support::*;
 
+/// What the baseline environment of a worker holds on Windows besides the names of Unix. (Python
+/// shows every name in capitals there.)
+const WINDOWS_BASELINE: &[&str] = if cfg!(windows) {
+    &["SYSTEMROOT", "PATHEXT", "TEMP", "TMP", "USERPROFILE"]
+} else {
+    &[]
+};
+
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/harness_demo/workers")
 }
@@ -305,6 +313,7 @@ async fn a_worker_gets_the_baseline_environment_and_its_env_only() {
         "__CF_USER_TEXT_ENCODING",
     ]
     .into_iter()
+    .chain(WINDOWS_BASELINE.iter().copied())
     .collect();
     assert!(
         names.is_subset(&allowed),

@@ -524,6 +524,10 @@ async fn write(
 /// How long the supervisor waits, once the server is gone, for the rest of its standard error.
 const STDERR_FLUSH: Duration = Duration::from_millis(500);
 
+/// How long the supervisor reads what a server that is gone left in its output. It is all there at
+/// once; the bound is for a process that escaped the server's group or job and holds the pipe open.
+const OUTPUT_FLUSH: Duration = Duration::from_secs(2);
+
 async fn supervise(
     (mut child, containment): (Child, Containment),
     stdout: ChildStdout,
@@ -537,14 +541,24 @@ async fn supervise(
     let mut guard = GroupGuard(group);
     let reading = read(stdout, &shared, &outbox, &controls, group);
     tokio::pin!(reading);
+    let mut containment = Some(containment);
     let killed = tokio::select! {
         killed = &mut reading => killed,
         () = process::exited(&mut child) => {
             // The server exited, but its output may stay open: a process it started can hold
-            // its pipes. What is left of its group is killed, so that the output ends; what the
-            // server wrote before it exited is still read.
+            // its pipes. What is left of its group (on Windows, of its job object) is killed, so
+            // that the output ends; what the server wrote before it exited is still read.
             process::signal_group(group, Signal::Kill);
-            reading.await
+            if let Some(containment) = containment.take() {
+                containment.release();
+            }
+            tokio::time::timeout(OUTPUT_FLUSH, reading)
+                .await
+                .unwrap_or_else(|_| {
+                    shared.say("exited, but a process it started still holds its output");
+                    shared.end(Ended::Exited);
+                    false
+                })
         }
     };
     if killed {
@@ -554,7 +568,9 @@ async fn supervise(
     }
     guard.0 = None;
     // On Windows, closing the server's own job object ends whatever is left of its tree.
-    containment.release();
+    if let Some(containment) = containment {
+        containment.release();
+    }
     if let Some(stderr) = stderr {
         let _ = tokio::time::timeout(STDERR_FLUSH, stderr).await;
     }

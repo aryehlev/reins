@@ -504,7 +504,7 @@ def main() -> int:
             return 1
         print(f"{MATRIX} is up to date")
         return 0
-    MATRIX.write_text(text, encoding="utf-8")
+    MATRIX.write_text(text, encoding="utf-8", newline="\n")
     print(f"wrote {MATRIX}")
     return 0
 

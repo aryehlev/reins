@@ -173,14 +173,21 @@ impl Server {
             .append(true)
             .open(self.stderr_file())
             .map_err(|error| format!("the runtime's standard error: {error}"))?;
-        let mut child = Command::new(&self.runtime)
+        let mut command = Command::new(&self.runtime);
+        // Windows has no SIGTERM: there the runtime also serves its standard input, on which
+        // nobody says hello, and closing it is how `stop` asks it to end.
+        if cfg!(windows) {
+            command.arg("--stdio").stdin(Stdio::piped());
+        } else {
+            command.stdin(Stdio::null());
+        }
+        let mut child = command
             .arg("--settings")
             .arg(self.dir.join("settings.json"))
             .args(["--http", listen, "--http-address-file"])
             .arg(self.address_file())
             .args(&self.args)
             .current_dir(&self.cwd)
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr)
             .spawn()
@@ -217,14 +224,17 @@ impl Server {
         }
     }
 
-    /// SIGTERM, then wait for the runtime to exit (it must, with status 0); the exit code.
+    /// SIGTERM (on Windows the end of the input), then wait for the runtime to exit (it must,
+    /// with status 0); the exit code.
     pub fn stop(&self) -> Result<Option<i32>, String> {
         let Some(mut child) = lock(&self.child).take() else {
             return Ok(Some(0));
         };
-        let _ = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
+        if child.stdin.take().is_none() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             match child.try_wait() {
@@ -235,7 +245,7 @@ impl Server {
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err("the runtime did not exit within 10 s of SIGTERM".into());
+                    return Err("the runtime did not exit within 10 s of being asked to".into());
                 }
             }
         }

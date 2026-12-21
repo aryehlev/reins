@@ -69,8 +69,11 @@ async fn a_client_that_stops_reading_does_not_keep_its_connection() {
         }
         // Writes until the connection fails: when the server has closed it.
         let writer = tokio::spawn(async move {
-            while connection.write_all(&pipelined).await.is_ok() {}
-            connected.elapsed()
+            loop {
+                if let Err(error) = connection.write_all(&pipelined).await {
+                    return (connected.elapsed(), error);
+                }
+            }
         });
         stalled.push(writer);
     }
@@ -98,13 +101,13 @@ async fn a_client_that_stops_reading_does_not_keep_its_connection() {
     // Both stalled clients were cut off by the server, and not before their writes had stalled
     // for `write_stall_ms`: they held their connections until then.
     for writer in stalled {
-        let held = tokio::time::timeout(Duration::from_secs(15), writer)
+        let (held, error) = tokio::time::timeout(Duration::from_secs(15), writer)
             .await
             .expect("the server closes a connection whose client reads nothing")
             .unwrap();
         assert!(
             held >= STALL,
-            "a stalled connection was closed after {held:?}"
+            "a stalled connection was closed after {held:?}: {error}"
         );
     }
     server.stop().await;

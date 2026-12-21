@@ -35,6 +35,7 @@ parser.add_argument("--page-size", type=int, default=0, help="list tools in page
 args = parser.parse_args()
 
 out_lock = threading.Lock()
+record_lock = threading.Lock()
 cancelled = {}
 cancel_lock = threading.Lock()
 answers = {}
@@ -45,8 +46,10 @@ starts = 0
 def record(event):
     if not args.state:
         return
-    with open(os.path.join(args.state, "events.jsonl"), "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event) + "\n")
+    # (Appending from several threads at once is not atomic on Windows.)
+    with record_lock:
+        with open(os.path.join(args.state, "events.jsonl"), "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event) + "\n")
 
 
 def count_start():
@@ -233,7 +236,8 @@ def call_tool(id_, params):
     elif name == "orphan":
         # A child that inherits the standard streams outlives the server, which exits without
         # answering: the client must notice the exit although its pipes stay open.
-        child = subprocess.Popen(["sleep", "300"])
+        # With `detached` the child is in a session of its own, out of reach of a kill of the group.
+        child = subprocess.Popen(["sleep", "300"], start_new_session=arguments.get("detached", False))
         record({"event": "orphan", "child": child.pid})
         os._exit(6)
     elif name == "flood_requests":

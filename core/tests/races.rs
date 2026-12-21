@@ -990,7 +990,17 @@ async fn two_engines_share_a_parent_and_its_children() {
                 }
             })
         };
+        // The one child the first engine drives is held until the other engine drives one too:
+        // how soon that is depends on the machine's timers.
+        work_a.held.store(true, Ordering::SeqCst);
         let parent = start_tree(&a, "tree").await;
+        for _ in 0..5000 {
+            if !work_b.executions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        work_a.held.store(false, Ordering::SeqCst);
         check_tree(&harness, &a, &parent, &baseline, &case).await;
         stop.store(true, Ordering::SeqCst);
         recovering.await.unwrap();
