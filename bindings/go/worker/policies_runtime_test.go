@@ -83,16 +83,21 @@ func policyDecisions(t *testing.T, client *reins.Client, run string) [][3]string
 }
 
 // waitForFile waits until the policy worker has written the file of its directory.
-func waitForFile(t *testing.T, dir, name string) string {
+func waitForFile(t *testing.T, dir, name string, want ...string) string {
 	t.Helper()
+	// The worker creates the file before it writes the line, so a read can see it empty or
+	// partly written: wait for one of the wanted contents, and return what is there at the limit.
 	limit := time.Now().Add(20 * time.Second)
 	for {
 		data, err := os.ReadFile(filepath.Join(dir, name))
-		if err == nil {
+		if err == nil && slices.Contains(want, string(data)) {
 			return string(data)
 		}
 		if time.Now().After(limit) {
-			t.Fatalf("the policy worker did not write %s within 20s", name)
+			if err != nil {
+				t.Fatalf("the policy worker did not write %s within 20s", name)
+			}
+			return string(data)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -131,7 +136,7 @@ func playReview(t *testing.T, client *reins.Client, config reins.RunConfig, dir 
 		t.Fatalf("policy.decided %v, want %v", got, want)
 	}
 	if dir != "" {
-		if got := waitForFile(t, dir, "review.log"); got != "note\nerase\nask\n" {
+		if got := waitForFile(t, dir, "review.log", "note\nerase\nask\n"); got != "note\nerase\nask\n" {
 			t.Fatalf("the policy saw %q", got)
 		}
 	}
@@ -156,7 +161,7 @@ func playDeadline(t *testing.T, client *reins.Client, config reins.RunConfig, di
 		t.Fatalf("policy.decided %v, want one deny of note", decisions)
 	}
 	if dir != "" {
-		if ended := waitForFile(t, dir, "slow.ended"); ended != "deadline\n" && ended != "cancelled\n" {
+		if ended := waitForFile(t, dir, "slow.ended", "deadline\n", "cancelled\n"); ended != "deadline\n" && ended != "cancelled\n" {
 			t.Fatalf("slow.ended %q", ended)
 		}
 	}
@@ -185,7 +190,7 @@ func playCancel(t *testing.T, client *reins.Client, config reins.RunConfig, dir 
 		t.Fatalf("Cancel: %+v, %v", cancelled, err)
 	}
 	if dir != "" {
-		if ended := waitForFile(t, dir, "slow.ended"); ended != "cancelled\n" {
+		if ended := waitForFile(t, dir, "slow.ended", "cancelled\n"); ended != "cancelled\n" {
 			t.Fatalf("the query of the cancelled run ended with %q", ended)
 		}
 	}

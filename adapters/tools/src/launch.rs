@@ -25,7 +25,7 @@
 //!   replaces itself with the program, so the program runs under them from its first
 //!   instruction while the resident launcher does not (a memory limit would otherwise bound the
 //!   launcher too). With a [`Sandbox`] the exec stage runs inside new namespaces, through
-//!   `unshare(1)` and `--sandbox-exec` ([`crate::sandbox`]);
+//!   `unshare(1)` and `--sandbox-exec` (the crate's private `sandbox` module);
 //! * it asks for its parent process every [`PARENT_POLL`]; when the parent is gone, however it
 //!   ended, it kills its whole process group with `SIGKILL`, itself included;
 //! * when the program ends, it kills what is left of its group (Linux; on other Unix systems the
@@ -282,7 +282,7 @@ fn member_of(option: &str) -> Option<&'static str> {
 
 /// The sandbox of a launched process (Linux): new namespaces through `unshare`, and a file
 /// system that is read-only except `writable`, with `home` and `tmp` replaced by empty private
-/// directories ([`crate::sandbox`]).
+/// directories (the crate's private `sandbox` module).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sandbox {
     /// The `unshare(1)` program, as an absolute path.
@@ -342,9 +342,12 @@ impl Launch {
     }
 
     /// The launcher's arguments before the program and its arguments:
-    /// `--launch <parent> [--memory-mb N] ... [--sandbox <unshare> [--write <dir>]... [--home
-    /// <dir>] --tmp <dir>] --`. Start `<launcher> <these> <program> <arguments>` with
-    /// `process_group(0)` on Unix.
+    ///
+    /// ```text
+    /// --launch <parent> [--memory-mb N] ... [--sandbox <unshare> [--write <dir>]... [--home <dir>] --tmp <dir>] --
+    /// ```
+    ///
+    /// Start `<launcher> <these> <program> <arguments>` with `process_group(0)` on Unix.
     pub fn args(&self) -> Vec<OsString> {
         let mut args = vec![OsString::from(LAUNCH), self.parent.to_string().into()];
         args.extend(self.limits.args());
