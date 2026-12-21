@@ -56,7 +56,8 @@ TypeScript packages check that the licence is in what they ship.
 
 1. **Names.** Checked read-only on 2026-12-21:
    - crates.io: `reins` is taken by an unrelated crate (version 0.0.1). `reins-protocol`, `reins-core`,
-     `reins-sys`, `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and `reins-runtime` are free.
+     `reins-sys`, `reins-models`, `reins-tools`, `reins-sqlite`, `reins-mcp`, `reins-coding` and
+     `reins-runtime` are free.
    - PyPI: `reins` is taken by an unrelated project (version 0.1.0).
    - npm: `reins` is free.
 
@@ -173,10 +174,11 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    cargo test -p reins --test platform_gates
    ```
 
-   On Windows the tests that need `python3` or a POSIX shell are ignored (`platform_gates` checks that each one is
-   marked); [`release-tests.md`](release-tests.md#gaps) lists what does not run on every platform. The release notes
-   say that **Windows enforces no resource limits**, that macOS does not enforce `memory_mb`, and that only Linux has
-   the sandbox.
+   On Windows the tests that need a POSIX shell do not run, and a plain `cargo test` ignores those that start `python3`;
+   CI runs them with `--ignored` (`platform_gates` checks that each one is marked).
+   [`release-tests.md`](release-tests.md#gaps) lists what does not run on every platform. The release notes say that
+   **Windows enforces no resource limits**, that macOS does not enforce `memory_mb`, and that only Linux has the
+   sandbox.
 
    **On Linux**, the sandbox tests skip, saying so, where user namespaces are not available; on the release
    machine make them fail instead:

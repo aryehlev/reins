@@ -105,7 +105,7 @@ requires nothing.
 |---|---|---|
 | core | `core/tests/week1.rs::a_host_starts_a_task_and_receives_a_structured_result`: the week-1 exit test, with no interactive I/O | in-process |
 | models | `adapters/models/tests/anthropic.rs::missing_credentials_name_the_variable`, `adapters/models/tests/openai.rs::configuration_and_credential_errors`: a missing key is an error that names the variable, never a prompt | in-process |
-| tools | `adapters/tools/tests/exec.rs::runs_argv_and_reports_how_it_ended` and `::timeouts_kill_the_whole_process_group`: commands run with standard input from `/dev/null`, in their own process group | in-process |
+| tools | `adapters/tools/tests/commands.rs::a_command_gets_its_arguments_directory_and_environment` (every platform), `adapters/tools/tests/exec.rs::runs_argv_and_reports_how_it_ended` and `::timeouts_kill_the_whole_process_group`: commands run with standard input from `/dev/null`, in their own process group | in-process |
 | mcp | `adapters/mcp/tests/client.rs::the_program_gets_its_arguments_verbatim_and_only_the_baseline_environment`: a server gets pipes and the baseline environment only | pipes |
 | coding | `coding/tests/exit.rs::the_loop_fixes_a_failing_test_after_one_repair`: the loop needs only its events and reads nothing else | in-process |
 | runtime | `runtime/tests/binary.rs::the_binary_needs_no_terminal_and_no_environment` (new). In a new session (`setsid`, no controlling terminal, `tty_nr` 0) and with an empty environment, the binary serves a host on its pipes and writes nothing else. Also `::the_binary_serves_one_host_on_standard_input_and_output` | pipes |
@@ -416,7 +416,7 @@ These are the limits of the coverage above, and the reasons for them.
    | Platform | Does not run there |
    |---|---|
    | macOS | What macOS does not have: the sandbox (`adapters/tools/tests/sandbox.rs`, `runtime/tests/containment.rs`), the child subreaper, the limit on address space, and the checks that read `/proc` (`adapters/tools/tests/launch.rs` in part). That a worker and what it started end with a killed runtime does run there (`runtime/tests/adversarial_process.rs::a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild`). |
-   | Windows | Tests that need a POSIX shell, signals, `/proc`, symbolic links or named pipes, and the sandbox. Each is marked, which `tests/platform_gates.rs` checks. The Rust tests that start `python3` (153, the conformance runner among them) are ignored by a plain `cargo test`, because Windows installs Python as `python`; CI has a `python3.exe` and runs them with `--ignored`. |
+   | Windows | Tests that need a POSIX shell (`adapters/tools/tests/commands.rs` tests the executor without one), signals, `/proc`, symbolic links or named pipes, and the sandbox. Each is marked, which `tests/platform_gates.rs` checks. The Rust tests that start `python3` (153, the conformance runner among them) are ignored by a plain `cargo test`, because Windows installs Python as `python`; CI has a `python3.exe` and runs them with `--ignored`. |
    | Linux | `sys/tests/job.rs`, the Windows job objects of `reins-sys`, and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`, their use by the runtime. The sandbox tests skip on a machine without user namespaces; the CI job `checks` makes them fail there instead (`REINS_REQUIRE_SANDBOX=1`). |
 
    Where a platform cannot enforce something, a test checks that it is refused:

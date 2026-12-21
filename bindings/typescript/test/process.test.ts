@@ -36,8 +36,14 @@ const durable = (dir: string) => ({ store: `sqlite:${join(dir, "runs.db")}`, sta
 
 describe("the runtime process", { skip: noRuntime }, () => {
   test("a failed write says how the runtime ended", async () => {
-    const client = await Client.connect({ runtime: needRuntime(), log: () => undefined });
-    const waiting = client.result("run", { waitMs: 60_000 });
+    const stall: ControllerFunction = (call) =>
+      new Promise((_, reject) => {
+        call.signal.addEventListener("abort", () => reject(call.signal.reason));
+      });
+    const client = await Client.connect({ runtime: needRuntime(), controllers: { stall }, log: () => undefined });
+    const { run } = await client.start({ config: { controller: hosted("stall") } }, step());
+    // Not answered before the runtime ends: the run is waiting for its controller.
+    const waiting = client.result(run, { waitMs: 60_000 });
     // Writing can fail before the runtime's output ends.
     (client as unknown as { output: Writable }).output.destroy(new Error("broken pipe"));
     process.kill(client.pid!, "SIGKILL");

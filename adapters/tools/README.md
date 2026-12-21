@@ -636,7 +636,8 @@ with `validation_failed`.
 
 The tests run on Linux, macOS and Windows in CI. On macOS the launcher, the parent poll and the limits other than
 `memory_mb` work as on Linux; the sandbox and the child subreaper are for Linux only. On Windows the tests that need
-a POSIX shell or `python3` are ignored. The Windows rules below are therefore also tested on Linux: as pure functions
+a POSIX shell do not run (`tests/commands.rs` tests the executor without one), and those that start `python3` are
+ignored by a plain `cargo test`; CI runs them. The Windows rules below are therefore also tested on Linux: as pure functions
 (names, program lookup, retries), or through a test seam that gives a Linux directory workspace the Windows rules
 (`DirWorkspacesBuilder::platform`, hidden).
 
@@ -707,7 +708,7 @@ a POSIX shell or `python3` are ignored. The Windows rules below are therefore al
 
 `cargo test -p reins-tools` runs offline. The tests that need `git` say so and skip without it.
 `tests/exit.rs` needs `python3` and fails when it is missing, unless `REINS_SKIP_PYTHON_TESTS=1` is
-set, so a machine without it cannot pass the exit test by accident. `tests/launch.rs` and
+set, so a machine without it cannot pass the exit test by accident. `tests/launch.rs`, `tests/commands.rs` and
 `tests/sandbox.rs` are their own launcher (`harness = false`: `main` calls `launch::dispatch()` and then
 a small runner in `tests/launcher/mod.rs` that accepts test names, `--exact`, `--skip` and `--list`).
 The sandbox tests skip, saying so, where the sandbox probe fails (no user namespaces, no `unshare`);
@@ -718,6 +719,7 @@ namespaces runs them.
 |---|---|
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive a command run without a launcher), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
+| `tests/commands.rs` | What the executor does on every platform, with a launcher and without one: arguments (quotes, backslashes, empty, Unicode), working directory, scrubbed environment, no standard input, exit code; a missing program; a command and the child it started both end at the deadline, on cancellation, when the command exits, and when the executor's host is killed (with a launcher). The commands are the test binary itself, so nothing needs a shell. |
 | `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; children that call `setsid` killed (Linux, the launcher is a child subreaper) when the command ends, at the deadline, on cancellation and when the parent is killed; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
 | `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; it works where some mounts lie under others; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |

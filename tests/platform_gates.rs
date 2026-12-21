@@ -1,5 +1,5 @@
 //! Tests that need POSIX facilities say so, so that `cargo test` on Windows skips them with a reason
-//! instead of failing (docs/release-tests.md, "Platform coverage").
+//! instead of failing (docs/release-tests.md, "Gaps").
 //!
 //! The scan reads the test sources of `runtime/tests`, `adapters/*/tests` and `coding/tests` as text.
 //! A test needs a gate when its body, or the body of a function of the same test target that it calls,
