@@ -405,6 +405,7 @@ describe("scripts that misuse their context", () => {
       [(ctx) => ctx.toolIn("ws 2", "read", {}), `"ws 2" is not a workspace ID`],
       [(ctx) => ctx.input(7 as unknown as string), "the prompt of an input action is a string"],
       [(ctx) => ctx.input("p", [1]), `the schema of an input: invalid JSON Schema "[1]": expected a JSON object or a boolean`],
+      [(ctx) => ctx.input("p", "caf\u00e9"), String.raw`the schema of an input: invalid JSON Schema "\"caf\u{e9}\"": expected a JSON object or a boolean`],
       [(ctx) => ctx.checkpoint(7 as unknown as string), "the label of a checkpoint is a string"],
       [(ctx) => ctx.ask("a b", "answer"), `"a b" is not a valid name`],
     ];

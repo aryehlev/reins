@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -201,10 +202,23 @@ func checkVdiffError(t *testing.T, err error, code string, data map[string]any) 
 	}
 }
 
-func TestVerifiedDiffFixtures(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fixtures create symbolic links, which the applier refuses on Windows")
+// otherVdiffMode is a mode in a reins-file line that is not that of a plain file.
+var otherVdiffMode = regexp.MustCompile(`"(?:base|result)_mode":"(?:100755|120000)"`)
+
+// needsPOSIX is whether a fixture has a symbolic link or an executable file, in its trees or in
+// its diff. The applier refuses links on Windows, which has no executable mode either.
+func (f vdiffFixture) needsPOSIX() bool {
+	for _, tree := range []map[string]vdiffEntry{f.Before, f.Expect.After} {
+		for _, entry := range tree {
+			if entry.Kind != "file" {
+				return true
+			}
+		}
 	}
+	return otherVdiffMode.MatchString(f.Diff)
+}
+
+func TestVerifiedDiffFixtures(t *testing.T) {
 	manifest := manifestVdiff(t)
 	dir := filepath.Join(protocolDir(), "fixtures", "vdiff")
 	listed, err := filepath.Glob(filepath.Join(dir, "*.json"))
@@ -234,6 +248,10 @@ func TestVerifiedDiffFixtures(t *testing.T) {
 			var fixture vdiffFixture
 			if err := json.Unmarshal(raw, &fixture); err != nil {
 				t.Fatal(err)
+			}
+			if runtime.GOOS == "windows" && fixture.needsPOSIX() {
+				played["skipped"]++
+				t.Skip("a symbolic link or an executable file, which Windows does not have")
 			}
 			before := vdiffTree(t, fixture.Before)
 			root := filepath.Join(t.TempDir(), "root")
@@ -283,7 +301,7 @@ func TestVerifiedDiffFixtures(t *testing.T) {
 			played["applied"]++
 		})
 	}
-	if played["applied"]+played["refused"] != len(manifest) || played["applied"] == 0 || played["refused"] == 0 {
+	if played["applied"]+played["refused"]+played["skipped"] != len(manifest) || played["applied"] == 0 || played["refused"] == 0 {
 		t.Fatalf("played %v of %d fixtures", played, len(manifest))
 	}
 }

@@ -447,6 +447,19 @@ fn quoted(text: &str) -> String {
     out
 }
 
+/// The JSON of `value` [`quoted`] for a message: its first 80 characters, and `…` when there are
+/// more.
+fn quoted_start(value: &Value) -> String {
+    let written = value.to_string();
+    let start: String = written.chars().take(80).collect();
+    let more = if start.len() < written.len() {
+        "\u{2026}"
+    } else {
+        ""
+    };
+    format!("{}{more}", quoted(&start))
+}
+
 fn parse_name(text: &str) -> Result<Name, ErrorObject> {
     text.parse()
         .map_err(|_| bad_arguments(format!("{} is not a valid name", quoted(text))))
@@ -684,11 +697,16 @@ impl ScriptContext {
         prompt: &str,
         schema: Value,
     ) -> Result<Value, ErrorObject> {
+        // `JsonSchema::new` consumes what it refuses, and its error quotes with `{:?}`.
+        let shown = (!schema.is_object() && !schema.is_boolean()).then(|| quoted_start(&schema));
         match JsonSchema::new(schema) {
             Ok(schema) => self.ask(prompt, Some(schema)).await,
-            Err(error) => {
-                self.refuse(bad_arguments(format!("the schema of an input: {error}")))
-                    .await
+            Err(_) => {
+                let shown = shown.unwrap_or_default();
+                self.refuse(bad_arguments(format!(
+                    "the schema of an input: invalid JSON Schema {shown}: expected a JSON object or a boolean"
+                )))
+                .await
             }
         }
     }
@@ -1673,6 +1691,16 @@ mod tests {
         assert_eq!(
             quoted("\u{e9}\u{ff9e}\u{1f3fb}"),
             r#""\u{e9}\u{ff9e}\u{1f3fb}""#
+        );
+        assert_eq!(quoted_start(&json!("caf\u{e9}")), r#""\"caf\u{e9}\"""#);
+        // Cut after 80 characters, not bytes; the ellipsis is not part of what is quoted.
+        assert_eq!(
+            quoted_start(&json!("\u{e9}".repeat(79))),
+            format!("\"\\\"{}\"\u{2026}", "\\u{e9}".repeat(79))
+        );
+        assert_eq!(
+            quoted_start(&json!("x".repeat(78))),
+            format!("\"\\\"{}\\\"\"", "x".repeat(78))
         );
     }
 

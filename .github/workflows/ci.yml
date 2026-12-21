@@ -153,7 +153,9 @@ jobs:
         run: |
           # Ubuntu's AppArmor policy denies unprivileged user namespaces, which the sandbox needs.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          REINS_REQUIRE_SANDBOX=1 cargo test --locked -p reins-tools --test sandbox
+          export REINS_REQUIRE_SANDBOX=1
+          cargo test --locked -p reins-tools --test sandbox
+          cargo test --locked -p reins-runtime --test containment
       # The conformance suite itself runs with the runtime's and the bindings' tests, in the jobs above.
       - name: Conformance results are up to date
         run: python conformance/tools/matrix.py --check
@@ -188,8 +190,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # `reins-sys` has code on Windows only, so it is checked for that target as well.
           - rust: "1.85.0"
             packages: -p reins-protocol -p reins-core -p reins-sys
+            windows: -p reins-sys
           - rust: "1.88.0"
             packages: -p reins-models -p reins-mcp
           - rust: "1.89.0"
@@ -201,6 +205,10 @@ jobs:
       - run: |
           rustup toolchain install ${{ matrix.rust }} --profile minimal
           cargo +${{ matrix.rust }} check --locked ${{ matrix.packages }}
+      - if: matrix.windows
+        run: |
+          rustup target add x86_64-pc-windows-msvc --toolchain ${{ matrix.rust }}
+          cargo +${{ matrix.rust }} check --locked ${{ matrix.windows }} --target x86_64-pc-windows-msvc
 
   oldest-python:
     name: python 3.10 (ubuntu-latest)

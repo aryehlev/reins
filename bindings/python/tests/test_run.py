@@ -459,6 +459,8 @@ def test_finding_the_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setenv(aio.RUNTIME_ENV, str(other))
     assert aio.find_runtime() == str(other)
     assert aio.find_runtime(binary) == str(binary)
+    # On Windows the path may leave out .exe, as a command there may.
+    assert aio.find_runtime(tmp_path / "reins-runtime") == str(binary)
     with pytest.raises(FileNotFoundError):
         aio.find_runtime(tmp_path / "missing")
     with pytest.raises(IsADirectoryError):

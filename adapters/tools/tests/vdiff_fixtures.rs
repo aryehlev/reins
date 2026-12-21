@@ -14,14 +14,12 @@
 //! Whatever the outcome, a refused diff must leave the directory exactly as it was, and nothing
 //! may be written outside it.
 //!
-//! Unix only: the fixtures create symbolic links and executable files, which a Windows workspace
-//! refuses (`links_unsupported`) or does not have.
+//! On Windows the fixtures with a symbolic link or an executable file are left out ([`playable`]).
 
-#![cfg(unix)]
+mod vdiff_support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use reins_tools::base64_decode;
@@ -29,6 +27,7 @@ use reins_tools::objects::Kind;
 use reins_tools::vdiff::{self, Node};
 use reins_tools::VerifiedDiff;
 use serde_json::Value;
+use vdiff_support::{is_executable, link, playable, relative, set_executable};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/fixtures/vdiff")
@@ -82,18 +81,10 @@ fn materialize(root: &Path, tree: &BTreeMap<String, Node>) {
         let full = root.join(path);
         fs::create_dir_all(full.parent().unwrap()).unwrap();
         match node.kind {
-            Kind::Link => {
-                std::os::unix::fs::symlink(std::str::from_utf8(&node.content).unwrap(), &full)
-                    .unwrap()
-            }
+            Kind::Link => link(&node.content, &full),
             Kind::File | Kind::Exec => {
                 fs::write(&full, &node.content).unwrap();
-                let mode = if node.kind == Kind::Exec {
-                    0o755
-                } else {
-                    0o644
-                };
-                fs::set_permissions(&full, fs::Permissions::from_mode(mode)).unwrap();
+                set_executable(&full, node.kind == Kind::Exec);
             }
         }
     }
@@ -106,7 +97,7 @@ fn read_back(dir: &Path) -> BTreeMap<String, Node> {
     while let Some(next) = stack.pop() {
         for entry in fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
-            let rel = path.strip_prefix(dir).unwrap().to_str().unwrap().to_owned();
+            let rel = relative(dir, &path);
             let meta = fs::symlink_metadata(&path).unwrap();
             let node = if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).unwrap();
@@ -119,7 +110,7 @@ fn read_back(dir: &Path) -> BTreeMap<String, Node> {
                 continue;
             } else {
                 Node {
-                    kind: if meta.permissions().mode() & 0o100 != 0 {
+                    kind: if is_executable(&meta) {
                         Kind::Exec
                     } else {
                         Kind::File
@@ -241,8 +232,8 @@ fn compare(fixture: &Fixture, outcome: &Outcome) -> Result<(), String> {
 #[test]
 fn every_fixture_gives_its_outcome() {
     let mut failures = Vec::new();
-    for fixture in fixtures() {
-        if let Err(why) = compare(&fixture, &play(&fixture)) {
+    for fixture in fixtures().iter().filter(|it| playable(&it.document)) {
+        if let Err(why) = compare(fixture, &play(fixture)) {
             failures.push(format!("{}: {why}", fixture.name));
         }
     }

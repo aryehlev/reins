@@ -2,19 +2,19 @@
 //! exception: the outcome, the error's code and `data` members, a refused diff that changes
 //! nothing, and, for every diff that applies, its reverse that gives the tree back.
 //!
-//! Unix only: the fixtures create symbolic links and executable files.
+//! On Windows the fixtures with a symbolic link or an executable file are left out ([`playable`]).
 
-#![cfg(unix)]
+mod vdiff_support;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use reins_protocol::ErrorCode;
 use reins_tools::base64_decode;
 use reins_tools::VerifiedDiff;
 use serde_json::{json, Value};
+use vdiff_support::{is_executable, link, playable, relative, set_executable};
 
 /// A tree: path → (kind, bytes); a link's bytes are its target.
 type Tree = BTreeMap<String, (String, Vec<u8>)>;
@@ -61,11 +61,10 @@ fn materialize(root: &Path, tree: &Tree) {
         let full = root.join(path);
         fs::create_dir_all(full.parent().unwrap()).unwrap();
         if kind == "link" {
-            std::os::unix::fs::symlink(std::str::from_utf8(content).unwrap(), &full).unwrap();
+            link(content, &full);
         } else {
             fs::write(&full, content).unwrap();
-            let mode = if kind == "exec" { 0o755 } else { 0o644 };
-            fs::set_permissions(&full, fs::Permissions::from_mode(mode)).unwrap();
+            set_executable(&full, kind == "exec");
         }
     }
 }
@@ -76,7 +75,7 @@ fn read_back(dir: &Path) -> Tree {
     while let Some(next) = stack.pop() {
         for entry in fs::read_dir(&next).unwrap() {
             let path = entry.unwrap().path();
-            let rel = path.strip_prefix(dir).unwrap().to_str().unwrap().to_owned();
+            let rel = relative(dir, &path);
             let meta = fs::symlink_metadata(&path).unwrap();
             if meta.file_type().is_symlink() {
                 let target = fs::read_link(&path).unwrap();
@@ -87,11 +86,7 @@ fn read_back(dir: &Path) -> Tree {
             } else if meta.is_dir() {
                 stack.push(path);
             } else {
-                let kind = if meta.permissions().mode() & 0o100 != 0 {
-                    "exec"
-                } else {
-                    "file"
-                };
+                let kind = if is_executable(&meta) { "exec" } else { "file" };
                 tree.insert(rel, (kind.into(), fs::read(&path).unwrap()));
             }
         }
@@ -111,6 +106,9 @@ fn root_with(tree: &Tree) -> (tempfile::TempDir, PathBuf) {
 fn every_fixture_gives_its_outcome_and_reverts() {
     let mut problems = Vec::new();
     for (name, document) in fixtures() {
+        if !playable(&document) {
+            continue;
+        }
         let before = tree_of(&document["before"]);
         let (_tmp, root) = root_with(&before);
         let text = document["diff"].as_str().unwrap();

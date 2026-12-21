@@ -788,14 +788,18 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Tests: ten tests of host-served controllers, tools, models and policies, lost when 1.4 phase 4 rewrote
+  `runtime/tests/served.rs`, are back as `runtime/tests/host_served.rs`; they pass unchanged. `tests/release_page.rs`
+  checks that every test `docs/release-tests.md` and `docs/missing-primitives.md` name exists. The runtime's sandbox
+  tests fail instead of skipping under `REINS_REQUIRE_SANDBOX=1`, and CI runs them so.
 - **Tests on Windows and macOS.** `.github/workflows/ci.yml` runs the tests of every crate and binding on Linux,
   Windows and macOS, the Linux sandbox tests, the Go race detector, the oldest supported Python and the minimum Rust
   versions. It uses no secret, calls no model provider and publishes nothing.
 - Go worker SDK, Windows: `Serve` no longer calls `SetStdHandle`. `os.Stdout` and `syscall.Stdout` still go to
   standard error, so Go code and child processes cannot write into the protocol; C code linked into a worker can.
   No package of this repository makes a foreign call of its own any more.
-- `examples/port` runs on Windows and macOS too: its worker ends a command by its process where there are no process
-  groups, and passes on the variables the toolchains need on Windows.
+- `examples/port` runs on Windows and macOS too: its worker ends a command with its process tree where there are no
+  process groups, and passes on the variables the toolchains need on Windows.
 - Python and TypeScript packages: the READMEs link to the repository with absolute links, which also work on the
   package pages.
 - Rust crates: `homepage` is gone from the manifests, because it repeated `repository`.
@@ -902,14 +906,16 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   CI, each with a test:
   - `reins-tools`: on a Linux machine whose `core_pattern` pipes core dumps to a program (Ubuntu, Fedora), the
     launcher did not turn them off: there the kernel ignores a core size limit of 0 and only a limit of 1 refuses
-    the dump. The launcher now sets 1 on Linux (`adapters/tools/tests/launch.rs`).
+    the dump. The launcher now sets 1 on Linux, unless it inherits a hard limit of 0 that it may not raise
+    (`adapters/tools/tests/launch.rs`).
   - `reins-tools`, Windows: a disposable workspace of a git repository was a plain copy without its history,
     because `git clone` does not understand the `\\?\` prefix of a canonical path. Paths that go to other programs
     (git, the working directory of a command) are now given in their ordinary form.
   - `reins-runtime` over HTTP: a request body over the limit was answered and the connection closed at once, so
     on Windows (and now and then elsewhere) the client could lose the answer to a connection reset. The runtime
     now reads and drops the rest of a refused request's body for at most 2 s
-    (`http_hardening.rs::a_refused_body_is_read_until_the_client_closes`).
+    (`http_hardening.rs::a_refused_body_is_read_until_the_client_closes`,
+    `::a_refused_body_that_was_read_does_not_delay_the_stop`).
   - `reins-core`: a lease renewal that waited while its run finished or began to wait for a person could take the
     lease back. Another engine then could not resume the run until that lease ran out
     (`resilience.rs::a_renewal_does_not_take_back_a_lease_that_was_given_up`).
@@ -927,13 +933,18 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - TypeScript, Windows: `findRuntime` did not find `reins-runtime.exe` on `PATH`. TypeScript and Python now also
     accept a path to the runtime without `.exe`.
   - Go, Python, TypeScript: when the runtime died and writing to it failed before its output ended, the error said
-    only that the write failed. It now says how the runtime ended, as it did in the other order.
+    only that the write failed. It now says how the runtime ended, as it did in the other order (Go
+    `TestAFailedWriteSaysHowTheRuntimeEnded`, Python `test_a_failed_write_says_how_the_runtime_ended`, TypeScript
+    "a failed write says how the runtime ended").
+  - `examples/port`, Windows: the parity worker could not start or stop its commands. It now ends a command with
+    what it started, and a child that keeps a command's output open no longer holds the worker
+    (`TestTheWorkerEndsWhatAProgramLeftBehind`).
   - Python: a plain-function handler that was cancelled before a thread took it was counted as running for ever, so
     `serve` and `serve_http` waited their whole grace and reported an unclean stop
     (`test_a_handler_cancelled_before_its_thread_starts_is_not_counted_as_running`).
   - The script controllers of every language quoted names in messages as Rust's `Debug` does, which depends on the
-    toolchain's Unicode version. One rule now holds in all four: printable ASCII as it is, everything else as
-    `\u{…}`.
+    toolchain's Unicode version. One rule now holds in all four: printable ASCII as it is, except that `"` and `\`
+    get a backslash; NUL, tab, carriage return and line feed as `\0`, `\t`, `\r`, `\n`; everything else as `\u{…}`.
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at
@@ -1002,7 +1013,7 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   the pipe host serves, and an HTTP `resume`, `resolve` or `signal` could recover a run whose controller is the
   pipe host's. Tests: `runtime/tests/mixed_mode.rs`.
 - `reins-runtime`: a finish output that fit a reply but not the final event made the run's `result` `internal`
-  for ever, on both transports. Test: `runtime/tests/adversarial_host.rs::a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision`.
+  for ever, on both transports. Test: `runtime/tests/adversarial_host.rs::a_result_always_fits_the_line_limit_on_both_transports`.
 - `reins-runtime`: the remote-worker steps ignored the query string; a `delta` or reply body shaped as a
   request failed the leased request; a granted lease carried `Retry-After`; a body nested exactly 128 levels
   deep was refused as `not_json`, and a pipe line 128 deep closed the connection; a remote worker's name could
@@ -1149,7 +1160,7 @@ version 1 (`min` 1, `max` 1), at revision 1.2.
 - Tested on Linux only. `reins-tools` does not support Windows; workers are tied to the runtime's lifetime
   (`PR_SET_PDEATHSIG`) on Linux only; macOS and Windows are not tested. (Step 8 work under Unreleased gives
   `reins-tools` its Windows rules, tested on Linux, and builds and links every crate for Windows and
-  type-checks macOS; no test has been run on either yet. Since phase 3 every worker starts through a
+  type-checks macOS; step 9 runs the tests on both in CI. Since phase 3 every worker starts through a
   resident launcher that ends with the runtime: by a parent poll on Linux and macOS, by kill-on-close job
   objects on Windows.)
 - The live smoke tests against model APIs are opt-in and were not run for this version; every other test is

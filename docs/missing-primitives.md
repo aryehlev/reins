@@ -329,7 +329,7 @@ blocks the runtime; each is worked around as described, and `runtime/README.md` 
   The runtime sends that time as the query's `deadline_ms` and sends `cancel` for the query when the engine
   stops waiting; a late reply is discarded and the query denies. Tested by
   `core/tests/deadlines.rs::a_policy_is_given_the_time_the_engine_waits`, `::a_policy_query_is_cancelled_with_its_run`
-  and `runtime/tests/served.rs::a_host_policy_is_told_the_time_the_engine_waits_and_a_query_given_up_is_cancelled`.
+  and `runtime/tests/host_served.rs::a_host_policy_is_told_the_time_the_engine_waits_and_a_query_given_up_is_cancelled`.
 
 ### R5. A run configuration can choose which environment variable is sent as a credential (resolved in step 5)
 
@@ -446,7 +446,7 @@ behaviour.
   `Capability.Deadline`, `DecideCall.deadlineMs` and `deadline`, with the handler's abort signal. Tested by
   `core/tests/deadlines.rs` (`decide_requests_carry_the_remaining_deadline`, `without_the_capability_no_deadline_is_sent`,
   `a_resent_request_differs_only_in_deadline_ms`),
-  `runtime/tests/served.rs::a_host_controller_that_negotiated_deadline_is_told_the_time_the_engine_waits`,
+  `runtime/tests/host_served.rs::a_host_controller_that_negotiated_deadline_is_told_the_time_the_engine_waits`,
   `runtime/tests/workers.rs::a_decide_resent_to_a_restarted_worker_carries_less_time`,
   `runtime/tests/remote_workers.rs::a_leased_decide_carries_the_time_left`, Go
   `TestServedControllerContextHasTheDecideDeadline`, Python `test_served_controller_is_cancelled_at_its_deadline`,
@@ -658,7 +658,7 @@ Each entry was checked against the code as it stands after step 5, and against w
     instead under `REINS_REQUIRE_SANDBOX=1`), `core/tests/permissions.rs`
     (`a_tool_that_is_not_contained_is_disabled_with_reason_not_contained`,
     `machine_reason_is_kept_for_unavailable_levels`, `a_start_with_an_unavailable_workspace_kind_says_workspace`),
-    `runtime/tests/served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
+    `runtime/tests/host_served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
     `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`, and the
     conformance scenario `permissions-isolation-not-contained` in all four runners.
   * Limits of the resolution: the sandbox is Linux only; at `process`, a descendant that calls `setsid` leaves the
@@ -961,7 +961,7 @@ bindings describe in their READMEs.
   `isolation_unavailable`, `data.reason` `not_contained`, `data.tool` and `data.isolation`; the default `accept`
   keeps the peer's claim, as in revision 1.3. Played by the scenario `permissions-isolation-not-contained` in all
   four runners, and tested over a pipe and over HTTP
-  (`runtime/tests/served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
+  (`runtime/tests/host_served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,
   `runtime/tests/remote_workers.rs::refused_peer_claims_disable_remote_tools_that_declare_isolation`).
 
 ### S8. Whether `cancel` follows a connection fault was unspecified (clarified in step 6)
@@ -1082,7 +1082,7 @@ defect and nine places where the specification said too little, all resolved in 
 | Review 2, 4, 8 | Remote-worker steps ignored query parameters; a `delta` or `reply` body that was a request (`op`) failed the leased request, where a pipe answers such a line and leaves the request pending; a `Lease` granted to a principal whose waits were full carried `Retry-After`. | Sections 11.3 and 11.6: no query on worker steps, a request-shaped body refused as on a pipe without effect (`unsupported_op` listed for `stream` and `reply` in `openapi.yaml`), `Retry-After` with a 204 only. Fixtures `http/lease/query-parameter.json`, `http/reply/request-shaped.json`. | `runtime/tests/remote_workers.rs::a_step_whose_body_is_a_request_has_no_effect`, `::remote_worker_steps_take_no_query_and_a_granted_lease_has_no_retry_after`, `runtime/tests/http_fixtures.rs` |
 | Review 5, 12 | A message nested exactly 128 levels, which section 12 says is enough, was refused: over HTTP as `not_json`, on a pipe as a line that is not JSON, closing the connection. | `reins-protocol` reads 128 levels; a deeper message is a JSON text that fails step 7 with `invalid_message` and `data.path` at the first value nested too deeply (a connection fault only without a readable `id`), on both transports; the SQLite store keeps documents up to 160 levels. Sections 11.3, 11.7 and 12 (rule 8). | `protocol/src/codec.rs::tests::a_text_nests_128_levels_and_no_more`, `runtime/tests/adversarial_host.rs::a_message_nests_128_levels_and_a_deeper_request_fails_alone`, `runtime/tests/http_hardening.rs::a_body_nests_128_levels_and_a_deeper_one_fails_at_its_value`, `adapters/sqlite/src/lib.rs::tests::the_depth_limit_is_the_one_the_store_reads` |
 | Review 9 | `data.path` of a `validation_failed` at stage `config` had three bases: `/controller/options/...` (core), `/workers/<name>` (process workers) and `/config/workers/<name>` (remote workers). | Every such path points into the params of `start` and starts with `/config`; section 4.3 says so. | `core/tests/extensions.rs::a_factory_that_refuses_its_options_points_at_the_member`, `coding/tests/adversarial_options.rs`, `runtime/tests/workers.rs::workers_that_cannot_be_started_refuse_start` |
-| Review 11 | A `finish` whose output filled a decide reply completed the run, but its `result` and final event, which carry the output inline, no longer fit in a message: `result` answered `internal` for ever. | The runtime refuses at the decision a `finish` output larger than 15 MiB of JSON (1 MiB short of a line): the run fails with `controller_failed`, `data.cause` `internal`, and its result can be read. What remains is H6. | `runtime/tests/adversarial_host.rs::a_finish_whose_result_could_not_be_written_fails_the_run_at_the_decision` |
+| Review 11 | A `finish` whose output filled a decide reply completed the run, but its `result` and final event, which carry the output inline, no longer fit in a message: `result` answered `internal` for ever. | The runtime refuses at the decision a `finish` output larger than 15 MiB of JSON (1 MiB short of a line): the run fails with `controller_failed`, `data.cause` `internal`, and its result can be read. What remains is H6. | `runtime/tests/adversarial_host.rs::a_result_always_fits_the_line_limit_on_both_transports` |
 | Review 13 | The Python and TypeScript worker SDKs read a token from `REINS_TOKEN` and left it in the environment, so every process a handler started inherited it. | `serve_http` and `serveHTTP` remove `REINS_TOKEN` from the environment once they have read their settings, whether they used it or not (as `host.sh` does); `REINS_TOKEN_FILE` stays the better choice. | `bindings/python/tests/test_http.py::test_serve_http_takes_the_token_out_of_the_environment`, `bindings/typescript/test/http.test.ts::"serveHTTP takes the token out of the environment"` |
 | Clients, renewals and `Retry-After` | A renewal answered with a tiny `expires_in_ms` made a tight renew loop (hundreds a second) in every client; a renewal that got no answer was bounded by the request timeout (120 s) rather than by the lease, so the handler of an expired lease ran on; a `Retry-After` of up to 2^31 - 1 s on a refused request was waited for, bounded only by the caller's deadline. | The clients renew at most every 100 ms; a renewal takes no longer than the lease has left, at least a second; a refusal whose `Retry-After` is longer than the request timeout is returned at once instead of waited for (section 11.7 forbids sending the request sooner, so waiting or giving up are the only choices). A worker's lease loop still waits out a `Retry-After` until it is stopped. No change to the protocol. | `bindings/go/http_faults_test.go::TestHTTPFaultsRenewalsAreBounded`, `::TestHTTPFaultsStatusesRetryAfterAndTheToken`, `bindings/python/tests/test_http_faults.py::test_renewals_are_bounded`, `::test_statuses_retry_after_and_the_token`, `bindings/typescript/test/http-faults.test.ts::"renewals are bounded"`, `::"statuses, Retry-After and the token"`, `examples/raw/test_raw_http_faults.py::test_ruby_worker_renews_a_tiny_lease_at_most_ten_times_a_second` |
 
@@ -1473,7 +1473,7 @@ Child runs themselves (items C1 to C21 of the design) were never an entry of thi
 | C1 | The capability `children`, offered unless `children.enabled` is `false` | `core/src/engine/children.rs`; `runtime/tests/host.rs::children_are_not_offered_when_the_settings_turn_them_off`; scenario `children-not-negotiated` |
 | C2 | `spawn` as an effect: checks in a fixed order (`fan_out`, `duplicate_key`, `grant_not_held`, `unknown_controller`, `budget`, `run_exists`), all children or none, child run IDs `<effect>/<key>` (above 179 characters: the first 100 characters of the effect, `/~` and 16 hex digits of a SHA-256) | `core/src/ids.rs::child_run_id`, `core/src/engine/children.rs`; `core/tests/spawn.rs` |
 | C3 | `ChildSettings` and the runtime's `children.*`: `per_spawn` 8 (1 to 64), `per_run` 32 (1 to 256), `depth` 2 (1 to 8), `concurrency` 4 (1 to 64), `engine_active` 64 (1 to 1024), `output_bytes` 1 MiB (1024 to 8 MiB), `join_bytes` 8 MiB (64 KiB to 12 MiB) | `core/src/engine/children.rs`; `runtime/src/settings.rs` (an out-of-bounds value is refused at load, naming the path) |
-| C4 | Budget shares and reservations; `budget_exceeded.reserved` | `children.rs::integer_shares`, `::cost_shares`; section 10.8 |
+| C4 | Budget shares and reservations; `budget_exceeded.reserved` | `core/src/engine/children.rs::integer_shares`, `::cost_shares`; section 10.8 |
 | C5 | A child's configuration and controller (any controller of the parent's source, `unknown_controller` otherwise) | `core/tests/spawn.rs`; scenario `children-validation` |
 | C6 | `Phase::Join`, the join errors (`not_a_child`, `already_joined`, `too_large`), no join deadline | `core/tests/spawn.rs`; fixture `join-error-not-a-child.json` |
 | C7 | Admission under `max_concurrency` and `children.engine_active`; a supervisor on the engine's watch tick | `core/tests/children.rs`; scenario `children-concurrency` |
@@ -1512,7 +1512,8 @@ Child runs themselves (items C1 to C21 of the design) were never an entry of thi
   before the assignment escapes it; the launcher has no such window). MCP servers are contained the same way.
 * **Workers dying with the runtime on macOS (MACOS).** The launcher polls `getppid` every 100 ms and ends its
   group when its parent is gone; this is the one Unix code path (Linux runs it in the tests). `memory_mb` is
-  refused on macOS, naming the member. Type-checked only.
+  refused on macOS, naming the member. The tests run on macOS in CI (`runtime/tests/adversarial_process.rs`,
+  `runtime/tests/binary.rs`).
 * **MCP over Streamable HTTP (MCP-HTTP).** `reins-mcp` reaches a server by `url` with a bearer token read from a
   file or a variable at start (sent to that URL only, never in an event, error or log line), with the legacy
   Streamable HTTP fallback and bounds on every answer (`mcp.http.max_response_bytes`, `max_notifications`,

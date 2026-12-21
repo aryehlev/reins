@@ -190,6 +190,21 @@ mod unix {
         (fields.next().unwrap(), fields.next().unwrap())
     }
 
+    /// The core limit the launcher sets: 1, or 0 where the tests run below a hard limit of 0 that
+    /// they may not raise.
+    #[cfg(target_os = "linux")]
+    fn core_limit() -> &'static str {
+        let allowed = Command::new("sh")
+            .args(["-c", "ulimit -c 1 2>/dev/null"])
+            .status()
+            .unwrap();
+        if allowed.success() {
+            "1"
+        } else {
+            "0"
+        }
+    }
+
     /// The limits are those of the program from its first instruction: `/proc/self/limits` of
     /// the program itself shows them as soft and hard limits, and a write past `file_size_mb`
     /// fails. Revert check: without the exec stage's `apply`, the limits are unlimited.
@@ -219,7 +234,8 @@ mod unix {
             limit_line(&text, "Max address space"),
             ("4294967296", "4294967296")
         );
-        assert_eq!(limit_line(&text, "Max core file size"), ("1", "1"));
+        let core = core_limit();
+        assert_eq!(limit_line(&text, "Max core file size"), (core, core));
         // The limit bites: a 2 MiB write stops at 1 MiB.
         let output = block_on(executor.run(
             reins_tools::Command::new(sh("head -c 2097152 /dev/zero > big").to_vec(), dir.path()),
@@ -272,7 +288,7 @@ mod unix {
     }
 
     /// Core dumps are disabled even when the caller allows them: the launcher sets the soft and
-    /// hard `RLIMIT_CORE` to 1, so a crashing program neither leaves a core file nor is piped to
+    /// hard `RLIMIT_CORE` to 1 (see [`core_limit`]), so a crashing program neither leaves a core file nor is piped to
     /// the handler `core_pattern` may name. Revert checks: without that, the program inherits
     /// this process's limit and the crash dumps core; with 0, it dumps core where `core_pattern`
     /// is a pipe (Ubuntu's default).
@@ -291,7 +307,8 @@ mod unix {
         .output()
         .unwrap();
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert_eq!(limit_line(&text, "Max core file size"), ("1", "1"));
+        let core = core_limit();
+        assert_eq!(limit_line(&text, "Max core file size"), (core, core));
         let status = launch(Limits::default(), dir.path(), &sh("kill -SEGV $$"))
             .status()
             .unwrap();

@@ -4,7 +4,7 @@
   "name": "workers-remote-durable-lease",
   "category": "workers",
   "title": "A durable lease of a call that is not idempotent survives a restart of the runtime, and its reply is applied",
-  "description": "Over HTTP the host's tool charge, which is not idempotent, is served by the runner's remote worker, which lists the worker capability durable_leases (protocol section 11.6, revision 1.4). Its reply is held until the release step. The runtime is killed while the lease is held and started again on the same SQLite file; the worker keeps the work and renews the restored lease, the run is resumed, and once released the worker's reply decides the reconciliation: effect.reconciled with outcome applied, then tool.completed, and the controller receives the value. The tool ran exactly once.",
+  "description": "Over HTTP the host's tool charge, which is not idempotent, is served by the runner's remote worker, which lists the worker capability durable_leases (protocol section 11.6, revision 1.4). Its reply is held until the release step. The runtime is killed while the lease is held and started again on the same SQLite file; the worker keeps the work, the run is resumed, and once released the worker's reply decides the reconciliation: effect.reconciled with outcome applied, then tool.completed, and the controller receives the value. The tool ran exactly once. The lease is long enough for a slow restart, so nothing here waits for a renewal; runtime/tests/lease_restart.rs covers the renewal of a restored lease.",
   "spec": ["11.6", "10.3", "3.3"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",

@@ -20,7 +20,8 @@
 //! * it sets `RLIMIT_CORE` on itself so that neither it nor anything it starts dumps core: 1 on
 //!   Linux, 0 elsewhere. On Linux 0 stops only core files; where `core_pattern` pipes crashes to
 //!   a handler, the kernel ignores it and treats 1 as the refusal. No core file fits in one byte,
-//!   so 1 stops both;
+//!   so 1 stops both. An unprivileged launcher that inherits a hard limit of 0 cannot raise it and
+//!   keeps 0;
 //! * it refuses to start anything when its parent is already gone;
 //! * it starts the program in its process group with its own standard input, output and error,
 //!   environment and working directory. With [`Limits`], it starts it through an exec stage, a
@@ -127,7 +128,8 @@ pub const SANDBOX_ARGS: [&str; 7] = [
 /// Resource limits of a launched process (settings `workers.limits` and `tools.limits`). Each
 /// member is optional; an absent one leaves the limit the launcher inherited. A limit is set as
 /// both the soft and the hard limit, lowered to the inherited hard limit when that is lower.
-/// `RLIMIT_CORE` is not a member: core dumps are always disabled.
+/// `RLIMIT_CORE` is not a member: core files are always disabled, and crash handlers too unless
+/// the launcher inherits a hard limit of 0 (see the module).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Limits {
     /// The address space in MiB (`RLIMIT_AS`). Linux and the BSDs; refused on macOS, which
@@ -567,7 +569,7 @@ fn launch_main(args: &[OsString]) -> ! {
         setpgid(None, None)
             .unwrap_or_else(|error| fail(format!("cannot start a process group: {error}")));
     }
-    unix::set_limit(rustix::process::Resource::Core, unix::NO_CORE)
+    unix::disable_core_dumps()
         .unwrap_or_else(|error| fail(format!("cannot disable core dumps: {error}")));
     // Orphaned descendants (a `setsid` child whose parent ended) are reparented here, where
     // they are reaped and, when the program ends, killed.
@@ -775,11 +777,22 @@ mod unix {
         )
     }
 
+    /// Set the limit that disables core dumps. A hard limit cannot be raised without privilege,
+    /// so below an inherited hard limit of 0 it stays 0: no core file, but on Linux a handler
+    /// that `core_pattern` pipes crashes to still gets them, as without the launcher.
+    pub(super) fn disable_core_dumps() -> rustix::io::Result<()> {
+        let limit = Rlimit {
+            current: Some(NO_CORE),
+            maximum: Some(NO_CORE),
+        };
+        rustix::process::setrlimit(Resource::Core, limit)
+            .or_else(|_| set_limit(Resource::Core, NO_CORE))
+    }
+
     /// Set `limits` on this process and disable its core dumps.
     pub(super) fn apply(limits: &Limits) -> Result<(), String> {
         const MIB: u64 = 1024 * 1024;
-        set_limit(Resource::Core, NO_CORE)
-            .map_err(|error| format!("cannot disable core dumps: {error}"))?;
+        disable_core_dumps().map_err(|error| format!("cannot disable core dumps: {error}"))?;
         for (member, value) in limits.members() {
             let (resource, value) = match member {
                 #[cfg(not(target_os = "openbsd"))]

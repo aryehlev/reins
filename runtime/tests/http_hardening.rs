@@ -315,6 +315,36 @@ async fn a_refused_body_is_read_until_the_client_closes() {
     server.stop().await;
 }
 
+/// A refused request whose body was read to its end leaves nothing to wait for: the connection
+/// closes at once when the server stops. Revert check: when every refused request with a body
+/// lingers, the end comes two seconds later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_body_that_was_read_does_not_delay_the_stop() {
+    let server = Server::start().await;
+    let auth = server.host_auth();
+    let mut connection = TcpStream::connect(server.address).await.unwrap();
+    let request = format!(
+        "POST /v1/runs HTTP/1.1\r\nHost: x\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]"
+    );
+    connection.write_all(request.as_bytes()).await.unwrap();
+    let mut answer = Vec::new();
+    let mut chunk = [0; 4096];
+    while !answer.ends_with(b"}") {
+        let read = tokio::time::timeout(EXCHANGE, connection.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(read, 0, "closed before the answer");
+        answer.extend_from_slice(&chunk[..read]);
+    }
+    let answer = String::from_utf8(answer).unwrap();
+    assert_eq!(statuses(&answer), vec![400], "{answer}");
+    let began = Instant::now();
+    server.stop().await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
 /// Every host operation and remote-worker step, with a path and a body that would be refused
 /// at step 6 or 7 if it got there.
 fn every_route() -> Vec<(&'static str, String, bool)> {

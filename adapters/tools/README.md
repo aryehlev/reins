@@ -448,7 +448,8 @@ process group of its own. The launcher
 
 * leads its process group and stays resident while the command runs;
 * sets `RLIMIT_CORE` so that neither it nor the command dumps core: 0, and on Linux 1, which also stops a
-  `core_pattern` that pipes crashes to a handler (the kernel ignores 0 there);
+  `core_pattern` that pipes crashes to a handler (the kernel ignores 0 there); an unprivileged launcher that
+  inherits a hard limit of 0 cannot raise it, so there such a handler still gets the crash;
 * refuses to start anything (exit 125) when the process that started it is already gone;
 * asks for its parent process every 100 ms (`getppid` through the standard library, the same code on
   Linux, macOS and the BSDs) and, when the parent is gone however it ended (`SIGKILL` included),

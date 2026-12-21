@@ -10,6 +10,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import stat
 from pathlib import Path
 from typing import Any
@@ -22,8 +23,6 @@ from reins.vdiff import MODE_FILE, MODE_LINK, VerifiedDiff
 from conftest import PROTOCOL
 
 VDIFF = PROTOCOL / "fixtures" / "vdiff"
-
-pytestmark = pytest.mark.skipif(os.name == "nt", reason="the fixtures create symbolic links, which the applier refuses on Windows")
 
 
 def manifest_vdiff() -> dict[str, dict[str, str]]:
@@ -43,6 +42,15 @@ def node(entry: dict[str, Any]) -> tuple[str, bytes]:
 
 def tree_of(entries: dict[str, Any]) -> dict[str, tuple[str, bytes]]:
     return {path: node(entry) for path, entry in entries.items()}
+
+
+def needs_posix(fixture: dict[str, Any]) -> bool:
+    """Whether the fixture has a symbolic link or an executable file, in its trees or in its diff. The applier
+    refuses links on Windows, which has no executable mode either."""
+    trees = (fixture["before"], fixture["expect"].get("after", {}))
+    return any(entry["kind"] != "file" for tree in trees for entry in tree.values()) or bool(
+        re.search(r'"(?:base|result)_mode":"(?:100755|120000)"', fixture["diff"])
+    )
 
 
 def write_tree(root: Path, tree: dict[str, tuple[str, bytes]]) -> None:
@@ -97,6 +105,8 @@ def test_vdiff_fixture(key: str, tmp_path: Path) -> None:
     raw = (PROTOCOL / key).read_bytes()
     assert hashlib.sha256(raw).hexdigest() == entry["sha256"], f"the digest of {key} is not the one MANIFEST.json lists"
     fixture = json.loads(raw)
+    if os.name == "nt" and needs_posix(fixture):
+        pytest.skip("a symbolic link or an executable file, which Windows does not have")
     before = tree_of(fixture["before"])
     root = tmp_path / "root"
     root.mkdir()

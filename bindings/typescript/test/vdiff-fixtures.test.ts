@@ -16,11 +16,7 @@ import { tempDir } from "./helpers.ts";
 import { haveProtocol, protocolDir } from "./paths.ts";
 import { type TreeMap, checkError, readTree, rejection } from "./vdiff-helpers.ts";
 
-const skip = !haveProtocol
-  ? "the protocol directory is not next to the package"
-  : process.platform === "win32"
-    ? "the fixtures create symbolic links, which the applier refuses on Windows"
-    : false;
+const skip = haveProtocol ? false : "the protocol directory is not next to the package";
 
 interface ManifestEntry {
   expect: string;
@@ -63,6 +59,15 @@ function treeOf(entries: Record<string, FixtureEntry>): TreeMap {
   return tree;
 }
 
+/**
+ * Whether the fixture has a symbolic link or an executable file, in its trees or in its diff. The
+ * applier refuses links on Windows, which has no executable mode either.
+ */
+function needsPosix(fixture: Fixture): boolean {
+  const entries = [...Object.values(fixture.before), ...Object.values(fixture.expect.after ?? {})];
+  return entries.some((entry) => entry.kind !== "file") || /"(?:base|result)_mode":"(?:100755|120000)"/.test(fixture.diff);
+}
+
 function writeTree(root: string, entries: Record<string, FixtureEntry>): void {
   for (const [path, entry] of Object.entries(entries)) {
     const full = join(root, ...path.split("/"));
@@ -96,6 +101,10 @@ describe("verified-diff fixtures", { skip }, () => {
       const raw = readFileSync(join(protocolDir, ...key.split("/")));
       assert.equal(createHash("sha256").update(raw).digest("hex"), entry.sha256, `the digest of ${key} is not the one MANIFEST.json lists`);
       const fixture = JSON.parse(raw.toString("utf8")) as Fixture;
+      if (process.platform === "win32" && needsPosix(fixture)) {
+        t.skip("a symbolic link or an executable file, which Windows does not have");
+        return;
+      }
       const before = treeOf(fixture.before);
       const root = join(tempDir(t, "reins-ts-vdiff-"), "root");
       mkdirSync(root);

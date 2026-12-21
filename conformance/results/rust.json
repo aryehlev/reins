@@ -1025,14 +1025,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "95b5a9695fc07faece19d8b7ed7a03e9cf0584c651dde350fa215f635731641e",
+      "digest": "2a27ec8e886747c6a09cfda7a88d4beaf30fedf72bd675376f390c8637fe5f5a",
       "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
-      "digest": "95b5a9695fc07faece19d8b7ed7a03e9cf0584c651dde350fa215f635731641e",
+      "digest": "2a27ec8e886747c6a09cfda7a88d4beaf30fedf72bd675376f390c8637fe5f5a",
       "name": "workers-remote-durable-lease",
       "outcome": "not_applicable",
       "transport": "pipes"

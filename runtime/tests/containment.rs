@@ -37,6 +37,23 @@ fn sandbox_works() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Whether the tests of the sandbox can run here; says so when they are skipped. With
+/// `REINS_REQUIRE_SANDBOX` set they fail instead, which is how the release checklist and CI make
+/// sure that they ran.
+fn sandbox_available() -> bool {
+    let missing = match (python(), sandbox_works()) {
+        (true, true) => return true,
+        (false, _) => "python3",
+        (true, false) => "user namespaces",
+    };
+    assert!(
+        std::env::var_os("REINS_REQUIRE_SANDBOX").is_none(),
+        "REINS_REQUIRE_SANDBOX is set, and this machine has no {missing}"
+    );
+    eprintln!("skipped: {missing} not available");
+    false
+}
+
 /// A state directory, and the worker's log in the directory every run of a test uses as the
 /// root of its `local` workspace, which a sandboxed worker may write.
 struct Scratch {
@@ -155,8 +172,7 @@ fn open_files(pid: u64) -> u64 {
 
 #[tokio::test]
 async fn a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered() {
-    if !python() || !sandbox_works() {
-        eprintln!("skipped: python3 or user namespaces are not available");
+    if !sandbox_available() {
         return;
     }
     let scratch = scratch();
@@ -216,8 +232,7 @@ async fn a_worker_is_restarted_into_the_sandbox_after_hello_and_remembered() {
 /// S8P3-ROBUST-03, every run's copies (`<state>/workspaces/runs`) were writable.
 #[tokio::test]
 async fn a_sandboxed_worker_writes_only_its_own_runs_workspaces() {
-    if !python() || !sandbox_works() {
-        eprintln!("skipped: python3 or user namespaces are not available");
+    if !sandbox_available() {
         return;
     }
     // Outside the temporary directory, which the sandbox replaces: the worker sees the real
@@ -261,8 +276,7 @@ async fn a_sandboxed_worker_writes_only_its_own_runs_workspaces() {
 /// under `/run` (review finding S8P3-ROBUST-01).
 #[tokio::test]
 async fn a_sandboxed_worker_reaches_no_runtime_socket() {
-    if !python() || !sandbox_works() {
-        eprintln!("skipped: python3 or user namespaces are not available");
+    if !sandbox_available() {
         return;
     }
     let scratch = scratch_in(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
@@ -303,8 +317,7 @@ async fn a_sandboxed_worker_reaches_no_runtime_socket() {
 
 #[tokio::test]
 async fn a_changed_hello_fails_the_worker_start() {
-    if !python() || !sandbox_works() {
-        eprintln!("skipped: python3 or user namespaces are not available");
+    if !sandbox_available() {
         return;
     }
     let scratch = scratch();
@@ -351,8 +364,7 @@ async fn gone_eventually(path: &Path) {
 /// keeps its own, with its copies.
 #[tokio::test]
 async fn a_run_whose_start_fails_after_its_workers_started_leaves_no_directory() {
-    if !python() || !sandbox_works() {
-        eprintln!("skipped: python3 or user namespaces are not available");
+    if !sandbox_available() {
         return;
     }
     let scratch = scratch();

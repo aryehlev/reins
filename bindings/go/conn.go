@@ -825,12 +825,9 @@ func (c *Client) do(ctx context.Context, op string, params any, out any, sub *Su
 	}
 	c.calls[id] = call
 	c.mu.Unlock()
-	if !c.out.push(line) {
-		c.mu.Lock()
-		delete(c.calls, id)
-		c.mu.Unlock()
-		return c.closedErr()
-	}
+	// A line that is refused (a write failed) waits like one that was sent: the connection ends
+	// within a moment, with the cause.
+	c.out.push(line)
 	select {
 	case outcome := <-call.reply:
 		return decodeOutcome(outcome, out)

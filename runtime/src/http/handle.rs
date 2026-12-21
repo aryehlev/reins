@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderValue};
 use http::request::Parts;
 use http::{Method, Request, Response, StatusCode};
-use hyper::body::{Body as _, Incoming};
+use hyper::body::Body as _;
 use reins_protocol::adapter::{LeaseParams, WorkerAnnouncement};
 use reins_protocol::codec::{self, LineError};
 use reins_protocol::common::ProtocolRange;
@@ -28,7 +28,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Map, Value};
 
 use super::auth::Principal;
-use super::{sse, Body, Shared};
+use super::{sse, Body, Received, Shared};
 use crate::lease::{Leased, Step};
 use crate::ops::{HostOp, Origin};
 
@@ -169,7 +169,7 @@ fn cors_origin(shared: &Shared, headers: &HeaderMap) -> Option<HeaderValue> {
 /// Answer one request.
 pub(super) async fn handle(
     shared: Arc<Shared>,
-    request: Request<Incoming>,
+    request: Request<Received>,
 ) -> Result<Response<Body>, Aborted> {
     let origin = cors_origin(&shared, request.headers());
     let mut response = examine(&shared, request, origin.is_some()).await?;
@@ -188,7 +188,7 @@ pub(super) async fn handle(
 
 async fn examine(
     shared: &Arc<Shared>,
-    request: Request<Incoming>,
+    request: Request<Received>,
     cors: bool,
 ) -> Result<Response<Body>, Aborted> {
     // 1. Limits of the HTTP layer.
@@ -540,7 +540,7 @@ type ParsedBody = Option<(Map<String, Value>, Option<ErrorObject>)>;
 async fn read_body(
     shared: &Shared,
     parts: &Parts,
-    mut body: Incoming,
+    mut body: Received,
 ) -> Result<Result<ParsedBody, ErrorObject>, Aborted> {
     if let Some(coding) = parts.headers.get(header::CONTENT_ENCODING) {
         if !coding

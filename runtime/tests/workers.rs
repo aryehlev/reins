@@ -34,8 +34,9 @@ fn tool_worker() -> String {
 }
 
 fn on_path(program: &str) -> bool {
+    let program = format!("{program}{}", std::env::consts::EXE_SUFFIX);
     std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(&program).is_file()))
 }
 
 /// The command of the example's controller worker in `language`, serving `controller`.

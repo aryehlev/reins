@@ -598,7 +598,12 @@ func (s *ScriptContext) InputWith(prompt string, schema any) (json.RawMessage, e
 	switch value.(type) {
 	case map[string]any, bool:
 	default:
-		s.refuse(badArguments("the schema of an input must be a JSON object or a boolean, not %s", jsonx.SerdeText(value)))
+		written, more := []rune(jsonx.SerdeText(value)), ""
+		if len(written) > 80 {
+			written, more = written[:80], "\u2026"
+		}
+		s.refuse(badArguments("the schema of an input: invalid JSON Schema %s%s: expected a JSON object or a boolean",
+			jsonx.Quote(string(written)), more))
 	}
 	return s.ask(prompt, value)
 }

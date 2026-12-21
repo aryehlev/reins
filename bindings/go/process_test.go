@@ -220,6 +220,45 @@ exit 3
 	}
 }
 
+// TestAFailedWriteSaysHowTheRuntimeEnded is a runtime that closes its input before it exits, so
+// that a write fails while its output is still open: the request that failed, and one made
+// before the process has ended, both say how it ended and what it wrote on standard error.
+func TestAFailedWriteSaysHowTheRuntimeEnded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "deaf.sh")
+	script := `#!/bin/sh
+read hello
+exec 0<&-
+printf '{"v":1,"id":"h1","result":{"protocol":1,"runtime":{"name":"deaf","version":"0"},"capabilities":["model","tool","finish","fail"]}}\n'
+sleep 0.5
+echo "the store is gone" >&2
+exit 3
+`
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client, err := reins.Connect(timeout(t), reins.Options{Runtime: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	call := func() {
+		_, err := client.Result(timeout(t), "run_1", reins.Wait(time.Minute))
+		results <- err
+	}
+	go call()
+	time.Sleep(100 * time.Millisecond)
+	go call()
+	for range 2 {
+		if err := <-results; !errors.Is(err, reins.ErrClosed) || !strings.Contains(err.Error(), "writing to the runtime failed") ||
+			!strings.Contains(err.Error(), "exit status 3") || !strings.Contains(err.Error(), "the store is gone") {
+			t.Errorf("a call to a runtime that closed its input: %v", err)
+		}
+	}
+	if err := client.Close(); err == nil || !strings.Contains(err.Error(), "exit status 3") {
+		t.Fatalf("Close: %v", err)
+	}
+}
+
 // TestManyGoroutinesShareOneRuntime drives one connection from many goroutines at once: runs
 // that call a served tool, subscriptions closed by the host while events flow, subscriptions
 // the runtime ends, bounded reads and results, and finally Close while goroutines still wait on

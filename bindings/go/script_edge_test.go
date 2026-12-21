@@ -592,6 +592,17 @@ func TestScriptsThatMisuseTheirContext(t *testing.T) {
 			})
 		}
 	})
+	t.Run("an input schema is shown quoted, and cut after 80 characters", func(t *testing.T) {
+		for want, schema := range map[string]any{
+			`invalid JSON Schema "\"caf\u{e9}\"": expected a JSON object or a boolean`:                            "caf\u00e9",
+			`invalid JSON Schema "\"` + strings.Repeat("x", 79) + "\"\u2026: expected a JSON object or a boolean": strings.Repeat("x", 100),
+		} {
+			badArguments(t, want, func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+				_, err := ctx.InputWith("which?", schema)
+				return ctx.Success(map[string]any{"error": err})
+			})
+		}
+	})
 	t.Run("a workspace that is not a workspace ID", func(t *testing.T) {
 		badArguments(t, "is not a workspace ID", func(ctx *reins.ScriptContext) (reins.Outcome, error) {
 			return ctx.SuccessIn("not a workspace", nil)

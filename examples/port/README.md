@@ -67,7 +67,7 @@ harness.Deliver: applies the verified    (verify.require ["parity"])
   look in; none is a secret). It copies the module or
   the crate out of the workspace handle's root into a temporary directory and builds there. It runs
   each program under test with an empty environment, a time limit and an output cap, in its own
-  process group; on Linux every command it starts gets SIGKILL when the worker dies, so a worker
+  process group (on Windows as a process tree, which `taskkill` ends); on Linux every command it starts gets SIGKILL when the worker dies, so a worker
   killed with its host leaves no build running. It refuses corpus files that are links, special
   files, larger than 1 MiB or named in bytes that are not UTF-8. Results are kept per effect,
   revision and arguments, so an effect the runtime sends again after a restart is answered from the

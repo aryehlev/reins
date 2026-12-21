@@ -49,8 +49,8 @@ pub(crate) use auth::Principals;
 /// How long the requests in flight have to finish when the endpoint shuts down.
 const DRAIN: Duration = Duration::from_secs(5);
 
-/// How long a connection that ends after a refused request goes on reading the client's body,
-/// which it drops, before it closes.
+/// How long a connection that ends after a request refused before the end of its body goes on
+/// reading that body, which it drops, before it closes.
 const LINGER: Duration = Duration::from_secs(2);
 
 /// The most bytes hyper buffers for one request head. A head beyond it is refused by hyper
@@ -98,6 +98,44 @@ impl hyper::body::Body for Body {
             Body::Full(None) => http_body::SizeHint::with_exact(0),
             Body::Stream(_) => http_body::SizeHint::default(),
         }
+    }
+}
+
+/// The body of a request, which says whether part of it is still unread.
+pub(crate) struct Received {
+    body: hyper::body::Incoming,
+    unread: Arc<AtomicBool>,
+}
+
+impl Received {
+    fn new(body: hyper::body::Incoming, unread: Arc<AtomicBool>) -> Self {
+        unread.store(!body.is_end_stream(), Ordering::Relaxed);
+        Self { body, unread }
+    }
+}
+
+impl hyper::body::Body for Received {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, hyper::Error>>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.body).poll_frame(context);
+        if matches!(polled, Poll::Ready(None)) || this.body.is_end_stream() {
+            this.unread.store(false, Ordering::Relaxed);
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 
@@ -318,20 +356,19 @@ struct Guarded {
     stall: Duration,
     /// Set while a write waits; reset by every write that makes progress.
     waiting: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Whether the last request had a body and was refused, so that part of the body may be
-    /// unread when the connection closes.
-    refused: Arc<AtomicBool>,
+    /// Whether part of the last request's body is unread: it was refused before its end.
+    unread: Arc<AtomicBool>,
     /// Set once the write side is shut down after such a refusal, for [`LINGER`].
     lingering: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Guarded {
-    fn new(stream: tokio::net::TcpStream, stall: Duration, refused: Arc<AtomicBool>) -> Self {
+    fn new(stream: tokio::net::TcpStream, stall: Duration, unread: Arc<AtomicBool>) -> Self {
         Self {
             stream,
             stall,
             waiting: None,
-            refused,
+            unread,
             lingering: None,
         }
     }
@@ -407,7 +444,7 @@ impl tokio::io::AsyncWrite for Guarded {
         if this.lingering.is_none() {
             let polled = Pin::new(&mut this.stream).poll_shutdown(context);
             match this.guard(context, polled) {
-                Poll::Ready(Ok(())) if this.refused.load(Ordering::Relaxed) => {}
+                Poll::Ready(Ok(())) if this.unread.load(Ordering::Relaxed) => {}
                 polled => return polled,
             }
         }
@@ -433,22 +470,13 @@ impl tokio::io::AsyncWrite for Guarded {
 
 async fn serve(stream: tokio::net::TcpStream, shared: Arc<Shared>) {
     let limits = &shared.settings.limits;
-    let refused = Arc::new(AtomicBool::new(false));
+    let unread = Arc::new(AtomicBool::new(false));
     let stall = Duration::from_millis(limits.write_stall_ms);
-    let stream = Guarded::new(stream, stall, refused.clone());
+    let stream = Guarded::new(stream, stall, unread.clone());
     let service_shared = shared.clone();
     let service = service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
-        let shared = service_shared.clone();
-        let refused = refused.clone();
-        async move {
-            let body = !request.body().is_end_stream();
-            let answer = handle::handle(shared, request).await;
-            let error = answer
-                .as_ref()
-                .is_ok_and(|answer| !answer.status().is_success());
-            refused.store(body && error, Ordering::Relaxed);
-            answer
-        }
+        let request = request.map(|body| Received::new(body, unread.clone()));
+        handle::handle(service_shared.clone(), request)
     });
     let mut builder = http1::Builder::new();
     builder

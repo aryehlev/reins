@@ -185,6 +185,7 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
 
    ```sh
    REINS_REQUIRE_SANDBOX=1 cargo test -p reins-tools --test sandbox
+   REINS_REQUIRE_SANDBOX=1 cargo test -p reins-runtime --test containment
    ```
 
 4. **Go** (Go 1.24 or later; the tests build `reins-runtime` themselves):

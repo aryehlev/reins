@@ -370,18 +370,42 @@ EXE = ".exe" if os.name == "nt" else ""
 
 
 def kill_group(process):
+    """Kills the command and what it started: its process group, and on Windows, which has none, its tree.
+    There the tree of a command that has ended cannot be found any more; what it left ends with the
+    worker, which the runtime holds in a job object."""
     try:
         if os.name == "posix":
             os.killpg(process.pid, signal.SIGKILL)
         elif process.poll() is None:
-            process.kill()  # what it started ends with the worker, which the runtime holds in a job object
+            kill_tree(process)
     except (ProcessLookupError, PermissionError):
         pass
 
 
+def kill_tree(process):
+    taskkill = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "taskkill.exe")
+    try:
+        subprocess.run(
+            [taskkill, "/T", "/F", "/PID", str(process.pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    if process.poll() is None:
+        process.kill()
+
+
+#: How long, in seconds, the output of a command that has ended is still read when something it started
+#: holds it open and could not be killed.
+LEFT_OPEN = 2.0
+
+
 def run(call, argv, cwd, env, timeout, cap=MAX_OUTPUT_BYTES):
-    """Run argv without a shell in its own process group, bounded by timeout, the call's deadline
-    and an output cap. Returns (exit code or None when killed, stdout, stderr, reason)."""
+    """Run argv without a shell in its own process group (on Windows, as a process tree), bounded by
+    timeout, the call's deadline and an output cap. Returns (exit code or None when killed, stdout, stderr, reason)."""
     call.check()
     limit = min(timeout, call.remaining())
     try:
@@ -406,7 +430,7 @@ def run(call, argv, cwd, env, timeout, cap=MAX_OUTPUT_BYTES):
 
     def drain(name, pipe):
         while True:
-            chunk = pipe.read(65536)
+            chunk = pipe.read1(65536)  # what there is: a child that holds the pipe must not hold this back
             if not chunk:
                 break
             room = cap - len(streams[name])
@@ -431,8 +455,9 @@ def run(call, argv, cwd, env, timeout, cap=MAX_OUTPUT_BYTES):
         process.wait()
     # The group may hold children that keep the pipes open.
     kill_group(process)
+    until = time.monotonic() + LEFT_OPEN
     for reader in readers:
-        reader.join()
+        reader.join(None if os.name == "posix" else max(until - time.monotonic(), 0))
     with call.lock:
         call.process = None
     if call.cancelled.is_set():
