@@ -157,6 +157,22 @@ together with a `ReinsError` whose code is `validation_failed`, as the Go and Py
 runtime without `v` fails its call with `invalid_message` (`data.path` `/v`, a missing member), one framed with
 another integer version with `unsupported_version` (`data.received`, `data.supported`).
 
+```ts
+try {
+  await client.resume(run);
+} catch (error) {
+  const wait = retryAfterMs(error); // milliseconds, or undefined
+  if (wait === undefined) throw error;
+  await new Promise((resolve) => setTimeout(resolve, wait)); // another process owns the run for at most this long
+}
+```
+
+`isRunOwned(error)` is whether the error is a `conflict` with `data.reason` `run_owned` (another live process owns
+the run, section 10.3). `retryAfterMs(error)` reads its `data.retry_after_ms` (revision 1.4): the milliseconds until
+the owner's lease expires as the answering runtime sees it, at most `MAX_RETRY_AFTER_MS` (one hour), or `undefined`
+for any other error and when the member is absent, negative, fractional or not a number. A runtime may take a run
+over sooner, so it is the longest sensible wait.
+
 ## Over HTTP
 
 ```ts
@@ -287,15 +303,57 @@ logged. A line that is not a JSON object, or has no usable `id`, is a connection
 
 **Capabilities** are negotiated per connection. Without `options.capabilities` the binding offers every capability
 of version 1 narrowed by the served controllers: a controller that declares `capabilities` (a script declares
-`SCRIPT_CAPABILITIES`, with `children` since revision 1.4: no `signal`, `verify` or `budget`) removes what it does not handle, so a signal
+`SCRIPT_CAPABILITIES`, with `children` and `run_info` since revision 1.4: no `signal`, `verify` or `budget`) removes what it does not handle, so a signal
 to a script's run fails with `unsupported_capability` instead of reaching a script that would drop it.
 `options.capabilities` sets the offer exactly.
 
-Host capabilities (`HOST_CAPABILITIES`: `REMOTE_WORKERS` and `WORKER_POLICIES`, section 3.3) are negotiated in the
-host hello only and never govern a run, so they are never in `client.capabilities`. Without
-`options.capabilities` the binding also offers `worker_policies` (revision 1.4), so that a run may name a policy a
-worker serves (`workerPolicy(worker, name)`, `{kind: "worker", ...}`); `hasCapability` reports a host capability
-that was offered and answered, and over HTTP every host capability.
+Host capabilities (`HOST_CAPABILITIES`: `REMOTE_WORKERS`, `WORKER_POLICIES`, and since revision 1.4 `PROVIDE` and
+`ARTIFACTS`, section 3.3) are negotiated in the host hello only and never govern a run, so they are never in
+`client.capabilities`. Without `options.capabilities` the binding also offers `worker_policies` (revision 1.4), so
+that a run may name a policy a worker serves (`workerPolicy(worker, name)`, `{kind: "worker", ...}`);
+`hasCapability` reports a host capability that was offered and answered, and over HTTP every host capability (as
+protocol section 11.4 says; `provide` and `put_artifact` simply have no HTTP request).
+
+**Revision 1.4 extensions** (`src/extensions.ts` and `src/served.ts`, all exported from `reins`):
+
+* *Run information* (capability `run_info`, section 6.1): `call.runInfo` of a `DecideCall` is a `RunInfo` (the
+  run's `tools` as `ToolSpec`s, `models` as `RoleFeatures`, `grants`, `verify`, `options`) or `undefined` when the
+  runtime did not send it; `runInfoTool(info, name)`, `runInfoHasTool`, `runInfoToolNames`, `runInfoFeatures(info,
+  role)` (`undefined` for an unknown role), `runInfoSupports(info, role, feature)` and `runInfoVerifyRequire` answer
+  the usual questions, and take `undefined`. It is computed when the run becomes active and never stored, so a
+  controller must not let it change the actions it asked for before.
+* *Context builders and observers* (section 7.9): `ClientOptions.contextBuilders` (`{name: builder}`) and
+  `observers`. A builder is an object with `assemble(request)` or a function; it receives a `ContextRequest`
+  (`role`, `args`, `contextChat(request)`, `maxTokens`, `maxBytes`, `options`, a read-only `workspace`, `deadline`,
+  `signal`) and returns a `ContextValue`: the assembled args, the `ContextItem`s considered and the estimated
+  tokens. Arguments that do not validate against `ContextArgs` are answered `invalid_message` with the path under
+  `/args`; a value that does not validate against `ContextValue` is the builder's failure, `internal` with the path
+  under `/value`. An observer (`observe(batch)` or a function) receives an `ObserverBatch` (`events`, never empty,
+  and `dropped`); its answer is `{}`, its error is logged by the runtime and never changes the run.
+  `client.serves("context_builder", name)` and `serves("observer", name)` tell what is served.
+* *provide* (host capability `provide`, section 8.15): `await client.provide(provision, withdrawal)` adds, replaces
+  or withdraws what the connection serves and returns the `ProvidedNames` the connection provides afterwards; the
+  request is validated before it is sent (`invalid_message` with the path), and nothing to change is
+  `invalid_message` (`data.path` `/params`, `provideParams`). `client.provision()` is what the served handlers need
+  beyond `hello`: controllers that declare `capabilities` (an empty list too), models that declare chat `features`
+  (`ModelProvider.features`), every context builder and observer, sorted (`ProvidedController`,
+  `ProvidedModel`); `WorkerProvides` has the same members. Over HTTP `provide` has no request (`unsupported_op`):
+  a remote worker announces again.
+* *Artifacts created during a call* (capability `artifacts`, section 7.10): `artifactPut(kind, content,
+  mediaType?)` builds an `ArtifactPut` (`json` from a JSON text or any value, `text` and `log` from UTF-8,
+  `binary` from bytes as base64; `diff` and anything else are `invalid_message` with `data.path`), `artifactData`
+  its bytes, `WorkerArtifactParams` the params of the worker request `artifact` (`DEFAULT_ARTIFACT_READ`,
+  `MAX_ARTIFACT_READ`), and `leaseArtifactRead` and `leaseArtifactPut` the lease steps of a remote worker (section
+  11.6).
+* *Structured output and media* (section 7.7): `ChatRequest.structured` is a `StructuredRequest` (`name`, `schema`,
+  `description`), `ChatOutput.structured` the value (absent, `null` for an explicit null, `false` and `0` are
+  values). `ImageBlock` and `DocumentBlock` hold a `MediaSource` (`base64Source`, `artifactSource`, `textSource`;
+  `mediaBytes(source)`), `imageFromBytes(mediaType, data)` builds one, `userBlocks(...blocks)` a user message of
+  blocks and `toolResultParts(id, parts)` a tool result of text and images (`IMAGE_MEDIA_TYPES`,
+  `DOCUMENT_MEDIA_TYPES`). `ChatFeature` names the features a model role declares.
+
+These are the types and codecs; serving them against the runtime of this revision (offering `run_info`, `provide`
+and `artifacts` in `hello`, the worker artifact requests) is wired in the second session of phase 4.
 
 ## Script controllers
 
@@ -338,7 +396,8 @@ await client.start({
 
 The context (`ScriptContext`) offers `run`, `task` (the task input; `rawTask` keeps its numbers exactly),
 `tool(name, args)`, `toolIn(workspace, name, args)`, `model(role, args)`, `ask(role, method, fields)`,
-`workspace.trial(patch)`, `emit(name, data)`, `input(prompt, schema?)`, `checkpoint(label)`, and the outcomes
+`structured(role, name, fields, schema)`, `workspace.trial(patch)`, `emit(name, data)`, `input(prompt, schema?)`,
+`checkpoint(label)`, the run information (`runInfo`, `tools`, `verifyRequire`, `features(role)`), and the outcomes
 `success(output, {workspace})`, `successIn(workspace, output)`, `blocked(reason, data)` and `fail(error)`. A tool
 outcome (`ToolOutcome`) has `value` and the bound `evidence`; it is written as its value. `input` asks the host
 for input (the action `input`); the response must satisfy `schema` (a JSON Schema: an object or a boolean) when
@@ -354,6 +413,42 @@ default, `script(fn, {journalLimit})` within 1 KiB to 8 MiB (`MIN_JOURNAL_LIMIT`
 outside is clamped). A state written by Rust, Go, Python or TypeScript is continued by any of them
 (`test/journal.test.ts` runs the Rust, Go and Python helpers), and `test/script-fixtures.test.ts` replays the
 conversations of `protocol/fixtures/journal/`.
+
+**Run information** (capability `run_info`, revision 1.4). `ctx.runInfo` is the run as the runtime resolved it
+(`RunInfo`, or `undefined`): `ctx.tools`, `ctx.verifyRequire` and `ctx.features(role)` read it. Like the task input
+it is never journaled, and a request sent again after a recovery may carry another value (or none), so a script
+must not let it change the actions it asked for in steps the journal already records.
+
+**Structured calls** (chat feature `structured`, revision 1.4). `await ctx.structured(role, name, fields, schema)`
+asks the model role for one JSON value that satisfies `schema` and returns it: the request is one user message, the
+RFC 8785 JSON of `fields`, with `structured` `{name, schema}`, journaled as an ordinary model entry (the Rust
+reference's `ctx.structured`; `test/script-helpers.test.ts` checks it against `echo-structured.jsonl`). An output
+without `structured`, or with `null`, rejects with `model_failed` and `data.reason` `no_structured_output`; a name
+that is not a name, a schema that is neither an object nor a boolean, or fields that cannot be encoded fail the
+decision (`bad_arguments`). A model without the feature is refused by the runtime (`validation_failed`); use
+`ctx.ask` for it.
+
+**Trials** (P7, revision 1.4). A trial ends with its `Symbol.asyncDispose`: `await using trial = await
+ctx.workspace.trial(patch)` where the runtime supports it, else a `finally` block (Node 22 has no `await using`):
+
+```ts
+const trial = await ctx.workspace.trial(patch);
+try {
+  const report = await trial.tool("check.run");
+  if (report.value === "ok") return trial.success({ ok: true });
+} finally {
+  await trial[Symbol.asyncDispose]();
+}
+return ctx.blocked("checks fail");
+```
+
+At its end the fork is discarded (the tool `workspace.discard` on it, a journaled tool action) when the run has the
+tool (its run information lists `workspace.discard`) and the trial was not selected for the run's outcome
+(`trial.success`, or `ctx.success` naming the trial or its diff) nor discarded already (`trial.discard()`, or the
+tool on it). Without run information, or without the tool, the fork stays until the run's workspaces are released,
+as before. While the journal still records later steps the end follows the journal instead (it discards exactly
+when the next recorded step is the discard), so a request without run information after a recovery replays the
+same steps. A suspended script never reaches the end; a discard that fails does not change the outcome.
 
 **Child runs** (capability `children`, protocol sections 6.8.9 and 10.11). `await ctx.spawn([...])` creates
 child runs from `ChildSpec` values (`key`, `input`, and optionally `controller`, `budget`, `grants`; an `input`
@@ -410,14 +505,13 @@ Where the plan's sketch has no meaning on the wire, the binding says what it doe
 * `ctx.model("editor").propose_patch(fields)` is `ctx.ask("editor", "propose_patch", fields)`: a canonical chat
   request with one user message (the RFC 8785 JSON of the fields) and one offered tool named `propose_patch`; its
   answer is the arguments of the model's call of that tool (a string is parsed as JSON), and a model that calls no
-  such tool fails with `validation_failed`. The protocol has no structured model call. The request is identical
-  to the Python binding's.
+  such tool fails with `validation_failed`. The request is identical to the Python binding's. It works with every
+  model; `ctx.structured` (above) uses the protocol's structured call (revision 1.4) and needs a model role with
+  the feature `structured`.
 * `async with ctx.workspace.trial(patch) as trial` is `const trial = await ctx.workspace.trial(patch)`: it forks
   the run's workspace (`workspace.fork`) and applies the patch (`workspace.apply_patch`, with the text of a diff
-  or `{patch}`). The helper does not discard the fork. Since revision 1.4 the runtime can: a run whose tools
-  include `tools.DISCARD` (`workspace.discard`) can discard a fork it no longer needs; the helper doing it is planned
-  for phase 4 of step 8 (P7 in [`docs/missing-primitives.md`](../../docs/missing-primitives.md)). `Trial` has a
-  no-op `Symbol.asyncDispose`, so `await using` works where the runtime supports it (Node 22 does not).
+  or `{patch}`). Its end (`Symbol.asyncDispose`, see **Trials** above) discards the fork when the run has
+  `workspace.discard` (`tools.DISCARD`); `await using` works where the runtime supports it (Node 22 does not).
 * `ctx.success(diff=trial.diff, evidence=report)` is `ctx.success({diff: trial.diff, evidence: report})`: a
   `Trial` or `TrialDiff` in the output (or one of its members) finishes in that workspace and is written as
   `{"workspace": id}`. The diff itself reaches the host as the run result's `diffs`, not inside the output.
@@ -511,13 +605,19 @@ logged. serveHTTP deletes `REINS_TOKEN` from `process.env` once it has read the 
 so that the processes the handlers start do not inherit the token; `REINS_TOKEN_FILE` is still the better choice,
 since the variable is in the process's initial environment (`/proc/<pid>/environ`). It announces the handlers (an announcement that fails rejects), calls `options.ready` with the runtime's
 answer, then leases at most `options.leases` (16) requests at a time until `options.signal` aborts, or, without
-one, until SIGTERM or SIGINT, after which it exits with status 0 (`exit: false` resolves instead). A failing
+one, until SIGTERM or SIGINT (on Windows also SIGBREAK, the Ctrl-Break a supervisor sends: `stopSignals`,
+`installStopHandlers`), after which it exits with status 0 (`exit: false` resolves instead). A failing
 endpoint is retried and the announcement repeated when the runtime asks for it (after a restart). Each handler's
 signal is aborted by the request's cancellation, its deadline or the stop; deltas and the reply go to its lease.
 The announcement lists the worker capability `durable_leases`: the worker keeps a lease's work through a
 transport failure and sends its renewal, deltas and reply again until the lease would have expired, so a call it
 is serving survives a restart of the runtime (see [Over HTTP](#over-http)).
 `test/workers/text-tool-worker.ts` serves either way: over HTTP when `REINS_URL` is set.
+
+**Standard output** is the protocol channel of a worker the runtime starts, so a child process that inherits it
+writes into the protocol. Node cannot move the descriptor (no `dup2` without a native addon): on every platform give
+spawned children `stdio: childStdio` (`["ignore", 2, 2]`, exported by `reins/worker`: their output goes to standard
+error) or `["ignore", "pipe", "inherit"]`, never `"inherit"` for standard output.
 
 The runtime starts a process worker with a cleared environment: it gets only the runtime's baseline (`PATH`,
 `HOME`, `LANG`, `LC_ALL`, `TZ` and `TMPDIR`; on Windows also `SystemRoot`, `PATHEXT`, `TEMP`, `TMP` and
@@ -574,6 +674,9 @@ Python out, saying why, without one.
 | `exit.test.ts` | The exit test of weeks 6-8 on one runtime and one connection: `coding.repair` fixes a failing unit test with the built-in replay provider and the built-in `check`; `coding.review` reviews that diff; a migration harness written as a script ports a shell script to a JavaScript module with a served editor and small host `capture` and `parity` tools; then `coding.repair` again with a provider served by the test, and with a host `unit` tool instead of the built-in `check`, the loop's configuration otherwise unchanged and the same outcome asserted. |
 | `http.test.ts` | The HTTP transport against a runtime serving `--http` with principals whose tokens the test generates (`http-runtime.ts`): a served controller, tool and model on a run named `..`, and `unsubscribe` of ended streams; error codes kept and tokens absent from errors and diagnostics; a lease renewed past its period and cancelled with the run; abandoned waits; a subscription resumed with `Last-Event-ID` across a runtime killed and restarted on its SQLite store, the remote worker announced again; a reader that falls behind its queue; `serveHTTP` in process and in a worker process, and `REINS_TOKEN` taken out of the environment; `policies` needing `options.worker`, and served as the remote worker's. Against fake servers: answers outside the protocol as `TransportError`, a 400 `unsupported_version` as a protocol error with its data, codes kept in chunked bodies, `Retry-After`, path encoding, `close` and aborted calls closing their requests. |
 | `http-faults.test.ts` | `connectHTTP` and the remote worker against raw-socket servers that misbehave: bodies cut off in the middle, chunked bodies and event streams that never end (also a refusal whose body never ends), wrong content types, oversized lines and events; redirects never followed and never sent the token; 401, 410 and 5xx answers, a huge or malformed `Retry-After` (one longer than the request timeout is not waited for), a token the server echoes redacted in errors, and the token absent from `util.inspect` of the client and its open streams; aborted calls with no request or socket left; event streams resumed with `Last-Event-ID` that lose and repeat no durable event and refuse a skipped sequence number or another run's event; leases renewed under slow handlers, renewals at most every 100 ms whatever `expires_in_ms` says and bounded by the lease when they get no answer, late replies after expiry, a handler that never returns, Unicode results, and a result too large for a body answered with an error reply instead of left to expire; a lease kept through transport failures of its renewal, delta and reply, each sent again after a growing pause, with `durable_leases` in the announcement; while the runtime does not take deltas, at most 64 of at most 1 MiB together wait, the newest arrive in order, the dropping is logged once and the reply arrives; the body of a 2 s lease that arrives 1.5 s after its head still gets its renewal in time (the lease's time counts from its answer), and the handler keeps its lease and replies. |
+| `extensions.test.ts` | Revision 1.4, phase 4: every valid fixture of `RunInfo`, `ProvidedController`, `ProvidedModel`, `ArtifactPut`, `ContextValue`, `MediaSource`, `ImageBlock`, `DocumentBlock`, `StructuredRequest`, `ChatRequest` and `ChatOutput` kept through the codec and valid; the media helpers building the fixtures; `structured` absent, null and `false` kept apart; the `RunInfo` accessors; `provideParams` against the `ProvideRequest` fixtures (an empty capability list kept, empty kinds dropped, nothing to change refused); `client.provision()`; `client.provide` against a fake runtime (request, answer, an item refused before sending, a reply without `provides`, a refusal); a served context builder (bounds, options, the read-only workspace; args refused with their path, a value that does not validate is `internal` with `/value/...`) and observer (`dropped`, an empty batch refused, a failing observer); `artifactPut` for each kind and every refusal; the lease steps against `protocol/fixtures/http/artifact_read` and `artifact_put`; `retryAfterMs` and `isRunOwned` (clamp, bigint, absent, negative, fractional, other errors, the wire form). |
+| `script-helpers.test.ts` | `ctx.runInfo` (not journaled) and `DecideCall.runInfo` from the fixture, `ctx.structured` against `echo-structured.jsonl` and the digest of case 19 of `args-digests.json`, `no_structured_output`, `false` and `0` as values, every `bad_arguments`; trials that discard their fork at their end when the run has `workspace.discard`, keep it without run information or the tool, are not discarded when selected or discarded by the script, ignore a failed discard, follow the journal while replaying, and discard nothing when suspended; `trial.discard()`. |
+| `worker-platform.test.ts` | WIN-BINDINGS with the platform injected: on `win32` `installStopHandlers` listens to SIGBREAK besides SIGINT and SIGTERM, stops once and removes its listeners; elsewhere no SIGBREAK; a real SIGINT; `childStdio` keeps a child's output off standard output. |
 | `conformance.test.ts` | The language-neutral conformance suite (`conformance/scenarios`) through the public API only (`conformance-runner.ts`, `conformance-patterns.ts`), each scenario over its own transport and over HTTP (or recorded as not applicable there, with the scenario's reason); the host's policies are served over HTTP by its remote worker (announced twice, revision 1.4), the principal `tenant` sees only its own runs, and a policy rule with `block` waits for the runtime's cancel or the query's deadline; with `REINS_CONFORMANCE_RESULTS` set it writes `typescript.json` for `conformance/MATRIX.md`. |
 
 ## Gaps
@@ -584,7 +687,7 @@ setting), G2 (what a host serves is fixed by its `hello`), G3 (capabilities per 
 verifiers or observers) apply as they do to Go, and so do entries 1 and 2 of step 4 (a decide request carries
 neither the run's tool specifications nor its `verify.require`: `coding.repair` writes its checks and the gate from
 one list and checks that the tools it uses are tools of the run, and a script names its tools itself); S1 (no
-structured model call: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
+structured model call before revision 1.4: `ctx.ask`) and S2 (an output cannot hold the diff) are the conventions above. G7 does not apply: a script that awaits something
 other than its context fails the decision. G5 (the specification's example `args_hash`) was resolved in step 6:
 `json.test.ts` checks the digest of every hashed fixture. G4 (a decide request carries no deadline), G8 (the
 journal format is specified only by `core/src/script.rs`) and H2 (a lease does not survive a restart of the
@@ -593,4 +696,8 @@ runtime) were resolved by protocol revision 1.4: the capability `deadline`
 and the worker capability `durable_leases` ([Over HTTP](#over-http)). Step 8 also closed P3 (`parseVerifiedDiff`,
 `client.verifiedDiff`: the binding applies a verified diff itself) and the worker side of H1 (policies served by
 workers and remote workers, `workerPolicy`; [Workers](#workers)), and phase 3 gave scripts child runs (`spawn`,
-`join`) and MCP tools that ask for input (`mcpCall`; [Script controllers](#script-controllers)).
+`join`) and MCP tools that ask for input (`mcpCall`; [Script controllers](#script-controllers)). Phase 4 (revision
+1.4) gives the binding the types of P1 (artifacts created and read during a call), P8 (served context builders and
+observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`) and entries 1 and 2 of step 4
+(`runInfo`), the trial discard of P7 and `retryAfterMs` (P6); serving them end to end against the runtime is the
+second session of phase 4.

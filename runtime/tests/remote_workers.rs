@@ -1784,3 +1784,574 @@ async fn refused_peer_claims_disable_remote_tools_that_declare_isolation() {
     assert_eq!(error["data"]["reason"], "not_contained", "{next}");
     assert_eq!(error["data"]["tool"], "ci.run", "{next}");
 }
+
+/// Announce [`WORKER`] with `capabilities` and `provides`; the reply.
+async fn announce_declaring(server: &Server, capabilities: Value, provides: Value) -> Reply {
+    let reply = server
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/hello"),
+            Some(json!({
+                "protocol": {"min": 1, "max": 1},
+                "worker": {"name": "test-worker", "version": "0.0.0"},
+                "capabilities": capabilities,
+                "provides": provides,
+            })),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    reply
+}
+
+/// The test worker's `provides` with `triage` declaring `capabilities` (left out when `None`).
+fn triage_declaring(capabilities: Option<Value>) -> Value {
+    let mut provides = worker_provides();
+    if let Some(capabilities) = capabilities {
+        provides["controllers"][0]["capabilities"] = capabilities;
+    }
+    provides
+}
+
+/// Section 11.6 (revision 1.4): a decide request is leased only when the set of the run's
+/// controller in the announcement in effect holds every capability of the run. A controller
+/// that declares its own set is checked against that set, not the announcement's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_checks_the_controllers_own_set() {
+    let server = Server::start().await;
+    let every = json!([
+        "model",
+        "tool",
+        "finish",
+        "fail",
+        "input",
+        "checkpoint",
+        "signal",
+        "emit",
+        "verify",
+        "workspaces",
+        "budget",
+        "provide"
+    ]);
+    let first = announce_declaring(&server, every.clone(), triage_declaring(None)).await;
+    assert!(
+        first.json()["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("provide")),
+        "{:?}",
+        first.json()
+    );
+    start(&server, remote_run("r1", false)).await;
+    // The same announcement, but `triage` now declares only the base set.
+    announce_declaring(&server, every, triage_declaring(Some(json!([])))).await;
+    let lease = server.lease(300).await;
+    assert_eq!(lease.status, 204, "{:?}", lease.json());
+    let result = server.settle("r1").await;
+    assert_eq!(result["status"], "failed", "{result}");
+    assert_eq!(result["error"]["code"], "controller_failed", "{result}");
+    let cause = &result["error"]["data"]["cause"];
+    assert_eq!(cause["code"], "unsupported_capability", "{result}");
+    assert!(
+        cause["message"].as_str().unwrap().contains("budget"),
+        "{result}"
+    );
+    server.stop().await;
+}
+
+/// Section 11.6 (revision 1.4): an announcement that negotiates `provide` and leaves out a
+/// member `provide` permits keeps it from the announcement it replaces, when that one
+/// negotiated `provide` too; a controller's declared set therefore survives an update that
+/// only adds a tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announcement_that_leaves_out_provide_members_keeps_them() {
+    let server = Server::start().await;
+    let base = json!(["model", "tool", "finish", "fail", "provide"]);
+    announce_declaring(
+        &server,
+        base.clone(),
+        triage_declaring(Some(json!(["signal"]))),
+    )
+    .await;
+    start(&server, remote_run("r1", false)).await;
+    let mut provides = triage_declaring(None);
+    provides["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "ci.lint", "description": "Lint.",
+            "input_schema": {"type": "object"}, "effects": [], "idempotent": true}));
+    announce_declaring(&server, base, provides).await;
+    // `triage` still declares `signal`, which the run uses: its decide request is leased.
+    let lease = server.leased().await;
+    assert_eq!(lease["request"]["op"], "decide", "{lease}");
+    let reply = answer(&server, &lease, json!({"type": "finish", "output": "done"})).await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    assert_eq!(server.settle("r1").await["status"], "completed");
+
+    // Without `provide` in the replacing announcement nothing is kept: a run whose set holds
+    // `signal` is not leased.
+    start(&server, remote_run("r2", false)).await;
+    announce_declaring(
+        &server,
+        json!(["model", "tool", "finish", "fail"]),
+        triage_declaring(None),
+    )
+    .await;
+    let lease = server.lease(300).await;
+    assert_eq!(lease.status, 204, "{:?}", lease.json());
+    assert_eq!(server.settle("r2").await["status"], "failed");
+    server.stop().await;
+}
+
+/// G2 over HTTP (sections 8.15 and 11.6, revision 1.4): a remote worker changes what it serves
+/// by announcing again. A tool it adds can be named by a later run and is leased to it; a
+/// tool it withdraws refuses a later start and, for a run that resolved it, fails the call
+/// with `unsupported_capability` without leasing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_worker_updates_what_it_serves_by_announcing_again() {
+    let server = Server::start().await;
+    server.announce(worker_provides()).await;
+    let lint = |run: &str| {
+        run_with(run, false, |config| {
+            config["tools"] = json!(["ci.lint"]);
+            config["policy"] = json!({"default": "allow"});
+        })
+    };
+    let refused = server.post("/v1/runs", lint("r0")).await;
+    assert_eq!(refused.status, 422, "{:?}", refused.json());
+    assert_eq!(refused.data()["stage"], "config");
+
+    let mut provides = worker_provides();
+    provides["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "ci.lint", "description": "Lint.",
+            "input_schema": {"type": "object"}, "effects": [], "idempotent": true}));
+    server.announce(provides).await;
+    start(&server, lint("r1")).await;
+    let call = leased_call(&server, "ci.lint").await;
+    let reply = server
+        .on_lease(
+            &id_of(&call),
+            "reply",
+            Some(json!({"v": 1, "id": call["request"]["id"], "value": {"clean": true}})),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["event"]["value"], json!({"clean": true}));
+    // The run calls the tool again, after an announcement that withdraws it.
+    let reply = answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "ci.lint", "args": {}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    server.announce(worker_provides()).await;
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["op"], "decide", "{decide}");
+    let error = &decide["request"]["event"]["error"];
+    assert_eq!(error["code"], "unsupported_capability", "{decide}");
+    assert_eq!(error["data"]["capability"], "tool:ci.lint");
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(server.settle("r1").await["status"], "completed");
+    let refused = server.post("/v1/runs", lint("r2")).await;
+    assert_eq!(refused.status, 422, "{:?}", refused.json());
+    server.stop().await;
+}
+
+/// A `GET` of the worker principal.
+async fn worker_get(server: &Server, target: &str) -> Reply {
+    let auth = server.worker_auth();
+    let reply = send(
+        server.address,
+        "GET",
+        target,
+        &[("Authorization", &auth)],
+        None,
+    )
+    .await;
+    reply.assert_protocol();
+    reply
+}
+
+/// The target of the artifacts of `lease`, then `rest`.
+fn artifacts_of(lease: &Value, rest: &str) -> String {
+    format!(
+        "/v1/workers/{WORKER}/leases/{}/artifacts{rest}",
+        id_of(lease)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leased_tool_call_puts_and_reads_artifacts_and_a_decide_lease_only_reads() {
+    // The lease endpoints `artifact_put` and `artifact_read` (sections 7.10 and 11.6, revision
+    // 1.4), with the shapes of the fixtures `protocol/fixtures/http/artifact_put/*` and
+    // `artifact_read/*`: a leased tool call creates and reads artifacts, a leased decide reads
+    // the ones its request references and creates none, a put is bounded by
+    // `artifacts.put_bytes`, and both steps end with the lease.
+    let server = Server::with(json!({}), json!({"artifacts": {"put_bytes": 4096}})).await;
+    let listed = announce_with(&server, json!(["finish", "tool", "artifacts"])).await;
+    assert!(
+        listed.as_array().unwrap().contains(&json!("artifacts")),
+        "{listed}"
+    );
+    start(&server, remote_run("r1", false)).await;
+    let call = leased_call(&server, "ci.run").await;
+
+    // `artifact_put/json`: content-addressed, durable before the response.
+    let report = json!({"kind": "json", "content": "{\"failed\":[\"empty-input\"]}",
+        "media_type": "application/json"});
+    let put = server
+        .worker_post(&artifacts_of(&call, ""), Some(report.clone()))
+        .await;
+    assert_eq!(put.status, 200, "{:?}", put.json());
+    let made = put.json();
+    let reference = made["ref"].as_str().unwrap().to_owned();
+    assert!(reference.starts_with("json_"), "{made}");
+    assert_eq!(made["kind"], "json");
+    // 26 bytes (the fixture `artifact_put/json` says 25: reported to 4A).
+    assert_eq!(made["bytes"], 26);
+    assert_eq!(made["media_type"], "application/json");
+    let again = server
+        .worker_post(&artifacts_of(&call, ""), Some(report))
+        .await;
+    assert_eq!(again.json()["ref"], reference.as_str(), "the same content");
+
+    // `artifact_read/referenced`: the call reads what it created; `run` names its own run.
+    let read = worker_get(
+        &server,
+        &artifacts_of(&call, &format!("/{reference}?offset=0&limit=65536&run=r1")),
+    )
+    .await;
+    assert_eq!(read.status, 200, "{:?}", read.json());
+    let read = read.json();
+    assert_eq!(read["content"], "{\"failed\":[\"empty-input\"]}");
+    assert_eq!(
+        (read["offset"].clone(), read["next"].clone()),
+        (json!(0), json!(26))
+    );
+    assert_eq!(read["eof"], true);
+    assert_eq!(read["encoding"], "utf8");
+    assert_eq!(read["artifact"]["ref"], reference.as_str());
+
+    // `artifact_read/not-referenced`: indistinguishable from a missing artifact.
+    let missing = worker_get(&server, &artifacts_of(&call, "/diff_21")).await;
+    assert_eq!(
+        (
+            missing.status,
+            missing.code(),
+            missing.data()["ref"].clone()
+        ),
+        (404, "not_found".into(), json!("diff_21"))
+    );
+    // `artifact_put/kind-diff`: a peer creates no diff.
+    let diff = server
+        .worker_post(
+            &artifacts_of(&call, ""),
+            Some(json!({"kind": "diff", "content": "diff --git a/x b/x\n"})),
+        )
+        .await;
+    assert_eq!(
+        (diff.status, diff.code(), diff.data()["path"].clone()),
+        (400, "invalid_message".into(), json!("/kind"))
+    );
+    // `artifact_put/too-large`: 4098 bytes, one put allows 4096 here.
+    let big = server
+        .worker_post(
+            &artifacts_of(&call, ""),
+            Some(json!({"kind": "binary", "encoding": "base64",
+                "content": "A".repeat(5464), "media_type": "application/octet-stream"})),
+        )
+        .await;
+    assert_eq!((big.status, big.code()), (422, "validation_failed".into()));
+    let data = big.data();
+    assert_eq!(data["stage"], "input");
+    assert_eq!(data["reason"], "too_large");
+    assert_eq!(data["limit"], 4096);
+    assert_eq!(data["bound"], "artifacts.put_bytes");
+    assert_eq!(data["size"], 4098);
+
+    // The call answers with the reference; its lease ends and its artifact steps with it.
+    let reply = server
+        .on_lease(
+            &id_of(&call),
+            "reply",
+            Some(json!({"v": 1, "id": call["request"]["id"], "value": {"report": reference}})),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let late = worker_get(&server, &artifacts_of(&call, &format!("/{reference}"))).await;
+    assert_eq!((late.status, late.code()), (410, "lease_expired".into()));
+    let late = server
+        .worker_post(
+            &artifacts_of(&call, ""),
+            Some(json!({"kind": "text", "content": "late"})),
+        )
+        .await;
+    assert_eq!((late.status, late.code()), (410, "lease_expired".into()));
+
+    // The next decide references the report through its event: it reads it and creates
+    // nothing (`artifact_put/decide-lease`).
+    let decide = server.leased().await;
+    assert_eq!(decide["request"]["op"], "decide", "{decide}");
+    let read = worker_get(&server, &artifacts_of(&decide, &format!("/{reference}"))).await;
+    assert_eq!(read.status, 200, "{:?}", read.json());
+    assert_eq!(read.json()["content"], "{\"failed\":[\"empty-input\"]}");
+    let refused = server
+        .worker_post(
+            &artifacts_of(&decide, ""),
+            Some(json!({"kind": "text", "content": "notes"})),
+        )
+        .await;
+    assert_eq!(
+        (
+            refused.status,
+            refused.code(),
+            refused.data()["reason"].clone()
+        ),
+        (409, "conflict".into(), json!("not_in_flight"))
+    );
+    assert_eq!(refused.data()["lease"], id_of(&decide).as_str());
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(server.settle("r1").await["status"], "completed");
+
+    // Without the worker capability `artifacts`, the lease the announcement was granted under
+    // has no artifact steps.
+    announce_with(&server, json!(["finish", "tool"])).await;
+    start(&server, remote_run("r2", false)).await;
+    let decide = server.leased().await;
+    let refused = worker_get(&server, &artifacts_of(&decide, &format!("/{reference}"))).await;
+    assert_eq!(
+        (
+            refused.status,
+            refused.code(),
+            refused.data()["capability"].clone()
+        ),
+        (400, "unsupported_capability".into(), json!("artifacts"))
+    );
+    let refused = server
+        .worker_post(
+            &artifacts_of(&decide, ""),
+            Some(json!({"kind": "text", "content": "notes"})),
+        )
+        .await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (400, "unsupported_capability".into())
+    );
+    answer(
+        &server,
+        &decide,
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(server.settle("r2").await["status"], "completed");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_worker_serves_a_context_builder_and_an_observer_whose_lost_batch_is_not_leased_again(
+) {
+    // Section 7.9 (revision 1.4) over leases: the run's builder `ctx` is the remote worker's,
+    // invoked before the model call with the model's role; the observer `watch` sees the run
+    // because its configuration names the worker. An observer batch whose lease expires is lost,
+    // not leased again, and the next batch counts its events in `dropped`.
+    let server = Server::with(json!({"lease_ms": 400}), json!({})).await;
+    let mut provides = worker_provides();
+    provides["context_builders"] = json!([{"name": "ctx"}]);
+    provides["observers"] = json!([{"name": "watch"}]);
+    announce_declaring(
+        &server,
+        json!(["model", "tool", "finish", "provide"]),
+        provides,
+    )
+    .await;
+    start(
+        &server,
+        run_with("r1", false, |config| {
+            config["models"] = json!({"coder": {"provider": "remote-model"}});
+            config["context"] = json!({"builder": "ctx", "options": {"style": "short"}});
+        }),
+    )
+    .await;
+
+    let mut lost: Option<(Value, usize)> = None;
+    let mut batches: Vec<Value> = Vec::new();
+    let mut built = false;
+    let completed = |batches: &[Value]| {
+        batches.iter().any(|batch| {
+            batch["args"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["type"] == "run.completed")
+        })
+    };
+    while !completed(&batches) {
+        let lease = server.leased().await;
+        let request = &lease["request"];
+        let capability = request["capability"].as_str().unwrap_or_default();
+        let value = match (request["op"].as_str().unwrap(), capability) {
+            ("decide", _) if request["event"]["type"] == "model" => {
+                answer(&server, &lease, json!({"type": "finish", "output": "done"})).await;
+                continue;
+            }
+            ("decide", _) => {
+                answer(
+                    &server,
+                    &lease,
+                    json!({"type": "model", "name": "coder",
+                        "args": {"messages": [{"role": "user", "content": "Summarize."}]}}),
+                )
+                .await;
+                continue;
+            }
+            ("invoke", "context:ctx") => {
+                assert_eq!(request["args"]["role"], "coder", "{request}");
+                assert_eq!(request["options"], json!({"style": "short"}), "{request}");
+                assert!(request.get("handles").is_none(), "no workspace: {request}");
+                assert!(request["deadline_ms"].as_u64().is_some(), "{request}");
+                built = true;
+                json!({
+                    "args": {"messages": [
+                        {"role": "user", "content": "Context from the remote worker."}]},
+                    "items": [{"source": "notes", "ref": "n1", "bytes": 31, "selected": true}]
+                })
+            }
+            ("invoke", "model:remote-model") => {
+                assert!(built, "the builder runs first");
+                assert_eq!(
+                    request["args"]["messages"][0]["content"],
+                    "Context from the remote worker."
+                );
+                json!({"content": [{"type": "text", "text": "ok"}], "stop": "end",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}})
+            }
+            ("invoke", "observer:watch") => {
+                assert_eq!(request["run"], "r1", "{request}");
+                for member in ["handles", "effect", "options"] {
+                    assert!(request.get(member).is_none(), "{member}: {request}");
+                }
+                if let Some((first, _)) = &lost {
+                    assert_ne!(
+                        request["id"], first["id"],
+                        "a lost batch is not leased again"
+                    );
+                }
+                if lost.is_none() {
+                    // Not answered: the lease expires and the batch is lost.
+                    let count = request["args"]["events"].as_array().unwrap().len();
+                    lost = Some((request.clone(), count));
+                    continue;
+                }
+                batches.push(request.clone());
+                json!({})
+            }
+            other => panic!("unexpected lease {other:?}: {lease}"),
+        };
+        let reply = server
+            .on_lease(
+                &id_of(&lease),
+                "reply",
+                Some(json!({"v": 1, "id": request["id"], "value": value})),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{:?}", reply.json());
+    }
+    assert_eq!(server.settle("r1").await["status"], "completed");
+    let (first, count) = lost.expect("a batch was lost");
+    assert!(count > 0, "{first}");
+    assert_eq!(
+        batches[0]["args"]["dropped"],
+        json!(count),
+        "the next batch counts the lost one: {}",
+        batches[0]
+    );
+    // The observed events are the durable ones, redacted, in order.
+    let seen: Vec<u64> = std::iter::once(&first)
+        .chain(batches.iter())
+        .flat_map(|batch| batch["args"]["events"].as_array().unwrap().clone())
+        .map(|event| event["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seen.windows(2).all(|pair| pair[0] < pair[1]), "{seen:?}");
+    let assembled = server.wait_event("r1", "context.assembled").await;
+    assert_eq!(assembled["builder"], "ctx", "{assembled}");
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_workers_model_serves_the_chat_features_it_declares() {
+    // Section 7.7 (revision 1.4): a model a worker announces with `features` serves requests
+    // that use them; the engine refuses a request with a feature the role's model does not
+    // declare before it is leased (`validation_failed`, `data.reason` `unsupported_feature`).
+    let server = Server::start().await;
+    let mut provides = worker_provides();
+    provides["models"] = json!([{"name": "seeing", "features": ["image"]}, {"name": "blind"}]);
+    announce_declaring(
+        &server,
+        json!(["model", "tool", "finish", "provide"]),
+        provides,
+    )
+    .await;
+    let image = json!({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "What does the dialog say?"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+            "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="}}
+    ]}]});
+    for (run, provider) in [("r1", "seeing"), ("r2", "blind")] {
+        start(
+            &server,
+            run_with(run, false, |config| {
+                config["models"] = json!({"coder": {"provider": provider}});
+            }),
+        )
+        .await;
+        let decide = server.leased().await;
+        answer(
+            &server,
+            &decide,
+            json!({"type": "model", "name": "coder", "args": image}),
+        )
+        .await;
+        let next = server.leased().await;
+        if provider == "blind" {
+            assert_eq!(next["request"]["op"], "decide", "{next}");
+            let error = &next["request"]["event"]["error"];
+            assert_eq!(error["data"]["reason"], "unsupported_feature", "{next}");
+            assert_eq!(error["data"]["feature"], "image", "{next}");
+            answer(&server, &next, json!({"type": "finish", "output": "no"})).await;
+            assert_eq!(server.settle(run).await["status"], "completed");
+            continue;
+        }
+        assert_eq!(next["request"]["capability"], "model:seeing", "{next}");
+        assert_eq!(
+            next["request"]["args"]["messages"][0]["content"][1]["type"], "image",
+            "{next}"
+        );
+        let reply = server
+            .on_lease(
+                &id_of(&next),
+                "reply",
+                Some(json!({"v": 1, "id": next["request"]["id"], "value": {
+                    "text": "Disk full.", "tool_calls": [], "stop": "end",
+                    "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{:?}", reply.json());
+        let decide = server.leased().await;
+        assert_eq!(decide["request"]["event"]["value"]["text"], "Disk full.");
+        answer(&server, &decide, json!({"type": "finish", "output": "ok"})).await;
+        assert_eq!(server.settle(run).await["status"], "completed");
+    }
+    server.stop().await;
+}

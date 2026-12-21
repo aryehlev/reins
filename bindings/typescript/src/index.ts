@@ -11,6 +11,7 @@ export * from "./types.ts";
 export * from "./events.ts";
 export * from "./config.ts";
 export * from "./served.ts";
+export * from "./extensions.ts";
 export {
   DEFAULT_JOURNAL_LIMIT,
   DEFAULT_MCP_ROUNDS,

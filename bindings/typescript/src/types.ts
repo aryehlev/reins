@@ -44,6 +44,11 @@ export const Capability = {
   Budget: "budget",
   /** Member deadline_ms of the decide request (revision 1.4). */
   Deadline: "deadline",
+  /**
+   * Member run_info of the decide request (section 6.1, revision 1.4): the run's tools, the chat
+   * features of its model roles, verify, grants and the controller's options (RunInfo).
+   */
+  RunInfo: "run_info",
 } as const;
 
 /**
@@ -74,8 +79,40 @@ export const REMOTE_WORKERS = "remote_workers";
  */
 export const WORKER_POLICIES = "worker_policies";
 
-/** The host capabilities: negotiated in the host hello, never part of the negotiated set of a run. */
-export const HOST_CAPABILITIES: readonly string[] = [REMOTE_WORKERS, WORKER_POLICIES];
+/**
+ * The host capability provide (section 8.15, revision 1.4): the host changes what it serves after
+ * hello (Client.provide), and serves context builders and observers. On a worker connection it is
+ * the worker capability of the same name (section 7.2). Over HTTP there is no provide request: a
+ * remote worker announces again.
+ */
+export const PROVIDE = "provide";
+
+/**
+ * The host capability artifacts (section 7.10, revision 1.4): artifacts created and read during a
+ * call in flight (put_artifact, artifact); on a worker connection the worker capability of the
+ * same name. It never governs a run.
+ */
+export const ARTIFACTS = "artifacts";
+
+/**
+ * The host capabilities: negotiated in the host hello, never part of the negotiated set of a run.
+ * Over HTTP every one is in effect (section 11.4), though provide and put_artifact have no HTTP
+ * request.
+ */
+export const HOST_CAPABILITIES: readonly string[] = [REMOTE_WORKERS, WORKER_POLICIES, PROVIDE, ARTIFACTS];
+
+/**
+ * The features of the canonical chat shapes (section 7.7, revision 1.4) that a model provider
+ * declares (ProvidedModel.features) and a run's model role has (RunInfo.models).
+ */
+export const ChatFeature = {
+  /** Member structured of a chat request: one JSON value that satisfies a schema. */
+  Structured: "structured",
+  /** Image blocks. */
+  Image: "image",
+  /** Document blocks. */
+  Document: "document",
+} as const;
 
 /** Capabilities that are always negotiated. */
 export const BASE_CAPABILITIES: readonly string[] = ["model", "tool", "finish", "fail"];
@@ -120,6 +157,29 @@ export interface PeerInfo {
 export interface NamedItem {
   name: string;
   description?: string;
+}
+
+/**
+ * A controller a host or a worker provides (revision 1.4): capabilities, when present, are those
+ * it handles (an empty list: the base capabilities only); absent, it handles every capability.
+ */
+export interface ProvidedController {
+  name: string;
+  description?: string;
+  capabilities?: string[];
+}
+
+/** A model provider a host or a worker provides (revision 1.4), with the chat features it supports. */
+export interface ProvidedModel {
+  name: string;
+  description?: string;
+  features?: string[];
+}
+
+/** The chat features of one model role of a run (RunInfo.models, revision 1.4). */
+export interface RoleFeatures {
+  role: string;
+  features: string[];
 }
 
 /**

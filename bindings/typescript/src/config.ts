@@ -3,7 +3,7 @@
 // runtime's own environment.
 
 import type { ModelFunction, ModelProvider, Policy, PolicyFunction } from "./served.ts";
-import type { Budget, NamedItem, ToolSpec } from "./types.ts";
+import type { Budget, NamedItem, ProvidedController, ProvidedModel, ToolSpec } from "./types.ts";
 
 /** Controller kinds (section 9). */
 export const ControllerKind = {
@@ -112,11 +112,17 @@ export function envFrom(name: string): EnvValue {
 
 /** What a worker serves. */
 export interface WorkerProvides {
-  controllers?: NamedItem[];
+  /** With the capabilities each handles, when it declares them (revision 1.4). */
+  controllers?: ProvidedController[];
   tools?: ToolSpec[];
-  models?: NamedItem[];
+  /** With the chat features each supports, when it declares them (revision 1.4). */
+  models?: ProvidedModel[];
   /** Policies (revision 1.4): a worker entry with them needs the host capability worker_policies. */
   policies?: NamedItem[];
+  /** Context builders served as context:<name> (section 7.9, revision 1.4). */
+  context_builders?: NamedItem[];
+  /** Observers served as observer:<name> (section 7.9, revision 1.4). */
+  observers?: NamedItem[];
 }
 
 /**

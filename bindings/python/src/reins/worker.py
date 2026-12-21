@@ -22,7 +22,11 @@ that is not a request is described on standard error and the worker goes on. Whe
 worker cancels what is in flight and returns (see :func:`serve` for handlers that do not stop).
 
 Standard output carries protocol lines only: :func:`serve` moves file descriptor 1 to a private one and
-points 1 at standard error, so ``print`` and the output of subprocesses cannot corrupt the protocol.
+points 1 at standard error, so ``print`` and the output of subprocesses cannot corrupt the protocol. On Windows
+the C runtime's ``dup2`` also sets the Win32 standard output handle of a console program, which a child started
+with ``stdout=None`` inherits; :func:`serve` checks that it did and warns on standard error when not (``pythonw``,
+an embedded interpreter): give such children ``stdout=subprocess.DEVNULL`` or ``stdout=sys.stderr``. The binding
+makes no foreign call (no ``ctypes``), so it does not set the handle itself.
 
 :func:`serve_http` runs the same handlers as a remote worker: it announces them to the endpoint, leases
 the requests addressed to the worker, streams deltas, renews each lease at half its time (a renewal that
@@ -58,12 +62,132 @@ WORKER_ENV = "REINS_WORKER"
 PROTOCOL_VERSION = 1
 
 
+def _stderr_log(text: str) -> None:
+    sys.stderr.write(text + "\n")
+    sys.stderr.flush()
+
+
+def _std_output_follows_descriptor(winapi: Any = None, msvcrt_module: Any = None) -> bool | None:
+    """On Windows: whether the Win32 standard output handle (``GetStdHandle(STD_OUTPUT_HANDLE)``, through the
+    standard library's ``_winapi``) is the handle of file descriptor 1 (``msvcrt.get_osfhandle(1)``). None when it
+    cannot be told (no such modules, descriptor 1 closed)."""
+    try:
+        if winapi is None:
+            import _winapi as winapi  # type: ignore[import-not-found,no-redef]  # Windows only, standard library
+        if msvcrt_module is None:
+            import msvcrt as msvcrt_module  # type: ignore[import-not-found,no-redef]  # Windows only, standard library
+        return bool(winapi.GetStdHandle(winapi.STD_OUTPUT_HANDLE) == msvcrt_module.get_osfhandle(1))
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+
+
+def _protect_stdout(
+    *,
+    platform: str = sys.platform,
+    os_module: Any = os,
+    winapi: Any = None,
+    msvcrt_module: Any = None,
+    log: Callable[[str], None] = _stderr_log,
+) -> int:
+    """Give the protocol a private copy of standard output and point file descriptor 1 at standard error; returns
+    the private descriptor. On POSIX a child inherits descriptor 1, so it writes to standard error too. On Windows
+    a child started with ``stdout=None`` inherits the Win32 standard output handle instead, which the C runtime's
+    ``dup2`` sets for a console program (``python.exe``); this checks that it now names descriptor 1 and logs a
+    warning when not, or when it cannot tell. It never calls ``SetStdHandle`` itself (that would be a foreign
+    call)."""
+    sys.stdout.flush()
+    write_fd = int(os_module.dup(1))
+    os_module.dup2(2, 1)
+    if platform == "win32":
+        follows = _std_output_follows_descriptor(winapi, msvcrt_module)
+        if follows is not True:
+            log(
+                "reins: the Win32 standard output handle may still be the protocol pipe"
+                + (" (it could not be checked)" if follows is None else "")
+                + "; start child processes with stdout=subprocess.DEVNULL or stdout=sys.stderr"
+            )
+    return write_fd
+
+
+#: The signals that stop :func:`serve_http` where the event loop handles signals (POSIX).
+_STOP_SIGNALS = ("SIGTERM", "SIGINT")
+#: On Windows, where the event loop has no signal handlers: Ctrl-C and Ctrl-Break (and a console close, which the
+#: C runtime does not raise as a signal).
+_WINDOWS_STOP_SIGNALS = ("SIGINT", "SIGBREAK")
+
+
+def _install_stop_handlers(
+    loop: asyncio.AbstractEventLoop,
+    stop: asyncio.Event,
+    *,
+    platform: str = sys.platform,
+    signal_module: Any = signal,
+) -> Callable[[], None]:
+    """Make the stop signals set ``stop`` and return a function that removes the handlers again.
+
+    * POSIX: SIGTERM and SIGINT through ``loop.add_signal_handler``.
+    * Windows: ``add_signal_handler`` raises ``NotImplementedError`` there, so SIGINT (Ctrl-C) and SIGBREAK
+      (Ctrl-Break, what ``GenerateConsoleCtrlEvent`` and the runtime's supervisor send) get ``signal.signal``
+      handlers that set ``stop`` through ``loop.call_soon_threadsafe``; the previous handlers come back on removal.
+
+    Outside the main thread ``signal.signal`` raises ``ValueError``: nothing is installed for that signal."""
+    if platform == "win32":
+        def handler(signum: int, frame: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(stop.set)
+            except RuntimeError:  # the loop is closed: nothing to stop
+                pass
+
+        previous: dict[int, Any] = {}
+        for name in _WINDOWS_STOP_SIGNALS:
+            signum = getattr(signal_module, name, None)
+            if signum is None:
+                continue
+            try:
+                previous[signum] = signal_module.signal(signum, handler)
+            except (ValueError, OSError, RuntimeError):
+                continue
+
+        def restore_windows() -> None:
+            for signum, old in previous.items():
+                try:
+                    signal_module.signal(signum, old if old is not None else signal_module.SIG_DFL)
+                except (ValueError, OSError, RuntimeError, TypeError):
+                    pass
+
+        return restore_windows
+    installed: list[int] = []
+    for name in _STOP_SIGNALS:
+        signum = getattr(signal_module, name)
+        try:
+            loop.add_signal_handler(signum, stop.set)
+            installed.append(signum)
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    def restore_posix() -> None:
+        for signum in installed:
+            try:
+                loop.remove_signal_handler(signum)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+    return restore_posix
+
+
 def _hello_result(name: str, version: str, capabilities: Sequence[str], handlers: _peer.Handlers) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """The answer to the runtime's hello. A worker that serves policies lists the worker capability ``policies``
     and its policies only when the runtime's hello offered the capability (sections 7.2 and 13, revision 1.4);
     otherwise it does not provide them on this connection, and a policy query is answered
-    ``unsupported_capability``."""
-    static = [capability for capability in capabilities if capability != Capability.POLICIES]
+    ``unsupported_capability``.
+
+    The worker capabilities of revision 1.4 are listed the same way, only when the runtime offers them:
+    ``provide`` when a controller declares its capabilities, a model its chat features, or a context builder or
+    an observer is served (``provides`` then carries them: section 7.2), and ``artifacts`` when a tool or a
+    controller is served (the handlers' ``call.artifacts``, section 7.10). Without ``provide`` a controller is
+    governed by the connection's set, and context builders and observers are not served."""
+    worker_only = (Capability.POLICIES, Capability.PROVIDE, Capability.ARTIFACTS)
+    static = [capability for capability in capabilities if capability not in worker_only]
 
     def on_hello(message: dict[str, Any]) -> dict[str, Any]:
         offered = message.get("protocol") or {}
@@ -75,13 +199,24 @@ def _hello_result(name: str, version: str, capabilities: Sequence[str], handlers
                 data={"received": offered, "supported": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION}},
             )
         runtime_capabilities = message.get("capabilities")
-        listed = bool(handlers.policies) and isinstance(runtime_capabilities, list) and Capability.POLICIES in runtime_capabilities
+        offered_by_runtime = runtime_capabilities if isinstance(runtime_capabilities, list) else []
+        listed = bool(handlers.policies) and Capability.POLICIES in offered_by_runtime
+        provide = Capability.PROVIDE in offered_by_runtime and handlers.needs_provide()
+        artifacts = Capability.ARTIFACTS in offered_by_runtime and bool(handlers.tools or handlers.controllers)
         handlers.policies_listed = listed
+        handlers.artifacts_listed = artifacts
+        answered = list(static)
+        if listed:
+            answered.append(Capability.POLICIES)
+        if provide:
+            answered.append(Capability.PROVIDE)
+        if artifacts:
+            answered.append(Capability.ARTIFACTS)
         return {
             "protocol": PROTOCOL_VERSION,
             "worker": {"name": name, "version": version},
-            "capabilities": static + [Capability.POLICIES] if listed else list(static),
-            "provides": handlers.provides(listed),
+            "capabilities": answered,
+            "provides": handlers.provides(listed, extended=provide),
         }
 
     return on_hello
@@ -93,6 +228,8 @@ async def serve_async(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -104,7 +241,7 @@ async def serve_async(
     """Serve on the file descriptors until read_fd ends. Returns whether every handler stopped within grace
     seconds of the end: coroutine handlers are cancelled (one may ignore its cancellation), plain functions
     see ``call.cancelled`` set and may return, but a thread cannot be stopped."""
-    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
     if capabilities is None:
         capabilities = served_capabilities(controllers)
     if log is None:
@@ -137,6 +274,8 @@ def serve(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -166,9 +305,7 @@ def serve(
     """
     write_fd = 1
     if protect_stdout:
-        sys.stdout.flush()
-        write_fd = os.dup(1)
-        os.dup2(2, 1)
+        write_fd = _protect_stdout()
     loop = asyncio.new_event_loop()
     try:
         finished = loop.run_until_complete(
@@ -177,6 +314,8 @@ def serve(
                 tools=tools,
                 models=models,
                 policies=policies,
+                context_builders=context_builders,
+                observers=observers,
                 name=name,
                 version=version,
                 capabilities=capabilities,
@@ -229,6 +368,8 @@ async def serve_http_async(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -260,7 +401,7 @@ async def serve_http_async(
     does.
     """
     url, token, worker = _http_settings(url, token, token_file, worker)
-    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
     if capabilities is None:
         capabilities = served_capabilities(controllers)
     if log is None:
@@ -275,8 +416,9 @@ async def serve_http_async(
         endpoint,
         handlers,
         worker=worker,
-        announcement=_http.announcement(handlers, name=name, version=version, capabilities=list(capabilities)),
-        with_policies=_http.announcement(handlers, name=name, version=version, capabilities=list(capabilities), policies=True),
+        name=name,
+        version=version,
+        capabilities=list(capabilities),
         log=log,
         leases=leases,
     )
@@ -307,6 +449,8 @@ def serve_http(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
     name: str = "reins-python-worker",
     version: str = VERSION,
     capabilities: Sequence[str] | None = None,
@@ -315,16 +459,12 @@ def serve_http(
     ready: Callable[[HelloResult], None] | None = None,
     grace: float = 5.0,
 ) -> None:
-    """:func:`serve_http_async` on an event loop of its own, until SIGTERM or SIGINT. A handler that is still
-    running ``grace`` seconds after the signal makes the process exit at once with status 0, as for
-    :func:`serve`."""
+    """:func:`serve_http_async` on an event loop of its own, until SIGTERM or SIGINT (on Windows: Ctrl-C or
+    Ctrl-Break, SIGBREAK). A handler that is still running ``grace`` seconds after the signal makes the process
+    exit at once with status 0, as for :func:`serve`."""
     loop = asyncio.new_event_loop()
     stop = asyncio.Event()
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        try:
-            loop.add_signal_handler(signum, stop.set)
-        except (NotImplementedError, RuntimeError):  # pragma: no cover - platforms without signal handlers
-            pass
+    remove_handlers = _install_stop_handlers(loop, stop)
     try:
         finished = loop.run_until_complete(
             serve_http_async(
@@ -336,6 +476,8 @@ def serve_http(
                 tools=tools,
                 models=models,
                 policies=policies,
+                context_builders=context_builders,
+                observers=observers,
                 name=name,
                 version=version,
                 capabilities=capabilities,
@@ -347,8 +489,10 @@ def serve_http(
             )
         )
     except BaseException:
+        remove_handlers()
         loop.close()
         raise
+    remove_handlers()
     if not finished:
         sys.stderr.flush()
         os._exit(0)

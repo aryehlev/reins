@@ -5,6 +5,16 @@
 import type { Readable } from "node:stream";
 
 import { type ErrorObject, ReinsError, describeThrown, errorFor } from "../errors.ts";
+import type { ReinsEvent } from "../events.ts";
+import type {
+  ContextBuilder,
+  ContextBuilderFunction,
+  ContextRequest,
+  ObserverBatch,
+  Observer,
+  ObserverFunction,
+  Provision,
+} from "../extensions.ts";
 import {
   JsonNumber,
   MAX_LINE,
@@ -33,7 +43,7 @@ import {
   decideCall,
   decisionReply,
 } from "../served.ts";
-import { ALL_CAPABILITIES, PROTOCOL_VERSION } from "../types.ts";
+import { ALL_CAPABILITIES, type NamedItem, PROTOCOL_VERSION, type ProvidedController, type ProvidedModel } from "../types.ts";
 import { SchemaError, def, validator } from "./schema.ts";
 import { fireAt } from "./timer.ts";
 
@@ -188,6 +198,39 @@ export interface Served {
   tools: Map<string, Tool>;
   models: Map<string, ModelProvider>;
   policies: Map<string, Policy>;
+  /** Context builders, served as context:<name> (revision 1.4). */
+  contextBuilders: Map<string, ContextBuilder>;
+  /** Observers, served as observer:<name> (revision 1.4). */
+  observers: Map<string, Observer>;
+}
+
+/**
+ * What a peer serving these handlers provides that hello cannot carry (sections 7.2, 7.7, 7.9 and
+ * 8.15, revision 1.4): each controller that declares its capabilities (an empty list too), each
+ * model that declares chat features (features, not empty), every context builder and observer.
+ * Each list is sorted by name; a name declared twice is listed once.
+ */
+export function servedProvision(served: Served): Provision {
+  const provision: Provision = {};
+  const controllers: ProvidedController[] = [];
+  for (const item of namedItems(served.controllers)) {
+    const declared = served.controllers.get(item.name)!.capabilities;
+    if (declared === undefined) continue;
+    controllers.push({ ...item, capabilities: [...new Set(declared)] });
+  }
+  const models: ProvidedModel[] = [];
+  for (const item of namedItems(served.models)) {
+    const declared = served.models.get(item.name)!.features;
+    if (declared === undefined || declared.length === 0) continue;
+    models.push({ ...item, features: [...new Set(declared)] });
+  }
+  const builders: NamedItem[] = namedItems(served.contextBuilders);
+  const observers: NamedItem[] = namedItems(served.observers);
+  if (controllers.length > 0) provision.controllers = controllers;
+  if (models.length > 0) provision.models = models;
+  if (builders.length > 0) provision.context_builders = builders;
+  if (observers.length > 0) provision.observers = observers;
+  return provision;
 }
 
 /** Builds the maps of what a peer serves, refusing missing items and a tool listed twice. */
@@ -196,8 +239,17 @@ export function servedMaps(options: {
   tools?: readonly Tool[] | undefined;
   models?: Readonly<Record<string, ModelProvider | ModelFunction>> | undefined;
   policies?: Readonly<Record<string, Policy | PolicyFunction>> | undefined;
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>> | undefined;
+  observers?: Readonly<Record<string, Observer | ObserverFunction>> | undefined;
 }): Served {
-  const served: Served = { controllers: new Map(), tools: new Map(), models: new Map(), policies: new Map() };
+  const served: Served = {
+    controllers: new Map(),
+    tools: new Map(),
+    models: new Map(),
+    policies: new Map(),
+    contextBuilders: new Map(),
+    observers: new Map(),
+  };
   for (const [name, controller] of Object.entries(options.controllers ?? {})) {
     if (controller === undefined || controller === null) throw new TypeError(`reins: the controller ${JSON.stringify(name)} is missing`);
     served.controllers.set(name, typeof controller === "function" ? { decide: controller } : controller);
@@ -215,6 +267,14 @@ export function servedMaps(options: {
   for (const [name, policy] of Object.entries(options.policies ?? {})) {
     if (policy === undefined || policy === null) throw new TypeError(`reins: the policy ${JSON.stringify(name)} is missing`);
     served.policies.set(name, typeof policy === "function" ? { decide: policy } : policy);
+  }
+  for (const [name, builder] of Object.entries(options.contextBuilders ?? {})) {
+    if (builder === undefined || builder === null) throw new TypeError(`reins: the context builder ${JSON.stringify(name)} is missing`);
+    served.contextBuilders.set(name, typeof builder === "function" ? { assemble: builder } : builder);
+  }
+  for (const [name, observer] of Object.entries(options.observers ?? {})) {
+    if (observer === undefined || observer === null) throw new TypeError(`reins: the observer ${JSON.stringify(name)} is missing`);
+    served.observers.set(name, typeof observer === "function" ? { observe: observer } : observer);
   }
   return served;
 }
@@ -446,6 +506,83 @@ export class Responder {
         });
         return;
       }
+      case "context": {
+        const served = this.served.contextBuilders.get(name);
+        if (served === undefined) return unsupported();
+        const problem = validator().validate(def("adapter.schema.json", "ContextArgs"), message["args"] ?? null);
+        if (problem !== undefined) {
+          return this.sendError(
+            id,
+            new ReinsError("invalid_message", `the context args: ${problem.message}`, { data: { path: "/args" + problem.path } }),
+          );
+        }
+        const body = args as JsonObject;
+        const handles = isTreeObject(message["handles"]) ? message["handles"] : undefined;
+        const workspace = handles !== undefined && Object.hasOwn(handles, "workspace") ? toPlain(handles["workspace"]!) : undefined;
+        this.serve(id, deadline, "internal", `the context builder ${name}`, async (signal) => {
+          const request: ContextRequest = {
+            id: callID,
+            run,
+            effect,
+            builder: name,
+            role: typeof body["role"] === "string" ? body["role"] : "",
+            args: (isPlainObject(body["args"]) ? body["args"] : {}) as JsonObject,
+            ...(typeof body["max_tokens"] === "number" ? { maxTokens: body["max_tokens"] } : {}),
+            ...(typeof body["max_bytes"] === "number" ? { maxBytes: body["max_bytes"] } : {}),
+            ...(message["options"] !== undefined ? { options: toPlain(message["options"]!) } : {}),
+            ...(workspace === undefined ? {} : { workspace: workspace as unknown as ContextRequest["workspace"] }),
+            deadline,
+            signal,
+          };
+          const value: unknown = await served.assemble(request);
+          if (typeof value !== "object" || value === null || Array.isArray(value)) {
+            throw new ReinsError("internal", `the context builder returned ${describeResult(value)}, not a ContextValue ({args, items})`);
+          }
+          const reply = replyHead(id);
+          try {
+            reply["value"] = toTree(value);
+          } catch (error) {
+            throw new ReinsError("internal", `the value of the context builder cannot be encoded: ${describeThrown(error)}`);
+          }
+          const invalidValue = validator().validate(def("adapter.schema.json", "ContextValue"), reply["value"]);
+          if (invalidValue !== undefined) {
+            throw new ReinsError("internal", `the value of the context builder is not valid: ${invalidValue.message}`, {
+              data: { path: "/value" + invalidValue.path },
+            });
+          }
+          return reply;
+        });
+        return;
+      }
+      case "observer": {
+        const served = this.served.observers.get(name);
+        if (served === undefined) return unsupported();
+        const problem = validator().validate(def("adapter.schema.json", "ObserverArgs"), message["args"] ?? null);
+        if (problem !== undefined) {
+          return this.sendError(
+            id,
+            new ReinsError("invalid_message", `the observer args: ${problem.message}`, { data: { path: "/args" + problem.path } }),
+          );
+        }
+        const body = args as JsonObject;
+        const dropped = body["dropped"];
+        this.serve(id, deadline, "internal", `the observer ${name}`, async (signal) => {
+          const batch: ObserverBatch = {
+            id: callID,
+            run,
+            observer: name,
+            events: (Array.isArray(body["events"]) ? body["events"] : []) as unknown as ReinsEvent[],
+            dropped: typeof dropped === "number" && Number.isSafeInteger(dropped) ? dropped : 0,
+            deadline,
+            signal,
+          };
+          await served.observe(batch);
+          const reply = replyHead(id);
+          reply["value"] = Object.create(null) as TreeObject;
+          return reply;
+        });
+        return;
+      }
       default:
         unsupported();
     }
@@ -584,6 +721,10 @@ function isAbortError(value: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Names what a tool returned instead of a ToolResult. */

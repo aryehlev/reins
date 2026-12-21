@@ -23,6 +23,7 @@ use reins_core::agent::AgentConfig;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::engine::EngineBuilder;
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
+use reins_protocol::common::ChatFeatureSet;
 use reins_protocol::config::{ModelBinding, ModelTarget};
 use reins_protocol::{ErrorCode, ErrorObject, Name};
 use serde_json::{Map, Value};
@@ -327,5 +328,15 @@ impl ModelProvider for Router {
         )
         .with_cause(&last)
         .with_retryable(last.is_retryable()))
+    }
+
+    /// The chat features every registered provider declares (none without providers): the
+    /// router may send a call of any role to any of them.
+    fn chat_features(&self) -> ChatFeatureSet {
+        ChatFeatureSet::common(
+            self.providers
+                .values()
+                .map(|provider| provider.chat_features()),
+        )
     }
 }

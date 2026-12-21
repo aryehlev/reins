@@ -27,6 +27,8 @@ tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 
 [dev-dependencies]
+# Temporary directories for the wire recorder's tests (already in the lock file).
+tempfile = "3.10"
 # The mock server of the tests listens on 127.0.0.1 with tokio's TCP listener.
 tokio = { workspace = true, features = ["net", "io-util"] }
 

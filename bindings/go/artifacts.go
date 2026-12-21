@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strconv"
 	"unicode/utf8"
+
+	"github.com/aryehlev/reins/bindings/go/internal/schema"
 )
 
 // Artifacts of a call in flight (protocol sections 7.10, 8.16 and 11.6, revision 1.4): a served
@@ -159,21 +161,73 @@ func (a *CallArtifacts) Put(ctx context.Context, kind, mediaType string, content
 
 // PutArtifact creates the artifact as it is given.
 func (a *CallArtifacts) PutArtifact(ctx context.Context, put ArtifactPut) (ArtifactRef, error) {
+	if err := a.allowed(true); err != nil {
+		return ArtifactRef{}, err
+	}
 	if !a.create {
-		return ArtifactRef{}, &Error{Code: CodeConflict, Message: "a decide request reads artifacts but creates none", Data: map[string]any{"reason": "not_in_flight"}}
+		data := map[string]any{"reason": "not_in_flight", "invoke": a.invoke}
+		if a.client.leaser != nil {
+			data = map[string]any{"reason": "not_in_flight", "lease": a.invoke}
+		}
+		return ArtifactRef{}, &Error{Code: CodeConflict, Message: "only a tool call creates artifacts; this request reads them", Data: data}
 	}
 	var ref ArtifactRef
+	if l := a.client.leaser; l != nil {
+		// The lease step artifact_put (section 11.6): the served half handles the request under
+		// its lease ID.
+		request, err := leaseArtifactPut(l.path, a.invoke, put)
+		if err != nil {
+			return ArtifactRef{}, err
+		}
+		answer, err := l.h.send(ctx, request)
+		if err != nil {
+			return ArtifactRef{}, err
+		}
+		body, err := l.h.result("POST "+request.path, schema.Def("common.schema.json", "ArtifactRef"), answer)
+		if err != nil {
+			return ArtifactRef{}, err
+		}
+		if err := json.Unmarshal(body, &ref); err != nil {
+			return ArtifactRef{}, invalid(err)
+		}
+		return ref, nil
+	}
 	err := a.client.do(ctx, "put_artifact", putArtifactParams{Invoke: a.invoke, ArtifactPut: put}, &ref, nil)
 	return ref, err
 }
 
+// allowed refuses what the connection did not negotiate (section 3.3, revision 1.4): a worker,
+// on a pipe or leased over HTTP, reads and creates artifacts only with the worker capability
+// artifacts; a host creates them only with the host capability artifacts, and reads them with
+// the host operation artifact, which needs none.
+func (a *CallArtifacts) allowed(put bool) error {
+	c := a.client
+	switch {
+	case c.worker != nil || c.leaser != nil:
+		if c.artifactsListed.Load() {
+			return nil
+		}
+	case !put || c.HasCapability(CapArtifacts):
+		return nil
+	}
+	return &Error{
+		Code:    CodeUnsupportedCapability,
+		Message: "the connection did not negotiate the capability artifacts",
+		Data:    map[string]any{"capability": CapArtifacts},
+	}
+}
+
 // Read reads part of an artifact of the request's run, or of the run when it is a descendant
 // (an empty run means the request's). Offset and Limit options bound the part as for
-// Client.Artifact.
+// Client.Artifact. A worker reads only what its request names or what the same call put
+// (section 7.10).
 func (a *CallArtifacts) Read(ctx context.Context, run, ref string, options ...CallOption) (ArtifactChunk, error) {
+	if err := a.allowed(false); err != nil {
+		return ArtifactChunk{}, err
+	}
 	collected := collect(options)
 	var chunk ArtifactChunk
-	if a.client.worker == nil {
+	if a.client.worker == nil && a.client.leaser == nil {
 		// The host reads with the host operation artifact (section 8.11).
 		if run == "" {
 			run = a.run
@@ -197,6 +251,52 @@ func (a *CallArtifacts) Read(ctx context.Context, run, ref string, options ...Ca
 		limit := collected.limit
 		params.Limit = &limit
 	}
+	if l := a.client.leaser; l != nil {
+		// The lease step artifact_read (section 11.6).
+		request := leaseArtifactRead(l.path, a.invoke, params)
+		answer, err := l.h.send(ctx, request)
+		if err != nil {
+			return ArtifactChunk{}, err
+		}
+		body, err := l.h.result("GET "+request.path, schema.Def("host.schema.json", "ArtifactResult"), answer)
+		if err != nil {
+			return ArtifactChunk{}, err
+		}
+		if err := json.Unmarshal(body, &chunk); err != nil {
+			return ArtifactChunk{}, invalid(err)
+		}
+		return chunk, nil
+	}
 	err := a.client.do(ctx, "artifact", params, &chunk, nil)
 	return chunk, err
+}
+
+// ReadAll reads the whole artifact (Read until the end) and answers its content and descriptor.
+// At most limit bytes are read; a larger artifact fails with validation_failed (reason
+// too_large).
+func (a *CallArtifacts) ReadAll(ctx context.Context, run, ref string, limit int64) ([]byte, ArtifactRef, error) {
+	var content []byte
+	offset := int64(0)
+	for {
+		chunk, err := a.Read(ctx, run, ref, Offset(offset))
+		if err != nil {
+			return nil, ArtifactRef{}, err
+		}
+		data, err := chunk.Bytes()
+		if err != nil {
+			return nil, ArtifactRef{}, err
+		}
+		if int64(len(content))+int64(len(data)) > limit {
+			return nil, ArtifactRef{}, &Error{
+				Code:    CodeValidationFailed,
+				Message: fmt.Sprintf("the artifact %s has more than %d bytes", ref, limit),
+				Data:    map[string]any{"stage": "output", "reason": "too_large", "limit": limit, "size": chunk.Artifact.Bytes},
+			}
+		}
+		content = append(content, data...)
+		if chunk.EOF || chunk.Next <= offset {
+			return content, chunk.Artifact, nil
+		}
+		offset = chunk.Next
+	}
 }

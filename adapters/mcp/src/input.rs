@@ -15,8 +15,11 @@
 
 use std::collections::BTreeMap;
 
+use reins_core::artifacts::decode_base64;
 use reins_protocol::ident::Name;
-use reins_protocol::model::{ChatRequest, ContentBlock, Message, Role, StopReason, TextOr};
+use reins_protocol::model::{
+    ChatRequest, ContentBlock, MediaSource, Message, Role, StopReason, TextOr, IMAGE_MEDIA_TYPES,
+};
 use reins_protocol::schema::CompiledSchema;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
@@ -579,11 +582,11 @@ fn sampling_request(
                 ))
             }
         };
-        let mut texts = Vec::with_capacity(blocks.len());
+        let mut content = Vec::with_capacity(blocks.len());
         for block in blocks {
             match block.get("type").and_then(Value::as_str) {
                 Some("text") => match block.get("text").and_then(Value::as_str) {
-                    Some(text) => texts.push(text.to_owned()),
+                    Some(text) => content.push(ContentBlock::text(text)),
                     None => {
                         return Err(Failure::malformed(
                             format!("{at}/content"),
@@ -591,6 +594,11 @@ fn sampling_request(
                         ))
                     }
                 },
+                // An image of a user message becomes an image block (chat feature `image`);
+                // an assistant message carries text only (section 7.7).
+                Some("image") if role == Role::User => {
+                    content.push(sampling_image(block, &at, &unsupported)?)
+                }
                 Some(kind) => {
                     return Err(unsupported(format!(
                         "has a message with {} content",
@@ -605,10 +613,9 @@ fn sampling_request(
                 }
             }
         }
-        let content = if texts.len() == 1 {
-            TextOr::Text(texts.remove(0))
-        } else {
-            TextOr::Blocks(texts.into_iter().map(ContentBlock::text).collect())
+        let content = match content.as_slice() {
+            [ContentBlock::Text { text }] => TextOr::Text(text.clone()),
+            _ => TextOr::Blocks(content),
         };
         canonical.push(Message {
             role,
@@ -660,6 +667,43 @@ fn sampling_request(
     }
     serde_json::to_value(&request)
         .map_err(|error| Failure::new("sampling_unsupported", error.to_string()))
+}
+
+/// The image block of the MCP `ImageContent` `block` of a user message at `at`: a `base64`
+/// source with its `mimeType` and `data`. A media type a chat image does not accept
+/// ([`IMAGE_MEDIA_TYPES`]) is `unsupported`; data that is not base64 is malformed.
+fn sampling_image(
+    block: &Value,
+    at: &str,
+    unsupported: &impl Fn(String) -> Failure,
+) -> Result<ContentBlock, Failure> {
+    let (Some(media_type), Some(data)) = (
+        block.get("mimeType").and_then(Value::as_str),
+        block.get("data").and_then(Value::as_str),
+    ) else {
+        return Err(Failure::malformed(
+            format!("{at}/content"),
+            "an image block has no mimeType or data string",
+        ));
+    };
+    if !IMAGE_MEDIA_TYPES.contains(&media_type) {
+        return Err(unsupported(format!(
+            "has an image of the media type {}",
+            cut(media_type, 64)
+        )));
+    }
+    if decode_base64(data).is_none() {
+        return Err(Failure::malformed(
+            format!("{at}/content"),
+            "the data of an image block is not base64",
+        ));
+    }
+    Ok(ContentBlock::Image {
+        source: MediaSource::Base64 {
+            media_type: media_type.to_owned(),
+            data: data.to_owned(),
+        },
+    })
 }
 
 /// Check a response of the controller against what was asked and map it to the MCP result:

@@ -218,8 +218,9 @@ describe("the journal fixtures", { skip }, () => {
   }
 
   test("every journal conversation is replayed", () => {
-    // 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9).
-    assert.ok(conversations().length >= 26, `only ${conversations().length} journal conversations`);
+    // 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9), 27 with the
+    // structured call (echo-structured.jsonl).
+    assert.ok(conversations().length >= 27, `only ${conversations().length} journal conversations`);
   });
 
   test("action digests match the fixture", () => {
@@ -228,7 +229,7 @@ describe("the journal fixtures", { skip }, () => {
       .map(([file]) => file);
     assert.equal(files.length, 1, files.join(", "));
     const cases = parseTree(readFileSync(join(protocolDir, files[0]!), "utf8")).value;
-    assert.ok(Array.isArray(cases) && cases.length >= 18);
+    assert.ok(Array.isArray(cases) && cases.length >= 19); // case 19 is the structured call (echo-structured.jsonl)
     for (const item of cases) {
       const action: TreeObject = Object.assign(Object.create(null) as TreeObject, item as TreeObject);
       const expected = action["digest"];

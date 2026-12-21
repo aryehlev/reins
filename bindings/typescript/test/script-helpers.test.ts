@@ -1,0 +1,336 @@
+// Script helpers of revision 1.4: the run information of a decide request (never journaled),
+// structured model calls (the Rust reference's ctx.structured, journal fixture
+// echo-structured.jsonl) and trials that discard their fork at their end when the run has the tool
+// workspace.discard (P7). The TypeScript port of bindings/python/tests/test_script_helpers.py.
+
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, test } from "node:test";
+
+import {
+  type Decision,
+  type Outcome,
+  ReinsError,
+  SCRIPT_CAPABILITIES,
+  type ScriptContext,
+  ScriptController,
+  ScriptErrorReason,
+  decideCall,
+  script,
+  scriptErrorReason,
+} from "../src/index.ts";
+import { type Tree, type TreeObject, canonical, parseTree, stringify } from "../src/json.ts";
+import { haveProtocol, protocolDir } from "./paths.ts";
+
+const skip = haveProtocol ? false : "the protocol directory is not next to the package";
+const JOURNAL = join(protocolDir, "fixtures", "journal");
+
+const USAGE = { input_tokens: 1, output_tokens: 1 };
+const PLAN_SCHEMA = {
+  type: "object",
+  properties: { risk: { enum: ["low", "high"] }, steps: { type: "array", items: { type: "string" } } },
+  required: ["risk", "steps"],
+};
+const DISCARD_TOOL = { name: "workspace.discard", description: "discard a fork", effects: ["fs.write"] };
+const RUN_INFO = { tools: [DISCARD_TOOL], models: [{ role: "coder", features: ["structured"] }], grants: ["fs.write"] };
+
+/** A plain JSON value (ordinary prototypes), for deepEqual against literals. */
+function plain(value: unknown): any {
+  return JSON.parse(stringify(value));
+}
+
+/** One decide request, through its wire form. */
+function decide(controller: ScriptController, state: unknown, event: unknown, input: unknown = null, runInfo?: unknown): Promise<Decision> {
+  const message: Record<string, unknown> = { v: 1, op: "decide", id: "run_1/1", run: "run_1", input, state, event };
+  if (runInfo !== undefined) message["run_info"] = runInfo;
+  return controller.decide(decideCall(parseTree(stringify(message)).value as TreeObject));
+}
+
+function digest(value: unknown): string {
+  return "sha256:" + createHash("sha256").update(canonical(value), "utf8").digest("hex");
+}
+
+/** The error a decide call failed with. */
+async function decideError(promise: Promise<Decision>): Promise<ReinsError> {
+  try {
+    await promise;
+  } catch (error) {
+    assert.ok(error instanceof ReinsError, String(error));
+    return error;
+  }
+  assert.fail("the decide call did not fail");
+}
+
+describe("run information", () => {
+  test("the script reads it and never journals it", async () => {
+    const seen: unknown[] = [];
+    const controller = script(async (ctx) => {
+      seen.push([ctx.runInfo !== undefined, ctx.tools.map((spec) => spec.name), ctx.verifyRequire, ctx.features("coder"), ctx.features("other")]);
+      await ctx.tool("lint");
+      return ctx.success(null);
+    });
+    const info = { ...RUN_INFO, verify: { require: ["tests"] }, options: { depth: 2 } };
+    const first = await decide(controller, {}, { type: "start" }, null, info);
+    assert.deepEqual(seen.at(-1), [true, ["workspace.discard"], ["tests"], ["structured"], undefined]);
+    assert.ok(!stringify(first.state).includes("run_info"));
+    // The next request carries none (a recovery may do that): the journal continues.
+    const second = await decide(controller, first.state, { type: "tool", name: "lint", value: null });
+    assert.equal(second.action.type, "finish");
+    assert.deepEqual(seen.at(-1), [false, [], [], undefined, undefined]);
+    assert.ok(SCRIPT_CAPABILITIES.includes("run_info"));
+  });
+
+  test("a decide call reads it from the fixture", { skip }, () => {
+    const fixture = parseTree(readFileSync(join(protocolDir, "fixtures", "valid", "controller", "DecideRequest", "run-info.json"), "utf8")).value as TreeObject;
+    const call = decideCall(fixture);
+    assert.deepEqual(plain(call.runInfo), plain(fixture["run_info"]));
+    const without = Object.assign(Object.create(null) as TreeObject, fixture);
+    delete without["run_info"];
+    assert.equal(decideCall(without).runInfo, undefined);
+    // A run_info that is not an object is not run information.
+    const odd = Object.assign(Object.create(null) as TreeObject, fixture, { run_info: "tools" });
+    assert.equal(decideCall(odd).runInfo, undefined);
+  });
+});
+
+async function structuredScript(ctx: ScriptContext): Promise<Outcome> {
+  const plan = (await ctx.structured("planner", "plan", { title: "Rename parse to read", files: ["src/lib.rs", "src/main.rs"] }, PLAN_SCHEMA)) as {
+    risk: string;
+  };
+  let verdict: unknown;
+  try {
+    verdict = await ctx.structured("reviewer", "verdict", { risk: plan.risk }, { type: "boolean" });
+  } catch (error) {
+    if (!(error instanceof ReinsError)) throw error;
+    verdict = { code: error.code, reason: error.data?.["reason"] };
+  }
+  return ctx.success({ plan, verdict });
+}
+
+describe("structured calls", () => {
+  test("match the journal fixture echo-structured.jsonl and digest case 19", { skip }, async () => {
+    const lines = readFileSync(join(JOURNAL, "echo-structured.jsonl"), "utf8").split("\n").filter((line) => line !== "");
+    assert.equal(lines.length, 3);
+    const controller = script(structuredScript);
+    for (const [index, line] of lines.entries()) {
+      const exchange = parseTree(line).value as TreeObject;
+      const reply = exchange["reply"] as TreeObject;
+      const decision = await controller.decide(decideCall(exchange["request"] as TreeObject));
+      assert.equal(canonical(decision.state), canonical(reply["state"]), `line ${index + 1}: the state`);
+      if (decision.action.type !== "finish") {
+        assert.equal(canonical(decision.action), canonical(reply["action"]), `line ${index + 1}: the action`);
+        continue;
+      }
+      assert.deepEqual(plain(decision.action).output, {
+        plan: { risk: "low", steps: ["rename", "test"] },
+        verdict: { code: "validation_failed", reason: "unsupported_feature" },
+      });
+    }
+    const cases = parseTree(readFileSync(join(JOURNAL, "args-digests.json"), "utf8")).value as TreeObject[];
+    const found = cases.find((item) => {
+      const args = item["args"];
+      return typeof args === "object" && args !== null && !Array.isArray(args) && Object.hasOwn(args, "structured");
+    });
+    assert.ok(found !== undefined, "args-digests.json has the structured case");
+    assert.equal(found["digest"], "sha256:c1ccd189ac6fb017149d24c93a289aaf3df5f82b673a50934a6ce88e0a173a29");
+    const first = ((parseTree(lines[0]!).value as TreeObject)["reply"] as TreeObject)["action"] as TreeObject;
+    assert.equal(canonical(first["args"]), canonical(found["args"]));
+    assert.equal(digest(first["args"]), found["digest"]);
+  });
+
+  const outputs: [string, Record<string, unknown>, unknown][] = [
+    ["absent", { text: "low risk", tool_calls: [], stop: "end", usage: USAGE }, "no_structured_output"],
+    ["null", { text: "", tool_calls: [], stop: "end", usage: USAGE, structured: null }, "no_structured_output"],
+    ["false", { text: "", tool_calls: [], stop: "end", usage: USAGE, structured: false }, { value: false }],
+    ["0", { text: "", tool_calls: [], stop: "end", usage: USAGE, structured: 0 }, { value: 0 }],
+  ];
+  for (const [label, output, expected] of outputs) {
+    test(`an output with structured ${label}`, async () => {
+      const controller = script(async (ctx) => {
+        try {
+          const value = await ctx.structured("reviewer", "verdict", undefined, true);
+          return ctx.success({ value });
+        } catch (error) {
+          assert.ok(error instanceof ReinsError);
+          assert.equal(error.code, "model_failed");
+          assert.equal(error.message, "the model role reviewer answered the structured call verdict without a structured value");
+          return ctx.success(error.data?.["reason"]);
+        }
+      });
+      const first = await decide(controller, {}, { type: "start" });
+      assert.deepEqual(plain(first.action).args, { messages: [{ role: "user", content: "null" }], structured: { name: "verdict", schema: true } });
+      const second = await decide(controller, first.state, { type: "model", name: "reviewer", value: output });
+      assert.equal(second.action.type, "finish");
+      assert.deepEqual(plain(second.action).output, expected);
+    });
+  }
+
+  const cyclic: Record<string, unknown> = {};
+  cyclic["self"] = cyclic;
+  const refusals: [string, string, unknown, unknown, string][] = [
+    ["a bad name", "bad name", {}, {}, '"bad name" is not a valid name'],
+    ["a string schema", "verdict", {}, "boolean", "the schema of the structured call verdict must be a JSON object or a boolean"],
+    ["an array schema", "verdict", {}, [], "the schema of the structured call verdict must be a JSON object or a boolean"],
+    ["a null schema", "verdict", {}, null, "the schema of the structured call verdict must be a JSON object or a boolean"],
+    ["fields that cannot be encoded", "verdict", cyclic, {}, "the fields of the structured call verdict cannot be encoded"],
+    ["a schema that cannot be encoded", "verdict", {}, { x: cyclic }, "the schema of the structured call verdict cannot be encoded"],
+    ["a bad role", "verdict", {}, {}, '"bad role" is not a valid name'],
+  ];
+  for (const [label, name, fields, schema, message] of refusals) {
+    test(`refuses ${label} (bad_arguments)`, async () => {
+      const controller = script(async (ctx) => {
+        try {
+          await ctx.structured(label === "a bad role" ? "bad role" : "reviewer", name, fields, schema);
+        } catch {
+          return ctx.success("caught"); // never reached: bad arguments are not an error the script sees
+        }
+        return ctx.success(null);
+      });
+      const error = await decideError(decide(controller, {}, { type: "start" }));
+      assert.equal(error.code, "internal");
+      assert.equal(scriptErrorReason(error), ScriptErrorReason.BadArguments);
+      assert.ok(error.message.includes(message), error.message);
+    });
+  }
+});
+
+// --- trials --------------------------------------------------------------------------------------
+
+function forkValue(workspace = "ws_fork"): Record<string, unknown> {
+  return { type: "tool", name: "workspace.fork", value: { workspace } };
+}
+
+const APPLY = { type: "tool", name: "workspace.apply_patch", value: { revision: "r1" } };
+const DISCARDED = { type: "tool", name: "workspace.discard", value: { discarded: "ws_fork" } };
+
+function check(value: unknown = "fail"): Record<string, unknown> {
+  return { type: "tool", name: "check.run", value };
+}
+
+/** A trial held as `await using` holds it, written for runtimes without that syntax (Node 22). */
+async function trialScript(ctx: ScriptContext, ending = "blocked"): Promise<Outcome> {
+  const trial = await ctx.workspace.trial("--- a/x\n+++ b/x\n");
+  try {
+    const report = await trial.tool("check.run");
+    if (ending === "success" && report.value === "ok") return trial.success({ ok: true });
+    if (ending === "success-diff") return ctx.success({ diff: trial.diff });
+    if (ending === "discard") await trial.discard();
+  } finally {
+    await trial[Symbol.asyncDispose]();
+  }
+  return ctx.blocked("checks fail");
+}
+
+/** Decides once per event, the state carried through; every request carries runInfo. */
+async function play(controller: ScriptController, events: unknown[], runInfo: unknown, input: unknown = null): Promise<Decision[]> {
+  let state: unknown = {};
+  const decisions: Decision[] = [];
+  for (const event of events) {
+    const decision = await decide(controller, state, event, input, runInfo);
+    decisions.push(decision);
+    state = decision.state;
+  }
+  return decisions;
+}
+
+function names(decisions: Decision[]): string[] {
+  return decisions.map((decision) => {
+    const action = plain(decision.action);
+    return action.name ?? action.type;
+  });
+}
+
+describe("trials", () => {
+  test("discard their fork at their end when the run has the tool", async () => {
+    const decisions = await play(script(trialScript), [{ type: "start" }, forkValue(), APPLY, check(), DISCARDED], RUN_INFO);
+    assert.deepEqual(names(decisions), ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard", "fail"]);
+    assert.deepEqual(plain(decisions[3]!.action), { type: "tool", name: "workspace.discard", args: {}, workspace: "ws_fork" });
+    assert.equal(plain(decisions[4]!.action).error.message, "checks fail");
+    // The discard is an ordinary journaled tool step on the fork.
+    const entry = plain(decisions[4]!.state).journal[3];
+    assert.equal(entry.name, "workspace.discard");
+    assert.equal(entry.args, digest({ "\u0000workspace": "ws_fork" }));
+  });
+
+  test("keep their fork without run information or without the tool", async () => {
+    const controller = script(trialScript);
+    let decisions = await play(controller, [{ type: "start" }, forkValue(), APPLY, check()], undefined);
+    assert.equal(decisions.at(-1)!.action.type, "fail");
+    const other = { tools: [{ name: "check.run", description: "", effects: [] }], models: [], grants: [] };
+    decisions = await play(controller, [{ type: "start" }, forkValue(), APPLY, check()], other);
+    assert.equal(decisions.at(-1)!.action.type, "fail");
+  });
+
+  for (const ending of ["success", "success-diff"]) {
+    test(`selected for the outcome (${ending}) are not discarded`, async () => {
+      const decisions = await play(script((ctx) => trialScript(ctx, ending)), [{ type: "start" }, forkValue(), APPLY, check("ok")], RUN_INFO);
+      const final = plain(decisions.at(-1)!.action);
+      assert.equal(final.type, "finish");
+      assert.equal(final.workspace, "ws_fork");
+    });
+  }
+
+  test("discarded by the script are not discarded again", async () => {
+    const decisions = await play(script((ctx) => trialScript(ctx, "discard")), [{ type: "start" }, forkValue(), APPLY, check(), DISCARDED], RUN_INFO);
+    assert.deepEqual(names(decisions), ["workspace.fork", "workspace.apply_patch", "check.run", "workspace.discard", "fail"]);
+  });
+
+  test("a failed discard does not change the outcome", async () => {
+    const failed = { type: "tool", name: "workspace.discard", error: { code: "tool_failed", message: "busy" } };
+    const decisions = await play(script(trialScript), [{ type: "start" }, forkValue(), APPLY, check(), failed], RUN_INFO);
+    const final = plain(decisions.at(-1)!.action);
+    assert.equal(final.type, "fail");
+    assert.equal(final.error.message, "checks fail");
+  });
+
+  test("follow the journal while they replay", async () => {
+    const controller = script(trialScript);
+    // Written with run information that lists the tool: the journal records the discard.
+    const written = await play(controller, [{ type: "start" }, forkValue(), APPLY, check()], RUN_INFO);
+    assert.equal(plain(written.at(-1)!.action).name, "workspace.discard");
+    // A request sent again after a recovery carries no run information: the replay still discards, as recorded.
+    const replayed = await decide(controller, written.at(-1)!.state, DISCARDED);
+    assert.equal(replayed.action.type, "fail");
+    // Written without it: at the end of the journal, run information that lists the tool decides.
+    const bare = await play(controller, [{ type: "start" }, forkValue(), APPLY], undefined);
+    const later = await decide(controller, bare.at(-1)!.state, check(), null, RUN_INFO);
+    assert.equal(plain(later.action).name, "workspace.discard");
+
+    const twoSteps = script(async (ctx) => {
+      const first = await ctx.workspace.trial();
+      try {
+        await first.tool("check.run");
+      } finally {
+        await first[Symbol.asyncDispose]();
+      }
+      await ctx.tool("lint");
+      return ctx.success(null);
+    });
+    const recorded = await play(twoSteps, [{ type: "start" }, forkValue(), check()], undefined);
+    assert.equal(plain(recorded.at(-1)!.action).name, "lint");
+    // The journal records lint after the trial: with run information listing the tool, the replay
+    // does not ask for a discard the journal does not have (that would not be deterministic).
+    const done = await decide(twoSteps, recorded.at(-1)!.state, { type: "tool", name: "lint", value: null }, null, RUN_INFO);
+    assert.equal(done.action.type, "finish");
+  });
+
+  test("a suspended trial discards nothing", async () => {
+    const decisions = await play(script(trialScript), [{ type: "start" }, forkValue(), APPLY], RUN_INFO);
+    // Suspended at check.run inside the trial: its end never runs, and nothing else is asked for.
+    assert.deepEqual(plain(decisions.at(-1)!.action), { type: "tool", name: "check.run", args: {}, workspace: "ws_fork" });
+    assert.equal(plain(decisions.at(-1)!.state).pending.name, "check.run");
+  });
+
+  test("Trial.discard is a journaled tool step on the fork", async () => {
+    const controller = script(async (ctx) => {
+      const trial = await ctx.workspace.trial();
+      const outcome = await trial.discard();
+      return ctx.success({ discarded: outcome.value as Tree });
+    });
+    const decisions = await play(controller, [{ type: "start" }, forkValue(), DISCARDED], undefined);
+    assert.deepEqual(plain(decisions[1]!.action), { type: "tool", name: "workspace.discard", args: {}, workspace: "ws_fork" });
+    assert.deepEqual(plain(decisions[2]!.action).output, { discarded: { discarded: "ws_fork" } });
+  });
+});

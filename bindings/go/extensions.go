@@ -335,7 +335,75 @@ func (c *Client) Provide(ctx context.Context, provision Provision, withdrawal Wi
 	if err := c.do(ctx, "provide", params, &result, nil); err != nil {
 		return ProvidedNames{}, err
 	}
+	c.recordDeclared(provision.Controllers, withdrawal.Controllers)
 	return result.Provides, nil
+}
+
+// recordDeclared records what the runtime took: the capabilities of the controllers provided
+// (an item without capabilities replaces one with them), and the controllers withdrawn.
+func (c *Client) recordDeclared(controllers []ProvidedController, withdrawn []string) {
+	c.handlersMu.Lock()
+	defer c.handlersMu.Unlock()
+	for _, item := range controllers {
+		if item.Capabilities != nil {
+			c.declared[item.Name] = slices.Clone(item.Capabilities)
+		} else {
+			delete(c.declared, item.Name)
+		}
+	}
+	for _, name := range withdrawn {
+		delete(c.declared, name)
+	}
+}
+
+// servedProvision is what a client serving these handlers provides that hello cannot carry
+// (sections 7.2, 7.7, 7.9 and 8.15, revision 1.4): each controller that declares its
+// capabilities (CapabilityDeclarer) with that list, each model that declares chat features
+// (FeatureDeclarer) with them, and every context builder and observer. A host sends it with
+// Provide after hello when the runtime listed provide; a worker lists the same items in what it
+// provides. Each list is sorted by name, a name declared twice is listed once, and a declarer
+// that returns nil handles the base capabilities only (an empty list). Descriptions come from
+// Describer, as in hello.
+func servedProvision(controllers map[string]Controller, models map[string]Model, builders map[string]ContextBuilder, observers map[string]Observer) Provision {
+	var provision Provision
+	for _, item := range namedItems(controllers) {
+		declarer, ok := controllers[item.Name].(CapabilityDeclarer)
+		if !ok {
+			continue
+		}
+		provision.Controllers = append(provision.Controllers, ProvidedController{
+			Name: item.Name, Description: item.Description, Capabilities: uniqueNames(declarer.Capabilities()),
+		})
+	}
+	for _, item := range namedItems(models) {
+		declarer, ok := models[item.Name].(FeatureDeclarer)
+		if !ok {
+			continue
+		}
+		features := uniqueNames(declarer.Features())
+		if len(features) == 0 {
+			continue // as hello lists it: no features
+		}
+		provision.Models = append(provision.Models, ProvidedModel{Name: item.Name, Description: item.Description, Features: features})
+	}
+	if items := namedItems(builders); len(items) > 0 {
+		provision.ContextBuilders = items
+	}
+	if items := namedItems(observers); len(items) > 0 {
+		provision.Observers = items
+	}
+	return provision
+}
+
+// uniqueNames is names without repeats, in the order of their first occurrence, and never nil.
+func uniqueNames[T comparable](names []T) []T {
+	unique := make([]T, 0, len(names))
+	for _, name := range names {
+		if !slices.Contains(unique, name) {
+			unique = append(unique, name)
+		}
+	}
+	return unique
 }
 
 // ContextBuilder assembles the context of model calls (section 7.9, revision 1.4): the runtime

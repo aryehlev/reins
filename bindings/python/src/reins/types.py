@@ -16,6 +16,7 @@ __all__ = [
     "Capability",
     "BASE_CAPABILITIES",
     "ALL_CAPABILITIES",
+    "ChatFeature",
     "Effect",
     "Isolation",
     "ALLOW",
@@ -23,6 +24,8 @@ __all__ = [
     "DEFER",
     "PeerInfo",
     "NamedItem",
+    "ProvidedController",
+    "ProvidedModel",
     "ToolSpec",
     "Evidence",
     "BoundEvidence",
@@ -101,18 +104,36 @@ class Capability:
     #: worker entry without a handshake (section 9, revision 1.4). A host offers it in ``hello`` unless given
     #: capabilities say otherwise.
     WORKER_POLICIES = "worker_policies"
+    #: Member ``run_info`` of the decide request (section 6.1, revision 1.4): the run as the runtime resolved it
+    #: (:class:`reins.RunInfo`).
+    RUN_INFO = "run_info"
+    #: Host capability on a host connection, worker capability on a worker's (sections 3.3 and 8.15, revision
+    #: 1.4): the host changes what it serves after ``hello`` with ``provide``; a provided controller may name its
+    #: capabilities, a provided model its chat features, and context builders and observers may be served. It
+    #: never governs a run.
+    PROVIDE = "provide"
+    #: Host capability on a host connection, worker capability on a worker's (section 7.10, revision 1.4):
+    #: artifacts created and read during a call in flight (``put_artifact``, ``artifact``). It never governs a run.
+    ARTIFACTS = "artifacts"
 
 
 #: The host capabilities (section 3.3): negotiated only in the hello of a host connection, they govern what the
 #: host may send in its own requests and are never part of the set that governs a run. Over HTTP every host
-#: capability is in effect.
-HOST_CAPABILITIES: tuple[str, ...] = (Capability.REMOTE_WORKERS, Capability.WORKER_POLICIES)
+#: capability is in effect (section 11.4), but ``provide`` and ``put_artifact`` have no HTTP request: a remote
+#: worker announces again and uses the lease steps ``artifact_read`` and ``artifact_put``.
+HOST_CAPABILITIES: tuple[str, ...] = (
+    Capability.REMOTE_WORKERS,
+    Capability.WORKER_POLICIES,
+    Capability.PROVIDE,
+    Capability.ARTIFACTS,
+)
 
 #: The capabilities every connection has.
 BASE_CAPABILITIES: tuple[str, ...] = (Capability.MODEL, Capability.TOOL, Capability.FINISH, Capability.FAIL)
 
 #: Every controller capability of version 1, in the order of section 3.3 (not the host capabilities
-#: ``remote_workers`` and ``worker_policies`` or the worker capabilities ``durable_leases`` and ``policies``).
+#: ``remote_workers``, ``worker_policies``, ``provide`` and ``artifacts`` or the worker capabilities
+#: ``durable_leases`` and ``policies``).
 ALL_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,
@@ -127,7 +148,22 @@ ALL_CAPABILITIES: tuple[str, ...] = (
     Capability.WORKSPACES,
     Capability.BUDGET,
     Capability.DEADLINE,
+    Capability.RUN_INFO,
 )
+
+
+class ChatFeature:
+    """Features of the canonical chat shapes (section 7.7, revision 1.4) that a model provider declares
+    (:class:`ProvidedModel`) and a run's model role has (:meth:`reins.RunInfo.features`)."""
+
+    #: Member ``structured`` of a chat request: one JSON value that satisfies a schema.
+    STRUCTURED = "structured"
+    #: Image blocks (:class:`reins.chat.ImageBlock`).
+    IMAGE = "image"
+    #: Document blocks (:class:`reins.chat.DocumentBlock`).
+    DOCUMENT = "document"
+
+    ALL = (STRUCTURED, IMAGE, DOCUMENT)
 
 
 class Effect:
@@ -165,10 +201,34 @@ class PeerInfo(Record):
 
 @dataclass
 class NamedItem(Record):
-    """A controller, model or policy a peer serves."""
+    """A controller, model, policy, context builder or observer a peer serves."""
 
     name: str
     description: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class ProvidedController(Record):
+    """A controller a host or a worker provides (revision 1.4): a :class:`NamedItem` with the capabilities the
+    controller handles, which need the capability ``provide``. ``capabilities`` ``None`` means the set of the
+    connection or announcement; an empty list means the base capabilities only (it is sent as ``[]``)."""
+
+    name: str
+    description: str | None = None
+    capabilities: list[str] | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class ProvidedModel(Record):
+    """A model a host or a worker provides (revision 1.4): a :class:`NamedItem` with the chat features
+    (:class:`ChatFeature`) the model supports, which need the capability ``provide``. ``None`` means none: the
+    runtime never sends it a request that uses one."""
+
+    name: str
+    description: str | None = None
+    features: list[str] | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 

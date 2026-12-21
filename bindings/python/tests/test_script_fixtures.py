@@ -191,15 +191,16 @@ def test_the_script_controller_replays_the_journal_conversation(file: str, entry
 
 
 def test_every_journal_conversation_is_replayed() -> None:
-    # 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9).
-    assert len(conversations()) >= 26, f"only {len(conversations())} journal conversations"
+    # 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9), 27 with the structured
+    # call (echo-structured.jsonl).
+    assert len(conversations()) >= 27, f"only {len(conversations())} journal conversations"
 
 
 def test_action_digests_match_the_fixture() -> None:
     files = [file for file, entry in manifest_journal().items() if entry.get("kind") == "args-digests"]
     assert len(files) == 1, files
     cases = _json.loads((PROTOCOL / files[0]).read_bytes())
-    assert len(cases) >= 18
+    assert len(cases) >= 19  # case 19 is the structured call
     for case in cases:
         action = dict(case)
         expected = action.pop("digest")

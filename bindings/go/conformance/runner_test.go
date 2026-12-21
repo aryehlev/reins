@@ -305,7 +305,7 @@ func fileExists(path string) bool {
 }
 
 // gobin builds the Go test workers (bindings/go/worker/internal/testworkers: controller,
-// texttool, remote) into a directory of their own: go -C {repo}/bindings/go build -o <dir>/
+// extensions, policies, remote, texttool, words) into a directory of their own: go -C {repo}/bindings/go build -o <dir>/
 // ./worker/internal/testworkers/...
 func gobin(repo string) (string, error) {
 	gobinMu.Lock()
@@ -787,6 +787,22 @@ func (r *runner) bindingStep(op string, step map[string]any) (outcome, error) {
 		return result(members, nil)
 	case "await":
 		return r.await(run, step)
+	case "provide":
+		add, err := r.host.named(step["provides"])
+		if err != nil {
+			return outcome{}, err
+		}
+		var withdraw reins.Withdrawal
+		if members, ok := step["withdraw"]; ok {
+			if err := json.Unmarshal(mustJSON(members), &withdraw); err != nil {
+				return outcome{}, fmt.Errorf("the binding cannot express the withdrawal: %v", err)
+			}
+		}
+		names, err := r.client.Update(ctx, add, withdraw)
+		if err != nil {
+			return result(nil, err)
+		}
+		return result(map[string]any{"provides": names}, nil)
 	case "calls":
 		view, err := r.host.wait(stringOf(step, "kind"), stringOf(step, "name"), step["expect"], timeoutOf(step))
 		if err != nil {

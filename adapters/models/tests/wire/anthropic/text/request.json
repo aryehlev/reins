@@ -1,0 +1,12 @@
+{
+  "max_tokens": 100,
+  "messages": [
+    {
+      "content": "What is the capital of France?",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "stream": true,
+  "system": "Answer with one word."
+}

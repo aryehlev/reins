@@ -1,0 +1,14 @@
+{
+  "max_tokens": 100,
+  "messages": [
+    {
+      "content": "Help me with something harmful.",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

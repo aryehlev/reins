@@ -327,8 +327,71 @@ async fn a_changed_hello_fails_the_worker_start() {
         "{error}"
     );
     assert_eq!(starts(&scratch.log), [false, true]);
+    // The run did not start: the directory of its workspace copies, created for the sandbox,
+    // is gone again.
+    let runs = scratch.state.join("workspaces").join("runs");
+    assert!(!runs.join("r1").exists(), "{}", runs.display());
     host.close().await;
     host.assert_clean();
+}
+
+/// Wait until `path` no longer exists.
+async fn gone_eventually(path: &Path) {
+    for _ in 0..200 {
+        if !path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{} is still there", path.display());
+}
+
+/// A run whose start fails after its workers started (here: the engine refuses a tool no source
+/// offers, after `open`) leaves no empty directory of workspace copies behind; a run that starts
+/// keeps its own, with its copies.
+#[tokio::test]
+async fn a_run_whose_start_fails_after_its_workers_started_leaves_no_directory() {
+    if !python() || !sandbox_works() {
+        eprintln!("skipped: python3 or user namespaces are not available");
+        return;
+    }
+    let scratch = scratch();
+    let host = runtime(&scratch, json!({}));
+    host.hello(json!({"controllers": [{"name": "driver"}]}))
+        .await;
+    let runs = scratch.state.join("workspaces").join("runs");
+    let error = host
+        .err(
+            "start",
+            driven(
+                &scratch,
+                "r1",
+                worker(&scratch, "declare"),
+                &["where", "nobody.offers"],
+            ),
+        )
+        .await;
+    assert_eq!(error["code"], "validation_failed", "{error}");
+    assert!(
+        !starts(&scratch.log).is_empty(),
+        "the worker started before the start failed"
+    );
+    // The engine gives the run back in a task of its own.
+    gone_eventually(&runs.join("r1")).await;
+    host.ok(
+        "start",
+        driven(&scratch, "r2", worker(&scratch, "declare"), &["where"]),
+    )
+    .await;
+    assert!(
+        runs.join("r2").is_dir(),
+        "the started run binds its directory"
+    );
+    let decide = host.next_request().await;
+    finish(&host, &decide, "r2").await;
+    host.close().await;
+    host.assert_clean();
+    assert!(runs.join("r2").is_dir(), "the run's copies stay");
 }
 
 #[tokio::test]

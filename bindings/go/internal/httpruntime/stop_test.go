@@ -2,16 +2,20 @@ package httpruntime
 
 import (
 	"errors"
-	"os/exec"
+	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
+	"time"
 )
 
-// TestStopPlan: Windows asks the runtime to stop with a Ctrl-Break event, every other system
-// with SIGTERM (WIN-BINDINGS).
+// TestStopPlan: Windows asks the runtime to stop by closing its input, every other system with
+// SIGTERM (WIN-BINDINGS).
 func TestStopPlan(t *testing.T) {
 	for goos, want := range map[string]stopMethod{
-		"windows": stopCtrlBreak, "linux": stopSIGTERM, "darwin": stopSIGTERM, "freebsd": stopSIGTERM,
+		"windows": stopCloseInput, "linux": stopSIGTERM, "darwin": stopSIGTERM, "freebsd": stopSIGTERM,
 	} {
 		if got := stopPlan(goos); got != want {
 			t.Errorf("stopPlan(%q) = %s, want %s", goos, got, want)
@@ -23,37 +27,78 @@ func TestStopPlan(t *testing.T) {
 // own action only and passes its error up.
 func TestStopRequestTakesThePlannedBranch(t *testing.T) {
 	var calls []stopMethod
-	failure := errors.New("no console")
+	failure := errors.New("already closed")
 	actions := stopActions{
-		sigterm:   func() error { calls = append(calls, stopSIGTERM); return nil },
-		ctrlBreak: func() error { calls = append(calls, stopCtrlBreak); return failure },
+		sigterm:    func() error { calls = append(calls, stopSIGTERM); return nil },
+		closeInput: func() error { calls = append(calls, stopCloseInput); return failure },
 	}
-	if err := actions.request("linux"); err != nil || len(calls) != 1 || calls[0] != stopSIGTERM {
+	if err := actions.request("linux"); err != nil || !slices.Equal(calls, []stopMethod{stopSIGTERM}) {
 		t.Fatalf("linux: %v, calls %v", err, calls)
 	}
 	calls = nil
-	if err := actions.request("windows"); !errors.Is(err, failure) || len(calls) != 1 || calls[0] != stopCtrlBreak {
+	if err := actions.request("windows"); !errors.Is(err, failure) || !slices.Equal(calls, []stopMethod{stopCloseInput}) {
 		t.Fatalf("windows: %v, calls %v", err, calls)
 	}
 }
 
-// TestProcessStopActionsOfThisPlatform: the command's actions reach this system's primitives.
-// Outside Windows the process group is left alone and the Ctrl-Break action fails, so Stop
-// would kill; on Windows the runtime gets a process group of its own.
-func TestProcessStopActionsOfThisPlatform(t *testing.T) {
-	cmd := exec.Command("reins-runtime-that-is-not-started")
-	newProcessGroup(cmd)
-	switch runtime.GOOS {
-	case "windows":
-		if cmd.SysProcAttr == nil {
-			t.Fatal("the runtime is not started in a process group of its own")
+// runtimeBinary is $REINS_RUNTIME or the repository's target/debug/reins-runtime; the test is
+// skipped without one.
+func runtimeBinary(t *testing.T) string {
+	t.Helper()
+	if path := os.Getenv("REINS_RUNTIME"); path != "" {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("REINS_RUNTIME=%s: %v", path, err)
 		}
-	default:
-		if cmd.SysProcAttr != nil {
-			t.Fatalf("SysProcAttr %+v", cmd.SysProcAttr)
+		return path
+	}
+	name := "reins-runtime"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "target", "debug", name))
+	if err == nil {
+		if _, err = os.Stat(path); err == nil {
+			return path
 		}
-		if err := sendCtrlBreak(1); err == nil {
-			t.Fatal("a console control event was sent outside Windows")
-		}
+	}
+	t.Skipf("no runtime: REINS_RUNTIME is not set and %s does not exist (cargo build -p reins-runtime)", path)
+	return ""
+}
+
+// TestEachStopPlanStopsARealRuntime runs the stop plan of each system against the real runtime
+// on this one: the Windows plan starts it serving the pipe as well (--stdio) on an input that
+// is never written, and Stop closes that input; the runtime serves HTTP meanwhile and exits
+// with status 0 well within the grace period, as it does on SIGTERM.
+func TestEachStopPlanStopsARealRuntime(t *testing.T) {
+	binary := runtimeBinary(t)
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			server, err := start(Options{Runtime: binary, Dir: t.TempDir(), Principals: []Principal{{Name: "host", Host: true}}}, goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(server.Kill)
+			if stdio := slices.Contains(server.cmd.Args, "--stdio"); stdio != (goos == "windows") {
+				t.Fatalf("the runtime's arguments %v", server.cmd.Args)
+			}
+			response, err := http.Get(server.Endpoint + "/v1/runs")
+			if err != nil {
+				t.Fatalf("the runtime does not serve HTTP: %v", err)
+			}
+			_ = response.Body.Close()
+			if response.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("a request without a token got %s", response.Status)
+			}
+			began := time.Now()
+			if err := server.Stop(); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if took := time.Since(began); took > stopGrace/2 {
+				t.Fatalf("Stop took %s", took)
+			}
+			if err := server.Stop(); err != nil {
+				t.Fatalf("Stop of a stopped runtime: %v", err)
+			}
+		})
 	}
 }

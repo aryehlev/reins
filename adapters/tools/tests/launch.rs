@@ -50,6 +50,21 @@ const TESTS: &[Test] = &[
         name: "the_launcher_leads_its_own_process_group",
         run: unix::the_launcher_leads_its_own_process_group,
     },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "children_in_a_new_session_die_when_the_command_ends",
+        run: unix::children_in_a_new_session_die_when_the_command_ends,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "children_in_a_new_session_die_at_the_deadline",
+        run: unix::children_in_a_new_session_die_at_the_deadline,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "children_in_a_new_session_die_with_the_parent",
+        run: unix::children_in_a_new_session_die_with_the_parent,
+    },
     Test {
         name: "limits_need_a_launcher_and_their_bounds",
         run: unix::limits_need_a_launcher_and_their_bounds,
@@ -316,6 +331,168 @@ mod unix {
             launcher::kill(bg);
         }
         assert!(gone, "the background child {bg} outlived the launcher");
+    }
+
+    /// Whether `setsid(1)` is there; the session tests are skipped without it.
+    #[cfg(target_os = "linux")]
+    fn has_setsid() -> bool {
+        let found = Command::new("setsid")
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success());
+        if !found {
+            eprintln!("setsid is not installed; skipping");
+        }
+        found
+    }
+
+    /// Whether the process whose ID a script wrote to `file` ends within `limit`; it is killed
+    /// when it does not, so that a failed test leaves nothing behind.
+    #[cfg(target_os = "linux")]
+    fn ends_within(file: &Path, limit: Duration) -> (i32, bool) {
+        assert!(
+            eventually(Duration::from_secs(20), || read_pid(file).is_some()),
+            "{} was not written",
+            file.display()
+        );
+        let pid = read_pid(file).unwrap();
+        let gone = eventually(limit, || launcher::ended(pid));
+        if !gone {
+            launcher::kill(pid);
+        }
+        (pid, gone)
+    }
+
+    /// Phase-3 leftover, closed: a child that starts a new session leaves the command's process
+    /// group, but on Linux the launcher is a child subreaper, so once its parent (the command)
+    /// has ended the child is the launcher's, which kills it before it exits. Revert check:
+    /// without `set_child_subreaper` the child is reparented to init and outlives the command.
+    #[cfg(target_os = "linux")]
+    pub fn children_in_a_new_session_die_when_the_command_ends() {
+        if !has_setsid() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = block_on(
+            executor(Limits::default()).run(
+                reins_tools::Command::new(
+                    // The pause lets the child leave the group before the command ends.
+                    sh(
+                        "setsid sh -c 'echo $$ > session; exec sleep 600' >/dev/null 2>&1 & \
+                    sleep 0.3",
+                    )
+                    .to_vec(),
+                    dir.path(),
+                )
+                .timeout(Duration::from_secs(20)),
+                &CancelToken::new(),
+            ),
+        )
+        .unwrap();
+        assert!(output.success(), "{}", output.stderr.text());
+        let (pid, gone) = ends_within(&dir.path().join("session"), Duration::from_secs(2));
+        assert!(
+            gone,
+            "the child in a new session {pid} outlived the command"
+        );
+        // Directly through the launcher, too.
+        let status = launch(
+            Limits::default(),
+            dir.path(),
+            &sh("setsid sh -c 'echo $$ > direct; exec sleep 600' >/dev/null 2>&1 & sleep 0.3"),
+        )
+        .status()
+        .unwrap();
+        assert_eq!(status.code(), Some(0));
+        let (pid, gone) = ends_within(&dir.path().join("direct"), Duration::from_secs(2));
+        assert!(
+            gone,
+            "the child in a new session {pid} outlived the launcher"
+        );
+    }
+
+    /// At the deadline the command is still running and so is its child in a new session; the
+    /// executor has every descendant of the launcher killed before it kills the group. Revert
+    /// check: without that call (`end_descendants` in `Executor::run`), the group kill ends the
+    /// launcher and the child is reparented to init and survives.
+    #[cfg(target_os = "linux")]
+    pub fn children_in_a_new_session_die_at_the_deadline() {
+        if !has_setsid() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = block_on(
+            executor(Limits::default()).run(
+                reins_tools::Command::new(
+                    sh(
+                        "setsid sh -c 'echo $$ > session; exec sleep 600' >/dev/null 2>&1 & \
+                    exec sleep 600",
+                    )
+                    .to_vec(),
+                    dir.path(),
+                )
+                .timeout(Duration::from_millis(1500)),
+                &CancelToken::new(),
+            ),
+        )
+        .unwrap();
+        assert!(output.timed_out, "{output:?}");
+        let (pid, gone) = ends_within(&dir.path().join("session"), Duration::from_secs(2));
+        assert!(
+            gone,
+            "the child in a new session {pid} outlived the deadline"
+        );
+        // Cancellation takes the same path.
+        let cancel = CancelToken::new();
+        let trigger = cancel.clone();
+        let session = dir.path().join("cancelled");
+        let executor = executor(Limits::default());
+        let output = block_on(async {
+            let run = executor.run(
+                reins_tools::Command::new(
+                    sh(
+                        "setsid sh -c 'echo $$ > cancelled; exec sleep 600' >/dev/null 2>&1 & \
+                        exec sleep 600",
+                    )
+                    .to_vec(),
+                    dir.path(),
+                )
+                .timeout(Duration::from_secs(60)),
+                &cancel,
+            );
+            let stop = async {
+                while read_pid(&session).is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                trigger.cancel();
+            };
+            tokio::join!(run, stop).0
+        });
+        assert!(output.is_err(), "{output:?}");
+        let (pid, gone) = ends_within(&session, Duration::from_secs(2));
+        assert!(
+            gone,
+            "the child in a new session {pid} outlived the cancellation"
+        );
+    }
+
+    /// When the launcher's parent is killed, the launcher kills every descendant before its
+    /// group, so a child in a new session dies too, even while its own parent still runs.
+    /// Revert check: without `end_descendants` in the launcher's `kill_all`, it survives.
+    #[cfg(target_os = "linux")]
+    pub fn children_in_a_new_session_die_with_the_parent() {
+        if !has_setsid() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["launch"];
+        let script = sh(
+            "setsid sh -c 'echo $$ > bg; exec sleep 600' >/dev/null 2>&1 & echo $$ > fg; \
+             exec sleep 600",
+        );
+        args.extend(script.iter().map(String::as_str));
+        let (bg, fg, gone) = kill_the_parent(dir.path(), &args);
+        assert!(gone, "{bg} or {fg} outlived the launcher's parent");
     }
 
     /// A launcher whose parent is not the process its arguments name (the parent ended before

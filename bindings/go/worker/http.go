@@ -49,6 +49,11 @@ type HTTPOptions struct {
 	Ready func()
 }
 
+// stopSignals end ServeHTTP. On Windows the Go runtime delivers the console's Ctrl-C and
+// Ctrl-Break events as os.Interrupt and its close, logoff and shutdown events as
+// syscall.SIGTERM, so this one list covers every platform without a platform branch.
+var stopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM}
+
 // ServeHTTP announces the handlers as the remote worker and serves leased requests until ctx
 // ends or the process gets SIGINT or SIGTERM (os.Interrupt and syscall.SIGTERM; on Windows,
 // Ctrl-C, Ctrl-Break and the close, logoff and shutdown events arrive as these two). Then the
@@ -94,12 +99,13 @@ func ServeHTTP(ctx context.Context, opts HTTPOptions) error {
 	if err != nil {
 		return err
 	}
-	stopping, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	stopping, stop := signal.NotifyContext(ctx, stopSignals...)
 	defer stop()
 	client, err := reins.ConnectHTTP(stopping, url, token, reins.HTTPOptions{
 		Host:         reins.PeerInfo{Name: settled.Name, Version: settled.Version},
 		Capabilities: settled.Capabilities,
 		Controllers:  settled.Controllers, Tools: settled.Tools, Models: settled.Models, Policies: settled.Policies,
+		ContextBuilders: settled.ContextBuilders, Observers: settled.Observers,
 		Worker: name, Leases: opts.Leases, RequestTimeout: opts.RequestTimeout, HTTPClient: opts.HTTPClient,
 		ShutdownTimeout: settled.Grace, Logf: settled.Logf,
 	})

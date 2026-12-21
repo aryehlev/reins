@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -113,11 +114,43 @@ def test_an_agent_rejects_a_store_for_a_given_client(runtime: str) -> None:
             agent = reins.Agent(client=client, store=reins.memory_store(), loop=reins.builtin_loop("one-pass"))
             with pytest.raises(reins.Error, match="store is a setting of the runtime process"):
                 await agent.start(reins.Task(goal="x"))
+            await agent.close()
+            assert not client.closed
+        finally:
+            await client.close()
+
+    run(main())
+
+
+def test_an_agent_on_a_shared_client_serves_what_is_missing_by_provide(runtime: str, tracer: Tracer) -> None:
+    """With the host capability provide (offered by default, revision 1.4) an agent given a client that does not
+    serve its controller serves it on that client and provides it; without provide it refuses, naming it."""
+
+    async def main() -> None:
+        client = await reins.aio.connect(runtime, trace=tracer, logger=lambda text: None)
+        try:
+            assert client.can_serve
+            agent = reins.Agent(client=client, loop=reins.host_loop("finisher", finisher))
+            started = await agent.start(reins.Task(goal="x", input={"n": 1}))
+            result = await started.wait(30)
+            assert result.status == reins.Status.COMPLETED and result.output["echo"]["n"] == 1
+            assert "finisher" in client._conn.handlers.controllers
+            sent = [json.loads(line[5:]) for line in tracer.lines if line.startswith("send ")]
+            provides = [message for message in sent if message.get("op") == "provide"]
+            assert [message["params"] for message in provides] == [{"provides": {"controllers": [{"name": "finisher"}]}}]
+            await agent.close()
+            assert not client.closed
+        finally:
+            await client.close()
+
+        offered = [name for name in reins.aio.served_capabilities(None)] + [reins.Capability.WORKER_POLICIES]
+        client = await reins.aio.connect(runtime, capabilities=offered, logger=lambda text: None)
+        try:
+            assert not client.can_serve
             agent = reins.Agent(client=client, loop=reins.host_loop("finisher", finisher))
             with pytest.raises(reins.Error, match="controller finisher"):
                 await agent.start(reins.Task(goal="x"))
-            await agent.close()
-            assert not client.closed
+            assert "finisher" not in client._conn.handlers.controllers
         finally:
             await client.close()
 

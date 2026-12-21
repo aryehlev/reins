@@ -13,8 +13,8 @@
 //!   baseline of section 9 plus its `env`, through the resident launcher (the runtime's own
 //!   binary, `reins_tools::launch`) with the `workers.limits`, so a runtime that dies takes its
 //!   servers with it. A server with a `url` is reached over Streamable HTTP with its bearer
-//!   token, read when the runtime starts. Large content of results is stored as artifacts in the
-//!   runtime's store. With `log`, the servers' standard error and what the client notices about
+//!   token, read when the runtime starts. Large content of results is put as artifacts of the
+//!   run through the call's artifacts handle (`ToolCall::artifacts`). With `log`, the servers' standard error and what the client notices about
 //!   them are written to standard error.
 //! * A server whose settings enable `elicitation` or `sampling` also offers the companion tool
 //!   `mcp.<server>`, which continues a call that failed with `data.reason` `input_required`
@@ -24,7 +24,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use reins_core::error::errors;
-use reins_core::store::Store;
 use reins_core::tool::Tool;
 use reins_mcp::{Launcher, McpCompanion, McpOptions, McpServer};
 use reins_protocol::common::ToolSpec;
@@ -115,13 +114,12 @@ impl McpRegistry {
     /// runtime embedded in another program), the servers are started directly.
     pub(crate) fn new(
         settings: &McpSettings,
-        store: Arc<dyn Store>,
         launcher: Option<Launcher>,
         log: Log,
     ) -> Result<Self, String> {
-        let mut options = McpOptions::default()
-            .with_artifacts(store)
-            .with_http(settings.http.options());
+        // Large content goes to the artifacts handle the engine gives every tool call
+        // (`ToolCall::artifacts`, revision 1.4), with the `artifacts.*` bounds of the engine.
+        let mut options = McpOptions::default().with_http(settings.http.options());
         options.init_ms = settings.init_ms;
         options.probe_ms = settings.probe_ms;
         options.stop_ms = settings.stop_ms;

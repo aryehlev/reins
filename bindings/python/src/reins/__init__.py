@@ -9,19 +9,29 @@ controllers and workers.
 
 from __future__ import annotations
 
-from . import aio, chat, events, script
+from . import aio, chat, events, extensions, script
 from .agent import Agent, Loop, Run, ToolSet, builtin_loop, host_loop, memory_store, sqlite_store, worker_loop
 from .chat import (
     ChatDelta,
     ChatOutput,
     ChatRequest,
     ChatTool,
+    DocumentBlock,
+    ImageBlock,
+    MediaSource,
     Message,
     ProposedCall,
+    StructuredRequest,
     TextBlock,
     ToolCallDelta,
     ToolResultBlock,
     ToolUseBlock,
+    artifact_source,
+    base64_source,
+    image_from_bytes,
+    text_source,
+    tool_result_parts,
+    user_blocks,
 )
 from .client import Client, Subscription
 from .config import (
@@ -50,8 +60,23 @@ from .config import (
     static_policy,
     worker_policy,
 )
-from .errors import CODES, Code, ConnectionClosed, Error, TransportError, code_of
+from .errors import CODES, MAX_RETRY_AFTER, Code, ConnectionClosed, Error, TransportError, code_of, is_run_owned, retry_after
 from .events import EVENT_TYPES, Event, EventsPage, UnknownEvent
+from .extensions import (
+    ArtifactKind,
+    ArtifactPut,
+    CallArtifacts,
+    ContextRequest,
+    ContextValue,
+    ObserverBatch,
+    ProvidedNames,
+    Provision,
+    RoleFeatures,
+    RunInfo,
+    WorkerArtifactParams,
+    Withdrawal,
+    artifact_put,
+)
 from .script import (
     DEFAULT_JOURNAL_LIMIT,
     DEFAULT_MCP_ROUNDS,
@@ -118,6 +143,7 @@ from .types import (
     Budget,
     BudgetRemaining,
     Capability,
+    ChatFeature,
     DiffRef,
     Effect,
     Evidence,
@@ -128,6 +154,8 @@ from .types import (
     NamedItem,
     PeerInfo,
     PendingRequest,
+    ProvidedController,
+    ProvidedModel,
     ResolveResult,
     Response,
     RunResult,

@@ -500,6 +500,92 @@ async fn invalid_base64_is_refused() {
     assert!(provider.calls().is_empty());
 }
 
+/// Section 7.7: an image takes a `base64` source with an image media type, a document one with
+/// `application/pdf` or `text/plain`, and only a document takes a `text` source. A source its
+/// block does not accept fails the call before the provider sees it.
+#[tokio::test]
+async fn sources_their_block_does_not_accept_are_refused() {
+    let harness = Harness::new();
+    let provider = seeing();
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider("p", provider.clone())
+        .build()
+        .unwrap();
+    let pdf = base64(b"%PDF-1.7");
+    let document = |source: Value| {
+        json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Summarize it."},
+            {"type": "document", "source": source}
+        ]}]})
+    };
+    let refused = [
+        (
+            "pdf-image",
+            image_request(json!({"type": "base64", "media_type": "application/pdf", "data": pdf})),
+        ),
+        (
+            "text-image",
+            image_request(json!({"type": "text", "media_type": "text/plain", "data": "a cat"})),
+        ),
+        (
+            "png-document",
+            document(json!({"type": "base64", "media_type": "image/png", "data": PNG})),
+        ),
+    ];
+    for (id, request) in refused {
+        let (_, result) = run(&engine, id, json!({"args": request}), json!({})).await;
+        let cause = cause(&result);
+        assert_eq!(cause["code"], "validation_failed", "{id}: {cause}");
+        assert_eq!(cause["data"]["stage"], "input", "{id}");
+        assert_eq!(
+            cause["data"]["path"], "/messages/0/content/1/source",
+            "{id}"
+        );
+    }
+    assert!(provider.calls().is_empty());
+    // A document with a text source is accepted as it is.
+    let request = document(json!({"type": "text", "media_type": "text/plain", "data": "notes"}));
+    let (_, result) = run(
+        &engine,
+        "text-document",
+        json!({"args": request.clone()}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(Value::Object(calls[0].args.clone()), request);
+}
+
+/// Section 7.7: `structured` cannot be combined with `tools`. The call fails before the provider
+/// sees it.
+#[tokio::test]
+async fn structured_with_tools_is_refused_before_the_call() {
+    let harness = Harness::new();
+    let provider = Arc::new(
+        ScriptedProvider::new()
+            .with_features(features(&[ChatFeature::Structured]))
+            .respond_value("coder", chat_answer(Some(json!({"rating": 3})))),
+    );
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider("p", provider.clone())
+        .build()
+        .unwrap();
+    let mut request = structured_request(rating_schema());
+    request["tools"] = json!([{"name": "lookup", "description": "Look a name up.", "input_schema": {"type": "object"}}]);
+    let (_, result) = run(&engine, "both", json!({"args": request}), json!({})).await;
+    let cause = cause(&result);
+    assert_eq!(cause["code"], "validation_failed", "{cause}");
+    assert_eq!(cause["data"]["stage"], "input");
+    assert_eq!(cause["data"]["path"], "/structured");
+    assert!(provider.calls().is_empty());
+}
+
 #[tokio::test]
 async fn media_bounds() {
     let harness = Harness::new();

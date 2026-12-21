@@ -44,7 +44,7 @@ use reins_protocol::codec::{
 use reins_protocol::envelope::ErrorReply;
 use reins_protocol::host::{
     EndNotification, EventNotification, HostHelloParams, HostHelloResult, HostRequest,
-    SubscribeParams,
+    ProvideParams, ProvideResult, SubscribeParams,
 };
 use reins_protocol::ident::MessageId;
 use reins_protocol::schema::Definition;
@@ -55,8 +55,9 @@ use tokio::task::JoinHandle;
 
 use crate::log::Log;
 use crate::ops::{with_origin, HostOp, Ops, Origin};
-use crate::peer::Outbox;
-use crate::resolver::{HostLink, HostServed};
+use crate::peer::{put_artifact, Outbox};
+use crate::resolver::{HostKind, HostLink, HostServed};
+use crate::settings::HostSettings;
 use crate::worker::{runtime_info, supported};
 
 /// The most host requests one connection serves at once; more are refused at once.
@@ -108,6 +109,10 @@ pub(crate) struct Connection {
     /// Whether the runtime offers the host capability `remote_workers` (it serves the HTTP
     /// endpoint remote workers connect to).
     remote_workers: bool,
+    /// The bounds of what the host provides (`host.*`, section 8.15).
+    limits: HostSettings,
+    /// Held while a `provide` builds and swaps what the host serves.
+    providing: Mutex<()>,
     log: Log,
     subscriptions: Mutex<HashMap<String, Arc<Gate>>>,
     closed: Mutex<Closed>,
@@ -141,6 +146,7 @@ impl Connection {
         host: Arc<HostLink>,
         recover: bool,
         remote_workers: bool,
+        limits: HostSettings,
         log: Log,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -150,6 +156,8 @@ impl Connection {
             host,
             recover,
             remote_workers,
+            limits,
+            providing: Mutex::new(()),
             log,
             subscriptions: Mutex::new(HashMap::new()),
             closed: Mutex::new(Closed::default()),
@@ -284,7 +292,7 @@ impl Connection {
             self.reply(&id, result);
             return;
         }
-        if self.host.served.get().is_none() {
+        if !self.host.said_hello() {
             self.reply(
                 &id,
                 Err(ErrorObject::new(
@@ -323,6 +331,13 @@ impl Connection {
                 return;
             }
             inflight.insert(id.as_str().to_owned());
+        }
+        if let HostRequest::Provide(provide) = request {
+            // Applied before the next line is read, so that `provide` requests take effect in
+            // the order they were read and a request read after one sees its outcome.
+            let result = self.provide(provide.params);
+            self.answer(&id, result);
+            return;
         }
         let connection = self.clone();
         self.spawn(async move {
@@ -370,15 +385,15 @@ impl Connection {
     /// The origin of this connection's operations: the host capabilities its `hello`
     /// negotiated.
     fn origin(&self) -> Origin {
-        let served = self.host.served.get();
+        let served = self.host.served();
         Origin::Pipe {
-            remote_workers: served.is_some_and(|served| served.remote_workers),
-            worker_policies: served.is_some_and(|served| served.worker_policies),
+            remote_workers: served.as_ref().is_some_and(|served| served.remote_workers),
+            worker_policies: served.as_ref().is_some_and(|served| served.worker_policies),
         }
     }
 
     fn hello(self: &Arc<Self>, params: HostHelloParams) -> Result<Value, ErrorObject> {
-        if self.host.served.get().is_some() {
+        if self.host.said_hello() {
             return Err(ErrorObject::new(
                 ErrorCode::Conflict,
                 "hello was already completed on this connection",
@@ -392,12 +407,17 @@ impl Connection {
             offered.push(HostCapability::RemoteWorkers.name());
         }
         offered.push(HostCapability::WorkerPolicies.name());
+        offered.push(HostCapability::Provide.name());
+        offered.push(HostCapability::Artifacts.name());
+        let artifacts = HostCapability::Artifacts.negotiated(&params.capabilities, &offered);
         let mut served = HostServed {
             capabilities: CapabilitySet::negotiate(&params.capabilities, &ours.to_names()),
+            offered: ours,
             remote_workers: HostCapability::RemoteWorkers
                 .negotiated(&params.capabilities, &offered),
             worker_policies: HostCapability::WorkerPolicies
                 .negotiated(&params.capabilities, &offered),
+            provide: HostCapability::Provide.negotiated(&params.capabilities, &offered),
             ..HostServed::default()
         };
         if let Some(provides) = &params.provides {
@@ -408,7 +428,11 @@ impl Connection {
                 )
             };
             for (index, item) in provides.controllers.iter().flatten().enumerate() {
-                if !served.controllers.insert(item.name.as_str().to_owned()) {
+                if served
+                    .controllers
+                    .insert(item.name.as_str().to_owned(), None)
+                    .is_some()
+                {
                     return Err(twice("controllers", index, item.name.as_str()));
                 }
             }
@@ -419,7 +443,11 @@ impl Connection {
                 }
             }
             for (index, item) in provides.models.iter().flatten().enumerate() {
-                if !served.models.insert(item.name.as_str().to_owned()) {
+                if served
+                    .models
+                    .insert(item.name.as_str().to_owned(), None)
+                    .is_some()
+                {
                     return Err(twice("models", index, item.name.as_str()));
                 }
             }
@@ -429,12 +457,15 @@ impl Connection {
                 }
             }
         }
-        if self.host.served.set(served).is_err() {
+        if !self.host.hello(served) {
             return Err(ErrorObject::new(
                 ErrorCode::Conflict,
                 "hello was already completed on this connection",
             )
             .with_data("reason", "hello_repeated"));
+        }
+        if artifacts {
+            self.host.channel.peer.allow_artifacts();
         }
         self.log.say(format_args!(
             "hello from {} {}",
@@ -469,25 +500,97 @@ impl Connection {
             HostRequest::Resume(request) => HostOp::Resume(request.params),
             HostRequest::Result(request) => HostOp::Result(request.params),
             HostRequest::Artifact(request) => HostOp::Artifact(request.params),
-            // Revision 1.4. This runtime does not offer the host capabilities `provide` and
-            // `artifacts` yet, so neither is negotiated (section 3.2).
-            HostRequest::Provide(_) => {
-                return Err(ErrorObject::unsupported_capability(
-                    "provide",
-                    "the operation `provide`",
-                ))
+            // Revision 1.4 (section 8.16): an artifact of the host-served tool call in flight
+            // whose host-connection invoke id is `invoke`.
+            HostRequest::PutArtifact(request) => {
+                let params = request.params;
+                let handle = self
+                    .host
+                    .channel
+                    .peer
+                    .artifact_handle(&params.invoke, "the operation `put_artifact`")?;
+                return put_artifact(&handle, &params.invoke, &params.artifact()).await;
             }
-            HostRequest::PutArtifact(_) => {
-                return Err(ErrorObject::unsupported_capability(
-                    "artifacts",
-                    "the operation `put_artifact`",
-                ))
-            }
-            HostRequest::Hello(_) | HostRequest::Subscribe(_) => {
-                unreachable!("hello and subscribe are handled before")
+            HostRequest::Hello(_) | HostRequest::Subscribe(_) | HostRequest::Provide(_) => {
+                unreachable!("hello, subscribe and provide are handled before")
             }
         };
         self.ops.perform(op, self.origin()).await
+    }
+
+    /// `provide` (section 8.15, revision 1.4): change what the host serves, all or nothing,
+    /// and answer what it serves afterwards.
+    fn provide(&self, params: ProvideParams) -> Result<Value, ErrorObject> {
+        let _providing = lock(&self.providing);
+        let current = self
+            .host
+            .served()
+            .ok_or_else(|| errors::internal("provide before hello"))?;
+        if !current.provide {
+            return Err(ErrorObject::unsupported_capability(
+                "provide",
+                "the operation `provide`",
+            ));
+        }
+        let mut next = (*current).clone();
+        provision(&mut next, &params)?;
+        for (kind, list, bound, limit) in [
+            (
+                HostKind::Controller,
+                "controllers",
+                "host.max_controllers",
+                self.limits.max_controllers,
+            ),
+            (
+                HostKind::Tool,
+                "tools",
+                "host.max_tools",
+                self.limits.max_tools,
+            ),
+            (
+                HostKind::Model,
+                "models",
+                "host.max_models",
+                self.limits.max_models,
+            ),
+            (
+                HostKind::Policy,
+                "policies",
+                "host.max_policies",
+                self.limits.max_policies,
+            ),
+            (
+                HostKind::ContextBuilder,
+                "context_builders",
+                "host.max_context_builders",
+                self.limits.max_context_builders,
+            ),
+            (
+                HostKind::Observer,
+                "observers",
+                "host.max_observers",
+                self.limits.max_observers,
+            ),
+        ] {
+            // The items of `hello` count, but `hello` itself is not bounded: a request is
+            // refused only when it adds to a kind that is then over its bound.
+            let after = next.count(kind) as u64;
+            if after > limit && after > current.count(kind) as u64 {
+                return Err(ErrorObject::invalid_message(
+                    format!(
+                        "the connection would provide {after} {list}; the runtime accepts at most {limit} ({bound})"
+                    ),
+                    Some(&format!("/params/provides/{list}")),
+                )
+                .with_data("reason", "too_large")
+                .with_data("limit", limit)
+                .with_data("bound", bound));
+            }
+        }
+        let names = next.names();
+        self.host.replace(next);
+        serde_json::to_value(ProvideResult { provides: names })
+            .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
     }
 
     async fn subscribe(&self, id: MessageId, params: SubscribeParams) {
@@ -592,4 +695,142 @@ impl Connection {
         }
         Ok(json!({}))
     }
+}
+
+/// Apply `params` of a `provide` to `served`, or refuse it (`invalid_message` with `data.path`)
+/// and leave `served` to be dropped: a name twice within one kind, or a name both added and
+/// withdrawn (section 8.15). A controller that declares its capabilities gets its own set: the
+/// base set plus those of them the runtime listed in its reply to `hello` (section 3.2).
+fn provision(served: &mut HostServed, params: &ProvideParams) -> Result<(), ErrorObject> {
+    use std::collections::BTreeSet;
+
+    let empty = Default::default();
+    let provides = params.provides.as_ref().unwrap_or(&empty);
+    let empty = Default::default();
+    let withdraw = params.withdraw.as_ref().unwrap_or(&empty);
+    let added = |list: &str, names: Vec<&str>| -> Result<BTreeSet<String>, ErrorObject> {
+        let mut seen = BTreeSet::new();
+        for (index, name) in names.into_iter().enumerate() {
+            if !seen.insert(name.to_owned()) {
+                return Err(ErrorObject::invalid_message(
+                    format!("{name} is listed twice in provides.{list}"),
+                    Some(&format!("/params/provides/{list}/{index}/name")),
+                ));
+            }
+        }
+        Ok(seen)
+    };
+    let withdrawn = |list: &str,
+                     names: &Option<Vec<reins_protocol::ident::Name>>,
+                     added: &BTreeSet<String>|
+     -> Result<Vec<String>, ErrorObject> {
+        let mut seen = BTreeSet::new();
+        for (index, name) in names.iter().flatten().enumerate() {
+            let path = format!("/params/withdraw/{list}/{index}");
+            if !seen.insert(name.as_str()) {
+                return Err(ErrorObject::invalid_message(
+                    format!("{name} is listed twice in withdraw.{list}"),
+                    Some(&path),
+                ));
+            }
+            if added.contains(name.as_str()) {
+                return Err(ErrorObject::invalid_message(
+                    format!("{name} is both provided and withdrawn in one request"),
+                    Some(&path),
+                ));
+            }
+        }
+        Ok(seen.into_iter().map(str::to_owned).collect())
+    };
+    fn named(items: &Option<Vec<reins_protocol::common::NamedItem>>) -> Vec<&str> {
+        items
+            .iter()
+            .flatten()
+            .map(|item| item.name.as_str())
+            .collect()
+    }
+    let controllers = added(
+        "controllers",
+        provides
+            .controllers
+            .iter()
+            .flatten()
+            .map(|item| item.name.as_str())
+            .collect(),
+    )?;
+    let tools = added(
+        "tools",
+        provides
+            .tools
+            .iter()
+            .flatten()
+            .map(|spec| spec.name.as_str())
+            .collect(),
+    )?;
+    let models = added(
+        "models",
+        provides
+            .models
+            .iter()
+            .flatten()
+            .map(|item| item.name.as_str())
+            .collect(),
+    )?;
+    let policies = added("policies", named(&provides.policies))?;
+    let context_builders = added("context_builders", named(&provides.context_builders))?;
+    let observers = added("observers", named(&provides.observers))?;
+    let gone_controllers = withdrawn("controllers", &withdraw.controllers, &controllers)?;
+    let gone_tools = withdrawn("tools", &withdraw.tools, &tools)?;
+    let gone_models = withdrawn("models", &withdraw.models, &models)?;
+    let gone_policies = withdrawn("policies", &withdraw.policies, &policies)?;
+    let gone_context_builders = withdrawn(
+        "context_builders",
+        &withdraw.context_builders,
+        &context_builders,
+    )?;
+    let gone_observers = withdrawn("observers", &withdraw.observers, &observers)?;
+
+    // Valid: apply. A name the host does not provide is ignored when withdrawn.
+    for name in &gone_controllers {
+        served.controllers.remove(name);
+    }
+    for name in &gone_tools {
+        served.tools.remove(name);
+    }
+    for name in &gone_models {
+        served.models.remove(name);
+    }
+    for name in &gone_policies {
+        served.policies.remove(name);
+    }
+    for name in &gone_context_builders {
+        served.context_builders.remove(name);
+    }
+    for name in &gone_observers {
+        served.observers.remove(name);
+    }
+    let runtime = served.offered.to_names();
+    for item in provides.controllers.iter().flatten() {
+        let own = item
+            .capabilities
+            .as_deref()
+            .map(|declared| CapabilitySet::negotiate(declared, &runtime));
+        served
+            .controllers
+            .insert(item.name.as_str().to_owned(), own);
+    }
+    for spec in provides.tools.iter().flatten() {
+        served
+            .tools
+            .insert(spec.name.as_str().to_owned(), spec.clone());
+    }
+    for item in provides.models.iter().flatten() {
+        served
+            .models
+            .insert(item.name.as_str().to_owned(), item.features.clone());
+    }
+    served.policies.extend(policies);
+    served.context_builders.extend(context_builders);
+    served.observers.extend(observers);
+    Ok(())
 }

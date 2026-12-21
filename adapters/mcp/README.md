@@ -28,7 +28,7 @@ let config: ServerConfig = serde_json::from_value(serde_json::json!({
     "effects": ["net"],
     "tools": {"search": {"effects": [], "idempotent": true}}
 }))?;
-let server = McpServer::new("tracker", config, McpOptions::default().with_artifacts(store.clone()))?;
+let server = McpServer::new("tracker", config, McpOptions::default())?;
 server.start().await?; // process, version probe, handshake, tools/list
 let mut builder = Engine::builder().store(store);
 for tool in server.tools() {
@@ -50,7 +50,7 @@ let config: ServerConfig = serde_json::from_value(serde_json::json!({
     "elicitation": true,
     "sampling": {"role": "helper", "max_tokens": 2048}
 }))?;
-let server = McpServer::new("tracker", config, McpOptions::default().with_artifacts(store.clone()))?;
+let server = McpServer::new("tracker", config, McpOptions::default())?;
 server.start().await?;
 for tool in server.tools() {
     builder = builder.tool(tool);
@@ -198,7 +198,7 @@ program up, resolves `env` and reads the token at once, so a bad configuration f
 | `probe_ms` | `DEFAULT_PROBE_MS` (3000) | How long `server/discover` waits for an answer before the server is taken to be legacy. |
 | `stop_ms` | `DEFAULT_STOP_MS` (2000) | How long a server has to exit after its input was closed, and again after SIGTERM. |
 | `max_inline_bytes` | `DEFAULT_MAX_INLINE_BYTES` (32768) | How many bytes of content a value holds inline. |
-| `artifacts` | none | The store large content goes to (the engine's store, so that `Engine::artifact` reads it). Without one, everything stays inline. |
+| `artifacts` | none | Deprecated. A store large content goes to when a call has no artifacts handle (`ToolCall::artifacts`, which the engine gives every call). Leave it unset: the handle writes to the run's store within the run's artifact limits. |
 | `launcher` | none | A program servers are started through: `<program> <args>... <server program> <server args>...`. The runtime passes its resident launcher ([Processes](#processes)). |
 | `diagnostics` | none | Where diagnostic lines go (`[the MCP server <name>] ...`): the server's standard error (`stderr: <line>`, cut at 8 KiB, never blocking the server) and what the client notices. Without one they are dropped. |
 | `environment` | this process's environment | The caller's environment: the source of the baseline, of `{"from"}`, of `{"env"}` tokens and of the `PATH` programs are looked up on. |
@@ -219,9 +219,22 @@ program up, resolves `env` and reads the token at once, so a bad configuration f
   more to a new process; any other call ends with `unknown_outcome`.
 * **Schemas.** The input schema is the server's `inputSchema`, which must be an object schema (`"type":
   "object"`), compile, stay under 256 KiB and 64 levels of nesting; the engine checks every call against it. An
-  `outputSchema` is checked by the adapter against `structuredContent`; the `ToolSpec` has no output schema, since
-  the value is the converted result, not the structured content alone. A tool that fails these checks, has a name that cannot be part of `mcp.<server>.<tool>`, or
-  is listed twice is not offered; `McpServer::skipped` says why.
+  `outputSchema` (the same rules, any object schema) is checked by the adapter against `structuredContent`. A
+  tool that fails these checks, has a name that cannot be part of `mcp.<server>.<tool>`, or is listed twice is not
+  offered; `McpServer::skipped` says why.
+* **The output schema describes the whole value.** For a tool with an `outputSchema`, the `ToolSpec` declares
+  `{"type": "object", "properties": {"content": {"type": "array"}, "more_content": {"type": "object"},
+  "structured": {"$ref": "#/$defs/mcp_output"}, "structured_artifact": {"type": "object"}}, "required":
+  ["content"], "additionalProperties": false, "$defs": {"mcp_output": <the server's schema>}}`, so a controller
+  sees the shape of the value and the engine checks it after the call. The server's schema becomes part of this
+  document: its root `$id` is dropped, its `$schema` moves to the root, and every `$ref` and `$dynamicRef` that
+  points into it by JSON Pointer (`#`, `#/...`) is rewritten to point to the same place under
+  `#/$defs/mcp_output`; anchors (`#name`) and values (`const`, `enum`, `default`, `examples`) are left as they are.
+  (Embedding it as a resource of its own, with an `$id`, would keep its references unchanged, but the cost check
+  below cannot follow a subschema with an `$id`.) When the result does not compile offline or does not pass the
+  cost check, or the server's schema uses `$recursiveRef`, the `ToolSpec` declares no output schema, a diagnostic
+  names the tool, and the adapter still checks the structured content. A tool without an `outputSchema` declares
+  none.
 * **Schemas that make checking expensive are refused.** Deciding whether a value is valid is cheap, but reporting
   why it is not (which the engine does for every invalid call) collects the errors of every `anyOf`/`oneOf`
   branch, so a schema whose branches lead to the same subschemas again at every level makes that report
@@ -254,8 +267,9 @@ when the result has one.
 
 **Large content.** The inline budget (`max_inline_bytes`) counts serialized bytes, members and annotations
 included, and is spent on `structuredContent` first, then on the blocks in order. What does not fit is stored as
-an artifact of the run when `artifacts` is set, and the value holds its reference (an `ArtifactRef`: `{"ref",
-"kind", "bytes", "media_type", "digest"}`, as for the large outputs of other tools):
+an artifact of the run through the call's artifacts handle (`ToolCall::artifacts`; the deprecated
+`McpOptions::artifacts` store when the call has none), and the value holds its reference (an `ArtifactRef`:
+`{"ref", "kind", "bytes", "media_type", "digest"}`, as for the large outputs of other tools):
 
 * text: the first 1024 bytes (or what is left of the budget) as `text`, with `"truncated": true`, `"bytes"` and
   `"artifact"` (kind `text`);
@@ -266,8 +280,9 @@ an artifact of the run when `artifacts` is set, and the value holds its referenc
 At most 16 blocks get an artifact of their own. The blocks after those (a server can return a hundred thousand
 empty ones) are stored, converted, as one JSON artifact, and the value says so with `"more_content": {"blocks":
 <how many>, "artifact": <ArtifactRef>}`; the value stays within about the budget plus 16 references, whatever the
-server returns. A store that refuses an artifact leaves the content inline, says so as a diagnostic, and spends the
-rest of the budget. Without a store everything stays inline.
+server returns. An artifact that cannot be stored (the handle's limits, `artifacts.*` in the runtime, or a store
+that refuses it) leaves the content inline, says so as a diagnostic, and spends the rest of the budget. A call
+without a handle or a store keeps everything inline.
 
 ## Input requests
 
@@ -294,9 +309,13 @@ Each round is sorted out in this order:
    flat object of string, number, integer, boolean and enum properties the specification allows, is larger than
    64 KiB or has more than 64 properties; a URL elicitation whose URL is not `https` (or `http` to a loopback
    host), holds user information, or is longer than 2048 bytes. The answer is `{"action": "decline"}`.
-4. **Sampling that cannot be carried**: `tools` or `toolChoice`, a message with content other than text (image,
-   audio, tool use, tool result), more than 16 stop sequences: `tool_failed`, `data.reason`
-   `sampling_unsupported`.
+4. **Sampling that cannot be carried**: `tools` or `toolChoice`; a message with audio, tool use or tool result
+   content; an image in an assistant message, or one whose `mimeType` is not `image/png`, `image/jpeg`,
+   `image/gif` or `image/webp`; more than 16 stop sequences: `tool_failed`, `data.reason` `sampling_unsupported`.
+   An image of a user message becomes an image block of the canonical request, `{"type": "image", "source":
+   {"type": "base64", "media_type": <mimeType>, "data": <data>}}`, in its place among the text blocks (data that
+   is not base64 is a malformed request); the model action then needs a role whose provider declares the chat
+   feature `image`.
 5. **Nothing for the controller** (roots and declines only, or a `requestState` alone): the adapter calls again by
    itself, at most `input_rounds` times in one call; then `tool_failed`, `data.reason` `input_rounds_exceeded`,
    `data.limit`, `data.bound` `mcp.servers.<server>.input_rounds`.
@@ -437,7 +456,7 @@ within the inline budget; beyond it, it is stored as a JSON artifact named by `d
 | `McpTool` | A `reins_core::tool::Tool`; also `server()`, `mcp_name()`, `annotations()`, `definition()` (the listing entry as the server sent it). |
 | `McpCompanion` | The companion tool `mcp.<server>`, a `reins_core::tool::Tool`; also `server()`. |
 | `ServerConfig { command, url, token, env, effects, idempotent, tools, elicitation, sampling, roots, input_rounds }` (`Default`), `ToolConfig { effects, idempotent }`, `TokenSource::{File(PathBuf), Env(String)}`, `SamplingConfig { role, max_tokens }` | The configuration; `ServerConfig::{effects_of, idempotent_of, check, input_rounds_or_default, has_companion, companion_effects}`, `TokenSource::read`, `SamplingConfig::new(role)`. |
-| `McpOptions { init_ms, probe_ms, stop_ms, max_inline_bytes, artifacts, launcher, diagnostics, environment, http, continuations, continuation_ms }`, `HttpOptions { max_response_bytes, max_notifications, max_concurrent, connect_ms }` | Options; `with_artifacts`, `with_launcher`, `with_diagnostics`, `with_environment`, `with_http`; `HttpOptions::clamped`. |
+| `McpOptions { init_ms, probe_ms, stop_ms, max_inline_bytes, artifacts, launcher, diagnostics, environment, http, continuations, continuation_ms }`, `HttpOptions { max_response_bytes, max_notifications, max_concurrent, connect_ms }` | Options; `with_launcher`, `with_diagnostics`, `with_environment`, `with_http`; `HttpOptions::clamped`. `artifacts` and `with_artifacts` are deprecated: the call's `ToolCall::artifacts` handle replaces them. |
 | `Launcher { program, args }`, `Diagnostics`, `EnvironmentSource` | The launcher, the diagnostics sink, the environment source. |
 | `Era::{Modern, Legacy}`, `Transport`, `ServerInfo`, `SkippedTool`, `StartError { message }`, `ConfigError { path, message }` | |
 | `PROTOCOL_VERSION`, `LEGACY_VERSIONS`, `TOOL_PREFIX`, `ENV_BASELINE`, `DEFAULT_INIT_MS`, `DEFAULT_PROBE_MS`, `DEFAULT_STOP_MS`, `DEFAULT_MAX_INLINE_BYTES`, `MAX_URL_BYTES`, `MAX_TOKEN_BYTES`, `DEFAULT_HTTP_*` and `HTTP_*` (each HTTP bound and its range), `DEFAULT_INPUT_ROUNDS`/`INPUT_ROUNDS`, `DEFAULT_SAMPLING_MAX_TOKENS`/`SAMPLING_MAX_TOKENS`, `DEFAULT_CONTINUATIONS`/`CONTINUATIONS`, `DEFAULT_CONTINUATION_MS`/`CONTINUATION_MS` | Constants: defaults, and the bounds as `RangeInclusive`. |
@@ -460,11 +479,11 @@ second listener that records any request a redirect sends it (`--trap-port-file`
 
 | File | What it covers |
 |---|---|
-| `src/*.rs` | Configuration rules, JSON-RPC classification, program lookup and environment, text cutting and base64. |
-| `tests/client.rs` | The modern exchange (the `_meta` of every request, no `initialize`), the legacy fallback (probe error, silent probe, a server exiting on the probe, every legacy version, a modern server without this revision), pagination and its faults, content conversion, artifacts (and a store that refuses them), tool errors, cancellation, deadlines, progress, requests and notifications from the server, batches (2025-03-26 only), garbage on standard output, crashes (idempotent and not), servers that cannot start or start too slowly, concurrent calls, a stopped server, the argument vector and environment, process-group termination with SIGTERM and SIGKILL, dropping a server. |
+| `src/*.rs` | Configuration rules, JSON-RPC classification, program lookup and environment, text cutting and base64; the declared output schema (references retargeted, values left alone, `$recursiveRef`, an uncompilable or costly schema not declared). |
+| `tests/client.rs` | The modern exchange (the `_meta` of every request, no `initialize`), the legacy fallback (probe error, silent probe, a server exiting on the probe, every legacy version, a modern server without this revision), pagination and its faults, content conversion, artifacts through the call's handle (and its limits) and through the deprecated store (and a store that refuses them), the declared output schema of a server schema with definitions, an anchor and a reference to its root (real values pass, broken ones fail), tool errors, cancellation, deadlines, progress, requests and notifications from the server, batches (2025-03-26 only), garbage on standard output, crashes (idempotent and not), servers that cannot start or start too slowly, concurrent calls, a stopped server, the argument vector and environment, process-group termination with SIGTERM and SIGKILL, dropping a server. |
 | `tests/engine.rs` | The tools inside a real `Engine`: an unclassified tool needs every grant and an explicit policy rule, configured effects are what policy decides on, errors and artifacts reach the controller and the host (`Engine::artifact`), invalid arguments are refused by the engine before the server sees them. |
 | `tests/http.rs` | Streamable HTTP: JSON and SSE answers (input requests too); headers that mirror the body; `x-mcp-header` parameters and the encoding of unsafe values (non-ASCII, leading space, the sentinel, ±(2^53−1)); tools with invalid annotations skipped; progress on SSE; cancellation and deadlines close the stream (the fixture sees the disconnect); an endless stream; a redirect that is not followed and a token that never reaches the second listener; bodies and events over the bound (with and without `Content-Length`); a request on a modern stream; 401 and 500; the legacy session (ping on SSE, `DELETE`), its expiry (404, reopened), session IDs that are not visible ASCII; the 2024-11-05 transport refused; a modern server without `server/discover`; a wrong content type; `max_concurrent`, for requests and for the answers to a legacy server's pings (posted before the stream is read further); a server that cannot be reached. |
-| `tests/input.rs` | Input requests: the capabilities follow the settings (modern `_meta` and legacy `initialize`); roots answered inside the call; undeclared kinds; the `input_required` data against `schema/input-required.schema.json`; the companion retry with the exact `requestState` and a new id; continuations single use, bound to the run, validated, expiring and evicted oldest first; sampling mapped both ways, and what it cannot carry; schemas and URLs declined by the adapter; the request bounds; the rounds the adapter answers; a `requestState` alone; mixed requests; legacy sampling and elicitation stay -32601; the companion's specification. |
+| `tests/input.rs` | Input requests: the capabilities follow the settings (modern `_meta` and legacy `initialize`); roots answered inside the call; undeclared kinds; the `input_required` data against `schema/input-required.schema.json`; the companion retry with the exact `requestState` and a new id; continuations single use, bound to the run, validated, expiring and evicted oldest first; sampling mapped both ways, user images as image blocks, and what it cannot carry (tools, audio, assistant images, other media types, data that is not base64); schemas and URLs declined by the adapter; the request bounds; the rounds the adapter answers; a `requestState` alone; mixed requests; legacy sampling and elicitation stay -32601; the companion's specification. |
 | `tests/launcher.rs` | (Own harness: the test binary is its own launcher, `reins_tools::launch::dispatch`.) A server started through the resident launcher gets its limits (`open_files`) and is a process of its own; a server started through the launcher of a parent process ends when that parent is killed with SIGKILL, even when it ignores SIGTERM and its standard input stays open. Linux only. |
 | `tests/adversarial.rs` | Against `tests/fixtures/hostile_server.py`, a server that misbehaves on purpose (its listing can change between processes, `--tools FILE`): crashes at the probe, `initialize`, `tools/list` and in later starts; repeated answers and answers with a string, null or fractional id; requests and notifications nobody asked for, in a legacy session (answered) and a modern one (not answered: a method of a megabyte, sampling, elicitation, roots, ping, a `tools/call` from the server); a flood of requests from a legacy server that never reads the answers, and from a modern one (dropped, eight reported); listings of 1024 and 1025 tools, on one page or many, and of more than 16 MiB in pages of one tool; a listing whose definition outlasts `init_ms`; `stop` while a start holds on and is not driven; lines too long, too deep or not UTF-8, half a line then an exit; a hundred thousand content blocks, links and annotations against the inline budget; JSON-RPC errors and progress messages of megabytes, ten thousand progress notifications; cancellation and deadlines ignored by the server, a start cancelled or stopped half-way; a server that exits while its child holds its pipes, one that closes its input; a listing that changes; hostile schemas (exponential, self-referencing, external, too deep, too large) next to legitimately recursive ones; 64 MiB of standard error with and without line feeds; twenty calls in flight when the server crashes; tool names with dots, cases and lengths at the limits across two servers. |
 
@@ -476,8 +495,7 @@ second listener that records any request a redirect sends it (`--trap-port-file`
   implemented.
 * **Input requests from modern servers only.** A legacy server's sampling and elicitation requests stay -32601:
   they must be answered inside the open call, where neither a host nor a controller can be waited for. Sampling
-  carries text only (images and audio wait for image content in the canonical model types), and declares no
-  tools.
+  carries text and the images of user messages (audio has no canonical content type), and declares no tools.
 * **Continuations are held in memory.** A restart of the process that holds them makes every one
   `continuation_unknown`; the script loop then fails, and calling the tool again starts over. Nothing is written
   to a store or to the workspace.
@@ -485,10 +503,10 @@ second listener that records any request a redirect sends it (`--trap-port-file`
 * **`ping` is not sent** by the client: a server that hangs is caught by the deadlines of calls.
 * **Annotations never widen anything**, and an unclassified tool declares every effect class, so registering a
   server is safe by default and useful only once its tools are classified.
-* **The store is passed in.** A `reins_core` tool has no operation to store an artifact through the engine, so
-  the server takes the store at construction (`artifacts`) and writes the artifacts of the call's run itself;
-  the runtime passes its own store. The output schema of an MCP tool describes a member of the value, not the
-  value, so it is checked here and not declared in the `ToolSpec`. Both are entries S4 and S5 of
+* **Artifacts go through the call.** Large content is stored through the call's `ToolCall::artifacts` handle, so
+  the artifacts belong to the call's run and count against its limits; the store taken at construction
+  (`McpOptions::artifacts`) is deprecated and used only for a call without a handle. The declared output schema
+  wraps the server's (see [What a tool may do](#what-a-tool-may-do)). These were entries S4 and S5 of
   [`docs/missing-primitives.md`](../../docs/missing-primitives.md).
 
 ## Platforms

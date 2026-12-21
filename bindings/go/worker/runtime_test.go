@@ -333,3 +333,80 @@ func TestGoRemoteWorkerOverHTTP(t *testing.T) {
 		t.Fatalf("the worker did not exit after SIGTERM (stderr: %s)", stderr.String())
 	}
 }
+
+// TestGoRemoteWorkerStopsOnInterrupt: the remote worker also stops cleanly, with status 0, on
+// os.Interrupt. On Windows the Go runtime delivers the console's Ctrl-C and Ctrl-Break events as
+// os.Interrupt, so this is the console branch of ServeHTTP's stop, run here with SIGINT.
+func TestGoRemoteWorkerStopsOnInterrupt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Process.Signal cannot send os.Interrupt on Windows")
+	}
+	remote := testWorker(t, "remote")
+	dir := t.TempDir()
+	server, err := httpruntime.Start(httpruntime.Options{
+		Runtime:    runtimeBinary(t),
+		Dir:        dir,
+		Principals: []httpruntime.Principal{{Name: "workers", Workers: []string{"go-text"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+
+	worker := exec.Command(remote)
+	worker.Env = append(os.Environ(),
+		"REINS_URL="+server.Endpoint,
+		"REINS_TOKEN_FILE="+filepath.Join(dir, "workers.token"),
+		"REINS_WORKER=go-text",
+	)
+	stdout, err := worker.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	worker.Stderr = &stderr
+	if err := worker.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var waited error
+	ready := make(chan string, 1)
+	go func() {
+		lines := bufio.NewScanner(stdout)
+		if lines.Scan() {
+			ready <- lines.Text()
+		}
+		close(ready)
+		for lines.Scan() {
+		}
+		waited = worker.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+		default:
+			_ = worker.Process.Kill()
+			<-done
+		}
+	})
+	select {
+	case line := <-ready:
+		if line != "ready" {
+			t.Fatalf("the worker printed %q (stderr: %s)", line, stderr.String())
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the worker was not ready (stderr: %s)", stderr.String())
+	}
+	if err := worker.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+		if waited != nil {
+			t.Fatalf("the worker exited with %v after os.Interrupt (stderr: %s)", waited, stderr.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatalf("the worker did not exit after os.Interrupt (stderr: %s)", stderr.String())
+	}
+}

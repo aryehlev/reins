@@ -25,10 +25,11 @@ import shutil
 import time
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping, Sequence
 
-from . import _http, _peer, vdiff
+from . import _http, _peer, _schema, vdiff
 from .config import RunConfig
 from .errors import Code, ConnectionClosed, Error
 from .events import Event, EventsPage
+from .extensions import ProvidedNames, Provision, Withdrawal, provide_params
 from .types import (
     ALL_CAPABILITIES,
     BASE_CAPABILITIES,
@@ -283,6 +284,9 @@ async def connect(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
+    deferred: Mapping[str, Sequence[str]] | None = None,
     logger: Callable[[str], None] | None = None,
     trace: Callable[[str, bytes], None] | None = None,
 ) -> "Client":
@@ -295,12 +299,19 @@ async def connect(
     the last 8 KiB are kept to describe an exit.
 
     ``controllers``, ``tools`` (a list or a mapping of tools), ``models`` and ``policies`` are what this
-    host serves (section 8.12). ``capabilities`` are offered in hello; by default every capability of
-    version 1 narrowed by the served controllers (:func:`served_capabilities`). ``trace`` sees every line
-    (``"send"`` or ``"recv"``, the bytes without the line feed); ``logger`` gets diagnostics.
+    host serves (section 8.12); ``context_builders`` and ``observers`` (revision 1.4) are served as
+    ``context:<name>`` and ``observer:<name>``. ``capabilities`` are offered in hello; by default every
+    capability of version 1 narrowed by the served controllers (:func:`served_capabilities`), and the host
+    capabilities ``worker_policies``, ``provide`` and ``artifacts``. When ``provide`` is negotiated and something
+    served needs it (a controller that declares its capabilities, a model that declares chat features, a context
+    builder or an observer), the handshake ends with a ``provide`` of :meth:`Client.provision` (revision 1.4).
+    ``deferred`` names served items per kind (``{"tools": ["note"]}``) that are left out of both until
+    :meth:`Client.provide` names them. ``trace`` sees every line (``"send"`` or ``"recv"``, the bytes without the
+    line feed); ``logger`` gets diagnostics.
     """
     path = find_runtime(runtime)
-    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
+    handlers.withhold(deferred)
     argv = runtime_args(
         settings=settings,
         store=store,
@@ -349,11 +360,16 @@ async def attach(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
+    deferred: Mapping[str, Sequence[str]] | None = None,
     logger: Callable[[str], None] | None = None,
     trace: Callable[[str, bytes], None] | None = None,
 ) -> "Client":
-    """Say hello to a runtime this process did not start, over existing streams."""
-    handlers = _peer.Handlers.build(controllers, tools, models, policies)
+    """Say hello to a runtime this process did not start, over existing streams (the handlers, ``capabilities``
+    and ``deferred`` as for :func:`connect`)."""
+    handlers = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
+    handlers.withhold(deferred)
     client = Client(
         _peer.StreamTransport(reader, writer),
         handlers,
@@ -377,6 +393,9 @@ async def connect_http(
     tools: Any = None,
     models: Mapping[str, Any] | None = None,
     policies: Mapping[str, Any] | None = None,
+    context_builders: Mapping[str, Any] | None = None,
+    observers: Mapping[str, Any] | None = None,
+    deferred: Mapping[str, Sequence[str]] | None = None,
     leases: int = 16,
     request_timeout: float = 120.0,
     stream_idle: float = 45.0,
@@ -405,18 +424,23 @@ async def connect_http(
     ``policies`` are served only when the runtime lists the worker capability ``policies`` (revision 1.4): the
     first announcement lists the capability without them, and a second one lists them once the response lists
     the capability. A run names such a policy ``worker_policy(worker, name)``; :meth:`Client.start` does not
-    rewrite a policy of kind ``host``, which the runtime refuses over HTTP.
+    rewrite a policy of kind ``host``, which the runtime refuses over HTTP. ``context_builders`` and
+    ``observers`` (revision 1.4) are served the same way; what needs the worker capability ``provide``
+    (controllers' declared capabilities, models' chat features, context builders and observers) is announced
+    the same way as policies. ``deferred`` names served items per kind that are announced only once
+    :meth:`Client.provide` names them (over HTTP it announces again).
 
     ``request_timeout`` bounds a request beyond the wait it asks for; ``stream_idle`` is how long an event
     stream may be silent before it is reconnected; ``reconnect_timeout`` is how long a stream keeps trying
     to reconnect; ``shutdown_timeout`` bounds how long :meth:`Client.close` waits for leased handlers.
     """
-    handlers = _peer.Handlers.build(controllers, tools, models, policies)
-    serving = bool(handlers.controllers or handlers.tools or handlers.models or handlers.policies)
+    handlers = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
+    handlers.withhold(deferred)
+    serving = any(getattr(handlers, kind) for kind in _peer.KINDS)
     if (serving or worker is not None) and (not isinstance(worker, str) or not _WORKER_NAME.fullmatch(worker)):
         raise ValueError(
-            "serving controllers, tools, models or policies over HTTP needs worker=, a remote worker name the "
-            f"token's principal may serve; {worker!r} is not a name"
+            "serving controllers, tools, models, policies, context builders or observers over HTTP needs worker=, "
+            f"a remote worker name the token's principal may serve; {worker!r} is not a name"
         )
     if leases < 1:
         raise ValueError("leases must be at least 1")
@@ -431,8 +455,9 @@ async def connect_http(
         endpoint,
         handlers,
         worker=worker,
-        announcement=_http.announcement(handlers, name=peer.name, version=peer.version, capabilities=offered),
-        with_policies=_http.announcement(handlers, name=peer.name, version=peer.version, capabilities=offered, policies=True),
+        name=peer.name,
+        version=peer.version,
+        capabilities=offered,
         log=conn.log,
         leases=leases,
     )
@@ -486,13 +511,20 @@ class Client:
         self.capabilities: list[str] = []
         #: The host capabilities the hello negotiated (section 3.3); over HTTP every one is in effect.
         self.host_capabilities: list[str] = []
+        # The capabilities each controller declared in a provide the runtime took (revision 1.4).
+        self._declared: dict[str, list[str]] = {}
 
     # -- lifecycle --
 
     async def _handshake(self, host: PeerInfo | None, capabilities: Sequence[str] | None, controllers: Any) -> None:
-        # By default the host also offers the host capability worker_policies, so that its runs may name a
-        # worker policy (revision 1.4); given capabilities are offered as they are.
-        offered = list(capabilities) if capabilities is not None else served_capabilities(controllers) + [Capability.WORKER_POLICIES]
+        # By default the host also offers the host capabilities worker_policies, provide and artifacts (revision
+        # 1.4): its runs may name a worker policy, the handshake can provide what hello cannot carry, and its
+        # tools may put artifacts. Given capabilities are offered as they are.
+        offered = (
+            list(capabilities)
+            if capabilities is not None
+            else served_capabilities(controllers) + [Capability.WORKER_POLICIES, Capability.PROVIDE, Capability.ARTIFACTS]
+        )
         params: dict[str, Any] = {
             "protocol": {"min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION},
             "host": (host or PeerInfo("reins-python", VERSION)).to_json(),
@@ -526,6 +558,15 @@ class Client:
         self.hello = hello
         self.capabilities = negotiate(offered, self.hello.capabilities)
         self.host_capabilities = [name for name in HOST_CAPABILITIES if name in offered and name in self.hello.capabilities]
+        provision = self._conn.handlers.provision()
+        if Capability.PROVIDE in self.host_capabilities and not provision.empty():
+            # What hello cannot carry (revision 1.4): the controllers' capabilities, the models' chat features,
+            # the context builders and the observers, before anything else is sent.
+            try:
+                await self.provide(provision)
+            except BaseException as exc:
+                await self._terminate(exc if isinstance(exc, Error) else ConnectionClosed("the handshake provide failed"), kill=True)
+                raise
 
     async def _describe(self, cause: Error) -> Error:
         """cause, with the runtime's exit and its last diagnostics, once."""
@@ -560,8 +601,9 @@ class Client:
 
     def has_capability(self, name: str) -> bool:
         """Whether the capability was negotiated: one of :attr:`capabilities`, or a host capability
-        (``remote_workers``, ``worker_policies``) that the hello negotiated. Over HTTP every host capability is in
-        effect (section 11.4)."""
+        (``remote_workers``, ``worker_policies``, ``provide``, ``artifacts``) that the hello negotiated. Over HTTP
+        every host capability is in effect (section 11.4), though ``provide`` and ``put_artifact`` have no HTTP
+        request (they fail with ``unsupported_op``)."""
         if name in HOST_CAPABILITIES:
             return isinstance(self._conn, _http.HttpConnection) or name in self.host_capabilities
         return name in self.capabilities
@@ -693,6 +735,125 @@ class Client:
         if wait is not None and wait > 0:
             params["wait_ms"] = max(1, int(wait * 1000))
         return RunResult.from_json(await self._call("result", params))
+
+    async def provide(self, provision: Provision | None = None, withdrawal: Withdrawal | None = None) -> ProvidedNames:
+        """Change what this host serves on its connection (host operation ``provide``, section 8.15, revision
+        1.4): ``provision`` adds or replaces items, ``withdrawal`` removes names; the answer is what the connection
+        provides afterwards. It needs the host capability ``provide`` (offered by default). The request is checked
+        against the protocol schema before it is sent, so an item that is not well-formed fails here with
+        ``invalid_message``; nothing to change is ``invalid_message`` too.
+
+        ``provide`` only tells the runtime: the handlers of what it adds must be served by this client
+        (``controllers=``, ``context_builders=``, ..., or :meth:`serve`), or the runtime's requests for them are
+        answered ``not_found`` or ``unsupported_capability``. :meth:`provision` is what the served handlers need
+        beyond ``hello``; :meth:`provision_for` is the provision of some of them.
+
+        Over HTTP there is no ``provide`` (section 11.6): a client that serves as the remote worker ``worker=``
+        announces again instead, with the served items that ``provision`` names (each must be served, else
+        ``not_found``; the handlers' own descriptions are announced) and without the names of ``withdrawal``, and
+        returns what it announces afterwards. Without a worker it fails with ``unsupported_op``."""
+        leaser = getattr(self._conn, "leaser", None)
+        if leaser is not None:
+            provide_params(provision, withdrawal)  # the same checks of the arguments as on a pipe
+            return await leaser.update(provision, withdrawal)
+        params = provide_params(provision, withdrawal)
+        issues = _schema.default().issues(
+            _schema.definition("host.schema.json", "ProvideRequest"), {"v": 1, "id": "h0", "op": "provide", "params": params}
+        )
+        if issues:
+            issue = issues[0]
+            raise Error(
+                Code.INVALID_MESSAGE,
+                f"the provide request does not validate: {issue.path or 'the request'}: {issue.reason}",
+                data={"path": issue.path},
+            )
+        result = await self._call("provide", params)
+        provides = result.get("provides") if isinstance(result, dict) else None
+        if not isinstance(provides, dict):
+            raise Error(Code.INVALID_MESSAGE, "the reply to provide has no provides", data={"path": "/result/provides"})
+        handlers = self._conn.handlers
+        handlers.release(_peer.names_of(provision))
+        handlers.withhold(_peer.names_of(withdrawal))
+        for item in (provision.controllers if provision is not None else None) or []:
+            if item.capabilities is not None:
+                self._declared[item.name] = list(item.capabilities)
+            else:
+                self._declared.pop(item.name, None)
+        for name in (withdrawal.controllers if withdrawal is not None else None) or []:
+            self._declared.pop(name, None)
+        return ProvidedNames.from_json(provides)
+
+    def controller_capabilities(self, name: str) -> list[str]:
+        """The capabilities that govern the runs of the controller ``name`` this client serves (section 3.3,
+        revision 1.4): once its own capabilities were provided (on a pipe by a ``provide`` the runtime took, over
+        HTTP in the announcement the runtime took), the base capabilities and those it declared that the runtime
+        listed; otherwise the connection's :attr:`capabilities`."""
+        declared: list[str] | None = None
+        if isinstance(self._conn, _http.HttpConnection):
+            leaser = self._conn.leaser
+            for item in ((leaser.announced or {}).get("provides") or {}).get("controllers") or [] if leaser is not None else []:
+                if item.get("name") == name and isinstance(item.get("capabilities"), list):
+                    declared = list(item["capabilities"])
+        else:
+            declared = self._declared.get(name)
+        if declared is None or self.hello is None:
+            return list(self.capabilities)
+        chosen = set(BASE_CAPABILITIES) | (set(declared) & set(self.hello.capabilities))
+        out: list[str] = []
+        for capability in list(ALL_CAPABILITIES) + declared:
+            if capability in chosen and capability not in out:
+                out.append(capability)
+        return out
+
+    def provision(self) -> Provision:
+        """What the handlers this client serves need beyond ``hello`` (revision 1.4): the controllers that
+        declare their capabilities, the models that declare chat features, the context builders and the
+        observers, without the deferred ones. The handshake provides it when ``provide`` is negotiated."""
+        return self._conn.handlers.provision()
+
+    def provision_for(self, selection: Mapping[str, Sequence[str]]) -> Provision:
+        """The provision of the served items that ``selection`` names per kind (``{"tools": ["note"]}``), as
+        ``hello`` and the handshake's ``provide`` would send them together: a controller with its declared
+        capabilities, a tool with its spec, a model with its chat features. A name that is not served is
+        ``not_found`` (``data.kind`` and ``data.name``)."""
+        return self._conn.handlers.provision_for(selection)
+
+    @property
+    def can_serve(self) -> bool:
+        """Whether :meth:`serve` (and :meth:`provide`) can change what this client serves: on a pipe when the
+        host capability ``provide`` was negotiated, over HTTP when the client serves as a remote worker."""
+        if isinstance(self._conn, _http.HttpConnection):
+            return self._conn.leaser is not None
+        return Capability.PROVIDE in self.host_capabilities
+
+    async def serve(
+        self,
+        *,
+        controllers: Mapping[str, Any] | None = None,
+        tools: Any = None,
+        models: Mapping[str, Any] | None = None,
+        policies: Mapping[str, Any] | None = None,
+        context_builders: Mapping[str, Any] | None = None,
+        observers: Mapping[str, Any] | None = None,
+    ) -> ProvidedNames:
+        """Serve more items on this connection after it is made and provide them (revision 1.4): the handlers
+        are added (an item of the same kind and name is replaced) and :meth:`provide` tells the runtime with
+        their :meth:`provision_for`. It needs the host capability ``provide`` on a pipe, or a remote worker over
+        HTTP. When the provide fails, the handlers stay served but not provided."""
+        added = _peer.Handlers.build(controllers, tools, models, policies, context_builders, observers)
+        names = {kind: list(getattr(added, kind)) for kind in _peer.KINDS if getattr(added, kind)}
+        if not names:
+            raise ValueError("serve needs something to serve")
+        if isinstance(self._conn, _http.HttpConnection) and getattr(self._conn, "leaser", None) is None:
+            raise Error(Code.UNSUPPORTED_OP, "serving over HTTP needs a remote worker: connect with worker=")
+        handlers = self._conn.handlers
+        handlers.add(added)
+        handlers.withhold(names)
+        result = await self.provide(handlers.provision_for(names))
+        if isinstance(self._conn, _http.HttpConnection) and self._conn.leaser is not None and not self._conn.serving:
+            self._conn.serving = True
+            self._conn.leaser.start()
+        return result
 
     async def artifact(self, run: str, ref: str, *, offset: int | None = None, limit: int | None = None) -> ArtifactChunk:
         """Read one chunk of an artifact (section 8.11)."""

@@ -107,6 +107,8 @@ fn decoded_len(data: &str) -> Option<u64> {
 /// they are. Fails with `validation_failed`, stage `input`:
 ///
 /// * a block in an `assistant` message (`data.path` the block);
+/// * a `base64` source with a media type its block does not accept, or a `text` source in an
+///   image (`data.path` the source);
 /// * a `base64` source whose data is not valid base64 (`data.path` its `data`);
 /// * an artifact out of scope or missing (`data.cause` the `not_found` error, `data.path` the
 ///   source), or whose media type the block does not accept (`data.path` the source);
@@ -134,6 +136,19 @@ pub(crate) async fn resolve(
     let mut replacements: Vec<(String, MediaSource)> = Vec::new();
     for found in &media {
         let source_path = format!("{}/source", found.path);
+        // A source as it is written: an image takes an image media type, a document a PDF or
+        // plain text, and only a document a `text` source. An artifact's media type is checked
+        // when it is read, below.
+        if !found.source.accepted_by(found.feature) {
+            return Err(errors::validation_failed_at(
+                "input",
+                &source_path,
+                format!(
+                    "an {} block does not accept this source (section 7.7)",
+                    found.feature.as_str()
+                ),
+            ));
+        }
         let size = match found.source {
             MediaSource::Base64 { data, .. } => decoded_len(data).ok_or_else(|| {
                 errors::validation_failed_at(

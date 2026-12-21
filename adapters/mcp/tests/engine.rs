@@ -72,8 +72,9 @@ struct Setup {
 /// performing `actions`.
 async fn setup(config: Value, actions: Vec<Value>) -> Setup {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    // No `McpOptions::artifacts`: large content goes through the artifacts handle the engine
+    // gives each call (revision 1.4).
     let fx = server_with(&[], config, |options| {
-        options.artifacts = Some(store.clone());
         options.max_inline_bytes = 2048;
     });
     fx.server.start().await.unwrap();

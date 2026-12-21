@@ -33,7 +33,7 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::hash::{canonical_json, digest};
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
-use reins_protocol::common::ModelUsage;
+use reins_protocol::common::{ChatFeatureSet, ModelUsage};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -169,9 +169,10 @@ impl RecordingProvider {
             .collect()
     }
 
-    /// A replay of what was recorded so far.
+    /// A replay of what was recorded so far, declaring the chat features of the recorded
+    /// provider.
     pub fn replay(&self) -> ReplayProvider {
-        ReplayProvider::new(self.recordings())
+        ReplayProvider::new(self.recordings()).with_features(self.inner.chat_features())
     }
 }
 
@@ -225,6 +226,11 @@ impl ModelProvider for RecordingProvider {
         lock(&self.recordings).push(recording);
         outcome
     }
+
+    /// The chat features of the recorded provider.
+    fn chat_features(&self) -> ChatFeatureSet {
+        self.inner.chat_features()
+    }
 }
 
 /// Why a recording could not be read.
@@ -259,6 +265,7 @@ impl std::error::Error for ReplayError {}
 pub struct ReplayProvider {
     state: Arc<Mutex<ReplayState>>,
     sequential: bool,
+    features: ChatFeatureSet,
 }
 
 #[derive(Debug)]
@@ -289,6 +296,7 @@ impl ReplayProvider {
                 used,
             })),
             sequential: false,
+            features: ChatFeatureSet::empty(),
         }
     }
 
@@ -325,6 +333,14 @@ impl ReplayProvider {
     #[must_use]
     pub fn sequential(mut self) -> Self {
         self.sequential = true;
+        self
+    }
+
+    /// Declare the chat features (section 7.7) of the provider that was recorded, so that the
+    /// engine sends this replay requests that use them. Default: none.
+    #[must_use]
+    pub fn with_features(mut self, features: ChatFeatureSet) -> Self {
+        self.features = features;
         self
     }
 
@@ -386,6 +402,11 @@ impl ModelProvider for ReplayProvider {
             deltas.send(delta.clone());
         }
         recording.outcome()
+    }
+
+    /// The features given to [`with_features`](Self::with_features); none by default.
+    fn chat_features(&self) -> ChatFeatureSet {
+        self.features
     }
 }
 

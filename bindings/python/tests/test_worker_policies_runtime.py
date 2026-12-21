@@ -82,8 +82,13 @@ async def wait_for(check: Callable[[], bool], what: str, limit: float = 20) -> N
 
 
 async def read_file(dir: Path, name: str) -> str:
-    """The file of the policy worker's directory, once it was written."""
-    await wait_for((dir / name).exists, f"the policy worker did not write {name}")
+    """The file of the policy worker's directory, once a whole line was written: the worker creates the file
+    before it writes to it, so the file can exist and still be empty."""
+
+    def written() -> bool:
+        return (dir / name).exists() and (dir / name).read_text().endswith("\n")
+
+    await wait_for(written, f"the policy worker did not write {name}")
     return (dir / name).read_text()
 
 

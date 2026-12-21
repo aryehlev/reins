@@ -10,8 +10,10 @@ use std::time::Duration;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::tool::{Tool, ToolCall};
 use reins_mcp::{companion_name, companion_server, McpCompanion};
+use reins_protocol::common::ChatFeature;
 use reins_protocol::common::WorkspaceHandle;
 use reins_protocol::ident::{Id, RunId};
+use reins_protocol::model::ChatRequest;
 use reins_protocol::schema::CompiledSchema;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Value};
@@ -562,18 +564,70 @@ async fn sampling_maps_to_a_canonical_request_and_back() {
 
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
 #[tokio::test]
-async fn sampling_with_tools_or_images_is_unsupported() {
+async fn sampling_with_images_asks_for_image_blocks() {
     if !python() {
         return;
     }
     let fx = input_server(enabled(), |_| {}).await;
-    for args in [json!({"with_tools": true}), json!({"image": true})] {
+    let error = invoke(
+        &fx.tool("summarize"),
+        json!({"text": "the chart", "image": true, "image_type": "image/webp"}),
+    )
+    .await
+    .unwrap_err();
+    let request = &input_required(&error)["input_requests"]["summary"]["request"];
+    // The user message keeps its order: the text, then the image as a base64 source.
+    assert_eq!(
+        request["messages"],
+        json!([{"role": "user", "content": [
+            {"type": "text", "text": "Summarize: the chart"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "AAAA"}}
+        ]}])
+    );
+    // It is a canonical request that uses the chat feature `image`.
+    let canonical: ChatRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(
+        canonical
+            .media()
+            .iter()
+            .map(|media| media.feature)
+            .collect::<Vec<_>>(),
+        [ChatFeature::Image]
+    );
+    fx.server.stop().await;
+}
+
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[tokio::test]
+async fn sampling_with_tools_audio_or_other_images_is_unsupported() {
+    if !python() {
+        return;
+    }
+    let fx = input_server(enabled(), |_| {}).await;
+    for args in [
+        json!({"with_tools": true}),
+        json!({"audio": true}),
+        // An assistant message carries text only.
+        json!({"assistant_image": true}),
+        // A media type a chat image does not accept.
+        json!({"image": true, "image_type": "image/bmp"}),
+    ] {
         let error = invoke(&fx.tool("summarize"), args.clone())
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::ToolFailed, "{args}");
         assert_eq!(reason(&error), "sampling_unsupported", "{args}: {error:?}");
     }
+    // Image data that is not base64 is a malformed request.
+    let error = invoke(
+        &fx.tool("summarize"),
+        json!({"image": true, "image_data": "@@not base64@@"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ToolFailed);
+    assert_ne!(reason(&error), "sampling_unsupported", "{error:?}");
+    assert!(error.message.contains("not base64"), "{error:?}");
     fx.server.stop().await;
 }
 

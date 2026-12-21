@@ -510,8 +510,11 @@ pub struct Launcher {
     pub args: Vec<OsString>,
 }
 
-/// How the adapter runs servers. The defaults suit most uses; [`artifacts`](Self::artifacts) is
-/// the one to set when the tools run inside an engine.
+/// How the adapter runs servers. The defaults suit most uses.
+///
+/// Large content goes to the artifacts handle of the call (`ToolCall::artifacts`, revision 1.4),
+/// which the engine gives every tool call; [`artifacts`](Self::artifacts) is the deprecated
+/// fallback for a call without one.
 #[derive(Clone)]
 pub struct McpOptions {
     /// How long starting a server may take, in milliseconds: the process, the version probe, the
@@ -523,11 +526,17 @@ pub struct McpOptions {
     /// How long a server has to exit after its input was closed, and again after SIGTERM, in
     /// milliseconds. Default [`DEFAULT_STOP_MS`].
     pub stop_ms: u64,
-    /// How many bytes of content a value holds inline; larger content goes to
-    /// [`artifacts`](Self::artifacts). Default [`DEFAULT_MAX_INLINE_BYTES`].
+    /// How many bytes of content a value holds inline; larger content goes to artifacts of the
+    /// run. Default [`DEFAULT_MAX_INLINE_BYTES`].
     pub max_inline_bytes: usize,
-    /// Where large content is stored: the engine's store, so that the references are readable
-    /// through `Engine::artifact`. Without one, all content stays inline.
+    /// Where large content is stored when a call has no artifacts handle
+    /// (`ToolCall::artifacts`): the engine's store, so that the references are readable through
+    /// `Engine::artifact`. With neither, all content stays inline.
+    #[deprecated(
+        note = "the engine gives every tool call an artifacts handle (ToolCall::artifacts), \
+                which the adapter uses with its bounds; this store is used only for a call \
+                without one"
+    )]
     pub artifacts: Option<Arc<dyn Store>>,
     /// Start servers through this launcher.
     pub launcher: Option<Launcher>,
@@ -597,6 +606,7 @@ impl HttpOptions {
 }
 
 impl Default for McpOptions {
+    #[allow(deprecated)]
     fn default() -> Self {
         Self {
             init_ms: DEFAULT_INIT_MS,
@@ -615,7 +625,13 @@ impl Default for McpOptions {
 }
 
 impl McpOptions {
-    /// Store large content in `store`.
+    /// Store large content in `store` when a call has no artifacts handle.
+    #[deprecated(
+        note = "the engine gives every tool call an artifacts handle (ToolCall::artifacts), \
+                which the adapter uses with its bounds; this store is used only for a call \
+                without one"
+    )]
+    #[allow(deprecated)]
     pub fn with_artifacts(mut self, store: Arc<dyn Store>) -> Self {
         self.artifacts = Some(store);
         self
@@ -668,6 +684,7 @@ impl McpOptions {
 }
 
 impl fmt::Debug for McpOptions {
+    #[allow(deprecated)]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("McpOptions")

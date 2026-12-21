@@ -1,0 +1,17 @@
+{
+  "max_tokens": 100,
+  "messages": [
+    {
+      "content": "Count to five, then say END.",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "stop": [
+    "END"
+  ],
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

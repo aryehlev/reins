@@ -1,0 +1,24 @@
+{
+  "chat_request": {
+    "max_tokens": 3,
+    "messages": [
+      {
+        "content": "What is the capital of France?",
+        "role": "user"
+      }
+    ]
+  },
+  "expected": {
+    "deltas": 1,
+    "stop": "max_tokens",
+    "text": "The capital",
+    "tool_calls": [],
+    "usage": {
+      "cache_read_tokens": 0,
+      "input_tokens": 14,
+      "output_tokens": 3
+    }
+  },
+  "recorded": "2026-12-21",
+  "source": "synthetic"
+}

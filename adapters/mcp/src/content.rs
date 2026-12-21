@@ -16,16 +16,18 @@
 //! `"bytes"` and `"artifact"`; another block as `"artifact"`. At most [`MAX_BLOCK_ARTIFACTS`]
 //! blocks get an artifact of their own; the blocks after those go, converted, to one JSON
 //! artifact named by `"more_content": {"blocks", "artifact"}`. `structuredContent` is the
-//! value's `structured`, or `structured_artifact` when it does not fit. Without a store
-//! everything stays inline.
+//! value's `structured`, or `structured_artifact` when it does not fit. Artifacts are created
+//! through the call's artifacts handle (`ToolCall::artifacts`, with its bounds), else in the
+//! deprecated `McpOptions::artifacts` store; with neither everything stays inline.
 
 use std::sync::Arc;
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
+use reins_core::artifacts::Artifacts;
 use reins_core::store::{ArtifactRecord, Store};
-use reins_protocol::common::ArtifactKind;
+use reins_protocol::common::PutKind;
 use reins_protocol::ident::RunId;
 use reins_protocol::schema::CompiledSchema;
 use reins_protocol::{ErrorCode, ErrorObject};
@@ -61,6 +63,9 @@ pub(crate) struct Context<'a> {
     pub server: &'a str,
     pub tool: &'a str,
     pub run: &'a RunId,
+    /// The call's artifacts handle, preferred.
+    pub artifacts: Option<&'a Artifacts>,
+    /// The deprecated store of `McpOptions::artifacts`, for a call without a handle.
     pub store: Option<&'a Arc<dyn Store>>,
     pub inline_bytes: usize,
     pub output_schema: Option<&'a CompiledSchema>,
@@ -82,14 +87,32 @@ impl Context<'_> {
         .with_cause(&ErrorObject::invalid_message(reason, Some(path)))
     }
 
-    /// Store `content` as an artifact of the run. `None` without a store, or when storing fails
-    /// (the content then stays inline).
-    async fn put(&self, kind: ArtifactKind, media_type: &str, content: Vec<u8>) -> Option<Value> {
-        let store = self.store?;
-        let record = ArtifactRecord::new(kind, Some(media_type), content);
-        let descriptor = record.descriptor.clone();
-        match store.put_artifact(self.run, record).await {
-            Ok(()) => serde_json::to_value(descriptor).ok(),
+    /// Whether content can go to artifacts: through the call's handle, or the store.
+    fn can_store(&self) -> bool {
+        self.artifacts.is_some() || self.store.is_some()
+    }
+
+    /// Store `content` as an artifact of the run: through the call's artifacts handle when there
+    /// is one (its bounds apply), else in the store. `None` without either, or when storing fails
+    /// (the content then stays inline, and a diagnostic line says why).
+    async fn put(&self, kind: PutKind, media_type: &str, content: Vec<u8>) -> Option<Value> {
+        let stored = if let Some(artifacts) = self.artifacts {
+            artifacts
+                .put(kind, Some(media_type), content)
+                .await
+                .map_err(|error| error.message)
+        } else {
+            let store = self.store?;
+            let record = ArtifactRecord::new(kind.artifact_kind(), Some(media_type), content);
+            let descriptor = record.descriptor.clone();
+            store
+                .put_artifact(self.run, record)
+                .await
+                .map(|()| descriptor)
+                .map_err(|error| error.to_string())
+        };
+        match stored {
+            Ok(descriptor) => serde_json::to_value(descriptor).ok(),
             Err(error) => {
                 (self.say)(&format!(
                     "content of {} stays inline: it could not be stored as an artifact ({error})",
@@ -231,7 +254,7 @@ pub(crate) async fn refused(error: &RpcError, context: &Context<'_>) -> ErrorObj
             rpc_error["data"] = data.clone();
         } else {
             match context
-                .put(ArtifactKind::Json, "application/json", text.into_bytes())
+                .put(PutKind::Json, "application/json", text.into_bytes())
                 .await
             {
                 Some(reference) => rpc_error["data_artifact"] = reference,
@@ -326,7 +349,7 @@ async fn convert_structured(
         return ("structured", structured);
     }
     match context
-        .put(ArtifactKind::Json, "application/json", text.into_bytes())
+        .put(PutKind::Json, "application/json", text.into_bytes())
         .await
     {
         Some(reference) => ("structured_artifact", reference),
@@ -529,7 +552,7 @@ async fn place(
     let mut blocks = blocks.into_iter();
     while let Some(Converted { mut block, payload }) = blocks.next() {
         let bytes = length(&block);
-        if context.store.is_none() || budget.take(bytes) {
+        if !context.can_store() || budget.take(bytes) {
             placed.push(Value::Object(block));
             continue;
         }
@@ -541,7 +564,7 @@ async fn place(
             let rest = Value::Array(rest);
             match context
                 .put(
-                    ArtifactKind::Json,
+                    PutKind::Json,
                     "application/json",
                     rest.to_string().into_bytes(),
                 )
@@ -571,7 +594,7 @@ async fn place(
                     .unwrap_or_default()
                     .to_owned();
                 match context
-                    .put(ArtifactKind::Text, media_type, text.clone().into_bytes())
+                    .put(PutKind::Text, media_type, text.clone().into_bytes())
                     .await
                 {
                     Some(reference) => {
@@ -586,7 +609,7 @@ async fn place(
             }
             Payload::Data(media_type, bytes) => {
                 match context
-                    .put(ArtifactKind::Binary, media_type, bytes.clone())
+                    .put(PutKind::Binary, media_type, bytes.clone())
                     .await
                 {
                     Some(reference) => {
@@ -600,7 +623,7 @@ async fn place(
             Payload::Whole => {
                 let text = Value::Object(block.clone()).to_string();
                 match context
-                    .put(ArtifactKind::Json, "application/json", text.into_bytes())
+                    .put(PutKind::Json, "application/json", text.into_bytes())
                     .await
                 {
                     Some(reference) => {

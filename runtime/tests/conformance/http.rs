@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use crate::peer::{lock, CallError, Host};
+use crate::peer::{lock, CallError, Host, KINDS};
 
 /// The remote worker name the host announces.
 pub const HOST_WORKER: &str = "conformance-host";
@@ -846,15 +846,13 @@ struct Shared {
     host: Arc<Host>,
     /// The remote worker the host serves as, when it serves anything.
     worker: Option<String>,
-    /// What `start` rewrites: the controllers the host serves.
-    controllers: Vec<String>,
     to_peer: Mutex<Option<std::io::PipeWriter>>,
     sockets: Sockets,
     stopping: AtomicBool,
-    announcement: Mutex<Option<Value>>,
-    /// The host's policies (`provides.policies` of its `hello`), which the remote worker serves
-    /// with the worker capability `policies`: sent in the second announcement only.
-    policies: Mutex<Option<Value>>,
+    /// The pipe host's `hello` params: its protocol range, name and capabilities, which every
+    /// announcement repeats. What it provides is read from the host at each announcement
+    /// ([`announce`]).
+    hello: Mutex<Option<Value>>,
     leasing: AtomicBool,
     streams: Mutex<HashMap<String, Arc<Stream>>>,
     next_sub: AtomicU64,
@@ -878,7 +876,6 @@ impl Bridge {
         token: &str,
         host: Arc<Host>,
         worker: Option<&str>,
-        controllers: Vec<String>,
     ) -> (Bridge, std::io::PipeReader, std::io::PipeWriter) {
         let (host_reader, bridge_writer) = std::io::pipe().expect("a pipe");
         let (bridge_reader, host_writer) = std::io::pipe().expect("a pipe");
@@ -887,12 +884,10 @@ impl Bridge {
             token: token.to_owned(),
             host,
             worker: worker.map(str::to_owned),
-            controllers,
             to_peer: Mutex::new(Some(bridge_writer)),
             sockets: Sockets::default(),
             stopping: AtomicBool::new(false),
-            announcement: Mutex::new(None),
-            policies: Mutex::new(None),
+            hello: Mutex::new(None),
             leasing: AtomicBool::new(false),
             streams: Mutex::default(),
             next_sub: AtomicU64::new(0),
@@ -1037,6 +1032,19 @@ fn host_operation(shared: &Arc<Shared>, op: &str, message: &Value) {
             let outcome = announce_from_hello(shared, &params);
             shared.reply(id, outcome, "hello");
         }
+        "provide" => {
+            // The binding's update of a remote worker (section 11.6, revision 1.4): announce
+            // again with what the host serves now (the `provide` step changed it), and answer
+            // with the `ProvideResult` of the announcement.
+            let outcome = reannounce(shared);
+            shared.reply(id, outcome, "provide");
+        }
+        "put_artifact" => {
+            // A put of a leased invocation, named by its lease ID: the lease step
+            // `artifact_put` (section 11.6, revision 1.4).
+            let outcome = put_artifact(shared, &params);
+            shared.reply(id, outcome, "put_artifact");
+        }
         "subscribe" => subscribe(shared, id, &params),
         "unsubscribe" => {
             let sub = text_of(&params["sub"]);
@@ -1102,7 +1110,7 @@ fn rewrite_start(shared: &Shared, mut body: Value) -> Value {
             && controller
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| shared.controllers.iter().any(|served| served == name));
+                .is_some_and(|name| shared.host.serves("controllers", name));
         if served {
             controller.insert("kind".into(), json!("worker"));
             controller.insert("worker".into(), json!(worker));
@@ -1118,51 +1126,113 @@ fn rewrite_start(shared: &Shared, mut body: Value) -> Value {
 }
 
 /// `hello` of the pipe host: the announcement of the remote worker; the answer is
-/// `HostHelloResult`, as on a pipe. The host's policies are served too, with the worker
-/// capability `policies` (section 11.6, revision 1.4): see [`announce`].
+/// `HostHelloResult`, as on a pipe. See [`announce`].
 fn announce_from_hello(shared: &Arc<Shared>, params: &Value) -> Result<Value, CallError> {
-    let Some(worker) = shared.worker.clone() else {
+    if shared.worker.is_none() {
         return Err(CallError::Protocol(json!({"code": "unsupported_op",
             "message": "there is no hello for hosts over HTTP (protocol section 11.1)", "data": {"op": "hello"}})));
-    };
-    let mut provides = params["provides"].as_object().cloned().unwrap_or_default();
-    let policies = provides.remove("policies");
-    let serving = !provides.is_empty() || policies.is_some();
-    // The worker capability `durable_leases` (section 11.6, revision 1.4): this worker keeps a
-    // lease's work through a restart of the runtime, renewing it and sending its steps again.
-    let mut capabilities = params["capabilities"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    capabilities.push(json!("durable_leases"));
-    if policies.is_some() {
-        capabilities.push(json!("policies"));
     }
-    let announcement = json!({
-        "protocol": params["protocol"],
-        "worker": params["host"],
-        "capabilities": capabilities,
-        "provides": provides,
-    });
-    *lock(&shared.announcement) = Some(announcement);
-    *lock(&shared.policies) = policies;
-    let answer = announce(shared)?;
-    if serving && !shared.leasing.swap(true, Ordering::SeqCst) {
-        for _ in 0..8 {
-            let shared = shared.clone();
-            let worker = worker.clone();
-            std::thread::spawn(move || lease_loop(&shared, &worker));
-        }
-    }
+    *lock(&shared.hello) = Some(params.clone());
+    let (answer, _) = announce(shared)?;
+    start_leasing(shared);
     Ok(answer)
 }
 
-/// Announce the remote worker. With policies to serve, twice (section 11.6, revision 1.4): first
-/// without `provides.policies`, and once the response lists the worker capability `policies`,
-/// again with them. The answer is the last response.
-fn announce(shared: &Shared) -> Result<Value, CallError> {
+/// Once the remote worker serves something, lease its requests (eight long polls at a time).
+fn start_leasing(shared: &Arc<Shared>) {
+    let Some(worker) = shared.worker.clone() else {
+        return;
+    };
+    if shared.host.announced_provides().is_empty() || shared.leasing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    for _ in 0..8 {
+        let shared = shared.clone();
+        let worker = worker.clone();
+        std::thread::spawn(move || lease_loop(&shared, &worker));
+    }
+}
+
+/// A `provide` of the pipe host: announce again; the answer is the `ProvideResult` of what the
+/// worker now announces (all six kinds, each sorted).
+fn reannounce(shared: &Arc<Shared>) -> Result<Value, CallError> {
+    if shared.worker.is_none() || lock(&shared.hello).is_none() {
+        return Err(CallError::Broken(
+            "provide before the host's remote worker announced itself".into(),
+        ));
+    }
+    let (_, provides) = announce(shared)?;
+    start_leasing(shared);
+    let mut result = Map::new();
+    for kind in KINDS {
+        let mut names: Vec<String> = provides
+            .get(kind)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        result.insert(kind.into(), json!(names));
+    }
+    Ok(json!({"provides": result}))
+}
+
+/// Announce the remote worker with what the host serves now (section 11.6). It offers the
+/// pipe host's capabilities and the worker capability `durable_leases` (revision 1.4: it keeps
+/// a lease's work through a restart of the runtime), `artifacts` when a tool it serves has
+/// `puts`, `policies` when it serves policies and `provide` when it serves what only `provide`
+/// carries (controller `capabilities`, model `features`, context builders, observers). With
+/// `policies` or `provide`, it announces twice: first without those members, and once the
+/// response lists the worker capabilities, again with everything. The answer is the last
+/// response, with the `provides` of the last announcement.
+fn announce(shared: &Shared) -> Result<(Value, Map<String, Value>), CallError> {
     let worker = shared.worker.clone().unwrap_or_default();
-    let announcement = lock(&shared.announcement).clone().unwrap_or(json!({}));
+    let hello = lock(&shared.hello).clone().unwrap_or(json!({}));
+    let full = shared.host.announced_provides();
+    let mut first = full.clone();
+    let policies = first.remove("policies").is_some();
+    let mut provide = first.remove("context_builders").is_some();
+    provide |= first.remove("observers").is_some();
+    for (kind, member) in [("controllers", "capabilities"), ("models", "features")] {
+        for item in first
+            .get_mut(kind)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(item) = item.as_object_mut() {
+                provide |= item.remove(member).is_some();
+            }
+        }
+    }
+    let mut capabilities = hello["capabilities"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut offer = |name: &str| {
+        if !capabilities.iter().any(|offered| offered == name) {
+            capabilities.push(json!(name));
+        }
+    };
+    offer("durable_leases");
+    if policies {
+        offer("policies");
+    }
+    if provide {
+        offer("provide");
+    }
+    if shared.host.puts_artifacts() {
+        offer("artifacts");
+    }
+    let announcement = |provides: &Map<String, Value>| {
+        json!({
+            "protocol": hello["protocol"],
+            "worker": hello["host"],
+            "capabilities": capabilities,
+            "provides": provides,
+        })
+    };
     let target = format!("/v1/workers/{}/hello", segment(&worker));
     let post = |announcement: &Value| {
         shared
@@ -1176,21 +1246,41 @@ fn announce(shared: &Shared) -> Result<Value, CallError> {
             .0
             .ok_or_else(|| CallError::Broken("announce: HTTP 204".into()))
     };
-    let answer = post(&announcement)?;
-    let Some(policies) = lock(&shared.policies).clone() else {
-        return Ok(answer);
-    };
-    let negotiated = answer["capabilities"]
-        .as_array()
-        .is_some_and(|names| names.iter().any(|name| name == "policies"));
-    if !negotiated {
-        return Err(CallError::Broken(
-            "the runtime did not list the worker capability policies; the host's policies cannot be served over HTTP".into(),
-        ));
+    let answer = post(&announcement(&first))?;
+    if !policies && !provide {
+        return Ok((answer, first));
     }
-    let mut full = announcement;
-    full["provides"]["policies"] = policies;
-    post(&full)
+    for (needed, name) in [(policies, "policies"), (provide, "provide")] {
+        let listed = answer["capabilities"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|listed| listed == name));
+        if needed && !listed {
+            return Err(CallError::Broken(format!(
+                "the runtime did not list the worker capability {name}; what needs it cannot be served over HTTP"
+            )));
+        }
+    }
+    Ok((post(&announcement(&full))?, full))
+}
+
+/// The lease step `artifact_put` for the leased invocation that the pipe host's `put_artifact`
+/// names (its lease ID); the answer is the `ArtifactRef`.
+fn put_artifact(shared: &Shared, params: &Value) -> Result<Value, CallError> {
+    let worker = shared.worker.clone().unwrap_or_default();
+    let lease = text_of(&params["invoke"]);
+    let mut body = params.clone();
+    if let Some(body) = body.as_object_mut() {
+        body.remove("invoke");
+    }
+    let target = format!(
+        "/v1/workers/{}/leases/{}/artifacts",
+        segment(&worker),
+        segment(&lease)
+    );
+    shared
+        .call(&shared.sockets, "POST", target, Some(&body), 0)?
+        .0
+        .ok_or_else(|| CallError::Broken("artifact_put: HTTP 204".into()))
 }
 
 /// Lease the requests addressed to the remote worker, one long poll at a time, until the bridge

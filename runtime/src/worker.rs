@@ -52,9 +52,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use reins_protocol::adapter::{WorkerHelloRequest, WorkerHelloResult, WorkerProvides};
+use reins_protocol::adapter::{
+    PutArtifactParams, WorkerArtifactParams, WorkerHelloRequest, WorkerHelloResult, WorkerProvides,
+};
 use reins_protocol::capability::{Capability, CapabilitySet, WorkerCapability};
-use reins_protocol::codec::{self, Disposition, LineBuffer, MessageClass, Receiver};
+use reins_protocol::codec::{self, Disposition, Frame, LineBuffer, MessageClass, Receiver};
 use reins_protocol::common::{IsolationLevel, PeerInfo, ProtocolRange};
 use reins_protocol::config::{EnvValue, Worker};
 use reins_protocol::envelope::ErrorReply;
@@ -69,7 +71,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 
 use crate::log::Log;
-use crate::peer::{payload, Outbox, Outcome, Peer};
+use crate::peer::{payload, put_artifact, read_artifact, Outbox, Outcome, Peer};
 use crate::remote::{Channel, Request, Resend};
 use crate::settings::WorkerSettings;
 
@@ -101,13 +103,12 @@ pub(crate) fn runtime_info() -> PeerInfo {
 }
 
 /// What the engine implements, which the runtime offers in every `hello`: every capability of
-/// version 1, `children` included (revision 1.4) unless `children.enabled` is false.
+/// version 1, `children` and `run_info` included (revision 1.4), `children` unless
+/// `children.enabled` is false.
 pub(crate) fn supported(children: bool) -> CapabilitySet {
     CapabilitySet::all()
         .iter()
         .filter(|capability| children || *capability != Capability::Children)
-        // `run_info` (revision 1.4) is offered once the engine sends it (phase 4, 4B and 4C).
-        .filter(|capability| *capability != Capability::RunInfo)
         .collect()
 }
 
@@ -369,15 +370,33 @@ fn is_executable(path: &Path) -> bool {
 pub(crate) struct Served {
     /// The negotiated capability set of the connection.
     pub capabilities: CapabilitySet,
+    /// The protocol capabilities the runtime listed in its `hello` request: what a
+    /// controller's declared capabilities are intersected with (section 3.2).
+    pub offered: CapabilitySet,
     /// Whether it may serve policies: the worker capability `policies` was negotiated in its
     /// `hello`, or its configuration entry (`handshake: false`) lists `provides.policies`
     /// (revision 1.4).
     pub policies: bool,
-    /// What it provides.
+    /// What it provides. The members that need the worker capability `provide` (controller
+    /// `capabilities`, model `features`, `context_builders` and `observers`) only when its
+    /// `hello` negotiated `provide`; never for a worker without a handshake (section 3.4).
     pub provides: WorkerProvides,
 }
 
 impl Served {
+    /// The capability set that governs the runs of its controller `name`: the controller's own
+    /// when it declared one (section 3.2, revision 1.4), otherwise the connection's.
+    pub(crate) fn controller_set(&self, name: &str) -> CapabilitySet {
+        let declared = self
+            .provides
+            .controllers
+            .iter()
+            .flatten()
+            .find(|item| item.name.as_str() == name)
+            .and_then(|item| item.capabilities.as_deref());
+        CapabilitySet::for_controller(self.capabilities, declared, &self.offered.to_names())
+    }
+
     /// Whether it serves the policy `name`.
     pub(crate) fn serves_policy(&self, name: &str) -> bool {
         self.policies
@@ -580,7 +599,18 @@ async fn log_stderr(mut stderr: ChildStderr, label: String, log: Log) {
 }
 
 /// Kill what is left of the worker's process group (Unix), then the worker itself.
+///
+/// First every descendant of the process the runtime started (the launcher, when there is
+/// one): a process the worker started in a session of its own (`setsid`) left the group, and
+/// once its parent ended it was reparented to the launcher, a child subreaper, so it is still a
+/// descendant while the launcher runs. The group kill ends the launcher too, after which such a
+/// process would be out of reach. `end_descendants` reads `/proc` and sleeps between its passes,
+/// so it runs off the async threads (Linux; elsewhere it does nothing).
 async fn kill_worker(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        let _ =
+            tokio::task::spawn_blocking(move || reins_tools::launch::end_descendants(pid)).await;
+    }
     kill_group(child.id());
     let _ = child.kill().await;
 }
@@ -664,17 +694,8 @@ async fn supervise(
                 Ok(None) => {}
                 Ok(Some(frame)) => match frame.class() {
                     MessageClass::Reply | MessageClass::StreamItem => peer.deliver(frame),
-                    // Revision 1.4: the requests `artifact` and `put_artifact` need the worker
-                    // capability `artifacts`, which this runtime does not offer yet (section 2.2).
-                    MessageClass::Request => {
-                        if let Some(id) = frame.id() {
-                            let what = format!("the request `{}`", frame.op().unwrap_or_default());
-                            outbox.message(&ErrorReply::new(
-                                id.clone(),
-                                ErrorObject::unsupported_capability("artifacts", &what),
-                            ));
-                        }
-                    }
+                    // Revision 1.4: `artifact` and `put_artifact` (section 7.10).
+                    MessageClass::Request => artifact_request(&peer, &outbox, frame),
                     MessageClass::Notification => {}
                 },
                 Err(rejection) => match rejection.disposition {
@@ -730,6 +751,66 @@ async fn supervise(
             kill_worker(&mut child).await;
         }
     }
+}
+
+/// Answer the worker's request `artifact` or `put_artifact` (section 7.10, revision 1.4). The
+/// handle of the call it names is looked up before the next line is read, so a request the
+/// worker sends before the reply to that call always finds it; the store work runs in a task of
+/// its own and its reply is written when it is done.
+fn artifact_request(peer: &Arc<Peer>, outbox: &Outbox, frame: Frame) {
+    let Some(id) = frame.id().cloned() else {
+        return;
+    };
+    let op = frame.op().unwrap_or_default().to_owned();
+    let what = format!("the request `{op}`");
+    let fail = |error: ErrorObject| {
+        outbox.message(&ErrorReply::new(id.clone(), error));
+    };
+    let definition = if op == "artifact" {
+        Definition::WORKER_ARTIFACT_REQUEST
+    } else {
+        Definition::WORKER_PUT_ARTIFACT_REQUEST
+    };
+    // Without the capability the request is refused before its params are looked at.
+    if !peer.artifacts_allowed() {
+        return fail(ErrorObject::unsupported_capability("artifacts", &what));
+    }
+    if let Err(rejection) = frame.validate(definition) {
+        fail(rejection.error);
+        return;
+    }
+    let params = frame.into_message()["params"].take();
+    let work = if op == "artifact" {
+        let params: WorkerArtifactParams = match serde_json::from_value(params) {
+            Ok(params) => params,
+            Err(error) => return fail(ErrorObject::invalid_message(error.to_string(), None)),
+        };
+        let handle = match peer.artifact_handle(&params.invoke, &what) {
+            Ok(handle) => handle,
+            Err(error) => return fail(error),
+        };
+        tokio::spawn(async move { read_artifact(&handle, &params).await })
+    } else {
+        let params: PutArtifactParams = match serde_json::from_value(params) {
+            Ok(params) => params,
+            Err(error) => return fail(ErrorObject::invalid_message(error.to_string(), None)),
+        };
+        let handle = match peer.artifact_handle(&params.invoke, &what) {
+            Ok(handle) => handle,
+            Err(error) => return fail(error),
+        };
+        tokio::spawn(async move { put_artifact(&handle, &params.invoke, &params.artifact()).await })
+    };
+    let outbox = outbox.clone();
+    tokio::spawn(async move {
+        let answer = work
+            .await
+            .unwrap_or_else(|error| Err(ErrorObject::new(ErrorCode::Internal, error.to_string())));
+        match answer {
+            Ok(result) => outbox.message(&serde_json::json!({"v": 1, "id": id, "result": result})),
+            Err(error) => outbox.message(&ErrorReply::new(id, error)),
+        }
+    });
 }
 
 /// Wait until the worker has exited, without reaping it (Unix), so that its process group can
@@ -858,11 +939,18 @@ impl WorkerHandle {
                 (connection, again, wants)
             }
         } else {
-            let provides = launch.provides.clone().unwrap_or_default();
+            // Without a handshake nothing is negotiated: the members that need `provide` are
+            // ignored (section 3.4, revision 1.4).
+            let provides = launch
+                .provides
+                .clone()
+                .unwrap_or_default()
+                .without_provide();
             let sandboxed = can_sandbox && declares_sandbox(&provides);
             let connection = Connection::start(&launch, sandboxed, log)?;
             let served = Served {
                 capabilities: CapabilitySet::base(),
+                offered: supported(children),
                 // The host capability `worker_policies` governs this entry (crate::ops).
                 policies: provides.policies.is_some(),
                 provides,
@@ -1016,6 +1104,8 @@ async fn hello(
     // The worker capabilities the runtime supports come after the protocol ones.
     let mut names = offered.to_names();
     names.push(WorkerCapability::Policies.name());
+    names.push(WorkerCapability::Provide.name());
+    names.push(WorkerCapability::Artifacts.name());
     let request = WorkerHelloRequest::new(
         "hello".parse().expect("a valid identifier"),
         ProtocolRange::SUPPORTED,
@@ -1023,7 +1113,10 @@ async fn hello(
         names.clone(),
     );
     let message = serde_json::to_value(&request).map_err(|error| error.to_string())?;
-    let call = match connection.peer.request("hello", false, &message, None) {
+    let call = match connection
+        .peer
+        .request("hello", false, &message, None, None)
+    {
         Ok(call) => call,
         Err(Outcome::Failed(error) | Outcome::Gone(error)) => return Err(error.message),
         Err(Outcome::Reply(_)) => unreachable!("a request that was not sent has no reply"),
@@ -1057,11 +1150,22 @@ async fn hello(
         ));
     }
     let capabilities = CapabilitySet::negotiate(&offered.to_names(), &result.capabilities);
+    // The schema refuses the members `provide` permits in a result that does not list it; a
+    // worker that lists it gets them (sections 3.2 and 7.2, revision 1.4).
+    if WorkerCapability::Artifacts.negotiated(&result.capabilities, &names) {
+        connection.peer.allow_artifacts();
+    }
+    let provides = if WorkerCapability::Provide.negotiated(&result.capabilities, &names) {
+        result.provides
+    } else {
+        result.provides.without_provide()
+    };
     Ok((
         Served {
             capabilities,
+            offered,
             policies: WorkerCapability::Policies.negotiated(&result.capabilities, &names),
-            provides: result.provides,
+            provides,
         },
         answer,
     ))
@@ -1125,6 +1229,7 @@ impl Channel for WorkerHandle {
                 request.decide,
                 &request.message,
                 request.deltas.clone(),
+                request.artifacts.clone(),
             ) {
                 Ok(call) => call,
                 // It exited a moment ago: the next round restarts it.

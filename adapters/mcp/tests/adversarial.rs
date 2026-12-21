@@ -302,6 +302,7 @@ fn size(value: &Value) -> usize {
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[allow(deprecated)] // the store fallback of `McpOptions::artifacts`
 async fn the_inline_value_stays_bounded_whatever_the_server_returns() {
     if !python() {
         return;
@@ -363,6 +364,7 @@ async fn the_inline_value_stays_bounded_whatever_the_server_returns() {
 
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[allow(deprecated)] // the store fallback of `McpOptions::artifacts`
 async fn huge_errors_and_progress_are_cut() {
     if !python() {
         return;

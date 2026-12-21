@@ -37,7 +37,11 @@ type HTTPOptions struct {
 	Host PeerInfo
 	// Capabilities are announced for the remote worker that serves Controllers. Nil means
 	// AllCapabilities narrowed to what every served controller that declares its capabilities
-	// handles, as for Connect.
+	// handles, as for Connect, and the worker capabilities provide and artifacts (revision
+	// 1.4): artifacts lets the served handlers create and read artifacts with the lease steps
+	// (ArtifactsFrom). A list given here is announced as it is, with those two only when it
+	// names them; the announcement adds durable_leases, policies when it serves policies, and
+	// provide when it serves what only provide permits.
 	Capabilities []string
 
 	// Controllers, Tools, Models and Policies are served over the remote-worker lease protocol
@@ -52,6 +56,14 @@ type HTTPOptions struct {
 	Tools       []Tool
 	Models      map[string]Model
 	Policies    map[string]Policy
+	// ContextBuilders and Observers are served as the remote worker too (section 7.9, revision
+	// 1.4), when the runtime lists the worker capability provide: the first announcement lists
+	// the capability without them, and a second one lists them, with the capabilities of the
+	// controllers that declare theirs (CapabilityDeclarer) and the chat features of the models
+	// that declare theirs (FeatureDeclarer), once the response lists it. Client.Update changes
+	// what the remote worker serves and announces again.
+	ContextBuilders map[string]ContextBuilder
+	Observers       map[string]Observer
 	// Worker is the remote worker name the served handlers are announced as. It is required
 	// when anything is served, and the token's principal must be allowed to serve it (the
 	// runtime's http.principals.<p>.workers). With a Worker, ConnectHTTP announces it even when
@@ -107,7 +119,8 @@ func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) 
 	if len(token) < 32 || len(token) > 1024 || !tokenPattern.MatchString(token) {
 		return nil, errors.New("reins: the token must be 32 to 1024 characters of RFC 6750 b64token (A-Z a-z 0-9 - . _ ~ + / and trailing =)")
 	}
-	serving := len(opts.Controllers) > 0 || len(opts.Tools) > 0 || len(opts.Models) > 0 || len(opts.Policies) > 0
+	serving := len(opts.Controllers) > 0 || len(opts.Tools) > 0 || len(opts.Models) > 0 || len(opts.Policies) > 0 ||
+		len(opts.ContextBuilders) > 0 || len(opts.Observers) > 0
 	if (serving || opts.Worker != "") && !namePattern.MatchString(opts.Worker) {
 		return nil, fmt.Errorf("reins: serving controllers, tools, models or policies over HTTP needs HTTPOptions.Worker, a remote worker name the token's principal may serve; %q is not a name", opts.Worker)
 	}

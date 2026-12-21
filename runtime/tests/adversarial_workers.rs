@@ -297,3 +297,53 @@ async fn a_stopped_or_crashed_worker_leaves_no_process_of_its_own_behind() {
     host.close().await;
     host.assert_clean();
 }
+
+/// Wait for `pid` to end; if it does not, kill it (so that a failing test leaves nothing
+/// running) and fail.
+#[cfg(target_os = "linux")]
+async fn ends_or_is_killed(pid: u64, what: &str) {
+    for _ in 0..200 {
+        if gone(pid) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status();
+    panic!("{what} ({pid}) was still running");
+}
+
+/// A worker started through the resident launcher, which ignores the end of its input and is
+/// killed after `workers.stop_ms`, takes along a process it started in a session of its own:
+/// that process left the worker's process group, so the group kill alone misses it, and once
+/// the launcher is killed it is out of reach. The runtime ends the launcher's descendants first
+/// (`reins_tools::launch::end_descendants`).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own() {
+    let (_dir, log) = scratch();
+    let mut settings = Settings::default();
+    settings.workers.stop_ms = 300;
+    let host = Host::with(
+        RuntimeOptions::new(settings).with_worker_launcher(env!("CARGO_BIN_EXE_reins-runtime")),
+    );
+    hello_as_driver(&host).await;
+    host.ok(
+        "start",
+        driven("r1", worker(&log, true), &["spawn", "pid"], json!({})),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let decide = step(&host, &decide, call("pid", json!({}))).await;
+    let worker_pid = decide["event"]["value"]["pid"].as_u64().unwrap();
+    let decide = step(&host, &decide, call("spawn", json!({"setsid": true}))).await;
+    let detached = decide["event"]["value"]["pid"].as_u64().unwrap();
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    ends_or_is_killed(worker_pid, "the worker that ignores the end of its input").await;
+    ends_or_is_killed(detached, "a process the worker started with setsid").await;
+    host.close().await;
+    host.assert_clean();
+}

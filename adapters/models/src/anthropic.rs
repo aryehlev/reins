@@ -29,15 +29,19 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
 use reins_core::time::{Clock, SystemClock};
-use reins_protocol::common::ModelUsage;
+use reins_protocol::common::{ChatFeature, ChatFeatureSet, ModelUsage};
 use reins_protocol::model::{
-    ChatOutput, ChatRequest, ContentBlock, Message, StopReason, TextOr, ToolCall,
+    ChatOutput, ChatRequest, ContentBlock, Message, Role, StopReason, TextOr, ToolCall,
+    ToolResultPart,
 };
 use reins_protocol::ErrorObject;
 use reqwest::header::{HeaderMap, HeaderName};
 use serde_json::{json, Map, Value};
 
-use crate::chat::{parse_request, provider_input_schema, ToolNames};
+use crate::chat::{
+    self, media, parse_request, provider_input_schema, structured_schema, unwrap_structured, Media,
+    ToolNames,
+};
 use crate::env::{Env, Secret};
 use crate::options::{self, Layer, Resolved, Rules};
 use crate::price::{self, Price, Tokens, ANTHROPIC_CACHE};
@@ -152,6 +156,9 @@ pub struct Prepared {
     pub prices: BTreeMap<String, Price>,
     /// The tool names of the request and the names sent for them.
     pub tool_names: ToolNames,
+    /// `Some` when the request has `structured`: whether its schema was wrapped
+    /// ([`chat::structured_schema`]), so that the answer is taken out of the wrapper.
+    pub structured: Option<bool>,
 }
 
 impl AnthropicProvider {
@@ -369,6 +376,30 @@ impl AnthropicProvider {
         if let Some(stop) = request.stop.as_ref().filter(|stop| !stop.is_empty()) {
             body.insert("stop_sequences".into(), json!(stop));
         }
+        let structured = request.structured.as_ref().map(|structured| {
+            let (mut schema, wrapped) = structured_schema(&structured.schema);
+            if let (Some(description), Value::Object(root)) = (&structured.description, &mut schema)
+            {
+                root.entry("description")
+                    .or_insert_with(|| Value::from(description.clone()));
+            }
+            adapt_schema(&mut schema);
+            let format = json!({"type": "json_schema", "schema": schema});
+            match body.get_mut("output_config") {
+                Some(Value::Object(config)) => {
+                    if config.insert("format".into(), format).is_some() {
+                        omitted.push("output_config.format".to_owned());
+                    }
+                }
+                other => {
+                    if other.is_some() {
+                        omitted.push("output_config".to_owned());
+                    }
+                    body.insert("output_config".into(), json!({ "format": format }));
+                }
+            }
+            wrapped
+        });
 
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
@@ -388,6 +419,7 @@ impl AnthropicProvider {
             max_retries: resolved.max_retries,
             prices: resolved.prices,
             tool_names: names,
+            structured,
         })
     }
 
@@ -462,6 +494,7 @@ impl ModelProvider for AnthropicProvider {
                 prices: prepared.prices.clone(),
                 omitted: prepared.omitted.clone(),
                 names: prepared.tool_names.clone(),
+                structured: prepared.structured,
             }),
         };
         let retry = RetryPolicy {
@@ -489,6 +522,11 @@ impl ModelProvider for AnthropicProvider {
             },
         )
         .await
+    }
+
+    /// `structured`, `image` and `document` ([`chat::FEATURES`]).
+    fn chat_features(&self) -> ChatFeatureSet {
+        chat::FEATURES
     }
 }
 
@@ -554,24 +592,33 @@ fn translate(
         TextOr::Text(text) if blank(text) => return Ok(None),
         TextOr::Text(text) => Value::from(text.clone()),
         TextOr::Blocks(blocks) => {
-            let blocks: Vec<Value> = blocks
-                .iter()
-                .filter_map(|item| block(item, names))
-                .collect();
-            if blocks.is_empty() {
+            let mut out = Vec::with_capacity(blocks.len());
+            for (position, item) in blocks.iter().enumerate() {
+                let path = format!("/messages/{index}/content/{position}");
+                if let Some(item) = block(item, message.role, &path, names)? {
+                    out.push(item);
+                }
+            }
+            if out.is_empty() {
                 return Ok(None);
             }
-            Value::Array(blocks)
+            Value::Array(out)
         }
     };
     Ok(Some(json!({"role": role, "content": content})))
 }
 
 /// One content block in the API's shape; `None` for a text block that is empty or white space
-/// only. A tool result keeps only its text parts that are not, and is sent without `content`
-/// (which the API makes optional) when none is left.
-fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
-    match block {
+/// only. A tool result keeps only its text parts that are not, and its image parts, and is sent
+/// without `content` (which the API makes optional) when none is left. `path` is the block's
+/// JSON Pointer in the request, for errors.
+fn block(
+    block: &ContentBlock,
+    role: Role,
+    path: &str,
+    names: &ToolNames,
+) -> Result<Option<Value>, ErrorObject> {
+    Ok(match block {
         ContentBlock::Text { text } if blank(text) => None,
         ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
         ContentBlock::ToolUse { id, name, input } => Some(
@@ -587,15 +634,21 @@ fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
                 TextOr::Text(text) if blank(text) => None,
                 TextOr::Text(text) => Some(Value::from(text.clone())),
                 TextOr::Blocks(parts) => {
-                    // Image parts (revision 1.4) are left out until this adapter declares the
-                    // chat feature `image`; the runtime sends them only to a model that does.
-                    let parts: Vec<Value> = parts
-                        .iter()
-                        .filter_map(|part| part.as_text())
-                        .filter(|text| !blank(text))
-                        .map(|text| json!({"type": "text", "text": text}))
-                        .collect();
-                    (!parts.is_empty()).then_some(Value::Array(parts))
+                    let mut out = Vec::with_capacity(parts.len());
+                    for (position, part) in parts.iter().enumerate() {
+                        match part {
+                            ToolResultPart::Text { text } if blank(text) => {}
+                            ToolResultPart::Text { text } => {
+                                out.push(json!({"type": "text", "text": text}));
+                            }
+                            ToolResultPart::Image { source } => {
+                                let path = format!("{path}/content/{position}");
+                                let source = media(role, ChatFeature::Image, source, &path)?;
+                                out.push(json!({"type": "image", "source": api_source(source)}));
+                            }
+                        }
+                    }
+                    (!out.is_empty()).then_some(Value::Array(out))
                 }
             };
             if let Some(content) = content {
@@ -606,10 +659,107 @@ fn block(block: &ContentBlock, names: &ToolNames) -> Option<Value> {
             }
             Some(result)
         }
-        // Image and document blocks (revision 1.4) are left out until this adapter declares
-        // the chat features `image` and `document`; the runtime sends them only to a model that
-        // declares the feature (section 7.7).
-        ContentBlock::Image { .. } | ContentBlock::Document { .. } => None,
+        ContentBlock::Image { source } => {
+            let source = media(role, ChatFeature::Image, source, path)?;
+            Some(json!({"type": "image", "source": api_source(source)}))
+        }
+        ContentBlock::Document { source, title } => {
+            let source = media(role, ChatFeature::Document, source, path)?;
+            let mut document = json!({"type": "document", "source": api_source(source)});
+            if let Some(title) = title {
+                document["title"] = Value::from(title.clone());
+            }
+            Some(document)
+        }
+    })
+}
+
+/// The API's `source` of an image or a document: `base64` (images and PDFs) or `text` (plain-text
+/// documents, also those the request gives as base64).
+fn api_source(media: Media<'_>) -> Value {
+    match media {
+        Media::Base64 { media_type, data } => {
+            json!({"type": "base64", "media_type": media_type, "data": data})
+        }
+        Media::Text(text) => json!({"type": "text", "media_type": "text/plain", "data": text}),
+    }
+}
+
+/// Keywords the API's structured outputs do not support. They are taken out of the schema sent
+/// and written into its `description`, so the model still reads them; the runtime checks the
+/// answer against the whole canonical schema.
+const UNSUPPORTED_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "maxItems",
+    "uniqueItems",
+    "contains",
+    "minContains",
+    "maxContains",
+    "minProperties",
+    "maxProperties",
+];
+
+/// Adapt a structured schema to what the API's structured outputs accept: every object schema
+/// gets `additionalProperties: false` (the API requires it), and the keywords in
+/// [`UNSUPPORTED_KEYWORDS`] (and `minItems` above 1) move into the schema's `description`.
+/// Subschemas under `properties`, `items`, `prefixItems`, `anyOf`, `allOf`, `oneOf`, `$defs` and
+/// `definitions` are adapted too. The answer then satisfies a narrower schema; the runtime checks
+/// it against the canonical one. Recursive schemas, which the API refuses, are sent as they are.
+pub fn adapt_schema(schema: &mut Value) {
+    let Value::Object(members) = schema else {
+        return;
+    };
+    let mut moved = Map::new();
+    for keyword in UNSUPPORTED_KEYWORDS {
+        if let Some(value) = members.remove(*keyword) {
+            moved.insert((*keyword).to_owned(), value);
+        }
+    }
+    if members
+        .get("minItems")
+        .and_then(Value::as_u64)
+        .is_some_and(|minimum| minimum > 1)
+    {
+        if let Some(value) = members.remove("minItems") {
+            moved.insert("minItems".to_owned(), value);
+        }
+    }
+    let is_object = match members.get("type") {
+        Some(Value::String(kind)) => kind == "object",
+        Some(_) => false,
+        None => members.contains_key("properties"),
+    };
+    if is_object && members.get("additionalProperties") != Some(&Value::Bool(false)) {
+        if let Some(value) = members.insert("additionalProperties".into(), Value::Bool(false)) {
+            moved.insert("additionalProperties".to_owned(), value);
+        }
+    }
+    if !moved.is_empty() {
+        let note = Value::Object(moved).to_string();
+        let description = match members.get("description").and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => format!("{text}\n\n{note}"),
+            _ => note,
+        };
+        members.insert("description".into(), Value::from(description));
+    }
+    for keyword in ["properties", "$defs", "definitions"] {
+        if let Some(Value::Object(children)) = members.get_mut(keyword) {
+            children.values_mut().for_each(adapt_schema);
+        }
+    }
+    for keyword in ["prefixItems", "anyOf", "allOf", "oneOf"] {
+        if let Some(Value::Array(children)) = members.get_mut(keyword) {
+            children.iter_mut().for_each(adapt_schema);
+        }
+    }
+    if let Some(items) = members.get_mut("items") {
+        adapt_schema(items);
     }
 }
 
@@ -697,6 +847,8 @@ struct DecodeContext {
     prices: BTreeMap<String, Price>,
     omitted: Vec<String>,
     names: ToolNames,
+    /// `Some(wrapped)` when the request has `structured`.
+    structured: Option<bool>,
 }
 
 struct AnthropicDialect {
@@ -854,7 +1006,8 @@ impl Decoder for AnthropicDecoder {
                         }
                         emit.send(json!({"tool_call": call}));
                     }
-                    Some("text") => {
+                    // The text of a structured answer is its JSON, which only the output carries.
+                    Some("text") if self.context.structured.is_none() => {
                         if let Some(text) = block.value.get("text").and_then(Value::as_str) {
                             if !text.is_empty() {
                                 emit.send(json!({"text": text}));
@@ -968,7 +1121,7 @@ impl Decoder for AnthropicDecoder {
         let boundary = content
             .iter()
             .rposition(|block| kind(block) == Some("fallback"));
-        let text: String = content
+        let mut text: String = content
             .iter()
             .filter(|block| kind(block) == Some("text"))
             .filter_map(|block| block.get("text").and_then(Value::as_str))
@@ -1009,6 +1162,40 @@ impl Decoder for AnthropicDecoder {
             .clone()
             .unwrap_or_else(|| self.context.requested_model.clone());
         let usage = usage(&self.usage, &response_model, &self.context.prices);
+        let mut stop = stop_reason(self.stop_reason.as_deref());
+        let structured = match self.context.structured {
+            None => None,
+            Some(wrapped) => {
+                // The answer is the JSON text after the last fallback boundary (the text before
+                // it belongs to the superseded attempt).
+                let answer: String = content
+                    .iter()
+                    .enumerate()
+                    .filter(|(position, block)| {
+                        kind(block) == Some("text")
+                            && boundary.is_none_or(|boundary| *position > boundary)
+                    })
+                    .filter_map(|(_, block)| block.get("text").and_then(Value::as_str))
+                    .collect();
+                let value = serde_json::from_str::<Value>(answer.trim())
+                    .ok()
+                    .and_then(|value| unwrap_structured(value, wrapped));
+                match value {
+                    Some(value) => {
+                        text.clear();
+                        stop = StopReason::End;
+                        Some(value)
+                    }
+                    None => {
+                        return Err(chat::no_structured_output(
+                            stop,
+                            self.stop_reason.as_deref(),
+                            &usage,
+                        ))
+                    }
+                }
+            }
+        };
 
         let mut raw = Map::new();
         raw.insert("content".into(), Value::Array(content));
@@ -1048,12 +1235,10 @@ impl Decoder for AnthropicDecoder {
         let output = ChatOutput {
             text,
             tool_calls,
-            stop: stop_reason(self.stop_reason.as_deref()),
+            stop,
             usage,
             raw: Some(raws),
-            // Structured output (revision 1.4) is not requested until this adapter declares
-            // the chat feature `structured`.
-            structured: None,
+            structured,
         };
         let value = serde_json::to_value(&output).map_err(|error| {
             Failure::new(
@@ -1082,6 +1267,7 @@ impl AnthropicDecoder {
                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
                     append(&mut block.value, "text", text);
                     if !text.is_empty()
+                        && self.context.structured.is_none()
                         && block.value.get("type").and_then(Value::as_str) == Some("text")
                     {
                         emit.send(json!({"text": text}));

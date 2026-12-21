@@ -29,6 +29,12 @@
 // worker announces without them, then again with them once the runtime's answer lists it. Until
 // then a policy query is answered with unsupported_capability. A run names such a policy with
 // workerPolicy(worker, name) of "reins".
+//
+// Standard output is the protocol channel of a worker the runtime starts: a child process that
+// inherits it writes into the protocol. Node cannot move the descriptor (it has no dup2 without a
+// native addon), so give spawned children stdio childStdio (["ignore", 2, 2]: their output goes to
+// standard error), or ["ignore", "pipe", "inherit"], never "inherit" for stdout. This holds on
+// every platform.
 
 import { readFileSync } from "node:fs";
 import type { Readable, Writable } from "node:stream";
@@ -295,6 +301,47 @@ function describe(message: TreeObject): string {
 
 /** The environment variable of serveHTTP's endpoint (url). */
 export const URL_ENV = "REINS_URL";
+
+/**
+ * The stdio of a child process a worker spawns (child_process.spawn's stdio option): no input,
+ * and its standard output and error both on the worker's standard error, so that nothing it writes
+ * reaches the protocol channel (standard output of a worker the runtime starts).
+ */
+export const childStdio = ["ignore", 2, 2] as const;
+
+/** What installStopHandlers listens on: the process, or a stand-in with its platform. */
+export interface StopTarget {
+  readonly platform: string;
+  once(event: string, listener: () => void): unknown;
+  off(event: string, listener: () => void): unknown;
+}
+
+/**
+ * The signals that stop serveHTTP on the platform: SIGTERM and SIGINT, and on Windows also
+ * SIGBREAK, the Ctrl-Break a supervisor sends to a console process group to stop it (Node raises
+ * SIGINT for Ctrl-C and SIGBREAK for Ctrl-Break there; SIGTERM is never raised on Windows).
+ */
+export function stopSignals(platform: string): string[] {
+  return platform === "win32" ? ["SIGTERM", "SIGINT", "SIGBREAK"] : ["SIGTERM", "SIGINT"];
+}
+
+/**
+ * Calls onStop once when the process (proc) receives a signal that stops serveHTTP (stopSignals
+ * of proc.platform); the returned function removes the listeners.
+ */
+export function installStopHandlers(onStop: () => void, proc: StopTarget = process): () => void {
+  const signals = stopSignals(proc.platform);
+  let stopped = false;
+  const listener = () => {
+    if (stopped) return;
+    stopped = true;
+    onStop();
+  };
+  for (const signal of signals) proc.once(signal, listener);
+  return () => {
+    for (const signal of signals) proc.off(signal, listener);
+  };
+}
 /** The environment variable that names the file of serveHTTP's token (tokenFile). */
 export const TOKEN_FILE_ENV = "REINS_TOKEN_FILE";
 /**
@@ -347,8 +394,8 @@ export interface ServeHTTPOptions {
   /** Called with the runtime's answer to the announcement, before anything is leased. */
   ready?: (hello: HelloResult) => void;
   /**
-   * Stops serving when it aborts. Without one, serveHTTP stops on SIGTERM or SIGINT, which it
-   * then handles.
+   * Stops serving when it aborts. Without one, serveHTTP stops on SIGTERM or SIGINT (and on
+   * Windows SIGBREAK, Ctrl-Break), which it then handles (stopSignals).
    */
   signal?: AbortSignal;
   /** How long the handlers have to return once serving stops. Default 5000 ms. */
@@ -385,7 +432,7 @@ function httpSettings(options: ServeHTTPOptions): { url: string; token: string; 
  * Serves controllers, tools, models and policies as a remote worker of the runtime's HTTP endpoint
  * (protocol section 11.6), with the same handlers as serve: it announces them (an announcement
  * that fails rejects), calls ready, then leases at most options.leases requests at a time until
- * options.signal aborts (without one, until SIGTERM or SIGINT). A failing endpoint is retried and
+ * options.signal aborts (without one, until SIGTERM, SIGINT or on Windows SIGBREAK). A failing endpoint is retried and
  * the announcement repeated when the runtime asks for it (after a restart). Each leased request's
  * handler gets an AbortSignal that the request's cancellation, its deadline or the stop aborts;
  * deltas and the reply go to its lease. Policies are announced in a second announcement once the
@@ -430,13 +477,7 @@ export async function serveHTTP(options: ServeHTTPOptions = {}): Promise<boolean
     stop = options.signal;
   } else {
     const controller = new AbortController();
-    const onSignal = () => controller.abort(new DOMException("the worker received a signal to stop", "AbortError"));
-    process.once("SIGTERM", onSignal);
-    process.once("SIGINT", onSignal);
-    removeHandlers = () => {
-      process.off("SIGTERM", onSignal);
-      process.off("SIGINT", onSignal);
-    };
+    removeHandlers = installStopHandlers(() => controller.abort(new DOMException("the worker received a signal to stop", "AbortError")));
     stop = controller.signal;
   }
 

@@ -1,8 +1,9 @@
 //! The host side of a connection (protocol section 8), written against `reins_protocol::codec`:
-//! host operations, subscriptions, and the controllers, tools, models and policies a scenario's
-//! `host` describes, served on the same connection (section 8.12).
+//! host operations, subscriptions, and the controllers, tools, models, policies, context
+//! builders and observers a scenario's `host` describes, served on the same connection
+//! (sections 8.12 and 8.15).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -35,7 +36,32 @@ pub const ALL_CAPABILITIES: [&str; 13] = [
     "deadline",
 ];
 
+/// The capabilities of revision 1.4 that a host offers only when the scenario lists them: the
+/// protocol capability `run_info` and the host capabilities `provide` and `artifacts`
+/// (protocol sections 3.3, 8.15 and 8.16). They are negotiated like the others.
+pub const LISTED_CAPABILITIES: [&str; 3] = ["run_info", "provide", "artifacts"];
+
 const BASE_CAPABILITIES: [&str; 4] = ["model", "tool", "finish", "fail"];
+
+/// The kinds a host provides, as `host` and `provide` name them (protocol section 8.15).
+pub const KINDS: [&str; 6] = [
+    "controllers",
+    "tools",
+    "models",
+    "policies",
+    "context_builders",
+    "observers",
+];
+
+/// The members of a tool's specification that `hello` and `provide` carry (protocol section 5.2).
+const TOOL_MEMBERS: [&str; 6] = [
+    "description",
+    "input_schema",
+    "output_schema",
+    "effects",
+    "idempotent",
+    "isolation",
+];
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -71,6 +97,8 @@ struct Record {
     invoked: u64,
     cancelled: u64,
     requests: Vec<Value>,
+    /// For an observer: the events of all its batches, in the order they arrived.
+    events: Vec<Value>,
 }
 
 impl Records {
@@ -79,9 +107,26 @@ impl Records {
         let mut calls = lock(&self.calls);
         let record = calls.entry((kind.into(), name.into())).or_default();
         record.invoked += 1;
+        if kind == "observer" {
+            record
+                .events
+                .extend(request["events"].as_array().cloned().unwrap_or_default());
+        }
         record.requests.push(request);
         self.changed.notify_all();
         record.invoked - 1
+    }
+
+    /// Replace the recorded view of invocation `index` (a tool's view gains its `puts`).
+    fn update(&self, kind: &str, name: &str, index: u64, request: Value) {
+        let mut calls = lock(&self.calls);
+        if let Some(slot) = calls
+            .get_mut(&(kind.to_owned(), name.to_owned()))
+            .and_then(|record| record.requests.get_mut(usize::try_from(index).ok()?))
+        {
+            *slot = request;
+        }
+        self.changed.notify_all();
     }
 
     fn cancelled(&self, kind: &str, name: &str) {
@@ -93,9 +138,13 @@ impl Records {
         self.changed.notify_all();
     }
 
-    fn view(record: Option<&Record>) -> Value {
+    fn view(kind: &str, record: Option<&Record>) -> Value {
         let record = record.cloned().unwrap_or_default();
-        json!({"invoked": record.invoked, "cancelled": record.cancelled, "requests": record.requests})
+        let mut view = json!({"invoked": record.invoked, "cancelled": record.cancelled, "requests": record.requests});
+        if kind == "observer" {
+            view["events"] = Value::Array(record.events);
+        }
+        view
     }
 
     /// Wait until the record of the handler matches `expect`; return the record.
@@ -109,7 +158,7 @@ impl Records {
         let deadline = Instant::now() + timeout;
         let mut calls = lock(&self.calls);
         loop {
-            let view = Self::view(calls.get(&(kind.to_owned(), name.to_owned())));
+            let view = Self::view(kind, calls.get(&(kind.to_owned(), name.to_owned())));
             let checked = pattern::check(expect, Some(&view), "");
             if checked.is_ok() {
                 return Ok(view);
@@ -139,6 +188,9 @@ const HOLD_LIMIT: Duration = Duration::from_secs(120);
 /// The scenario's host: what it serves, what its handlers saw, and the problems found.
 pub struct Host {
     spec: Value,
+    /// The names it serves now, per kind ([`KINDS`]): those of `spec` except what
+    /// `host.deferred` names, changed by `provide` steps.
+    served: Mutex<HashMap<&'static str, BTreeSet<String>>>,
     pub records: Records,
     problems: Mutex<Vec<String>>,
     /// The holds a `release` step named, kept across restarts.
@@ -148,8 +200,10 @@ pub struct Host {
 
 impl Host {
     pub fn new(spec: Value) -> Host {
+        let served = Mutex::new(Self::initial(&spec));
         Host {
             spec,
+            served,
             records: Records::default(),
             problems: Mutex::default(),
             released: Mutex::default(),
@@ -219,48 +273,192 @@ impl Host {
         }
     }
 
+    /// What the host serves when it connects: every item of `spec` except those `deferred`
+    /// names (conformance/README.md, "The host").
+    fn initial(spec: &Value) -> HashMap<&'static str, BTreeSet<String>> {
+        KINDS
+            .iter()
+            .map(|kind| {
+                let deferred: Vec<&str> = spec["deferred"][*kind]
+                    .as_array()
+                    .map(|names| names.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let names = spec
+                    .get(*kind)
+                    .and_then(Value::as_object)
+                    .map(|items| {
+                        items
+                            .keys()
+                            .filter(|name| !deferred.contains(&name.as_str()))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (*kind, names)
+            })
+            .collect()
+    }
+
+    /// Whether the host serves `name` of `kind` now.
+    pub fn serves(&self, kind: &str, name: &str) -> bool {
+        lock(&self.served)
+            .get(kind)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// The names of `kind` the host serves now, sorted.
+    pub fn served(&self, kind: &str) -> Vec<String> {
+        lock(&self.served)
+            .get(kind)
+            .map(|names| names.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// A `provide` step: serve what `provides` names (per kind, names of `spec`) and stop
+    /// serving what `withdraw` names. The result undoes it ([`Host::restore`]).
+    pub fn provide(
+        &self,
+        provides: &Value,
+        withdraw: &Value,
+    ) -> HashMap<&'static str, BTreeSet<String>> {
+        let mut served = lock(&self.served);
+        let before = served.clone();
+        for kind in KINDS {
+            let names = served.entry(kind).or_default();
+            for name in provides[kind].as_array().into_iter().flatten() {
+                if let Some(name) = name.as_str() {
+                    names.insert(name.to_owned());
+                }
+            }
+            for name in withdraw[kind].as_array().into_iter().flatten() {
+                if let Some(name) = name.as_str() {
+                    names.remove(name);
+                }
+            }
+        }
+        before
+    }
+
+    /// Serve again what was served before a `provide` that failed.
+    pub fn restore(&self, before: HashMap<&'static str, BTreeSet<String>>) {
+        *lock(&self.served) = before;
+    }
+
+    /// The item of `kind` `name` as `hello` (`full` false) or `provide` (`full` true) carries
+    /// it: a tool with its specification; with `full`, a controller with its `capabilities`
+    /// and a model with its `features` (protocol sections 3.2 and 8.15).
+    fn item(&self, kind: &str, name: &str, full: bool) -> Value {
+        let spec = &self.spec[kind][name];
+        let mut item = Map::new();
+        item.insert("name".into(), json!(name));
+        let members: &[&str] = match kind {
+            "tools" => &TOOL_MEMBERS,
+            "controllers" if full => &["capabilities"],
+            "models" if full => &["features"],
+            _ => &[],
+        };
+        for member in members {
+            if let Some(value) = spec.get(*member) {
+                item.insert((*member).into(), value.clone());
+            }
+        }
+        Value::Object(item)
+    }
+
+    /// Whether the item needs `provide` rather than `hello` (protocol section 3.2): a controller
+    /// with `capabilities`, a model with `features`, every context builder and observer.
+    fn needs_provide(&self, kind: &str, name: &str) -> bool {
+        match kind {
+            "controllers" => self.spec[kind][name].get("capabilities").is_some(),
+            "models" => self.spec[kind][name].get("features").is_some(),
+            "context_builders" | "observers" => true,
+            _ => false,
+        }
+    }
+
+    /// The `provides` of the host's `hello`: the controllers, tools, models and policies it
+    /// serves when it connects, without the members `hello` cannot carry.
+    fn hello_provides(&self) -> Map<String, Value> {
+        let initial = Self::initial(&self.spec);
+        let mut provides = Map::new();
+        for kind in ["controllers", "tools", "models", "policies"] {
+            let items: Vec<Value> = initial[kind]
+                .iter()
+                .map(|name| self.item(kind, name, false))
+                .collect();
+            if !items.is_empty() {
+                provides.insert(kind.into(), Value::Array(items));
+            }
+        }
+        provides
+    }
+
+    /// The `provides` of the `provide` that follows `hello` when both sides list `provide`
+    /// (conformance/README.md, "The provide that follows hello"): every controller with
+    /// `capabilities`, model with `features`, context builder and observer the host serves when
+    /// it connects. Empty when there is none.
+    pub fn follow_up_provides(&self) -> Map<String, Value> {
+        let initial = Self::initial(&self.spec);
+        let mut provides = Map::new();
+        for kind in ["controllers", "models", "context_builders", "observers"] {
+            let items: Vec<Value> = initial[kind]
+                .iter()
+                .filter(|name| self.needs_provide(kind, name))
+                .map(|name| self.item(kind, name, true))
+                .collect();
+            if !items.is_empty() {
+                provides.insert(kind.into(), Value::Array(items));
+            }
+        }
+        provides
+    }
+
+    /// The `provides` of a `provide` step's request: each item it names as `hello` and the
+    /// `provide` that follows it would send it.
+    pub fn provide_items(&self, names: &Value) -> Value {
+        let mut provides = Map::new();
+        for kind in KINDS {
+            if let Some(list) = names[kind].as_array() {
+                let items: Vec<Value> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|name| self.item(kind, name, true))
+                    .collect();
+                provides.insert(kind.into(), Value::Array(items));
+            }
+        }
+        Value::Object(provides)
+    }
+
+    /// Everything the host serves now, as a remote worker announces it (protocol section 11.6):
+    /// each kind it serves something of, every item with all its members.
+    pub fn announced_provides(&self) -> Map<String, Value> {
+        let served = lock(&self.served).clone();
+        let mut provides = Map::new();
+        for kind in KINDS {
+            let items: Vec<Value> = served
+                .get(kind)
+                .into_iter()
+                .flatten()
+                .map(|name| self.item(kind, name, true))
+                .collect();
+            if !items.is_empty() {
+                provides.insert(kind.into(), Value::Array(items));
+            }
+        }
+        provides
+    }
+
+    /// Whether a tool the host serves has `puts` (it needs the capability `artifacts`).
+    pub fn puts_artifacts(&self) -> bool {
+        self.served("tools")
+            .iter()
+            .any(|name| self.spec["tools"][name].get("puts").is_some())
+    }
+
     /// The `params` of the host's hello.
     pub fn hello_params(&self) -> Value {
-        let mut provides = Map::new();
-        let named = |section: Map<String, Value>| -> Vec<Value> {
-            section.keys().map(|name| json!({"name": name})).collect()
-        };
-        let controllers = named(self.section("controllers"));
-        if !controllers.is_empty() {
-            provides.insert("controllers".into(), Value::Array(controllers));
-        }
-        let tools: Vec<Value> = self
-            .section("tools")
-            .into_iter()
-            .map(|(name, tool)| {
-                let mut spec = Map::new();
-                spec.insert("name".into(), Value::String(name));
-                for member in [
-                    "description",
-                    "input_schema",
-                    "output_schema",
-                    "effects",
-                    "idempotent",
-                    "isolation",
-                ] {
-                    if let Some(value) = tool.get(member) {
-                        spec.insert(member.into(), value.clone());
-                    }
-                }
-                Value::Object(spec)
-            })
-            .collect();
-        if !tools.is_empty() {
-            provides.insert("tools".into(), Value::Array(tools));
-        }
-        let models = named(self.section("models"));
-        if !models.is_empty() {
-            provides.insert("models".into(), Value::Array(models));
-        }
-        let policies = named(self.section("policies"));
-        if !policies.is_empty() {
-            provides.insert("policies".into(), Value::Array(policies));
-        }
+        let provides = self.hello_provides();
         let mut params = json!({
             "protocol": {"min": 1, "max": 1},
             "host": {"name": "reins-conformance-rust", "version": env!("CARGO_PKG_VERSION")},
@@ -340,6 +538,8 @@ struct Shared {
     host: Arc<Host>,
     /// Whether anything the peer rejects is a problem (a real runtime never sends it).
     strict: bool,
+    /// The number of host operations sent: the next one's `id` is `h<counter + 1>`.
+    counter: AtomicU64,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
     pending: Mutex<HashMap<String, (String, Waiter)>>,
     subs: Mutex<Subscriptions>,
@@ -349,6 +549,30 @@ struct Shared {
 }
 
 impl Shared {
+    /// Send a host operation and wait for its reply: from a step, or from a served handler
+    /// (`put_artifact` during a tool's invocation).
+    fn call(&self, op: &str, params: Value) -> Result<Value, CallError> {
+        let id = format!("h{}", self.counter.fetch_add(1, Ordering::Relaxed) + 1);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        {
+            if let Some(reason) = lock(&self.closed).clone() {
+                return Err(reason.error());
+            }
+            lock(&self.pending).insert(id.clone(), (op.to_owned(), sender));
+        }
+        self.write(&json!({"v": 1, "id": id, "op": op, "params": params}));
+        match receiver.recv_timeout(CALL_TIMEOUT) {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                lock(&self.pending).remove(&id);
+                Err(CallError::Broken(format!(
+                    "no reply to {op} within {} s",
+                    CALL_TIMEOUT.as_secs()
+                )))
+            }
+        }
+    }
+
     fn write(&self, message: &Value) {
         let mut line = message.to_string();
         line.push('\n');
@@ -379,7 +603,6 @@ impl Shared {
 /// A host connection.
 pub struct Peer {
     shared: Arc<Shared>,
-    counter: AtomicU64,
     reader: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -394,6 +617,7 @@ impl Peer {
         let shared = Arc::new(Shared {
             host,
             strict,
+            counter: AtomicU64::new(0),
             writer: Mutex::new(Some(writer)),
             pending: Mutex::default(),
             subs: Mutex::default(),
@@ -407,33 +631,13 @@ impl Peer {
         });
         Arc::new(Peer {
             shared,
-            counter: AtomicU64::new(0),
             reader: Mutex::new(Some(reading)),
         })
     }
 
     /// Send a host operation and wait for its reply.
     pub fn call(&self, op: &str, params: Value) -> Result<Value, CallError> {
-        let id = format!("h{}", self.counter.fetch_add(1, Ordering::Relaxed) + 1);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        {
-            if let Some(reason) = lock(&self.shared.closed).clone() {
-                return Err(reason.error());
-            }
-            lock(&self.shared.pending).insert(id.clone(), (op.to_owned(), sender));
-        }
-        self.shared
-            .write(&json!({"v": 1, "id": id, "op": op, "params": params}));
-        match receiver.recv_timeout(CALL_TIMEOUT) {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                lock(&self.shared.pending).remove(&id);
-                Err(CallError::Broken(format!(
-                    "no reply to {op} within {} s",
-                    CALL_TIMEOUT.as_secs()
-                )))
-            }
-        }
+        self.shared.call(op, params)
     }
 
     /// Subscribe, then collect events until the subscription ends or `count` durable events
@@ -539,7 +743,8 @@ impl Peer {
     }
 }
 
-/// The negotiated capability set: base ∪ (offered ∩ answered).
+/// The negotiated capability set: base ∪ (offered ∩ answered), over the thirteen capabilities of
+/// version 1 and the [`LISTED_CAPABILITIES`] of revision 1.4.
 pub fn negotiate(offered: &[String], answered: &Value) -> Vec<String> {
     let answered: Vec<&str> = answered
         .as_array()
@@ -547,6 +752,7 @@ pub fn negotiate(offered: &[String], answered: &Value) -> Vec<String> {
         .unwrap_or_default();
     ALL_CAPABILITIES
         .iter()
+        .chain(LISTED_CAPABILITIES.iter())
         .filter(|name| {
             BASE_CAPABILITIES.contains(name)
                 || (offered.iter().any(|offered| offered == *name) && answered.contains(name))
@@ -832,18 +1038,27 @@ fn decide(shared: &Shared, request: &Value) -> Option<Value> {
     }
 }
 
-/// Answer an invoke request for a tool, model or policy of the scenario.
+/// Answer an invoke request for a tool, model, policy, context builder or observer of the
+/// scenario.
 fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
     let host = &shared.host;
     let capability = request["capability"].as_str().unwrap_or_default();
-    let (kind, name) = capability.split_once(':').unwrap_or(("", capability));
-    let section = match kind {
-        "tool" => "tools",
-        "model" => "models",
-        "policy" => "policies",
-        _ => "",
+    let (prefix, name) = capability.split_once(':').unwrap_or(("", capability));
+    // The kind of the records (`calls`), and the section of `host`.
+    let (kind, section) = match prefix {
+        "tool" => ("tool", "tools"),
+        "model" => ("model", "models"),
+        "policy" => ("policy", "policies"),
+        "context" => ("context_builder", "context_builders"),
+        "observer" => ("observer", "observers"),
+        _ => ("", ""),
     };
-    let Some(spec) = host.section(section).get(name).cloned() else {
+    let spec = host
+        .section(section)
+        .get(name)
+        .filter(|_| host.serves(section, name))
+        .cloned();
+    let Some(spec) = spec else {
         if shared.strict {
             host.problem(format!(
                 "an invoke of {capability}, which the host does not serve"
@@ -853,7 +1068,7 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             "message": format!("this host does not serve {capability}"),
             "data": {"capability": capability}}}));
     };
-    let context = match kind {
+    let mut context = match kind {
         "tool" => {
             let mut context = json!({"args": request["args"]});
             if let Some(workspace) = request.pointer("/handles/workspace") {
@@ -862,6 +1077,16 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             context
         }
         "model" => json!({"args": request["args"]}),
+        "context_builder" => {
+            let mut context = json!({"args": request["args"]});
+            if let Some(options) = request.get("options") {
+                context["options"] = options.clone();
+            }
+            if let Some(workspace) = request.pointer("/handles/workspace") {
+                context["workspace"] = workspace.clone();
+            }
+            context
+        }
         _ => request["args"].clone(),
     };
     let index = host.records.invoked(kind, name, context.clone());
@@ -889,6 +1114,10 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
         return Some(json!({"value": decision}));
     }
     let replies = spec["replies"].as_array().cloned().unwrap_or_default();
+    if kind == "observer" && replies.is_empty() {
+        // An observer without replies answers every batch with `{}`; the runtime ignores it.
+        return Some(json!({"value": {}}));
+    }
     let position = usize::try_from(index)
         .unwrap_or(usize::MAX)
         .min(replies.len().saturating_sub(1));
@@ -902,6 +1131,29 @@ fn invoke(shared: &Shared, request: &Value, flag: &Flag) -> Option<Value> {
             Ok(delta) => shared.write(&json!({"v": 1, "id": id, "delta": delta})),
             Err(problem) => host.problem(format!("{capability}: {problem}")),
         }
+    }
+    if let Some(puts) = spec.get("puts").and_then(Value::as_array) {
+        // Revision 1.4: the artifacts the tool creates during its call, after its progress and
+        // before it replies, with `put_artifact` naming the invocation (protocol section 8.16;
+        // over HTTP the bridge turns it into the lease step `artifact_put`).
+        let mut refs = Vec::new();
+        for put in puts {
+            let mut params = put.clone();
+            params["invoke"] = id.clone();
+            match shared.call("put_artifact", params) {
+                Ok(artifact) => refs.push(artifact),
+                Err(CallError::Protocol(error)) => {
+                    host.problem(format!("{capability}: put_artifact failed: {error}"));
+                    return Some(json!({"error": error}));
+                }
+                Err(CallError::Broken(reason)) => {
+                    host.problem(format!("{capability}: put_artifact failed: {reason}"));
+                    return error_reply("internal", reason);
+                }
+            }
+        }
+        context["puts"] = Value::Array(refs);
+        host.records.update(kind, name, index, context.clone());
     }
     if reply.get("block").is_some() {
         return blocked(shared, request, flag, kind, name, capability);

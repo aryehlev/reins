@@ -14,12 +14,14 @@
 //! the receiver a `cancel` notification (section 7.5).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use reins_core::artifacts::Artifacts;
 use reins_core::call::DeltaSink;
-use reins_protocol::adapter::CancelNotification;
+use reins_protocol::adapter::{CancelNotification, WorkerArtifactParams};
 use reins_protocol::codec::{self, Frame, MessageClass};
+use reins_protocol::common::ArtifactPut;
 use reins_protocol::ident::MessageId;
 use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
@@ -164,6 +166,8 @@ struct Slot {
     decide: bool,
     reply: oneshot::Sender<Outcome>,
     deltas: Option<DeltaSink>,
+    /// What the receiver may read and create while the request is in flight (section 7.10).
+    artifacts: Option<Artifacts>,
 }
 
 #[derive(Default)]
@@ -180,6 +184,9 @@ pub(crate) struct Peer {
     outbox: Outbox,
     log: Log,
     state: Mutex<State>,
+    /// Whether the other side negotiated the capability `artifacts` (worker capability, section
+    /// 3.3, or host capability, section 3.2; revision 1.4).
+    artifacts: AtomicBool,
 }
 
 impl std::fmt::Debug for Peer {
@@ -235,6 +242,7 @@ impl Peer {
             outbox,
             log,
             state: Mutex::new(State::default()),
+            artifacts: AtomicBool::new(false),
         })
     }
 
@@ -283,6 +291,7 @@ impl Peer {
         decide: bool,
         message: &Value,
         deltas: Option<DeltaSink>,
+        artifacts: Option<Artifacts>,
     ) -> Result<Call, Outcome> {
         let line = codec::encode(message).map_err(|error| {
             Outcome::Failed(ErrorObject::new(
@@ -314,6 +323,7 @@ impl Peer {
                     decide,
                     reply: sender,
                     deltas,
+                    artifacts,
                 },
             );
         }
@@ -328,6 +338,44 @@ impl Peer {
             receiver,
             done: false,
         })
+    }
+
+    /// The artifacts handle of the request `id` while it is in flight on this connection: the
+    /// receiver's `artifact` and `put_artifact` requests naming it use it (section 7.10,
+    /// revision 1.4). `None` once it was answered or closed, and for a request that allows
+    /// neither (a model call, a policy query, a context builder or an observer).
+    pub(crate) fn artifacts(&self, id: &str) -> Option<Artifacts> {
+        self.lock()
+            .inflight
+            .get(id)
+            .and_then(|slot| slot.artifacts.clone())
+    }
+
+    /// The other side negotiated the capability `artifacts`: its `artifact` and `put_artifact`
+    /// requests are answered from now on.
+    pub(crate) fn allow_artifacts(&self) {
+        self.artifacts.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the other side negotiated the capability `artifacts`.
+    pub(crate) fn artifacts_allowed(&self) -> bool {
+        self.artifacts.load(Ordering::SeqCst)
+    }
+
+    /// The handle a request of the other side naming the request `invoke` uses (section 7.10):
+    /// `unsupported_capability` without the capability `artifacts`, `conflict` with
+    /// `data.reason` `not_in_flight` and `data.invoke` when `invoke` is not in flight or
+    /// allows neither reads nor puts.
+    pub(crate) fn artifact_handle(
+        &self,
+        invoke: &MessageId,
+        what: &str,
+    ) -> Result<Artifacts, ErrorObject> {
+        if !self.artifacts_allowed() {
+            return Err(ErrorObject::unsupported_capability("artifacts", what));
+        }
+        self.artifacts(invoke.as_str())
+            .ok_or_else(|| not_in_flight(invoke))
     }
 
     /// The request `id` was closed on the runtime's side (deadline, cancellation): forget it,
@@ -529,6 +577,66 @@ pub(crate) fn payload(reply: Value, definition: Definition) -> Result<Value, Err
     Ok(reply)
 }
 
+/// `conflict` with `data.reason` `not_in_flight`: the request `invoke` is not in flight on the
+/// connection, or does not allow what was asked (section 7.10).
+fn not_in_flight(invoke: &MessageId) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Conflict,
+        format!("the request {invoke} is not in flight on this connection, or does not allow this"),
+    )
+    .with_data("reason", "not_in_flight")
+    .with_data("invoke", invoke.as_str())
+}
+
+/// An error of the handle, with `data.invoke` the id the other side named rather than the
+/// engine's name of the call.
+fn named(error: ErrorObject, invoke: &MessageId) -> ErrorObject {
+    let reason = error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("reason"))
+        .and_then(Value::as_str);
+    if error.code == ErrorCode::Conflict && reason == Some("not_in_flight") {
+        not_in_flight(invoke)
+    } else {
+        error
+    }
+}
+
+/// Answer an `artifact` request (section 7.10): the range of the artifact, read through the
+/// handle of the request `params.invoke`.
+pub(crate) async fn read_artifact(
+    handle: &Artifacts,
+    params: &WorkerArtifactParams,
+) -> Result<Value, ErrorObject> {
+    let result = handle
+        .read(
+            params.run.as_ref(),
+            &params.reference,
+            params.offset.unwrap_or(0),
+            params.limit,
+        )
+        .await
+        .map_err(|error| named(error, &params.invoke))?;
+    serde_json::to_value(result)
+        .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
+}
+
+/// Answer a `put_artifact` request (sections 7.10 and 8.16): store `put` through the handle of
+/// the request `invoke`, durably, and answer its descriptor.
+pub(crate) async fn put_artifact(
+    handle: &Artifacts,
+    invoke: &MessageId,
+    put: &ArtifactPut,
+) -> Result<Value, ErrorObject> {
+    let reference = handle
+        .put_wire(put)
+        .await
+        .map_err(|error| named(error, invoke))?;
+    serde_json::to_value(reference)
+        .map_err(|error| ErrorObject::new(ErrorCode::Internal, error.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use reins_protocol::codec::Receiver;
@@ -564,6 +672,7 @@ mod tests {
                 true,
                 &json!({"v": 1, "id": "r/0", "op": "decide"}),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(sent(&mut lines)[0]["id"], "r/0");
@@ -589,6 +698,7 @@ mod tests {
                 true,
                 &json!({"v": 1, "id": "r/1", "op": "decide"}),
                 None,
+                None,
             )
             .unwrap();
         let call = peer
@@ -596,6 +706,7 @@ mod tests {
                 "call_1",
                 false,
                 &json!({"v": 1, "id": "call_1", "op": "invoke"}),
+                None,
                 None,
             )
             .unwrap();
@@ -623,6 +734,7 @@ mod tests {
                 false,
                 &json!({"v": 1, "id": "call_9", "op": "invoke"}),
                 None,
+                None,
             )
             .unwrap();
         let waiting = tokio::spawn(call.outcome());
@@ -644,6 +756,7 @@ mod tests {
                 true,
                 &json!({"v": 1, "id": "r/2", "op": "decide"}),
                 None,
+                None,
             )
             .unwrap();
         let invoke = peer
@@ -651,6 +764,7 @@ mod tests {
                 "call_2",
                 false,
                 &json!({"v": 1, "id": "call_2", "op": "invoke"}),
+                None,
                 None,
             )
             .unwrap();
@@ -685,6 +799,7 @@ mod tests {
                 false,
                 &json!({"v": 1, "id": "call_3", "op": "invoke"}),
                 Some(sink),
+                None,
             )
             .unwrap();
         peer.deliver(frame(
@@ -710,13 +825,20 @@ mod tests {
                 false,
                 &json!({"v": 1, "id": "call_4", "op": "invoke"}),
                 None,
+                None,
             )
             .unwrap();
         peer.end(ErrorObject::new(ErrorCode::Internal, "the worker exited"));
         assert!(matches!(call.outcome().await, Outcome::Gone(_)));
         assert!(peer.is_gone());
         assert!(matches!(
-            peer.request("call_5", false, &json!({"v": 1, "id": "call_5"}), None),
+            peer.request(
+                "call_5",
+                false,
+                &json!({"v": 1, "id": "call_5"}),
+                None,
+                None
+            ),
             Err(Outcome::Gone(_))
         ));
     }
@@ -751,6 +873,7 @@ mod tests {
                 "run/call_1",
                 false,
                 &json!({"v": 1, "id": "run/call_1"}),
+                None,
                 None,
             )
             .unwrap();

@@ -292,7 +292,7 @@ class Agent:
         async with self._lock:
             if self._client is not None:
                 if not self._owned:
-                    self._check(self._client)
+                    await self._check(self._client)
                     return self._client
                 if not self._client.closed:
                     return self._client
@@ -318,7 +318,7 @@ class Agent:
             self._client, self._owned = client, True
             return client
 
-    def _check(self, client: aio.Client) -> None:
+    async def _check(self, client: aio.Client) -> None:
         if self.store is not None:
             raise _composition(
                 "store is a setting of the runtime process and cannot be applied to an existing client; start that "
@@ -326,16 +326,27 @@ class Agent:
             )
         need = self._served()
         handlers = client._conn.handlers
-        missing = sorted(
-            f"{kind[:-1] if kind != 'policies' else 'policy'} {name}"
+        missing = {
+            kind: {name: item for name, item in items.items() if name not in getattr(handlers, kind)}
             for kind, items in need.items()
-            for name in items
-            if name not in getattr(handlers, kind)
-        )
+        }
+        missing = {kind: items for kind, items in missing.items() if items}
         if missing:
-            raise _composition(
-                f"the client does not serve what the configuration needs ({', '.join(missing)}); serve it in the "
-                "options of reins.aio.connect, or leave client out so that the agent connects"
+            if not client.can_serve:
+                listed = sorted(
+                    f"{kind[:-1] if kind != 'policies' else 'policy'} {name}" for kind, items in missing.items() for name in items
+                )
+                raise _composition(
+                    f"the client does not serve what the configuration needs ({', '.join(listed)}) and cannot provide "
+                    "it (the host capability provide was not negotiated); serve it in the options of reins.aio.connect, "
+                    "or leave client out so that the agent connects"
+                )
+            # A shared client that negotiated provide serves the rest itself (revision 1.4).
+            await client.serve(
+                controllers=missing.get("controllers"),
+                tools=list((missing.get("tools") or {}).values()),
+                models=missing.get("models"),
+                policies=missing.get("policies"),
             )
         _check_capabilities(client, need["controllers"])
 
@@ -389,7 +400,9 @@ def _check_capabilities(client: aio.Client, controllers: Mapping[str, Any]) -> N
             declared = declared()
         if declared is None:
             continue
-        extra = [capability for capability in client.capabilities if capability not in set(declared)]
+        # With the host capability provide the runtime governs the controller's runs by what it declared
+        # (revision 1.4); otherwise by the connection's set.
+        extra = [capability for capability in client.controller_capabilities(name) if capability not in set(declared)]
         if extra:
             raise _composition(
                 f"the connection negotiated {extra}, which the controller {name!r} does not handle; leave "

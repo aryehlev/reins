@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from ._record import Record, encode
-from .types import ALLOW, DENY, DEFER, Budget, NamedItem, ToolSpec
+from .types import ALLOW, DENY, DEFER, Budget, NamedItem, ProvidedController, ProvidedModel, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover
     from .served import ModelProvider, Policy
@@ -126,11 +126,20 @@ def env_from(name: str) -> dict[str, str]:
 class WorkerProvides(Record):
     """What a worker serves, for a worker without a handshake."""
 
-    controllers: list[NamedItem] | None = None
+    #: Controllers the worker serves; an item's ``capabilities`` needs the worker capability ``provide``
+    #: (revision 1.4).
+    controllers: list[ProvidedController] | None = None
     tools: list[ToolSpec] | None = None
-    models: list[NamedItem] | None = None
+    #: Models the worker serves; an item's ``features`` needs the worker capability ``provide`` (revision 1.4).
+    models: list[ProvidedModel] | None = None
     #: Policies the worker serves (revision 1.4); they need the host capability ``worker_policies``.
     policies: list[NamedItem] | None = None
+    #: Context builders the worker serves as ``context:<name>`` (section 7.9, revision 1.4); with the worker
+    #: capability ``provide``.
+    context_builders: list[NamedItem] | None = None
+    #: Observers the worker serves as ``observer:<name>`` (section 7.9, revision 1.4); with the worker capability
+    #: ``provide``.
+    observers: list[NamedItem] | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 

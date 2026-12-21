@@ -116,6 +116,10 @@ A settings file is one JSON object; unknown members are refused, everything is o
   "retention": {"workspaces_after_ms": 604800000, "runs_after_ms": 2592000000},
   "children": {"per_spawn": 8, "depth": 2, "concurrency": 4},
   "isolation": {"peer_claims": "accept"},
+  "observers": {"queue_events": 4096, "deadline_ms": 5000},
+  "context": {"items": 1024},
+  "artifacts": {"put_bytes": 1048576, "call_puts": 16},
+  "media": {"item_bytes": 2097152},
   "tools": {
     "checks": {"detect": "base", "timeout_ms": 600000},
     "exec": [{"argv": ["cargo", "fmt", "--check"]}, {"argv": ["cargo", "test"], "extra_args": true}],
@@ -185,6 +189,27 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `children.engine_active` | integer, 1 to 1024 | `64` | The most child runs this runtime drives at once. Each child starts the process workers of its configuration, so this bounds their number too. |
 | `children.output_bytes` | integer, 1024 to 8388608 | `1048576` | The largest `finish` output of a child run. |
 | `children.join_bytes` | integer, 65536 to 12582912 | `8388608` | The largest value of a `join` event. |
+| `controllers.run_info_bytes` | integer, 65536 to 8388608 | `2097152` | The largest serialized `run_info` of a decide request (section 6.1, revision 1.4): what a controller that negotiated `run_info` is told of its run (its tools in the order of `config.tools`, the features of each model role, `config.verify`, `config.grants` and `config.controller.options`, nothing else of the configuration). A run whose `run_info` would be larger is refused at `start` with `validation_failed`, `data.reason` `too_large`, `data.path` `/config/tools`, `data.limit` and `data.bound` `controllers.run_info_bytes`, before anything is created; one recovered under a smaller bound fails at its next decision. With `children.join_bytes` it is at most 14680064 (14 MiB): one decide request may carry both, and a settings file over that is refused at load, naming both settings. |
+| `host.max_controllers` | integer, 1 to 4096 | `256` | The most controllers a host on a pipe provides at once, those of `hello` included ([`provide`](#what-the-host-serves-section-812)). |
+| `host.max_tools` | integer, 1 to 8192 | `1024` | The same for tools. |
+| `host.max_models` | integer, 1 to 4096 | `256` | The same for models. |
+| `host.max_policies` | integer, 1 to 1024 | `64` | The same for policies. |
+| `host.max_context_builders` | integer, 1 to 1024 | `64` | The same for context builders. |
+| `host.max_observers` | integer, 1 to 256 | `16` | The same for observers. |
+| `observers.queue_events` | integer, 16 to 65536 | `1024` | The events one observer's queue holds for one run (section 7.9, revision 1.4). When a committed event finds it full, the oldest events are dropped and counted: the next batch's `dropped` says how many. Observers never slow a run down. |
+| `observers.queue_bytes` | integer, 65536 to 67108864 | `4194304` | The serialized bytes of that queue, dropped the same way. |
+| `observers.batch_events` | integer, 1 to 4096 | `256` | The most events of one batch (`invoke` of `observer:<name>` with `{events, dropped?}`). One batch per observer and run is in flight at a time. |
+| `observers.batch_bytes` | integer, 4096 to 8388608 | `1048576` | The serialized bytes of the events of one batch; an event larger than this travels in a batch of its own. |
+| `observers.deadline_ms` | integer, 100 to 300000 | `10000` | The `deadline_ms` of a batch. A batch that is not answered in time, or whose worker or lease is lost, is not sent again: its events are counted in the next batch's `dropped`. |
+| `observers.flush_ms` | integer, 0 to 60000 | `5000` | How long the queue of a run that ended, or is no longer active here, is still delivered before it is discarded. |
+| `context.items` | integer, 1 to 65536 | `4096` | The most items a context builder may report for one model call (section 7.9, revision 1.4); more fail the model attempt with `validation_failed`, `data.reason` `too_many`, `data.bound` `context.items`. |
+| `artifacts.put_bytes` | integer, 4096 to 8388608 | `4194304` | The content bytes of one artifact a call puts (sections 5.5 and 7.10, revision 1.4), on every path: a pipe host's `put_artifact`, a process worker's `put_artifact`, a remote worker's lease step `artifact_put`, a built-in tool. A larger put fails with `validation_failed`, `data.stage` `input`, `data.reason` `too_large`, `data.limit`, `data.bound` `artifacts.put_bytes` and `data.size` (over HTTP status 422). |
+| `artifacts.call_puts` | integer, 1 to 1024 | `64` | The puts of one call; one more fails the same way with `data.reason` `too_many`. |
+| `artifacts.call_bytes` | integer, 1048576 to 268435456 | `33554432` | The bytes all puts of one call may add. |
+| `artifacts.call_reads` | integer, 1 to 65536 | `1024` | The `artifact` reads of one call, and how many references the runtime takes from a request it sends: those are what the peer may read. |
+| `artifacts.run_bytes` | integer, 1048576 to 4294967296 | `268435456` | The bytes the calls of one run may put while it is active in this process. |
+| `media.item_bytes` | integer, 1024 to 8388608 | `5242880` | The decoded bytes of one image or document block of a model call (section 7.7, revision 1.4), inline or read from an artifact; a larger block fails the call with `validation_failed`, `data.bound` `media.item_bytes`. |
+| `media.call_bytes` | integer, 1024 to 10485760 | `8388608` | The decoded bytes of all such blocks of one call. |
 | `isolation.peer_claims` | `"accept"` or `"refuse"` | `"accept"` | What a tool of the host or of a remote worker that declares the level `process` or `sandbox` is: its peer's claim (`accept`, as in revision 1.3), or disabled because the runtime does not contain it (`refuse`): a call fails with `isolation_unavailable`, `data.reason` `not_contained` ([Isolation claims](#isolation-claims-section-1012)). |
 | `results.result_bytes` | integer, 1048576 to 16711680 | `16711680` (16 MiB less 64 KiB) | The largest result of a run (`RunResult` as `result` returns it), which is also the largest page of `events`. A `finish` whose result would be larger fails the run with `controller_failed`, `data.reason` `result_too_large` (`data.limit`, `data.size`, `data.bound` `results.result_bytes`); so does a `fail` action or a controller's error reply whose `run.failed` or result would be larger, with the controller's error, without its `data`, as `data.cause`. The default keeps every `result` reply, final event and page of `events` within the 16 MiB line limit on both transports. |
 | `results.evidence_item_bytes` | integer, 1024 to 1048576 | `262144` | The largest evidence item a tool may return; a larger one fails the call with `validation_failed`, `data.reason` `evidence_limit`. |
@@ -301,7 +326,8 @@ so a test can write the file by hand; a call beyond the last line, like a call w
 * **`hello` first, once.** Any other request before it fails with `conflict`, `data.reason` `hello_required`; a
   second `hello` with `conflict`, `data.reason` `hello_repeated`. The version is the highest both sides speak (else
   `unsupported_version` with `data.supported`). The runtime offers every capability of version 1 (`children` unless
-  `children.enabled` is false); the connection's set is the base set plus what both offered. `hello` is handled before the next line
+  `children.enabled` is false, `run_info` included), then the host capabilities `remote_workers` (when this
+  process serves HTTP too), `worker_policies` and `provide`; the connection's set is the base set plus what both offered. `hello` is handled before the next line
   is read, so requests pipelined after it see its outcome. The reply's `runtime` is `{"name": "reins", "version":
   <crate version>}`. A name listed twice in one list of `provides` fails `hello` with `invalid_message` and
   `data.path` at the second one.
@@ -335,7 +361,10 @@ with the runtime's own id space: the runtime sends `decide` and `invoke` request
 host replies.
 
 * **Controllers** (`config.controller.kind` `host`): `decide` requests always carry `"op": "decide"`, and
-  `controller` when the host provides more than one. The connection's negotiated capability set governs them.
+  `controller` when the host provides more than one or negotiated `provide`. The connection's negotiated
+  capability set governs them, unless a controller declared its own in `provide` (below). When the run's set
+  holds `run_info` (revision 1.4), every `decide` carries `run_info` (bounded by `controllers.run_info_bytes`);
+  otherwise the member is absent.
   Replies are checked as section 6.5 says, in that order: an error reply is the controller's own error; a reply
   whose `v` is wrong, an action of an unknown type or one that needs a capability the connection did not negotiate
   (`unsupported_action`), a member that needs one (`unsupported_capability`), and a reply that fails the schema
@@ -346,10 +375,61 @@ host replies.
 * **Tools, models and policies** (`provides.tools`, `.models`, `.policies`): `invoke` with `tool:<name>`,
   `model:<name>` (with `options` `{"role", "model"?, "options"?}` from the binding) or `policy:<name>` (with a
   `PolicyQuery` as `args` and no `effect`). Stream items (`delta`) become `tool.progress` and `model.delta`
-  events. Deadlines are `tool_ms`, `model_ms`, and for policy queries the time the engine waits for the policy:
+  events. A model the host provides in `provide` may declare `features` (`structured`, `image`, `document`;
+  section 7.7, revision 1.4); one provided in `hello` declares none. A model call that needs a feature its
+  provider did not declare fails before any `invoke` with `validation_failed`, `data.stage` `input`,
+  `data.reason` `unsupported_feature`, `data.feature`, `data.path`. Deadlines are `tool_ms`, `model_ms`, and for policy queries the time the engine waits for the policy:
   `decide_ms`, or less when the run's `budget.max_elapsed_ms` has less left. A policy query the engine stops
   waiting for (its deadline passed, the run was cancelled) is sent `cancel` (revision 1.4). A failing policy
   query, or a reply that is not a policy decision, denies.
+* **Context builders** (section 7.9, revision 1.4; `provides.context_builders`, in `hello` or `provide`). A run
+  whose `config.context.builder` names a builder the host provides (origin rule) sends `invoke` `context:<name>`
+  once per model attempt, before the model call: id `<effect>/context`, `args` `{"role", "args", "max_tokens"?,
+  "max_bytes"?}`, the binding's `options` at the top of the request, a read-only handle of the default workspace
+  when the run's `grants` and the workspace's both hold `fs.read`, and as `deadline_ms` the role's `model_ms` (the
+  engine counts the assembly against the model call's deadline and closes the request when it stops waiting). The
+  reply `{"args", "items": [{"source", "ref", "bytes", "selected"}], "tokens"?}` replaces the model call's
+  arguments; more than `context.items` items fail the attempt with `validation_failed`, `data.stage` `output`,
+  `data.reason` `too_many`, `data.bound` `context.items`. A name that more than one source provides (the host, a
+  worker of the run, the runtime's own `repo` builder) refuses `start` with `validation_failed` at
+  `/config/context/builder`. A builder the host withdrew fails the attempt with `unsupported_capability`,
+  `data.capability` `context:<name>`.
+* **Observers** (section 7.9, revision 1.4; `provides.observers`). Every observer the host provides receives the
+  committed events of every run the host serves while it is active here, redacted (`reins_core::observer::redact`:
+  payload slots that can carry task content removed, credential-like strings masked), in batches: `invoke` `observer:<name>` with `{"events", "dropped"?}`, id `<run>/observer/<n>`, one batch per
+  (observer, run) in flight, bounded by `observers.*` (above). The reply's value is ignored. A batch that is not
+  answered within `observers.deadline_ms`, or whose connection ends, is not sent again: its events count in the
+  next batch's `dropped` (delivery is at most once). Nothing an observer does reaches the run: no store write, no
+  error, and a slow one only loses events. A withdrawn observer receives nothing more.
+* **Artifacts of a call in flight** (sections 7.10 and 8.16, revision 1.4; host capability `artifacts`, always
+  offered). While the host serves a tool call (`invoke` `tool:<name>`), it may store artifacts of that call with
+  the host operation `put_artifact` `{"invoke": <the invoke id>, "kind", "content", "encoding"?, "media_type"?}`;
+  the reply is the `ArtifactRef` `{"ref", "kind", "bytes", "media_type"?}`, written durably before it is sent, and
+  the tool's result may name it. Without the capability it fails with `unsupported_capability`, `data.capability` `artifacts`;
+  an `invoke` that is not in flight on the connection, or that allows no puts (a model call, a policy query, a
+  context builder, an observer), with `conflict`, `data.reason` `not_in_flight`, `data.invoke`; a put beyond the
+  `artifacts.*` bounds with `validation_failed`, `data.reason` `too_large` or `too_many`, `data.bound` the setting.
+, revision 1.4; host capability `provide`, always offered). After `hello` the host
+  adds, replaces and withdraws controllers, tools, models, policies, context builders and observers with
+  `{"provides"?, "withdraw"?}`; the reply lists, per kind, the sorted names the connection provides afterwards.
+  Without the capability it fails with `unsupported_capability`, `data.capability` `provide`; before `hello` with
+  `conflict`, `hello_required`. A request is all or nothing: a name twice in one list of `provides` or `withdraw`,
+  or both added and withdrawn, is `invalid_message` with `data.path` at the offending item, and changes nothing.
+  A request that adds to a kind beyond its `host.max_*` bound (the items of `hello` count; `hello` itself is not
+  bounded) is `invalid_message`, `data.reason` `too_large`, `data.limit`, `data.bound`, `data.path`
+  `/params/provides/<kind>`. Withdrawing a name the host does not provide is ignored; a name provided again
+  replaces the item. `provide` requests are applied before the next line is read, in the order they were read, and
+  each swaps what the connection serves at once: a `start` sent at the same time resolves against what was
+  provided before or after, never a mixture (every run takes one snapshot when it is opened). A controller that
+  declares `capabilities` in `provide` governs its runs by base ∪ (declared ∩ what the runtime listed in its
+  reply to `hello`), which may hold a capability the connection did not negotiate (section 3.2); in `hello` the
+  member is ignored. An active run keeps what it resolved (a replaced tool keeps its old specification for it),
+  but every request formed for it checks the item is still provided: a withdrawn controller fails the run at
+  its next `decide` with `controller_failed`, `data.cause` `not_found` with `data.controller` (a reply to a
+  `decide` already sent is accepted); a withdrawn tool fails the call with `unsupported_capability`,
+  `data.capability` `tool:<name>`, without an `invoke`; a withdrawn model fails the call with `model_failed`,
+  that error as `data.cause`; a withdrawn policy denies (`data.source` `policy`, `data.reason` `withdrawn`)
+  without a query. What a host provides is held in memory for the connection only.
 * **Ids.** `decide`: `<run>/<revision>`. `invoke`: `<run>/<call>`, where `<call>` is the engine's call ID
   (`call_<n>`, the `call` of events and evidence); policy queries: `<effect>/policy`. An id is never reused on one
   connection for a different request: should one come up twice (a run recovered on the same connection), the
@@ -379,7 +459,15 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
 * **Handshake.** `hello` first (`id` `"hello"`, the runtime's capability offer), unless `handshake` is false; a
   worker that does not answer within `workers.hello_ms`, refuses, or exits fails `start` with
   `validation_failed`, `data.path` `/config/workers/<name>`. Without a handshake the connection has the base capabilities
-  and the worker serves what the configuration's `provides` says.
+  and the worker serves what the configuration's `provides` says, without the members that need the worker
+  capability `provide` (controller `capabilities`, model `features`, context builders, observers), which are
+  ignored.
+* **Per-controller capability sets** (section 3.2, revision 1.4). The runtime lists the worker capability
+  `provide` in its `hello` (after `policies`). A worker whose result lists it too may declare `capabilities` for
+  each controller it provides; the runs of that controller are then governed by base ∪ (declared ∩ the protocol
+  capabilities the runtime offered), which may hold a capability the worker connection did not negotiate. A
+  controller without the member keeps the connection's set. A result that declares the member without listing
+  `provide` fails the schema, and so the handshake.
 * **Policies** (revision 1.4). A worker whose `hello` result lists the worker capability `policies` may provide
   policies (`provides.policies`); a worker entry with `handshake: false` may list them in its `provides`. A run
   uses one as `{"kind": "worker", "worker": <name>, "name": <policy>}`, which needs the host capability
@@ -388,6 +476,24 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   policy the worker does not provide fails `start` with `validation_failed` at `/config/policy/name`. Queries are
   `invoke` `policy:<name>` with the `PolicyQuery` as `args` and the `id` `<effect>/policy`, sent again after a
   restart of the worker; a query that fails or is not answered within the engine's wait denies.
+* **Context builders, observers and model features** (sections 7.7 and 7.9, revision 1.4). A worker whose
+  `hello` result lists `provide` may list `context_builders` and `observers` in its `provides`, and `features`
+  (`structured`, `image`, `document`) for each model. Builders and observers are served as the host's are
+  ([What the host serves](#what-the-host-serves-section-812)), on the worker's connection; a builder request lost
+  to a restart of the worker is sent again (a builder only reads), an observer batch is not. A model call that
+  needs a feature its provider did not declare fails before any request with `validation_failed`, `data.stage`
+  `input`, `data.reason` `unsupported_feature`, `data.feature`, `data.path`.
+* **Artifacts of a request in flight** (section 7.10, revision 1.4). The runtime lists the worker capability
+  `artifacts` in its `hello`. A worker whose result lists it too may send, while a request of the runtime is in
+  flight, `artifact` `{"invoke", "ref", "run"?, "offset"?, "limit"?}` to read and `put_artifact` `{"invoke",
+  "kind", "content", "encoding"?, "media_type"?}` to store, `invoke` naming that request's `id`. A `decide` allows
+  reads; a tool's `invoke` allows reads and puts; other requests allow neither. Reads cover the references that
+  appear as strings in the request (`input`, `state`, `event`, `run_info` of a `decide`; `args` of an `invoke`), at
+  most `artifacts.call_reads` of them, and what the call put; anything else, an `x-` reference and a missing one
+  answer `not_found` with `data.ref`. The handle is looked up before the next line is read, so a request sent
+  before the reply always finds its call. Errors: `unsupported_capability` (`data.capability` `artifacts`)
+  without the capability, `conflict` `not_in_flight` with `data.invoke`, and the `artifacts.*` bounds as for the
+  host.
 * **Requests.** `decide` for a worker controller (`controller` member when the worker provides more than one),
   `invoke` for its tools and models with the bare call ID as `id` (a worker connection serves one run), `cancel`
   notifications on deadlines and cancellation, the same reply checks, late and mismatched handling as on the host
@@ -415,7 +521,10 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   starts the worker as its child in a process group it leads (Unix), and stays resident: it polls its parent
   every 100 ms and kills the whole group when the runtime is gone, however the runtime ended (SIGKILL included).
   When the runtime kills a worker, and once a worker has exited, whatever is left of its group (test runners it
-  started, for example) is killed too, so a stopped worker leaves nothing running. On Windows the runtime itself
+  started, for example) is killed too, so a stopped worker leaves nothing running. On Linux the launcher is a
+  child subreaper, and the runtime first ends every descendant of the launcher
+  (`reins_tools::launch::end_descendants`), so a process the worker started in a session or group of its own
+  (`setsid`) goes too. On Windows the runtime itself
   is in a kill-on-close job object and each launcher holds one for the tree it starts ([Platforms](#platforms)).
   An embedder of `serve` that sets no launcher starts workers directly: they then outlive a runtime that is
   killed until they see their input end, `workers.limits` is refused at setup, and the level `sandbox` is not
@@ -488,7 +597,14 @@ start one, it can only use the tools of the registered ones.
   script controllers do this loop. A continuation is single-use, bound to its run, kept for `mcp.continuation_ms`
   and at most `mcp.continuations` of them. Roots are answered inside the call when `roots` is set (off by
   default, since it discloses a local path); a server that sends a kind of request the settings did not declare
-  fails the call with `data.reason` `undeclared_input`.
+  fails the call with `data.reason` `undeclared_input`. A `sampling` request whose messages hold images (revision
+  1.4) becomes a `model` action whose request carries `image` blocks: the role's provider must declare the chat
+  feature `image`, otherwise that model call fails with `validation_failed`, `data.reason`
+  `unsupported_feature`, `data.feature` `image`.
+* **Output schemas** (revision 1.4). A tool whose server declares an `outputSchema` lists it in `run_info`: the
+  tool's `output_schema` is the wrapper `{"content", "structured"}` (`content` required, nothing else allowed) with
+  the server's schema under `$defs.mcp_output`, which `structured` refers to by its `$id` when it has one and by
+  `#/$defs/mcp_output` otherwise. A tool whose server declares none has no `output_schema`.
 
 ## Child runs (section 10.11)
 
@@ -732,8 +848,16 @@ its environment: it holds only what the requests carry.
 
 * **Announce.** `POST /v1/workers/{worker}/hello` with a `WorkerAnnouncement` makes the announcement in effect for
   the name until the next one or the end of the process. The answer is the runtime's version and the capabilities
-  it supports for workers, `deadline` and the worker capabilities `durable_leases` and `policies` (listed last)
-  among them; the set a run of the worker uses is the base set plus what both name. A name listed
+  it supports for workers, `deadline`, `run_info` and the worker capabilities `durable_leases`, `policies`,
+  `provide` and `artifacts` (listed last) among them; the set a run of the worker uses is the base set plus what both name, or,
+  for a controller that declares `capabilities` in an announcement that lists `provide` (revision 1.4), base ∪
+  (declared ∩ what the runtime supports). An announcement that declares a member `provide` permits without
+  listing `provide` is `invalid_message` at that member. Announcing again is how a remote worker changes what it
+  serves (G2 over HTTP): a tool it adds can be named by later runs, a tool it withdraws refuses later starts and
+  fails a call of a run that resolved it with `unsupported_capability`, `data.capability` `tool:<name>`,
+  without leasing it. An announcement that lists `provide` and leaves out a controller's `capabilities`, a
+  model's `features`, `context_builders` or `observers` keeps them from the announcement it replaces when that
+  one listed `provide` too, as for policies below. A name listed
   twice in one list of `provides` is `invalid_message` at the second one.
 * **Policies served by remote workers** (revision 1.4). An announcement may list `provides.policies` only when its
   `capabilities` list `policies` (else `invalid_message` at `/provides/policies`). A worker that serves a policy
@@ -759,8 +883,9 @@ its environment: it holds only what the requests carry.
   back to the front with its `id`), or waits; 204 when there is none (with `Retry-After: 1` when the principal's
   waits or leases are all taken; a `Lease` never carries it). `wait_ms` goes in the body: no remote-worker step
   takes a query parameter (any one is `invalid_message` at `/<name>`). A request the announcement in effect cannot
-  serve (a tool it no longer provides, a capability the run uses that it did not announce) fails its call with
-  `unsupported_capability` instead of being leased. The `Lease` holds the complete `decide` or `invoke` message,
+  serve (a tool it no longer provides, a capability the run uses that it did not announce, or that the set the
+  announcement declares for the run's controller lacks) fails its call with `unsupported_capability` instead of
+  being leased. The `Lease` holds the complete `decide` or `invoke` message,
   its `deadline_ms` (an `invoke`'s always, a `decide`'s when the run negotiated `deadline`) being what is left of
   it when the lease is granted; a request whose `Lease` would be larger than 16 MiB fails
   with `internal` when it is made and is never queued, as a request too large for a line fails on a pipe. Before the `Lease` of a call to a tool that is not
@@ -814,6 +939,24 @@ its environment: it holds only what the requests carry.
   after the time it would have expired (then 410 `unknown`). A lease is restored only while fewer than
   `http.limits.leases_total` are held; one beyond that reconciles as `unknown`. A mark written before revision 1.4
   (without `durable`) also reconciles as `unknown`.
+* **Context builders, observers and model features** (section 7.9, revision 1.4). An announcement that lists
+  `provide` may list `context_builders` and `observers` and declare `features` for its models; they are leased as
+  `invoke`s of `context:<name>` and `observer:<name>`, like those of a process worker. A builder request whose
+  lease expired is leased again; an observer batch is not (its events count in the next batch's `dropped`), so a
+  lost batch is never delivered twice.
+* **Artifacts** (sections 7.10 and 11.6, revision 1.4). An announcement that lists the worker capability
+  `artifacts` may, while it holds a lease, read with `GET /v1/workers/{worker}/leases/{lease}/artifacts/{ref}`
+  (query parameters `run`, `offset`, `limit`; the answer is an `ArtifactResult`) and store with `POST
+  /v1/workers/{worker}/leases/{lease}/artifacts` (body `{"kind", "content", "encoding"?, "media_type"?}`, the
+  answer an `ArtifactRef`), with the same scope and bounds as a process worker: a leased `decide` reads, a leased
+  tool call reads and puts. The lease is examined first, as for `renew` (410 `unknown`, `answered`, `expired`).
+  Errors: 400 `unsupported_capability` (`data.capability` `artifacts`) when the announcement under which the
+  request was leased did not list it; 409 `conflict`, `data.reason` `not_in_flight`, `data.lease`, for a leased
+  request that allows no such step (a put on a `decide`, any step on a model call, policy query, builder or
+  observer) or whose call ended; 404 `not_found` with `data.ref` for a reference out of scope; 422
+  `validation_failed`, `data.reason` `too_large` or `too_many`, `data.bound` the `artifacts.*` setting; 400
+  `invalid_message` for a body that is not an `ArtifactPut` (a `kind` that is not `json`, `text`, `log` or `binary` at
+  `/kind`). A put is stored durably before it is answered (`tests/lease_restart.rs` crashes at that write).
 * **Mixing.** One run may use process workers and remote workers together; in mixed mode the pipe host can start
   such runs too (`tests/remote_workers.rs` runs a remote controller with a tool of a Python process worker). An
   HTTP principal's runs never reach what the pipe host serves (`tests/mixed_mode.rs`).
@@ -845,6 +988,11 @@ its environment: it holds only what the requests carry.
   startup, waits until its lease lapses (plus the engine's watch interval), reads the run again and recovers it
   once, unless the owner renewed its lease meanwhile or another process took the run. The work is bounded by the
   runs active at startup, one retry each, in one task that ends with the process.
+* **Run directories.** The directory of a run's workspace copies (`<state_dir>/workspaces/runs/<run>`, made before
+  its workers start where the sandbox works, so that a sandboxed worker can write there) does not outlive a start that failed: when opening
+  the run fails after it was made (a worker whose `hello` fails or changes in the sandbox, an MCP server that does
+  not start), it is removed if it is still empty, and so is an empty one when the run is no longer active here. A
+  directory another activation of the same run is still opening or using is left alone.
 * **`retry_after_ms`.** `conflict` `run_owned` (an operation on a run another process holds) carries
   `data.retry_after_ms`: the milliseconds until that lease expires, 0 when it already has (section 8.9).
 * **Retention** (section 10.3, revision 1.4). With `retention.workspaces_after_ms` or `retention.runs_after_ms`
@@ -887,20 +1035,21 @@ writes to a host, and every message the test worker receives, is validated again
 | File | What it covers |
 |---|---|
 | `tests/host.rs` | `hello` (versions, capabilities, `children` offered unless `children.enabled` is false, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
-| `tests/served.rs` | Host-served controllers (`controller` member), host tools declaring `process` disabled under `isolation.peer_claims` `refuse` (`isolation_unavailable`, `not_contained`) and invoked under `accept`, every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
-| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping; policies served by a process worker (revision 1.4): a query answered by the worker, one it does not answer (denied), a policy it does not provide (`validation_failed` at `start`), and a pipe host without `worker_policies` (`unsupported_capability`). |
-| `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the resident launcher (the server's parent is the launcher, whose parent is the runtime; both end with it), refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable); a server reached over Streamable HTTP with its bearer token (`tests/support/mcp_http.rs` runs `adapters/mcp/tests/fixtures/http_server.py`); a script controller of `reins_core::script` on the host's side whose `mcp_call` meets `input_required`, asks the host with an `input` action and continues the call through the companion tool `mcp.fx`; roots not declared unless the settings enable them (`undeclared_input`), and the companion refused for a server without elicitation or sampling. |
+| `tests/provide.rs` | Revision 1.4 on a pipe: `run_info` sent to a controller that negotiated it (the run's tools in config order, model roles, `verify`, `grants`, controller options, and no binding options), absent without the capability, over `controllers.run_info_bytes` refused at `start` with no run created; per-controller capability sets declared in `provide` (a run of a controller that declares `signal` accepts it on a connection that did not negotiate it; recovery on a connection whose controller declares less fails); `provide` adding a controller and tool for later runs and withdrawing them, all or nothing (`invalid_message` at the item, nothing changed), without the capability and before `hello`, `host.max_tools` (the items of `hello` count), withdrawn tools, models, policies and controllers for active runs (no request sent; a reply to an in-flight `decide` accepted), a replaced tool keeping its old specification for an active run; 1025 pipelined `provide` requests applied in read order, and 100 `provide` requests racing a `start`. |
+| `tests/served.rs` | Host-served controllers (`controller` member), host tools declaring `process` disabled under `isolation.peer_claims` `refuse` (`isolation_unavailable`, `not_contained`) and invoked under `accept`, every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, , and section 7.9 and 7.10 of revision 1.4: a host context builder assembling the model input (its `args`, `options`, items and a read-only workspace handle; no handle without `fs.read`), a builder provided twice refusing `start`, host observers receiving redacted events and unable to change the run, a slow observer losing the oldest events and counting them in `dropped`, an observer provided after `start` seeing later runs only, a host tool putting an artifact during its call with `put_artifact` (the result names it, the bounds of `artifacts.*`), and `put_artifact` refused without the capability and for an `invoke` not in flightthe `recover` setting). |
+| `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping; policies served by a process worker (revision 1.4): a query answered by the worker, one it does not answer (denied), a policy it does not provide (`validation_failed` at `start`), and a pipe host without `worker_policies` (`unsupported_capability`); per-controller capability sets (revision 1.4) of a worker that lists `provide`, ignored without it, a result that declares them without `provide` failing the handshake, and ; `artifact` and `put_artifact` requests of a worker (revision 1.4) following the call in flight (a `decide` reads, a tool call reads and puts, nothing after the reply), refused without the capability (`unsupported_capability`) and for a call that allows neither (`not_in_flight`); a worker's context builder and observer serving its run.declared capabilities ignored without a handshake. |
+| `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the resident launcher (the server's parent is the launcher, whose parent is the runtime; both end with it), refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable); a server reached over Streamable HTTP with its bearer token (`tests/support/mcp_http.rs` runs `adapters/mcp/tests/fixtures/http_server.py`); a script controller of `reins_core::script` on the host's side whose `mcp_call` meets `input_required`, asks the host with an `input` action and continues the call through the companion tool `mcp.fx`; roots not declared unless the settings enable them (`undeclared_input`), and the companion refused for a server without elicitation or sampling; `run_info_carries_the_mcp_output_schema` (revision 1.4: a tool whose server declares an `outputSchema` lists the wrapper, which validates the call's value; one without has none); `sampling_with_an_image_needs_a_provider_with_the_image_feature` (a sampling request with an image answered through a host model that declares `image`, refused with `unsupported_feature` through one that does not). |
 | `tests/mcp_adversarial.rs` | MCP servers against hostile settings and servers (also `hostile_server.py`): a tool whose effects the settings do not declare is denied with every grant and no policy, with rules for some effect classes, with every class allowed but one, with a rule for another tool, with a path rule, without a workspace, one grant short, when the run does not name it, and when the host is asked and says no; it runs only under a rule naming it (the server's records prove nothing else reached it); two servers with the same tool names and dotted names stay apart; the binary (through its launcher) gives a server the environment baseline and its `env` only, not the runtime's other variables; servers that crash in a call and then while starting again; a refused `start`, a cancelled and a failed run stop the servers they started; a runtime that stops with a call in flight, or while a server is starting, stops promptly and leaves no process behind. |
 | `tests/final_reads.rs` | `events` on a completed, failed or cancelled run returns at once whatever its `wait_ms`, at, beyond and before the last event; a run that is not final still waits. |
-| `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, or loses an event of the log; the same scenarios pass through the unchanged relay); unit tests of the runner (a `hold` reply waits for its `release` or a cancellation; a lease step that fails with a transport failure is sent again after a growing pause; `{gobin}` builds every Go main package into one directory); `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
+| `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, loses an event of the log, forgets the `run_info` of a `decide`, or shows an observer the arguments of a tool call; the same scenarios pass through the unchanged relay); unit tests of the runner (a `hold` reply waits for its `release` or a cancellation; a lease step that fails with a transport failure is sent again after a growing pause; `{gobin}` builds every Go main package into one directory; a scenario whose workers run programs that do not exist fails, naming them as `{repo}/...` or `{gobin}/...`). For revision 1.4 the runner sends, after `hello`, the `provide` that carries what `hello` may not (controller `capabilities`, model `features`, context builders, observers), plays the `provide` step, serves `context:` and `observer:` invocations and a tool's `puts` (`put_artifact` on a pipe, the lease step `artifact_put` over HTTP), and over HTTP announces in two steps when it serves policies or what needs `provide`; `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
 | `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`; on Windows (built by `ci/cross-check.sh`, run on a Windows host) `workers_die_when_the_runtime_is_killed` (its worker runs under `python`, as Windows installs Python), the twin of the Linux test in `adversarial_process.rs`. |
-| `tests/containment.rs` | Linux, with the binary as the resident launcher: a worker whose tools declare `sandbox` is started at `process`, answers `hello`, is started again in the sandbox and remembered (the next run starts it there at once; a worker without such a tool never is); a worker that answers `hello` differently in the sandbox fails `start`; a sandboxed worker writes its own run's workspace copies and local root, and neither another run's copies nor the rest of the state directory, and reaches no socket under `/run` or `XDG_RUNTIME_DIR`; `workers.limits` reach workers and MCP servers (`open_files` read from `/proc/<pid>/limits`); limits without a launcher are refused at setup. |
+| `tests/containment.rs` | Linux, with the binary as the resident launcher: a worker whose tools declare `sandbox` is started at `process`, answers `hello`, is started again in the sandbox and remembered (the next run starts it there at once; a worker without such a tool never is); a worker that answers `hello` differently in the sandbox fails `start`; a sandboxed worker writes its own run's workspace copies and local root, and neither another run's copies nor the rest of the state directory, and reaches no socket under `/run` or `XDG_RUNTIME_DIR`; `workers.limits` reach workers and MCP servers (`open_files` read from `/proc/<pid>/limits`); limits without a launcher are refused at setup; a worker that fails `start` (a changed `hello`), and a run whose start fails after its workers started, leave no run directory behind. |
 | `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
 | `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers; `exec.run` gets `tools.limits` through the launcher. |
 | `tests/allowlist.rs` | The model endpoint allowlist; `mcp_http_token_never_appears_in_events_logs_or_results` (the binary with `--log` and three MCP servers over HTTP, tokens from a file, from a variable, and one the server refuses: no token on standard output, in events, results, errors or the log, and each server got its own). |
 | `tests/adversarial_host.rs` | A host that does not read (reading pauses, bounded backlog), pipelined `artifact` and `events` (16 at a time, a long `wait_ms` takes no place), duplicate ids in flight, the bounds on requests and subscriptions, idempotent `unsubscribe`, many interleaved requests on a multi-threaded runtime, end of input inside a request, lines of exactly 16 MiB (LF and CRLF) and longer, input without a line feed, a table of lines that are not messages, strings with an unpaired surrogate escape (the request fails, the connection stays; one in the `id` is a fault), a task input nested 100 levels (accepted) and 101 and 125 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100, at the value: the floor of free-form values), messages deeper than 128 levels, up to 100 000 (the request fails at the first value too deep, the connection stays; without an `id` it is a fault), a result always fits the line limit on both transports (a `finish` at `results.result_bytes` completes, one byte more fails with `result_too_large` and the events stay readable; a `fail` action or a controller's error reply that fills a line fails with `result_too_large` and `run.failed` stays readable), `results.result_bytes` from the settings reaching the engine, and every error of section 8 where the specification puts it. |
 | `tests/adversarial_served.rs` | Host-served extensions: a reply sent twice (mismatched; the tool counts once), replies of the wrong kind or form, replies racing `cancel`, a `cancel` from another connection followed by a late reply, recovery on a connection without the controller, replies, stream items and decisions with an unpaired surrogate escape (only their request fails). |
-| `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
+| `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays); on Linux, `a_killed_worker_takes_along_what_it_started_in_a_session_of_its_own` (a process the worker started with `setsid` ends when the worker is killed). |
 | `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL, nor does a process it started (Linux: the worker's parent is the launcher, whose parent is the runtime and whose process group holds both). |
 | `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third, `sqlite` settings checked, and `--compact` (the sizes printed; a store in use refused with exit status 1). |
 | `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability; a listener handed over on an address that is not loopback refused; a `start` the settings do not allow is `denied` with `data.source` `settings`. |
@@ -909,8 +1058,8 @@ writes to a host, and every message the test worker receives, is validated again
 | `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed; and, after the state they need, `events/not-own-run` (a run another principal started, as a principal with `"runs": "own"`) and `announce/policies` (the second announcement of a worker that serves a policy). |
 | `tests/http_process.rs` | The binary over HTTP (Unix): a run on SQLite waiting for approval, the runtime killed with SIGKILL and restarted with `--recover` on the same file; the client resolves the request, the remote worker announces again and the run completes; SIGTERM, the address file removed, no token in any file; bad settings stop the runtime before it listens without showing a token; with `log` on, tokens misused every way (the other role, nearly right, another scheme, two spaces, in the query, doubled), a resolution for another identity, a mismatched reply and an expired lease leave no token or `Bearer` in the log or the events; a worker name and version with line feeds, an escape sequence and a bidirectional override reach the log escaped, on one line. |
 | `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, the pipe host reaches the runs of a principal limited to its own, and a child of a run started over HTTP (`a_child_of_an_http_run_does_not_use_pipe_host_extensions`) calls the remote worker's tool, never the pipe host's. |
-| `tests/lease_restart.rs` | Durable leases across a restart on SQLite (two runtime processes on one file): a lease renewed after the restart, a delta, a reply that is applied (`effect.reconciled` `applied`, `tool.completed`) and its duplicate `answered`; a reply that arrives before the run is recovered; a lease without `durable_leases` (`unknown`); a restored lease that expires or is answered with an error (`unknown`); the bound `leases_total` on restored leases; another principal's steps on a restored lease (410 `unknown`); a run cancelled after the restart (409 `cancelled`, its place given back); renewals capped at the tool deadline; ended restored leases forgotten unless their reply may still be taken; a restored lease closed at the reconciliation's deadline (504 `deadline_exceeded`); crash cases with the store fault injector (`reins_core::testing::FaultyStore`): a crash once the `x-lease` mark is stored and before the `Lease` reaches the worker (`unknown`, never leased again, with and without `durable_leases`), and a crash at the commit of `tool.completed` after the worker's reply was acknowledged (`unknown` when the commit is lost, `applied` once when it took effect; never leased again). |
-| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown; a remote worker's tool declaring isolation disabled under `isolation.peer_claims` `refuse`; policies served by a remote worker (revision 1.4): the double announcement, `provides.policies` without the capability refused, policy queries leased as `invoke` `policy:<name>` (denied once the worker announces again with an empty list of policies), and a restarting instance whose first announcement does not withdraw the policy that another instance serves (rule K). |
+| `tests/lease_restart.rs` | Durable leases across a restart on SQLite (two runtime processes on one file): a lease renewed after the restart, a delta, a reply that is applied (`effect.reconciled` `applied`, `tool.completed`) and its duplicate `answered`; a reply that arrives before the run is recovered; a lease without `durable_leases` (`unknown`); a restored lease that expires or is answered with an error (`unknown`); the bound `leases_total` on restored leases; another principal's steps on a restored lease (410 `unknown`); a run cancelled after the restart (409 `cancelled`, its place given back); renewals capped at the tool deadline; ended restored leases forgotten unless their reply may still be taken; a restored lease closed at the reconciliation's deadline (504 `deadline_exceeded`); crash cases with the store fault injector (`reins_core::testing::FaultyStore`): a crash once the `x-lease` mark is stored and before the `Lease` reaches the worker (`unknown`, never leased again, with and without `durable_leases`), and a crash at the commit of `tool.completed` after the worker's reply was acknowledged (`unknown` when the commit is lost, `applied` once when it took effect; never leased again); `a_crash_at_the_artifact_put_of_a_leased_call_loses_nothing_the_worker_was_told` (revision 1.4: the store write of an `artifact_put` step fails or the process dies after it: the worker gets `internal`, no reference; after the restart the idempotent call is leased again, the same put gives the same reference, and the run completes with the artifact stored once). |
+| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown; a remote worker's tool declaring isolation disabled under `isolation.peer_claims` `refuse`; policies served by a remote worker (revision 1.4): the double announcement, `provides.policies` without the capability refused, policy queries leased as `invoke` `policy:<name>` (denied once the worker announces again with an empty list of policies), and a restarting instance whose first announcement does not withdraw the policy that another instance serves (rule K); per-controller capability sets (revision 1.4): a decide is not leased when the controller's own set lacks a capability of the run, an announcement that leaves out the declared set keeps it when both list `provide` and not otherwise; a remote worker updating what it serves by announcing again (a tool added for later runs; withdrawn, a later start refused and a resolved run's call failing with `unsupported_capability` without a lease); artifacts of leased requests (revision 1.4: a leased tool call puts and reads, a leased `decide` only reads, the errors of the lease steps); a remote worker's context builder and observer (a lost observer batch is not leased again and counts in `dropped`); a remote worker's model serving the chat features it declares (an image request leased to a model that declares `image`, `unsupported_feature` for one that does not). |
 | `tests/http_tenants.rs` | Run-scoped principals (revision 1.4): a principal with `"runs": "own"` finds every other run missing on every route that names a run, answered byte for byte as an unknown run, while its own runs and those of principals with `"runs": "all"` are reached; `resolve` checks the run before the identity; a run without an owner mark (started on a pipe or before revision 1.4) is missing for it; the origin, owner and announcement marks are part of the commit that creates the run; `remote_workers` denies a `start` naming another worker. |
 | `tests/recovery_takeover.rs` | Startup recovery and takeover (revision 1.4): with a manual clock, a run held by an owner of unknown state is recovered once its lease lapses, a run whose owner renews its lease or that another process took is left alone, and `run_owned` carries `retry_after_ms`; the binary on SQLite (Unix): a runtime killed with SIGKILL has its run taken over at once by a second process with `--recover`, wherever the tool step was killed, and without the owner locks the lease is honoured. |
 | `tests/retention.rs` | Retention (revision 1.4): the sweeper releases the workspaces of final runs, then removes the runs; a removed run is `not_found` on both transports; a sweep that removed runs gives pages of the SQLite file back. The sweeper's passes, cursor, an interrupted sweep and trees of child runs (reclaimed together, children first; a child never alone; an orphan as a root; a tree interrupted before its root finished by the next sweep) are unit tests in `src/retention.rs`. |
@@ -940,8 +1089,13 @@ The worker tests use `python3` and skip a language whose interpreter (`node` 22.
 * Retention removes what the store and the state directory hold for a run; it does not reach copies a host made
   (artifacts it downloaded, diffs it applied). The sweeper runs in every process that has the settings: on a store
   shared by several processes, set them in one.
-* The sandbox of a worker covers the whole worker, so it loses the network for all of its tools. A run whose
-  start fails after its sandboxed worker started keeps an empty directory under `<state_dir>/workspaces/runs`.
+* The sandbox of a worker covers the whole worker, so it loses the network for all of its tools.
+* A context builder's `deadline_ms` is the role's `model_ms`: the engine counts the assembly against the model
+  call's own deadline, and the protocol gives builders no deadline of their own. Observers get at most once
+  delivery; a process worker, which serves one run, observes that run only, a remote worker every run that names
+  it, and the host every run it serves.
+* Artifacts a call puts count against `artifacts.run_bytes` only while the run is active in this process: a run
+  recovered elsewhere starts counting again.
 * `workers.limits` and `tools.limits` are refused on Windows (not built; see [Platforms](#platforms)).
 * The gaps found while building the runtime are listed in
   [docs/missing-primitives.md](../docs/missing-primitives.md#step-5-reins-runtime).

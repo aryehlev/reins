@@ -90,8 +90,11 @@ for pending in &result.pending {
   action's type, name and argument hash, so a script that breaks the rule fails the run with
   `controller_failed` instead of continuing from a wrong position. The cost is O(n²) in-memory script work over
   n steps; no effect is ever repeated. The journal is bounded (1 MiB of JSON by default,
-  `with_journal_limit` to change it). Scripts negotiate `emit`, `input`, `checkpoint` and `workspaces`; they do
-  not negotiate `signal`, `verify` or `children`.
+  `with_journal_limit` to change it). Scripts negotiate `emit`, `input`, `checkpoint`, `workspaces`,
+  `children` (`ctx.spawn`, `ctx.join`) and `run_info` (`ctx.run_info()`); they do not negotiate `signal` or
+  `verify`. `ctx.structured(role, name, fields, schema)` asks a model role for a structured answer (section
+  7.7) and journals it as an ordinary `model` entry. `ScriptController::decide` does not yet pass the
+  request's `run_info` to the script (`decide_with_run_info` does); that wiring belongs to the script module.
 
 Native controllers get no shortcut: their decisions are checked against the negotiated capabilities and the
 decide-reply schema exactly as a worker's reply would be.
@@ -103,7 +106,7 @@ All are `Send + Sync` and object-safe (`async-trait`); every one can be replaced
 | Trait | Role | In this crate |
 |---|---|---|
 | `Controller` | `decide(DecideCall) -> Decision`; `decide_within(DecideCall, deadline_ms, CancelToken)`, which the engine calls with the time it waits for the reply when the run negotiated `deadline` (default: `decide`; `DecideCall::to_request_within` gives the wire request with `deadline_ms`); `capabilities()` (default: base set). A `ControllerFactory` builds one from `config.controller.options` (`EngineBuilder::controller_factory`); when it refuses them, `start` fails with `validation_failed` (stage `config`) carrying the factory's error as `data.cause` and its JSON pointer, made relative to the params of `start`, as `data.path` (`/max_repairs` becomes `/config/controller/options/max_repairs`). A `RunControllerFactory` (`EngineBuilder::run_controller_factory`, revision 1.4) is called instead with a `ControllerSetup` (`options`, the run, the run's resolved `tools` in the order of `config.tools`, the chat features of each model role, `verify_require()`), after the run's tools, providers, policy, builder and observers are resolved, at start and at every activation; registering one name as both kinds is refused at `build`. `DecideCall` (now `#[non_exhaustive]`, built with `DecideCall::new`) carries `run_info` when the controller declares `Capability::RunInfo` and `artifacts`, a read-only handle (see below) | `FnController`, `ScriptedController`, `script::ScriptController`, `reference::{OnePass, Repair}` |
-| `ModelProvider` | `call(ModelCall, DeltaSink, CancelToken) -> ModelOutput { value, usage }`; `chat_features()` (revision 1.4, default none): the features of section 7.7 it accepts in a canonical chat request (`structured`, `image`, `document`, `tools`, ...), which the engine checks before the call and reports in `run_info.models` | `ScriptedProvider` (`with_features`) |
+| `ModelProvider` | `call(ModelCall, DeltaSink, CancelToken) -> ModelOutput { value, usage }`; `chat_features()` (revision 1.4, default none): the features of section 7.7 it accepts in a canonical chat request (`structured`, `image`, `document`), which the engine checks before the call and reports in `run_info.models` | `ScriptedProvider` (`with_features`) |
 | `Tool` | `spec()`, `paths(args)`, `patch(args)`, `invoke(ToolCall, ProgressSink, CancelToken) -> ToolOutput { value, evidence }`, `reconcile(ToolCall)` (default `Unknown`), asked after a restart and also when `invoke` of a tool that is not idempotent reports `unknown_outcome`; `reconcile_within(ToolCall, CancelToken)` is what the engine calls, with a token cancelled when it stops waiting (its reason `DeadlineExceeded` at the tool deadline), for a tool that hands the reconciliation to another party and must tell it why (default: `reconcile`). `ToolCall.base_hashes` carries the content hashes the call was authorized against; a patch tool applies on those, not on whatever the files hold by then. `patch_ref(args)` (revision 1.4) names the diff of a joined child a call applies instead of a text (`workspace.apply_patch` with `diff_ref`): the engine resolves it before the policy is asked (`not_joined`, `unknown_diff`, `not_a_diff`, `too_large`, and `stale_revision` when it overlaps what changed since its base revision), then treats the call as a patch (paths from `patch_paths(text)` or `diff::paths`, `patch_ref` and `base_hashes` on the approval) and gives the text in `ToolCall.patch`. `ToolCall.artifacts` (revision 1.4) is the call's writable artifact handle while the call is in flight (`None` outside an engine and for `reconcile`) | `ScriptedTool`, `FnTool` |
 | `Policy` | `decide(PolicyQuery) -> PolicyDecision` for `{"kind": "host"}` policies; `decide_within(PolicyQuery, deadline_ms, CancelToken)` is what the engine calls, with the time it waits and a token cancelled with the run (default: `decide`); static rules are evaluated by the engine (`policy::evaluate`) | `FnPolicy` |
 | `ContextBuilder` | `assemble(ContextRequest) -> AssembledContext`; invoked before every model attempt when `config.context` is present, with every open workspace of the run. `context` without `builder` uses the one registered as `default`, which is `WorkspaceFiles` unless the application registers another. `WorkspaceFiles` keeps a canonical chat request (section 7.7) canonical by appending the files to `system` (`context::files_section`); other arguments get them in `context`. What a builder returns is checked before the call (revision 1.4): more than `context_items` candidate items, or arguments that were a chat request and no longer parse as one, fail the call with `model_failed` whose `data.cause` is `validation_failed` (stage `output`, path `/items` with `reason` `too_many`, or `/args`) | `WorkspaceFiles` |
@@ -376,7 +379,7 @@ machine has it, the tool does not run inside it) or `workspace` (the workspace k
 ## What peers see and serve (revision 1.4)
 
 * **Run information.** A controller that declares `Capability::RunInfo` gets `DecideCall.run_info` (the wire
-  `run_info` of section 6.2): the run's tools as the engine resolved them, in the order of `config.tools`,
+  `run_info` of section 6.1): the run's tools as the engine resolved them, in the order of `config.tools`,
   each model role with the features every binding of it supports (the intersection of the providers'
   `chat_features`), `verify`, `grants` and the controller's options. It is computed once per activation and
   shared by every request of it (one `Arc`), and never stored: after a recovery it describes the new
@@ -391,8 +394,9 @@ machine has it, the tool does not run inside it) or `workspace` (the workspace k
   `Referenced` (`Artifacts::referenced(collect_refs(&request, max))`, for a wire peer: what its request
   names, plus what the same call created). After `close()`, and for a read-only handle's `put`, every use is
   `conflict` with `data.reason` `not_in_flight` and `data.invoke`; a reference outside the scope, an `x-`
-  reference or a missing one is `not_found`. A tool call gets a writable handle, closed when the call ends; a
-  decide call a read-only one; a model call's media are read through a read-only one. A put the store refuses
+  reference or a missing one is `not_found`. A closed handle holds no store, so a handle a tool or a test
+  kept never keeps the store of a dropped engine open. A tool call gets a writable handle, closed when the call
+  ends or its task is dropped; a decide call a read-only one; a model call's media are read through a read-only one. A put the store refuses
   counts nothing; after a crash, the artifact of a call whose completion was not committed is an orphan the
   host can still read, and a reconciliation can look for it (it gets no handle).
 * **Structured answers.** A canonical chat request with `structured: {name, schema}` is checked before the
@@ -401,16 +405,21 @@ machine has it, the tool does not run inside it) or `workspace` (the workspace k
   otherwise `validation_failed`, stage `input`, path `/structured/schema`; nothing remote is fetched). The
   answer must carry `structured` (otherwise `model_failed`, `reason` `no_structured_output`, after which a
   fallback binding is tried) that validates (otherwise `validation_failed`, stage `output`, path
-  `/structured...`).
+  `/structured...`). `structured` cannot be combined with `tools`: such a request is refused before the call
+  (`validation_failed`, stage `input`, path `/structured`).
 * **Media.** Image and document blocks need the provider's `image` or `document` feature. Before the call the
   engine resolves each block's source to `base64` with its media type: an `artifact` source is read from the
   run (or a descendant named by `run`), a `base64` source must decode; a block in an `assistant` message is
   refused (`validation_failed`, stage `input`, the block's path), a source that cannot be read is refused at
-  `.../source` with the read error as `data.cause`, bad base64 at `.../source/data`. The record keeps the
+  `.../source` with the read error as `data.cause`, bad base64 at `.../source/data`, and a source its block
+  does not accept at `.../source` (an image takes `image/png`, `image/jpeg`, `image/gif` or `image/webp`, a
+  document `application/pdf` or `text/plain`, and only a document takes a `text` source; an artifact's media
+  type is checked once it is read). The record keeps the
   reference, never the bytes. A failure before the call commits `model.failed` without `model.started` and
   does not try a fallback.
-* **Observers per run** come from `Extensions::observers` (above); an engine's own observers still see every
-  run.
+* **Observers per run** come from `Extensions::observers` (above). They receive the run's durable events
+  only, never the ephemeral `model.delta` and `tool.progress`; an engine's own observers still see every run
+  and its deltas.
 
 Settings (clamped into their bounds; the runtime names them as in the first column):
 
@@ -485,7 +494,7 @@ setting) and `data.size`.
 | `tests/retention.rs` | `ended_ms` is the time a run became final (completed or cancelled) and never moves; `final_runs` and `eligible` follow it; released workspaces keep the result and the events; a deleted run is `not_found` for every operation; a running run is not deleted. |
 | `tests/marks.rs` | Marks are stored with the run; the bounds are accepted; a reference outside `x-`, too many marks, a mark too large and a repeated reference are refused with `internal` and create nothing. |
 | `tests/run_info.rs` | `run_info` lists exactly the run's tools in order, is absent without the capability, is shared by every request of an activation, is never stored, describes the new resolution after a recovery, and its bound refuses a start and fails a recovered run; a run-aware factory sees the run's tools, and its refusal refuses the start; features are the intersection of a role's bindings; the bound and `children.join_bytes` are clamped together; a controller registered as both kinds is refused. |
-| `tests/models.rs` | An unsupported feature is refused before the call; structured answers validated, a schema that does not compile refused, a missing one tries the fallback; a builder that adds an image is checked; free-form arguments are not; an artifact source resolved to its bytes (the record keeps the reference), an image in an assistant message, bad base64, the media bounds, an artifact of another run. |
-| `tests/context.rs` | Observers a resolver serves for one run see that run only, redacted as the engine's own; a resolver that cannot serve them refuses the start; `context.items` and a chat request that a builder breaks fail the call before the provider. |
-| `tests/artifacts.rs` | A tool puts an artifact and a later call reads it; a decide call reads but cannot put; a handle kept after its call refuses every use; puts per call bounded; the limits clamped; another run's artifact is not found. |
+| `tests/models.rs` | An unsupported feature is refused before the call; structured answers validated, a schema that does not compile refused, a missing one tries the fallback; a builder that adds an image is checked; free-form arguments are not; `structured` with `tools` refused; an artifact source resolved to its bytes (the record keeps the reference), an image in an assistant message, bad base64, sources their block does not accept, the media bounds, an artifact of another run. |
+| `tests/context.rs` | Observers a resolver serves for one run see that run only, redacted as the engine's own, and never its deltas; a resolver that cannot serve them refuses the start; `context.items` and a chat request that a builder breaks fail the call before the provider. |
+| `tests/artifacts.rs` | A tool puts an artifact and a later call reads it; a decide call reads but cannot put; a handle kept after its call refuses every use; puts per call bounded; the limits clamped; another run's artifact is not found; a put the store refuses fails the tool and no event names its reference; a handle kept after its call, or after the engine was dropped mid-call, holds no store. |
 | `tests/extensions.rs` | A worker policy allows, defers and denies, never falls back to a host policy of the same name, is refused at start at `/config/policy/worker` and `/config/policy/name`, and denies once its worker is gone. Controllers built from their options (a factory's refusal keeps its `data.path`, relative to the run configuration, and its error as `data.cause`), a resolver serving a worker controller, workers, tools, providers and policies at start and at recovery, the default context builder, every workspace for a builder, a patch readable by its policy and applied only on the authorized content, agent bindings with fallback. |

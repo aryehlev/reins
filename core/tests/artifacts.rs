@@ -4,19 +4,23 @@
 
 mod support;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use reins_core::artifacts::{ArtifactLimits, Artifacts};
-use reins_core::controller::{Controller, DecideCall, Decision};
+use reins_core::controller::{Controller, DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
-use reins_core::store::Store;
+use reins_core::store::{
+    ArtifactRecord, Commit, EffectRecord, FinalRuns, MemoryStore, Reclaimed, RunHead, Store,
+    StoreError, StoredRun,
+};
 use reins_core::tool::{FnTool, ToolOutput};
-use reins_protocol::common::{PutKind, RunStatus};
+use reins_protocol::common::{ArtifactKind, PutKind, RunStatus};
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::host::ResultResult;
-use reins_protocol::ident::{ArtifactId, RunId};
-use reins_protocol::ErrorObject;
+use reins_protocol::ident::{ArtifactId, EffectId, RunId};
+use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Value};
 use support::*;
 
@@ -378,4 +382,313 @@ impl ArtifactIdOf {
         .descriptor
         .reference
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A put the store refuses (section 7.10, the design's durability row "put fails")
+
+/// A memory store that refuses the first `refusals` artifact puts, as a full disk would.
+struct Refusing {
+    inner: MemoryStore,
+    refusals: AtomicUsize,
+}
+
+#[async_trait]
+impl Store for Refusing {
+    async fn create(&self, commit: Commit) -> Result<u64, StoreError> {
+        self.inner.create(commit).await
+    }
+    async fn load(&self, run: &RunId) -> Result<Option<StoredRun>, StoreError> {
+        self.inner.load(run).await
+    }
+    async fn head(&self, run: &RunId) -> Result<Option<RunHead>, StoreError> {
+        self.inner.head(run).await
+    }
+    async fn commit(&self, commit: Commit) -> Result<u64, StoreError> {
+        self.inner.commit(commit).await
+    }
+    async fn events(
+        &self,
+        run: &RunId,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<Value>, StoreError> {
+        self.inner.events(run, after, limit).await
+    }
+    async fn effect(
+        &self,
+        run: &RunId,
+        effect: &EffectId,
+    ) -> Result<Option<EffectRecord>, StoreError> {
+        self.inner.effect(run, effect).await
+    }
+    async fn artifact(
+        &self,
+        run: &RunId,
+        reference: &str,
+    ) -> Result<Option<ArtifactRecord>, StoreError> {
+        self.inner.artifact(run, reference).await
+    }
+    async fn put_artifact(&self, run: &RunId, artifact: ArtifactRecord) -> Result<(), StoreError> {
+        let refused = self
+            .refusals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if refused {
+            return Err(StoreError::Unavailable("the disk is full".into()));
+        }
+        self.inner.put_artifact(run, artifact).await
+    }
+    async fn acquire(
+        &self,
+        run: &RunId,
+        owner: &str,
+        now_ms: u64,
+        until_ms: u64,
+    ) -> Result<u64, StoreError> {
+        self.inner.acquire(run, owner, now_ms, until_ms).await
+    }
+    async fn release(&self, run: &RunId, owner: &str) -> Result<(), StoreError> {
+        self.inner.release(run, owner).await
+    }
+    async fn runs(&self) -> Result<Vec<RunId>, StoreError> {
+        self.inner.runs().await
+    }
+    async fn final_runs(
+        &self,
+        ended_before_ms: u64,
+        after: Option<&RunId>,
+        limit: usize,
+    ) -> Result<FinalRuns, StoreError> {
+        self.inner.final_runs(ended_before_ms, after, limit).await
+    }
+    async fn delete_run(&self, run: &RunId) -> Result<(), StoreError> {
+        self.inner.delete_run(run).await
+    }
+    async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
+        self.inner.reclaim(pages).await
+    }
+}
+
+/// `keep`: puts `args.note` as text and returns its ref; a put that fails fails the tool with
+/// `tool_failed` and the put's error as `data.cause`.
+fn keep() -> FnTool {
+    FnTool::new(
+        spec(json!({
+            "name": "keep",
+            "description": "Keeps a note.",
+            "input_schema": {"type": "object"},
+            "effects": [],
+            "idempotent": true
+        })),
+        |call, _, _| async move {
+            let artifacts = call.artifacts.clone().expect("an engine gives a handle");
+            let note = call.args["note"].as_str().unwrap().as_bytes().to_vec();
+            match artifacts.put(PutKind::Text, None, note).await {
+                Ok(put) => Ok(ToolOutput::new(json!({"ref": put.reference}))),
+                Err(error) => Err(ErrorObject::new(
+                    ErrorCode::ToolFailed,
+                    "the note could not be kept",
+                )
+                .with_cause(&error)),
+            }
+        },
+    )
+}
+
+/// Keeps `first`; when that fails, keeps `second` and finishes with its output.
+fn keeping(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => {
+            json!({"type": "tool", "name": "keep", "args": {"note": "first"}})
+        }
+        ControllerEvent::Tool { result: Err(_), .. } => {
+            json!({"type": "tool", "name": "keep", "args": {"note": "second"}})
+        }
+        ControllerEvent::Tool {
+            result: Ok(output), ..
+        } => json!({"type": "finish", "output": output.value}),
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {other:?}")}})
+        }
+    };
+    Ok(Decision::new(call.state.clone(), action(next)))
+}
+
+#[tokio::test]
+async fn a_put_the_store_refuses_fails_the_tool_and_leaves_no_ref() {
+    let harness = Harness::new();
+    let store = Arc::new(Refusing {
+        inner: harness.store.clone(),
+        refusals: AtomicUsize::new(1),
+    });
+    let engine = harness
+        .builder()
+        .store(store.clone() as Arc<dyn Store>)
+        .controller("c", controller(FnController::new(keeping)))
+        .tool(tool(keep()))
+        .build()
+        .unwrap();
+    let run = engine
+        .start(start_params(
+            "r",
+            json!({}),
+            None,
+            config(json!({
+                "version": 1,
+                "controller": {"kind": "builtin", "name": "c"},
+                "tools": ["keep"],
+                "policy": {"default": "allow"}
+            })),
+        ))
+        .await
+        .unwrap()
+        .run;
+    let result = settle(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let events = all_events(&engine, &run).await;
+    // The refused put failed the first call: `tool_failed` with the put's `internal` as cause.
+    let failed: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool.failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{events:?}");
+    let error = &failed[0]["error"];
+    assert_eq!(error["code"], "tool_failed", "{error}");
+    assert_eq!(error["data"]["cause"]["code"], "internal", "{error}");
+    // The content of the refused put is not stored, and no event names its ref.
+    let lost = ArtifactRecord::new(ArtifactKind::Text, None, b"first".to_vec())
+        .descriptor
+        .reference;
+    assert!(harness
+        .store
+        .artifact(&run, lost.as_str())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(!Value::Array(events.clone())
+        .to_string()
+        .contains(lost.as_str()));
+    // The next call's put counted from zero and its ref resolves.
+    let kept = result.output.unwrap()["ref"].as_str().unwrap().to_owned();
+    let record = harness.store.artifact(&run, &kept).await.unwrap().unwrap();
+    assert_eq!(record.content, b"second");
+}
+
+/// Waits, bounded, until nothing holds the store any more.
+async fn released(store: &std::sync::Weak<dyn Store>) -> bool {
+    for _ in 0..500 {
+        if store.strong_count() == 0 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// `stall`: keeps its handle, then never returns.
+fn stall(kept: Kept) -> FnTool {
+    FnTool::new(
+        spec(json!({
+            "name": "stall",
+            "description": "Never returns.",
+            "input_schema": {"type": "object"},
+            "effects": [],
+            "idempotent": true
+        })),
+        move |call, _, _| {
+            let kept = kept.clone();
+            async move {
+                kept.lock()
+                    .unwrap()
+                    .push(call.artifacts.clone().expect("an engine gives a handle"));
+                std::future::pending::<()>().await;
+                Ok(ToolOutput::new(json!({})))
+            }
+        },
+    )
+}
+
+#[tokio::test]
+async fn a_handle_kept_after_its_call_holds_no_store() {
+    let harness = Harness::new();
+    let kept = Kept::default();
+    let answers = Arc::new(Mutex::new(Answers::default()));
+    let store: Arc<dyn Store> = Arc::new(harness.store.clone());
+    let weak = Arc::downgrade(&store);
+    let engine = harness
+        .builder()
+        .store(store)
+        .controller("c", controller(Reading(answers.clone())))
+        .tool(tool(note(kept.clone())))
+        .tool(tool(recall()))
+        .build()
+        .unwrap();
+    let (_, result) = noted(&engine, "r", json!("kept")).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    drop(engine);
+    // The tool kept its handle; the call is over, so the handle lets the store go with the
+    // engine (a process that drops an engine closes its database).
+    assert_eq!(kept.lock().unwrap().len(), 1);
+    assert!(released(&weak).await, "a kept handle still holds the store");
+    let handle = kept.lock().unwrap()[0].clone();
+    let error = handle
+        .put(PutKind::Text, None, b"late".to_vec())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.data.as_ref().unwrap()["reason"], "not_in_flight");
+}
+
+#[tokio::test]
+async fn an_engine_dropped_mid_call_closes_the_calls_handle() {
+    let harness = Harness::new();
+    let kept = Kept::default();
+    let store: Arc<dyn Store> = Arc::new(harness.store.clone());
+    let weak = Arc::downgrade(&store);
+    let engine = harness
+        .builder()
+        .store(store)
+        .controller(
+            "c",
+            controller(FnController::new(|call: DecideCall| {
+                Ok(Decision::new(
+                    call.state.clone(),
+                    action(json!({"type": "tool", "name": "stall", "args": {}})),
+                ))
+            })),
+        )
+        .tool(tool(stall(kept.clone())))
+        .build()
+        .unwrap();
+    engine
+        .start(start_params(
+            "r",
+            json!({}),
+            None,
+            config(json!({
+                "version": 1,
+                "controller": {"kind": "builtin", "name": "c"},
+                "tools": ["stall"],
+                "policy": {"default": "allow"}
+            })),
+        ))
+        .await
+        .unwrap();
+    let mut rounds = 0;
+    while kept.lock().unwrap().is_empty() {
+        rounds += 1;
+        assert!(rounds < 500, "the tool was never called");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The call never returns: the engine goes away in the middle of it, and its handle with it.
+    drop(engine);
+    assert!(
+        released(&weak).await,
+        "an aborted call's handle still holds the store"
+    );
+    let handle = kept.lock().unwrap()[0].clone();
+    assert!(!handle.is_open());
 }

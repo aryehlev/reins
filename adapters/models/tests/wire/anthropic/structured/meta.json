@@ -1,0 +1,58 @@
+{
+  "chat_request": {
+    "max_tokens": 500,
+    "messages": [
+      {
+        "content": "Review the change.",
+        "role": "user"
+      }
+    ],
+    "structured": {
+      "description": "A review.",
+      "name": "review",
+      "schema": {
+        "properties": {
+          "reasons": {
+            "items": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "revise"
+            ]
+          }
+        },
+        "required": [
+          "verdict",
+          "reasons"
+        ],
+        "type": "object"
+      }
+    }
+  },
+  "expected": {
+    "deltas": 0,
+    "stop": "end",
+    "structured": {
+      "reasons": [
+        "tests pass"
+      ],
+      "verdict": "approve"
+    },
+    "text": "",
+    "tool_calls": [],
+    "usage": {
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_tokens": 60,
+      "output_tokens": 15
+    }
+  },
+  "recorded": "2026-12-21",
+  "source": "synthetic"
+}

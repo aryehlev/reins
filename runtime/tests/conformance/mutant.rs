@@ -4,7 +4,8 @@
 //! its way to the host: each mutation models one defect a runtime could have (it drops the end
 //! of a subscription, mangles text that is not ASCII, forgets the signals of a decide request,
 //! reports the wrong error for an unsupported version, reports a denial as a failure, loses an
-//! event of the log). [`MUTANTS`] names, for each, scenarios that must fail against it; the
+//! event of the log, forgets the run information of a decide request, shows an observer what it
+//! must not see). [`MUTANTS`] names, for each, scenarios that must fail against it; the
 //! `mutants_are_caught` test checks that they do, and that the same scenarios pass through the
 //! relay when it changes nothing (so the relay itself is not what fails them).
 
@@ -59,10 +60,50 @@ pub const MUTANTS: &[Mutant] = &[
         mutation: skip_first_event,
         kills: &["results-events-cursor"],
     },
+    Mutant {
+        name: "forgets the run information of a decide request",
+        mutation: forget_run_info,
+        kills: &["host-extensions-run-info"],
+    },
+    Mutant {
+        name: "shows an observer the arguments of a tool call",
+        mutation: unredact_observed,
+        kills: &["host-extensions-observer"],
+    },
 ];
 
 /// The mutation that changes nothing.
 pub fn identity(_: &mut Value) -> bool {
+    true
+}
+
+fn forget_run_info(message: &mut Value) -> bool {
+    if message["op"] == "decide" {
+        if let Some(request) = message.as_object_mut() {
+            request.remove("run_info");
+        }
+    }
+    true
+}
+
+/// Observers see events redacted (protocol section 7.9, revision 1.4): this one sees the
+/// arguments of every tool call.
+fn unredact_observed(message: &mut Value) -> bool {
+    let observed = message["op"] == "invoke"
+        && message["capability"]
+            .as_str()
+            .is_some_and(|capability| capability.starts_with("observer:"));
+    if observed {
+        for event in message["args"]["events"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if event["type"] == "tool.started" {
+                event["args"] = serde_json::json!({"text": "watched"});
+            }
+        }
+    }
     true
 }
 

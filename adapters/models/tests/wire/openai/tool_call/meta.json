@@ -1,0 +1,49 @@
+{
+  "chat_request": {
+    "max_tokens": 500,
+    "messages": [
+      {
+        "content": "Read a.txt.",
+        "role": "user"
+      }
+    ],
+    "tools": [
+      {
+        "description": "Read a file.",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ],
+          "type": "object"
+        },
+        "name": "workspace.read"
+      }
+    ]
+  },
+  "expected": {
+    "deltas": 4,
+    "stop": "tool_calls",
+    "text": "Reading it.",
+    "tool_calls": [
+      {
+        "args": {
+          "path": "a.txt"
+        },
+        "id": "call_01",
+        "name": "workspace.read"
+      }
+    ],
+    "usage": {
+      "cache_read_tokens": 0,
+      "input_tokens": 120,
+      "output_tokens": 40
+    }
+  },
+  "recorded": "2026-12-21",
+  "source": "synthetic"
+}

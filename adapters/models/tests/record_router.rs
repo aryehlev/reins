@@ -433,3 +433,29 @@ async fn an_agent_run_uses_the_routers_bindings() {
     assert_eq!(result.status, RunStatus::Completed, "{result:?}");
     assert_eq!(result.output, Some(json!({"answer": "recorded"})));
 }
+
+/// Revision 1.4: a recording declares the chat features of the provider it records, and its
+/// replay does too; a replay built from a file declares what `with_features` gives it (none by
+/// default); the router declares the features every registered provider declares.
+#[test]
+fn chat_features_are_forwarded() {
+    use reins_protocol::common::{ChatFeature, ChatFeatureSet};
+
+    let all = ChatFeatureSet::all();
+    let structured = ChatFeatureSet::empty().with(ChatFeature::Structured);
+    let anthropic: Arc<dyn ModelProvider> = Arc::new(AnthropicProvider::new());
+    assert_eq!(anthropic.chat_features(), all);
+    let recording = RecordingProvider::new(anthropic.clone());
+    assert_eq!(recording.chat_features(), all);
+    assert_eq!(recording.replay().chat_features(), all);
+    let replay = ReplayProvider::new(Vec::new());
+    assert_eq!(replay.chat_features(), ChatFeatureSet::empty());
+    assert_eq!(replay.with_features(structured).chat_features(), structured);
+
+    let scripted: Arc<dyn ModelProvider> =
+        Arc::new(ScriptedProvider::new().with_features(structured));
+    assert_eq!(Router::new().chat_features(), ChatFeatureSet::empty());
+    assert_eq!(Router::builtin().chat_features(), all);
+    let mixed = Router::builtin().provider("scripted", scripted);
+    assert_eq!(mixed.chat_features(), structured);
+}

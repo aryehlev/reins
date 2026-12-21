@@ -31,7 +31,8 @@ from .served import (
     ToolCall,
     ToolResult,
 )
-from .types import Evidence, WorkspaceHandle
+from .extensions import CallArtifacts, ContextRequest, ContextValue, ObserverBatch, ProvidedNames, Provision
+from .types import Evidence, NamedItem, ProvidedController, ProvidedModel, ToolSpec, WorkspaceHandle
 
 PROTOCOL_VERSION = 1
 
@@ -50,7 +51,18 @@ _REPLY_DEFINITIONS = {
     "resume": "ResumeReply",
     "result": "ResultReply",
     "artifact": "ArtifactReply",
+    "provide": "ProvideReply",
+    "put_artifact": "PutArtifactReply",
 }
+
+#: The replies a worker gets to its own requests (section 7.10, revision 1.4).
+_WORKER_REPLY_DEFINITIONS = {
+    "artifact": "WorkerArtifactReply",
+    "put_artifact": "WorkerPutArtifactReply",
+}
+
+#: The kinds of what a host or a worker provides, in the order of ``provides``.
+KINDS = ("controllers", "tools", "models", "policies", "context_builders", "observers")
 
 
 # --- transports ----------------------------------------------------------------------------------------------
@@ -322,6 +334,35 @@ def policy_method(policy: Any) -> Callable[[PolicyQuery], Any]:
     raise TypeError(f"{policy!r} is not a policy: it has no decide method and is not callable")
 
 
+def context_builder_method(builder: Any) -> Callable[[ContextRequest], Any]:
+    method = getattr(builder, "assemble", None)
+    if callable(method):
+        return method
+    if callable(builder):
+        return builder
+    raise TypeError(f"{builder!r} is not a context builder: it has no assemble method and is not callable")
+
+
+def observer_method(observer: Any) -> Callable[[ObserverBatch], Any]:
+    method = getattr(observer, "observe", None)
+    if callable(method):
+        return method
+    if callable(observer):
+        return observer
+    raise TypeError(f"{observer!r} is not an observer: it has no observe method and is not callable")
+
+
+def declared(item: Any, attribute: str) -> list[str] | None:
+    """The capabilities a controller or the chat features a model declares (an attribute, or a method returning
+    them), or None when it declares none."""
+    value = getattr(item, attribute, None)
+    if callable(value):
+        value = value()
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    return list(dict.fromkeys(value))
+
+
 def described(items: Mapping[str, Any]) -> list[dict[str, Any]]:
     out = []
     for name in sorted(items):
@@ -341,10 +382,22 @@ class Handlers:
     tools: dict[str, Any] = field(default_factory=dict)
     models: dict[str, Any] = field(default_factory=dict)
     policies: dict[str, Any] = field(default_factory=dict)
+    #: Context builders served as ``context:<name>`` (section 7.9, revision 1.4).
+    context_builders: dict[str, Any] = field(default_factory=dict)
+    #: Observers served as ``observer:<name>`` (section 7.9, revision 1.4).
+    observers: dict[str, Any] = field(default_factory=dict)
     #: Whether a worker (on a pipe or leased over HTTP) listed its policies: it serves them only once the
     #: runtime negotiated the worker capability ``policies`` (sections 7.2 and 11.6, revision 1.4). A host
     #: serves its policies whenever it has some.
     policies_listed: bool = False
+    #: Whether a worker on a pipe negotiated the worker capability ``artifacts`` (section 7.10, revision 1.4): it
+    #: may then send ``artifact`` and ``put_artifact``, and a line from the runtime without ``op`` and ``event``
+    #: is a reply to one of them.
+    artifacts_listed: bool = False
+    #: Names served but not provided, per kind (:data:`KINDS`): left out of ``hello``, of the provide that
+    #: follows it and of a remote worker's announcement until a ``provide`` names them (``deferred`` of
+    #: :func:`reins.aio.connect`), or withdrawn by one.
+    withheld: dict[str, set[str]] = field(default_factory=dict)
 
     @classmethod
     def build(
@@ -353,6 +406,8 @@ class Handlers:
         tools: Any = None,
         models: Mapping[str, Any] | None = None,
         policies: Mapping[str, Any] | None = None,
+        context_builders: Mapping[str, Any] | None = None,
+        observers: Mapping[str, Any] | None = None,
     ) -> "Handlers":
         handlers = cls()
         for name, controller in (controllers or {}).items():
@@ -372,20 +427,183 @@ class Handlers:
         for name, policy in (policies or {}).items():
             policy_method(policy)
             handlers.policies[name] = policy
+        for name, builder in (context_builders or {}).items():
+            context_builder_method(builder)
+            handlers.context_builders[name] = builder
+        for name, observer in (observers or {}).items():
+            observer_method(observer)
+            handlers.observers[name] = observer
         return handlers
 
-    def provides(self, policies: bool = True) -> dict[str, Any]:
-        """What is served, each list only when it is not empty; the policies only with ``policies``."""
+    def add(self, other: "Handlers") -> None:
+        """Serve what ``other`` serves too; an item whose kind and name are served already is replaced."""
+        for kind in KINDS:
+            getattr(self, kind).update(getattr(other, kind))
+
+    def withhold(self, selection: Mapping[str, Any] | None) -> None:
+        """Leave the names of ``selection`` (per kind) out of what is provided."""
+        for kind, names in _selection(selection).items():
+            self.withheld.setdefault(kind, set()).update(names)
+
+    def release(self, selection: Mapping[str, Any] | None) -> None:
+        """Provide the names of ``selection`` (per kind) again."""
+        for kind, names in _selection(selection).items():
+            self.withheld.get(kind, set()).difference_update(names)
+
+    def _shown(self, kind: str) -> list[str]:
+        withheld = self.withheld.get(kind, set())
+        return sorted(name for name in getattr(self, kind) if name not in withheld)
+
+    def names(self) -> ProvidedNames:
+        """What is provided, per kind, each list sorted (as ``ProvideResult`` reports it)."""
+        return ProvidedNames(**{kind: self._shown(kind) for kind in KINDS})
+
+    def provision(self) -> Provision:
+        """What a host provides with ``provide`` after ``hello`` (revision 1.4), which ``hello`` cannot carry:
+        each controller that declares its capabilities, with them (an empty list too); each model that declares
+        chat features (``features``), with them; every context builder and observer. Each list is sorted by
+        name; descriptions come from the items' ``description``."""
+
+        def description(item: Any) -> str | None:
+            text = getattr(item, "description", None)
+            return text if isinstance(text, str) and text else None
+
+        controllers = [
+            ProvidedController(name, description(self.controllers[name]), capabilities)
+            for name in self._shown("controllers")
+            if (capabilities := declared(self.controllers[name], "capabilities")) is not None
+        ]
+        models = [
+            ProvidedModel(name, description(self.models[name]), features)
+            for name in self._shown("models")
+            if (features := declared(self.models[name], "features"))
+        ]
+        return Provision(
+            controllers=controllers or None,
+            models=models or None,
+            context_builders=[NamedItem(name, description(self.context_builders[name])) for name in self._shown("context_builders")] or None,
+            observers=[NamedItem(name, description(self.observers[name])) for name in self._shown("observers")] or None,
+        )
+
+    def provision_for(self, selection: Mapping[str, Any]) -> Provision:
+        """The items of the served names of ``selection`` (per kind, :data:`KINDS`) as ``hello`` and the provide
+        that follows it would send them together: a controller with its declared capabilities, a tool with its
+        spec, a model with its chat features, a policy, a context builder or an observer with its description.
+        A name that is not served is ``not_found`` with ``data.kind`` and ``data.name``."""
+
+        def description(item: Any) -> str | None:
+            text = getattr(item, "description", None)
+            return text if isinstance(text, str) and text else None
+
+        chosen = _selection(selection)
+        for kind, names in chosen.items():
+            for name in names:
+                if name not in getattr(self, kind):
+                    raise Error(Code.NOT_FOUND, f"this connection serves no {kind} item {name!r}", data={"kind": kind, "name": name})
         out: dict[str, Any] = {}
-        if self.controllers:
-            out["controllers"] = described(self.controllers)
-        if self.tools:
-            out["tools"] = [served_tool.spec.to_json() for served_tool in self.tools.values()]
-        if self.models:
-            out["models"] = described(self.models)
-        if self.policies and policies:
-            out["policies"] = described(self.policies)
+        if chosen.get("controllers"):
+            out["controllers"] = [
+                ProvidedController(name, description(self.controllers[name]), declared(self.controllers[name], "capabilities"))
+                for name in sorted(chosen["controllers"])
+            ]
+        if chosen.get("tools"):
+            out["tools"] = [_spec_of(self.tools[name]) for name in sorted(chosen["tools"])]
+        if chosen.get("models"):
+            out["models"] = [
+                ProvidedModel(name, description(self.models[name]), declared(self.models[name], "features") or None)
+                for name in sorted(chosen["models"])
+            ]
+        for kind in ("policies", "context_builders", "observers"):
+            if chosen.get(kind):
+                items = getattr(self, kind)
+                out[kind] = [NamedItem(name, description(items[name])) for name in sorted(chosen[kind])]
+        return Provision(**out)
+
+    def provides(self, policies: bool = True, extended: bool = False) -> dict[str, Any]:
+        """What is provided, each list only when it is not empty; the policies only with ``policies``. With
+        ``extended`` (the worker capability ``provide`` is negotiated, revision 1.4), each controller that declares
+        its capabilities lists them, each model that declares chat features lists them, and the context builders
+        and observers are listed."""
+        out: dict[str, Any] = {}
+        controllers = self._shown("controllers")
+        if controllers:
+            items = described({name: self.controllers[name] for name in controllers})
+            if extended:
+                for item in items:
+                    capabilities = declared(self.controllers[item["name"]], "capabilities")
+                    if capabilities is not None:
+                        item["capabilities"] = capabilities
+            out["controllers"] = items
+        withheld_tools = self.withheld.get("tools", set())
+        tools = [name for name in self.tools if name not in withheld_tools]
+        if tools:
+            out["tools"] = [_spec_of(self.tools[name]).to_json() for name in tools]
+        models = self._shown("models")
+        if models:
+            items = described({name: self.models[name] for name in models})
+            if extended:
+                for item in items:
+                    features = declared(self.models[item["name"]], "features")
+                    if features:
+                        item["features"] = features
+            out["models"] = items
+        policies_shown = self._shown("policies")
+        if policies_shown and policies:
+            out["policies"] = described({name: self.policies[name] for name in policies_shown})
+        if extended:
+            for kind in ("context_builders", "observers"):
+                names = self._shown(kind)
+                if names:
+                    out[kind] = described({name: getattr(self, kind)[name] for name in names})
         return out
+
+    def needs_provide(self) -> bool:
+        """Whether something served needs the capability ``provide`` to be provided (revision 1.4)."""
+        return not self.provision().empty()
+
+
+def _spec_of(served_tool: Any) -> ToolSpec:
+    return served_tool.spec
+
+
+def names_of(provision: Any) -> dict[str, list[str]]:
+    """The names per kind of a :class:`~reins.Provision` (or a mapping of the same shape): each item's
+    ``name``, or the item itself when it is a string."""
+    if provision is None:
+        return {}
+    out: dict[str, list[str]] = {}
+    for kind in KINDS:
+        items = provision.get(kind) if isinstance(provision, Mapping) else getattr(provision, kind, None)
+        if not items:
+            continue
+        names = []
+        for item in items:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, Mapping):
+                names.append(str(item.get("name")))
+            else:
+                names.append(str(getattr(item, "name")))
+        out[kind] = names
+    return out
+
+
+def _selection(selection: Any) -> dict[str, list[str]]:
+    """Names per kind from a mapping, a :class:`~reins.Withdrawal` or a :class:`~reins.ProvidedNames`."""
+    if selection is None:
+        return {}
+    if not isinstance(selection, Mapping):
+        selection = {kind: getattr(selection, kind, None) for kind in KINDS}
+    out: dict[str, list[str]] = {}
+    for kind, names in selection.items():
+        if kind not in KINDS:
+            raise ValueError(f"{kind!r} is not a kind of provided item ({', '.join(KINDS)})")
+        if names is None:
+            continue
+        if isinstance(names, str):
+            raise TypeError(f"the names of {kind} are a list, not a string")
+        out[kind] = [str(name) for name in names]
+    return out
 
 
 @dataclass
@@ -452,6 +670,9 @@ class Connection:
         self.reader_done = asyncio.Event()
         self.writer_done = asyncio.Event()
         self.describe: Callable[[Error], Awaitable[Error]] | None = None
+        #: Makes the artifacts of a request in flight (section 7.10): ``(msg_id, request, create)``. A remote
+        #: worker's lease transport replaces it with the lease steps.
+        self.call_artifacts: Callable[[str, dict[str, Any], bool], CallArtifacts | None] = self._connection_artifacts
         self._writer_task = self._loop.create_task(self._write_loop())
         self._reader_task = self._loop.create_task(self._read_loop())
 
@@ -577,7 +798,10 @@ class Connection:
                 return
             self.cancel_inbound(msg_id)
             return
-        if self.role == "worker" or has_op or "event" in message:
+        # A worker that negotiated artifacts sends requests of its own: a line without op and event is a reply
+        # to one of them (section 7.10). Without the capability every line from the runtime is a request.
+        replies = self.role == "host" or self.handlers.artifacts_listed
+        if not replies or has_op or "event" in message:
             if not id_ok:
                 self._fault(Error(Code.INVALID_MESSAGE, f"{self.peer} sent a request without a string id"))
                 return
@@ -672,6 +896,7 @@ class Connection:
             )
             return
         call = DecideCall.from_json(message)
+        call.artifacts = self.call_artifacts(msg_id, message, False)
         method = controller_method(controller)
 
         async def run(entry: _Inbound) -> dict[str, Any]:
@@ -733,6 +958,7 @@ class Connection:
                 id=message["id"], run=message["run"], tool=name, args=args, deadline=deadline,
                 effect=message.get("effect"), workspace=workspace, options=message.get("options"),
             )
+            call.artifacts = self.call_artifacts(msg_id, message, True)
 
             async def run_tool(entry: _Inbound) -> dict[str, Any]:
                 call.cancelled = entry.cancelled
@@ -791,6 +1017,57 @@ class Connection:
                 return {"v": PROTOCOL_VERSION, "id": msg_id, "value": decision.to_json()}
 
             self._serve(msg_id, deadline, Code.INTERNAL, f"the policy {name}", run_policy)
+        elif kind == "context":
+            builder = self.handlers.context_builders.get(name)
+            if builder is None:
+                unsupported()
+                return
+            issues = self._validator.issues(_schema.definition("adapter.schema.json", "ContextArgs"), args)
+            if issues:
+                issue = issues[0]
+                self.send_error(msg_id, invalid(f"the context args: {issue.path or 'the args'}: {issue.reason}", "/args" + issue.path))
+                return
+            request = ContextRequest.from_invoke(message, name, deadline)
+            assemble = context_builder_method(builder)
+
+            async def run_context(entry: _Inbound) -> dict[str, Any]:
+                request.cancelled = entry.cancelled
+                assembled = await call_handler(assemble, request)
+                if isinstance(assembled, Mapping) and not isinstance(assembled, ContextValue):
+                    assembled = ContextValue.from_json(dict(assembled))
+                if not isinstance(assembled, ContextValue):
+                    raise Error(Code.INTERNAL, f"the context builder returned {type(assembled).__name__}, not a ContextValue")
+                value = _encode_value(assembled, Code.INTERNAL, "the value of the context builder")
+                issues = self._validator.issues(_schema.definition("adapter.schema.json", "ContextValue"), value)
+                if issues:
+                    issue = issues[0]
+                    raise Error(
+                        Code.INTERNAL,
+                        f"the value of the context builder is not valid: {issue.path or 'the value'}: {issue.reason}",
+                        data={"path": "/value" + issue.path},
+                    )
+                return {"v": PROTOCOL_VERSION, "id": msg_id, "value": value}
+
+            self._serve(msg_id, deadline, Code.INTERNAL, f"the context builder {name}", run_context)
+        elif kind == "observer":
+            observer = self.handlers.observers.get(name)
+            if observer is None:
+                unsupported()
+                return
+            issues = self._validator.issues(_schema.definition("adapter.schema.json", "ObserverArgs"), args)
+            if issues:
+                issue = issues[0]
+                self.send_error(msg_id, invalid(f"the observer args: {issue.path or 'the args'}: {issue.reason}", "/args" + issue.path))
+                return
+            batch = ObserverBatch.from_invoke(message, name, deadline)
+            observe = observer_method(observer)
+
+            async def run_observer(entry: _Inbound) -> dict[str, Any]:
+                batch.cancelled = entry.cancelled
+                await call_handler(observe, batch)
+                return {"v": PROTOCOL_VERSION, "id": msg_id, "value": {}}
+
+            self._serve(msg_id, deadline, Code.INTERNAL, f"the observer {name}", run_observer)
         else:
             unsupported()
 
@@ -922,7 +1199,38 @@ class Connection:
 
     def next_id(self) -> str:
         self._next += 1
-        return f"h{self._next}"
+        return f"{'w' if self.role == 'worker' else 'h'}{self._next}"
+
+    def _connection_artifacts(self, msg_id: str, message: dict[str, Any], create: bool) -> CallArtifacts:
+        """The artifacts of a request that arrived on this connection: host operations on the host connection,
+        worker requests on a worker's (section 7.10)."""
+        run = message.get("run", "") if isinstance(message.get("run"), str) else ""
+        host = self.role == "host"
+
+        def check() -> None:
+            if not host and not self.handlers.artifacts_listed:
+                raise Error(
+                    Code.UNSUPPORTED_CAPABILITY,
+                    "the worker capability artifacts was not negotiated with the runtime",
+                    data={"capability": "artifacts"},
+                )
+
+        async def put(params: dict[str, Any]) -> Any:
+            check()
+            return await self.request("put_artifact", {"invoke": msg_id, **params})
+
+        async def read(ref: str, of_run: str | None, offset: int | None, limit: int | None) -> Any:
+            check()
+            params: dict[str, Any] = {"run": of_run or run, "ref": ref} if host else {"invoke": msg_id, "ref": ref}
+            if not host and of_run is not None:
+                params["run"] = of_run
+            if offset is not None:
+                params["offset"] = offset
+            if limit is not None:
+                params["limit"] = limit
+            return await self.request("artifact", params)
+
+        return CallArtifacts(msg_id, run, create=create, put=put, read=read, loop=self._loop)
 
     async def request(self, op: str, params: Any, subscription: Any = None) -> Any:
         if self.error is not None:
@@ -970,7 +1278,11 @@ class Connection:
                 first = issues[0]
                 return None, invalid(f"the error reply to {op} does not validate: {first.path or 'the message'}: {first.reason}", first.path)
             return None, Error.from_json(message["error"])
-        issues = self._validator.issues(_schema.definition("host.schema.json", _REPLY_DEFINITIONS[op]), message)
+        if self.role == "worker":
+            definition = _schema.definition("adapter.schema.json", _WORKER_REPLY_DEFINITIONS[op])
+        else:
+            definition = _schema.definition("host.schema.json", _REPLY_DEFINITIONS[op])
+        issues = self._validator.issues(definition, message)
         if issues:
             first = issues[0]
             return None, invalid(f"the reply to {op} does not validate: {first.path or 'the message'}: {first.reason}", first.path)

@@ -5,7 +5,10 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
-__all__ = ["Code", "CODES", "Error", "ConnectionClosed", "code_of", "registered", "application_code"]
+__all__ = [
+    "Code", "CODES", "Error", "ConnectionClosed", "MAX_RETRY_AFTER", "code_of", "is_run_owned", "registered",
+    "application_code", "retry_after",
+]
 
 
 class Code:
@@ -228,3 +231,42 @@ def describe_repr(exc: BaseException) -> str:
 def code_of(error: BaseException | None) -> str:
     """The code of an :class:`Error`, or ``""``."""
     return error.code if isinstance(error, Error) else ""
+
+
+#: The longest wait :func:`retry_after` returns, in seconds.
+MAX_RETRY_AFTER = 3600.0
+
+
+def is_run_owned(error: BaseException | None) -> bool:
+    """Whether the error is a ``conflict`` with ``data.reason`` ``run_owned``: another live process owns the run
+    (section 10.3); :func:`retry_after` says how long its lease may still last."""
+    return isinstance(error, Error) and error.code == Code.CONFLICT and isinstance(error.data, Mapping) and error.data.get("reason") == "run_owned"
+
+
+def retry_after(error: BaseException | None) -> float | None:
+    """How long, in seconds, until the lease of the process that owns the run expires, after which a ``resume``
+    can take the run over: ``data.retry_after_ms`` of a ``run_owned`` conflict (sections 4.3 and 10.3, revision
+    1.4), as the runtime that answered sees it. None for any other error, and when the member is absent (the
+    runtime does not know, or predates revision 1.4) or is not a non-negative integer. The value is at most
+    :data:`MAX_RETRY_AFTER`. A runtime may take a run over sooner (it may prove the owner has ended), so this is the
+    longest sensible wait, not the shortest::
+
+        try:
+            await client.resume(run)
+        except reins.Error as error:
+            wait = reins.retry_after(error)
+            if wait is None:
+                raise
+            await asyncio.sleep(wait)  # another process owns the run for at most this long
+    """
+    if not is_run_owned(error):
+        return None
+    assert isinstance(error, Error) and isinstance(error.data, Mapping)
+    value = error.data.get("retry_after_ms")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf")) or not value.is_integer()):
+        return None
+    if value < 0:
+        return None
+    return min(float(value) / 1000.0, MAX_RETRY_AFTER)

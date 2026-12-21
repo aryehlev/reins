@@ -54,6 +54,14 @@ FINAL = ("completed", "failed", "cancelled")
 
 #: The remote worker name the host announces over HTTP.
 HOST_WORKER = "conformance-host"
+#: What the host offers in hello when the scenario's host lists no capabilities: all of version 1 up to deadline
+#: (conformance/README.md, "The host"), without run_info and the host capabilities of revision 1.4.
+DEFAULT_CAPABILITIES = [
+    "model", "tool", "finish", "fail", "input", "checkpoint", "signal", "emit", "children", "verify", "workspaces",
+    "budget", "deadline",
+]
+#: The kinds of items a host provides (protocol section 8.15).
+KINDS = ("controllers", "tools", "models", "policies", "context_builders", "observers")
 #: The endpoint's principals other than the host, by the scenario's name for them ("unknown" has none: its
 #: token is in no settings).
 PRINCIPALS = {
@@ -146,6 +154,32 @@ def placeholders(doc: dict[str, Any], tmp: str, gobin: str | None = None) -> dic
     return values
 
 
+def missing_programs(doc: Any, values: dict[str, str]) -> list[str]:
+    """The programs and scripts that the scenario's worker commands name (``config.workers`` and
+    ``remote_workers``) and that do not exist: an absolute executable, and every argument in the repository or in
+    ``{gobin}``, sorted."""
+    roots = [values["{repo}"]] + ([values["{gobin}"]] if "{gobin}" in values else [])
+    missing: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            command = value.get("command")
+            if isinstance(command, list) and command and all(isinstance(item, str) for item in command):
+                for index, item in enumerate(command):
+                    named = os.path.isabs(item) and (index == 0 or any(item.startswith(root + os.sep) for root in roots))
+                    if named and not os.path.exists(item):
+                        missing.add(item)
+            for member in value.values():
+                walk(member)
+        elif isinstance(value, list):
+            for member in value:
+                walk(member)
+
+    walk(doc.get("steps", []))
+    walk(doc.get("remote_workers", {}))
+    return sorted(missing)
+
+
 def substitute(value: Any, values: dict[str, str]) -> Any:
     """Replace the placeholders in every string value."""
     if isinstance(value, str):
@@ -174,13 +208,34 @@ class Problem(Exception):
 
 
 class Record:
-    def __init__(self) -> None:
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
         self.invoked = 0
         self.cancelled = 0
         self.requests: list[Any] = []
 
     def view(self) -> dict[str, Any]:
-        return {"invoked": self.invoked, "cancelled": self.cancelled, "requests": list(self.requests)}
+        view = {"invoked": self.invoked, "cancelled": self.cancelled, "requests": list(self.requests)}
+        if self.kind == "observer":
+            # The events of all the observer's batches in arrival order, however the runtime cut them.
+            view["events"] = [event for request in self.requests for event in request.get("events", [])]
+        return view
+
+
+class Served:
+    """A served handler with what it declares: a controller's ``capabilities`` or a model's ``features`` (revision
+    1.4), which the binding provides after hello."""
+
+    def __init__(self, handler: Callable[..., Any], **declared: Any):
+        self.handler = handler
+        for name, value in declared.items():
+            setattr(self, name, value)
+
+    def decide(self, call: Any) -> Any:
+        return self.handler(call)
+
+    def call(self, call: Any, delta: Any) -> Any:
+        return self.handler(call, delta)
 
 
 class Host:
@@ -202,7 +257,7 @@ class Host:
         return self.problems[0] if self.problems else None
 
     def _record(self, kind: str, name: str) -> Record:
-        return self.records.setdefault((kind, name), Record())
+        return self.records.setdefault((kind, name), Record(kind))
 
     def _notify(self) -> None:
         self._changed.set()
@@ -263,13 +318,18 @@ class Host:
         return section if isinstance(section, dict) else {}
 
     def options(self) -> dict[str, Any]:
-        """The keyword arguments of ``aio.connect`` and ``aio.attach`` that serve the host."""
+        """The keyword arguments of ``aio.connect``, ``aio.attach`` and ``aio.connect_http`` that serve the host."""
         options: dict[str, Any] = {}
         capabilities = self.spec.get("capabilities")
-        options["capabilities"] = list(capabilities) if isinstance(capabilities, list) else list(reins.ALL_CAPABILITIES)
+        options["capabilities"] = list(capabilities) if isinstance(capabilities, list) else list(DEFAULT_CAPABILITIES)
         controllers = self.section("controllers")
         if controllers:
-            options["controllers"] = {name: self._controller(name, controllers[name]) for name in sorted(controllers)}
+            served_controllers: dict[str, Any] = {}
+            for name in sorted(controllers):
+                decide = self._controller(name, controllers[name])
+                declared = controllers[name].get("capabilities")
+                served_controllers[name] = Served(decide, capabilities=list(declared)) if isinstance(declared, list) else decide
+            options["controllers"] = served_controllers
         tools = self.section("tools")
         if tools:
             served = []
@@ -288,10 +348,24 @@ class Host:
             options["tools"] = served
         models = self.section("models")
         if models:
-            options["models"] = {name: self._model(name, models[name]) for name in sorted(models)}
+            served_models: dict[str, Any] = {}
+            for name in sorted(models):
+                generate = self._model(name, models[name])
+                features = models[name].get("features")
+                served_models[name] = Served(generate, features=list(features)) if isinstance(features, list) else generate
+            options["models"] = served_models
         policies = self.section("policies")
         if policies:
             options["policies"] = {name: self._policy(name, policies[name]) for name in sorted(policies)}
+        builders = self.section("context_builders")
+        if builders:
+            options["context_builders"] = {name: self._context_builder(name, builders[name]) for name in sorted(builders)}
+        observers = self.section("observers")
+        if observers:
+            options["observers"] = {name: self._observer(name, observers[name]) for name in sorted(observers)}
+        deferred = self.section("deferred")
+        if deferred:
+            options["deferred"] = {kind: list(names) for kind, names in deferred.items() if kind in KINDS}
         return options
 
     def _controller(self, name: str, spec: dict[str, Any]) -> Callable[[reins.DecideCall], Any]:
@@ -333,12 +407,15 @@ class Host:
         replies = spec.get("replies", [])
         return replies[min(index, len(replies) - 1)]
 
-    async def _answer(self, kind: str, name: str, reply: dict[str, Any], request: Any, call: Any, progress: Any) -> tuple[Any, list[Any]]:
+    async def _answer(self, kind: str, name: str, reply: dict[str, Any], request: Any, call: Any, progress: Any,
+                      before: Callable[[], Any] | None = None) -> tuple[Any, list[Any]]:
         for delta in reply.get("progress", []):
             try:
                 progress(expand(delta, {}, request))
             except ScenarioError as exc:
                 self.problem(f"{kind} {name}: {exc}")
+        if before is not None:
+            await before()
         if reply.get("block"):
             await self._block(kind, name, call)
         if isinstance(reply.get("hold"), str):
@@ -364,7 +441,7 @@ class Host:
 
     async def _block(self, kind: str, name: str, call: Any) -> None:
         """Never answer: wait until the call is cancelled (counted) or its deadline passes, at most 60 s."""
-        remaining = call.remaining()
+        remaining = call.remaining() if hasattr(call, "remaining") else None
         try:
             await asyncio.sleep(min(60.0, 60.0 if remaining is None else remaining))
         except asyncio.CancelledError:
@@ -376,15 +453,66 @@ class Host:
         raise reins.Error(reins.Code.DEADLINE_EXCEEDED, f"{kind} {name} was not cancelled")
 
     def _tool(self, name: str, spec: dict[str, Any]) -> Callable[..., Any]:
+        puts = spec.get("puts")
+
         async def invoke(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
             request: dict[str, Any] = {"args": wire(call.args)}
             if call.workspace is not None:
                 request["workspace"] = wire(call.workspace)
+            if isinstance(puts, list):
+                request["puts"] = []
             index = self.invoked("tool", name, request)
-            value, evidence = await self._answer("tool", name, self._reply(spec, index), request, call, progress)
+
+            async def put_all() -> None:
+                # Revision 1.4: each put of the tool, in order, after the progress items and before the reply or the
+                # hold; the view (and its record) gains the references.
+                for item in puts or []:
+                    if call.artifacts is None:
+                        self.problem(f"tool {name}: the binding gives the call no artifacts")
+                        raise reins.Error(reins.Code.INTERNAL, "the call has no artifacts")
+                    try:
+                        ref = await call.artifacts.put(reins.ArtifactPut.from_json(item))
+                    except reins.Error as exc:
+                        self.problem(f"tool {name}: a put failed: {exc.code}: {exc.message}")
+                        raise
+                    request["puts"].append(wire(ref))
+                    self._notify()
+
+            value, evidence = await self._answer(
+                "tool", name, self._reply(spec, index), request, call, progress, put_all if isinstance(puts, list) else None
+            )
             return reins.ToolResult(value, evidence)
 
         return invoke
+
+    def _context_builder(self, name: str, spec: dict[str, Any]) -> Callable[..., Any]:
+        async def assemble(context: reins.ContextRequest) -> Any:
+            args: dict[str, Any] = {"role": context.role, "args": wire(context.args)}
+            if context.max_tokens is not None:
+                args["max_tokens"] = context.max_tokens
+            if context.max_bytes is not None:
+                args["max_bytes"] = context.max_bytes
+            request: dict[str, Any] = {"args": args}
+            if context.options is not None:
+                request["options"] = wire(context.options)
+            if context.workspace is not None:
+                request["workspace"] = wire(context.workspace)
+            index = self.invoked("context_builder", name, request)
+            value, _ = await self._answer("context_builder", name, self._reply(spec, index), request, context, lambda delta: None)
+            return value
+
+        return assemble
+
+    def _observer(self, name: str, spec: dict[str, Any]) -> Callable[..., Any]:
+        async def observe(batch: reins.ObserverBatch) -> None:
+            request: dict[str, Any] = {"events": [wire(event) for event in batch.events]}
+            if batch.dropped:
+                request["dropped"] = batch.dropped
+            index = self.invoked("observer", name, request)
+            if spec.get("replies"):
+                await self._answer("observer", name, self._reply(spec, index), request, batch, lambda delta: None)
+
+        return observe
 
     def _model(self, name: str, spec: dict[str, Any]) -> Callable[..., Any]:
         async def generate(call: reins.ModelCall, delta: Any) -> Any:
@@ -1072,7 +1200,27 @@ class Runner:
             return Outcome(value=members)
         if op == "await":
             return await self.await_(client, run, step)
+        if op == "provide":
+            return await self.provide(client, step)
         raise Problem(f"unknown step {op!r}")
+
+    async def provide(self, client: aio.Client, step: dict[str, Any]) -> Outcome:
+        """The step provide (revision 1.4): the named items of the host as hello and the provide that follows it
+        would send them, and the names to withdraw, through the binding's provide (over HTTP the remote worker
+        announces again)."""
+        provides = step.get("provides")
+        withdraw = step.get("withdraw")
+        try:
+            provision = client.provision_for(provides) if isinstance(provides, dict) else None
+            withdrawal = reins.Withdrawal.from_json(withdraw) if isinstance(withdraw, dict) else None
+        except (TypeError, ValueError, KeyError) as exc:
+            raise Problem(f"the binding cannot express the provide: {exc}") from None
+        except reins.Error as exc:
+            return Outcome(failure=wire(exc))
+        outcome = await outcome_of(client.provide(provision, withdrawal))
+        if outcome.failure is None:
+            outcome.value = {"provides": outcome.value}
+        return outcome
 
     async def subscribe(self, client: aio.Client, run: str, step: dict[str, Any]) -> Outcome:
         count = as_int(step["count"], "count") if "count" in step else -1
@@ -1343,6 +1491,9 @@ async def run_scenario(doc: dict[str, Any], runtime: str, http: bool = False) ->
         except Problem as exc:
             return str(exc)
         doc = substitute(doc, values)
+        missing = missing_programs(doc, values)
+        if missing:
+            return f"the scenario's worker programs are missing: {', '.join(missing)}"
         for path, content in doc.get("files", {}).items():
             target = Path(tmp, *path.split("/"))
             target.parent.mkdir(parents=True, exist_ok=True)

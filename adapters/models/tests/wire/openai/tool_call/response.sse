@@ -1,0 +1,16 @@
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"content":"Reading it."},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"","name":"workspace_read"},"id":"call_01","index":0,"type":"function"}]},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{\"path\": "},"index":0}]},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"\"a.txt\"}"},"index":0}]},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk","usage":{"completion_tokens":40,"prompt_tokens":120,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":160}}
+
+data: [DONE]
+

@@ -34,8 +34,19 @@
 //!   the same signal raised on itself, so that callers see the program's own status. A signal
 //!   the launcher ignores (`SIGPIPE`) becomes exit code 128 plus the signal number.
 //!
-//! A process that leaves the group (`setsid`) is not reached by the group kills; in the sandbox
-//! it is (the sandbox has its own PID namespace).
+//! A process that leaves the group (`setsid`) is not reached by the group kills. On Linux the
+//! launcher is therefore also a **child subreaper** (`PR_SET_CHILD_SUBREAPER`, set before it
+//! starts the program): a descendant whose parent ends is reparented to the launcher instead of
+//! to init, and the launcher reaps every such orphan that ends. When the program ends, and
+//! before it kills its group because its parent is gone, the launcher kills with `SIGKILL`
+//! every process that descends from it, inside its group or not ([`end_descendants`], through
+//! `/proc`), and reaps them. The executor calls [`end_descendants`] on the launcher at the
+//! deadline and on cancellation, before it kills the group, while the launcher is still there
+//! to adopt the orphans. Not reached: the descendants of a launcher that is killed outright (a
+//! signal to it or to its group that it does not survive), which are reparented above it, and
+//! a process that is not a descendant (one started on the command's behalf by a daemon).
+//! macOS has no subreaper: there a `setsid` descendant is not reached. In the sandbox it is
+//! (the sandbox has its own PID namespace).
 //!
 //! **Windows**: the launcher creates a kill-on-close job object (`reins-sys`), assigns itself
 //! to it and only then starts the program, which is therefore in the job from its first
@@ -73,6 +84,28 @@ pub const PARENT_POLL: Duration = Duration::from_millis(100);
 
 /// The exit code of a launcher that could not set up; nothing of the program ran.
 pub const SETUP_FAILED: i32 = 125;
+
+/// Kill with `SIGKILL` every process that descends from the process `pid`, not `pid` itself,
+/// and return once none is left or after a bounded number of passes (Linux, through `/proc`;
+/// elsewhere it does nothing).
+///
+/// Call it on a running launcher before killing its process group: the descendants that left
+/// the group (`setsid`) and whose parent ended were reparented to the launcher, a child
+/// subreaper, so they are still its descendants; once the launcher itself is killed they are
+/// reparented above it and out of reach. Each process is opened as a pidfd and checked again
+/// before it is signalled, so a reused process ID is never hit. It reads `/proc` and sleeps
+/// between passes: call it off the async threads.
+pub fn end_descendants(pid: u32) {
+    #[cfg(target_os = "linux")]
+    if let Some(pid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        unix::end_descendants(pid);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
 
 /// The options of `unshare(1)` the sandbox uses: new user, network, mount and PID namespaces;
 /// the command is PID 1 of its PID namespace, so when it exits (or `unshare` is killed:
@@ -520,7 +553,6 @@ fn cannot_start(program: &OsStr, error: &std::io::Error) -> ! {
 #[cfg(unix)]
 fn launch_main(args: &[OsString]) -> ! {
     use rustix::process::{getpgrp, getpid, setpgid, Signal};
-    use std::os::unix::process::ExitStatusExt;
 
     let (launch, program, program_args) = Launch::parse(args).unwrap_or_else(|error| fail(error));
     launch
@@ -534,6 +566,11 @@ fn launch_main(args: &[OsString]) -> ! {
     }
     unix::set_limit(rustix::process::Resource::Core, 0)
         .unwrap_or_else(|error| fail(format!("cannot disable core dumps: {error}")));
+    // Orphaned descendants (a `setsid` child whose parent ended) are reparented here, where
+    // they are reaped and, when the program ends, killed.
+    #[cfg(target_os = "linux")]
+    rustix::process::set_child_subreaper(Some(me))
+        .unwrap_or_else(|error| fail(format!("cannot become a child subreaper: {error}")));
     if std::os::unix::process::parent_id() != launch.parent {
         fail(format!(
             "its parent process {} has already ended; nothing was started",
@@ -541,8 +578,8 @@ fn launch_main(args: &[OsString]) -> ! {
         ));
     }
     let mut command = unix::child_command(&launch, &program, &program_args);
-    let mut child = match command.spawn() {
-        Ok(child) => child,
+    let program_pid = match command.spawn() {
+        Ok(child) => child.id(),
         Err(error) => cannot_start(&program, &error),
     };
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -550,34 +587,38 @@ fn launch_main(args: &[OsString]) -> ! {
         .name("reins-launcher-wait".to_owned())
         .stack_size(64 * 1024)
         .spawn(move || {
-            let _ = sender.send(child.wait());
+            let _ = sender.send(unix::wait_for(program_pid));
         });
     if let Err(error) = waiter {
         eprintln!("reins launcher: cannot wait for the program: {error}");
-        unix::kill_group(me);
+        unix::kill_all(me);
     }
     let status = loop {
         match receiver.recv_timeout(PARENT_POLL) {
             Ok(Ok(status)) => break status,
             Ok(Err(error)) => {
                 eprintln!("reins launcher: cannot wait for the program: {error}");
-                unix::kill_group(me);
+                unix::kill_all(me);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if std::os::unix::process::parent_id() != launch.parent {
                     // The parent is gone, however it ended: nothing of the group outlives it.
-                    unix::kill_group(me);
+                    unix::kill_all(me);
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => unix::kill_group(me),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => unix::kill_all(me),
         }
     };
     #[cfg(target_os = "linux")]
-    unix::end_leftovers(me);
-    if let Some(code) = status.code() {
+    {
+        unix::end_leftovers(me);
+        unix::end_descendants(me);
+        unix::reap();
+    }
+    if let Some(code) = status.exit_status() {
         std::process::exit(code);
     }
-    let raw = status.signal().unwrap_or(0);
+    let raw = status.terminating_signal().unwrap_or(0);
     if let Some(signal) = Signal::from_named_raw(raw) {
         // Rust's own handlers (stack overflow detection) take the first SIGSEGV or SIGBUS and
         // restore the default, hence the repeats.
@@ -666,7 +707,7 @@ mod unix {
     use std::ffi::{OsStr, OsString};
     use std::process::Command;
 
-    use rustix::process::{Pid, Resource, Rlimit, Signal};
+    use rustix::process::{Pid, Resource, Rlimit, Signal, WaitOptions, WaitStatus};
 
     use super::{Launch, Limits, LIMIT_EXEC, SANDBOX_ARGS, SANDBOX_EXEC};
 
@@ -746,10 +787,34 @@ mod unix {
         Ok(())
     }
 
-    /// `SIGKILL` to the launcher's process group, the launcher included.
-    pub(super) fn kill_group(me: Pid) -> ! {
+    /// `SIGKILL` to every descendant of the launcher (Linux), then to its process group, the
+    /// launcher included.
+    pub(super) fn kill_all(me: Pid) -> ! {
+        #[cfg(target_os = "linux")]
+        end_descendants(me);
         let _ = rustix::process::kill_process_group(me, Signal::KILL);
         super::fail("its process group was killed")
+    }
+
+    /// Wait for the program `pid` and return how it ended. Every other child the launcher
+    /// reaps on the way is an orphaned descendant reparented to it (it is a child subreaper on
+    /// Linux): its status is dropped.
+    pub(super) fn wait_for(pid: u32) -> rustix::io::Result<WaitStatus> {
+        loop {
+            match rustix::process::wait(WaitOptions::empty()) {
+                Ok(Some((child, status))) if child.as_raw_pid().unsigned_abs() == pid => {
+                    return Ok(status)
+                }
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Reap the children that already ended, without waiting.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap() {
+        while let Ok(Some(_)) = rustix::process::wait(WaitOptions::NOHANG) {}
     }
 
     /// How many times the launcher looks for members of its group left behind by the program.
@@ -788,10 +853,106 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     fn in_group(pid: Pid, group: Pid) -> bool {
-        std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid()))
+        stat_of(pid.as_raw_pid())
+            .is_some_and(|stat| stat.pgrp == group.as_raw_pid() && alive(stat.state))
+    }
+
+    /// The `/proc/<pid>/stat` fields of a process, or `None` when it is gone.
+    #[cfg(target_os = "linux")]
+    fn stat_of(pid: i32) -> Option<Stat> {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| parse_stat(&stat))
-            .is_some_and(|(state, pgrp)| pgrp == group.as_raw_pid() && alive(state))
+    }
+
+    /// How many passes [`end_descendants`] makes at most; each kills every descendant it finds,
+    /// so a pass is only needed again for what was started while the previous one ran.
+    #[cfg(target_os = "linux")]
+    const DESCENDANT_PASSES: usize = 64;
+
+    /// How deep a chain of parents [`descends_from`] follows (deeper than any real tree).
+    #[cfg(target_os = "linux")]
+    const MAX_ANCESTRY: usize = 4096;
+
+    /// Kill every live process that descends from `root` (not `root` itself), pass after pass
+    /// until none is found (Linux, through `/proc`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn end_descendants(root: Pid) {
+        for _ in 0..DESCENDANT_PASSES {
+            let found = descendants(root.as_raw_pid());
+            if found.is_empty() {
+                return;
+            }
+            for pid in found.into_iter().filter_map(Pid::from_raw) {
+                let still = || {
+                    stat_of(pid.as_raw_pid()).is_some_and(|stat| alive(stat.state))
+                        && descends_from(pid.as_raw_pid(), root.as_raw_pid())
+                };
+                match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
+                    Ok(pidfd) => {
+                        if still() {
+                            let _ = rustix::process::pidfd_send_signal(&pidfd, Signal::KILL);
+                        }
+                    }
+                    Err(rustix::io::Errno::NOSYS) => {
+                        if still() {
+                            let _ = rustix::process::kill_process(pid, Signal::KILL);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            if root == rustix::process::getpid() {
+                reap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// The live processes whose chain of parents reaches `root`, from one reading of `/proc`.
+    #[cfg(target_os = "linux")]
+    fn descendants(root: i32) -> Vec<i32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let table: std::collections::HashMap<i32, Stat> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter_map(|pid| Some((pid, stat_of(pid)?)))
+            .collect();
+        let mut children: std::collections::HashMap<i32, Vec<i32>> =
+            std::collections::HashMap::new();
+        for (pid, stat) in &table {
+            children.entry(stat.ppid).or_default().push(*pid);
+        }
+        let mut found = Vec::new();
+        let mut queue = vec![root];
+        let mut seen = std::collections::HashSet::from([root]);
+        while let Some(parent) = queue.pop() {
+            for child in children.get(&parent).into_iter().flatten() {
+                if seen.insert(*child) {
+                    queue.push(*child);
+                    if table.get(child).is_some_and(|stat| alive(stat.state)) {
+                        found.push(*child);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether the chain of parents of `pid`, read now, reaches `root`.
+    #[cfg(target_os = "linux")]
+    fn descends_from(pid: i32, root: i32) -> bool {
+        let mut current = pid;
+        for _ in 0..MAX_ANCESTRY {
+            match stat_of(current) {
+                Some(stat) if stat.ppid == root => return true,
+                Some(stat) if stat.ppid > 1 => current = stat.ppid,
+                _ => return false,
+            }
+        }
+        false
     }
 
     #[cfg(target_os = "linux")]
@@ -814,16 +975,26 @@ mod unix {
         !matches!(state, 'Z' | 'X' | 'x')
     }
 
-    /// The state and the process group of a `/proc/<pid>/stat` line. The command name, in
-    /// parentheses, may itself contain spaces and parentheses: the fields follow the last `)`.
+    /// The fields of a `/proc/<pid>/stat` line the launcher reads.
     #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn parse_stat(stat: &str) -> Option<(char, i32)> {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Stat {
+        pub(crate) state: char,
+        pub(crate) ppid: i32,
+        pub(crate) pgrp: i32,
+    }
+
+    /// The state, the parent and the process group of a `/proc/<pid>/stat` line. The command
+    /// name, in parentheses, may itself contain spaces and parentheses: the fields follow the
+    /// last `)`.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn parse_stat(stat: &str) -> Option<Stat> {
         let rest = &stat[stat.rfind(')')? + 1..];
         let mut fields = rest.split_ascii_whitespace();
         let state = fields.next()?.chars().next()?;
-        let _ppid = fields.next()?;
+        let ppid = fields.next()?.parse().ok()?;
         let pgrp = fields.next()?.parse().ok()?;
-        Some((state, pgrp))
+        Some(Stat { state, ppid, pgrp })
     }
 }
 
@@ -981,12 +1152,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stat_lines_are_read_after_the_last_parenthesis() {
+        let stat = |state, ppid, pgrp| Some(unix::Stat { state, ppid, pgrp });
         assert_eq!(
             unix::parse_stat("123 (sleep) S 1 4567 4567 0 -1"),
-            Some(('S', 4567))
+            stat('S', 1, 4567)
         );
-        assert_eq!(unix::parse_stat("9 (a) b) (c) Z 1 77 77"), Some(('Z', 77)));
+        assert_eq!(
+            unix::parse_stat("9 (a) b) (c) Z 31 77 77"),
+            stat('Z', 31, 77)
+        );
         assert_eq!(unix::parse_stat("9 (x"), None);
         assert_eq!(unix::parse_stat("9 (x) R 1"), None);
+        assert_eq!(unix::parse_stat("9 (x) R one 2 2"), None);
     }
 }

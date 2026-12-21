@@ -15,6 +15,7 @@ use reins_models::{Env, Price};
 use reins_protocol::model::{ChatOutput, StopReason};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
+use support::wire::{self, CaseRecord, WireRecorder, RECORDED_MODEL};
 use support::{
     client, collecting_sink, sse_events, MockResponse, MockServer, Part, RecordingSleeper,
 };
@@ -1785,8 +1786,614 @@ async fn the_default_context_builder_produces_requests_the_adapter_accepts() {
     );
 }
 
+// --- Structured output and images and documents (revision 1.4) -------------------------------
+
+fn recorded(args: Value) -> ModelCall {
+    call_with(args, Some("recorded-model"), None)
+}
+
+fn review_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "verdict": {"enum": ["approve", "revise"]},
+            "reasons": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 5}
+        },
+        "required": ["verdict", "reasons"]
+    })
+}
+
+/// `structured` becomes `output_config.format` (json_schema), merged with the options'
+/// `output_config`; the schema is adapted to what the API accepts (`additionalProperties: false`
+/// on objects, unsupported keywords moved into the description). The JSON text is not streamed:
+/// the output carries `structured`, `text` `""` and stop `end`. Text before a server-side
+/// fallback belongs to the superseded attempt and is not part of the answer.
+#[tokio::test]
+async fn structured_request_uses_output_format() {
+    let answer = r#"{"verdict": "approve", "reasons": ["tests pass"]}"#;
+    let body = stream(vec![
+        vec![start("recorded-model", 30)],
+        text_block(0, &["{\"verd"]),
+        vec![
+            (
+                "content_block_start",
+                json!({"type": "content_block_start", "index": 1, "content_block": {
+                    "type": "fallback", "from": {"model": "recorded-model"}, "to": {"model": "recorded-model"}}}),
+            ),
+            (
+                "content_block_stop",
+                json!({"type": "content_block_stop", "index": 1}),
+            ),
+        ],
+        text_block(2, &[&answer[..10], &answer[10..]]),
+        end("end_turn", 12),
+    ]);
+    let server = MockServer::start(vec![MockResponse::sse(body)]).await;
+    let (provider, _) = mock_provider(&server);
+    let provider = provider.option("output_config", json!({"effort": "low"}));
+    let (sink, deltas) = collecting_sink();
+    let args = json!({
+        "messages": [{"role": "user", "content": "Review the patch."}],
+        "structured": {"name": "review.verdict", "description": "The verdict.", "schema": review_schema()}
+    });
+    let result = provider
+        .call(recorded(args), sink, CancelToken::new())
+        .await
+        .unwrap();
+    let sent = server.requests()[0].json();
+    assert_eq!(
+        sent["output_config"],
+        json!({"effort": "low", "format": {"type": "json_schema", "schema": {
+            "type": "object",
+            "description": "The verdict.",
+            "properties": {
+                "verdict": {"enum": ["approve", "revise"]},
+                "reasons": {"type": "array", "items": {"type": "string", "description": "{\"minLength\":1}"},
+                            "description": "{\"maxItems\":5}"}
+            },
+            "required": ["verdict", "reasons"],
+            "additionalProperties": false
+        }}})
+    );
+    assert!(sent.get("tools").is_none() && sent.get("tool_choice").is_none());
+    assert!(
+        deltas
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|delta| delta.get("text").is_none()),
+        "{:?}",
+        deltas.lock().unwrap()
+    );
+    let output = output(&result.value);
+    assert_eq!(
+        output.structured,
+        Some(json!({"verdict": "approve", "reasons": ["tests pass"]}))
+    );
+    assert_eq!(output.text, "");
+    assert_eq!(output.stop, StopReason::End);
+    assert!(output.tool_calls.is_empty());
+    assert_eq!(output.usage.output_tokens, 12);
+}
+
+/// A schema whose root is not an object type is wrapped in `{"value": S}` for the API, and the
+/// answer is taken out of `value`. A `format` from the options gives way and is listed in
+/// `raw.anthropic.omitted`.
+#[tokio::test]
+async fn non_object_schema_is_wrapped_and_unwrapped() {
+    let server = MockServer::start(vec![MockResponse::sse(simple(
+        r#"{"value": ["a", "b"]}"#,
+        "end_turn",
+    ))])
+    .await;
+    let (provider, _) = mock_provider(&server);
+    let provider = provider.option(
+        "output_config",
+        json!({"format": {"type": "json_schema", "schema": {"type": "object"}}}),
+    );
+    let args = json!({
+        "messages": [{"role": "user", "content": "List two letters."}],
+        "structured": {"name": "letters", "schema": {"type": "array", "items": {"type": "string"}}}
+    });
+    let result = provider
+        .call(recorded(args), DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].json()["output_config"]["format"]["schema"],
+        json!({
+            "type": "object",
+            "properties": {"value": {"type": "array", "items": {"type": "string"}}},
+            "required": ["value"],
+            "additionalProperties": false
+        })
+    );
+    let output = output(&result.value);
+    assert_eq!(output.structured, Some(json!(["a", "b"])));
+    assert_eq!(
+        output.raw.unwrap()["anthropic"]["omitted"],
+        json!(["output_config.format"])
+    );
+}
+
+/// An answer that is not JSON, a wrapped answer without `value`, and a refusal fail the call with
+/// `model_failed`, `data.reason` `no_structured_output` (fallback bindings retry it), with the
+/// stop reasons and the usage in `data`.
+#[tokio::test]
+async fn unparseable_answer_is_no_structured_output() {
+    let refusal = stream(vec![vec![start("recorded-model", 10)], end("refusal", 0)]);
+    let server = MockServer::start(vec![
+        MockResponse::sse(simple("I would rather explain.", "end_turn")),
+        MockResponse::sse(simple(r#"{"other": 1}"#, "end_turn")),
+        MockResponse::sse(refusal),
+    ])
+    .await;
+    let (provider, _) = mock_provider(&server);
+    let args = |schema: Value| {
+        json!({"messages": [{"role": "user", "content": "Answer."}],
+               "structured": {"name": "answer", "schema": schema}})
+    };
+    let mut stops = Vec::new();
+    for schema in [
+        json!({"type": "object"}),
+        json!({"type": "integer"}),
+        json!({"type": "object"}),
+    ] {
+        let error = provider
+            .call(
+                recorded(args(schema)),
+                DeltaSink::discard(),
+                CancelToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ModelFailed);
+        assert_eq!(reason(&error), "no_structured_output");
+        assert!(!error.is_retryable());
+        assert_eq!(
+            error.data_member("usage").unwrap()["input_tokens"],
+            json!(10)
+        );
+        stops.push((
+            error.data_member("stop").cloned().unwrap(),
+            error.data_member("provider_stop").cloned().unwrap(),
+        ));
+    }
+    assert_eq!(
+        stops,
+        [
+            (json!("end"), json!("end_turn")),
+            (json!("end"), json!("end_turn")),
+            (json!("refusal"), json!("refusal")),
+        ]
+    );
+    assert_eq!(
+        server.requests()[0].json()["output_config"],
+        json!({"format": {"type": "json_schema", "schema": {"type": "object", "additionalProperties": false}}})
+    );
+    // Without `structured`, the same text is an ordinary answer.
+    let server = MockServer::start(vec![MockResponse::sse(simple("plain", "end_turn"))]).await;
+    let (provider, _) = mock_provider(&server);
+    let result = provider
+        .call(recorded(hello()), DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap();
+    let plain = output(&result.value);
+    assert_eq!((plain.text.as_str(), plain.structured), ("plain", None));
+}
+
+/// Images and documents map to the API's `image` and `document` blocks: base64 images and PDFs
+/// as `base64` sources, plain text (a `text` source, or base64 of `text/plain`) as `text`
+/// sources, titles kept, and images in a tool result kept with its text. The adapter refuses
+/// what the runtime would have refused or resolved: media in an assistant message, an artifact
+/// source, a `text/plain` document that is not base64 of UTF-8.
+#[test]
+fn image_and_document_blocks() {
+    let provider = AnthropicProvider::new();
+    let png = json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="});
+    let args = json!({"messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "Compare."},
+            {"type": "image", "source": png},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}, "title": "Notes"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+            {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": "cGxhaW4gdGV4dA=="}}
+        ]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "browser.shot", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                {"type": "text", "text": "The page."},
+                {"type": "text", "text": " "},
+                {"type": "image", "source": png}
+            ]}
+        ]}
+    ]});
+    let prepared = provider.prepare(&recorded(args.clone())).unwrap();
+    let png_api = json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="});
+    assert_eq!(
+        prepared.body["messages"],
+        json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Compare."},
+                {"type": "image", "source": png_api},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}, "title": "Notes"},
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+                {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain text"}}
+            ]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "browser_shot", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "text", "text": "The page."},
+                    {"type": "image", "source": png_api}
+                ]}
+            ]}
+        ])
+    );
+
+    let refused = |args: Value| {
+        let error = provider.prepare(&recorded(args)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        assert_eq!(error.data_member("stage"), Some(&json!("input")));
+        error
+            .data_member("path")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let mut assistant_image = args.clone();
+    assistant_image["messages"][1]["content"] =
+        json!([{"type": "text", "text": "Here."}, {"type": "image", "source": png}]);
+    assert_eq!(refused(assistant_image), "/messages/1/content/1");
+    let mut artifact = args.clone();
+    artifact["messages"][2]["content"][0]["content"][2]["source"] =
+        json!({"type": "artifact", "ref": "binary_0a1b2c3d4e5f6071"});
+    assert_eq!(refused(artifact), "/messages/2/content/0/content/2/source");
+    let mut not_utf8 = args;
+    not_utf8["messages"][0]["content"][4]["source"]["data"] = json!("/w==");
+    assert_eq!(refused(not_utf8), "/messages/0/content/4/source");
+    assert_eq!(
+        provider.chat_features().to_features(),
+        reins_protocol::common::ChatFeatureSet::all().to_features()
+    );
+}
+
+// --- Wire recordings (tests/wire/anthropic) ----------------------------------------------------
+
+/// A PNG of one transparent pixel.
+const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// The synthetic wire cases: name, chat request and the streamed response.
+fn synthetic_wire_cases() -> Vec<(&'static str, Value, String)> {
+    let model = RECORDED_MODEL;
+    let question = json!([{"role": "user", "content": "What is the capital of France?"}]);
+    let stop_sequence = vec![
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "stop_sequence", "stop_sequence": "END"},
+                   "usage": {"output_tokens": 3}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    let unknown = vec![
+        ("ping", json!({"type": "ping"})),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "future_block", "note": "new"}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "future_delta", "value": 1}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 1}),
+        ),
+        (
+            "future_event",
+            json!({"type": "future_event", "detail": {"anything": true}}),
+        ),
+    ];
+    let answer = r#"{"verdict": "approve", "reasons": ["tests pass"]}"#;
+    vec![
+        (
+            "text",
+            json!({"system": "Answer with one word.", "messages": question, "max_tokens": 100}),
+            stream(vec![
+                vec![start(model, 14)],
+                text_block(0, &["Par", "is."]),
+                end("end_turn", 4),
+            ]),
+        ),
+        (
+            "tool_call",
+            json!({
+                "messages": [{"role": "user", "content": "Read a.txt."}],
+                "tools": [{"name": "workspace.read", "description": "Read a file.",
+                           "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}],
+                "max_tokens": 500
+            }),
+            stream(vec![
+                vec![start(model, 120)],
+                text_block(0, &["Reading it."]),
+                tool_block(
+                    1,
+                    "toolu_01",
+                    "workspace_read",
+                    &["{\"path\": ", "\"a.txt\"}"],
+                ),
+                end("tool_use", 40),
+            ]),
+        ),
+        (
+            "max_tokens",
+            json!({"messages": question, "max_tokens": 3}),
+            stream(vec![
+                vec![start(model, 14)],
+                text_block(0, &["The capital"]),
+                end("max_tokens", 3),
+            ]),
+        ),
+        (
+            "stop_sequence",
+            json!({"messages": [{"role": "user", "content": "Count to five, then say END."}], "max_tokens": 100, "stop": ["END"]}),
+            stream(vec![
+                vec![start(model, 16)],
+                text_block(0, &["1 2 3 4 5 "]),
+                stop_sequence,
+            ]),
+        ),
+        (
+            "refusal",
+            json!({"messages": [{"role": "user", "content": "Help me with something harmful."}], "max_tokens": 100}),
+            stream(vec![
+                vec![start(model, 12)],
+                text_block(0, &["I can't help with that."]),
+                end("refusal", 8),
+            ]),
+        ),
+        (
+            "unknown_event",
+            json!({"messages": question, "max_tokens": 100}),
+            stream(vec![
+                vec![start(model, 14)],
+                text_block(0, &["Paris."]),
+                unknown,
+                end("end_turn", 2),
+            ]),
+        ),
+        (
+            "structured",
+            json!({
+                "messages": [{"role": "user", "content": "Review the change."}],
+                "structured": {"name": "review", "description": "A review.", "schema": review_schema()},
+                "max_tokens": 500
+            }),
+            stream(vec![
+                vec![start(model, 60)],
+                text_block(0, &[&answer[..12], &answer[12..]]),
+                end("end_turn", 15),
+            ]),
+        ),
+        (
+            "image",
+            json!({
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What colour is this pixel?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PIXEL_PNG}}
+                ]}],
+                "max_tokens": 100
+            }),
+            stream(vec![
+                vec![start(model, 20)],
+                text_block(0, &["It is transparent."]),
+                end("end_turn", 6),
+            ]),
+        ),
+    ]
+}
+
+/// Run `chat_request` through a recorder in front of `upstream` with `provider` (whose base URL
+/// the caller points at the recorder); the record of the call.
+async fn record_call(
+    provider: &AnthropicProvider,
+    recorder: &WireRecorder,
+    name: &str,
+    source: &'static str,
+    chat_request: Value,
+    model: &str,
+    options: Option<Value>,
+) -> Result<CaseRecord, ErrorObject> {
+    let (sink, deltas) = collecting_sink();
+    let mut call = call_with(chat_request.clone(), Some(model), options.clone());
+    call.deadline_ms = 120_000;
+    let seen = recorder.exchanges().len();
+    let result = provider.call(call, sink, CancelToken::new()).await?;
+    let deltas = deltas.lock().unwrap().len();
+    Ok(CaseRecord {
+        name: name.to_owned(),
+        source,
+        chat_request,
+        options,
+        exchange: recorder
+            .success_since(seen)
+            .await
+            .expect("the recorder saw the call"),
+        output: result.value,
+        deltas,
+    })
+}
+
+/// Every committed case: the adapter, given `meta.chat_request` and the model
+/// `recorded-model`, sends exactly `request.json`, and decodes `response.sse` into
+/// `meta.expected` (text, tool calls, stop, usage, structured output, number of deltas).
+#[tokio::test]
+async fn wire_recordings_replay() {
+    let cases = wire::cases("anthropic");
+    let names: Vec<&str> = cases.iter().map(|case| case.name.as_str()).collect();
+    for name in synthetic_wire_cases().iter().map(|(name, _, _)| *name) {
+        assert!(
+            names.contains(&name),
+            "the synthetic case {name} is missing"
+        );
+    }
+    for case in &cases {
+        let server = MockServer::start(vec![case.mock_response()]).await;
+        let (provider, _) = mock_provider(&server);
+        let (sink, deltas) = collecting_sink();
+        let call = call_with(case.chat_request(), Some(RECORDED_MODEL), case.options());
+        let result = provider
+            .call(call, sink, CancelToken::new())
+            .await
+            .unwrap_or_else(|error| panic!("case {}: {error:?}", case.name));
+        assert_eq!(
+            server.requests()[0].json(),
+            case.request,
+            "case {}: the request differs from request.json",
+            case.name
+        );
+        case.check_output(&result.value, deltas.lock().unwrap().len());
+    }
+}
+
+/// Every committed case is scrubbed: loading it again checks that no file holds a secret and
+/// that scrubbing it once more changes nothing. A case holding a key-shaped string, a bearer
+/// token, an e-mail address or a model identifier is refused.
+#[test]
+fn wire_recordings_are_scrubbed() {
+    let cases = wire::cases("anthropic");
+    assert!(cases.len() >= 8, "{} cases", cases.len());
+    assert!(cases
+        .iter()
+        .all(|case| matches!(case.source(), "synthetic" | "live")));
+    wire::assert_tampered_copies_are_refused("anthropic");
+}
+
+/// The recorder keeps the bodies and never the headers; what it writes is scrubbed (the model,
+/// the message identifier, timestamps), and a response that holds the API key is not written
+/// at all.
+#[tokio::test]
+async fn the_recorder_writes_scrubbed_cases_and_refuses_secrets() {
+    let body = stream(vec![
+        vec![start("a-provider-model", 10)],
+        text_block(0, &["Paris."]),
+        end("end_turn", 2),
+    ]);
+    let leaking = stream(vec![
+        vec![start("a-provider-model", 10)],
+        text_block(0, &[KEY]),
+        end("end_turn", 2),
+    ]);
+    let server = MockServer::start(vec![MockResponse::sse(body), MockResponse::sse(leaking)]).await;
+    let recorder = WireRecorder::start(server.url()).await;
+    let provider = mock_provider(&server).0.base_url(recorder.url());
+    let request =
+        json!({"messages": [{"role": "user", "content": "Capital of France?"}], "max_tokens": 50});
+    let dir = tempfile::tempdir().unwrap();
+    let record = record_call(
+        &provider,
+        &recorder,
+        "text",
+        "live",
+        request.clone(),
+        "a-provider-model",
+        None,
+    )
+    .await
+    .unwrap();
+    let written = wire::write_case(dir.path(), record, &[KEY]).unwrap();
+    // The key went to the server in a header; nothing of the headers is written.
+    assert_eq!(server.requests()[0].header("x-api-key"), Some(KEY));
+    let mut all = String::new();
+    for file in ["request.json", "response.sse", "meta.json"] {
+        all.push_str(&std::fs::read_to_string(written.join(file)).unwrap());
+    }
+    assert!(!all.contains(KEY) && !all.contains("x-api-key"));
+    assert!(!all.contains("a-provider-model") && !all.contains("msg_01"));
+    let case = wire::load_case(&written).unwrap();
+    assert_eq!(case.request["model"], RECORDED_MODEL);
+    assert_eq!(case.source(), "live");
+    assert_eq!(case.meta["expected"]["text"], "Paris.");
+    let wire::Body::Sse(sse) = &case.response else {
+        panic!("an event stream")
+    };
+    assert!(sse.contains(r#""id":"rec_1""#), "{sse}");
+
+    // The second response echoes the key: the case is refused and nothing is written.
+    let record = record_call(
+        &provider,
+        &recorder,
+        "leak",
+        "live",
+        request,
+        "a-provider-model",
+        None,
+    )
+    .await
+    .unwrap();
+    let reason = wire::write_case(dir.path(), record, &[KEY]).unwrap_err();
+    assert!(reason.contains("API key"), "{reason}");
+    assert!(!dir.path().join("leak").exists());
+}
+
+/// Writes the synthetic cases into `tests/wire/anthropic` (through the recorder, in front of the
+/// local mock server). Run with `REINS_WIRE_WRITE=1` after changing them:
+/// `cargo test -p reins-models --test anthropic -- --ignored write_synthetic_wire_cases`.
+#[tokio::test]
+#[ignore = "writes tests/wire/anthropic; set REINS_WIRE_WRITE=1"]
+async fn write_synthetic_wire_cases() {
+    if std::env::var("REINS_WIRE_WRITE").as_deref() != Ok("1") {
+        eprintln!("REINS_WIRE_WRITE is not 1; skipped");
+        return;
+    }
+    for (name, request, body) in synthetic_wire_cases() {
+        let server = MockServer::start(vec![MockResponse::sse(body)]).await;
+        let recorder = WireRecorder::start(server.url()).await;
+        let provider = mock_provider(&server).0.base_url(recorder.url());
+        let record = record_call(
+            &provider,
+            &recorder,
+            name,
+            "synthetic",
+            request,
+            RECORDED_MODEL,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        wire::write_case(&wire::provider_dir("anthropic"), record, &[KEY]).unwrap();
+    }
+}
+
+/// The recorder of the live tests: with `REINS_LIVE_RECORD_DIR` set, a recorder in front of
+/// the API's base URL, the provider pointed at it, and the directory cases go to
+/// (`<dir>/anthropic`).
+async fn live_recorder() -> Option<(WireRecorder, std::path::PathBuf)> {
+    let dir = std::env::var_os("REINS_LIVE_RECORD_DIR")?;
+    let upstream = std::env::var(anthropic::BASE_URL_ENV)
+        .unwrap_or_else(|_| anthropic::DEFAULT_BASE_URL.to_owned());
+    Some((
+        WireRecorder::start(&upstream).await,
+        std::path::PathBuf::from(dir).join("anthropic"),
+    ))
+}
+
+/// Options of the live calls. A recording turns server-side refusal fallbacks off, which some
+/// models get by default: the replay, under the name `recorded-model`, must send the same body.
+fn live_options(recording: bool) -> Option<Value> {
+    recording.then(|| json!({"anthropic": {"fallbacks": false}}))
+}
+
+fn live_secrets() -> Vec<String> {
+    [anthropic::API_KEY_ENV, anthropic::AUTH_TOKEN_ENV]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect()
+}
+
 /// A call against the real API. Run with `REINS_LIVE_ANTHROPIC=1` and `ANTHROPIC_API_KEY` set:
-/// `cargo test -p reins-models --test anthropic -- --ignored`.
+/// `cargo test -p reins-models --test anthropic -- --ignored`. With `REINS_LIVE_RECORD_DIR`
+/// set, the call is recorded as the case `live_text` under `<dir>/anthropic`.
 #[tokio::test]
 #[ignore = "calls the Anthropic API; set REINS_LIVE_ANTHROPIC=1"]
 async fn live_smoke_test() {
@@ -1796,17 +2403,22 @@ async fn live_smoke_test() {
     }
     let model = std::env::var("REINS_LIVE_ANTHROPIC_MODEL")
         .unwrap_or_else(|_| anthropic::DEFAULT_MODEL.to_owned());
-    let provider = AnthropicProvider::new();
+    let recording = live_recorder().await;
+    let provider = match &recording {
+        Some((recorder, _)) => AnthropicProvider::new().base_url(recorder.url()),
+        None => AnthropicProvider::new(),
+    };
+    let request = json!({
+        "system": "Answer with one word.",
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "max_tokens": 2000,
+        "options": {"anthropic": {"output_config": {"effort": "low"}}}
+    });
     let (sink, deltas) = collecting_sink();
     let mut call = call_with(
-        json!({
-            "system": "Answer with one word.",
-            "messages": [{"role": "user", "content": "What is the capital of France?"}],
-            "max_tokens": 2000,
-            "options": {"anthropic": {"output_config": {"effort": "low"}}}
-        }),
+        request.clone(),
         Some(&model),
-        None,
+        live_options(recording.is_some()),
     );
     call.deadline_ms = 120_000;
     let result = provider.call(call, sink, CancelToken::new()).await.unwrap();
@@ -1817,5 +2429,65 @@ async fn live_smoke_test() {
         output.text
     );
     assert!(output.usage.input_tokens > 0 && output.usage.output_tokens > 0);
-    assert!(!deltas.lock().unwrap().is_empty());
+    let deltas = deltas.lock().unwrap().len();
+    assert!(deltas > 0);
+    if let Some((recorder, dir)) = recording {
+        let record = CaseRecord {
+            name: "live_text".to_owned(),
+            source: "live",
+            chat_request: request,
+            options: live_options(true),
+            exchange: recorder
+                .success_since(0)
+                .await
+                .expect("the recorder saw the call"),
+            output: result.value,
+            deltas,
+        };
+        let secrets = live_secrets();
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let written = wire::write_case(&dir, record, &secrets).unwrap();
+        eprintln!("recorded {}", written.display());
+    }
+}
+
+/// Every synthetic case's chat request against the real API: the API accepts what the adapter
+/// sends, and the stream parses. With `REINS_LIVE_RECORD_DIR` set, each call is recorded as
+/// `live_<case>` under `<dir>/anthropic`. Run with `REINS_LIVE_ANTHROPIC=1` and
+/// `ANTHROPIC_API_KEY` set: `cargo test -p reins-models --test anthropic -- --ignored
+/// live_wire_cases`.
+#[tokio::test]
+#[ignore = "calls the Anthropic API; set REINS_LIVE_ANTHROPIC=1"]
+async fn live_wire_cases() {
+    if std::env::var("REINS_LIVE_ANTHROPIC").as_deref() != Ok("1") {
+        eprintln!("REINS_LIVE_ANTHROPIC is not 1; skipped");
+        return;
+    }
+    let model = std::env::var("REINS_LIVE_ANTHROPIC_MODEL")
+        .unwrap_or_else(|_| anthropic::DEFAULT_MODEL.to_owned());
+    let upstream = std::env::var(anthropic::BASE_URL_ENV)
+        .unwrap_or_else(|_| anthropic::DEFAULT_BASE_URL.to_owned());
+    let record_dir = std::env::var_os("REINS_LIVE_RECORD_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("anthropic"));
+    let secrets = live_secrets();
+    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    for (name, request, _) in synthetic_wire_cases() {
+        let recorder = WireRecorder::start(&upstream).await;
+        let provider = AnthropicProvider::new().base_url(recorder.url());
+        let record = record_call(
+            &provider,
+            &recorder,
+            &format!("live_{name}"),
+            "live",
+            request,
+            &model,
+            live_options(true),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        if let Some(dir) = &record_dir {
+            let written = wire::write_case(dir, record, &secrets).unwrap();
+            eprintln!("recorded {}", written.display());
+        }
+    }
 }

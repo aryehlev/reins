@@ -171,6 +171,41 @@ impl Host {
             .expect("the reader is running")
     }
 
+    /// Write one request of `op` per item of `params` back to back, without waiting for a
+    /// reply in between, and then wait for every reply: the whole messages, in the order of
+    /// `params`.
+    pub async fn pipeline(&self, op: &str, params: Vec<Value>) -> Vec<Value> {
+        let mut receivers = Vec::new();
+        let mut lines = String::new();
+        for params in params {
+            let id = format!("h{}", self.counter.fetch_add(1, Ordering::Relaxed) + 1);
+            let (sender, receiver) = oneshot::channel();
+            self.pending
+                .lock()
+                .unwrap()
+                .insert(id.clone(), (op.to_owned(), sender));
+            receivers.push(receiver);
+            lines.push_str(&json!({"v": 1, "id": id, "op": op, "params": params}).to_string());
+            lines.push('\n');
+        }
+        {
+            let mut writer = self.writer.lock().await;
+            let writer = writer.as_mut().expect("the connection is open");
+            writer.write_all(lines.as_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+        }
+        let mut replies = Vec::new();
+        for receiver in receivers {
+            replies.push(
+                tokio::time::timeout(WAIT, receiver)
+                    .await
+                    .expect("a reply to every pipelined request")
+                    .expect("the reader is running"),
+            );
+        }
+        replies
+    }
+
     /// Send `op` with `params` and wait for the reply (the whole message).
     pub async fn request(&self, op: &str, params: Value) -> Value {
         let id = format!("h{}", self.counter.fetch_add(1, Ordering::Relaxed) + 1);

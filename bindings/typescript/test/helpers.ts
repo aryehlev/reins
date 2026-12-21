@@ -98,6 +98,8 @@ const REQUESTS: Record<string, string> = {
   resume: "ResumeRequest",
   result: "ResultRequest",
   artifact: "ArtifactRequest",
+  provide: "ProvideRequest",
+  put_artifact: "PutArtifactRequest",
 };
 
 /** Checks a line a host sent: a host request, a decide reply, an invoke reply, a delta or an error reply. */

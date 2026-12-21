@@ -63,7 +63,23 @@ tool ``mcp.<server>.<tool>`` and answers the elicitation and sampling requests o
 failure with ``input`` and ``model`` actions, then the companion tool ``mcp.<server>``, for at most
 ``max_rounds`` rounds (:data:`DEFAULT_MCP_ROUNDS`, clamped into 1 to :data:`MAX_MCP_ROUNDS`).
 
-**Capabilities.** A script uses emit, input, checkpoint, workspaces and children besides the base
+**Run information** (capability run_info, revision 1.4). ``ctx.run_info`` is the run as the runtime resolved it
+(:class:`reins.RunInfo`): ``ctx.tools``, ``ctx.verify_require`` and ``ctx.features(role)`` read it. Like the task
+input it is never journaled, and a request sent again after a recovery may carry another value (or none), so a
+script must not let it change the actions it asked for in steps the journal already records.
+
+**Structured calls** (chat feature structured, revision 1.4). ``await ctx.structured(role, name, fields, schema)``
+asks the model role for one JSON value that satisfies ``schema`` and returns it: the request is one user message,
+the RFC 8785 JSON of ``fields``, with ``structured`` ``{name, schema}``, journaled as an ordinary model entry
+(the Rust reference's ``ctx.structured``). A model without the feature is refused by the runtime
+(``validation_failed``); use the tool convention of :class:`ModelRole` for it.
+
+**Trials** (section 6.8, P7). ``async with ctx.workspace.trial(patch) as trial`` forks the run's workspace and
+applies the patch; when the block ends without the run's outcome naming the trial (``trial.success``,
+``ctx.success(diff=trial.diff)``, ``ctx.success_in(trial)``) and the run has the tool ``workspace.discard`` (its
+run information lists it), the fork is discarded with that tool.
+
+**Capabilities.** A script uses emit, input, checkpoint, workspaces, children and run_info besides the base
 capabilities. It ignores signals and the budget of a decide request; a connection that serves a script
 therefore offers neither (nor verify): see :data:`SCRIPT_CAPABILITIES`. When verify is negotiated anyway, a
 finish that the verification gate rejects arrives as a ``finish`` event and the script ends the run with
@@ -92,7 +108,8 @@ from .served import (
     SpawnedChild,
     fail_with,
 )
-from .types import BoundEvidence, Capability
+from .extensions import RunInfo
+from .types import BoundEvidence, Capability, ToolSpec
 
 __all__ = [
     "DEFAULT_JOURNAL_LIMIT",
@@ -131,7 +148,8 @@ DEFAULT_MCP_ROUNDS = 8
 MAX_MCP_ROUNDS = 64
 
 #: The protocol capabilities a script controller uses, the same as the Rust script controller's: children
-#: (``spawn`` and ``join``), not signal (a signal is not part of the journal), verify or budget.
+#: (``spawn`` and ``join``) and run_info (:attr:`ScriptContext.run_info`, never journaled), not signal (a signal is
+#: not part of the journal), verify or budget.
 SCRIPT_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,
@@ -142,7 +160,13 @@ SCRIPT_CAPABILITIES: tuple[str, ...] = (
     Capability.CHECKPOINT,
     Capability.WORKSPACES,
     Capability.CHILDREN,
+    Capability.RUN_INFO,
 )
+
+#: The tool that forks the run's default workspace (``reins.tools.FORK``).
+_FORK = "workspace.fork"
+#: The tool that discards a forked workspace (``reins.tools.DISCARD``).
+_DISCARD = "workspace.discard"
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
 _WORKSPACE = re.compile(r"[!-~]{1,200}\Z")
@@ -625,10 +649,16 @@ class _Workspace:
         (``workspace.apply_patch``) when given, and yield the :class:`Trial`. ``patch`` is the text of a
         unified diff or an object with a ``patch`` member.
 
-        The helper does not discard the fork at the end of the block; the script never uses it again. A run
-        whose tools include ``workspace.discard`` (``tools.DISCARD``) can discard it itself, for example with
-        ``await trial.tool(tools.DISCARD)``. A helper that does it is planned for phase 4 of step 8
-        (docs/missing-primitives.md, P7)."""
+        When the block ends, the fork is discarded (the tool ``workspace.discard`` on it, a journaled tool action)
+        unless it was selected for the run's outcome (:meth:`Trial.success`, or :meth:`ScriptContext.success`
+        naming the trial), it was discarded already (:meth:`Trial.discard`, or the tool ``workspace.discard`` on
+        it), or the run does not have the tool: without run information (capability ``run_info``) or when it does
+        not list ``workspace.discard``, the fork stays until the run's workspaces are released, as before
+        revision 1.4. While the script is being suspended at an action, or its replay is broken, nothing is
+        discarded. Run information is not journaled, so while the journal still records later steps the block
+        follows the journal instead: it discards exactly when the next recorded step is ``workspace.discard``. A
+        discard that fails does not change the script's outcome: the fork then stays until the run's workspaces
+        are released."""
         return _TrialScope(self._ctx, patch)
 
 
@@ -638,11 +668,12 @@ class _TrialScope:
         self._patch = patch
 
     async def __aenter__(self) -> "Trial":
-        fork = await self._ctx.tool("workspace.fork", {})
+        fork = await self._ctx.tool(_FORK, {})
         workspace = fork.value.get("workspace") if isinstance(fork.value, dict) else None
         if not isinstance(workspace, str):
             raise Error(Code.TOOL_FAILED, "workspace.fork returned no workspace")
         trial = Trial(self._ctx, workspace)
+        self._trial = trial
         if self._patch is not None:
             patch = self._patch
             if isinstance(patch, Mapping):
@@ -653,6 +684,14 @@ class _TrialScope:
         return trial
 
     async def __aexit__(self, *exc: Any) -> bool:
+        trial = getattr(self, "_trial", None)
+        if trial is not None and self._ctx._should_discard(trial.workspace):
+            try:
+                await trial.discard()
+            except Error:
+                # A failed discard (journaled) leaves the fork until the run's workspaces are released; it is
+                # not the script's outcome.
+                pass
         return False
 
 
@@ -672,17 +711,28 @@ class Trial:
         return TrialDiff(self.workspace)
 
     def success(self, output: Any = MISSING, /, **fields: Any) -> Outcome:
-        """End the run with finish for the trial's candidate revision."""
+        """End the run with finish for the trial's candidate revision. The trial is then selected: the end of
+        its block leaves it."""
         return self._ctx.success(output, workspace=self.workspace, **fields)
+
+    def discard(self) -> Awaitable[ToolOutcome]:
+        """Discard the trial's workspace now (the tool ``workspace.discard`` on it, a journaled tool action): the
+        fork's files are deleted and later actions on it fail. The end of the block does nothing after it."""
+        return self._ctx.tool_in(self.workspace, _DISCARD)
 
 
 class ScriptContext:
     """What a script receives: the task input and the actions."""
 
-    def __init__(self, input: Any, run: str, replay: _Replay):
+    def __init__(self, input: Any, run: str, replay: _Replay, run_info: RunInfo | None = None):
         self._input = input
         self._run = run
         self._replay = replay
+        self._run_info = run_info
+        #: The workspaces an ending selected for the run's outcome; a trial block leaves them.
+        self._finishing: set[str] = set()
+        #: The workspaces the script asked to discard; a trial block does not discard them again.
+        self._discarded: set[str] = set()
         self.workspace = _Workspace(self)
 
     @property
@@ -694,6 +744,40 @@ class ScriptContext:
     def run(self) -> str:
         """The run's ID."""
         return self._run
+
+    @property
+    def run_info(self) -> RunInfo | None:
+        """The run information of the request being decided (capability ``run_info``, section 6.1); None when
+        the request carries none. It is never journaled, and a request sent again after a recovery may carry
+        another value: a script must not let it change which actions it asks for in steps the journal already
+        records."""
+        return self._run_info
+
+    @property
+    def tools(self) -> list[ToolSpec]:
+        """The run's tools, from the run information; empty without it."""
+        return list(self._run_info.tools) if self._run_info is not None else []
+
+    @property
+    def verify_require(self) -> list[str]:
+        """The checks the verification gate requires, from the run information; empty without it or a gate."""
+        return self._run_info.verify_require() if self._run_info is not None else []
+
+    def features(self, role: str) -> list[str] | None:
+        """The chat features of the model role (:class:`reins.ChatFeature`), from the run information; None
+        without it or for a role the run does not configure."""
+        return self._run_info.features(role) if self._run_info is not None else None
+
+    def _should_discard(self, workspace: str) -> bool:
+        """Whether the end of a trial block discards the workspace (:meth:`_Workspace.trial`)."""
+        replay = self._replay
+        if replay.stopped or workspace in self._finishing or workspace in self._discarded:
+            return False
+        if replay.cursor < len(replay.journal):
+            # Replaying: the journal decides, not the run information of this request.
+            entry = replay.journal[replay.cursor]
+            return isinstance(entry, dict) and entry.get("type") == "tool" and entry.get("name") == _DISCARD
+        return self._run_info is not None and self._run_info.has_tool(_DISCARD)
 
     # -- the replay --
 
@@ -804,6 +888,44 @@ class ScriptContext:
 
         return self._step(build, answer)
 
+    def structured(self, role: str, name: str, fields: Any, schema: Any) -> Awaitable[Any]:
+        """Ask the model role for one JSON value that satisfies ``schema`` (chat feature ``structured``, section
+        7.7, revision 1.4) and return the output's ``structured`` value. The request is one user message, the
+        RFC 8785 JSON of ``fields`` (any JSON value), and ``structured`` ``{"name": name, "schema": schema}``,
+        journaled as an ordinary model entry, so a journal written by the Rust, Go or TypeScript script continues
+        here. A ``name`` that is not a name, a ``schema`` that is neither a JSON object nor a boolean, or fields
+        that cannot be encoded fail the decide call (``bad_arguments``). An output without ``structured`` (or
+        with ``null``) raises ``model_failed`` with ``data.reason`` ``no_structured_output``, as the runtime
+        answers a provider that wrote none."""
+
+        def answer(recorded: _Recorded) -> Any:
+            value, present = _member(recorded.value, "structured")
+            if not present or value is None:
+                raise Error(
+                    Code.MODEL_FAILED,
+                    f"the model role {role} answered the structured call {name} without a structured value",
+                    data={"reason": "no_structured_output"},
+                )
+            return _wrap(value)
+
+        def build() -> _Request:
+            _check_name(name)
+            try:
+                tree = _json.to_tree(encode(schema))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise _bad_arguments(f"the schema of the structured call {name} cannot be encoded: {exc}") from None
+            if not isinstance(tree, (dict, bool)):
+                raise _bad_arguments(f"the schema of the structured call {name} must be a JSON object or a boolean")
+            try:
+                text = _json.canonical(encode(fields))
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise _bad_arguments(f"the fields of the structured call {name} cannot be encoded: {exc}") from None
+            request = {"messages": [{"role": "user", "content": text}], "structured": {"name": name, "schema": tree}}
+            _check_name(role)
+            return _Request("model", role, _digest(request), Action(type="model", name=role, args=request))
+
+        return self._step(build, answer)
+
     def tool(self, name: str, args: Any = None, /, **kwargs: Any) -> Awaitable[ToolOutcome]:
         """Execute the tool on the run's default workspace; the result is a :class:`ToolOutcome`."""
         return self._tool_on(None, name, lambda: _merge(args, kwargs, "a tool call"))
@@ -826,6 +948,8 @@ class ScriptContext:
             if workspace:
                 keyed = dict(arguments)
                 keyed["\u0000workspace"] = workspace
+                if name == _DISCARD:
+                    self._discarded.add(workspace)
             return _Request(
                 "tool", name, _digest(keyed), Action(type="tool", name=name, args=arguments, workspace=workspace or None)
             )
@@ -1039,6 +1163,8 @@ class ScriptContext:
             encoded = _tree(value, "the output")
         except Error as error:
             raise self._refuse(error) from None
+        if workspace is not None:
+            self._finishing.add(workspace)
         return Outcome("finish", output=encoded, workspace=workspace)
 
     def success_in(self, workspace: Any, output: Any = MISSING, /, **fields: Any) -> Outcome:
@@ -1149,7 +1275,7 @@ class Script:
             raise _unexpected_event(f"a {event.type} event without a pending script action")
 
         replay = _Replay(journal)
-        ctx = ScriptContext(call.input, call.run, replay)
+        ctx = ScriptContext(call.input, call.run, replay, call.run_info)
         kwargs = self._arguments(call.input)
         returned = False
         result: Any = None
@@ -1244,6 +1370,15 @@ class Script:
         return out
 
 
-def decide_call(state: Mapping[str, Any], event: Mapping[str, Any], *, input: Any = None, run: str = "run_1", id: str = "run_1/1") -> DecideCall:
+def decide_call(
+    state: Mapping[str, Any],
+    event: Mapping[str, Any],
+    *,
+    input: Any = None,
+    run: str = "run_1",
+    id: str = "run_1/1",
+    run_info: RunInfo | Mapping[str, Any] | None = None,
+) -> DecideCall:
     """A decide call from its parts, for tests and tools that drive a script directly."""
-    return DecideCall(id=id, run=run, input=input, state=dict(state), event=ControllerEvent.from_json(dict(event)))
+    info = RunInfo.from_json(dict(run_info)) if isinstance(run_info, Mapping) else run_info
+    return DecideCall(id=id, run=run, input=input, state=dict(state), event=ControllerEvent.from_json(dict(event)), run_info=info)

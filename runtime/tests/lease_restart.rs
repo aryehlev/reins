@@ -787,3 +787,134 @@ async fn a_crash_between_an_acknowledged_reply_and_its_commit_is_unknown_or_appl
         }
     }
 }
+
+/// Announce [`WORKER`] with the worker capability `artifacts` (and not `durable_leases`).
+async fn announce_artifacts(server: &Server) {
+    let reply = server
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/hello"),
+            Some(json!({
+                "protocol": {"min": 1, "max": 1},
+                "worker": {"name": "test-worker", "version": "0.0.0"},
+                "capabilities": ["model", "tool", "finish", "fail", "artifacts"],
+                "provides": worker_provides(),
+            })),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+}
+
+/// Start `run` and lease its call of `ci.run`, which is idempotent; the lease.
+async fn leased_run_call(server: &Server, run: &str) -> Value {
+    let started = server.post("/v1/runs", remote_run(run, false)).await;
+    assert_eq!(started.status, 200, "{:?}", started.json());
+    let decide = server.leased().await;
+    let reply = server
+        .on_lease(
+            &id_of(&decide),
+            "reply",
+            Some(decision(
+                &decide["request"],
+                json!({"type": "tool", "name": "ci.run", "args": {"suite": "unit"}}),
+            )),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let call = server.leased().await;
+    assert_eq!(call["request"]["capability"], "tool:ci.run", "{call}");
+    call
+}
+
+/// The report a leased call of `ci.run` puts (`artifact_put`, revision 1.4).
+fn report() -> Value {
+    json!({"kind": "text", "content": "412 cases, 2 failed"})
+}
+
+/// Put [`report`] with the lease of `call`.
+async fn put_report(server: &Server, call: &Value) -> Reply {
+    server
+        .worker_post(
+            &format!("/v1/workers/{WORKER}/leases/{}/artifacts", id_of(call)),
+            Some(report()),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_at_the_artifact_put_of_a_leased_call_loses_nothing_the_worker_was_told() {
+    // Plan section 4.6 for the store write of the lease step `artifact_put` (sections 7.10 and
+    // 11.6, revision 1.4): the reply follows the durable write, so a put the store refused
+    // (`Fail`) or whose process died after the write (`Crash`) is not answered with a reference.
+    // After the restart the idempotent call is leased again, the same put gives the same
+    // reference (content addressing), and the run completes with the artifact stored once.
+    let (writes, reference) = {
+        let inner = Arc::new(MemoryStore::new());
+        let counting = Arc::new(FaultyStore::counting(inner.clone()));
+        let server = serve_on(counting.clone(), json!({}), crash_settings(false)).await;
+        announce_artifacts(&server).await;
+        let call = leased_run_call(&server, "r1").await;
+        let put = put_report(&server, &call).await;
+        assert_eq!(put.status, 200, "{:?}", put.json());
+        let writes = counting.writes();
+        server.stop().await;
+        (writes, put.json()["ref"].as_str().unwrap().to_owned())
+    };
+    for fault in [Fault::Fail, Fault::Crash] {
+        let inner = Arc::new(MemoryStore::new());
+        let faulty = Arc::new(FaultyStore::new(inner.clone(), writes, fault));
+        let server = serve_on(faulty.clone(), json!({}), crash_settings(false)).await;
+        announce_artifacts(&server).await;
+        let call = leased_run_call(&server, "r1").await;
+        let put = put_report(&server, &call).await;
+        assert!(faulty.tripped(), "{fault:?}: the store did not fail");
+        assert_eq!(
+            (put.status, put.code()),
+            (500, "internal".into()),
+            "{fault:?}: {:?}",
+            put.json()
+        );
+        let stored_report = inner
+            .artifact(&"r1".parse().unwrap(), &reference)
+            .await
+            .unwrap();
+        assert_eq!(stored_report.is_some(), fault == Fault::Crash, "{fault:?}");
+        server.stop().await;
+
+        // The ownership lease of the runtime that crashed runs out.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let restarted = serve_on(
+            inner.clone(),
+            json!({"lease_ms": 300}),
+            crash_settings(true),
+        )
+        .await;
+        announce_artifacts(&restarted).await;
+        let again = restarted.leased().await;
+        assert_eq!(
+            again["request"]["capability"], "tool:ci.run",
+            "{fault:?}: {again}"
+        );
+        let put = put_report(&restarted, &again).await;
+        assert_eq!(put.status, 200, "{fault:?}: {:?}", put.json());
+        assert_eq!(put.json()["ref"], reference.as_str(), "{fault:?}");
+        let reply = restarted
+            .on_lease(
+                &id_of(&again),
+                "reply",
+                Some(json!({"v": 1, "id": again["request"]["id"], "value": {"report": reference}})),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{fault:?}: {:?}", reply.json());
+        finish_after_call(&restarted, "r1", |event| {
+            assert_eq!(event["value"]["report"], reference.as_str(), "{event}");
+        })
+        .await;
+        let record = inner
+            .artifact(&"r1".parse().unwrap(), &reference)
+            .await
+            .unwrap()
+            .expect("the report is stored");
+        assert_eq!(record.content, b"412 cases, 2 failed", "{fault:?}");
+        restarted.stop().await;
+    }
+}

@@ -309,7 +309,7 @@ func TestScriptControllerReplaysEveryJournalConversation(t *testing.T) {
 		})
 		conversations++
 	}
-	if conversations < 26 {
+	if conversations < 27 {
 		t.Fatalf("only %d journal conversations", conversations)
 	}
 }
@@ -322,7 +322,7 @@ func TestScriptActionDigestsOfTheFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cases []map[string]json.RawMessage
-	if err := json.Unmarshal(data, &cases); err != nil || len(cases) < 18 {
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) < 19 {
 		t.Fatalf("args-digests.json: %d cases, %v", len(cases), err)
 	}
 	for index, c := range cases {

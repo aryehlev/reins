@@ -55,13 +55,26 @@ type Options struct {
 	// query's deadline_ms or when the runtime cancels it, and an error or no answer in time
 	// counts as deny. A run names such a policy with reins.WorkerPolicy(worker, name).
 	Policies map[string]reins.Policy
+	// ContextBuilders and Observers the worker serves, by name, as the adapter capabilities
+	// context:<name> and observer:<name> (protocol section 7.9, revision 1.4). They are served only
+	// when the runtime negotiates the worker capability provide, which also carries the
+	// capabilities each controller declares (reins.CapabilityDeclarer, protocol section 3.2) and
+	// the chat features each model declares (reins.FeatureDeclarer): Serve lists them in its hello
+	// answer only when the runtime's hello offered provide, and ServeHTTP announces without them
+	// first and again with them once the response lists it.
+	ContextBuilders map[string]reins.ContextBuilder
+	Observers       map[string]reins.Observer
 	// Name and Version name the worker in its hello answer and its announcement; empty means
 	// DefaultName and reins.Version.
 	Name    string
 	Version string
 	// Capabilities are the protocol capabilities the worker answers with. Nil means every
 	// capability the binding supports (reins.AllCapabilities), narrowed to what the controllers
-	// that declare theirs handle, as reins.Connect narrows them.
+	// that declare theirs handle, as reins.Connect narrows them, and the worker capabilities
+	// provide and artifacts (revision 1.4), each listed only when the runtime offers it. A list
+	// given here names those two itself; the worker capability policies is listed whenever the
+	// worker serves policies and the runtime offers it. With artifacts the handlers create and
+	// read artifacts of their calls (reins.ArtifactsFrom).
 	Capabilities []string
 	// Input is what the runtime writes; nil means os.Stdin.
 	Input io.Reader
@@ -105,7 +118,10 @@ func (o Options) settled() (Options, error) {
 }
 
 func (o Options) handlers() reins.Options {
-	return reins.Options{Controllers: o.Controllers, Tools: o.Tools, Models: o.Models, Policies: o.Policies}
+	return reins.Options{
+		Controllers: o.Controllers, Tools: o.Tools, Models: o.Models, Policies: o.Policies,
+		ContextBuilders: o.ContextBuilders, Observers: o.Observers,
+	}
 }
 
 // Serve answers hello, decide and invoke on the pipes until the input ends or ctx is done

@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use reins_core::artifacts::Artifacts;
 use reins_core::call::{CancelToken, DeltaSink, StopReason};
 use reins_core::record::{Phase, RunRecord};
 use reins_core::store::{ArtifactRecord, Store};
@@ -47,11 +48,11 @@ use reins_core::tool::{Reconciliation, ToolOutput};
 use reins_protocol::adapter::{InvokeReply, WorkerAnnouncement, WorkerProvides};
 use reins_protocol::capability::{select_version, CapabilitySet, WorkerCapability};
 use reins_protocol::codec::{self, MessageClass, Receiver};
-use reins_protocol::common::RunStatus;
+use reins_protocol::common::{ArtifactPut, RunStatus};
 use reins_protocol::host::HostHelloResult;
 use reins_protocol::http::LeaseExpiredReason;
 use reins_protocol::http::MAX_BODY_BYTES;
-use reins_protocol::ident::{EffectId, RunId};
+use reins_protocol::ident::{ArtifactId, EffectId, RunId};
 use reins_protocol::schema::{self, Definition};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde::Deserialize;
@@ -87,18 +88,90 @@ pub(crate) struct RemoteSettings {
     pub children: bool,
 }
 
+/// The first member of `provides` that needs the worker capability `provide`, as a JSON
+/// Pointer into the announcement (section 7.2, revision 1.4).
+fn provide_member(provides: &WorkerProvides) -> Option<String> {
+    if let Some(index) = provides
+        .controllers
+        .iter()
+        .flatten()
+        .position(|item| item.capabilities.is_some())
+    {
+        return Some(format!("/provides/controllers/{index}/capabilities"));
+    }
+    if let Some(index) = provides
+        .models
+        .iter()
+        .flatten()
+        .position(|item| item.features.is_some())
+    {
+        return Some(format!("/provides/models/{index}/features"));
+    }
+    if provides.context_builders.is_some() {
+        return Some("/provides/context_builders".to_owned());
+    }
+    provides
+        .observers
+        .is_some()
+        .then(|| "/provides/observers".to_owned())
+}
+
+/// Keep in `provides` the members of `provide` that it leaves out and `previous` has (section
+/// 11.6, revision 1.4).
+fn keep_provide_members(provides: &mut WorkerProvides, previous: &WorkerProvides) {
+    for item in provides.controllers.iter_mut().flatten() {
+        if item.capabilities.is_none() {
+            item.capabilities = previous
+                .controllers
+                .iter()
+                .flatten()
+                .find(|old| old.name == item.name)
+                .and_then(|old| old.capabilities.clone());
+        }
+    }
+    for item in provides.models.iter_mut().flatten() {
+        if item.features.is_none() {
+            item.features = previous
+                .models
+                .iter()
+                .flatten()
+                .find(|old| old.name == item.name)
+                .and_then(|old| old.features.clone());
+        }
+    }
+    if provides.context_builders.is_none() {
+        provides
+            .context_builders
+            .clone_from(&previous.context_builders);
+    }
+    if provides.observers.is_none() {
+        provides.observers.clone_from(&previous.observers);
+    }
+}
+
 /// An announcement in effect: what a remote worker provides, and the capability set
 /// negotiated with it.
 #[derive(Clone, Debug)]
 pub(crate) struct Announcement {
     /// `base ∪ (announced ∩ supported)`.
     pub capabilities: CapabilitySet,
+    /// The protocol capabilities the runtime listed in its response: what a controller's
+    /// declared capabilities are intersected with (section 3.2). For an announcement read back
+    /// from a run, every capability (it is not used to check requests: the announcement in
+    /// effect is).
+    pub offered: CapabilitySet,
+    /// Whether the worker capability `provide` was negotiated (revision 1.4): the worker
+    /// listed it, and its controllers may declare their capabilities.
+    pub provide: bool,
     /// Whether the worker capability `durable_leases` was negotiated: the worker listed it (the
     /// runtime always does).
     pub durable_leases: bool,
     /// Whether the worker capability `policies` was negotiated (revision 1.4): the worker
     /// listed it, and may list `provides.policies`.
     pub policies: bool,
+    /// Whether the worker capability `artifacts` was negotiated (revision 1.4): the requests
+    /// leased under it may use the lease steps `artifact_read` and `artifact_put`.
+    pub artifacts: bool,
     /// What it provides. When the worker negotiated `policies` without listing
     /// `provides.policies`, the policies of the announcement it replaced, if that one
     /// negotiated `policies` too.
@@ -106,6 +179,19 @@ pub(crate) struct Announcement {
 }
 
 impl Announcement {
+    /// The capability set that governs the runs of its controller `name`: the controller's own
+    /// when it declared one (section 3.2, revision 1.4), otherwise the announcement's.
+    pub(crate) fn controller_set(&self, name: &str) -> CapabilitySet {
+        let declared = self
+            .provides
+            .controllers
+            .iter()
+            .flatten()
+            .find(|item| item.name.as_str() == name)
+            .and_then(|item| item.capabilities.as_deref());
+        CapabilitySet::for_controller(self.capabilities, declared, &self.offered.to_names())
+    }
+
     /// Whether it serves the policy `name`.
     pub(crate) fn serves_policy(&self, name: &str) -> bool {
         self.policies
@@ -118,7 +204,7 @@ impl Announcement {
     }
 
     /// Whether it provides the adapter capability `capability` (`tool:<name>`, `model:<name>`,
-    /// `policy:<name>`).
+    /// `policy:<name>`, `context:<name>`, `observer:<name>`).
     fn provides(&self, capability: &str) -> bool {
         match capability.split_once(':') {
             Some(("tool", name)) => self
@@ -134,6 +220,20 @@ impl Announcement {
                 .flatten()
                 .any(|item| item.name.as_str() == name),
             Some(("policy", name)) => self.serves_policy(name),
+            // Revision 1.4 (section 7.9): served when the announcement lists them, which it
+            // does only when it negotiated `provide`.
+            Some(("context", name)) => self
+                .provides
+                .context_builders
+                .iter()
+                .flatten()
+                .any(|item| item.name.as_str() == name),
+            Some(("observer", name)) => self
+                .provides
+                .observers
+                .iter()
+                .flatten()
+                .any(|item| item.name.as_str() == name),
             _ => false,
         }
     }
@@ -154,6 +254,12 @@ impl Announcement {
         if self.policies {
             names.push(WorkerCapability::Policies.as_str().to_owned());
         }
+        if self.provide {
+            names.push(WorkerCapability::Provide.as_str().to_owned());
+        }
+        if self.artifacts {
+            names.push(WorkerCapability::Artifacts.as_str().to_owned());
+        }
         json!({
             "capabilities": names,
             "provides": self.provides,
@@ -171,7 +277,14 @@ impl Announcement {
             policies: names
                 .iter()
                 .any(|name| name == WorkerCapability::Policies.as_str()),
+            provide: names
+                .iter()
+                .any(|name| name == WorkerCapability::Provide.as_str()),
+            artifacts: names
+                .iter()
+                .any(|name| name == WorkerCapability::Artifacts.as_str()),
             capabilities: CapabilitySet::from_names(names),
+            offered: CapabilitySet::all(),
             provides,
         })
     }
@@ -222,6 +335,8 @@ struct Pending {
     kind: Kind,
     /// The adapter capability of an `invoke`.
     capability: Option<String>,
+    /// The controller of a `decide`.
+    controller: Option<String>,
     message: Value,
     resend: Resend,
     deltas: Option<DeltaSink>,
@@ -232,6 +347,9 @@ struct Pending {
     state: PendingState,
     /// The call's token, whose reason says why a dropped call was closed.
     cancel: Option<CancelToken>,
+    /// What the lease steps `artifact_read` and `artifact_put` may read and create while the
+    /// request is leased (section 7.10, revision 1.4).
+    artifacts: Option<Artifacts>,
 }
 
 impl Pending {
@@ -265,6 +383,8 @@ struct LeaseEntry {
     pending: u64,
     principal: String,
     state: LeaseState,
+    /// Whether the announcement it was granted under negotiated `artifacts` (revision 1.4).
+    artifacts: bool,
     expires: Instant,
     /// When an ended lease may be forgotten.
     forget: Instant,
@@ -387,6 +507,25 @@ pub(crate) enum Step {
     Renew,
     /// `reply`: the body and its defect.
     Reply(Map<String, Value>, Option<ErrorObject>),
+    /// `artifact_read` (revision 1.4): the reference of the path and the query.
+    ArtifactRead {
+        /// The artifact.
+        reference: ArtifactId,
+        /// Its run, when not the run of the leased request.
+        run: Option<RunId>,
+        /// The first byte.
+        offset: Option<u64>,
+        /// At most this many bytes.
+        limit: Option<u64>,
+    },
+    /// `artifact_put` (revision 1.4): the body and its defect.
+    ArtifactPut(Map<String, Value>, Option<ErrorObject>),
+}
+
+impl Step {
+    fn is_artifact(&self) -> bool {
+        matches!(self, Step::ArtifactRead { .. } | Step::ArtifactPut(..))
+    }
 }
 
 /// The remote workers of one runtime process.
@@ -665,10 +804,16 @@ impl Remote {
                 return Err(twice("models", index, item.name.as_str()));
             }
         }
-        seen.clear();
-        for (index, item) in provides.policies.iter().flatten().enumerate() {
-            if !seen.insert(item.name.as_str()) {
-                return Err(twice("policies", index, item.name.as_str()));
+        for (kind, items) in [
+            ("policies", &provides.policies),
+            ("context_builders", &provides.context_builders),
+            ("observers", &provides.observers),
+        ] {
+            seen.clear();
+            for (index, item) in items.iter().flatten().enumerate() {
+                if !seen.insert(item.name.as_str()) {
+                    return Err(twice(kind, index, item.name.as_str()));
+                }
             }
         }
         let ours = supported(self.settings.children);
@@ -677,12 +822,26 @@ impl Remote {
         let mut listed = ours.to_names();
         listed.push(WorkerCapability::DurableLeases.name());
         listed.push(WorkerCapability::Policies.name());
+        listed.push(WorkerCapability::Provide.name());
+        listed.push(WorkerCapability::Artifacts.name());
         let policies = WorkerCapability::Policies.negotiated(&announcement.capabilities, &listed);
+        let artifacts = WorkerCapability::Artifacts.negotiated(&announcement.capabilities, &listed);
         if provides.policies.is_some() && !policies {
             // The schema refuses it first; the check keeps the rule where it is used.
             return Err(ErrorObject::invalid_message(
                 "provides.policies needs the worker capability policies in capabilities",
                 Some("/provides/policies"),
+            ));
+        }
+        let provide = WorkerCapability::Provide.negotiated(&announcement.capabilities, &listed);
+        if let Some(path) = provide_member(provides).filter(|_| !provide) {
+            // The schema refuses it first; the check keeps the rule where it is used.
+            return Err(ErrorObject::invalid_message(
+                format!(
+                    "{} needs the worker capability provide in capabilities",
+                    path.trim_start_matches('/').replace('/', ".")
+                ),
+                Some(&path),
             ));
         }
         let durable_leases =
@@ -704,10 +863,26 @@ impl Remote {
                     provides.policies.clone_from(&previous.provides.policies);
                 }
             }
+            // The same for the members of `provide` (revision 1.4): a controller item without
+            // `capabilities` keeps those of the item it replaces, a model item without
+            // `features` its features, and an announcement without `context_builders` or
+            // `observers` the previous list.
+            if provide {
+                if let Some(previous) = state
+                    .announcements
+                    .get(worker)
+                    .filter(|previous| previous.provide)
+                {
+                    keep_provide_members(&mut provides, &previous.provides);
+                }
+            }
             let entry = Arc::new(Announcement {
                 capabilities,
+                offered: ours,
+                provide,
                 durable_leases,
                 policies,
+                artifacts,
                 provides,
             });
             state.announcements.insert(worker.to_owned(), entry);
@@ -981,6 +1156,10 @@ impl Remote {
                 .restored
                 .get_mut(&digest)
                 .expect("it was just checked");
+            if step.is_artifact() {
+                // The handle of the call did not survive the restart.
+                return Err(lease_not_in_flight(lease));
+            }
             if let Step::Renew = step {
                 let now = Instant::now();
                 entry.expires =
@@ -1002,7 +1181,9 @@ impl Remote {
             deadline_ms: u64::try_from(deadline_ms).unwrap_or(u64::MAX),
         };
         let examined = match step {
-            Step::Renew => unreachable!("renew was answered"),
+            Step::Renew | Step::ArtifactRead { .. } | Step::ArtifactPut(..) => {
+                unreachable!("renew and the artifact steps were answered")
+            }
             Step::Delta(body, defect) => examine_delta(body, defect),
             Step::Reply(body, defect) => examine_reply_body(kind, body, defect),
         };
@@ -1156,7 +1337,7 @@ impl Remote {
             // Drawn before a request leaves its queue: when no random identifier can be had, the
             // request stays queued, untouched, instead of being left half leased.
             let lease = new_lease_id()?;
-            let (key, marked) = {
+            let (key, marked, artifacts) = {
                 let mut state = lock(&self.state);
                 let Some(announcement) = state.announcements.get(worker).cloned() else {
                     return Ok(None);
@@ -1177,9 +1358,15 @@ impl Remote {
                 };
                 let refusal = match (&pending.kind, &pending.capability) {
                     (Kind::Decide { capabilities, .. }, _) => {
+                        // The announcement's set for the run's controller: the controller's own
+                        // when it declares one (section 11.6, revision 1.4).
+                        let set = match &pending.controller {
+                            Some(controller) => announcement.controller_set(controller),
+                            None => announcement.capabilities,
+                        };
                         let missing: Vec<&str> = capabilities
                             .iter()
-                            .filter(|capability| !announcement.capabilities.contains(*capability))
+                            .filter(|capability| !set.contains(*capability))
                             .map(|capability| capability.as_str())
                             .collect();
                         (!missing.is_empty()).then(|| {
@@ -1229,7 +1416,7 @@ impl Remote {
                     )
                 });
                 state.hold(principal);
-                (key, marked)
+                (key, marked, announcement.artifacts)
             };
             if let Some((run, record)) = marked {
                 let closed = !lock(&self.state).pending.contains_key(&key);
@@ -1284,6 +1471,7 @@ impl Remote {
                     pending: key,
                     principal: principal.to_owned(),
                     state: LeaseState::Active,
+                    artifacts,
                     expires,
                     forget: expires,
                 },
@@ -1379,6 +1567,26 @@ impl Remote {
         if !lock(&self.state).leases.contains_key(lease) {
             return self.step_restored(worker, principal, lease, step).await;
         }
+        // The artifact steps (revision 1.4) are examined like `renew`: the lease, then what the
+        // leased request allows.
+        if step.is_artifact() {
+            let handle = {
+                let mut state = lock(&self.state);
+                self.check_lease(&mut state, worker, lease)?;
+                let entry = state.leases.get(lease).expect("it was just checked");
+                if !entry.artifacts {
+                    return Err(ErrorObject::unsupported_capability(
+                        "artifacts",
+                        "the lease steps artifact_read and artifact_put",
+                    ));
+                }
+                state
+                    .pending
+                    .get(&entry.pending)
+                    .and_then(|pending| pending.artifacts.clone())
+            };
+            return artifact_step(lease, handle, step).await;
+        }
         // 1. The lease. 2. The body. 3. The request.
         let (kind, deltas) = {
             let mut state = lock(&self.state);
@@ -1407,7 +1615,9 @@ impl Remote {
         };
         // 4. The message, examined as on a pipe, without holding the registry.
         let examined = match step {
-            Step::Renew => unreachable!("renew was answered"),
+            Step::Renew | Step::ArtifactRead { .. } | Step::ArtifactPut(..) => {
+                unreachable!("renew and the artifact steps were answered")
+            }
             Step::Delta(body, defect) => examine_delta(body, defect),
             Step::Reply(body, defect) => examine_reply_body(kind, body, defect),
         };
@@ -1486,7 +1696,7 @@ impl Remote {
         &self,
         worker: &str,
         request: Request,
-        decide: Option<(CapabilitySet, u64)>,
+        decide: Option<&DecideFor>,
     ) -> Result<Value, ErrorObject> {
         if !self.enabled {
             return Err(ErrorObject::new(
@@ -1497,13 +1707,13 @@ impl Remote {
             ));
         }
         let kind = match decide {
-            Some((capabilities, decide_ms)) => Kind::Decide {
-                capabilities,
+            Some(decide) => Kind::Decide {
+                capabilities: decide.capabilities,
                 deadline_ms: request
                     .message
                     .get("deadline_ms")
                     .and_then(Value::as_u64)
-                    .unwrap_or(decide_ms),
+                    .unwrap_or(decide.decide_ms),
             },
             None => Kind::Invoke {
                 deadline_ms: request
@@ -1554,6 +1764,7 @@ impl Remote {
                     id: request.id.clone(),
                     kind,
                     capability,
+                    controller: decide.map(|decide| decide.controller.clone()),
                     message: request.message,
                     resend: request.resend,
                     deltas: request.deltas,
@@ -1562,6 +1773,7 @@ impl Remote {
                     queued_at: Instant::now(),
                     state: PendingState::Queued,
                     cancel: request.cancel,
+                    artifacts: request.artifacts,
                 },
             );
             state
@@ -1728,6 +1940,73 @@ fn request_refusal(body: &Map<String, Value>) -> ErrorObject {
     }
 }
 
+/// `conflict` with `data.reason` `not_in_flight` and `data.lease`: the leased request allows
+/// no artifact reads, or no puts (section 11.6, revision 1.4).
+fn lease_not_in_flight(lease: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::Conflict,
+        "the leased request does not allow this artifact step",
+    )
+    .with_data("reason", "not_in_flight")
+    .with_data("lease", lease)
+}
+
+/// The lease steps `artifact_read` and `artifact_put` (sections 7.10 and 11.6, revision 1.4):
+/// the worker requests `artifact` and `put_artifact` through the handle of the leased request.
+async fn artifact_step(
+    lease: &str,
+    handle: Option<Artifacts>,
+    step: Step,
+) -> Result<Value, ErrorObject> {
+    let Some(handle) = handle else {
+        return Err(lease_not_in_flight(lease));
+    };
+    let named = |error: ErrorObject| {
+        let reason = error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("reason"))
+            .and_then(Value::as_str);
+        if error.code == ErrorCode::Conflict && reason == Some("not_in_flight") {
+            lease_not_in_flight(lease)
+        } else {
+            error
+        }
+    };
+    let internal =
+        |error: serde_json::Error| ErrorObject::new(ErrorCode::Internal, error.to_string());
+    match step {
+        Step::ArtifactRead {
+            reference,
+            run,
+            offset,
+            limit,
+        } => {
+            let result = handle
+                .read(run.as_ref(), &reference, offset.unwrap_or(0), limit)
+                .await
+                .map_err(named)?;
+            serde_json::to_value(result).map_err(internal)
+        }
+        Step::ArtifactPut(body, defect) => {
+            if let Some(defect) = defect {
+                return Err(defect);
+            }
+            let body = Value::Object(body);
+            Definition::ARTIFACT_PUT
+                .validate(&body)
+                .map_err(|issues| schema::invalid_message(&issues))?;
+            let put: ArtifactPut = serde_json::from_value(body)
+                .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
+            let reference = handle.put_wire(&put).await.map_err(named)?;
+            serde_json::to_value(reference).map_err(internal)
+        }
+        Step::Renew | Step::Delta(..) | Step::Reply(..) => {
+            unreachable!("only the artifact steps come here")
+        }
+    }
+}
+
 fn examine_delta(
     body: Map<String, Value>,
     defect: Option<ErrorObject>,
@@ -1774,8 +2053,19 @@ fn examine_reply_body(
 pub(crate) struct LeasedChannel {
     remote: Arc<Remote>,
     worker: String,
-    /// For a controller: the run's capability set and its decide deadline.
-    decide: Option<(CapabilitySet, u64)>,
+    /// For a controller: which, the run's capability set and its decide deadline.
+    decide: Option<DecideFor>,
+}
+
+/// The `decide` requests of one run's controller on a [`LeasedChannel`].
+#[derive(Clone, Debug)]
+pub(crate) struct DecideFor {
+    /// The controller: a lease checks the run's set against the announcement's set for it.
+    controller: String,
+    /// The run's capability set.
+    capabilities: CapabilitySet,
+    /// The run's decide deadline.
+    decide_ms: u64,
 }
 
 impl LeasedChannel {
@@ -1788,18 +2078,23 @@ impl LeasedChannel {
         })
     }
 
-    /// The channel of a controller of `worker`, for a run with `capabilities` and a decide
-    /// deadline of `decide_ms`.
+    /// The channel of the controller `controller` of `worker`, for a run with `capabilities`
+    /// and a decide deadline of `decide_ms`.
     pub(crate) fn controller(
         remote: Arc<Remote>,
         worker: &str,
+        controller: &str,
         capabilities: CapabilitySet,
         decide_ms: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             remote,
             worker: worker.to_owned(),
-            decide: Some((capabilities, decide_ms)),
+            decide: Some(DecideFor {
+                controller: controller.to_owned(),
+                capabilities,
+                decide_ms,
+            }),
         })
     }
 }
@@ -1819,7 +2114,11 @@ impl Channel for LeasedChannel {
     }
 
     async fn call(&self, request: Request) -> Result<Value, ErrorObject> {
-        let decide = if request.decide { self.decide } else { None };
+        let decide = if request.decide {
+            self.decide.as_ref()
+        } else {
+            None
+        };
         self.remote.call(&self.worker, request, decide).await
     }
 
@@ -1933,6 +2232,7 @@ mod tests {
             deltas: None,
             resend,
             cancel: Some(cancel),
+            artifacts: None,
         }
     }
 
@@ -2087,9 +2387,9 @@ mod tests {
             .is_none());
     }
 
-    /// The response to an announcement lists the worker capabilities `durable_leases` and
-    /// `policies` after the protocol capabilities, and the announcement in effect says whether
-    /// the worker listed them too.
+    /// The response to an announcement lists the worker capabilities `durable_leases`,
+    /// `policies`, `provide` and `artifacts` after the protocol capabilities, and the
+    /// announcement in effect says whether the worker listed them too.
     #[test]
     fn durable_leases_are_negotiated_with_the_announcement() {
         for durable in [false, true] {
@@ -2112,11 +2412,13 @@ mod tests {
             .map(|name| name.as_str())
             .collect();
         assert_eq!(
-            names[names.len() - 2..],
-            ["durable_leases", "policies"],
+            names[names.len() - 4..],
+            ["durable_leases", "policies", "provide", "artifacts"],
             "{names:?}"
         );
         assert!(!remote.announcement("w").unwrap().policies);
+        assert!(!remote.announcement("w").unwrap().provide);
+        assert!(!remote.announcement("w").unwrap().artifacts);
     }
 
     /// An announcement that lists `policies` may list `provides.policies`, which the worker
@@ -2162,11 +2464,20 @@ mod tests {
 
     #[test]
     fn announcements_survive_storage() {
-        for (durable_leases, policies) in [(false, false), (true, false), (false, true)] {
+        for (durable_leases, policies, provide, artifacts) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
             let announcement = Announcement {
                 capabilities: CapabilitySet::from_names([
                     "model", "tool", "finish", "fail", "input",
                 ]),
+                offered: CapabilitySet::all(),
+                provide,
+                artifacts,
                 durable_leases,
                 policies,
                 provides: serde_json::from_value(json!({"tools": [{"name": "ci.run",
@@ -2178,6 +2489,8 @@ mod tests {
             assert_eq!(stored.capabilities, announcement.capabilities);
             assert_eq!(stored.durable_leases, durable_leases);
             assert_eq!(stored.policies, policies);
+            assert_eq!(stored.provide, provide);
+            assert_eq!(stored.artifacts, artifacts);
             assert_eq!(stored.provides("policy:review"), policies);
             assert!(stored.provides("tool:ci.run"));
             assert!(!stored.provides("model:ci.run"));
@@ -2315,6 +2628,7 @@ mod tests {
             deltas: None,
             resend: Resend::Yes,
             cancel: Some(cancel.clone()),
+            artifacts: None,
         };
         let calling = remote.clone();
         let task = tokio::spawn(async move { calling.call("w", request, None).await });
@@ -2365,10 +2679,15 @@ mod tests {
             deltas: None,
             resend: Resend::Yes,
             cancel: None,
+            artifacts: None,
         };
         let calling = remote.clone();
-        let task =
-            tokio::spawn(async move { calling.call("w", request, Some((run, 60_000))).await });
+        let decide = DecideFor {
+            controller: "loop".to_owned(),
+            capabilities: run,
+            decide_ms: 60_000,
+        };
+        let task = tokio::spawn(async move { calling.call("w", request, Some(&decide)).await });
         let lease = granted(&remote, "p", &task).await["lease"]
             .as_str()
             .unwrap()

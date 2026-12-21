@@ -55,7 +55,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use reins_core::engine::{ChildSettings, ResultLimits};
+use reins_core::engine::{ArtifactLimits, ChildSettings, EngineBuilder, MediaLimits, ResultLimits};
 use reins_mcp::{ServerConfig, ToolConfig};
 use reins_protocol::common::EffectClass;
 use reins_protocol::config::{EnvName, EnvValue};
@@ -200,6 +200,27 @@ pub struct Settings {
     /// section 10.12, revision 1.4).
     #[serde(default)]
     pub isolation: IsolationSettings,
+    /// Controllers (revision 1.4): the bound of the `run_info` of a decide request.
+    #[serde(default)]
+    pub controllers: ControllerSettings,
+    /// What a host on a pipe may provide (protocol section 8.15, revision 1.4).
+    #[serde(default)]
+    pub host: HostSettings,
+    /// The delivery of events to the observers a host or a worker serves (protocol section
+    /// 7.9, revision 1.4).
+    #[serde(default)]
+    pub observers: ObserverSettings,
+    /// Context assembly (protocol section 7.9, revision 1.4): the bound of a builder's items.
+    #[serde(default)]
+    pub context: ContextSettings,
+    /// The bounds of the artifacts calls create and read (protocol sections 5.5 and 7.10,
+    /// revision 1.4).
+    #[serde(default)]
+    pub artifacts: ArtifactSettings,
+    /// The bounds of the images and documents of a model call (protocol section 7.7, revision
+    /// 1.4).
+    #[serde(default)]
+    pub media: MediaSettings,
 }
 
 /// The settings `children.*` (protocol section 10.8): [`ChildSettings`] of the engine. Every
@@ -326,6 +347,470 @@ fn default_children_output_bytes() -> u64 {
 
 fn default_children_join_bytes() -> u64 {
     ChildSettings::DEFAULT_JOIN_BYTES
+}
+
+/// The settings `controllers.*` (protocol section 6.1, revision 1.4). A settings file with a
+/// value out of bounds is refused, naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerSettings {
+    /// The largest serialized `run_info` of a run, in bytes, 65536 ..= 8388608 (default
+    /// 2097152): [`EngineBuilder::run_info_limit`]. With `children.join_bytes` it is at most
+    /// 14 MiB (14680064), so that one decide request carrying both stays under the line bound.
+    #[serde(default = "default_run_info_bytes")]
+    pub run_info_bytes: u64,
+}
+
+impl Default for ControllerSettings {
+    fn default() -> Self {
+        Self {
+            run_info_bytes: EngineBuilder::DEFAULT_RUN_INFO_BYTES,
+        }
+    }
+}
+
+impl ControllerSettings {
+    fn check(&self) -> Result<(), String> {
+        within(
+            EngineBuilder::RUN_INFO_BOUND,
+            self.run_info_bytes,
+            &EngineBuilder::RUN_INFO_BYTES,
+        )
+    }
+}
+
+fn default_run_info_bytes() -> u64 {
+    EngineBuilder::DEFAULT_RUN_INFO_BYTES
+}
+
+/// The settings `host.*` (protocol section 8.15, revision 1.4): how many items of each kind a
+/// host on a pipe may provide, counted per connection, the items of its `hello` included. A
+/// `provide` that would exceed one is refused and changes nothing; `hello` itself is not
+/// bounded by them. A settings file with a value out of bounds is refused, naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostSettings {
+    /// Controllers, 1 ..= 4096 (default 256).
+    #[serde(default = "default_host_max_controllers")]
+    pub max_controllers: u64,
+    /// Tools, 1 ..= 8192 (default 1024).
+    #[serde(default = "default_host_max_tools")]
+    pub max_tools: u64,
+    /// Model providers, 1 ..= 4096 (default 256).
+    #[serde(default = "default_host_max_models")]
+    pub max_models: u64,
+    /// Policies, 1 ..= 1024 (default 64).
+    #[serde(default = "default_host_max_policies")]
+    pub max_policies: u64,
+    /// Context builders, 1 ..= 1024 (default 64).
+    #[serde(default = "default_host_max_context_builders")]
+    pub max_context_builders: u64,
+    /// Observers, 1 ..= 256 (default 16).
+    #[serde(default = "default_host_max_observers")]
+    pub max_observers: u64,
+}
+
+impl HostSettings {
+    /// Default of `host.max_controllers`.
+    pub const DEFAULT_MAX_CONTROLLERS: u64 = 256;
+    /// Bounds of `host.max_controllers`.
+    pub const MAX_CONTROLLERS: std::ops::RangeInclusive<u64> = 1..=4096;
+    /// Default of `host.max_tools`.
+    pub const DEFAULT_MAX_TOOLS: u64 = 1024;
+    /// Bounds of `host.max_tools`.
+    pub const MAX_TOOLS: std::ops::RangeInclusive<u64> = 1..=8192;
+    /// Default of `host.max_models`.
+    pub const DEFAULT_MAX_MODELS: u64 = 256;
+    /// Bounds of `host.max_models`.
+    pub const MAX_MODELS: std::ops::RangeInclusive<u64> = 1..=4096;
+    /// Default of `host.max_policies`.
+    pub const DEFAULT_MAX_POLICIES: u64 = 64;
+    /// Bounds of `host.max_policies`.
+    pub const MAX_POLICIES: std::ops::RangeInclusive<u64> = 1..=1024;
+    /// Default of `host.max_context_builders`.
+    pub const DEFAULT_MAX_CONTEXT_BUILDERS: u64 = 64;
+    /// Bounds of `host.max_context_builders`.
+    pub const MAX_CONTEXT_BUILDERS: std::ops::RangeInclusive<u64> = 1..=1024;
+    /// Default of `host.max_observers`.
+    pub const DEFAULT_MAX_OBSERVERS: u64 = 16;
+    /// Bounds of `host.max_observers`.
+    pub const MAX_OBSERVERS: std::ops::RangeInclusive<u64> = 1..=256;
+
+    fn check(&self) -> Result<(), String> {
+        within(
+            "host.max_controllers",
+            self.max_controllers,
+            &Self::MAX_CONTROLLERS,
+        )?;
+        within("host.max_tools", self.max_tools, &Self::MAX_TOOLS)?;
+        within("host.max_models", self.max_models, &Self::MAX_MODELS)?;
+        within("host.max_policies", self.max_policies, &Self::MAX_POLICIES)?;
+        within(
+            "host.max_context_builders",
+            self.max_context_builders,
+            &Self::MAX_CONTEXT_BUILDERS,
+        )?;
+        within(
+            "host.max_observers",
+            self.max_observers,
+            &Self::MAX_OBSERVERS,
+        )
+    }
+}
+
+impl Default for HostSettings {
+    fn default() -> Self {
+        Self {
+            max_controllers: Self::DEFAULT_MAX_CONTROLLERS,
+            max_tools: Self::DEFAULT_MAX_TOOLS,
+            max_models: Self::DEFAULT_MAX_MODELS,
+            max_policies: Self::DEFAULT_MAX_POLICIES,
+            max_context_builders: Self::DEFAULT_MAX_CONTEXT_BUILDERS,
+            max_observers: Self::DEFAULT_MAX_OBSERVERS,
+        }
+    }
+}
+
+fn default_host_max_controllers() -> u64 {
+    HostSettings::DEFAULT_MAX_CONTROLLERS
+}
+
+fn default_host_max_tools() -> u64 {
+    HostSettings::DEFAULT_MAX_TOOLS
+}
+
+fn default_host_max_models() -> u64 {
+    HostSettings::DEFAULT_MAX_MODELS
+}
+
+fn default_host_max_policies() -> u64 {
+    HostSettings::DEFAULT_MAX_POLICIES
+}
+
+fn default_host_max_context_builders() -> u64 {
+    HostSettings::DEFAULT_MAX_CONTEXT_BUILDERS
+}
+
+fn default_host_max_observers() -> u64 {
+    HostSettings::DEFAULT_MAX_OBSERVERS
+}
+
+/// The settings `observers.*` (protocol section 7.9, revision 1.4): how the events of a run are
+/// delivered to the observers a host or a worker serves. Per (observer, run), one batch is in
+/// flight at a time and a queue holds what waits; when the queue is full the oldest events are
+/// dropped and the next batch counts them in `dropped`. A settings file with a value out of
+/// bounds is refused, naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObserverSettings {
+    /// Events the queue of one (observer, run) holds, 16 ..= 65536 (default 1024).
+    #[serde(default = "default_observers_queue_events")]
+    pub queue_events: u64,
+    /// Serialized bytes the queue of one (observer, run) holds, 65536 ..= 67108864 (default
+    /// 4194304).
+    #[serde(default = "default_observers_queue_bytes")]
+    pub queue_bytes: u64,
+    /// Events of one batch, 1 ..= 4096 (default 256).
+    #[serde(default = "default_observers_batch_events")]
+    pub batch_events: u64,
+    /// Serialized bytes of the events of one batch, 4096 ..= 8388608 (default 1048576). An event
+    /// larger than this travels in a batch of its own.
+    #[serde(default = "default_observers_batch_bytes")]
+    pub batch_bytes: u64,
+    /// The `deadline_ms` of an `invoke` that delivers a batch, 100 ..= 300000 (default 10000).
+    #[serde(default = "default_observers_deadline_ms")]
+    pub deadline_ms: u64,
+    /// How long the queue of a run that reached a final status, or is no longer active here,
+    /// is still delivered before it is discarded, 0 ..= 60000 milliseconds (default 5000).
+    #[serde(default = "default_observers_flush_ms")]
+    pub flush_ms: u64,
+}
+
+impl ObserverSettings {
+    /// Default of `observers.queue_events`.
+    pub const DEFAULT_QUEUE_EVENTS: u64 = 1024;
+    /// Bounds of `observers.queue_events`.
+    pub const QUEUE_EVENTS: std::ops::RangeInclusive<u64> = 16..=65_536;
+    /// Default of `observers.queue_bytes`.
+    pub const DEFAULT_QUEUE_BYTES: u64 = 4_194_304;
+    /// Bounds of `observers.queue_bytes`.
+    pub const QUEUE_BYTES: std::ops::RangeInclusive<u64> = 65_536..=67_108_864;
+    /// Default of `observers.batch_events`.
+    pub const DEFAULT_BATCH_EVENTS: u64 = 256;
+    /// Bounds of `observers.batch_events`.
+    pub const BATCH_EVENTS: std::ops::RangeInclusive<u64> = 1..=4096;
+    /// Default of `observers.batch_bytes`.
+    pub const DEFAULT_BATCH_BYTES: u64 = 1_048_576;
+    /// Bounds of `observers.batch_bytes`.
+    pub const BATCH_BYTES: std::ops::RangeInclusive<u64> = 4096..=8_388_608;
+    /// Default of `observers.deadline_ms`.
+    pub const DEFAULT_DEADLINE_MS: u64 = 10_000;
+    /// Bounds of `observers.deadline_ms`.
+    pub const DEADLINE_MS: std::ops::RangeInclusive<u64> = 100..=300_000;
+    /// Default of `observers.flush_ms`.
+    pub const DEFAULT_FLUSH_MS: u64 = 5_000;
+    /// Bounds of `observers.flush_ms`.
+    pub const FLUSH_MS: std::ops::RangeInclusive<u64> = 0..=60_000;
+
+    fn check(&self) -> Result<(), String> {
+        within(
+            "observers.queue_events",
+            self.queue_events,
+            &Self::QUEUE_EVENTS,
+        )?;
+        within(
+            "observers.queue_bytes",
+            self.queue_bytes,
+            &Self::QUEUE_BYTES,
+        )?;
+        within(
+            "observers.batch_events",
+            self.batch_events,
+            &Self::BATCH_EVENTS,
+        )?;
+        within(
+            "observers.batch_bytes",
+            self.batch_bytes,
+            &Self::BATCH_BYTES,
+        )?;
+        within(
+            "observers.deadline_ms",
+            self.deadline_ms,
+            &Self::DEADLINE_MS,
+        )?;
+        within("observers.flush_ms", self.flush_ms, &Self::FLUSH_MS)
+    }
+}
+
+impl Default for ObserverSettings {
+    fn default() -> Self {
+        Self {
+            queue_events: Self::DEFAULT_QUEUE_EVENTS,
+            queue_bytes: Self::DEFAULT_QUEUE_BYTES,
+            batch_events: Self::DEFAULT_BATCH_EVENTS,
+            batch_bytes: Self::DEFAULT_BATCH_BYTES,
+            deadline_ms: Self::DEFAULT_DEADLINE_MS,
+            flush_ms: Self::DEFAULT_FLUSH_MS,
+        }
+    }
+}
+
+fn default_observers_queue_events() -> u64 {
+    ObserverSettings::DEFAULT_QUEUE_EVENTS
+}
+
+fn default_observers_queue_bytes() -> u64 {
+    ObserverSettings::DEFAULT_QUEUE_BYTES
+}
+
+fn default_observers_batch_events() -> u64 {
+    ObserverSettings::DEFAULT_BATCH_EVENTS
+}
+
+fn default_observers_batch_bytes() -> u64 {
+    ObserverSettings::DEFAULT_BATCH_BYTES
+}
+
+fn default_observers_deadline_ms() -> u64 {
+    ObserverSettings::DEFAULT_DEADLINE_MS
+}
+
+fn default_observers_flush_ms() -> u64 {
+    ObserverSettings::DEFAULT_FLUSH_MS
+}
+
+/// The settings `context.*` (protocol section 7.9, revision 1.4). A settings file with a value
+/// out of bounds is refused, naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextSettings {
+    /// The most items a context builder may report for one model call, 1 ..= 65536 (default
+    /// 4096): [`EngineBuilder::context_items`]. More fail the model attempt.
+    #[serde(default = "default_context_items")]
+    pub items: u64,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            items: default_context_items(),
+        }
+    }
+}
+
+impl ContextSettings {
+    fn check(&self) -> Result<(), String> {
+        let bounds = EngineBuilder::CONTEXT_ITEMS;
+        within(
+            EngineBuilder::CONTEXT_ITEMS_BOUND,
+            self.items,
+            &(*bounds.start() as u64..=*bounds.end() as u64),
+        )
+    }
+
+    /// The engine's setting (checked against the same bounds at load).
+    pub fn items(&self) -> usize {
+        usize::try_from(self.items).unwrap_or(usize::MAX)
+    }
+}
+
+fn default_context_items() -> u64 {
+    EngineBuilder::DEFAULT_CONTEXT_ITEMS as u64
+}
+
+/// The settings `artifacts.*` (protocol sections 5.5 and 7.10, revision 1.4): the bounds of the
+/// artifacts tools and controllers create and read while a call is in flight, in process and on
+/// the wire alike: [`ArtifactLimits`]. A settings file with a value out of bounds is refused,
+/// naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactSettings {
+    /// The content bytes of one put, 4096 ..= 8388608 (default 4194304).
+    #[serde(default = "default_artifacts_put_bytes")]
+    pub put_bytes: u64,
+    /// Puts per call, 1 ..= 1024 (default 64).
+    #[serde(default = "default_artifacts_call_puts")]
+    pub call_puts: u64,
+    /// Bytes put per call, 1048576 ..= 268435456 (default 33554432).
+    #[serde(default = "default_artifacts_call_bytes")]
+    pub call_bytes: u64,
+    /// Reads per call, 1 ..= 65536 (default 1024); also how many references the runtime takes
+    /// from a request it sends to a peer, which is what that peer may read.
+    #[serde(default = "default_artifacts_call_reads")]
+    pub call_reads: u64,
+    /// Bytes put per run while it is active in this process, 1048576 ..= 4294967296 (default
+    /// 268435456).
+    #[serde(default = "default_artifacts_run_bytes")]
+    pub run_bytes: u64,
+}
+
+impl Default for ArtifactSettings {
+    fn default() -> Self {
+        Self {
+            put_bytes: ArtifactLimits::DEFAULT_PUT_BYTES,
+            call_puts: u64::from(ArtifactLimits::DEFAULT_CALL_PUTS),
+            call_bytes: ArtifactLimits::DEFAULT_CALL_BYTES,
+            call_reads: u64::from(ArtifactLimits::DEFAULT_CALL_READS),
+            run_bytes: ArtifactLimits::DEFAULT_RUN_BYTES,
+        }
+    }
+}
+
+impl ArtifactSettings {
+    /// The engine's limits (checked against the same bounds at load).
+    pub fn limits(&self) -> ArtifactLimits {
+        let count = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+        ArtifactLimits::default()
+            .with_put_bytes(self.put_bytes)
+            .with_call_puts(count(self.call_puts))
+            .with_call_bytes(self.call_bytes)
+            .with_call_reads(count(self.call_reads))
+            .with_run_bytes(self.run_bytes)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let counts = |bounds: std::ops::RangeInclusive<u32>| {
+            u64::from(*bounds.start())..=u64::from(*bounds.end())
+        };
+        within(
+            ArtifactLimits::PUT_BOUND,
+            self.put_bytes,
+            &ArtifactLimits::PUT_BYTES,
+        )?;
+        within(
+            ArtifactLimits::CALL_PUTS_BOUND,
+            self.call_puts,
+            &counts(ArtifactLimits::CALL_PUTS),
+        )?;
+        within(
+            ArtifactLimits::CALL_BYTES_BOUND,
+            self.call_bytes,
+            &ArtifactLimits::CALL_BYTES,
+        )?;
+        within(
+            ArtifactLimits::CALL_READS_BOUND,
+            self.call_reads,
+            &counts(ArtifactLimits::CALL_READS),
+        )?;
+        within(
+            ArtifactLimits::RUN_BOUND,
+            self.run_bytes,
+            &ArtifactLimits::RUN_BYTES,
+        )
+    }
+}
+
+fn default_artifacts_put_bytes() -> u64 {
+    ArtifactLimits::DEFAULT_PUT_BYTES
+}
+
+fn default_artifacts_call_puts() -> u64 {
+    u64::from(ArtifactLimits::DEFAULT_CALL_PUTS)
+}
+
+fn default_artifacts_call_bytes() -> u64 {
+    ArtifactLimits::DEFAULT_CALL_BYTES
+}
+
+fn default_artifacts_call_reads() -> u64 {
+    u64::from(ArtifactLimits::DEFAULT_CALL_READS)
+}
+
+fn default_artifacts_run_bytes() -> u64 {
+    ArtifactLimits::DEFAULT_RUN_BYTES
+}
+
+/// The settings `media.*` (protocol section 7.7, revision 1.4): the decoded bytes of the image
+/// and document blocks of a model call, whether inline or read from artifacts:
+/// [`MediaLimits`]. A settings file with a value out of bounds is refused, naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaSettings {
+    /// One block, 1024 ..= 8388608 (default 5242880).
+    #[serde(default = "default_media_item_bytes")]
+    pub item_bytes: u64,
+    /// All blocks of one call, 1024 ..= 10485760 (default 8388608).
+    #[serde(default = "default_media_call_bytes")]
+    pub call_bytes: u64,
+}
+
+impl Default for MediaSettings {
+    fn default() -> Self {
+        Self {
+            item_bytes: MediaLimits::DEFAULT_ITEM_BYTES,
+            call_bytes: MediaLimits::DEFAULT_CALL_BYTES,
+        }
+    }
+}
+
+impl MediaSettings {
+    /// The engine's limits (checked against the same bounds at load).
+    pub fn limits(&self) -> MediaLimits {
+        MediaLimits::default()
+            .with_item_bytes(self.item_bytes)
+            .with_call_bytes(self.call_bytes)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        within(
+            MediaLimits::ITEM_BOUND,
+            self.item_bytes,
+            &MediaLimits::ITEM_BYTES,
+        )?;
+        within(
+            MediaLimits::CALL_BOUND,
+            self.call_bytes,
+            &MediaLimits::CALL_BYTES,
+        )
+    }
+}
+
+fn default_media_item_bytes() -> u64 {
+    MediaLimits::DEFAULT_ITEM_BYTES
+}
+
+fn default_media_call_bytes() -> u64 {
+    MediaLimits::DEFAULT_CALL_BYTES
 }
 
 /// The settings `isolation.*`.
@@ -1749,6 +2234,24 @@ impl Settings {
         self.results.check()?;
         self.retention.check()?;
         self.children.check()?;
+        self.controllers.check()?;
+        self.host.check()?;
+        self.observers.check()?;
+        self.context.check()?;
+        self.artifacts.check()?;
+        self.media.check()?;
+        // One decide request may carry both a `join` value and `run_info`: together they stay
+        // under 14 MiB, so that the request stays under the 16 MiB line (revision 1.4).
+        let together = self.controllers.run_info_bytes + self.children.join_bytes;
+        if together > EngineBuilder::RUN_INFO_AND_JOIN_BYTES {
+            return Err(format!(
+                "controllers.run_info_bytes ({}) and children.join_bytes ({}) are {together} \
+                 together; together they are at most {}",
+                self.controllers.run_info_bytes,
+                self.children.join_bytes,
+                EngineBuilder::RUN_INFO_AND_JOIN_BYTES
+            ));
+        }
         self.workers
             .limits
             .limits_for("workers", Platform::current())?;
@@ -2123,6 +2626,195 @@ mod tests {
         assert!(children(serde_json::json!({"spawns": 1}))
             .unwrap_err()
             .contains("unknown field"));
+    }
+
+    /// `controllers.run_info_bytes` (revision 1.4): default, bounds, and the rule that it and
+    /// `children.join_bytes` are at most 14 MiB together, whose error names both paths.
+    #[test]
+    fn run_info_bytes_are_validated_with_join_bytes() {
+        let settings = |value: serde_json::Value| Settings::from_json(&value.to_string());
+        let default = settings(serde_json::json!({})).unwrap();
+        assert_eq!(default.controllers.run_info_bytes, 2_097_152);
+        assert_eq!(Settings::default().controllers, default.controllers);
+        let set = settings(serde_json::json!({"controllers": {"run_info_bytes": 65536}})).unwrap();
+        assert_eq!(set.controllers.run_info_bytes, 65536);
+        for value in [65535_u64, 8_388_609] {
+            let error = settings(serde_json::json!({"controllers": {"run_info_bytes": value}}))
+                .unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "controllers.run_info_bytes is {value}; it is from 65536 to 8388608"
+                )),
+                "{error}"
+            );
+        }
+        // 14 MiB together is accepted; one byte more is refused, naming both paths.
+        settings(serde_json::json!({
+            "controllers": {"run_info_bytes": 2_097_152},
+            "children": {"join_bytes": 12_582_912}
+        }))
+        .unwrap();
+        settings(serde_json::json!({
+            "controllers": {"run_info_bytes": 6_291_456},
+            "children": {"join_bytes": 8_388_608}
+        }))
+        .unwrap();
+        let error = settings(serde_json::json!({
+            "controllers": {"run_info_bytes": 6_291_457},
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("controllers.run_info_bytes")
+                && error.contains("children.join_bytes")
+                && error.contains("14680064"),
+            "{error}"
+        );
+        let error = settings(serde_json::json!({
+            "controllers": {"run_info_bytes": 8_388_608},
+            "children": {"join_bytes": 6_291_457}
+        }))
+        .unwrap_err();
+        assert!(error.contains("children.join_bytes"), "{error}");
+        assert!(
+            settings(serde_json::json!({"controllers": {"run_info": 1}}))
+                .unwrap_err()
+                .contains("unknown field")
+        );
+    }
+
+    /// `host.max_*` (protocol section 8.15, revision 1.4): defaults and bounds.
+    #[test]
+    fn host_settings_are_validated() {
+        let host = |value: serde_json::Value| {
+            Settings::from_json(&serde_json::json!({"host": value}).to_string())
+                .map(|settings| settings.host)
+        };
+        let default = host(serde_json::json!({})).unwrap();
+        assert_eq!(default, HostSettings::default());
+        assert_eq!(
+            (
+                default.max_controllers,
+                default.max_tools,
+                default.max_models,
+                default.max_policies,
+                default.max_context_builders,
+                default.max_observers
+            ),
+            (256, 1024, 256, 64, 64, 16)
+        );
+        let set = host(serde_json::json!({
+            "max_controllers": 1, "max_tools": 8192, "max_models": 4096,
+            "max_policies": 1024, "max_context_builders": 1, "max_observers": 256
+        }))
+        .unwrap();
+        assert_eq!((set.max_controllers, set.max_tools), (1, 8192));
+        for (member, value) in [
+            ("max_controllers", 0),
+            ("max_controllers", 4097),
+            ("max_tools", 8193),
+            ("max_models", 4097),
+            ("max_policies", 1025),
+            ("max_context_builders", 0),
+            ("max_observers", 257),
+        ] {
+            let error = host(serde_json::json!({ member: value })).unwrap_err();
+            assert!(
+                error.starts_with(&format!("host.{member} is {value}; it is from ")),
+                "{member} = {value}: {error}"
+            );
+        }
+        assert!(host(serde_json::json!({"max_workers": 1}))
+            .unwrap_err()
+            .contains("unknown field"));
+    }
+
+    /// `observers.*`, `context.items`, `artifacts.*` and `media.*` (revision 1.4): defaults,
+    /// both ends of every range accepted, one past each end refused naming the path, and the
+    /// engine's limits built from them.
+    #[test]
+    fn extension_bounds_settings_are_validated() {
+        let settings = |value: serde_json::Value| Settings::from_json(&value.to_string());
+        let default = settings(serde_json::json!({})).unwrap();
+        assert_eq!(default.observers, ObserverSettings::default());
+        assert_eq!(
+            (
+                default.observers.queue_events,
+                default.observers.queue_bytes,
+                default.observers.batch_events,
+                default.observers.batch_bytes,
+                default.observers.deadline_ms,
+                default.observers.flush_ms
+            ),
+            (1024, 4_194_304, 256, 1_048_576, 10_000, 5_000)
+        );
+        assert_eq!(default.context.items(), 4096);
+        assert_eq!(default.artifacts.limits(), ArtifactLimits::default());
+        assert_eq!(default.media.limits(), MediaLimits::default());
+        let cases: [(&str, &str, u64, u64); 14] = [
+            ("observers", "queue_events", 16, 65_536),
+            ("observers", "queue_bytes", 65_536, 67_108_864),
+            ("observers", "batch_events", 1, 4096),
+            ("observers", "batch_bytes", 4096, 8_388_608),
+            ("observers", "deadline_ms", 100, 300_000),
+            ("observers", "flush_ms", 0, 60_000),
+            ("context", "items", 1, 65_536),
+            ("artifacts", "put_bytes", 4096, 8_388_608),
+            ("artifacts", "call_puts", 1, 1024),
+            ("artifacts", "call_bytes", 1_048_576, 268_435_456),
+            ("artifacts", "call_reads", 1, 65_536),
+            ("artifacts", "run_bytes", 1_048_576, 4_294_967_296),
+            ("media", "item_bytes", 1024, 8_388_608),
+            ("media", "call_bytes", 1024, 10_485_760),
+        ];
+        for (section, member, low, high) in cases {
+            for value in [low, high] {
+                settings(serde_json::json!({ section: { member: value } }))
+                    .unwrap_or_else(|error| panic!("{section}.{member} = {value}: {error}"));
+            }
+            let mut outside = vec![high + 1];
+            if low > 0 {
+                outside.push(low - 1);
+            }
+            for value in outside {
+                let error =
+                    settings(serde_json::json!({ section: { member: value } })).unwrap_err();
+                assert!(
+                    error.starts_with(&format!(
+                        "{section}.{member} is {value}; it is from {low} to {high}"
+                    )),
+                    "{section}.{member} = {value}: {error}"
+                );
+            }
+        }
+        let set = settings(serde_json::json!({
+            "context": {"items": 7},
+            "artifacts": {"put_bytes": 5000, "call_puts": 2, "call_bytes": 2_000_000,
+                          "call_reads": 3, "run_bytes": 3_000_000},
+            "media": {"item_bytes": 2048, "call_bytes": 4096}
+        }))
+        .unwrap();
+        assert_eq!(set.context.items(), 7);
+        let limits = set.artifacts.limits();
+        assert_eq!(
+            (
+                limits.put_bytes,
+                limits.call_puts,
+                limits.call_bytes,
+                limits.call_reads,
+                limits.run_bytes
+            ),
+            (5000, 2, 2_000_000, 3, 3_000_000)
+        );
+        let media = set.media.limits();
+        assert_eq!((media.item_bytes, media.call_bytes), (2048, 4096));
+        for section in ["observers", "context", "artifacts", "media"] {
+            assert!(
+                settings(serde_json::json!({ section: {"unknown": 1} }))
+                    .unwrap_err()
+                    .contains("unknown field"),
+                "{section}"
+            );
+        }
     }
 
     /// `isolation.peer_claims` and `--isolation-claims`.

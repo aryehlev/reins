@@ -10,21 +10,27 @@
 //! [`lease`](crate::lease)). A `decide` request carries the time the engine waits when the run
 //! negotiated `deadline` (section 6.1), and a policy query always carries it (section 7.8).
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use reins_core::artifacts::{collect_refs, Artifacts};
 use reins_core::call::{CancelToken, DeltaSink, ProgressSink};
+use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
 use reins_core::controller::{Controller, DecideCall, Decision};
 use reins_core::error::errors;
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
 use reins_core::policy::Policy;
 use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_protocol::adapter::{
-    InvokeReply, InvokeRequest, ModelCallOptions, PolicyDecision, PolicyQuery,
+    ContextArgs, ContextValue, InvokeReply, InvokeRequest, ModelCallOptions, PolicyDecision,
+    PolicyQuery,
 };
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{
-    AdapterCapability, Handles, IsolationLevel, PolicyDecisionKind, ToolSpec,
+    AdapterCapability, AdapterKind, ChatFeatureSet, EffectClass, Handles, IsolationLevel,
+    PolicyDecisionKind, ToolSpec, WorkspaceHandle,
 };
 use reins_protocol::controller::DecideReply;
 use reins_protocol::ident::{EffectId, Name, RunId};
@@ -61,6 +67,12 @@ pub(crate) struct Request {
     /// The call's token: cancelled, with the reason, when the engine stops waiting. A lease
     /// registry reads the reason from it when it closes the request (section 11.6).
     pub cancel: Option<CancelToken>,
+    /// What the receiver may read and create while the request is in flight, through the
+    /// requests `artifact` and `put_artifact` or the lease steps `artifact_read` and
+    /// `artifact_put` (section 7.10, revision 1.4): the handle of a tool call (reads and puts)
+    /// or of a decide request (reads only), scoped to the references the request names. `None`
+    /// for every other request, which then allows neither.
+    pub artifacts: Option<Artifacts>,
 }
 
 /// A connection that serves extensions: the host's or a worker's.
@@ -74,6 +86,13 @@ pub(crate) trait Channel: Send + Sync {
 
     /// The request `id` of a policy query about `effect`.
     fn policy_id(&self, effect: &EffectId) -> String;
+
+    /// The request `id` of an `invoke` of a context builder or an observer (section 7.9,
+    /// revision 1.4), from `base`, which the caller made unique within the process. A
+    /// connection that carries the requests of several runs keeps it unique on the connection.
+    fn extension_id(&self, base: String) -> String {
+        base
+    }
 
     /// Send the request and wait for its reply message. Dropping the future closes the request.
     async fn call(&self, request: Request) -> Result<Value, ErrorObject>;
@@ -142,12 +161,17 @@ impl Channel for HostChannel {
         self.peer.unique_id(&format!("{effect}/policy"))
     }
 
+    fn extension_id(&self, base: String) -> String {
+        self.peer.unique_id(&base)
+    }
+
     async fn call(&self, request: Request) -> Result<Value, ErrorObject> {
         let call = match self.peer.request(
             &request.id,
             request.decide,
             &request.message,
             request.deltas,
+            request.artifacts,
         ) {
             Ok(call) => call,
             Err(Outcome::Failed(error) | Outcome::Gone(error)) => return Err(error),
@@ -171,12 +195,32 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
+/// Whether the connection still provides the item a request is formed for (section 8.15,
+/// revision 1.4). A run keeps what it resolved on the host connection, but every request the
+/// runtime forms for it first checks that the host has not withdrawn the item since; a withdrawn
+/// item is missing for the run, and no request is sent.
+#[derive(Clone)]
+pub(crate) struct Presence(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl Presence {
+    pub(crate) fn new(check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(check))
+    }
+
+    pub(crate) fn holds(presence: Option<&Presence>) -> bool {
+        presence.is_none_or(|presence| (presence.0)())
+    }
+}
+
 /// A controller served by the host or a worker (kinds `host` and `worker`).
 pub(crate) struct RemoteController {
     channel: Arc<dyn Channel>,
     capabilities: CapabilitySet,
-    /// The `controller` member: set when the server provides more than one controller.
+    /// The `controller` member: set when the server provides, or may come to provide, more than
+    /// one controller.
     name: Option<Name>,
+    /// On the host connection: whether the host still provides the controller, and its name.
+    provided: Option<(Presence, Name)>,
 }
 
 impl RemoteController {
@@ -189,7 +233,16 @@ impl RemoteController {
             channel,
             capabilities,
             name,
+            provided: None,
         }
+    }
+
+    /// Send a `decide` only while `presence` holds: a decide for a controller the host
+    /// withdrew fails with `not_found` and `data.controller` (section 8.15), which fails the run
+    /// with `controller_failed`.
+    pub(crate) fn while_provided(mut self, presence: Presence, controller: Name) -> Self {
+        self.provided = Some((presence, controller));
+        self
     }
 }
 
@@ -208,10 +261,24 @@ impl Controller for RemoteController {
         deadline_ms: Option<u64>,
         cancel: CancelToken,
     ) -> Result<Decision, ErrorObject> {
+        if let Some((presence, controller)) = &self.provided {
+            if !Presence::holds(Some(presence)) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NotFound,
+                    format!("the host no longer provides the controller {controller}"),
+                )
+                .with_data("controller", controller.as_str()));
+            }
+        }
         let mut request = call.to_request_within(deadline_ms);
         request.controller = self.name.clone();
         let message = serde_json::to_value(&request)
             .map_err(|error| internal(format!("the decide request cannot be written: {error}")))?;
+        // Reads only, of what the request names (section 7.10, revision 1.4).
+        let artifacts = call
+            .artifacts
+            .as_ref()
+            .map(|handle| scoped(handle, &message, DECIDE_SCOPE));
         let reply = cancellable(
             self.channel.call(Request {
                 id: call.id.as_str().to_owned(),
@@ -220,6 +287,7 @@ impl Controller for RemoteController {
                 deltas: None,
                 resend: Resend::Yes,
                 cancel: Some(cancel.clone()),
+                artifacts,
             }),
             &cancel,
             "the decide request",
@@ -239,6 +307,32 @@ impl Controller for RemoteController {
     fn capabilities(&self) -> CapabilitySet {
         self.capabilities
     }
+}
+
+/// The members of a `decide` request whose strings a peer may read as artifact references
+/// (section 7.10, revision 1.4).
+const DECIDE_SCOPE: &[&str] = &["input", "state", "event", "run_info"];
+
+/// The members of an `invoke` request whose strings a peer may read as artifact references.
+const INVOKE_SCOPE: &[&str] = &["args"];
+
+/// The handle a wire peer gets for a request: `handle`, limited to the references that appear as
+/// strings in the members `members` of `message`, at most `artifacts.call_reads` of them in the
+/// order a walk meets them, and to what the call itself creates (section 7.10).
+pub(crate) fn scoped(handle: &Artifacts, message: &Value, members: &[&str]) -> Artifacts {
+    let max = usize::try_from(handle.limits().call_reads).unwrap_or(usize::MAX);
+    let mut refs = BTreeSet::new();
+    for member in members {
+        let Some(value) = message.get(*member) else {
+            continue;
+        };
+        let room = max.saturating_sub(refs.len());
+        if room == 0 {
+            break;
+        }
+        refs.extend(collect_refs(value, room));
+    }
+    handle.referenced(refs)
 }
 
 /// Wait for `call`, unless `cancel` fires first (then the call is dropped, which closes it).
@@ -264,6 +358,8 @@ pub(crate) struct RemoteTool {
     /// process worker that serves it; `[none]` for a host or remote worker whose claims the
     /// settings refuse (`isolation.peer_claims` `refuse`); `None` to accept the peer's claim.
     contained: Option<Vec<IsolationLevel>>,
+    /// On the host connection: whether the host still provides the tool.
+    provided: Option<Presence>,
 }
 
 impl RemoteTool {
@@ -273,7 +369,15 @@ impl RemoteTool {
             spec,
             restartable,
             contained: None,
+            provided: None,
         }
+    }
+
+    /// Send an `invoke` only while `presence` holds: a call of a tool the host withdrew fails
+    /// with `unsupported_capability` and `data.capability` `tool:<name>` (section 8.15).
+    pub(crate) fn while_provided(mut self, presence: Presence) -> Self {
+        self.provided = Some(presence);
+        self
     }
 
     /// The tool is contained at `levels` (see [`RemoteTool::contained`]).
@@ -299,6 +403,9 @@ impl Tool for RemoteTool {
         progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
+        if !Presence::holds(self.provided.as_ref()) {
+            return Err(withdrawn(AdapterCapability::tool(self.spec.name.clone())));
+        }
         let id = self.channel.invoke_id(&call.run, call.call.as_str());
         let mut request = InvokeRequest::new(
             id.parse()
@@ -319,9 +426,17 @@ impl Tool for RemoteTool {
             (true, true) => Resend::Yes,
             (true, false) => Resend::Unknown,
         };
+        // Reads of what the arguments name, and puts (section 7.10, revision 1.4).
+        let artifacts = call
+            .artifacts
+            .as_ref()
+            .map(|handle| scoped(handle, &message, INVOKE_SCOPE));
         // What the connection itself reports passes as it is when it is `unknown_outcome`, which
-        // only the runtime can know (the worker exited during the call); everything else, and
-        // every error the tool's server sent, is restricted as section 4.4 says.
+        // only the runtime can know (the worker exited during the call), or
+        // `unsupported_capability`, which is how a remote worker's announcement in effect no
+        // longer providing the tool fails the call (sections 8.15 and 11.6, revision 1.4);
+        // everything else, and every error the tool's server sent, is restricted as section
+        // 4.4 says.
         let reply = cancellable(
             self.channel.call(Request {
                 id,
@@ -330,17 +445,15 @@ impl Tool for RemoteTool {
                 deltas: Some(progress),
                 resend,
                 cancel: Some(cancel.clone()),
+                artifacts,
             }),
             &cancel,
             "the tool call",
         )
         .await
-        .map_err(|error| {
-            if error.code == ErrorCode::UnknownOutcome {
-                error
-            } else {
-                error.from_tool()
-            }
+        .map_err(|error| match error.code {
+            ErrorCode::UnknownOutcome | ErrorCode::UnsupportedCapability => error,
+            _ => error.from_tool(),
         })?;
         let reply = payload(reply, Definition::INVOKE_REPLY).map_err(ErrorObject::from_tool)?;
         let reply: InvokeReply = serde_json::from_value(reply)
@@ -373,6 +486,10 @@ pub(crate) struct RemoteModel {
     provider: Name,
     restartable: bool,
     log: Log,
+    /// On the host connection: whether the host still provides the model.
+    provided: Option<Presence>,
+    /// The chat features the server declared for it (section 7.7, revision 1.4).
+    features: ChatFeatureSet,
 }
 
 impl RemoteModel {
@@ -387,8 +504,35 @@ impl RemoteModel {
             provider,
             restartable,
             log,
+            provided: None,
+            features: ChatFeatureSet::empty(),
         }
     }
+
+    /// The model declares `features` (`ProvidedModel.features`, section 7.7, revision 1.4): the
+    /// engine sends it canonical requests that use them, and refuses those that use others.
+    pub(crate) fn with_features(mut self, features: ChatFeatureSet) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// Send an `invoke` only while `presence` holds: a call of a model the host withdrew fails
+    /// with `unsupported_capability` and `data.capability` `model:<name>`, which the engine
+    /// delivers as `model_failed` with that error as `data.cause` (section 8.15).
+    pub(crate) fn while_provided(mut self, presence: Presence) -> Self {
+        self.provided = Some(presence);
+        self
+    }
+}
+
+/// The error of a request for an item the host withdrew (section 8.15, revision 1.4).
+fn withdrawn(capability: AdapterCapability) -> ErrorObject {
+    let capability = capability.to_string();
+    ErrorObject::new(
+        ErrorCode::UnsupportedCapability,
+        format!("the host no longer provides {capability}"),
+    )
+    .with_data("capability", capability)
 }
 
 /// The sink of the deltas of a model call whose `args` are a `ChatRequest`: the call uses the
@@ -415,6 +559,9 @@ impl ModelProvider for RemoteModel {
         deltas: DeltaSink,
         cancel: CancelToken,
     ) -> Result<ModelOutput, ErrorObject> {
+        if !Presence::holds(self.provided.as_ref()) {
+            return Err(withdrawn(AdapterCapability::model(self.provider.clone())));
+        }
         let id = self.channel.invoke_id(&call.run, call.call.as_str());
         let deltas = if Definition::CHAT_REQUEST
             .validate(&Value::Object(call.args.clone()))
@@ -459,6 +606,7 @@ impl ModelProvider for RemoteModel {
                     Resend::No
                 },
                 cancel: Some(cancel.clone()),
+                artifacts: None,
             }),
             &cancel,
             "the model call",
@@ -467,6 +615,161 @@ impl ModelProvider for RemoteModel {
         let reply: InvokeReply = serde_json::from_value(payload(reply, Definition::INVOKE_REPLY)?)
             .map_err(|error| ErrorObject::invalid_message(error.to_string(), None))?;
         Ok(ModelOutput::new(reply.value))
+    }
+
+    fn chat_features(&self) -> ChatFeatureSet {
+        self.features
+    }
+}
+
+/// A unique part of the `id` of an `invoke` of a context builder or an observer.
+fn next_serial() -> u64 {
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// `stem`, or a short form with `kind` when `stem` is too long for an identifier.
+pub(crate) fn extension_base(stem: String, kind: &str) -> String {
+    if stem.len() <= reins_protocol::ident::MAX_ID_LENGTH - 24 {
+        stem
+    } else {
+        format!("{kind}/{}", next_serial())
+    }
+}
+
+/// A context builder served by the host or a worker (section 7.9, revision 1.4), invoked as
+/// `context:<name>` once per model attempt, before the model call.
+pub(crate) struct RemoteContextBuilder {
+    channel: Arc<dyn Channel>,
+    name: Name,
+    /// `config.grants` of the run: with the workspace's own, whether the builder gets a
+    /// read-only handle of the default workspace.
+    grants: Vec<EffectClass>,
+    /// The `deadline_ms` of the invocation: what the engine waits for a model call of the run.
+    /// The engine stops waiting at the model call's deadline, which the assembly counts
+    /// against, and the request is then closed.
+    deadline_ms: u64,
+    /// Ask again when the first attempt is lost (a worker restarted, a lease expired): a
+    /// builder only reads.
+    resend: Resend,
+    /// On the host connection: whether the host still provides the builder.
+    provided: Option<Presence>,
+}
+
+impl RemoteContextBuilder {
+    pub(crate) fn new(
+        channel: Arc<dyn Channel>,
+        name: Name,
+        grants: Vec<EffectClass>,
+        deadline_ms: u64,
+        restartable: bool,
+    ) -> Self {
+        Self {
+            channel,
+            name,
+            grants,
+            deadline_ms,
+            resend: if restartable { Resend::Yes } else { Resend::No },
+            provided: None,
+        }
+    }
+
+    /// Invoke only while `presence` holds: a builder the host withdrew fails the attempt with
+    /// `unsupported_capability` and `data.capability` `context:<name>` (section 8.15).
+    pub(crate) fn while_provided(mut self, presence: Presence) -> Self {
+        self.provided = Some(presence);
+        self
+    }
+
+    /// The handle of the default workspace, read-only: the run's grants, the workspace's and
+    /// `fs.read` intersected. None when they do not all include `fs.read`.
+    async fn handle(
+        &self,
+        workspace: Option<&Arc<dyn reins_core::workspace::Workspace>>,
+    ) -> Result<Option<WorkspaceHandle>, ErrorObject> {
+        let Some(workspace) = workspace else {
+            return Ok(None);
+        };
+        if !self.grants.contains(&EffectClass::FsRead)
+            || !workspace.grants().contains(&EffectClass::FsRead)
+        {
+            return Ok(None);
+        }
+        Ok(Some(WorkspaceHandle {
+            id: workspace.id().clone(),
+            kind: workspace.kind(),
+            root: workspace.root(),
+            revision: workspace.revision().await?,
+            grants: vec![EffectClass::FsRead],
+        }))
+    }
+}
+
+#[async_trait]
+impl ContextBuilder for RemoteContextBuilder {
+    async fn assemble(&self, request: ContextRequest) -> Result<AssembledContext, ErrorObject> {
+        let capability = AdapterCapability::new(AdapterKind::Context, self.name.clone());
+        if !Presence::holds(self.provided.as_ref()) {
+            return Err(withdrawn(capability));
+        }
+        let id = self.channel.extension_id(extension_base(
+            format!("{}/context", request.effect),
+            "context",
+        ));
+        let args = ContextArgs {
+            role: request.role.clone(),
+            args: request.args.clone(),
+            max_tokens: request.max_tokens,
+            max_bytes: request.max_bytes,
+        };
+        let args =
+            object(serde_json::to_value(&args).map_err(|error| {
+                internal(format!("the context args cannot be written: {error}"))
+            })?);
+        let mut invoke = InvokeRequest::new(
+            id.parse()
+                .map_err(|_| internal("the invoke id is not an identifier"))?,
+            capability,
+            request.run.clone(),
+            args,
+            self.deadline_ms.max(1),
+        );
+        invoke.effect = Some(request.effect.clone());
+        invoke.options = request.options.clone();
+        invoke.handles = self
+            .handle(request.workspace.as_ref())
+            .await?
+            .map(|handle| Handles {
+                workspace: Some(handle),
+            });
+        let message = serde_json::to_value(&invoke)
+            .map_err(|error| internal(format!("the invoke request cannot be written: {error}")))?;
+        // The engine bounds the assembly by the model call's deadline and drops this future
+        // when it stops waiting, which closes the request.
+        let reply = self
+            .channel
+            .call(Request {
+                id,
+                decide: false,
+                message,
+                deltas: None,
+                resend: self.resend,
+                cancel: None,
+                artifacts: None,
+            })
+            .await?;
+        let reply = payload(reply, Definition::INVOKE_REPLY)?;
+        let value = reply.get("value").cloned().unwrap_or(Value::Null);
+        Definition::CONTEXT_VALUE
+            .validate(&value)
+            .map_err(|issues| schema::invalid_message(&issues))?;
+        let value: ContextValue = serde_json::from_value(value)
+            .map_err(|error| ErrorObject::invalid_message(error.to_string(), Some("/value")))?;
+        Ok(AssembledContext {
+            args: value.args,
+            items: value.items,
+            tokens: value.tokens,
+        })
     }
 }
 
@@ -479,6 +782,8 @@ pub(crate) struct RemotePolicy {
     run: RunId,
     deadline_ms: u64,
     resend: Resend,
+    /// On the host connection: whether the host still provides the policy.
+    provided: Option<Presence>,
 }
 
 impl RemotePolicy {
@@ -491,7 +796,16 @@ impl RemotePolicy {
             run,
             deadline_ms,
             resend: Resend::No,
+            provided: None,
         }
+    }
+
+    /// Query only while `presence` holds: a policy the host withdrew fails closed, `deny` with
+    /// the reason `withdrawn`, which the engine reports as `denied` with `data.source` `policy`
+    /// and `data.reason` `withdrawn` (section 8.15).
+    pub(crate) fn while_provided(mut self, presence: Presence) -> Self {
+        self.provided = Some(presence);
+        self
     }
 
     /// Ask the query again when its first attempt is lost (a worker restarted, a lease
@@ -531,6 +845,7 @@ impl RemotePolicy {
                 deltas: None,
                 resend: self.resend,
                 cancel: Some(cancel.clone()),
+                artifacts: None,
             }),
             cancel,
             "the policy query",
@@ -561,6 +876,13 @@ impl Policy for RemotePolicy {
         deadline_ms: u64,
         cancel: CancelToken,
     ) -> PolicyDecision {
+        if !Presence::holds(self.provided.as_ref()) {
+            return PolicyDecision {
+                decision: PolicyDecisionKind::Deny,
+                reason: Some("withdrawn".to_owned()),
+                deadline_ms: None,
+            };
+        }
         match self.ask(query, deadline_ms, &cancel).await {
             Ok(decision) => decision,
             Err(error) => PolicyDecision {

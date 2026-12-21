@@ -196,7 +196,6 @@ impl RunUsage {
 
 /// What one call has done: shared by every handle derived from the call's handle, so that the
 /// bounds hold whatever handle a put or a read comes through.
-#[derive(Debug)]
 struct CallUsage {
     invoke: String,
     puts: AtomicU32,
@@ -204,6 +203,10 @@ struct CallUsage {
     reads: AtomicU32,
     put: Mutex<BTreeSet<ArtifactId>>,
     closed: AtomicBool,
+    /// The store while the call is in flight. Closing the call lets it go, so that a handle a
+    /// tool or a test kept after the call holds no store (the engine that owns it can be dropped
+    /// and the store with it).
+    store: Mutex<Option<Arc<dyn Store>>>,
 }
 
 /// What a handle may read.
@@ -226,7 +229,6 @@ pub struct Artifacts {
     run: RunId,
     scope: Scope,
     writable: bool,
-    store: Arc<dyn Store>,
     limits: ArtifactLimits,
     call: Arc<CallUsage>,
     run_usage: Arc<RunUsage>,
@@ -265,7 +267,6 @@ impl Artifacts {
             run,
             scope: Scope::Run,
             writable: true,
-            store,
             limits: limits.clamped(),
             call: Arc::new(CallUsage {
                 invoke: invoke.into(),
@@ -274,6 +275,7 @@ impl Artifacts {
                 reads: AtomicU32::new(0),
                 put: Mutex::new(BTreeSet::new()),
                 closed: AtomicBool::new(false),
+                store: Mutex::new(Some(store)),
             }),
             run_usage,
         }
@@ -326,10 +328,25 @@ impl Artifacts {
     }
 
     /// End the call: every later use of this handle, and of every handle derived from it,
-    /// answers `conflict` `not_in_flight`. The engine closes a call's handle when the call
-    /// returns.
+    /// answers `conflict` `not_in_flight`, and the handles hold the store no longer. The engine
+    /// closes a call's handle when the call returns or is dropped.
     pub fn close(&self) {
         self.call.closed.store(true, Ordering::SeqCst);
+        self.call
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+
+    /// The store, while the call is in flight.
+    fn store(&self) -> Result<Arc<dyn Store>, ErrorObject> {
+        self.call
+            .store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| self.not_in_flight())
     }
 
     /// Whether the call is still in flight.
@@ -371,6 +388,7 @@ impl Artifacts {
         if !self.writable || !self.is_open() {
             return Err(self.not_in_flight());
         }
+        let store = self.store()?;
         let size = content.len() as u64;
         if size > self.limits.put_bytes {
             return Err(too_large(
@@ -437,7 +455,7 @@ impl Artifacts {
         }
         let record = ArtifactRecord::new(kind.artifact_kind(), media_type, content);
         let descriptor = record.descriptor.clone();
-        if let Err(error) = self.store.put_artifact(&self.run, record).await {
+        if let Err(error) = store.put_artifact(&self.run, record).await {
             self.run_usage.bytes.fetch_sub(size, Ordering::SeqCst);
             self.call.bytes.fetch_sub(size, Ordering::SeqCst);
             self.call.puts.fetch_sub(1, Ordering::SeqCst);
@@ -510,6 +528,7 @@ impl Artifacts {
         if !self.is_open() {
             return Err(self.not_in_flight());
         }
+        let store = self.store()?;
         let reads = self.call.reads.fetch_add(1, Ordering::SeqCst) + 1;
         if reads > self.limits.call_reads {
             self.call.reads.fetch_sub(1, Ordering::SeqCst);
@@ -536,7 +555,7 @@ impl Artifacts {
             }
         }
         if target != &self.run {
-            let inside = crate::store::is_descendant(self.store.as_ref(), &self.run, target)
+            let inside = crate::store::is_descendant(store.as_ref(), &self.run, target)
                 .await
                 .map_err(|error| {
                     errors::internal(format!("the store failed to read a run: {error}"))
@@ -545,7 +564,7 @@ impl Artifacts {
                 return Err(missing());
             }
         }
-        match self.store.artifact(target, reference.as_str()).await {
+        match store.artifact(target, reference.as_str()).await {
             Ok(Some(record)) => Ok(record),
             Ok(None) | Err(crate::store::StoreError::NotFound(_)) => Err(missing()),
             Err(error) => Err(errors::internal(format!(

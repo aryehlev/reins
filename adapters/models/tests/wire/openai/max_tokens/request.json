@@ -1,0 +1,14 @@
+{
+  "max_tokens": 3,
+  "messages": [
+    {
+      "content": "What is the capital of France?",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

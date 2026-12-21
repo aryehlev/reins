@@ -572,3 +572,197 @@ async fn roots_are_not_declared_unless_the_settings_enable_them() {
     host.close().await;
     host.assert_clean();
 }
+
+/// S5 (EX section 8, revision 1.4): the run info of a controller that negotiated `run_info`
+/// describes an MCP tool with the output schema `reins-mcp` declares for it, a schema of the whole
+/// value that embeds the server's `outputSchema` as its own resource, and the value of a call
+/// satisfies it.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn run_info_carries_the_mcp_output_schema() {
+    if !python() {
+        return;
+    }
+    let host = Host::with(RuntimeOptions::new(settings(json!({"effects": ["net"]}))));
+    let result = host
+        .hello_with(
+            json!(["model", "tool", "finish", "fail", "run_info"]),
+            json!({"controllers": [{"name": "ctl"}]}),
+        )
+        .await;
+    assert!(
+        result["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("run_info")),
+        "{result}"
+    );
+    host.ok("start", params("r1", &["mcp.fx.echo", "mcp.fx.add"]))
+        .await;
+    let decide = host.next_request().await;
+    let tools = decide["run_info"]["tools"]
+        .as_array()
+        .expect("run_info.tools");
+    let spec = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {decide}"))
+            .clone()
+    };
+    let echo = spec("mcp.fx.echo");
+    let schema = &echo["output_schema"];
+    assert_eq!(schema["type"], "object", "{echo}");
+    assert_eq!(schema["required"], json!(["content"]), "{echo}");
+    assert_eq!(schema["additionalProperties"], false, "{echo}");
+    // `structured` refers to the server's schema, embedded under `$defs` (by its `$id` when
+    // it has one, by its JSON pointer otherwise).
+    let reference = schema["properties"]["structured"]["$ref"]
+        .as_str()
+        .expect("structured refers to the server's schema");
+    let embedded = &schema["$defs"]["mcp_output"];
+    assert!(
+        reference == "#/$defs/mcp_output" || embedded["$id"] == reference,
+        "{echo}"
+    );
+    assert_eq!(embedded["required"], json!(["echo"]), "{echo}");
+    // A tool whose server declares no outputSchema has none.
+    assert!(
+        spec("mcp.fx.add").get("output_schema").is_none(),
+        "{decide}"
+    );
+
+    host.decide(
+        &decide,
+        json!({}),
+        call("mcp.fx.echo", json!({"text": "hello"})),
+    )
+    .await;
+    let next = host.next_request().await;
+    let value = next["event"]["value"].clone();
+    assert_eq!(value["structured"], json!({"echo": "hello"}), "{next}");
+    let compiled = reins_protocol::schema::CompiledSchema::compile(schema).expect("it compiles");
+    assert!(compiled.validate(&value).is_ok(), "{value}");
+    let mut broken = value.clone();
+    broken["structured"] = json!({"echo": 7});
+    assert!(compiled.validate(&broken).is_err(), "{broken}");
+    host.decide(
+        &next,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}
+
+/// MCP sampling with images (revision 1.4): a server's sampling request with an image in a user
+/// message reaches the run's controller as a canonical chat request with an image part; the
+/// controller makes it with a `model` action on the role of `sampling.role`, which the engine
+/// sends only to a provider that declares the chat feature `image` (here a host-served model
+/// that declares it in `provide`) and refuses for one that does not.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn sampling_with_an_image_needs_a_provider_with_the_image_feature() {
+    if !python() {
+        return;
+    }
+    let host = Host::with(RuntimeOptions::new(input_settings(
+        json!({"effects": [], "sampling": {"role": "helper"}}),
+    )));
+    host.hello_with(
+        json!(["model", "tool", "finish", "fail", "provide"]),
+        json!({"controllers": [{"name": "ctl"}]}),
+    )
+    .await;
+    // Features are declared with `provide` (section 8.15, revision 1.4).
+    host.ok(
+        "provide",
+        json!({"provides": {"models": [{"name": "seeing", "features": ["image"]}, {"name": "blind"}]}}),
+    )
+    .await;
+    for (run, provider) in [("r1", "seeing"), ("r2", "blind")] {
+        let mut start = params(run, &["mcp.fx.summarize", "mcp.fx"]);
+        start["config"]["models"] = json!({"helper": {"provider": provider}});
+        host.ok("start", start).await;
+        let decide = host.next_request().await;
+        host.decide(
+            &decide,
+            json!({}),
+            call(
+                "mcp.fx.summarize",
+                json!({"text": "the chart", "image": true}),
+            ),
+        )
+        .await;
+        let decide = host.next_request().await;
+        let data = &decide["event"]["error"]["data"];
+        assert_eq!(data["reason"], "input_required", "{decide}");
+        let input = &data["input_requests"]["summary"];
+        assert_eq!(input["kind"], "sampling", "{decide}");
+        assert_eq!(input["role"], "helper", "{decide}");
+        let parts = input["request"]["messages"][0]["content"].clone();
+        assert!(
+            parts
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")),
+            "{decide}"
+        );
+        let continuation = data["continuation"].clone();
+        host.decide(
+            &decide,
+            json!({}),
+            json!({"type": "model", "name": "helper", "args": input["request"]}),
+        )
+        .await;
+        let next = host.next_request().await;
+        if provider == "blind" {
+            // Refused before the provider sees it.
+            assert_eq!(next["op"], "decide", "{next}");
+            let error = &next["event"]["error"];
+            assert_eq!(error["code"], "validation_failed", "{next}");
+            assert_eq!(error["data"]["reason"], "unsupported_feature", "{next}");
+            assert_eq!(error["data"]["feature"], "image", "{next}");
+            host.decide(&next, json!({}), json!({"type": "finish", "output": "no"}))
+                .await;
+            assert_eq!(host.settle(run).await["status"], "completed");
+            continue;
+        }
+        assert_eq!(next["capability"], "model:seeing", "{next}");
+        let sent = next["args"]["messages"][0]["content"].clone();
+        assert!(
+            sent.as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "image")),
+            "{next}"
+        );
+        host.reply_value(
+            &next,
+            json!({"text": "a rising line", "tool_calls": [], "stop": "end",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        )
+        .await;
+        let decide = host.next_request().await;
+        let answer = decide["event"]["value"].clone();
+        host.decide(
+            &decide,
+            json!({}),
+            call(
+                "mcp.fx",
+                json!({"continuation": continuation, "responses": {"summary": answer}}),
+            ),
+        )
+        .await;
+        let decide = host.next_request().await;
+        assert!(text(&decide["event"]).contains("a rising line"), "{decide}");
+        host.decide(
+            &decide,
+            json!({}),
+            json!({"type": "finish", "output": "ok"}),
+        )
+        .await;
+        assert_eq!(host.settle(run).await["status"], "completed");
+    }
+    host.close().await;
+    host.assert_clean();
+}

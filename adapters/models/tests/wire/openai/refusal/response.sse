@@ -1,0 +1,10 @@
+data: {"choices":[{"delta":{"content":null,"refusal":"","role":"assistant"},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"refusal":"I can't help with that."},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk","usage":{"completion_tokens":8,"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":20}}
+
+data: [DONE]
+

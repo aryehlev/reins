@@ -132,12 +132,20 @@ type Client struct {
 	// hostNegotiated are the host capabilities the hello negotiated (section 3.3).
 	hostNegotiated []string
 
+	// handlersMu guards the handlers, toolOrder and declared: Update changes them while the read
+	// loop looks handlers up.
+	handlersMu      sync.RWMutex
 	controllers     map[string]Controller
 	tools           map[string]Tool
+	toolOrder       []string // the tools' names, in the order they were added
 	models          map[string]Model
 	policies        map[string]Policy
 	contextBuilders map[string]ContextBuilder
 	observers       map[string]Observer
+	// declared are the capabilities each controller declared to the runtime (section 3.2,
+	// revision 1.4): with provide on a host connection, in a worker's hello result, or in a
+	// remote worker's announcement, once the runtime took them.
+	declared map[string][]string
 
 	ctx        context.Context
 	cancel     context.CancelFunc
@@ -159,6 +167,15 @@ type Client struct {
 	// serves its policies whenever it has some.
 	gated          bool
 	policiesListed atomic.Bool
+	// provideListed and artifactsListed say whether a worker (gated) negotiated the worker
+	// capabilities provide and artifacts (section 3.3, revision 1.4): it serves its context
+	// builders and observers only with provide, and creates and reads artifacts only with
+	// artifacts.
+	provideListed   atomic.Bool
+	artifactsListed atomic.Bool
+	// leaser is set on the served half of a remote worker (ConnectHTTP): the artifacts of its
+	// requests go through the lease steps (section 11.6).
+	leaser *leaser
 }
 
 // pending is a request this host sent that awaits its reply.
@@ -248,6 +265,7 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 
 		contextBuilders: map[string]ContextBuilder{},
 		observers:       map[string]Observer{},
+		declared:        map[string][]string{},
 	}
 	for name, controller := range opts.Controllers {
 		if controller == nil {
@@ -264,6 +282,7 @@ func newClientAs(r io.Reader, w io.Writer, opts Options, proc *process, worker *
 			return nil, fmt.Errorf("reins: the tool %q is listed twice", name)
 		}
 		c.tools[name] = tool
+		c.toolOrder = append(c.toolOrder, name)
 	}
 	for name, model := range opts.Models {
 		if model == nil {
@@ -307,7 +326,11 @@ func (c *Client) logf(format string, args ...any) {
 	}
 }
 
-// handshake sends hello and records the negotiated capability set.
+// handshake sends hello and records the negotiated capability set. When the runtime listed the
+// host capability provide, it goes on with the provide that hello cannot carry (sections 3.2 and
+// 8.15, revision 1.4): the capabilities of the controllers that declare theirs, the features of
+// the models that declare theirs, and the context builders and observers. It is not sent when
+// there is none of these; a provide that fails fails the handshake.
 func (c *Client) handshake(ctx context.Context) error {
 	host := c.opts.Host
 	if host.Name == "" {
@@ -318,14 +341,14 @@ func (c *Client) handshake(ctx context.Context) error {
 	}
 	offered := c.opts.Capabilities
 	if offered == nil {
-		offered = append(servedCapabilities(c.opts.Controllers), CapWorkerPolicies)
+		offered = append(servedCapabilities(c.opts.Controllers), CapWorkerPolicies, CapProvide, CapArtifacts)
 	}
 	params := map[string]any{
 		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
 		"host":         host,
 		"capabilities": offered,
 	}
-	if provides := c.provides(true); len(provides) > 0 {
+	if provides := c.provides(true, false); len(provides) > 0 {
 		params["provides"] = provides
 	}
 	var result HelloResult
@@ -354,28 +377,83 @@ func (c *Client) handshake(ctx context.Context) error {
 			c.hostNegotiated = append(c.hostNegotiated, name)
 		}
 	}
+	provide := slices.Contains(c.hostNegotiated, CapProvide)
 	c.mu.Unlock()
+	if !provide {
+		return nil
+	}
+	c.handlersMu.RLock()
+	provision := servedProvision(c.controllers, c.models, c.contextBuilders, c.observers)
+	c.handlersMu.RUnlock()
+	if provision.Empty() {
+		return nil
+	}
+	if _, err := c.Provide(ctx, provision, Withdrawal{}); err != nil {
+		return fmt.Errorf("reins: the provide that follows hello failed: %w", err)
+	}
 	return nil
 }
 
 // provides is what this client serves, as hello (section 8.1), a worker's hello (section 7)
 // and a remote worker's announcement (section 11.6) list it: the controllers, tools, models and,
 // with policies, the policies that are served, each list only when it is not empty. A worker
-// lists its policies only once the runtime negotiated the worker capability policies.
-func (c *Client) provides(policies bool) map[string]any {
+// lists its policies only once the runtime negotiated the worker capability policies. With
+// provide (a worker that negotiated the worker capability provide, revision 1.4), the
+// controllers that declare their capabilities carry them, the models that declare chat features
+// carry them, and the context builders and observers are listed too, each list even when it is
+// empty: an announcement that lists them replaces those in effect (section 11.6).
+func (c *Client) provides(policies, provide bool) map[string]any {
+	c.handlersMu.RLock()
+	defer c.handlersMu.RUnlock()
 	provides := map[string]any{}
-	if items := namedItems(c.controllers); len(items) > 0 {
-		provides["controllers"] = items
+	if provide {
+		provision := servedProvision(c.controllers, c.models, c.contextBuilders, c.observers)
+		declaring := map[string]ProvidedController{}
+		for _, item := range provision.Controllers {
+			declaring[item.Name] = item
+		}
+		featured := map[string]ProvidedModel{}
+		for _, item := range provision.Models {
+			featured[item.Name] = item
+		}
+		if items := namedItems(c.controllers); len(items) > 0 {
+			controllers := make([]ProvidedController, 0, len(items))
+			for _, item := range items {
+				if declared, ok := declaring[item.Name]; ok {
+					controllers = append(controllers, declared)
+				} else {
+					controllers = append(controllers, ProvidedController{Name: item.Name, Description: item.Description})
+				}
+			}
+			provides["controllers"] = controllers
+		}
+		if items := namedItems(c.models); len(items) > 0 {
+			models := make([]ProvidedModel, 0, len(items))
+			for _, item := range items {
+				if model, ok := featured[item.Name]; ok {
+					models = append(models, model)
+				} else {
+					models = append(models, ProvidedModel{Name: item.Name, Description: item.Description})
+				}
+			}
+			provides["models"] = models
+		}
+		provides["context_builders"] = namedItems(c.contextBuilders)
+		provides["observers"] = namedItems(c.observers)
+	} else {
+		if items := namedItems(c.controllers); len(items) > 0 {
+			provides["controllers"] = items
+		}
+		if items := namedItems(c.models); len(items) > 0 {
+			provides["models"] = items
+		}
 	}
-	if len(c.tools) > 0 {
-		specs := make([]ToolSpec, 0, len(c.tools))
-		for _, tool := range c.opts.Tools {
-			specs = append(specs, tool.Spec().normalized())
+	if len(c.toolOrder) > 0 {
+		specs := make([]ToolSpec, 0, len(c.toolOrder))
+		for _, name := range c.toolOrder {
+			specs = append(specs, c.tools[name].Spec().normalized())
 		}
 		provides["tools"] = specs
-	}
-	if items := namedItems(c.models); len(items) > 0 {
-		provides["models"] = items
 	}
 	if items := namedItems(c.policies); policies && len(items) > 0 {
 		provides["policies"] = items
@@ -1219,6 +1297,7 @@ func (c *Client) decide(line []byte, id string) {
 		deadline = deadlineIn(request.DeadlineMS)
 	}
 	var controller Controller
+	c.handlersMu.RLock()
 	switch {
 	case request.Controller != "":
 		controller = c.controllers[request.Controller]
@@ -1227,6 +1306,7 @@ func (c *Client) decide(line []byte, id string) {
 			controller = only
 		}
 	}
+	c.handlersMu.RUnlock()
 	if controller == nil {
 		c.sendError(id, &Error{
 			Code:    CodeNotFound,
@@ -1289,7 +1369,9 @@ func (c *Client) invoke(line []byte, id string) {
 	}
 	switch kind {
 	case "tool":
+		c.handlersMu.RLock()
 		tool := c.tools[name]
+		c.handlersMu.RUnlock()
 		if tool == nil {
 			unsupported()
 			return
@@ -1314,7 +1396,9 @@ func (c *Client) invoke(line []byte, id string) {
 			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value, Evidence: result.Evidence}, nil
 		})
 	case "model":
+		c.handlersMu.RLock()
 		model := c.models[name]
+		c.handlersMu.RUnlock()
 		if model == nil {
 			unsupported()
 			return
@@ -1347,7 +1431,9 @@ func (c *Client) invoke(line []byte, id string) {
 			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value}, nil
 		})
 	case "policy":
+		c.handlersMu.RLock()
 		policy := c.policies[name]
+		c.handlersMu.RUnlock()
 		if policy == nil || (c.gated && !c.policiesListed.Load()) {
 			// A worker that did not list its policies does not provide them (section 13).
 			unsupported()
@@ -1371,8 +1457,11 @@ func (c *Client) invoke(line []byte, id string) {
 			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value}, nil
 		})
 	case "context":
+		c.handlersMu.RLock()
 		builder := c.contextBuilders[name]
-		if builder == nil {
+		c.handlersMu.RUnlock()
+		if builder == nil || (c.gated && !c.provideListed.Load()) {
+			// A worker that did not negotiate provide does not provide it (section 13).
 			unsupported()
 			return
 		}
@@ -1406,8 +1495,10 @@ func (c *Client) invoke(line []byte, id string) {
 			return invokeReplyMessage{V: ProtocolVersion, ID: id, Value: value}, nil
 		})
 	case "observer":
+		c.handlersMu.RLock()
 		observer := c.observers[name]
-		if observer == nil {
+		c.handlersMu.RUnlock()
+		if observer == nil || (c.gated && !c.provideListed.Load()) {
 			unsupported()
 			return
 		}
@@ -1434,12 +1525,9 @@ func (c *Client) invoke(line []byte, id string) {
 }
 
 // callArtifacts are the artifacts of the request in flight with the id (section 7.10): created
-// only by a tool call. A worker leased over HTTP gets none yet: its artifacts go through the
-// lease steps (leaseArtifactRead, leaseArtifactPut), which its lease loop does not route.
+// only by a tool call. The served half of a remote worker handles the request under its lease ID,
+// which its artifacts name in the lease steps (section 11.6).
 func (c *Client) callArtifacts(id, run string, create bool) *CallArtifacts {
-	if c.worker == nil && c.gated {
-		return nil
-	}
 	return &CallArtifacts{client: c, invoke: id, run: run, create: create}
 }
 

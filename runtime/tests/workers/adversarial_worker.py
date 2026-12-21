@@ -14,7 +14,8 @@ with its process ID, and answers `hello` with the tools below. Each tool misbeha
   answers;
 * `stall` (not idempotent) never answers and ignores `cancel`;
 * `spawn` starts a process that sleeps for 300 s and answers with its process ID; with
-  `{"inherit": true}` the process keeps the worker's standard output open;
+  `{"inherit": true}` the process keeps the worker's standard output open, and with
+  `{"setsid": true}` it runs in a session (and process group) of its own;
 * `exit` (not idempotent) exits at once without an answer;
 * `pid` answers with the worker's process ID;
 * `surrogate` answers with a value whose string holds an unpaired surrogate escape, which
@@ -102,6 +103,7 @@ def invoke(request):
             stdin=subprocess.DEVNULL,
             stdout=None if inherit else subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=request.get("args", {}).get("setsid", False),
         )
         return value(request, {"pid": child.pid})
     if name == "exit":

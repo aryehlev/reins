@@ -1,0 +1,41 @@
+{
+  "max_tokens": 500,
+  "messages": [
+    {
+      "content": "Review the change.",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "output_config": {
+    "format": {
+      "schema": {
+        "additionalProperties": false,
+        "description": "A review.",
+        "properties": {
+          "reasons": {
+            "description": "{\"maxItems\":5}",
+            "items": {
+              "description": "{\"minLength\":1}",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "revise"
+            ]
+          }
+        },
+        "required": [
+          "verdict",
+          "reasons"
+        ],
+        "type": "object"
+      },
+      "type": "json_schema"
+    }
+  },
+  "stream": true
+}

@@ -297,7 +297,12 @@ async fn examine(
         Ok(params) => params,
         Err(error) => return Ok(error_response(error)),
     };
-    if operation.role == Role::Worker && matches!(operation.name, "stream" | "renew" | "reply") {
+    if operation.role == Role::Worker
+        && matches!(
+            operation.name,
+            "stream" | "renew" | "reply" | "artifact_read" | "artifact_put"
+        )
+    {
         // Section 11.6: the lease is examined first, then the body.
         let worker = params["worker"].as_str().unwrap_or_default().to_owned();
         let lease = params["lease"].as_str().unwrap_or_default().to_owned();
@@ -468,6 +473,18 @@ fn query_params(
                 format!("the query parameter {name} is given twice"),
                 Some(&path),
             ));
+        }
+        // The `run` of `artifact_read` is a run ID, percent-decoded (revision 1.4); the schema
+        // of the step checks it.
+        if name == "run" {
+            let run = decode_path_segment(value).ok_or_else(|| {
+                ErrorObject::invalid_message(
+                    "the query parameter run is not valid UTF-8",
+                    Some(&path),
+                )
+            })?;
+            params.insert(name.to_owned(), Value::from(run));
+            continue;
         }
         let number = integer(value).ok_or_else(|| {
             ErrorObject::invalid_message(
@@ -887,12 +904,45 @@ async fn worker(
             let value = remote.step(&worker, &principal.name, lease, step).await?;
             Ok(json_response(StatusCode::OK, &value))
         }
-        // Revision 1.4: the lease artifact paths need the worker capability `artifacts`, which
-        // this runtime does not offer yet (sections 7.10 and 11.6).
-        "artifact_read" | "artifact_put" => Err(ErrorObject::unsupported_capability(
-            "artifacts",
-            "the lease path `artifacts`",
-        )),
+        // Revision 1.4 (sections 7.10 and 11.6).
+        "artifact_read" => {
+            if let Some(defect) = defect {
+                return Err(defect);
+            }
+            let _: Map<String, Value> = read(Definition::EMPTY, Value::Object(body))?;
+            let lease = params["lease"].as_str().unwrap_or_default();
+            let reference = params["ref"]
+                .as_str()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|_| {
+                    let missing = params["ref"].as_str().unwrap_or_default();
+                    reins_core::error::errors::not_found("ref", "artifact", missing)
+                })?;
+            let run = match params.get("run").and_then(Value::as_str) {
+                Some(run) => Some(run.parse().map_err(|error| {
+                    ErrorObject::invalid_message(
+                        format!("the query parameter run is not a run ID: {error}"),
+                        Some("/run"),
+                    )
+                })?),
+                None => None,
+            };
+            let step = Step::ArtifactRead {
+                reference,
+                run,
+                offset: params.get("offset").and_then(Value::as_u64),
+                limit: params.get("limit").and_then(Value::as_u64),
+            };
+            let value = remote.step(&worker, &principal.name, lease, step).await?;
+            Ok(json_response(StatusCode::OK, &value))
+        }
+        "artifact_put" => {
+            let lease = params["lease"].as_str().unwrap_or_default();
+            let step = Step::ArtifactPut(body, defect);
+            let value = remote.step(&worker, &principal.name, lease, step).await?;
+            Ok(json_response(StatusCode::OK, &value))
+        }
         other => unreachable!("{other} is not a remote-worker step"),
     }
 }

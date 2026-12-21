@@ -31,14 +31,23 @@ type wireFake struct {
 	notify chan struct{}
 	logs   []string
 	ended  chan struct{}
+	// listed are the host capabilities the fake's hello result lists besides AllCapabilities.
+	listed []string
 }
 
 // attachWire connects a client to a wireFake. The fake answers hello with every capability.
 func attachWire(t *testing.T, opts reins.Options) (*reins.Client, *wireFake) {
 	t.Helper()
+	return attachWireListing(t, opts)
+}
+
+// attachWireListing is attachWire with a fake whose hello result also lists the host
+// capabilities given (provide, artifacts, ...).
+func attachWireListing(t *testing.T, opts reins.Options, listed ...string) (*reins.Client, *wireFake) {
+	t.Helper()
 	hostReader, toHost := io.Pipe()
 	fromHost, hostWriter := io.Pipe()
-	fake := &wireFake{t: t, toHost: toHost, fromHost: fromHost, notify: make(chan struct{}, 1), ended: make(chan struct{})}
+	fake := &wireFake{t: t, toHost: toHost, fromHost: fromHost, notify: make(chan struct{}, 1), ended: make(chan struct{}), listed: listed}
 	go fake.read()
 	if opts.Logf == nil {
 		opts.Logf = func(format string, args ...any) {
@@ -79,7 +88,7 @@ func (f *wireFake) read() {
 			f.send(map[string]any{"v": 1, "id": message["id"], "result": map[string]any{
 				"protocol":     1,
 				"runtime":      map[string]any{"name": "wire-fake", "version": "0"},
-				"capabilities": reins.AllCapabilities,
+				"capabilities": append(append([]string(nil), reins.AllCapabilities...), f.listed...),
 			}})
 			continue
 		}

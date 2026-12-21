@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -54,12 +56,17 @@ type Server struct {
 	// Tokens are the tokens by principal name.
 	Tokens map[string]string
 	addr   string
+	// goos is the system whose stop plan Stop follows (stopPlan): runtime.GOOS, another one
+	// only in tests.
+	goos string
 
 	mu     sync.Mutex
 	cmd    *exec.Cmd
 	exited chan struct{}
 	err    error
 	stderr bytes.Buffer
+	// input is the runtime's standard input when the stop plan closes it.
+	input io.WriteCloser
 }
 
 // NewToken returns a random token of 56 hexadecimal characters with a fixed prefix that marks
@@ -74,7 +81,12 @@ func NewToken() string {
 
 // Start writes the settings and the token files and starts the runtime on a free loopback port.
 func Start(opts Options) (*Server, error) {
-	server := &Server{opts: opts, Tokens: map[string]string{}}
+	return start(opts, runtime.GOOS)
+}
+
+// start is Start with the stop plan of the system goos.
+func start(opts Options, goos string) (*Server, error) {
+	server := &Server{opts: opts, Tokens: map[string]string{}, goos: goos}
 	principals := map[string]any{}
 	for _, principal := range opts.Principals {
 		token := NewToken()
@@ -131,9 +143,19 @@ func (s *Server) launch(listen string) error {
 		"--settings", filepath.Join(s.opts.Dir, "settings.json"),
 		"--http", listen, "--http-address-file", s.addressFile(),
 	}, s.opts.Args...)
+	var input io.WriteCloser
+	if stopPlan(s.goos) == stopCloseInput {
+		// The runtime also serves the pipe, and stops at the end of its input (stop.go).
+		args = append(args, "--stdio")
+	}
 	cmd := exec.Command(s.opts.Runtime, args...)
 	cmd.Env = s.opts.Env
-	newProcessGroup(cmd)
+	if stopPlan(s.goos) == stopCloseInput {
+		var err error
+		if input, err = cmd.StdinPipe(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	s.stderr.Reset()
 	cmd.Stderr = &lockedWriter{mu: &s.mu, buffer: &s.stderr}
@@ -143,7 +165,7 @@ func (s *Server) launch(listen string) error {
 	}
 	exited := make(chan struct{})
 	s.mu.Lock()
-	s.cmd, s.exited, s.err = cmd, exited, nil
+	s.cmd, s.exited, s.err, s.input = cmd, exited, nil, input
 	s.mu.Unlock()
 	go func() {
 		err := cmd.Wait()
@@ -212,13 +234,13 @@ func (s *Server) Kill() {
 // stopGrace is how long Stop waits for the runtime to exit after asking it to stop.
 const stopGrace = 10 * time.Second
 
-// Stop asks the runtime to stop (SIGTERM; on Windows a Ctrl-Break event, see stopPlan) and
+// Stop asks the runtime to stop (SIGTERM; on Windows the end of its input, see stopPlan) and
 // returns an error unless it exited with status 0 within stopGrace (it is killed then). When the
-// request cannot be sent (on Windows, a process without a console) and the runtime is still
-// running a second later, it is killed at once and Stop says why.
+// request cannot be made and the runtime is still running a second later, it is killed at once
+// and Stop says why.
 func (s *Server) Stop() error {
 	s.mu.Lock()
-	cmd, exited := s.cmd, s.exited
+	cmd, exited, input := s.cmd, s.exited, s.input
 	s.mu.Unlock()
 	if cmd == nil {
 		return nil
@@ -228,8 +250,12 @@ func (s *Server) Stop() error {
 		return s.exitErr()
 	default:
 	}
-	method := stopPlan(runtime.GOOS)
-	if err := processStopActions(cmd).request(runtime.GOOS); err != nil {
+	method := stopPlan(s.goos)
+	actions := stopActions{
+		sigterm:    func() error { return cmd.Process.Signal(syscall.SIGTERM) },
+		closeInput: func() error { return input.Close() },
+	}
+	if err := actions.request(s.goos); err != nil {
 		// The process may have exited just now, which is not an error.
 		select {
 		case <-exited:

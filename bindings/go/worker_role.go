@@ -27,8 +27,12 @@ var capabilityName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 
 // workerSide is what a client in the worker role answers hello with.
 type workerSide struct {
-	info         PeerInfo
+	info PeerInfo
+	// capabilities are the protocol capabilities it answers with.
 	capabilities []string
+	// provide and artifacts say whether it lists the worker capabilities provide and artifacts
+	// when the runtime's hello offers them (section 13, revision 1.4).
+	provide, artifacts bool
 }
 
 // workerHelloReply is the answer to a worker's hello (WorkerHelloReply).
@@ -73,19 +77,28 @@ func (c *Client) workerHello(message map[string]any, id string) {
 		return
 	}
 	capabilities := append([]string{}, c.worker.capabilities...)
-	listed := false
-	if len(c.policies) > 0 {
-		runtime, _ := message["capabilities"].([]any)
-		listed = slices.Contains(runtime, any(CapPolicies))
-	}
+	runtime, _ := message["capabilities"].([]any)
+	c.handlersMu.RLock()
+	servesPolicies := len(c.policies) > 0
+	c.handlersMu.RUnlock()
+	listed := servesPolicies && slices.Contains(runtime, any(CapPolicies))
+	provide := c.worker.provide && slices.Contains(runtime, any(CapProvide))
+	artifacts := c.worker.artifacts && slices.Contains(runtime, any(CapArtifacts))
 	if listed {
 		capabilities = append(capabilities, CapPolicies)
 	}
+	if provide {
+		capabilities = append(capabilities, CapProvide)
+	}
+	if artifacts {
+		capabilities = append(capabilities, CapArtifacts)
+	}
+	provides := c.provides(listed, provide)
 	reply := workerHelloReply{V: ProtocolVersion, ID: id, Result: workerHelloResult{
 		Protocol:     ProtocolVersion,
 		Worker:       c.worker.info,
 		Capabilities: capabilities,
-		Provides:     c.provides(listed),
+		Provides:     provides,
 	}}
 	line, err := encodeLine(reply)
 	if err == nil {
@@ -99,6 +112,20 @@ func (c *Client) workerHello(message map[string]any, id string) {
 		return
 	}
 	c.policiesListed.Store(listed)
+	c.provideListed.Store(provide)
+	c.artifactsListed.Store(artifacts)
+	var declared []ProvidedController
+	if provide {
+		declared, _ = provides["controllers"].([]ProvidedController)
+	}
+	c.handlersMu.Lock()
+	c.declared = map[string][]string{}
+	for _, item := range declared {
+		if item.Capabilities != nil {
+			c.declared[item.Name] = slices.Clone(item.Capabilities)
+		}
+	}
+	c.handlersMu.Unlock()
 	c.out.push(line)
 }
 
@@ -111,17 +138,23 @@ func serveWorker(ctx context.Context, r io.Reader, w io.Writer, handlers any, cf
 		return fmt.Errorf("reins: a worker serves an Options, not %T", handlers)
 	}
 	capabilities := cfg.Capabilities
+	provide, artifacts := true, true
 	if capabilities == nil {
 		capabilities = servedCapabilities(opts.Controllers)
+	} else {
+		provide, artifacts = slices.Contains(capabilities, CapProvide), slices.Contains(capabilities, CapArtifacts)
 	}
 	for _, name := range capabilities {
 		if !capabilityName.MatchString(name) {
 			return fmt.Errorf("reins: %q is not a capability name", name)
 		}
 	}
-	// The worker capability policies is listed by workerHello, and only when the runtime offers
-	// it and the worker serves policies.
-	capabilities = slices.DeleteFunc(slices.Clone(capabilities), func(name string) bool { return name == CapPolicies })
+	// The worker capabilities are listed by workerHello, and only when the runtime offers them:
+	// policies when the worker serves policies, provide and artifacts when Capabilities is nil or
+	// lists them (section 13, revision 1.4).
+	capabilities = slices.DeleteFunc(slices.Clone(capabilities), func(name string) bool {
+		return name == CapPolicies || name == CapProvide || name == CapArtifacts
+	})
 	if cfg.Name == "" || cfg.Version == "" {
 		return errors.New("reins: a worker needs a name and a version")
 	}
@@ -129,7 +162,7 @@ func serveWorker(ctx context.Context, r io.Reader, w io.Writer, handlers any, cf
 		return errors.New("reins: a worker's grace period must be positive")
 	}
 	opts.Logf = cfg.Logf
-	worker := &workerSide{info: PeerInfo{Name: cfg.Name, Version: cfg.Version}, capabilities: capabilities}
+	worker := &workerSide{info: PeerInfo{Name: cfg.Name, Version: cfg.Version}, capabilities: capabilities, provide: provide, artifacts: artifacts}
 	client, err := newClientAs(r, w, opts, nil, worker, true)
 	if err != nil {
 		return err

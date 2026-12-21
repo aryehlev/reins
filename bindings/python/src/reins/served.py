@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence, Union,
 from ._record import MISSING, Record, encode
 from .chat import ChatRequest
 from .errors import Code, Error
+from .extensions import CallArtifacts, RunInfo
 from .types import (
     ALLOW,
     DEFER,
@@ -151,11 +152,19 @@ class DecideCall:
     #: The milliseconds the runtime waits for the reply, as the request carries them (capability deadline,
     #: section 6.1); None without the capability.
     deadline_ms: int | None = None
+    #: The run as the runtime that sends the request resolved it (capability ``run_info``, section 6.1, revision
+    #: 1.4); None without the capability. It is not stored with the run: a request sent again after a recovery may
+    #: carry another value.
+    run_info: RunInfo | None = None
     #: When the runtime stops waiting, on the :func:`time.monotonic` clock: ``deadline_ms`` after the request
     #: arrived; None without a deadline. A served controller's task is cancelled then, and the request is
     #: answered ``deadline_exceeded``.
     deadline: float | None = field(default=None, compare=False)
     cancelled: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+    #: The artifacts the controller may read while the request is in flight (section 7.10, revision 1.4): those
+    #: the request names and those of the run's descendants. A decide request creates none. None when the
+    #: request did not arrive on a connection (a script replaying its journal).
+    artifacts: CallArtifacts | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_json(cls, message: Mapping[str, Any]) -> "DecideCall":
@@ -172,6 +181,7 @@ class DecideCall:
             signals=[Signal.from_json(item) for item in message.get("signals", [])],
             budget=BudgetRemaining.from_json(message["budget"]) if isinstance(message.get("budget"), dict) else None,
             deadline_ms=deadline_ms,
+            run_info=RunInfo.from_json(message["run_info"]) if isinstance(message.get("run_info"), dict) else None,
             deadline=None if deadline_ms is None else time.monotonic() + deadline_ms / 1000.0,
         )
 
@@ -197,6 +207,8 @@ class DecideCall:
             out["budget"] = self.budget.to_json()
         if self.deadline_ms is not None:
             out["deadline_ms"] = self.deadline_ms
+        if self.run_info is not None:
+            out["run_info"] = self.run_info.to_json()
         return out
 
 
@@ -423,6 +435,10 @@ class ToolCall:
     workspace: WorkspaceHandle | None = None
     options: Any = None
     cancelled: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
+    #: The artifacts the call creates and reads while it is in flight (section 7.10, revision 1.4):
+    #: ``await call.artifacts.put_value("log", text)`` and ``await call.artifacts.read(ref)``. None for a call
+    #: that did not arrive on a connection.
+    artifacts: CallArtifacts | None = field(default=None, repr=False, compare=False)
 
     def remaining(self) -> float:
         """Seconds left before the deadline."""

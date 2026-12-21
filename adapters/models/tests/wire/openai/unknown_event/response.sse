@@ -1,0 +1,19 @@
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[{"delta":{"content":"Paris."},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+: keep-alive
+
+data: {"choices":[],"future":{"x":1},"id":"rec_1","model":"recorded-model","object":"future.object"}
+
+data: {"choices":[{"delta":{"future_member":{"a":1}},"finish_reason":null,"index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+event: future
+data: {"detail":true,"type":"future"}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk"}
+
+data: {"choices":[],"id":"rec_1","model":"recorded-model","object":"chat.completion.chunk","usage":{"completion_tokens":2,"prompt_tokens":14,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":16}}
+
+data: [DONE]
+

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,12 +26,22 @@ type leaser struct {
 	h      *httpConn
 	worker string
 	path   string // "/v1/workers/{worker}"
-	body   []byte // the announcement, without provides.policies
-	// withPolicies is the second announcement, with provides.policies, of a remote worker that
-	// serves policies; nil when it serves none.
-	withPolicies []byte
-	served       *Client
-	feed         *io.PipeWriter
+	host   PeerInfo
+	// offered are the protocol capabilities of the announcements.
+	offered []string
+	// policies, provide and artifacts say whether the announcements list the worker
+	// capabilities policies (besides when the worker serves policies), provide and artifacts.
+	policies, provide, artifacts bool
+	served                       *Client
+	feed                         *io.PipeWriter
+
+	// announceMu makes announcements one at a time (the lease loop's, and Update's). Under it,
+	// policiesAnnounced and membersAnnounced say whether the announcement in effect listed
+	// policies, and members of the worker capability provide: an announcement that leaves them
+	// out does not withdraw them (section 11.6), so the next one lists them, empty if need be.
+	announceMu        sync.Mutex
+	policiesAnnounced bool
+	membersAnnounced  bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -98,103 +109,185 @@ func (h *httpConn) serve(ctx context.Context) error {
 		host.Version = Version
 	}
 	offered := opts.Capabilities
+	provide, artifacts := true, true
 	if offered == nil {
 		offered = servedCapabilities(opts.Controllers)
+	} else {
+		provide, artifacts = slices.Contains(offered, CapProvide), slices.Contains(offered, CapArtifacts)
 	}
+	policies := slices.Contains(offered, CapPolicies)
 	reader, writer := io.Pipe()
 	l := &leaser{
-		h:        h,
-		worker:   opts.Worker,
-		path:     "/v1/workers/" + segment(opts.Worker),
-		feed:     writer,
-		slots:    make(chan struct{}, opts.Leases),
-		loop:     make(chan struct{}),
-		leases:   map[string]*heldLease{},
-		requests: map[requestKey]*heldLease{},
+		h:         h,
+		worker:    opts.Worker,
+		path:      "/v1/workers/" + segment(opts.Worker),
+		host:      host,
+		policies:  policies,
+		provide:   provide,
+		artifacts: artifacts,
+		feed:      writer,
+		slots:     make(chan struct{}, opts.Leases),
+		loop:      make(chan struct{}),
+		leases:    map[string]*heldLease{},
+		requests:  map[requestKey]*heldLease{},
 	}
 	served, err := newClientAs(reader, leaseWriter{l}, Options{
 		Controllers: opts.Controllers, Tools: opts.Tools, Models: opts.Models, Policies: opts.Policies,
+		ContextBuilders: opts.ContextBuilders, Observers: opts.Observers,
 		Logf: opts.Logf, ShutdownTimeout: opts.ShutdownTimeout,
 	}, nil, nil, true)
 	if err != nil {
 		writer.Close()
 		return err
 	}
+	served.leaser = l
 	l.served = served
-	offered = slices.DeleteFunc(slices.Clone(offered), func(name string) bool {
-		return name == CapPolicies || name == CapDurableLeases
-	})
-	if offered == nil {
-		offered = []string{}
-	}
 	// The worker capabilities (section 3.3, revision 1.4) are negotiated with the runtime only
-	// and are never part of a run's capabilities. durable_leases: the lease loop keeps the work
-	// of a lease through transport failures until the lease would have expired (heldLease.send
-	// and heldLease.renew), so the runtime may restore the lease of a call that is not
-	// idempotent after it restarts. policies: the first announcement lists the capability
-	// without provides.policies, and a second one lists the policies once the response lists the
-	// capability (section 11.6).
-	announced := append(append([]string{}, offered...), CapDurableLeases)
-	if len(opts.Policies) > 0 {
-		announced = append(announced, CapPolicies)
-	}
-	for _, withPolicies := range []bool{false, true} {
-		if withPolicies && len(opts.Policies) == 0 {
-			break
-		}
-		body, err := encodeBody(map[string]any{
-			"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
-			"worker":       host,
-			"capabilities": announced,
-			"provides":     served.provides(withPolicies),
-		})
-		if err != nil {
-			writer.Close()
-			served.Close()
-			return err
-		}
-		if withPolicies {
-			l.withPolicies = body
-		} else {
-			l.body = body
-		}
+	// and are never part of a run's capabilities; announcement lists them itself.
+	l.offered = slices.DeleteFunc(slices.Clone(offered), func(name string) bool {
+		return name == CapPolicies || name == CapDurableLeases || name == CapProvide || name == CapArtifacts
+	})
+	if l.offered == nil {
+		l.offered = []string{}
 	}
 	h.lease = l
 	l.ctx, l.cancel = context.WithCancel(h.owner.ctx)
-	if err := l.announce(ctx, offered); err != nil {
+	if err := l.announce(ctx); err != nil {
 		l.cancel()
 		writer.Close()
 		served.Close()
 		h.lease = nil
 		return err
 	}
-	go l.run(offered)
+	go l.run()
 	return nil
 }
 
-// announce sends the announcement and records the runtime's answer as the client's hello. A
-// remote worker that serves policies announces a second time, with its policies, when the
-// response lists the worker capability policies (section 11.6, revision 1.4); until that second
-// announcement is answered, and when the runtime does not list the capability, it answers a
-// policy query unsupported_capability.
-func (l *leaser) announce(ctx context.Context, offered []string) error {
-	l.served.policiesListed.Store(false)
-	result, err := l.announceOnce(ctx, l.body)
+// capabilities are those of the announcements: the protocol capabilities, then the worker
+// capabilities (section 3.3, revision 1.4). durable_leases: the lease loop keeps the work of a
+// lease through transport failures until the lease would have expired (heldLease.send and
+// heldLease.renew), so the runtime may restore the lease of a call that is not idempotent after
+// it restarts. policies, when the worker serves policies or Capabilities lists it; provide and
+// artifacts, when Capabilities is nil or lists them, and provide also whenever the worker has
+// what only provide permits.
+func (l *leaser) capabilities() []string {
+	announced := append(append([]string{}, l.offered...), CapDurableLeases)
+	l.served.handlersMu.RLock()
+	policies := l.policies || len(l.served.policies) > 0
+	provide := l.provide || !servedProvision(l.served.controllers, l.served.models, l.served.contextBuilders, l.served.observers).Empty()
+	l.served.handlersMu.RUnlock()
+	if policies {
+		announced = append(announced, CapPolicies)
+	}
+	if provide {
+		announced = append(announced, CapProvide)
+	}
+	if l.artifacts {
+		announced = append(announced, CapArtifacts)
+	}
+	return announced
+}
+
+// announcement is the body of an announcement: with policies, the policies (an empty list
+// withdraws those in effect), and with provide, the members of the worker capability provide.
+func (l *leaser) announcement(capabilities []string, policies, provide bool) ([]byte, error) {
+	provides := l.served.provides(policies, provide)
+	if _, listed := provides["policies"]; policies && !listed {
+		provides["policies"] = []NamedItem{}
+	}
+	return encodeBody(map[string]any{
+		"protocol":     map[string]int{"min": ProtocolVersion, "max": ProtocolVersion},
+		"worker":       l.host,
+		"capabilities": capabilities,
+		"provides":     provides,
+	})
+}
+
+// announce announces the remote worker and records the runtime's answer as the client's hello
+// (section 11.6). The first announcement leaves out the members that worker capabilities permit:
+// provides.policies (policies) and, with provide (revision 1.4), the capabilities of controller
+// items, the features of model items, the context builders and the observers. When the response
+// lists such a capability, the worker announces again with them. Until the second announcement
+// is answered, and when the runtime does not list the capability, the worker answers a request
+// that needs it unsupported_capability; a second announcement refused with invalid_message at
+// one of those members is followed by a plain one, and the worker keeps the plain set.
+func (l *leaser) announce(ctx context.Context) error {
+	l.announceMu.Lock()
+	defer l.announceMu.Unlock()
+	capabilities := l.capabilities()
+	plain, err := l.announcement(capabilities, false, false)
 	if err != nil {
 		return err
 	}
-	if l.withPolicies != nil && slices.Contains(result.Capabilities, CapPolicies) {
-		if result, err = l.announceOnce(ctx, l.withPolicies); err != nil {
+	result, err := l.announceOnce(ctx, plain)
+	if err != nil {
+		return err
+	}
+	served := l.served
+	served.handlersMu.RLock()
+	servesPolicies := len(served.policies) > 0
+	hasMembers := !servedProvision(served.controllers, served.models, served.contextBuilders, served.observers).Empty()
+	served.handlersMu.RUnlock()
+	policies := slices.Contains(capabilities, CapPolicies) && slices.Contains(result.Capabilities, CapPolicies)
+	provide := slices.Contains(capabilities, CapProvide) && slices.Contains(result.Capabilities, CapProvide)
+	artifacts := slices.Contains(capabilities, CapArtifacts) && slices.Contains(result.Capabilities, CapArtifacts)
+	withPolicies := policies && (servesPolicies || l.policiesAnnounced)
+	withMembers := provide && (hasMembers || l.membersAnnounced)
+	if withPolicies || withMembers {
+		full, err := l.announcement(capabilities, withPolicies, withMembers)
+		if err != nil {
 			return err
 		}
-		l.served.policiesListed.Store(true)
+		second, err := l.announceOnce(ctx, full)
+		var failure *Error
+		switch {
+		case err == nil:
+			result = second
+		case errors.As(err, &failure) && failure.Code == CodeInvalidMessage && strings.HasPrefix(fmt.Sprint(failure.Data["path"]), "/provides"):
+			// The runtime listed the capabilities but does not take their members: the plain
+			// announcement again, whose set the worker keeps.
+			l.h.logf("reins: the runtime refused the members of the remote worker %s that its worker capabilities permit: %v", l.worker, failure)
+			if result, err = l.announceOnce(ctx, plain); err != nil {
+				return err
+			}
+			withPolicies, withMembers = false, false
+		default:
+			return err
+		}
 	}
+	l.policiesAnnounced = withPolicies && servesPolicies
+	l.membersAnnounced = withMembers && hasMembers
+	served.policiesListed.Store(withPolicies)
+	served.provideListed.Store(withMembers || (provide && !hasMembers))
+	served.artifactsListed.Store(artifacts)
+	served.handlersMu.Lock()
+	served.declared = map[string][]string{}
+	if withMembers {
+		for _, item := range servedProvision(served.controllers, nil, nil, nil).Controllers {
+			served.declared[item.Name] = item.Capabilities
+		}
+	}
+	served.handlersMu.Unlock()
 	c := l.h.owner
 	c.mu.Lock()
 	c.hello = result
-	c.negotiated = negotiate(offered, result.Capabilities)
+	c.negotiated = negotiate(l.offered, result.Capabilities)
 	c.mu.Unlock()
 	return nil
+}
+
+// update changes what the remote worker serves and announces again (Client.Update). When the
+// announcement fails, the handlers are restored and announced again.
+func (l *leaser) update(ctx context.Context, add Handlers, withdraw Withdrawal) (ProvidedNames, error) {
+	undo := l.served.change(add, withdraw)
+	if err := l.announce(ctx); err != nil {
+		undo()
+		if again := l.announce(ctx); again != nil {
+			l.h.logf("reins: announcing the remote worker %s again after a failed update: %v", l.worker, again)
+		}
+		return ProvidedNames{}, err
+	}
+	return l.served.providedNames(l.served.policiesListed.Load(), l.served.provideListed.Load()), nil
 }
 
 // announceOnce sends one announcement and returns the runtime's answer.
@@ -222,7 +315,7 @@ func (l *leaser) announceOnce(ctx context.Context, announcement []byte) (HelloRe
 }
 
 // run is the lease loop: one long poll at a time, while fewer than Leases requests are held.
-func (l *leaser) run(offered []string) {
+func (l *leaser) run() {
 	defer close(l.loop)
 	backoff := 50 * time.Millisecond
 	failingSince := time.Time{}
@@ -248,7 +341,7 @@ func (l *leaser) run(offered []string) {
 		if errors.As(err, &failure) && failure.Code == CodeConflict && failure.Data["reason"] == "hello_required" {
 			// The runtime restarted, or forgot the announcement: announce again (section 11.6).
 			ctx, cancel := context.WithTimeout(l.ctx, l.h.opts.RequestTimeout)
-			err = l.announce(ctx, offered)
+			err = l.announce(ctx)
 			cancel()
 			if err == nil {
 				l.h.logf("reins: announced the remote worker %s again", l.worker)

@@ -32,6 +32,7 @@ mod http;
 mod lease;
 mod log;
 mod mcp;
+mod observe;
 mod ops;
 mod peer;
 mod recovery;
@@ -54,7 +55,10 @@ use reins_protocol::{ErrorCode, ErrorObject};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
-pub use crate::settings::{HttpSettings, Invocation, ResultSettings, Settings, StoreSetting};
+pub use crate::settings::{
+    ArtifactSettings, ContextSettings, ControllerSettings, HostSettings, HttpSettings, Invocation,
+    MediaSettings, ObserverSettings, ResultSettings, Settings, StoreSetting,
+};
 pub use crate::supervise::{plan as supervision_plan, Os, Supervision};
 pub use crate::worker::SANDBOX_MEMO;
 
@@ -246,6 +250,7 @@ where
         process.host.clone(),
         process.recover,
         process.remote.enabled(),
+        process.host_limits,
         log,
     );
 
@@ -386,6 +391,8 @@ struct Process {
     remote: Arc<Remote>,
     endpoint: Mutex<Option<Endpoint>>,
     address_file: Option<std::path::PathBuf>,
+    /// The bounds of what a host on a pipe provides (`host.*`).
+    host_limits: settings::HostSettings,
 }
 
 impl Process {
@@ -432,8 +439,8 @@ impl Process {
             program,
             args: reins_tools::launch::Launch::new(worker_limits).args(),
         });
-        let mcp = McpRegistry::new(&settings.mcp, store.clone(), mcp_launcher, log)
-            .map_err(RuntimeError::Setup)?;
+        let mcp =
+            McpRegistry::new(&settings.mcp, mcp_launcher, log).map_err(RuntimeError::Setup)?;
         let remote = match &settings.http {
             Some(http) => Remote::new(
                 true,
@@ -462,6 +469,7 @@ impl Process {
                 log,
             )
             .with_policy(settings.isolation.peer_claims, settings.children.enabled)
+            .with_observers(settings.observers)
             .with_mcp(mcp)
             .with_remote(remote.clone()),
         );
@@ -498,6 +506,7 @@ impl Process {
             remote,
             endpoint: Mutex::new(None),
             address_file: None,
+            host_limits: settings.host,
         };
         if let (Some(http), Some(principals)) = (settings.http, principals) {
             // Durable leases are restored before the endpoint serves, so that the first step of a

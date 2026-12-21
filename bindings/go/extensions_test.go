@@ -191,6 +191,10 @@ func TestRunInfoAccessors(t *testing.T) {
 	if err != nil || string(empty) != `{"tools":[],"models":[],"grants":[]}` {
 		t.Errorf("an empty run information encodes as %s (%v)", empty, err)
 	}
+	bare, err := json.Marshal(reins.RunInfo{Models: []reins.RoleFeatures{{Role: "coder"}}})
+	if err != nil || string(bare) != `{"tools":[],"models":[{"role":"coder","features":[]}],"grants":[]}` {
+		t.Errorf("a role without features encodes as %s (%v)", bare, err)
+	}
 }
 
 // TestProvidedControllerKeepsAnEmptyCapabilityList: nil capabilities are absent (the set of the
@@ -339,6 +343,11 @@ func TestServedContextBuilder(t *testing.T) {
 		"broken": reins.ContextBuilderFunc(func(ctx context.Context, request reins.ContextRequest) (reins.ContextValue, error) {
 			return reins.ContextValue{Args: []string{"not", "an", "object"}}, nil
 		}),
+		// Encodes, but a negative size is not a ContextValue: the reply is validated before it is sent.
+		"negative": reins.ContextBuilderFunc(func(ctx context.Context, request reins.ContextRequest) (reins.ContextValue, error) {
+			negative := int64(-1)
+			return reins.ContextValue{Args: map[string]any{}, Items: []reins.ContextItem{}, Tokens: &negative}, nil
+		}),
 	}
 	_, fake := attachWire(t, reins.Options{ContextBuilders: builders})
 	invoke := readFixture(t, filepath.Join(protocolDir(), "fixtures", "valid", "adapter", "InvokeRequest", "context-builder.json"))
@@ -374,6 +383,10 @@ func TestServedContextBuilder(t *testing.T) {
 	send("c6", "context:broken", map[string]any{"role": "coder", "args": map[string]any{}})
 	if failure := replyError(t, fake, "c6"); failure["code"] != string(reins.CodeInternal) {
 		t.Errorf("a value whose args are an array: %v", failure)
+	}
+	send("c7", "context:negative", map[string]any{"role": "coder", "args": map[string]any{}})
+	if failure := replyError(t, fake, "c7"); failure["code"] != string(reins.CodeInternal) {
+		t.Errorf("a value with negative tokens: %v", failure)
 	}
 	select {
 	case extra := <-requests:
@@ -457,7 +470,7 @@ func TestServedToolCreatesAndReadsArtifacts(t *testing.T) {
 	if reins.ArtifactsFrom(context.Background()) != nil {
 		t.Fatal("a context of no request has artifacts")
 	}
-	_, fake := attachWire(t, reins.Options{Tools: []reins.Tool{tool}, Controllers: controllers})
+	_, fake := attachWireListing(t, reins.Options{Tools: []reins.Tool{tool}, Controllers: controllers}, reins.CapArtifacts)
 	fake.send(map[string]any{"v": 1, "op": "invoke", "id": "call_7", "capability": "tool:report", "run": "run_42",
 		"effect": "run_42/3", "args": map[string]any{}, "deadline_ms": 10000})
 	put, index := fake.await(0, 10*time.Second, op("put_artifact"))
@@ -485,6 +498,40 @@ func TestServedToolCreatesAndReadsArtifacts(t *testing.T) {
 	for _, message := range fake.all() {
 		if message["op"] == "put_artifact" && message["id"] != put["id"] {
 			t.Fatalf("a decide request sent %v", message)
+		}
+	}
+}
+
+// TestAHostPutNeedsTheCapabilityArtifacts: a host-served tool on a connection that did not
+// negotiate the host capability artifacts gets unsupported_capability for Put, and no
+// put_artifact is sent; Read, a host operation of every connection, still goes out.
+func TestAHostPutNeedsTheCapabilityArtifacts(t *testing.T) {
+	errs := make(chan error, 2)
+	tool := reins.NewTool(reins.ToolSpec{Name: "report", Description: "Report."}, func(ctx context.Context, call reins.ToolCall, _ func(any)) (reins.ToolResult, error) {
+		_, err := reins.ArtifactsFrom(ctx).Put(ctx, reins.ArtifactText, "", []byte("notes"))
+		errs <- err
+		bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		_, err = reins.ArtifactsFrom(ctx).Read(bounded, "", "art_12")
+		errs <- err
+		return reins.ToolResult{}, nil
+	})
+	_, fake := attachWire(t, reins.Options{Tools: []reins.Tool{tool}})
+	fake.send(map[string]any{"v": 1, "op": "invoke", "id": "call_7", "capability": "tool:report", "run": "run_42",
+		"effect": "run_42/3", "args": map[string]any{}, "deadline_ms": 10000})
+	var failure *reins.Error
+	if err := <-errs; !errors.As(err, &failure) || failure.Code != reins.CodeUnsupportedCapability || failure.DataString("capability") != reins.CapArtifacts {
+		t.Fatalf("Put without artifacts: %v", err)
+	}
+	read, _ := fake.await(0, 10*time.Second, op("artifact"))
+	fake.send(map[string]any{"v": 1, "id": read["id"], "result": map[string]any{
+		"artifact": map[string]any{"ref": "art_12", "kind": "text", "bytes": 5}, "offset": 0, "next": 5, "eof": true, "encoding": "utf8", "content": "hello"}})
+	if err := <-errs; err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	for _, message := range fake.all() {
+		if message["op"] == "put_artifact" {
+			t.Fatalf("a put was sent: %v", message)
 		}
 	}
 }

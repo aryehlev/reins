@@ -177,9 +177,17 @@ every registered code (section 4.2) on `reins.Code` (`reins.Code.CONFLICT`, ...)
 try:
     await client.resume(run)
 except reins.Error as failure:
-    if failure.code == reins.Code.CONFLICT and failure.data_str("reason") == "run_owned":
-        ...
+    wait = reins.retry_after(failure)  # seconds, or None
+    if wait is None:
+        raise
+    await asyncio.sleep(wait)  # another process owns the run for at most this long
 ```
+
+`reins.is_run_owned(err)` is whether the error is a `conflict` with `data.reason` `run_owned` (another live process
+owns the run, section 10.3). `reins.retry_after(err)` reads its `data.retry_after_ms` (revision 1.4): the seconds
+until the owner's lease expires as the answering runtime sees it, at most `reins.MAX_RETRY_AFTER` (one hour), or
+None for any other error and when the member is absent, negative, fractional or not a number. A runtime may take a
+run over sooner, so it is the longest sensible wait.
 
 When the connection ends, every pending and later call raises `reins.ConnectionClosed` (a `reins.Error`) with the
 cause: `invalid_message` for a malformed line, or how the process exited and its last diagnostics. A reply from the
@@ -305,6 +313,45 @@ runtime's own decide deadline applies.
 A policy query (`reins.PolicyQuery`) has the same `deadline`, `remaining()` and `cancelled` (revision 1.4), which
 are not members of the query and stay out of `to_json()`: a policy served by a worker learns of the runtime's
 `cancel` for its query, sent at the query's deadline and when its run is cancelled (section 7.8), through them.
+
+**Revision 1.4 extensions** (`reins.extensions`, all exported from `reins`):
+
+* *Run information* (capability `run_info`, section 6.1): `DecideCall.run_info` is a `reins.RunInfo` (the run's
+  `tools` as `ToolSpec`s, `models` as `RoleFeatures`, `grants`, `verify`, `options`) or None when the runtime did not
+  send it; `tool(name)`, `has_tool`, `tool_names()`, `features(role)` (None for an unknown role), `supports(role,
+  feature)` and `verify_require()` answer the usual questions. It is computed when the run becomes active and never
+  stored, so a controller must not let it change the actions it asked for before.
+* *Context builders and observers* (section 7.9): `connect(..., context_builders={name: builder}, observers={name:
+  observer})`. A builder is an object with `assemble(request)` or a function; it receives a `reins.ContextRequest`
+  (`role`, `args`, `chat()`, `max_tokens`, `max_bytes`, `options`, a read-only `workspace`, `deadline`,
+  `remaining()`, `cancelled`) and returns a `reins.ContextValue` (or its JSON object): the assembled args, the
+  `ContextItem`s considered and the estimated tokens. Arguments that do not validate against `ContextArgs` are
+  answered `invalid_message` with the path under `/args`; a value that does not validate against `ContextValue` is
+  the builder's failure, `internal` with the path under `/value`. An observer (`observe(batch)` or a function)
+  receives a `reins.ObserverBatch` (`events`, never empty, and `dropped`); its answer is `{}`, its error is logged by
+  the runtime and never changes the run.
+* *provide* (host capability `provide`, section 8.15): `await client.provide(reins.Provision(...),
+  reins.Withdrawal(...))` adds, replaces or withdraws what the connection serves and returns the
+  `reins.ProvidedNames` the connection provides afterwards; the request is validated before it is sent
+  (`invalid_message` with the path), and nothing to change is `invalid_message` (`data.path` `/params`).
+  `client.provision()` is what the served handlers need beyond `hello`: controllers that declare `capabilities`
+  (an empty list too), models that declare chat `features`, every context builder and observer, sorted.
+  `reins.ProvidedController` and `reins.ProvidedModel` carry them; `WorkerProvides` has the same members.
+  Over HTTP `provide` has no request (`unsupported_op`): a remote worker announces again.
+* *Artifacts created during a call* (capability `artifacts`, section 7.10): `reins.artifact_put(kind, content,
+  media_type=None)` builds a `reins.ArtifactPut` (`json` from a JSON text or any value, `text` and `log` from UTF-8,
+  `binary` from bytes as base64; `diff` and anything else are `invalid_message`), `reins.WorkerArtifactParams` the
+  params of the worker request `artifact`, and `reins.extensions.lease_artifact_read` and `lease_artifact_put` the
+  lease steps of a remote worker (section 11.6).
+* *Structured output and media* (section 7.7): `ChatRequest.structured` is a `reins.StructuredRequest` (`name`,
+  `schema`, `description`), `ChatOutput.structured` the value (absent, `None` for an explicit null, `False` and `0`
+  are values). `reins.ImageBlock` and `reins.DocumentBlock` hold a `reins.MediaSource` (`base64_source`,
+  `artifact_source`, `text_source`; `source.bytes()`), `image_from_bytes(media_type, data)` builds one,
+  `user_blocks(*blocks)` a user message of blocks and `tool_result_parts(id, *parts)` a tool result of text and
+  images. `reins.ChatFeature` names the features a model role declares.
+
+These are the types and codecs; serving them against the runtime of this revision (offering `run_info`, `provide`
+and `artifacts` in `hello`, the worker artifact requests) is wired in the second session of phase 4.
 
 What a handler raises is mapped as follows: a `reins.Error` whose code is registered or an application code
 (`x_...`) is sent as it is; another code becomes the handler's fallback code with the note; `CancelledError`
@@ -439,13 +486,24 @@ Where the plan's sketch has no meaning on the wire, the binding says what it doe
 
 * `ctx.model("editor").propose_patch(**fields)` is a canonical chat request with one user message (the RFC 8785
   JSON of the fields) and one offered tool named `propose_patch`; its answer is the arguments of the model's call
-  of that tool, and a model that calls no such tool raises `validation_failed`. The protocol has no structured
-  model call.
+  of that tool, and a model that calls no such tool raises `validation_failed`. Since revision 1.4
+  `await ctx.structured(role, name, fields, schema)` is the structured model call of the protocol (section 7.7),
+  as Rust's `ctx.structured`: one user message with the RFC 8785 JSON of the fields and `structured: {name,
+  schema}`, an ordinary journaled model action (`protocol/fixtures/journal/echo-structured.jsonl`). It returns the
+  answer's `structured` value (`False` and `0` are values); an answer without one raises `model_failed` with
+  `data.reason` `no_structured_output`, and a schema that is not an object or a boolean, or fields that cannot be
+  encoded, are `bad_arguments`. The runtime refuses a role without the feature `structured`
+  (`validation_failed`, `data.reason` `unsupported_feature`), which the script may catch.
 * `ctx.workspace.trial(patch)` forks the run's workspace (`workspace.fork`) and applies the patch to the fork
-  (`workspace.apply_patch`). The fork is not discarded at the end of the block, and the script never uses it
-  again. Since revision 1.4 the runtime can discard a workspace: a run whose tools include `tools.DISCARD`
-  (`workspace.discard`) can discard a fork it no longer needs; the helper doing it is planned for phase 4 of step 8
-  (P7 in `docs/missing-primitives.md`).
+  (`workspace.apply_patch`). When the block ends without selecting the trial, the fork is discarded with
+  `workspace.discard` (P7, CW 7.2) if the run has that tool (`ctx.run_info` lists it); otherwise it is kept, as
+  before revision 1.4. A trial is selected by finishing in it (`trial.success(...)`, `ctx.success(diff=trial.diff)`),
+  and one the script discarded itself (`await trial.discard()`) is not discarded again. While the journal replays,
+  the block's end follows the journal: it discards exactly when the next recorded action is that discard, so a
+  later request whose run information differs does not change the actions. A failed discard is ignored, and a
+  suspended script discards nothing.
+* `ctx.run_info` is the decide request's `reins.RunInfo` or None (capability `run_info`, offered by a script);
+  `ctx.tools`, `ctx.verify_require` and `ctx.features(role)` read it. It is not journaled.
 * `trial.diff` is `{"workspace": <id>}` as output, and `ctx.success(diff=trial.diff, ...)` finishes in that
   workspace. The diff itself reaches the host as the run result's `diffs`, not inside the output.
 * `ctx.emit(name, data)` publishes with the next decision. It can be awaited, as in the sketch, or not.
@@ -533,6 +591,12 @@ such a policy with `reins.worker_policy(worker, name)`, where `worker` is the ke
 A line that is not a request is described on standard error and the worker goes on. Standard output carries
 protocol lines only: `serve` moves the protocol to a duplicate of file descriptor 1 and points 1 at standard error,
 so `print` and the output of subprocesses cannot corrupt the protocol (`protect_stdout=False` turns this off).
+On Windows a child started with `stdout=None` inherits the Win32 standard output handle rather than descriptor 1.
+The C runtime's `dup2` sets that handle for a console program (`python.exe`), and `serve` checks it with the
+standard library (`_winapi.GetStdHandle`, `msvcrt.get_osfhandle`); when it does not follow (`pythonw.exe`, an
+embedded interpreter) or cannot be checked, `serve` warns on standard error. The binding makes no foreign call,
+so it does not call `SetStdHandle` itself: give such children `stdout=subprocess.DEVNULL` or `stdout=sys.stderr`.
+This path is tested on Linux with the platform injected, not on Windows.
 
 When standard input ends, the worker cancels what is in flight (coroutine handlers are cancelled, plain functions
 see `call.cancelled` set), waits up to `grace` seconds (default 5) for its handlers and returns. A thread that is
@@ -552,7 +616,7 @@ better choice, since the variable stays in the process's initial environment (`/
 The announcement lists the worker capability `durable_leases`: the worker keeps a lease's work through a transport
 failure and sends its renewal, deltas and reply again until the lease would have expired, so a call it is serving
 survives a restart of the runtime (see [above](#over-http)). With `policies=` it announces twice, as `connect_http`
-does. It serves until SIGTERM or SIGINT, then stops leasing and cancels what is in flight as `serve` does at the end of
+does. It serves until SIGTERM or SIGINT (on Windows Ctrl-C or Ctrl-Break, SIGBREAK, through `signal.signal`, since the event loop has no signal handlers there), then stops leasing and cancels what is in flight as `serve` does at the end of
 its input. `serve_http_async(..., stop=event)` is the same on a running loop.
 
 **Isolation.** A tool declares the isolation it requires with `isolation=` (`reins.Isolation.PROCESS`,
@@ -596,6 +660,9 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_vdiff_fixtures.py`, `test_vdiff.py` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `check` agrees with `apply_to`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines and groups, header numbers of thousands of digits, unpaired surrogate escapes (refused at step 1, also in a path step 2 would refuse), `1.0` or `true` for the version, repeated members, a mode that is a list, bytes that are not UTF-8; White_Space and format characters at the end of paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); every NTFS and HFS+ alias of `.git` refused as a path and as a link's target (names that only look alike apply), a link target with a NUL byte refused as `bad_path`; a directory replaced by a link outside the root just before a mkdir, a temporary, a rename or a deletion refused there as `bad_path`, with nothing written or deleted outside; the Windows names and links refused with the Windows rules on; `verified_diff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`) and, with the sync client, on a run that modifies, creates and deletes files in a disposable workspace, applied to a copy of its source. |
 | `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
 | `test_script_fixtures.py` | The conversations of `protocol/fixtures/journal/` replayed through `reins.Script` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, stray state members named in code point order, a journal of 70,000 entries replayed in bounded time. |
+| `test_extensions.py` | Revision 1.4, phase 4: every valid fixture of `RunInfo`, `ProvidedController`, `ProvidedModel`, `ArtifactPut`, `ContextValue`, `MediaSource`, `ImageBlock`, `DocumentBlock`, `StructuredRequest`, `ChatRequest` (media, structured, a tool result with an image) and `ChatOutput` read and written unchanged; `structured` absent, null and `false` kept apart; the chat helpers; the `RunInfo` accessors; `provide_params` against the `ProvideRequest` fixtures (an empty capability list kept, empty kinds dropped, nothing to change refused); `client.provision()`; `client.provide` against a fake runtime (request, answer, an item refused before sending, a refusal); a served context builder (bounds, options, the read-only workspace; args refused with their path, a value that does not validate is `internal` with `/value/...`) and observer (`dropped`, an empty batch refused, a failing observer); `artifact_put` for each kind and every refusal; the lease steps against `protocol/fixtures/http/artifact_read` and `artifact_put`; `retry_after` and `is_run_owned` (clamp, absent, negative, fractional, other errors). |
+| `test_script_helpers.py` | `ctx.run_info` (not journaled), `ctx.structured` against `echo-structured.jsonl` and the digest of case 19 of `args-digests.json`, `no_structured_output`, `false` and `0` as values, `bad_arguments`; trials that discard their fork when the run has `workspace.discard`, keep it without run information or the tool, are not discarded when selected or discarded by the script, ignore a failed discard, follow the journal while replaying, and discard nothing when suspended. |
+| `test_worker_platform.py` | WIN-BINDINGS with the platform injected: on `win32` the stop handlers are `signal.signal` handlers for SIGINT and SIGBREAK that set the stop event through the loop and are restored afterwards; on POSIX the loop's handlers (and a real SIGINT); the Windows stdout check warns when the standard output handle does not follow descriptor 1 or cannot be read. |
 | `test_script_children.py` | `spawn`, `join` and `mcp_call` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds (0, negative, 1, 3, 65 and the default), requests that cannot be read returned as the tool's error, the error of an input. |
 | `test_children_runtime.py` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcp_call` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
 | `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, spawns and joins, MCP tools that ask for input, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
@@ -628,4 +695,8 @@ revision 1.4: the capability `deadline` ([above](#serving-controllers-tools-mode
 ([Script controllers](#script-controllers)) and the worker capability `durable_leases` ([Over HTTP](#over-http)).
 Step 8 also closed P3 (`reins.vdiff`: the binding applies a verified diff itself) and the worker side of H1 (policies
 served by workers and remote workers, `worker_policy`; [Workers](#workers)), and phase 3 gave scripts child runs
-(`spawn`, `join`) and MCP tools that ask for input (`mcp_call`; [Script controllers](#script-controllers)).
+(`spawn`, `join`) and MCP tools that ask for input (`mcp_call`; [Script controllers](#script-controllers)). Phase 4
+(revision 1.4) gives the binding the types of P1 (artifacts created and read during a call), P8 (served context
+builders and observers), S1 (`ctx.structured`, structured output and media blocks), G2 (`provide`) and entries 1
+and 2 of step 4 (`run_info`), the trial discard of P7 and `retry_after` (P6); serving them end to end against the
+runtime is the second session of phase 4.

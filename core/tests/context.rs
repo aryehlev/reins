@@ -11,10 +11,11 @@ use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
 use reins_core::extensions::{Extensions, RunInfo};
-use reins_core::model::ScriptedProvider;
+use reins_core::model::{ScriptedProvider, ScriptedResponse};
 use reins_core::observer::{FnObserver, Observer};
 use reins_core::store::Store;
-use reins_protocol::common::RunStatus;
+use reins_core::tool::{ScriptedTool, ToolOutput};
+use reins_protocol::common::{EffectClass, RunStatus};
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::events::{ContextItem, Event};
 use reins_protocol::host::ResultResult;
@@ -182,6 +183,41 @@ async fn observers_from_extensions_receive_only_their_runs_events() {
     assert_eq!(everything.runs(), ["watched", "other"]);
 }
 
+/// Section 7.9: a run's observer receives the run's events "exactly as the host's event stream
+/// carries them", and never ephemeral deltas. The engine's own observers do get them.
+#[tokio::test]
+async fn observers_of_one_run_never_receive_deltas() {
+    let harness = Harness::new();
+    let own = Arc::new(Seen::default());
+    let everything = Arc::new(Seen::default());
+    let watching = Arc::new(Watching {
+        seen: own.clone(),
+        asked: Mutex::default(),
+    });
+    let streaming = ScriptedProvider::new().respond(
+        "coder",
+        ScriptedResponse::value(json!({"text": "done"}))
+            .streaming(vec![json!({"text": "do"}), json!({"text": "ne"})]),
+    );
+    let engine = harness
+        .builder()
+        .controller("c", controller(FnController::new(asking)))
+        .model_provider("p", Arc::new(streaming))
+        .observer(everything.observer())
+        .extensions(watching)
+        .build()
+        .unwrap();
+    let (watched, result) = run(&engine, "watched", json!({"args": chat("?")}), json!({})).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    // The provider streamed: the engine's own observer saw both deltas.
+    assert_eq!(count(&everything.events(), "model.delta"), 2);
+    // The run's observer saw the durable events and nothing else.
+    let seen = own.events();
+    assert_eq!(count(&seen, "model.delta"), 0);
+    let durable = all_events(&engine, &watched).await;
+    assert_eq!(types(&seen), types(&durable));
+}
+
 #[tokio::test]
 async fn observers_that_cannot_be_served_refuse_start() {
     let harness = Harness::new();
@@ -219,6 +255,105 @@ async fn observers_that_cannot_be_served_refuse_start() {
         .await
         .unwrap()
         .is_none());
+}
+
+/// Serves an observer at the first activation and fails at every later one.
+struct Flaky {
+    seen: Arc<Seen>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Extensions for Flaky {
+    async fn observers(
+        &self,
+        _run: RunInfo<'_>,
+    ) -> Result<Vec<(Name, Arc<dyn Observer>)>, ErrorObject> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Ok(vec![(
+                Name::new("telemetry").unwrap(),
+                self.seen.observer(),
+            )])
+        } else {
+            Err(ErrorObject::new(
+                ErrorCode::Internal,
+                "the telemetry worker is gone",
+            ))
+        }
+    }
+}
+
+/// Calls `deploy`, then finishes.
+fn deploying(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => json!({"type": "tool", "name": "deploy", "args": {}}),
+        ControllerEvent::Tool { result: Ok(_), .. } => json!({"type": "finish", "output": "done"}),
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+/// Section 7.9 and the resolver's contract: observers are strict at start and lenient at a
+/// recovery, where one that cannot be served is skipped and the run goes on.
+#[tokio::test]
+async fn observers_that_cannot_be_served_at_recovery_are_skipped() {
+    let harness = Harness::new();
+    let seen = Arc::new(Seen::default());
+    let flaky = Arc::new(Flaky {
+        seen: seen.clone(),
+        calls: Default::default(),
+    });
+    let deploy = Arc::new(
+        ScriptedTool::new("deploy", vec![EffectClass::Net], true)
+            .then(ToolOutput::new(json!({"deployed": true})))
+            .crash_after_effect(1),
+    );
+    let first = harness
+        .builder()
+        .controller("c", controller(FnController::new(deploying)))
+        .tool(deploy.clone())
+        .extensions(flaky.clone())
+        .build()
+        .unwrap();
+    let config = config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "c"},
+        "tools": ["deploy"],
+        "policy": {"default": "allow"},
+        "grants": ["net"]
+    }));
+    let run = first
+        .start(start_params("flaky", json!({}), None, config))
+        .await
+        .unwrap()
+        .run;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        deploy.crashed().notified(),
+    )
+    .await
+    .expect("the tool crashed the engine");
+    drop(first);
+    harness.clock.advance(61_000);
+    let second = harness
+        .builder()
+        .controller("c", controller(FnController::new(deploying)))
+        .tool(Arc::new(
+            ScriptedTool::new("deploy", vec![EffectClass::Net], true)
+                .then(ToolOutput::new(json!({"deployed": true}))),
+        ))
+        .extensions(flaky.clone())
+        .build()
+        .unwrap();
+    assert_eq!(second.recover_all().await.unwrap(), vec![run.clone()]);
+    assert_eq!(ended(&second, &run).await.status, RunStatus::Completed);
+    assert_eq!(flaky.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // The observer of the first activation saw its events; nothing was served after the recovery.
+    let seen = types(&seen.events());
+    assert_eq!(seen.first().map(String::as_str), Some("run.started"));
+    assert!(!seen.iter().any(|kind| kind == "run.completed"), "{seen:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

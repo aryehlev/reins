@@ -13,7 +13,7 @@ carry.
 | `openai` | `OpenAiProvider`: OpenAI-compatible chat completions (provider name `openai`). |
 | `router` | `Router`, `Binding`, `Target`: bind roles to providers with fallbacks, install them into an `AgentConfig` or `EngineBuilder`. |
 | `record` | `RecordingProvider`, `ReplayProvider`: record any provider's calls to JSON Lines, replay them without network access. |
-| `chat` | `parse_request`, `assistant_message` (turn an output into the next assistant message), `provider_input_schema`, `ToolNames`. |
+| `chat` | `parse_request`, `assistant_message` (turn an output into the next assistant message), `provider_input_schema`, `ToolNames`; the chat features both adapters declare (`FEATURES`), `media` and `Media` (the bytes of an image or document block), `structured_schema`, `unwrap_structured` and `WRAPPED_MEMBER` (the schema a provider answers a structured request with). |
 | `price` | `Price`, the built-in Anthropic price table, `cost`. |
 | `env` | `Env` (where credentials are read), `Secret` (redaction). |
 | `retry` | `RetryPolicy`, `Sleeper`. |
@@ -102,6 +102,31 @@ of each index; a `tool_use` block without an `id` cannot be answered, so it is n
 nor in `tool_calls` (it stays in `raw.anthropic.content`). Reasoning text is never emitted as a
 delta (it is kept in `raw`).
 
+**Chat features** (protocol section 7.7). Both adapters declare `structured`, `image` and
+`document` (`chat::FEATURES`, from `ModelProvider::chat_features`); the engine sends a request
+that uses a feature only to a provider that declares it.
+
+* *Structured output.* `ChatRequest.structured` (`name`, `description`, `schema`) asks for a JSON
+  answer of that schema. Both APIs need an object as the answer: a schema whose root declares
+  `"type": "object"` is sent as it is; any other schema `S` is wrapped as
+  `{"type": "object", "properties": {"value": S}, "required": ["value"],
+  "additionalProperties": false}` (with `S`'s `$defs`, `definitions` and `$schema` moved to the
+  wrapper's root) and the answer is taken out of `value` (`chat::structured_schema`,
+  `unwrap_structured`). The answer is parsed from the response's text; the output then carries it
+  in `structured`, with `text` `""`. Its text is never streamed: a structured call emits no text
+  deltas. An answer that is not JSON, or a wrapped answer without `value`, fails the call with
+  `model_failed`, `data.reason` `no_structured_output`, `retryable: false` (a fallback binding is
+  still tried), `data.stop` and `data.provider_stop` (what ended the answer: a refusal, the token
+  limit) and `data.usage`. The adapters do not validate the answer against the schema: the engine
+  does (section 7.7), against the whole canonical schema.
+* *Images and documents.* `image` blocks (PNG, JPEG, GIF, WebP) and `document` blocks (PDF as
+  base64, plain text as a `text` source or base64 of UTF-8 text) in `user` messages and inside
+  `tool_result` content are sent in the API's form (below). Refused with `validation_failed`,
+  stage `input`, before sending: such a block in an `assistant` message, an `artifact` source (the
+  runtime replaces it with a `base64` source before the call; an adapter called directly cannot
+  read artifacts), a source the block does not accept, and a plain-text document whose base64 is
+  not UTF-8 (`chat::media`).
+
 **Tool arguments that are not valid JSON.** The fragments of a tool call are parsed when the call
 is complete. If they are not a JSON object (a truncated stream, a model error), the tool call is
 still returned, with `args: {}`, and `raw.<provider>.invalid_tool_inputs` lists
@@ -123,6 +148,7 @@ which the engine does) before running it.
 | `malformed_stream` | an event is not JSON or breaks the event grammar | true |
 | `incomplete_stream` | the body ended before the response was complete | true |
 | `unexpected_response` | a 200 response that is not an event stream | false |
+| `no_structured_output` | the request asked for `structured` and the answer is not JSON of the requested shape (see above) | false |
 | `deadline` | the call's `deadline_ms` passed; `data.cause` is `deadline_exceeded` with `deadline_ms` | true |
 | `credentials` | the credential variable is not set | false |
 | `client` | the HTTP client could not be built | false |
@@ -170,10 +196,13 @@ comma-separated) plus the fallback beta when it applies.
 | `messages[].content` string | `content` string |
 | `text` block | `{"type": "text", "text"}` |
 | `tool_use` block | `{"type": "tool_use", "id", "name", "input"}` |
-| `tool_result` block | `{"type": "tool_result", "tool_use_id", "content"?, "is_error"?}` |
+| `tool_result` block | `{"type": "tool_result", "tool_use_id", "content"?, "is_error"?}`; its image blocks go into `content` as image blocks |
+| `image` block | `{"type": "image", "source": {"type": "base64", "media_type", "data"}}` |
+| `document` block | `{"type": "document", "source", "title"?}`; `source` is `{"type": "base64", "media_type": "application/pdf", "data"}` for a PDF, `{"type": "text", "media_type": "text/plain", "data"}` for plain text (base64 text is decoded) |
 | `messages[i].raw.anthropic.content` | sent *instead of* `content` (see below) |
 | `tools[]` | `{"name", "description", "input_schema"}` (a `true` schema becomes `{"type": "object"}`; a `false` schema is refused, see below) |
 | `stop` | `stop_sequences` |
+| `structured` | `output_config.format`: `{"type": "json_schema", "schema"}` (see below) |
 | `temperature` | **never sent** |
 
 API version `2026-10-21` rejects sampling parameters on every model, so `temperature` (canonical or
@@ -182,6 +211,18 @@ current models reject) is dropped too; `auto` and `none` pass. Every dropped mem
 `raw.anthropic.omitted`. `thinking` is not sent unless the options set it; reasoning depth is
 `output_config.effort`, passed through like any other option, for example
 `{"output_config": {"effort": "high"}}`.
+
+**Structured output** uses the API's structured outputs (`output_config.format`), merged into an
+`output_config` of the options (`effort` stays; a `format` of the options is replaced and listed
+in `raw.anthropic.omitted`). The schema is first wrapped where its root is not an object (see
+Chat features), the request's `description` goes into its root `description` when it has none,
+and then it is adapted to what the API accepts (`anthropic::adapt_schema`): every object schema
+gets `additionalProperties: false`, and keywords the API does not support (`minimum`,
+`maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`, `minLength`, `maxLength`,
+`maxItems`, `minItems` above 1, `uniqueItems`, `contains`, `minContains`, `maxContains`,
+`minProperties`, `maxProperties`) move into the subschema's `description`, so the model still
+reads them. The answer thus satisfies a narrower schema; the engine checks it against the
+canonical one. The answer is the response's text after the last `fallback` block.
 
 **Empty text is never sent.** The API refuses a text block whose text is empty (its `text` has a
 minimum length of 1) and, as text of white space only, counts it as empty; an empty turn (an
@@ -311,22 +352,29 @@ without `api_key_env` no credential is sent (local servers).
 |---|---|
 | `system` | the first message, `{"role": "system", "content"}` |
 | user / assistant string content | `{"role", "content"}` |
-| user `text` blocks | one user message, the texts joined with a blank line; text blocks that are empty or white space only are left out first (in assistant messages too), so they add no blank separators and no empty user message after tool results. The adapter sends `content` as a string, never as an array of parts: a message with no text left keeps the string content `""` the chat API accepts for its role, an assistant message with tool calls only gets `content` `null` |
-| `tool_result` blocks | one `{"role": "tool", "tool_call_id", "content"}` message each, **before** the rest of the user message's text (the API wants tool messages right after the assistant message); text blocks of a result are joined with `\n`; `is_error` has no equivalent and is not sent |
+| user `text` blocks | one user message, the texts joined with a blank line; text blocks that are empty or white space only are left out first (in assistant messages too), so they add no blank separators and no empty user message after tool results. Without image and document blocks the adapter sends `content` as a string: a message with no text left keeps the string content `""` the chat API accepts for its role, an assistant message with tool calls only gets `content` `null` |
+| user `image` and `document` blocks | `content` becomes an array of parts in block order: `{"type": "text", "text"}`, `{"type": "image_url", "image_url": {"url": "data:<media type>;base64,<data>"}}` for an image, `{"type": "file", "file": {"filename", "file_data": "data:application/pdf;base64,…"}}` for a PDF (`filename` the title, else `document.pdf`), and a `text` part for a plain-text document (its title and a blank line first, when it has one) |
+| `tool_result` blocks | one `{"role": "tool", "tool_call_id", "content"}` message each, **before** the rest of the user message's text (the API wants tool messages right after the assistant message); text blocks of a result are joined with `\n`; `is_error` has no equivalent and is not sent. Tool messages carry text only: the images of a result go into the user message that follows the tool messages, after a `text` part naming the result's `tool_call_id` |
 | assistant `tool_use` blocks | `tool_calls: [{"id", "type": "function", "function": {"name", "arguments": "<JSON text>"}}]`, `content` `null` when there is no text |
 | `messages[i].raw.openai.message` | sent as that message, verbatim |
 | `tools[]` | `{"type": "function", "function": {"name", "description", "parameters"}}` (a `true` schema becomes `{"type": "object"}`; a `false` schema is refused) |
 | `max_tokens`, `temperature`, `stop` | the same names |
+| `structured` | `response_format: {"type": "json_schema", "json_schema": {"name", "description"?, "schema", "strict": false}}` (`name` mapped like a tool name; the schema wrapped where its root is not an object, see Chat features); it replaces a `response_format` of the options |
 | — | `stream: true`, `stream_options: {"include_usage": true}` (options may add members) |
 
 Servers that want `max_completion_tokens` instead: leave `max_tokens` out of the request and put
 `max_completion_tokens` in the options. Other options (`seed`, `reasoning_effort`, ...) are merged
 into the body.
 
+`strict` is `false` because strict mode accepts only a subset of JSON Schema (every property
+required, no `additionalProperties` other than `false`); the engine checks the answer against the
+whole schema instead.
+
 **Response.** Only choice 0 is read. `delta.content` → text deltas; `delta.tool_calls[]` (by
 `index`; `id` and `function.name` usually in the first fragment, `function.arguments` in pieces) →
 tool-call deltas; `delta.reasoning_content` / `delta.reasoning` → `raw.openai.reasoning_content`;
-`delta.refusal` → `raw.openai.refusal` (and `stop: refusal` when there is nothing else); a chunk
+`delta.refusal` → `raw.openai.refusal` (and `stop: refusal` when there is nothing else; the
+refusal text is not streamed as a delta); a chunk
 with an `error` member fails the call. The stream ends at `data: [DONE]`; a body that ends after a
 `finish_reason` without `[DONE]` is accepted. A stream without a `finish_reason` is
 `incomplete_stream` (retryable) whether it simply ends or sends `[DONE]`: a `[DONE]` with no chunk
@@ -361,7 +409,9 @@ except that a 429 whose type or code is `insufficient_quota` is not retried. Req
 defaults), `.provider(name, Arc<dyn ModelProvider>)`, `.bind(role, Binding)`. `validate()` checks
 that names are valid and every target's provider is registered. `models()` returns the bindings in
 the protocol's shape (`BTreeMap<Name, ModelBinding>`), `apply_to(&mut AgentConfig)` adds providers
-and bindings to an agent, `register(EngineBuilder)` adds the providers to an engine.
+and bindings to an agent, `register(EngineBuilder)` adds the providers to an engine. Used as a
+provider itself, a router declares the chat features its providers all declare
+(`ChatFeatureSet::common`).
 
 Prefer installing the bindings into the engine: each attempt (primary, then each fallback) is then
 a call of its own with its own events and deadline. The router also implements `ModelProvider` for
@@ -378,7 +428,7 @@ one line per finished call) records every call of any provider; `ReplayProvider:
 the same outcome, without network access, timers or credentials. Each line:
 
 ```json
-{"v": 1, "key": "sha256:…", "role": "coder", "provider": "anthropic", "model": "claude-opus-5-5",
+{"v": 1, "key": "sha256:…", "role": "coder", "provider": "anthropic", "model": "recorded-model",
  "args": {…}, "options": {…}, "deltas": [{"text": "…"}], "value": {…}, "usage": {…}}
 ```
 
@@ -390,6 +440,58 @@ A replay answers a call with the recordings of its key in recorded order, then t
 call without a recording fails with `model_failed`, `data.reason` `replay_miss` and `data.key`.
 Recordings never contain credentials (adapters redact them), but they do contain prompts and
 outputs: treat them like transcripts.
+
+A replay declares no chat features unless it is told the recorded provider's:
+`recorder.replay()` declares those of the provider it wraps, `ReplayProvider::with_features(set)`
+sets them (for example `chat::FEATURES`), so that the engine sends it structured and media
+requests. `RecordingProvider` declares its inner provider's features.
+
+`coding/tests/recorded.rs` replays such a recording (`coding/tests/fixtures/repair.jsonl`, model
+`recorded-model`, temporary paths replaced by `<temporary>`) through the coding loop: the tools,
+checks and verified diff run for real, only the model calls come from the file.
+
+### Wire recordings
+
+`tests/wire/<provider>/<case>/` holds what an adapter sent and what came back, one directory per
+case:
+
+* `request.json` — the request body the adapter sent, canonical JSON (members sorted, indented);
+* `response.sse` (or `response.json`) — the response body as received;
+* `meta.json` — `{"source": "synthetic" | "live", "recorded": "<date>", "chat_request",
+  "options"?, "expected"}`, where `expected` holds the output's `text`, `tool_calls`, `stop`,
+  `usage`, `structured` (when there is one) and the number of deltas.
+
+Each provider has the cases `text`, `tool_call`, `max_tokens`, `stop_sequence`, `refusal`,
+`unknown_event` (event types, blocks, deltas and chunk members the adapter does not know, SSE
+comments), `structured` and `image`. `wire_recordings_replay` (in `tests/anthropic.rs` and
+`tests/openai.rs`) calls the adapter with each case's `chat_request` and the model
+`recorded-model` against a mock server answering with the recorded body, and asserts that the
+adapter sent exactly `request.json` and produced `expected`: a change of the request mapping or of
+the stream decoding shows up as a diff against a recording.
+
+The recordings are written by `tests/support/wire.rs`: `WireRecorder` is a local proxy
+(127.0.0.1) put between an adapter and a server that keeps both bodies and never a header;
+`write_case` scrubs them (every `model` becomes `recorded-model`, response and message
+identifiers become `rec_<n>`, timestamps, system fingerprints and organisation or project
+members are removed) and refuses to write a case that holds an API key it was given, a bearer
+token, a key-shaped string (`sk-` at the start of a word), an e-mail address, or a body over
+8 MiB; files are written to a temporary name and renamed. `load_case` refuses a committed case
+that holds any of these or that scrubbing would change, so a hand-edited recording cannot bring
+one back (`wire_recordings_are_scrubbed`).
+
+The committed cases are synthetic: the mock server's responses, written through the recorder.
+After changing them, write them again with
+
+```sh
+REINS_WIRE_WRITE=1 cargo test -p reins-models --test anthropic --test openai \
+  -- --ignored write_synthetic_wire_cases
+```
+
+Live cases come from the opt-in live tests: with `REINS_LIVE_RECORD_DIR=<dir>` set,
+`live_smoke_test` records its call as `<dir>/<provider>/live_text`, and `live_wire_cases` sends
+each synthetic case's `chat_request` to the live API and records it as `live_<case>` (the
+Anthropic tests then turn refusal fallbacks off, so that the replay with `recorded-model` sends
+the same body). Copied into `tests/wire/<provider>/`, they are replayed like the others.
 
 ## Providers served by a host
 
@@ -411,20 +513,25 @@ backoff with `retry-after`, error events mid-stream, cancellation (the server se
 close), deadlines with a manual clock, malformed streams, missing credentials, redaction, refused
 redirects (the second host receives nothing), tool-call indexes around a fallback, the raw
 round trip, empty and white-space-only text left out of every request (no empty text block or
-content array is ever sent), recording and replay, the router and an agent run through it. No test needs network
-access, a key or a terminal.
+content array is ever sent), structured requests (object and wrapped schemas, schema adaptation,
+`no_structured_output`), image and document blocks (in tool results too), the chat features of
+the adapters, the router and the recording providers, recording and replay, the wire recordings (replay, scrub,
+the recorder), the router and an agent run through it. No test needs network access, a key or a
+terminal.
 
-Live smoke tests are ignored by default:
+Live tests are ignored by default, and do nothing without their settings:
 
 ```sh
 REINS_LIVE_ANTHROPIC=1 ANTHROPIC_API_KEY=… \
-  cargo test -p reins-models --test anthropic live_smoke_test -- --ignored
+  cargo test -p reins-models --test anthropic live_ -- --ignored
 REINS_LIVE_OPENAI_BASE_URL=https://api.openai.com/v1 REINS_LIVE_OPENAI_MODEL=… \
   REINS_LIVE_OPENAI_API_KEY_ENV=OPENAI_API_KEY \
-  cargo test -p reins-models --test openai live_smoke_test -- --ignored
+  cargo test -p reins-models --test openai live_ -- --ignored
 ```
 
-`REINS_LIVE_ANTHROPIC_MODEL` picks another Anthropic model (default `claude-opus-5-5`).
+`REINS_LIVE_ANTHROPIC_MODEL` picks another Anthropic model (default: the adapter's default
+model). The OpenAI tests have no default model: without `REINS_LIVE_OPENAI_MODEL` they are
+skipped. Add `REINS_LIVE_RECORD_DIR=<dir>` to record wire cases (see Wire recordings).
 
 ## Limits and decisions
 
@@ -447,7 +554,13 @@ REINS_LIVE_OPENAI_BASE_URL=https://api.openai.com/v1 REINS_LIVE_OPENAI_MODEL=…
   `OPENAI_API_KEY`) or one `models.allow_key_env` lists, so a configuration cannot send one
   provider's key to another (`data.reason` `key_env_not_allowed`). `base_url` is the only
   endpoint-changing option of both adapters; `prices` is not checked by the runtime.
-* Images, documents and other non-text content are not part of the canonical request yet; send
-  them through `raw` (Anthropic) or as a verbatim `raw.openai.message`.
+* Images and documents go in the canonical `image` and `document` blocks (Chat features);
+  other non-text content (audio, server-tool blocks) is not part of the canonical request: send it
+  through `raw` (Anthropic) or as a verbatim `raw.openai.message`.
+* Anthropic structured output uses the API's `output_config.format`, not a forced tool call
+  (current models refuse a forced `tool_choice`); the schema is adapted (see Anthropic), so the
+  model is held to a narrower schema than the canonical one, and the engine checks the answer
+  against the canonical one. OpenAI-compatible servers get `strict: false`: a server that does
+  not support `response_format` of type `json_schema` ignores or refuses it.
 * `max_tokens` defaults to 64000 for Anthropic because calls always stream; lower it per request
   where output must stay short.

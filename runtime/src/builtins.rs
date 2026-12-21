@@ -167,6 +167,9 @@ pub(crate) async fn engine_builder(
         toolbox = toolbox.checks(checks);
     }
     let mut builtin = Builtin::default();
+    // The engine registers `default` itself (section 9).
+    builtin.builders.insert("default".to_owned());
+    builtin.builders.insert(REPO_CONTEXT.to_owned());
     let mut builder = Engine::builder()
         .store(store)
         .workspaces(Arc::new(workspaces.clone()) as Arc<dyn WorkspaceProvider>)
@@ -180,6 +183,15 @@ pub(crate) async fn engine_builder(
     // The bounds of a run's result (`results.*`): the settings were checked against the same
     // bounds the engine clamps to.
     builder = builder.result_limits(settings.results.limits());
+    // The bound of a run's `run_info` (`controllers.run_info_bytes`, revision 1.4), checked
+    // against the same bounds, and with `children.join_bytes`, at load.
+    builder = builder.run_info_limit(settings.controllers.run_info_bytes);
+    // The bounds of context assembly, of artifacts and of the media of model calls (`context.items`,
+    // `artifacts.*` and `media.*`, revision 1.4), checked against the same bounds at load.
+    builder = builder
+        .context_items(settings.context.items())
+        .artifact_limits(settings.artifacts.limits())
+        .media_limits(settings.media.limits());
     for tool in toolbox.tools() {
         let spec = tool.spec();
         builtin.tools.insert(spec.name.as_str().to_owned(), spec);

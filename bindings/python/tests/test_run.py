@@ -96,7 +96,8 @@ def test_a_script_controller_with_host_tools_models_and_policy(runtime: str, tra
         )
         try:
             # A served script narrows what this connection offers.
-            assert set(client.capabilities) == set(reins.SCRIPT_CAPABILITIES)
+            # What the script handles and the runtime offers (run_info once the runtime lists it, revision 1.4).
+            assert set(client.capabilities) == {name for name in reins.SCRIPT_CAPABILITIES if name in client.hello.capabilities}
             workspace = tmp_path / "ws"
             workspace.mkdir()
             snapshot = await client.start(

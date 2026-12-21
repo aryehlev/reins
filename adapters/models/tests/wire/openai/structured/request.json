@@ -1,0 +1,43 @@
+{
+  "max_tokens": 500,
+  "messages": [
+    {
+      "content": "Review the change.",
+      "role": "user"
+    }
+  ],
+  "model": "recorded-model",
+  "response_format": {
+    "json_schema": {
+      "description": "A review.",
+      "name": "review",
+      "schema": {
+        "properties": {
+          "reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "enum": [
+              "approve",
+              "revise"
+            ]
+          }
+        },
+        "required": [
+          "verdict",
+          "reasons"
+        ],
+        "type": "object"
+      },
+      "strict": false
+    },
+    "type": "json_schema"
+  },
+  "stream": true,
+  "stream_options": {
+    "include_usage": true
+  }
+}

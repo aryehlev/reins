@@ -12,6 +12,7 @@ use reins_core::store::Store;
 use reins_core::tool::Tool;
 use reins_mcp::{Era, PROTOCOL_VERSION};
 use reins_protocol::common::EffectClass;
+use reins_protocol::schema::CompiledSchema;
 use reins_protocol::ErrorCode;
 use serde_json::{json, Value};
 use support::*;
@@ -58,7 +59,8 @@ async fn a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered() {
     assert!(fx.said("does not offer the tool remote_ref"));
 
     // The specification: the server's description and schema, every effect class, not
-    // idempotent, no output schema (structured content is checked by the adapter).
+    // idempotent, and an output schema of the whole value whose `structured` is the server's
+    // output schema (which the adapter checks too).
     let echo = fx.tool("echo");
     let spec = echo.spec();
     assert_eq!(spec.description, "Echo the text back.");
@@ -68,7 +70,16 @@ async fn a_modern_server_is_spoken_to_statelessly_and_its_tools_are_offered() {
     );
     assert_eq!(spec.effects, EffectClass::ALL.to_vec());
     assert!(!spec.idempotent);
-    assert!(spec.output_schema.is_none());
+    let output = spec.output_schema.as_ref().unwrap().as_value();
+    assert_eq!(
+        output["$defs"]["mcp_output"],
+        json!({"type": "object", "properties": {"echo": {"type": "string"}}, "required": ["echo"]})
+    );
+    assert_eq!(
+        output["properties"]["structured"]["$ref"],
+        "#/$defs/mcp_output"
+    );
+    assert!(fx.tool("add").spec().output_schema.is_none());
     assert_eq!(fx.tool("titled").spec().description, "Only a title");
 
     // Annotations are kept, and change nothing.
@@ -309,8 +320,10 @@ async fn content_blocks_become_the_value() {
     fx.server.stop().await;
 }
 
+/// The deprecated store of `McpOptions::artifacts`, for a call without an artifacts handle.
 #[tokio::test]
 #[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[allow(deprecated)]
 async fn large_content_goes_behind_artifacts() {
     if !python() {
         return;
@@ -392,6 +405,151 @@ async fn large_content_goes_behind_artifacts() {
         .unwrap();
     assert_eq!(value["content"][0]["text"].as_str().unwrap().len(), 100_000);
     fx.server.stop().await;
+}
+
+/// Revision 1.4 (S4): large content goes through the call's artifacts handle
+/// (`ToolCall::artifacts`), preferred over the deprecated `McpOptions::artifacts` store, and the
+/// handle's bounds apply: content over `artifacts.put_bytes` stays inline, with a diagnostic.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[allow(deprecated)]
+async fn large_result_spills_through_the_call_handle() {
+    use reins_core::artifacts::{ArtifactLimits, Artifacts, RunUsage};
+
+    if !python() {
+        return;
+    }
+    let store = store_with_run().await;
+    // The deprecated store has no run, so an artifact put there would fail: the handle is used.
+    let unused = Arc::new(reins_core::store::MemoryStore::new());
+    let fx = server_with(&[], json!({}), |options| {
+        options.artifacts = Some(unused.clone() as Arc<dyn Store>);
+        options.max_inline_bytes = 4096;
+    });
+    fx.server.start().await.unwrap();
+    let handle = |limits: ArtifactLimits| {
+        Artifacts::new(
+            store.clone() as Arc<dyn Store>,
+            run(),
+            "call_1",
+            limits,
+            RunUsage::new(),
+        )
+    };
+    let tool = fx.tool("big");
+    let artifacts = handle(ArtifactLimits::default());
+    let mut spilled = call(&tool, json!({"bytes": 100_000}), 30_000);
+    spilled.artifacts = Some(artifacts.clone());
+    let value = tool
+        .invoke(spilled, DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap()
+        .value;
+    let block = &value["content"][0];
+    assert_eq!(block["truncated"], true);
+    assert_eq!(block["artifact"]["kind"], "text");
+    let reference = block["artifact"]["ref"].as_str().unwrap();
+    assert_eq!(
+        artifacts
+            .created()
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        [reference]
+    );
+    let stored = store.artifact(&run(), reference).await.unwrap().unwrap();
+    assert_eq!(stored.content, "x".repeat(100_000).into_bytes());
+    assert!(!fx.said("could not be stored as an artifact"));
+
+    // The handle's bounds: 100 000 bytes are over a put_bytes of 4096.
+    let small = handle(ArtifactLimits::default().with_put_bytes(4096));
+    let mut bounded = call(&tool, json!({"bytes": 100_000}), 30_000);
+    bounded.artifacts = Some(small.clone());
+    let value = tool
+        .invoke(bounded, DeltaSink::discard(), CancelToken::new())
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(value["content"][0]["text"].as_str().unwrap().len(), 100_000);
+    assert!(small.created().is_empty());
+    assert!(fx.said("could not be stored as an artifact"));
+    fx.server.stop().await;
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn output_schema_wraps_the_servers_schema() {
+    if !python() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The server's schema refers to its own definitions, to an anchor and to its root.
+    let server_schema = json!({
+        "$id": "https://example.com/report.json",
+        "type": "object",
+        "$defs": {
+            "finding": {
+                "type": "object",
+                "properties": {"line": {"type": "integer"}, "tags": {"type": "array", "items": {"$ref": "#tag"}}},
+                "required": ["line"],
+            },
+            "tag": {"$anchor": "tag", "type": "string", "maxLength": 8},
+        },
+        "properties": {
+            "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+            "previous": {"$ref": "#"},
+        },
+        "required": ["findings"],
+    });
+    let tools = json!([{"name": "structured", "inputSchema": {"type": "object"}, "outputSchema": server_schema}]);
+    let file = listing(dir.path(), &tools);
+    let fx = hostile(&["--tools", &file]);
+    fx.server.start().await.unwrap();
+    let tool = fx.tool("structured");
+    let declared = tool.spec().output_schema.clone().expect("an output schema");
+    let compiled = CompiledSchema::compile(declared.as_value()).unwrap();
+    assert!(compiled.reports_details());
+
+    // A real value of the tool satisfies it.
+    let structured = json!({
+        "findings": [{"line": 3, "tags": ["style"]}],
+        "previous": {"findings": [{"line": 1}]},
+    });
+    let value = invoke(&tool, json!({"value": structured})).await.unwrap();
+    assert_eq!(value["structured"], structured);
+    assert_eq!(compiled.validate(&value), Ok(()));
+
+    // A value whose structured content breaks the server's schema does not, wherever the
+    // break is: in a definition, behind the anchor, or one level down through the root.
+    for (pointer, broken) in [
+        ("/structured/findings/0/line", json!("three")),
+        ("/structured/findings/0/tags/0", json!("far too long")),
+        ("/structured/previous/findings", json!("none")),
+    ] {
+        let mut wrong = value.clone();
+        *wrong.pointer_mut(pointer).unwrap() = broken;
+        let issues = compiled.validate(&wrong).unwrap_err();
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue.path.starts_with("/structured")),
+            "{pointer}: {issues:?}"
+        );
+    }
+    // Members the adapter never returns are refused; content is required.
+    let mut extra = value.clone();
+    extra["other"] = json!(1);
+    assert!(!compiled.is_valid(&extra));
+    assert!(!compiled.is_valid(&json!({"structured": structured})));
+    // A spilled structured content or more content is accepted as an object.
+    assert!(compiled.is_valid(&json!({"content": [], "structured_artifact": {"artifact": "x"}, "more_content": {"blocks": 2}})));
+
+    // The adapter still checks the structured content itself.
+    let error = invoke(&tool, json!({"value": {"findings": [{"line": "x"}]}}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed, "{error:?}");
+    assert_eq!(error.data.as_ref().unwrap()["path"], "/findings/0/line");
 }
 
 #[tokio::test]

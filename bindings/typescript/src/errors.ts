@@ -163,6 +163,52 @@ export function isCode(error: unknown, code: string): boolean {
   return codeOf(error) === code;
 }
 
+/** The longest wait retryAfterMs reports, in milliseconds (one hour). */
+export const MAX_RETRY_AFTER_MS = 3_600_000;
+
+/**
+ * Whether error is a conflict with data.reason run_owned: another live process owns the run
+ * (section 10.3); retryAfterMs says how long its lease may still last.
+ */
+export function isRunOwned(error: unknown): boolean {
+  if (!(error instanceof ReinsError) || error.code !== Code.Conflict) return false;
+  const data = error.data;
+  return typeof data === "object" && data !== null && !Array.isArray(data) && data["reason"] === "run_owned";
+}
+
+/**
+ * How long, in milliseconds, until the lease of the process that owns the run expires, after
+ * which a resume can take the run over: data.retry_after_ms of a run_owned conflict (sections 4.3
+ * and 10.3, revision 1.4), as the runtime that answered sees it. undefined for any other error,
+ * and when the member is absent (the runtime does not know, or predates revision 1.4) or is not a
+ * non-negative integer. The value is at most MAX_RETRY_AFTER_MS. A runtime may take a run over
+ * sooner (it may prove the owner has ended), so this is the longest sensible wait, not the
+ * shortest:
+ *
+ *     try {
+ *       await client.resume(run);
+ *     } catch (error) {
+ *       const wait = retryAfterMs(error);
+ *       if (wait === undefined) throw error;
+ *       await new Promise((resolve) => setTimeout(resolve, wait)); // another process owns the run
+ *     }
+ */
+export function retryAfterMs(error: unknown): number | undefined {
+  if (!isRunOwned(error)) return undefined;
+  const value: unknown = (error as ReinsError).data!["retry_after_ms"];
+  let millis: number;
+  if (typeof value === "bigint") {
+    if (value < 0n) return undefined;
+    millis = value > BigInt(MAX_RETRY_AFTER_MS) ? MAX_RETRY_AFTER_MS : Number(value);
+  } else if (typeof value === "number") {
+    if (!Number.isInteger(value) || value < 0) return undefined;
+    millis = value + 0; // -0 reads as 0
+  } else {
+    return undefined;
+  }
+  return Math.min(millis, MAX_RETRY_AFTER_MS);
+}
+
 /**
  * The error of an operation on a connection that ended: Close or Kill was called, the runtime
  * exited or closed its output, or the connection faulted. `cause` says why.

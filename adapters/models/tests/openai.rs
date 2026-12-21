@@ -15,6 +15,7 @@ use reins_protocol::model::{ChatOutput, StopReason};
 use reins_protocol::schema::Definition;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
+use support::wire::{self, CaseRecord, WireRecorder, RECORDED_MODEL};
 use support::{
     client, collecting_sink, sse_data, MockResponse, MockServer, Part, RecordingSleeper,
 };
@@ -675,29 +676,606 @@ async fn cancellation_and_deadline() {
     assert_eq!(server.wait_closed().await, 1);
 }
 
-/// A call against a real OpenAI-compatible server. Run with `REINS_LIVE_OPENAI_BASE_URL` set
-/// (for example `https://api.openai.com/v1`), `REINS_LIVE_OPENAI_MODEL` naming a model and,
-/// when the server needs a token, `REINS_LIVE_OPENAI_API_KEY_ENV` naming the variable that holds
-/// it: `cargo test -p reins-models --test openai -- --ignored`.
+// --- Structured output and images and documents (revision 1.4) -------------------------------
+
+/// `structured` becomes `response_format` `json_schema` (the name mapped like a tool name,
+/// `strict: false`), replacing one from the options. The JSON content is not streamed: the
+/// output carries `structured`, `text` `""` and stop `end`. A schema whose root is not an
+/// object type is wrapped in `{"value": S}` and unwrapped.
 #[tokio::test]
-#[ignore = "calls a live server; set REINS_LIVE_OPENAI_BASE_URL"]
+async fn structured_request_uses_response_format() {
+    let answer = r#"{"verdict": "approve"}"#;
+    let server = MockServer::start(vec![
+        MockResponse::sse(sse_data(&[
+            chunk(json!({"role": "assistant", "content": ""}), None),
+            chunk(json!({"content": &answer[..9]}), None),
+            chunk(json!({"content": &answer[9..]}), None),
+            chunk(json!({}), Some("stop")),
+            usage_chunk(20, 7, 0),
+        ])),
+        MockResponse::sse(simple(r#"{"value": 42}"#, "stop")),
+    ])
+    .await;
+    let (provider, _) = mock_provider(&server);
+    let provider = provider.option("response_format", json!({"type": "json_object"}));
+    let schema =
+        json!({"type": "object", "properties": {"verdict": {"enum": ["approve", "revise"]}}});
+    let (sink, deltas) = collecting_sink();
+    let result = provider
+        .call(
+            call(json!({
+                "messages": [{"role": "user", "content": "Review."}],
+                "structured": {"name": "review.verdict", "description": "The verdict.", "schema": schema}
+            })),
+            sink,
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.requests()[0].json()["response_format"],
+        json!({"type": "json_schema", "json_schema": {
+            "name": "review_verdict", "description": "The verdict.", "schema": schema, "strict": false
+        }})
+    );
+    assert!(deltas
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|delta| delta.get("text").is_none()));
+    let first = output(&result.value);
+    assert_eq!(first.structured, Some(json!({"verdict": "approve"})));
+    assert_eq!((first.text.as_str(), first.stop), ("", StopReason::End));
+    assert_eq!(
+        first.raw.unwrap()["openai"]["message"]["content"],
+        json!(answer)
+    );
+
+    let result = provider
+        .call(
+            call(json!({
+                "messages": [{"role": "user", "content": "A number."}],
+                "structured": {"name": "number", "schema": {"type": "integer"}}
+            })),
+            DeltaSink::discard(),
+            CancelToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        server.requests()[1].json()["response_format"]["json_schema"]["schema"],
+        json!({"type": "object", "properties": {"value": {"type": "integer"}},
+               "required": ["value"], "additionalProperties": false})
+    );
+    assert_eq!(output(&result.value).structured, Some(json!(42)));
+}
+
+/// Content that is not JSON (or, wrapped, lacks `value`) and a refusal fail the call with
+/// `model_failed`, `data.reason` `no_structured_output`, the stop reasons and the usage in
+/// `data`.
+#[tokio::test]
+async fn unparseable_content_is_no_structured_output() {
+    let server = MockServer::start(vec![
+        MockResponse::sse(simple("Sure! Here it is", "stop")),
+        MockResponse::sse(simple("{\"verdict\": ", "length")),
+        MockResponse::sse(sse_data(&[
+            chunk(
+                json!({"role": "assistant", "content": null, "refusal": "I can't help."}),
+                None,
+            ),
+            chunk(json!({}), Some("stop")),
+            usage_chunk(10, 2, 0),
+        ])),
+    ])
+    .await;
+    let (provider, _) = mock_provider(&server);
+    let args = json!({
+        "messages": [{"role": "user", "content": "Review."}],
+        "structured": {"name": "review", "schema": {"type": "object"}}
+    });
+    let mut stops = Vec::new();
+    for _ in 0..3 {
+        let error = provider
+            .call(call(args.clone()), DeltaSink::discard(), CancelToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ModelFailed);
+        assert_eq!(reason(&error), "no_structured_output");
+        assert_eq!(
+            error.data_member("usage").unwrap()["input_tokens"],
+            json!(10)
+        );
+        stops.push((
+            error.data_member("stop").cloned().unwrap(),
+            error.data_member("provider_stop").cloned().unwrap(),
+        ));
+    }
+    assert_eq!(
+        stops,
+        [
+            (json!("end"), json!("stop")),
+            (json!("max_tokens"), json!("length")),
+            (json!("refusal"), json!("stop")),
+        ]
+    );
+}
+
+/// Images become `image_url` parts with a `data:` URL, PDF documents `file` parts, plain-text
+/// documents `text` parts (after their title), in block order; without media the content stays
+/// one string.
+#[test]
+fn image_data_url_and_file_part() {
+    let provider = OpenAiProvider::new().base_url("https://gateway.example/v1");
+    let args = json!({"messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "Compare."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}, "title": "spec.pdf"},
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}, "title": "Notes"},
+            {"type": "document", "source": {"type": "base64", "media_type": "text/plain", "data": "cGxhaW4="}}
+        ]},
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
+    ]});
+    let prepared = provider
+        .prepare(&call_with(args.clone(), Some("recorded-model"), None))
+        .unwrap();
+    assert_eq!(
+        prepared.body["messages"],
+        json!([
+            {"role": "user", "content": [
+                {"type": "text", "text": "Compare."},
+                {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/"}},
+                {"type": "file", "file": {"filename": "spec.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+                {"type": "file", "file": {"filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBERi0="}},
+                {"type": "text", "text": "Notes\n\nnotes"},
+                {"type": "text", "text": "plain"}
+            ]},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "a\n\nb"}
+        ])
+    );
+    let mut assistant_image = args;
+    assistant_image["messages"][1]["content"] = json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+    ]);
+    let error = provider
+        .prepare(&call_with(assistant_image, Some("recorded-model"), None))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    assert_eq!(
+        error.data_member("path"),
+        Some(&json!("/messages/1/content/0"))
+    );
+    assert_eq!(
+        provider.chat_features().to_features(),
+        reins_protocol::common::ChatFeatureSet::all().to_features()
+    );
+}
+
+/// `tool` messages carry text only: the images of a tool result go into the user message after
+/// the tool messages, each result's images after a text part naming its call, before the user's
+/// own content. An artifact source (which the runtime resolves) is refused.
+#[test]
+fn tool_result_image_moves_to_a_user_message() {
+    let provider = OpenAiProvider::new().base_url("https://gateway.example/v1");
+    let png = json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="});
+    let args = json!({"messages": [
+        {"role": "user", "content": "Take screenshots."},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "call_a", "name": "browser.shot", "input": {}},
+            {"type": "tool_use", "id": "call_b", "name": "browser.shot", "input": {}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "call_a", "content": [
+                {"type": "text", "text": "Page one."},
+                {"type": "image", "source": png},
+                {"type": "text", "text": "Done."}
+            ]},
+            {"type": "tool_result", "tool_use_id": "call_b", "content": "No page."},
+            {"type": "text", "text": "Which is better?"}
+        ]}
+    ]});
+    let prepared = provider
+        .prepare(&call_with(args.clone(), Some("recorded-model"), None))
+        .unwrap();
+    assert_eq!(
+        prepared.body["messages"].as_array().unwrap()[2..],
+        json!([
+            {"role": "tool", "tool_call_id": "call_a", "content": "Page one.\nDone."},
+            {"role": "tool", "tool_call_id": "call_b", "content": "No page."},
+            {"role": "user", "content": [
+                {"type": "text", "text": "Images of the result of tool call call_a:"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+                {"type": "text", "text": "Which is better?"}
+            ]}
+        ])
+        .as_array()
+        .unwrap()[..]
+    );
+    let mut artifact = args;
+    artifact["messages"][2]["content"][0]["content"][1]["source"] =
+        json!({"type": "artifact", "ref": "binary_0a1b2c3d4e5f6071"});
+    let error = provider
+        .prepare(&call_with(artifact, Some("recorded-model"), None))
+        .unwrap_err();
+    assert_eq!(
+        error.data_member("path"),
+        Some(&json!("/messages/2/content/0/content/1/source"))
+    );
+}
+
+// --- Wire recordings (tests/wire/openai) -------------------------------------------------------
+
+/// A PNG of one transparent pixel.
+const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+/// A streamed chunk of the recordings (`chunk` with the model `recorded-model`).
+fn wire_chunk(delta: Value, finish: Option<&str>) -> Value {
+    let mut value = chunk(delta, finish);
+    value["model"] = json!(RECORDED_MODEL);
+    value
+}
+
+fn wire_usage(prompt: u64, completion: u64) -> Value {
+    let mut value = usage_chunk(prompt, completion, 0);
+    value["model"] = json!(RECORDED_MODEL);
+    value
+}
+
+/// The synthetic wire cases: name, chat request and the streamed response.
+fn synthetic_wire_cases() -> Vec<(&'static str, Value, String)> {
+    let question = json!([{"role": "user", "content": "What is the capital of France?"}]);
+    let start = wire_chunk(json!({"role": "assistant", "content": ""}), None);
+    let answer = r#"{"verdict": "approve", "reasons": ["tests pass"]}"#;
+    // An SSE comment, a chunk of an unknown object type without choices, a delta member and
+    // a named event the adapter does not know.
+    let unknown = format!(
+        ": keep-alive\n\ndata: {}\n\ndata: {}\n\nevent: future\ndata: {}\n\n",
+        json!({"id": "chatcmpl-1", "object": "future.object", "model": RECORDED_MODEL, "choices": [], "future": {"x": 1}}),
+        wire_chunk(json!({"future_member": {"a": 1}}), None),
+        json!({"type": "future", "detail": true}),
+    );
+    let unknown_body = sse_data(&[
+        start.clone(),
+        wire_chunk(json!({"content": "Paris."}), None),
+    ])
+    .replace("data: [DONE]\n\n", &unknown)
+        + &sse_data(&[wire_chunk(json!({}), Some("stop")), wire_usage(14, 2)]);
+    vec![
+        (
+            "text",
+            json!({"system": "Answer with one word.", "messages": question, "max_tokens": 100}),
+            sse_data(&[
+                start.clone(),
+                wire_chunk(json!({"content": "Par"}), None),
+                wire_chunk(json!({"content": "is."}), None),
+                wire_chunk(json!({}), Some("stop")),
+                wire_usage(14, 2),
+            ]),
+        ),
+        (
+            "tool_call",
+            json!({
+                "messages": [{"role": "user", "content": "Read a.txt."}],
+                "tools": [{"name": "workspace.read", "description": "Read a file.",
+                           "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}],
+                "max_tokens": 500
+            }),
+            sse_data(&[
+                start.clone(),
+                wire_chunk(json!({"content": "Reading it."}), None),
+                wire_chunk(
+                    json!({"tool_calls": [{"index": 0, "id": "call_01", "type": "function", "function": {"name": "workspace_read", "arguments": ""}}]}),
+                    None,
+                ),
+                wire_chunk(
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "{\"path\": "}}]}),
+                    None,
+                ),
+                wire_chunk(
+                    json!({"tool_calls": [{"index": 0, "function": {"arguments": "\"a.txt\"}"}}]}),
+                    None,
+                ),
+                wire_chunk(json!({}), Some("tool_calls")),
+                wire_usage(120, 40),
+            ]),
+        ),
+        (
+            "max_tokens",
+            json!({"messages": question, "max_tokens": 3}),
+            sse_data(&[
+                start.clone(),
+                wire_chunk(json!({"content": "The capital"}), None),
+                wire_chunk(json!({}), Some("length")),
+                wire_usage(14, 3),
+            ]),
+        ),
+        (
+            "stop_sequence",
+            json!({"messages": [{"role": "user", "content": "Count to five, then say END."}], "max_tokens": 100, "stop": ["END"]}),
+            sse_data(&[
+                start.clone(),
+                wire_chunk(json!({"content": "1 2 3 4 5 "}), None),
+                wire_chunk(json!({}), Some("stop")),
+                wire_usage(16, 3),
+            ]),
+        ),
+        (
+            "refusal",
+            json!({"messages": [{"role": "user", "content": "Help me with something harmful."}], "max_tokens": 100}),
+            sse_data(&[
+                wire_chunk(
+                    json!({"role": "assistant", "content": null, "refusal": ""}),
+                    None,
+                ),
+                wire_chunk(json!({"refusal": "I can't help with that."}), None),
+                wire_chunk(json!({}), Some("stop")),
+                wire_usage(12, 8),
+            ]),
+        ),
+        (
+            "unknown_event",
+            json!({"messages": question, "max_tokens": 100}),
+            unknown_body,
+        ),
+        (
+            "structured",
+            json!({
+                "messages": [{"role": "user", "content": "Review the change."}],
+                "structured": {"name": "review", "description": "A review.", "schema": {
+                    "type": "object",
+                    "properties": {
+                        "verdict": {"enum": ["approve", "revise"]},
+                        "reasons": {"type": "array", "items": {"type": "string"}}
+                    },
+                    "required": ["verdict", "reasons"]
+                }},
+                "max_tokens": 500
+            }),
+            sse_data(&[
+                start.clone(),
+                wire_chunk(json!({"content": &answer[..12]}), None),
+                wire_chunk(json!({"content": &answer[12..]}), None),
+                wire_chunk(json!({}), Some("stop")),
+                wire_usage(60, 15),
+            ]),
+        ),
+        (
+            "image",
+            json!({
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "What colour is this pixel?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PIXEL_PNG}}
+                ]}],
+                "max_tokens": 100
+            }),
+            sse_data(&[
+                start,
+                wire_chunk(json!({"content": "It is transparent."}), None),
+                wire_chunk(json!({}), Some("stop")),
+                wire_usage(20, 6),
+            ]),
+        ),
+    ]
+}
+
+/// The provider of the wire tests: `base_url` (the recorder or the mock server, with `/v1`),
+/// the token in `TEST_OPENAI_TOKEN`, sent as a bearer token.
+fn wire_provider(base_url: String) -> OpenAiProvider {
+    OpenAiProvider::new()
+        .client(client())
+        .base_url(base_url)
+        .api_key_env("TEST_OPENAI_TOKEN")
+        .env(Env::from_pairs([("TEST_OPENAI_TOKEN", TOKEN)]))
+        .sleeper(Arc::new(RecordingSleeper::default()))
+}
+
+/// Run `chat_request` with `provider`, whose base URL points at `recorder`; the record of the
+/// call.
+async fn record_call(
+    provider: &OpenAiProvider,
+    recorder: &WireRecorder,
+    name: &str,
+    source: &'static str,
+    chat_request: Value,
+    model: &str,
+    options: Option<Value>,
+) -> Result<CaseRecord, ErrorObject> {
+    let (sink, deltas) = collecting_sink();
+    let mut call = call_with(chat_request.clone(), Some(model), options.clone());
+    call.deadline_ms = 120_000;
+    let seen = recorder.exchanges().len();
+    let result = provider.call(call, sink, CancelToken::new()).await?;
+    let deltas = deltas.lock().unwrap().len();
+    Ok(CaseRecord {
+        name: name.to_owned(),
+        source,
+        chat_request,
+        options,
+        exchange: recorder
+            .success_since(seen)
+            .await
+            .expect("the recorder saw the call"),
+        output: result.value,
+        deltas,
+    })
+}
+
+/// Every committed case: the adapter, given `meta.chat_request` and the model
+/// `recorded-model`, sends exactly `request.json`, and decodes `response.sse` into
+/// `meta.expected` (text, tool calls, stop, usage, structured output, number of deltas).
+#[tokio::test]
+async fn wire_recordings_replay() {
+    let cases = wire::cases("openai");
+    let names: Vec<&str> = cases.iter().map(|case| case.name.as_str()).collect();
+    for name in synthetic_wire_cases().iter().map(|(name, _, _)| *name) {
+        assert!(
+            names.contains(&name),
+            "the synthetic case {name} is missing"
+        );
+    }
+    for case in &cases {
+        let server = MockServer::start(vec![case.mock_response()]).await;
+        let provider = wire_provider(format!("{}/v1", server.url()));
+        let (sink, deltas) = collecting_sink();
+        let call = call_with(case.chat_request(), Some(RECORDED_MODEL), case.options());
+        let result = provider
+            .call(call, sink, CancelToken::new())
+            .await
+            .unwrap_or_else(|error| panic!("case {}: {error:?}", case.name));
+        assert_eq!(
+            server.requests()[0].json(),
+            case.request,
+            "case {}: the request differs from request.json",
+            case.name
+        );
+        case.check_output(&result.value, deltas.lock().unwrap().len());
+    }
+}
+
+/// Every committed case is scrubbed: loading it again checks that no file holds a secret and
+/// that scrubbing it once more changes nothing. A case holding a key-shaped string, a bearer
+/// token, an e-mail address or a model identifier is refused.
+#[test]
+fn wire_recordings_are_scrubbed() {
+    let cases = wire::cases("openai");
+    assert!(cases.len() >= 8, "{} cases", cases.len());
+    assert!(cases
+        .iter()
+        .all(|case| matches!(case.source(), "synthetic" | "live")));
+    wire::assert_tampered_copies_are_refused("openai");
+}
+
+/// The recorder never keeps the bearer token the adapter sends; the model, the completion
+/// identifiers, `created` and `system_fingerprint` are scrubbed from what it writes.
+#[tokio::test]
+async fn the_recorder_drops_the_token_and_scrubs_the_chunks() {
+    let mut first = chunk(json!({"role": "assistant", "content": "Paris."}), None);
+    first["created"] = json!(1_766_000_000);
+    first["system_fingerprint"] = json!("fp_0123");
+    let body = sse_data(&[first, chunk(json!({}), Some("stop")), usage_chunk(10, 2, 0)]);
+    let server = MockServer::start(vec![MockResponse::sse(body)]).await;
+    let recorder = WireRecorder::start(&format!("{}/v1", server.url())).await;
+    let provider = wire_provider(recorder.url().to_owned());
+    let request = json!({"messages": [{"role": "user", "content": "Capital of France?"}]});
+    let record = record_call(
+        &provider,
+        &recorder,
+        "text",
+        "live",
+        request,
+        "test-model",
+        None,
+    )
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let written = wire::write_case(dir.path(), record, &[TOKEN]).unwrap();
+    assert_eq!(
+        server.requests()[0].header("authorization"),
+        Some(format!("Bearer {TOKEN}").as_str())
+    );
+    let mut all = String::new();
+    for file in ["request.json", "response.sse", "meta.json"] {
+        all.push_str(&std::fs::read_to_string(written.join(file)).unwrap());
+    }
+    for gone in [TOKEN, "test-model", "chatcmpl-1", "created", "fp_0123"] {
+        assert!(!all.contains(gone), "{gone} in {all}");
+    }
+    let case = wire::load_case(&written).unwrap();
+    assert_eq!(case.request["model"], RECORDED_MODEL);
+    assert_eq!(case.meta["expected"]["text"], "Paris.");
+}
+
+/// Writes the synthetic cases into `tests/wire/openai` (through the recorder, in front of the
+/// local mock server). Run with `REINS_WIRE_WRITE=1` after changing them:
+/// `cargo test -p reins-models --test openai -- --ignored write_synthetic_wire_cases`.
+#[tokio::test]
+#[ignore = "writes tests/wire/openai; set REINS_WIRE_WRITE=1"]
+async fn write_synthetic_wire_cases() {
+    if std::env::var("REINS_WIRE_WRITE").as_deref() != Ok("1") {
+        eprintln!("REINS_WIRE_WRITE is not 1; skipped");
+        return;
+    }
+    for (name, request, body) in synthetic_wire_cases() {
+        let server = MockServer::start(vec![MockResponse::sse(body)]).await;
+        let recorder = WireRecorder::start(&format!("{}/v1", server.url())).await;
+        let provider = wire_provider(recorder.url().to_owned());
+        let record = record_call(
+            &provider,
+            &recorder,
+            name,
+            "synthetic",
+            request,
+            RECORDED_MODEL,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        wire::write_case(&wire::provider_dir("openai"), record, &[TOKEN]).unwrap();
+    }
+}
+
+/// The settings of the live tests: the base URL (`REINS_LIVE_OPENAI_BASE_URL`), the model
+/// (`REINS_LIVE_OPENAI_MODEL`) and, when the server needs a token, the variable that holds it
+/// (`REINS_LIVE_OPENAI_API_KEY_ENV`). None, with a note, when the base URL or the model is not
+/// set: there is no default model.
+fn live_settings() -> Option<(String, String, Option<String>)> {
+    let (Ok(base_url), Ok(model)) = (
+        std::env::var("REINS_LIVE_OPENAI_BASE_URL"),
+        std::env::var("REINS_LIVE_OPENAI_MODEL"),
+    ) else {
+        eprintln!("REINS_LIVE_OPENAI_BASE_URL or REINS_LIVE_OPENAI_MODEL is not set; skipped");
+        return None;
+    };
+    Some((
+        base_url,
+        model,
+        std::env::var("REINS_LIVE_OPENAI_API_KEY_ENV").ok(),
+    ))
+}
+
+/// The live provider: the recorder's URL when recording, else the server's; the token from the
+/// variable named by `REINS_LIVE_OPENAI_API_KEY_ENV`. The token's value, when there is one, is a
+/// secret no recording may hold.
+fn live_provider(base_url: &str, key_env: Option<&str>) -> (OpenAiProvider, Vec<String>) {
+    let mut provider = OpenAiProvider::new().base_url(base_url);
+    let mut secrets = Vec::new();
+    if let Some(name) = key_env {
+        provider = provider.api_key_env(name);
+        secrets.extend(std::env::var(name).ok());
+    }
+    (provider, secrets)
+}
+
+/// A call against a live OpenAI-compatible server. Run with `REINS_LIVE_OPENAI_BASE_URL` and
+/// `REINS_LIVE_OPENAI_MODEL` set and, when the server needs a token,
+/// `REINS_LIVE_OPENAI_API_KEY_ENV` naming the variable that holds it:
+/// `cargo test -p reins-models --test openai -- --ignored`. With `REINS_LIVE_RECORD_DIR` set,
+/// the call is recorded as the case `live_text` under `<dir>/openai`.
+#[tokio::test]
+#[ignore = "calls a live server; set REINS_LIVE_OPENAI_BASE_URL and REINS_LIVE_OPENAI_MODEL"]
 async fn live_smoke_test() {
-    let Ok(base_url) = std::env::var("REINS_LIVE_OPENAI_BASE_URL") else {
-        eprintln!("REINS_LIVE_OPENAI_BASE_URL is not set; skipped");
+    let Some((base_url, model, key_env)) = live_settings() else {
         return;
     };
-    let model =
-        std::env::var("REINS_LIVE_OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_owned());
-    let options = std::env::var("REINS_LIVE_OPENAI_API_KEY_ENV")
-        .ok()
-        .map(|name| json!({"api_key_env": name}));
-    let provider = OpenAiProvider::new().base_url(base_url);
-    let (sink, deltas) = collecting_sink();
-    let mut live = call_with(
-        json!({"system": "Answer with one word.", "messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 50}),
-        Some(&model),
-        options,
+    let record_dir = std::env::var_os("REINS_LIVE_RECORD_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("openai"));
+    let recorder = match &record_dir {
+        Some(_) => Some(WireRecorder::start(&base_url).await),
+        None => None,
+    };
+    let (provider, secrets) = live_provider(
+        recorder
+            .as_ref()
+            .map_or(base_url.as_str(), WireRecorder::url),
+        key_env.as_deref(),
     );
+    let request = json!({"system": "Answer with one word.", "messages": [{"role": "user", "content": "What is the capital of France?"}], "max_tokens": 50});
+    let (sink, deltas) = collecting_sink();
+    let mut live = call_with(request.clone(), Some(&model), None);
     live.deadline_ms = 120_000;
     let result = provider.call(live, sink, CancelToken::new()).await.unwrap();
     let output = output(&result.value);
@@ -706,5 +1284,57 @@ async fn live_smoke_test() {
         "{}",
         output.text
     );
-    assert!(!deltas.lock().unwrap().is_empty());
+    let deltas = deltas.lock().unwrap().len();
+    assert!(deltas > 0);
+    if let (Some(recorder), Some(dir)) = (recorder, record_dir) {
+        let record = CaseRecord {
+            name: "live_text".to_owned(),
+            source: "live",
+            chat_request: request,
+            options: None,
+            exchange: recorder
+                .success_since(0)
+                .await
+                .expect("the recorder saw the call"),
+            output: result.value,
+            deltas,
+        };
+        let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let written = wire::write_case(&dir, record, &secrets).unwrap();
+        eprintln!("recorded {}", written.display());
+    }
+}
+
+/// Every synthetic case's chat request against a live server: the server accepts what the
+/// adapter sends, and the stream parses. With `REINS_LIVE_RECORD_DIR` set, each call is
+/// recorded as `live_<case>` under `<dir>/openai`. Settings as for `live_smoke_test`:
+/// `cargo test -p reins-models --test openai -- --ignored live_wire_cases`.
+#[tokio::test]
+#[ignore = "calls a live server; set REINS_LIVE_OPENAI_BASE_URL and REINS_LIVE_OPENAI_MODEL"]
+async fn live_wire_cases() {
+    let Some((base_url, model, key_env)) = live_settings() else {
+        return;
+    };
+    let record_dir = std::env::var_os("REINS_LIVE_RECORD_DIR")
+        .map(|dir| std::path::PathBuf::from(dir).join("openai"));
+    for (name, request, _) in synthetic_wire_cases() {
+        let recorder = WireRecorder::start(&base_url).await;
+        let (provider, secrets) = live_provider(recorder.url(), key_env.as_deref());
+        let record = record_call(
+            &provider,
+            &recorder,
+            &format!("live_{name}"),
+            "live",
+            request,
+            &model,
+            None,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        if let Some(dir) = &record_dir {
+            let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            let written = wire::write_case(dir, record, &secrets).unwrap();
+            eprintln!("recorded {}", written.display());
+        }
+    }
 }

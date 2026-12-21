@@ -115,7 +115,9 @@ prints the first pending approval request and exits; `-hold` makes it wait to be
 `-state-dir`: the store keeps the run and the state directory keeps its workspaces. A host that died
 while its run was running (killed, not stopped at an approval) still owns the run until its
 runtime's lease ends; `-resume` waits for that within `-timeout`, and `-lease-ms` sets the lease of
-the runtime a command starts. The controller's journal is bounded to 6 MiB (the baseline, with every
+the runtime a command starts. While it waits it resumes again after the `data.retry_after_ms` of
+the `conflict` (`run_owned`) answer (protocol revision 1.4, read with `reins.RetryAfter`), or every
+250 ms from a runtime that does not give one. The controller's journal is bounded to 6 MiB (the baseline, with every
 Go output, is in it). Exit status is 0
 on success, 3 when the run failed or was cancelled, 1 on an error and 2 for bad arguments.
 
@@ -149,6 +151,7 @@ The runtime is `REINS_RUNTIME` when set; otherwise the tests build it with
 | `TestAParityWorkerThatCrashes` | The worker killed in every capture (the runtime gives up after its restarts; `blocked`, `baseline_failed`) and once in a parity check (restarted, the call sent again, the run completes with each patch once). |
 | `TestACorpusWithLargeOutputs`, `TestParityWorkerOnTrickyCorpora`, `TestParityReportsStayBounded`, `TestParityWorkerBuildsDieWithTheWorker` | A corpus whose Go output exceeds a script's default journal; corpora with non-UTF-8 names, links, pipes, oversized and odd files; reports bounded for runaway output and large inputs; builds that die with a killed worker. |
 | `TestTheReadmeCommands`, `TestBadArguments` | The two commands of "Running it" as written, in a directory that does not exist yet (stop at the approval, then resume and deliver); contradictory flags and an existing `-out` refused before anything starts. |
+| `TestOwnedWaitUsesRetryAfter` (`owned_test.go`) | How long `-resume` waits before it resumes again when another process owns the run: the answer's `retry_after_ms` (at least 10 ms), 250 ms without one; other errors are not waited for. |
 | `TestLogWait` (`internal/porttest`) | The log of a child process's standard error: a line that reaches it after the test read the reply it preceded (the two pipes are copied by different goroutines) is waited for, also in pieces, within a bound. `TestParityWorker` checks the "answered from the record" line this way. |
 | `TestWholeFilePatch*`, `TestApply*`, `TestProposal*`, `TestDescribeMismatch` | The patch the controller writes, the binding's verified-diff applier on the diffs this example produces (stale bases with their paths, deletions, modes, refused paths and links, each with its reason) and the checks on the editor's output. The applier itself plays every case of `protocol/fixtures/vdiff` in the Go binding's tests. |
 

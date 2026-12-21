@@ -430,8 +430,10 @@ which is what it should do.
 * a **timeout** after which the command's whole **process group** is killed (`SIGKILL`); the group
   is also killed when the command exits, so background children neither survive nor hold the
   output open. A child that leaves the group on purpose (`setsid`, a daemon) is out of reach of
-  the group kill at the `none` and `process` levels; only `sandbox` contains it (below). On
-  Windows the command's tree is in a kill-on-close job object instead (see Platforms);
+  the group kill; on Linux with a launcher it dies all the same at the `none` and `process` levels,
+  because the launcher is a child subreaper (below), and `sandbox` contains it on its own. Without a
+  launcher, and on macOS, it can outlive the command. On Windows the command's tree is in a
+  kill-on-close job object instead (see Platforms);
 * **output caps**: the first and last bytes of each stream up to `max_output_bytes` (8 MiB) with a
   `[... N bytes truncated ...]` marker;
 * **cancellation** through core's `CancelToken` (the group is killed; `cancelled`).
@@ -454,7 +456,18 @@ process group of its own. The launcher
   the group does that) and ends the way the command ended: the same exit code, or the same signal
   raised on itself, so `Output` reports the command's own status. Its own codes: 125 when it could not
   set up (one line on standard error says why), 127 when the program does not exist, 126 when it
-  cannot be executed.
+  cannot be executed;
+* on Linux, is a **child subreaper** (`PR_SET_CHILD_SUBREAPER`, through `rustix`): a descendant whose
+  parent ends, such as a child that called `setsid` and outlived the shell that started it, is
+  reparented to the launcher instead of to init. The launcher reaps those orphans as they end, and
+  when the command ends, and before it kills its group because its parent is gone, it kills with
+  `SIGKILL` every process that descends from it, in its group or not
+  (`reins_tools::launch::end_descendants`, which walks `/proc` and opens each process as a pidfd
+  before it signals it). At the deadline and on cancellation the executor calls `end_descendants` on
+  the launcher before it kills the group, while the launcher still runs and adopts the orphans.
+  Not reached: the descendants of a launcher killed outright by someone else (a signal to it or to its
+  group that it does not survive; they are reparented above it), and a process that is not a
+  descendant (one a daemon starts on the command's behalf). macOS has no subreaper.
 
 Without a launcher (the default, `Executor::new()`) commands start directly as before: a command
 that a killed host process leaves behind keeps running, `limits` are refused and `sandbox` is not
@@ -579,8 +592,11 @@ with `validation_failed`.
 * The file-system race described under Confinement. The executor's sandbox makes the file system
   read-only and hides the host user's home directory, but every other path stays readable.
 * Outside the sandbox, a command's child that calls `setsid` leaves the process group, so no group
-  kill reaches it: it can outlive the command, the launcher and the host process. In the sandbox it
-  is ended with the rest (the sandbox has its own PID namespace).
+  kill reaches it. On Linux with a launcher the launcher, a child subreaper, ends it when the command
+  ends, at the deadline, on cancellation and when the host process is gone; it outlives a launcher
+  that something else killed outright. Without a launcher, and on macOS, it can outlive the command,
+  the launcher and the host process. In the sandbox it is ended with the rest (the sandbox has its
+  own PID namespace).
 * In the sandbox, a Unix socket on another readable path (outside `/run`, `/var/run`, the
   temporary, home and session runtime directories) stays reachable: connecting to a socket is not a
   write. Programs that need something under `/run` (the setuid wrappers of `/run/wrappers`, the
@@ -617,7 +633,7 @@ with `validation_failed`.
 
 The tests run on Linux. The crate also builds for other Unix systems (process groups, resource limits and
 the launcher via `rustix`; the parent poll and limits other than `memory_mb` work as on Linux, the sandbox
-is Linux only) and for Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
+and the child subreaper are Linux only) and for Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
 with clippy, but runs nothing there. Running `cargo test` on a Windows and on a macOS machine is a release step.
 The rules below are tested on Linux: as pure functions (names, program lookup, retries), or through a test seam
 that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder::platform`, hidden). Their
@@ -700,8 +716,8 @@ namespaces runs them.
 | Test file | What it covers |
 |---|---|
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
-| `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
-| `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
+| `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive a command run without a launcher), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
+| `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; children that call `setsid` killed (Linux, the launcher is a child subreaper) when the command ends, at the deadline, on cancellation and when the parent is killed; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
 | `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |

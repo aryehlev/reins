@@ -84,6 +84,8 @@ _HOST_REQUESTS = {
     "resume": "ResumeRequest",
     "result": "ResultRequest",
     "artifact": "ArtifactRequest",
+    "provide": "ProvideRequest",
+    "put_artifact": "PutArtifactRequest",
 }
 
 

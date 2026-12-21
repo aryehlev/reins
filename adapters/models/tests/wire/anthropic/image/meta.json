@@ -1,0 +1,38 @@
+{
+  "chat_request": {
+    "max_tokens": 100,
+    "messages": [
+      {
+        "content": [
+          {
+            "text": "What colour is this pixel?",
+            "type": "text"
+          },
+          {
+            "source": {
+              "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+              "media_type": "image/png",
+              "type": "base64"
+            },
+            "type": "image"
+          }
+        ],
+        "role": "user"
+      }
+    ]
+  },
+  "expected": {
+    "deltas": 1,
+    "stop": "end",
+    "text": "It is transparent.",
+    "tool_calls": [],
+    "usage": {
+      "cache_read_tokens": 0,
+      "cache_write_tokens": 0,
+      "input_tokens": 20,
+      "output_tokens": 6
+    }
+  },
+  "recorded": "2026-12-21",
+  "source": "synthetic"
+}

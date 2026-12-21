@@ -27,15 +27,19 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::model::{ModelCall, ModelOutput, ModelProvider};
 use reins_core::time::{Clock, SystemClock};
-use reins_protocol::common::ModelUsage;
+use reins_protocol::common::{ChatFeature, ChatFeatureSet, ModelUsage};
 use reins_protocol::model::{
     ChatOutput, ChatRequest, ContentBlock, Message, Role, StopReason, TextOr, ToolCall,
+    ToolResultPart,
 };
 use reins_protocol::ErrorObject;
 use reqwest::header::{HeaderMap, AUTHORIZATION};
 use serde_json::{json, Map, Value};
 
-use crate::chat::{parse_request, provider_input_schema, ToolNames};
+use crate::chat::{
+    self, media, parse_request, provider_input_schema, structured_schema, unwrap_structured, Media,
+    ToolNames,
+};
 use crate::env::{Env, Secret};
 use crate::options::{merge_member, Layer, Resolved, Rules};
 use crate::price::{self, Price, Tokens, PLAIN_CACHE};
@@ -114,6 +118,9 @@ pub struct Prepared {
     pub prices: BTreeMap<String, Price>,
     /// The tool names of the request and the names sent for them.
     pub tool_names: ToolNames,
+    /// `Some` when the request has `structured`: whether its schema was wrapped
+    /// ([`chat::structured_schema`]), so that the answer is taken out of the wrapper.
+    pub structured: Option<bool>,
 }
 
 impl OpenAiProvider {
@@ -292,6 +299,23 @@ impl OpenAiProvider {
         if let Some(stop) = request.stop.as_ref().filter(|stop| !stop.is_empty()) {
             body.insert("stop".into(), json!(stop));
         }
+        // `structured` replaces a `response_format` of the options.
+        let structured = request.structured.as_ref().map(|structured| {
+            let (schema, wrapped) = structured_schema(&structured.schema);
+            let mut format = json!({
+                "name": names.api(structured.name.as_str()),
+                "schema": schema,
+                "strict": false,
+            });
+            if let Some(description) = &structured.description {
+                format["description"] = Value::from(description.clone());
+            }
+            body.insert(
+                "response_format".into(),
+                json!({"type": "json_schema", "json_schema": format}),
+            );
+            wrapped
+        });
         Ok(Prepared {
             url: format!("{base_url}/chat/completions"),
             headers: vec![
@@ -304,6 +328,7 @@ impl OpenAiProvider {
             max_retries: resolved.max_retries,
             prices: resolved.prices,
             tool_names: names,
+            structured,
         })
     }
 
@@ -362,6 +387,7 @@ impl ModelProvider for OpenAiProvider {
                 requested_model: prepared.model.clone(),
                 prices: prepared.prices.clone(),
                 names: prepared.tool_names.clone(),
+                structured: prepared.structured,
             }),
         };
         let retry = RetryPolicy {
@@ -390,6 +416,11 @@ impl ModelProvider for OpenAiProvider {
         )
         .await
     }
+
+    /// `structured`, `image` and `document` ([`chat::FEATURES`]).
+    fn chat_features(&self) -> ChatFeatureSet {
+        chat::FEATURES
+    }
 }
 
 fn messages(
@@ -417,29 +448,49 @@ fn messages(
             out.push(verbatim.clone());
             continue;
         }
-        translate(message, names, &mut out);
+        translate(index, message, names, &mut out)?;
     }
     Ok(out)
 }
 
-fn translate(message: &Message, names: &ToolNames, out: &mut Vec<Value>) {
+/// One canonical message as chat-completion messages, appended to `out`.
+///
+/// Without image and document blocks, the text blocks are joined into one string (separated by a
+/// blank line). With them, the content is an array of parts in block order: `text` parts,
+/// `image_url` parts with a `data:` URL, `file` parts for PDF documents and `text` parts for
+/// plain-text documents (after the title and a blank line, when there is a title). Tool results
+/// become `tool` messages, which carry text only: the images of a result go into the user
+/// message after them, each result's images after a `text` part naming its `tool_call_id`.
+fn translate(
+    index: usize,
+    message: &Message,
+    names: &ToolNames,
+    out: &mut Vec<Value>,
+) -> Result<(), ErrorObject> {
     let role = message.role.as_str();
     let blocks = match &message.content {
         TextOr::Text(text) => {
             out.push(json!({"role": role, "content": text}));
-            return;
+            return Ok(());
         }
         TextOr::Blocks(blocks) => blocks,
     };
     let mut texts: Vec<&str> = Vec::new();
+    let mut parts: Vec<Value> = Vec::new();
+    let mut media_parts = false;
     let mut calls = Vec::new();
     let mut results = Vec::new();
-    for block in blocks {
+    let mut result_images: Vec<Value> = Vec::new();
+    for (position, block) in blocks.iter().enumerate() {
+        let path = format!("/messages/{index}/content/{position}");
         match block {
             // Text that is empty or white space only carries nothing; left out, it adds no blank
             // separators and no empty user message after tool results.
             ContentBlock::Text { text } if text.trim().is_empty() => {}
-            ContentBlock::Text { text } => texts.push(text),
+            ContentBlock::Text { text } => {
+                texts.push(text);
+                parts.push(json!({"type": "text", "text": text}));
+            }
             ContentBlock::ToolUse { id, name, input } => calls.push(json!({
                 "id": id,
                 "type": "function",
@@ -455,21 +506,43 @@ fn translate(message: &Message, names: &ToolNames, out: &mut Vec<Value>) {
             } => {
                 let content = match content {
                     TextOr::Text(text) => text.clone(),
-                    // Image parts (revision 1.4) are left out until this adapter declares the
-                    // chat feature `image`; the runtime sends them only to a model that does.
-                    TextOr::Blocks(parts) => parts
-                        .iter()
-                        .filter_map(|part| part.as_text())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    TextOr::Blocks(items) => {
+                        let mut result_texts = Vec::new();
+                        let mut images = Vec::new();
+                        for (item_index, item) in items.iter().enumerate() {
+                            match item {
+                                ToolResultPart::Text { text } => result_texts.push(text.as_str()),
+                                ToolResultPart::Image { source } => {
+                                    let path = format!("{path}/content/{item_index}");
+                                    let source =
+                                        media(message.role, ChatFeature::Image, source, &path)?;
+                                    images.push(media_part(source, None));
+                                }
+                            }
+                        }
+                        if !images.is_empty() {
+                            result_images.push(json!({
+                                "type": "text",
+                                "text": format!("Images of the result of tool call {tool_use_id}:"),
+                            }));
+                            result_images.extend(images);
+                        }
+                        result_texts.join("\n")
+                    }
                 };
                 results
                     .push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content}));
             }
-            // Image and document blocks (revision 1.4) are left out until this adapter declares
-            // the chat features `image` and `document`; the runtime sends them only to a model
-            // that declares the feature (section 7.7).
-            ContentBlock::Image { .. } | ContentBlock::Document { .. } => {}
+            ContentBlock::Image { source } => {
+                let source = media(message.role, ChatFeature::Image, source, &path)?;
+                parts.push(media_part(source, None));
+                media_parts = true;
+            }
+            ContentBlock::Document { source, title } => {
+                let source = media(message.role, ChatFeature::Document, source, &path)?;
+                parts.push(media_part(source, Some(title.as_deref())));
+                media_parts = true;
+            }
         }
     }
     let text = texts.join("\n\n");
@@ -483,12 +556,42 @@ fn translate(message: &Message, names: &ToolNames, out: &mut Vec<Value>) {
         }
         out.push(assistant);
         out.extend(results);
-        return;
+        return Ok(());
+    }
+    if media_parts || !result_images.is_empty() {
+        out.extend(results);
+        result_images.extend(parts);
+        out.push(json!({"role": role, "content": result_images}));
+        return Ok(());
     }
     let only_results = !results.is_empty() && texts.is_empty();
     out.extend(results);
     if !only_results {
         out.push(json!({"role": role, "content": text}));
+    }
+    Ok(())
+}
+
+/// The content part of an image (`title` `None`) or a document (`title` `Some`): an `image_url`
+/// part with a `data:` URL, a `file` part for base64 bytes of a document (named by its title, else
+/// `document.pdf`), a `text` part for plain text.
+fn media_part(source: Media<'_>, title: Option<Option<&str>>) -> Value {
+    match (source, title) {
+        (Media::Base64 { media_type, data }, None) => json!({
+            "type": "image_url",
+            "image_url": {"url": format!("data:{media_type};base64,{data}")},
+        }),
+        (Media::Base64 { media_type, data }, Some(title)) => json!({
+            "type": "file",
+            "file": {
+                "filename": title.unwrap_or("document.pdf"),
+                "file_data": format!("data:{media_type};base64,{data}"),
+            },
+        }),
+        (Media::Text(text), Some(Some(title))) => {
+            json!({"type": "text", "text": format!("{title}\n\n{text}")})
+        }
+        (Media::Text(text), _) => json!({"type": "text", "text": text}),
     }
 }
 
@@ -511,6 +614,8 @@ struct DecodeContext {
     requested_model: String,
     prices: BTreeMap<String, Price>,
     names: ToolNames,
+    /// `Some(wrapped)` when the request has `structured`.
+    structured: Option<bool>,
 }
 
 struct OpenAiDialect {
@@ -672,7 +777,11 @@ impl Decoder for OpenAiDecoder {
             if let Some(content) = delta.get("content").and_then(Value::as_str) {
                 if !content.is_empty() {
                     self.text.push_str(content);
-                    emit.send(json!({"text": content}));
+                    // The text of a structured answer is its JSON, which only the output
+                    // carries.
+                    if self.context.structured.is_none() {
+                        emit.send(json!({"text": content}));
+                    }
                 }
             }
             for member in ["reasoning_content", "reasoning"] {
@@ -807,20 +916,41 @@ impl Decoder for OpenAiDecoder {
         }
         let mut raws = Map::new();
         raws.insert(self.context.namespace.clone(), Value::Object(raw));
-        let stop = if self.refusal.is_some() && self.text.is_empty() && tool_calls.is_empty() {
+        let mut stop = if self.refusal.is_some() && self.text.is_empty() && tool_calls.is_empty() {
             StopReason::Refusal
         } else {
             stop_reason(self.finish_reason.as_deref())
         };
+        let mut text = self.text;
+        let structured = match self.context.structured {
+            None => None,
+            Some(wrapped) => {
+                let value = serde_json::from_str::<Value>(text.trim())
+                    .ok()
+                    .and_then(|value| unwrap_structured(value, wrapped));
+                match value {
+                    Some(value) => {
+                        text.clear();
+                        stop = StopReason::End;
+                        Some(value)
+                    }
+                    None => {
+                        return Err(chat::no_structured_output(
+                            stop,
+                            self.finish_reason.as_deref(),
+                            &usage,
+                        ))
+                    }
+                }
+            }
+        };
         let output = ChatOutput {
-            text: self.text,
+            text,
             tool_calls,
             stop,
             usage,
             raw: Some(raws),
-            // Structured output (revision 1.4) is not requested until this adapter declares
-            // the chat feature `structured`.
-            structured: None,
+            structured,
         };
         let value = serde_json::to_value(&output).map_err(|error| {
             Failure::new(

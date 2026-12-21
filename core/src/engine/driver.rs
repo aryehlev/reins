@@ -76,6 +76,16 @@ struct Deadline {
     budget: bool,
 }
 
+/// Closes a call's artifacts handle when the call's future is dropped (the run's task aborted,
+/// the engine dropped mid-call), so that a handle a tool or a controller kept holds no store.
+struct CloseOnDrop(crate::artifacts::Artifacts);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 /// The effect classes that are also checked against the grants of the workspace (section 10.4).
 const WORKSPACE_EFFECTS: [EffectClass; 3] =
     [EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec];
@@ -542,15 +552,17 @@ impl Inner {
             call.run_info = active.run_info.clone();
         }
         // Reads only, while the request is in flight (section 7.10).
-        let artifacts = crate::artifacts::Artifacts::new(
-            self.store.clone(),
-            call.run.clone(),
-            call.id.as_str(),
-            self.artifacts,
-            active.artifact_usage.clone(),
-        )
-        .read_only();
-        call.artifacts = Some(artifacts.clone());
+        let artifacts = CloseOnDrop(
+            crate::artifacts::Artifacts::new(
+                self.store.clone(),
+                call.run.clone(),
+                call.id.as_str(),
+                self.artifacts,
+                active.artifact_usage.clone(),
+            )
+            .read_only(),
+        );
+        call.artifacts = Some(artifacts.0.clone());
 
         // The remaining wait travels with the request when the run negotiated `deadline`
         // (section 6.1, revision 1.4); it is the only member a request sent again may change.
@@ -586,7 +598,7 @@ impl Inner {
             )
         };
         let outcome = self.race(deciding, deadline.at_ms, &token).await;
-        artifacts.close();
+        drop(artifacts);
 
         let mut cell = active.cell.lock().await;
         if !Self::current(&cell, &phase) {
@@ -633,10 +645,6 @@ impl Inner {
         tool: bool,
     ) -> DeltaSink {
         let inner = Arc::downgrade(self);
-        let own = self
-            .active(run)
-            .map(|active| active.ext.observers.clone())
-            .unwrap_or_default();
         let (run, call, name) = (run.clone(), call.clone(), name.clone());
         DeltaSink::new(move |delta| {
             // A delta is a free-form value (section 2.5): one that nests deeper than the floor of
@@ -670,7 +678,9 @@ impl Inner {
             }
             .unwrap_or_default();
             event["ts"] = Value::from(timestamp(inner.clock.now_ms()).as_str());
-            inner.observe(&own, &event);
+            // The engine's own observers get deltas; the observers of one run never do
+            // (section 7.9): they see the run's durable events only.
+            inner.observe(&[], &event);
             hub.ephemeral(&event);
         })
     }
@@ -908,6 +918,18 @@ impl Inner {
                     .await;
             }
             if let Some(request) = &chat.structured {
+                // Providers answer `structured` through a forced tool, which would make the
+                // request's own tools unusable: the two cannot be combined (section 7.7).
+                if chat.tools.is_some() {
+                    let error = errors::validation_failed_at(
+                        "input",
+                        "/structured",
+                        "a chat request with structured cannot have tools",
+                    );
+                    return self
+                        .model_failed(active, &phase, error, Some(provider_name), model)
+                        .await;
+                }
                 match self.schemas.compile(request.schema.as_value()) {
                     Ok(compiled) => structured = Some(compiled),
                     Err(error) => {
@@ -918,17 +940,19 @@ impl Inner {
                 }
             }
             if !chat.media().is_empty() {
-                let artifacts = crate::artifacts::Artifacts::new(
-                    self.store.clone(),
-                    run.clone(),
-                    effect.as_str(),
-                    self.artifacts,
-                    active.artifact_usage.clone(),
-                )
-                .read_only();
+                let artifacts = CloseOnDrop(
+                    crate::artifacts::Artifacts::new(
+                        self.store.clone(),
+                        run.clone(),
+                        effect.as_str(),
+                        self.artifacts,
+                        active.artifact_usage.clone(),
+                    )
+                    .read_only(),
+                );
                 let resolved =
-                    super::media::resolve(&chat, &mut call_args, &artifacts, self.media).await;
-                artifacts.close();
+                    super::media::resolve(&chat, &mut call_args, &artifacts.0, self.media).await;
+                drop(artifacts);
                 if let Err(error) = resolved {
                     return self
                         .model_failed(active, &phase, error, Some(provider_name), model)
@@ -1606,14 +1630,14 @@ impl Inner {
         call.forks = Some(forks.clone());
         call.discards = Some(discards.clone());
         // Puts and reads while the call is in flight (section 5.5, revision 1.4).
-        let artifacts = crate::artifacts::Artifacts::new(
+        let artifacts = CloseOnDrop(crate::artifacts::Artifacts::new(
             self.store.clone(),
             run.clone(),
             call_id.as_str(),
             self.artifacts,
             active.artifact_usage.clone(),
-        );
-        call.artifacts = Some(artifacts.clone());
+        ));
+        call.artifacts = Some(artifacts.0.clone());
         if self.tap.is_some() {
             let mut request = InvokeRequest::new(
                 call_id.clone(),
@@ -1650,7 +1674,7 @@ impl Inner {
         };
         let outcome = self.race(invoking, deadline.at_ms, &token).await;
         sink.close();
-        artifacts.close();
+        drop(artifacts);
         if !matches!(outcome, Raced::Done(_)) {
             token.cancel();
         }

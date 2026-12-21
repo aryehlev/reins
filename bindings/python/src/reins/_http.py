@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from . import _json, _peer, _schema
 from .errors import Code, ConnectionClosed, Error, TransportError
+from .extensions import CallArtifacts, ProvidedNames
 from .types import Capability
 
 MAX_BODY = 16 << 20
@@ -914,45 +915,129 @@ class _Held:
         self.tasks: list[asyncio.Task[Any]] = []
 
 
+_PROVIDE_MEMBER = re.compile(r"(^|/)provides/(controllers/\d+/capabilities|models/\d+/features|context_builders|observers)(/|$)")
+
+
+def _provide_member(path: Any) -> bool:
+    """Whether an error's ``data.path`` points into a member of an announcement that needs the worker capability
+    ``provide`` (revision 1.4)."""
+    return isinstance(path, str) and _PROVIDE_MEMBER.search(path) is not None
+
+
 class Leaser:
     """Serves handlers as the remote worker ``worker``: announces them, leases their requests one long poll at
     a time while fewer than ``leases`` are held, and hands each request to a served half that runs the same
     handler code as on a pipe."""
 
-    def __init__(self, endpoint: Endpoint, handlers: _peer.Handlers, *, worker: str, announcement: dict[str, Any],
-                 log: Callable[[str], None], leases: int = 16, reconnect_log: float = 60.0,
-                 with_policies: dict[str, Any] | None = None):
+    def __init__(self, endpoint: Endpoint, handlers: _peer.Handlers, *, worker: str, name: str, version: str,
+                 capabilities: list[str], log: Callable[[str], None], leases: int = 16, reconnect_log: float = 60.0):
         self.endpoint = endpoint
         self.worker = worker
         self.path = "/v1/workers/" + segment(worker)
-        self.announcement = announcement
-        #: The second announcement, with ``provides.policies``, of a worker that serves policies (revision 1.4).
-        self.with_policies = with_policies if handlers.policies else None
+        self._name = name
+        self._version = version
+        self._capabilities = list(capabilities)
+        #: The last announcement the runtime took.
+        self.announced: dict[str, Any] | None = None
+        self._announcing = asyncio.Lock()
         self._log = log
         self._slots = asyncio.Semaphore(leases)
         self._held: dict[str, _Held] = {}  # by lease ID
         self._requests: dict[tuple[str, str], _Held] = {}  # by run and request ID
         self._transport = _LeaseTransport(self)
         self.served = _peer.Connection(self._transport, handlers, role="worker", peer="the runtime", log=log)
+        self.served.call_artifacts = self._lease_artifacts
         self._task: asyncio.Task[None] | None = None
         self._stopping = False
         self.hello: dict[str, Any] | None = None
         self.on_announce: Callable[[dict[str, Any]], None] | None = None
         self._reconnect_log = reconnect_log
 
+    def _body(self, policies: bool = False, extended: bool = False) -> dict[str, Any]:
+        return announcement(
+            self.served.handlers, name=self._name, version=self._version, capabilities=self._capabilities,
+            policies=policies, extended=extended,
+        )
+
     async def announce(self) -> dict[str, Any]:
         """Announce the worker. A worker that serves policies announces a second time, with its policies, when
         the response lists the worker capability ``policies`` (section 11.6, revision 1.4); until then, and when
-        the runtime does not list it, a policy query is answered ``unsupported_capability``."""
-        self.served.handlers.policies_listed = False
-        result = await self._announce_once(self.announcement)
-        if self.with_policies is not None and Capability.POLICIES in (result.get("capabilities") or []):
-            result = await self._announce_once(self.with_policies)
-            self.served.handlers.policies_listed = True
-        self.hello = result
-        if self.on_announce is not None:
-            self.on_announce(result)
-        return result
+        the runtime does not list it, a policy query is answered ``unsupported_capability``. The same second
+        announcement carries what needs the worker capability ``provide`` (controllers' capabilities, models'
+        chat features, context builders and observers) once the response lists it."""
+        async with self._announcing:
+            handlers = self.served.handlers
+            handlers.policies_listed = False
+            body = self._body()
+            result = await self._announce_once(body)
+            listed = result.get("capabilities") or []
+            policies = bool(handlers.policies) and Capability.POLICIES in listed
+            extended = handlers.needs_provide() and Capability.PROVIDE in listed
+            if policies or extended:
+                body = self._body(policies, extended)
+                try:
+                    result = await self._announce_once(body)
+                except Error as exc:
+                    # A runtime that listed provide but refuses its members (or a proxy that strips them): the
+                    # worker announces without them and keeps the connection's set (revision 1.4).
+                    path = (exc.data or {}).get("path") if isinstance(exc.data, dict) else None
+                    if not extended or exc.code != Code.INVALID_MESSAGE or not _provide_member(path):
+                        raise
+                    self._log(f"reins: the runtime refused the provide members of the remote worker {self.worker} "
+                              f"({exc.message}); it is announced without them")
+                    body = self._body(policies, False)
+                    result = await self._announce_once(body)
+            handlers.policies_listed = policies
+            self.announced = body
+            self.hello = result
+            if self.on_announce is not None:
+                self.on_announce(result)
+            return result
+
+    async def update(self, provision: Any = None, withdrawal: Any = None) -> ProvidedNames:
+        """Change what the worker announces (section 11.6, revision 1.4: over HTTP a remote worker announces
+        again instead of ``provide``): the served items that ``provision`` names are announced again, the names
+        of ``withdrawal`` no longer. The handlers of what ``provision`` names must be served (a name that is not
+        is ``not_found``); its items' other members are ignored, the handlers' own are announced. Returns the
+        names the worker announces afterwards, per kind (as ``ProvideResult``)."""
+        handlers = self.served.handlers
+        named = _peer.names_of(provision)
+        for kind, names in named.items():
+            for name in names:
+                if name not in getattr(handlers, kind):
+                    raise Error(Code.NOT_FOUND, f"the remote worker serves no {kind} item {name!r}", data={"kind": kind, "name": name})
+        handlers.release(named)
+        handlers.withhold(_peer._selection(withdrawal))
+        await self.announce()
+        provides = (self.announced or {}).get("provides") or {}
+        return ProvidedNames(**{
+            kind: sorted(item["name"] for item in provides.get(kind) or []) for kind in _peer.KINDS
+        })
+
+    def _lease_artifacts(self, msg_id: str, message: dict[str, Any], create: bool) -> CallArtifacts:
+        """The artifacts of a leased request: the lease steps ``artifact_put`` and ``artifact_read`` of its lease
+        (section 11.6), whose ID the served half gets as ``msg_id``."""
+        run = message.get("run", "") if isinstance(message.get("run"), str) else ""
+        steps = f"{self.path}/leases/{segment(msg_id)}/artifacts"
+
+        async def put(params: dict[str, Any]) -> Any:
+            what = f"POST {steps}"
+            answer = await self.endpoint.send("POST", steps, body=params)
+            return self.endpoint.result(what, answer, ("common.schema.json", "ArtifactRef"), False)
+
+        async def read(ref: str, of_run: str | None, offset: int | None, limit: int | None) -> Any:
+            query: list[tuple[str, str]] = []
+            if offset is not None:
+                query.append(("offset", str(int(offset))))
+            if limit is not None:
+                query.append(("limit", str(int(limit))))
+            if of_run is not None:
+                query.append(("run", segment(of_run)))
+            path = f"{steps}/{segment(ref)}"
+            answer = await self.endpoint.send("GET", path, query=query)
+            return self.endpoint.result(f"GET {path}", answer, ("host.schema.json", "ArtifactResult"), False)
+
+        return CallArtifacts(msg_id, run, create=create, put=put, read=read, loop=asyncio.get_running_loop())
 
     async def _announce_once(self, body: dict[str, Any]) -> dict[str, Any]:
         what = f"POST {self.path}/hello"
@@ -1179,19 +1264,29 @@ class Leaser:
 
 
 def announcement(handlers: _peer.Handlers, *, name: str, version: str, capabilities: list[str],
-                 policies: bool = False) -> dict[str, Any]:
+                 policies: bool = False, extended: bool = False) -> dict[str, Any]:
     """The body of announce: ``capabilities`` and the worker capability ``durable_leases`` (protocol section
     11.6, revision 1.4), which the :class:`Leaser` always honours: it keeps a lease's work through a transport
     failure and sends the step again until the lease would have expired, so a runtime that restarts restores
     the lease and takes the reply. A worker that serves policies also lists the worker capability ``policies``;
-    its policies are under ``provides.policies`` only with ``policies`` (the second announcement)."""
-    provides = handlers.provides()
-    if not policies:
-        provides.pop("policies", None)
-    listed = [capability for capability in capabilities if capability not in (Capability.DURABLE_LEASES, Capability.POLICIES)]
+    its policies are under ``provides.policies`` only with ``policies`` (the second announcement). A worker
+    lists ``provide`` when something it serves needs it (a controller that declares its capabilities, a model
+    that declares chat features, a context builder or an observer), which ``provides`` carries only with
+    ``extended`` (the second announcement), and ``artifacts`` when it serves a tool or a controller (the lease
+    steps ``artifact_put`` and ``artifact_read``). Host capabilities are never listed."""
+    provides = handlers.provides(policies, extended=extended)
+    left_out = (
+        Capability.DURABLE_LEASES, Capability.POLICIES, Capability.PROVIDE, Capability.ARTIFACTS,
+        Capability.REMOTE_WORKERS, Capability.WORKER_POLICIES,
+    )
+    listed = [capability for capability in capabilities if capability not in left_out]
     listed.append(Capability.DURABLE_LEASES)
     if handlers.policies:
         listed.append(Capability.POLICIES)
+    if handlers.needs_provide():
+        listed.append(Capability.PROVIDE)
+    if handlers.tools or handlers.controllers:
+        listed.append(Capability.ARTIFACTS)
     return {
         "protocol": {"min": 1, "max": 1},
         "worker": {"name": name, "version": version},

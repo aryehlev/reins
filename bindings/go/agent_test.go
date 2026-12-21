@@ -202,7 +202,10 @@ func TestAnAgentRejectsAStoreForAGivenClient(t *testing.T) {
 		!reins.IsCode(err, reins.CodeValidationFailed) {
 		t.Fatalf("got %v", err)
 	}
-	agent = reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
+	// A connection that did not negotiate the host capability provide cannot add the
+	// controller the loop needs, so the agent refuses it.
+	plain, _ := connect(t, reins.Options{Capabilities: []string{reins.CapModel, reins.CapTool, reins.CapFinish, reins.CapFail}})
+	agent = reins.New(reins.Config{Client: plain, Loop: reins.HostLoop("finisher", finisher)})
 	if _, err := agent.Start(timeout(t), reins.Task{Goal: "x"}); err == nil ||
 		!strings.Contains(err.Error(), "controller finisher") || !reins.IsCode(err, reins.CodeValidationFailed) {
 		t.Fatalf("got %v", err)
@@ -210,8 +213,36 @@ func TestAnAgentRejectsAStoreForAGivenClient(t *testing.T) {
 	if err := agent.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if client.Err() != nil {
-		t.Fatalf("the agent closed a client it did not open: %v", client.Err())
+	if client.Err() != nil || plain.Err() != nil {
+		t.Fatalf("the agent closed a client it did not open: %v %v", client.Err(), plain.Err())
+	}
+}
+
+// G2: a given client that negotiated the host capability provide does not serve the loop's
+// controller; the agent provides it on that connection instead of refusing the client, and the
+// run is decided by it.
+func TestAnAgentProvidesWhatAGivenClientLacks(t *testing.T) {
+	client, tr := connect(t, reins.Options{})
+	if !client.HasCapability(reins.CapProvide) {
+		t.Fatalf("the connection did not negotiate provide: %v", client.Capabilities())
+	}
+	agent := reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
+	ctx := timeout(t)
+	run, err := agent.Start(ctx, reins.Task{Goal: "echo"})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.Status != reins.StatusCompleted {
+		t.Fatalf("%+v %v", result, err)
+	}
+	if !tr.sent("provide") {
+		t.Fatalf("no provide was sent:\n%s", strings.Join(tr.transcript(), "\n"))
+	}
+	// The second agent finds the controller served and provides nothing more.
+	again := reins.New(reins.Config{Client: client, Loop: reins.HostLoop("finisher", finisher)})
+	if _, err := again.Start(ctx, reins.Task{Goal: "echo"}); err != nil {
+		t.Fatalf("Start: %v", err)
 	}
 }
 

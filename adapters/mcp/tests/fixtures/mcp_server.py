@@ -243,9 +243,16 @@ def elicit_name(message="What is your name?"):
 def sample(arguments):
     content = {"type": "text", "text": "Summarize: " + str(arguments.get("text", ""))}
     if arguments.get("image"):
-        content = [content, {"type": "image", "data": "AAAA", "mimeType": "image/png"}]
+        image = {"type": "image", "data": arguments.get("image_data", "AAAA"), "mimeType": arguments.get("image_type", "image/png")}
+        content = [content, image]
+    if arguments.get("audio"):
+        content = [content, {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"}]
+    messages = [{"role": "user", "content": content}]
+    if arguments.get("assistant_image"):
+        messages.append({"role": "assistant", "content": {"type": "image", "data": "AAAA", "mimeType": "image/png"}})
+        messages.append({"role": "user", "content": {"type": "text", "text": "And now?"}})
     params = {
-        "messages": [{"role": "user", "content": content}],
+        "messages": messages,
         "maxTokens": arguments.get("max_tokens", 100000),
         "systemPrompt": "Be brief.",
         "temperature": 0.25,

@@ -1054,3 +1054,313 @@ async fn a_pipe_start_without_worker_policies_is_unsupported_capability() {
     host.close().await;
     host.assert_clean();
 }
+
+/// A run of the test worker's controller `controller`, which never answers `decide`.
+fn held(run: &str, worker: Value, controller: &str) -> Value {
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "worker", "name": controller, "worker": "tw"},
+        "workers": {"tw": worker},
+    });
+    start_params(run, json!({}), config, None)
+}
+
+/// The test worker with the controllers `hold` and `hold_signal` and these capabilities.
+fn holding(log: &Path, hold: &str, capabilities: &str) -> Value {
+    let mut worker = test_worker(log);
+    worker["env"]["WORKER_HOLD"] = json!(hold);
+    worker["env"]["WORKER_CAPABILITIES"] = json!(capabilities);
+    worker
+}
+
+/// Whether `signal` to the run is accepted, once its first decide request reached the worker.
+async fn signal_accepted(host: &Host, log: &Path, run: &str) -> bool {
+    logged(log, |message| {
+        message["op"] == "decide" && message["id"] == format!("{run}/0")
+    })
+    .await;
+    let reply = host
+        .request("signal", json!({"run": run, "input": {"note": "go"}}))
+        .await;
+    host.ok("cancel", json!({"run": run})).await;
+    match reply.get("error") {
+        None => true,
+        Some(error) => {
+            assert_eq!(error["code"], "unsupported_capability", "{reply}");
+            false
+        }
+    }
+}
+
+/// Section 3.2 (revision 1.4): a process worker that lists `provide` in its `hello` result
+/// governs the runs of a controller that declares capabilities by that controller's own set,
+/// which may hold a capability the worker connection did not negotiate; a controller that
+/// declares none keeps the connection's set. Without `provide` the members may not be sent:
+/// a result that has them fails the handshake.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_process_worker_governs_each_controller_by_its_own_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_as_driver(&host).await;
+
+    let worker = holding(&log, "yes", "model,tool,finish,fail,provide");
+    host.ok("start", held("r1", worker.clone(), "hold_signal"))
+        .await;
+    assert!(signal_accepted(&host, &log, "r1").await);
+    host.ok("start", held("r2", worker, "hold")).await;
+    assert!(!signal_accepted(&host, &log, "r2").await);
+
+    // Without `provide` the controller declares nothing, and the connection's set governs.
+    let worker = holding(&log, "yes", "model,tool,finish,fail");
+    host.ok("start", held("r3", worker, "hold_signal")).await;
+    assert!(!signal_accepted(&host, &log, "r3").await);
+
+    // A worker that declares capabilities without listing `provide` breaks the schema.
+    let worker = holding(&log, "always", "model,tool,finish,fail");
+    let error = host.err("start", held("r4", worker, "hold_signal")).await;
+    assert_eq!(error["code"], "validation_failed", "{error}");
+    assert_eq!(error["data"]["path"], "/config/workers/tw");
+    for run in ["r1", "r2", "r3"] {
+        assert_eq!(host.settle(run).await["status"], "cancelled");
+    }
+    host.close().await;
+    host.assert_clean();
+}
+
+/// Without a handshake nothing is negotiated: capabilities a controller declares in the
+/// configuration's `provides` are ignored (section 3.4, revision 1.4).
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn without_a_handshake_declared_controller_capabilities_are_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    hello_as_driver(&host).await;
+    let mut worker = holding(&log, "yes", "");
+    worker["handshake"] = json!(false);
+    worker["provides"] =
+        json!({"controllers": [{"name": "hold_signal", "capabilities": ["signal"]}]});
+    host.ok("start", held("r1", worker, "hold_signal")).await;
+    assert!(!signal_accepted(&host, &log, "r1").await);
+    assert_eq!(host.settle("r1").await["status"], "cancelled");
+    host.close().await;
+    host.assert_clean();
+}
+
+// --- artifacts of a call, context builders and observers of a worker (revision 1.4) ---------
+
+/// The test worker with these worker capabilities.
+fn capable_worker(log: &Path, capabilities: &str) -> Value {
+    let mut worker = test_worker(log);
+    worker["env"]["WORKER_CAPABILITIES"] = json!(capabilities);
+    worker
+}
+
+/// A worker's `artifact` and `put_artifact` requests follow the request in flight they name
+/// (section 7.10): a tool call puts and reads back what it created; a decide request reads the
+/// references in its message, not `x-` references, and puts nothing; a tool call reads nothing
+/// its arguments do not name. The artifact is the run's: the host reads it with `artifact`.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn worker_artifact_requests_follow_the_call_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    host.hello(json!({})).await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "worker", "worker": "tw", "name": "reader"},
+        "workers": {"tw": capable_worker(&log, "tool,finish,artifacts")},
+        "tools": ["save", "peek"],
+        "policy": {"default": "allow"},
+    });
+    host.ok(
+        "start",
+        start_params("r1", json!({"x": "x-lease/r1"}), config, None),
+    )
+    .await;
+    let result = host.settle("r1").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    let output = &result["output"];
+    let reference = output["ref"].as_str().unwrap().to_owned();
+    assert_eq!(
+        output["read"]["result"]["artifact"]["ref"], reference,
+        "{output}"
+    );
+    assert_eq!(output["x"]["error"]["code"], "not_found", "{output}");
+    assert_eq!(output["put"]["error"]["code"], "conflict", "{output}");
+    assert_eq!(output["put"]["error"]["data"]["reason"], "not_in_flight");
+    let decides: Vec<Value> = worker_log(&log)
+        .into_iter()
+        .map(|(_, message)| message)
+        .filter(|message| message["op"] == "decide")
+        .collect();
+    assert_eq!(
+        output["put"]["error"]["data"]["invoke"], decides[1]["id"],
+        "the id of the decide request it named"
+    );
+    assert_eq!(output["hidden"]["error"]["code"], "not_found", "{output}");
+    assert_eq!(output["hidden"]["error"]["data"]["ref"], reference);
+    let read = host
+        .ok("artifact", json!({"run": "r1", "ref": reference}))
+        .await;
+    assert_eq!(read["artifact"]["kind"], "text", "{read}");
+    assert_eq!(read["artifact"]["bytes"], 15, "{read}");
+    assert_valid_for_workers(&log);
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A worker that did not negotiate `artifacts` is refused with `unsupported_capability`; a
+/// model call allows neither reads nor puts (`conflict`, `not_in_flight`).
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn worker_artifact_requests_need_the_capability_and_a_call_that_allows_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    let mut worker = capable_worker(&log, "tool,model");
+    worker["env"]["WORKER_ASK_ANYWAY"] = json!("1");
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "workers": {"tw": worker},
+        "tools": ["peek"],
+        "policy": {"default": "allow"},
+    });
+    host.ok("start", start_params("r1", json!({}), config, None))
+        .await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "tool", "name": "peek", "args": {"ref": "a"}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let value = &decide["event"]["value"]["read"];
+    assert_eq!(value["error"]["code"], "unsupported_capability", "{decide}");
+    assert_eq!(
+        value["error"]["data"]["capability"], "artifacts",
+        "{decide}"
+    );
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+
+    let log = dir.path().join("worker2.log");
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "workers": {"tw": capable_worker(&log, "model,artifacts")},
+        "models": {"coder": {"provider": "look"}},
+    });
+    host.ok("start", start_params("r2", json!({}), config, None))
+        .await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "model", "name": "coder", "args": {"messages": [{"role": "user", "content": "x"}]}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    let text = decide["event"]["value"]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let answer: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    assert_eq!(answer["error"]["code"], "conflict", "{decide}");
+    assert_eq!(
+        answer["error"]["data"]["reason"], "not_in_flight",
+        "{decide}"
+    );
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r2").await["status"], "completed");
+    host.close().await;
+    host.assert_clean();
+}
+
+/// A worker's context builder assembles the model input of the run that names it, and its
+/// observer receives that run's events; the run's model call is the host's (section 7.9).
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn worker_context_builders_and_observers_serve_their_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let host = Host::start();
+    host.hello(json!({"controllers": [{"name": "ctl"}], "models": [{"name": "coder"}]}))
+        .await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "workers": {"tw": capable_worker(&log, "model,provide")},
+        "models": {"coder": {"provider": "coder"}},
+        "context": {"builder": "ctx"},
+    });
+    host.ok("start", start_params("r1", json!({}), config, None))
+        .await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "model", "name": "coder", "args": {"messages": [{"role": "user", "content": "Summarize."}]}}),
+    )
+    .await;
+    let model = host.next_request().await;
+    assert_eq!(model["capability"], "model:coder", "{model}");
+    assert_eq!(
+        model["args"]["messages"][0]["content"],
+        "Context from the test worker."
+    );
+    host.reply_value(
+        &model,
+        json!({"text": "ok", "tool_calls": [], "stop": "end", "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "finish", "output": "done"}),
+    )
+    .await;
+    assert_eq!(host.settle("r1").await["status"], "completed");
+    let assembled = host
+        .events("r1")
+        .await
+        .into_iter()
+        .find(|event| event["type"] == "context.assembled")
+        .expect("context.assembled");
+    assert_eq!(assembled["builder"], "ctx", "{assembled}");
+    // The observer saw the run end: its queue is flushed before the worker stops.
+    let (_, batch) = logged(&log, |message| {
+        message["capability"] == "observer:watch"
+            && message["args"]["events"]
+                .as_array()
+                .is_some_and(|events| events.iter().any(|event| event["type"] == "run.completed"))
+    })
+    .await;
+    assert_eq!(batch["run"], "r1");
+    let builder = worker_log(&log)
+        .into_iter()
+        .map(|(_, message)| message)
+        .find(|message| message["capability"] == "context:ctx")
+        .expect("the builder was invoked");
+    assert_eq!(builder["args"]["role"], "coder", "{builder}");
+    assert!(builder.get("handles").is_none(), "no workspace: {builder}");
+    assert_valid_for_workers(&log);
+    host.close().await;
+    host.assert_clean();
+}

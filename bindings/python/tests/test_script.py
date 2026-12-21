@@ -314,7 +314,7 @@ def test_the_journal_limit_and_capabilities() -> None:
     assert raised.value.data["limit"] == 1024 and raised.value.data["size"] > 1024
     assert reins.Script(script).capabilities == reins.SCRIPT_CAPABILITIES
     assert set(reins.SCRIPT_CAPABILITIES) == {
-        "model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces", "children"
+        "model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces", "children", "run_info"
     }
 
 

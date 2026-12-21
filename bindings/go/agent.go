@@ -328,7 +328,7 @@ func (a *Agent) Connect(ctx context.Context) (*Client, error) {
 	defer a.mu.Unlock()
 	if a.client != nil {
 		if a.client.Err() == nil || !a.owned {
-			return a.client, a.check(a.client)
+			return a.client, a.check(ctx, a.client)
 		}
 		a.client = nil
 	}
@@ -379,8 +379,11 @@ func mergeServed[T any](base map[string]T, extra map[string]T) map[string]T {
 	return merged
 }
 
-// check verifies that a given client serves what the configuration needs.
-func (a *Agent) check(client *Client) error {
+// check verifies that a given client serves what the configuration needs. What it does not
+// serve is added with Update when the client can tell the runtime (G2: a pipe that negotiated
+// the host capability provide, or an HTTP client serving as a remote worker); otherwise the
+// agent refuses the client.
+func (a *Agent) check(ctx context.Context, client *Client) error {
 	if a.owned {
 		return nil
 	}
@@ -392,37 +395,58 @@ func (a *Agent) check(client *Client) error {
 		return err
 	}
 	var missing []string
-	for name := range need.controllers {
-		if client.controllers[name] == nil {
+	var add Handlers
+	for name, controller := range need.controllers {
+		if !client.serves(0, name) {
 			missing = append(missing, "controller "+name)
+			if add.Controllers == nil {
+				add.Controllers = map[string]Controller{}
+			}
+			add.Controllers[name] = controller
 		}
 	}
 	for _, tool := range need.tools {
-		if client.tools[tool.Spec().Name] == nil {
+		if !client.serves(1, tool.Spec().Name) {
 			missing = append(missing, "tool "+tool.Spec().Name)
+			add.Tools = append(add.Tools, tool)
 		}
 	}
-	for name := range need.models {
-		if client.models[name] == nil {
+	for name, model := range need.models {
+		if !client.serves(2, name) {
 			missing = append(missing, "model "+name)
+			if add.Models == nil {
+				add.Models = map[string]Model{}
+			}
+			add.Models[name] = model
 		}
 	}
-	for name := range need.policies {
-		if client.policies[name] == nil {
+	for name, policy := range need.policies {
+		if !client.serves(3, name) {
 			missing = append(missing, "policy "+name)
+			if add.Policies == nil {
+				add.Policies = map[string]Policy{}
+			}
+			add.Policies[name] = policy
 		}
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return compositionError("reins: Config.Client does not serve what the configuration needs (%v); "+
-			"serve it in the Options of Connect, or leave Client nil so that the agent connects", missing)
+		if !client.canUpdate() {
+			return compositionError("reins: Config.Client does not serve what the configuration needs (%v); "+
+				"serve it in the Options of Connect, connect to a runtime that lists the host capability provide, "+
+				"or leave Client nil so that the agent connects", missing)
+		}
+		if _, err := client.Update(ctx, add, Withdrawal{}); err != nil {
+			return fmt.Errorf("reins: providing what the configuration needs (%v) on Config.Client: %w", missing, err)
+		}
 	}
 	return checkCapabilities(client, need.controllers)
 }
 
 // checkCapabilities refuses a connection that negotiated more than a controller the loop serves
 // declares it handles (CapabilityDeclarer): the runtime would accept, say, a signal that the
-// controller drops.
+// controller drops. The set compared is the controller's own when it declared its capabilities
+// to the runtime (Client.ControllerCapabilities, revision 1.4), the connection's otherwise.
 func checkCapabilities(client *Client, controllers map[string]Controller) error {
 	names := make([]string, 0, len(controllers))
 	for name := range controllers {
@@ -439,7 +463,7 @@ func checkCapabilities(client *Client, controllers map[string]Controller) error 
 			handled[capability] = true
 		}
 		var extra []string
-		for _, capability := range client.Capabilities() {
+		for _, capability := range client.ControllerCapabilities(name) {
 			if !handled[capability] {
 				extra = append(extra, capability)
 			}

@@ -279,9 +279,15 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     });
     const other = await agent.start({ goal: "go", ...workspace }, step());
     assert.ok(other.id !== "" && other.id !== "chosen-1");
-    // The script negotiated what it handles: a signal is refused.
+    // The script negotiated what it handles and the runtime offers (run_info once the runtime
+    // lists it, revision 1.4): a signal is refused.
     const client = await agent.connect();
-    assert.deepEqual(client.capabilities, ALL_CAPABILITIES.filter((name) => SCRIPT_CAPABILITIES.includes(name)));
+    const offered = client.hello.capabilities;
+    assert.deepEqual(
+      client.capabilities,
+      ALL_CAPABILITIES.filter((name) => SCRIPT_CAPABILITIES.includes(name) && offered.includes(name)),
+    );
+    assert.ok(!client.capabilities.includes("signal"));
     await assert.rejects(run.signal({ stop: true }, step()), (error) => isCode(error, "unsupported_capability"));
     const again = await agent.run("chosen-1");
     assert.equal(again.client, client);

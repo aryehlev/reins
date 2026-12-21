@@ -29,6 +29,8 @@ type record struct {
 	invoked   int
 	cancelled int
 	requests  []any
+	// events are the events of all the batches of an observer, in the order they arrived.
+	events []any
 }
 
 func newHost(spec map[string]any) *host {
@@ -62,6 +64,11 @@ func (h *host) invoked(kind, name string, request any) int {
 	}
 	h.calls[key].invoked++
 	h.calls[key].requests = append(h.calls[key].requests, request)
+	if kind == "observer" {
+		batch, _ := request.(map[string]any)
+		events, _ := batch["events"].([]any)
+		h.calls[key].events = append(h.calls[key].events, events...)
+	}
 	h.changed.Broadcast()
 	return h.calls[key].invoked - 1
 }
@@ -109,7 +116,15 @@ func (h *host) view(kind, name string) any {
 	if requests == nil {
 		requests = []any{}
 	}
-	value, _ := toJSON(map[string]any{"invoked": current.invoked, "cancelled": current.cancelled, "requests": requests})
+	members := map[string]any{"invoked": current.invoked, "cancelled": current.cancelled, "requests": requests}
+	if kind == "observer" {
+		events := current.events
+		if events == nil {
+			events = []any{}
+		}
+		members["events"] = events
+	}
+	value, _ := toJSON(members)
 	return value
 }
 
@@ -151,27 +166,99 @@ func sortedKeys(section map[string]any) []string {
 	return keys
 }
 
-// options are the reins.Options that serve the scenario's host.
+// kinds are the kinds of what a host serves, as deferred and a provide step name them.
+var kinds = []string{"controllers", "tools", "models", "policies", "context_builders", "observers"}
+
+// deferred reports whether host.deferred names the item of the kind.
+func (h *host) deferred(kind, name string) bool {
+	deferred, _ := h.spec["deferred"].(map[string]any)
+	names, _ := deferred[kind].([]any)
+	for _, item := range names {
+		if item == name {
+			return true
+		}
+	}
+	return false
+}
+
+// declaring is a controller of the scenario that declares its capabilities.
+type declaring struct {
+	reins.Controller
+	capabilities []string
+}
+
+func (d declaring) Capabilities() []string { return d.capabilities }
+
+// featured is a model of the scenario that declares its chat features.
+type featured struct {
+	reins.Model
+	features []reins.ChatFeature
+}
+
+func (f featured) Features() []reins.ChatFeature { return f.features }
+
+func stringList(value any) []string {
+	list, _ := value.([]any)
+	names := make([]string, 0, len(list))
+	for _, item := range list {
+		name, _ := item.(string)
+		names = append(names, name)
+	}
+	return names
+}
+
+// defaultCapabilities are those a host offers when the scenario lists none: all of version 1
+// up to deadline; run_info and the host capabilities only when listed.
+func defaultCapabilities() []string {
+	offered := []string{}
+	for _, name := range reins.AllCapabilities {
+		if name != reins.CapRunInfo {
+			offered = append(offered, name)
+		}
+	}
+	return offered
+}
+
+// options are the reins.Options that serve the scenario's host, without the deferred items.
 func (h *host) options() (reins.Options, error) {
 	var opts reins.Options
 	if list, ok := h.spec["capabilities"].([]any); ok {
-		opts.Capabilities = []string{}
-		for _, item := range list {
-			name, _ := item.(string)
-			opts.Capabilities = append(opts.Capabilities, name)
-		}
+		opts.Capabilities = stringList(list)
 	} else {
-		opts.Capabilities = append([]string(nil), reins.AllCapabilities...)
+		opts.Capabilities = defaultCapabilities()
 	}
+	handlers, err := h.handlers(func(kind, name string) bool { return !h.deferred(kind, name) })
+	if err != nil {
+		return opts, err
+	}
+	opts.Controllers, opts.Tools, opts.Models = handlers.Controllers, handlers.Tools, handlers.Models
+	opts.Policies, opts.ContextBuilders, opts.Observers = handlers.Policies, handlers.ContextBuilders, handlers.Observers
+	return opts, nil
+}
+
+// handlers are the handlers of the host's items that wanted selects, by kind.
+func (h *host) handlers(wanted func(kind, name string) bool) (reins.Handlers, error) {
+	var handlers reins.Handlers
 	controllers := h.section("controllers")
-	if len(controllers) > 0 {
-		opts.Controllers = map[string]reins.Controller{}
-		for _, name := range sortedKeys(controllers) {
-			opts.Controllers[name] = h.controller(name, controllers[name].(map[string]any))
+	for _, name := range sortedKeys(controllers) {
+		if !wanted("controllers", name) {
+			continue
 		}
+		if handlers.Controllers == nil {
+			handlers.Controllers = map[string]reins.Controller{}
+		}
+		spec := controllers[name].(map[string]any)
+		controller := h.controller(name, spec)
+		if capabilities, ok := spec["capabilities"]; ok {
+			controller = declaring{Controller: controller, capabilities: stringList(capabilities)}
+		}
+		handlers.Controllers[name] = controller
 	}
 	tools := h.section("tools")
 	for _, name := range sortedKeys(tools) {
+		if !wanted("tools", name) {
+			continue
+		}
 		spec := tools[name].(map[string]any)
 		toolSpec := reins.ToolSpec{
 			Name:        name,
@@ -182,30 +269,106 @@ func (h *host) options() (reins.Options, error) {
 		if schema, ok := spec["output_schema"]; ok {
 			toolSpec.OutputSchema = json.RawMessage(mustJSON(schema))
 		}
-		for _, effect := range spec["effects"].([]any) {
-			toolSpec.Effects = append(toolSpec.Effects, effect.(string))
-		}
+		toolSpec.Effects = append(toolSpec.Effects, stringList(spec["effects"])...)
 		toolSpec.Idempotent, _ = spec["idempotent"].(bool)
 		if isolation, ok := spec["isolation"].(string); ok {
 			toolSpec.Isolation = isolation
 		}
-		opts.Tools = append(opts.Tools, reins.NewTool(toolSpec, h.tool(name, spec)))
+		handlers.Tools = append(handlers.Tools, reins.NewTool(toolSpec, h.tool(name, spec)))
 	}
 	models := h.section("models")
-	if len(models) > 0 {
-		opts.Models = map[string]reins.Model{}
-		for _, name := range sortedKeys(models) {
-			opts.Models[name] = h.model(name, models[name].(map[string]any))
+	for _, name := range sortedKeys(models) {
+		if !wanted("models", name) {
+			continue
 		}
+		if handlers.Models == nil {
+			handlers.Models = map[string]reins.Model{}
+		}
+		spec := models[name].(map[string]any)
+		model := h.model(name, spec)
+		if features, ok := spec["features"]; ok {
+			declared := []reins.ChatFeature{}
+			for _, feature := range stringList(features) {
+				declared = append(declared, reins.ChatFeature(feature))
+			}
+			model = featured{Model: model, features: declared}
+		}
+		handlers.Models[name] = model
 	}
 	policies := h.section("policies")
-	if len(policies) > 0 {
-		opts.Policies = map[string]reins.Policy{}
-		for _, name := range sortedKeys(policies) {
-			opts.Policies[name] = h.policy(name, policies[name].(map[string]any))
+	for _, name := range sortedKeys(policies) {
+		if !wanted("policies", name) {
+			continue
+		}
+		if handlers.Policies == nil {
+			handlers.Policies = map[string]reins.Policy{}
+		}
+		handlers.Policies[name] = h.policy(name, policies[name].(map[string]any))
+	}
+	builders := h.section("context_builders")
+	for _, name := range sortedKeys(builders) {
+		if !wanted("context_builders", name) {
+			continue
+		}
+		if handlers.ContextBuilders == nil {
+			handlers.ContextBuilders = map[string]reins.ContextBuilder{}
+		}
+		handlers.ContextBuilders[name] = h.contextBuilder(name, builders[name].(map[string]any))
+	}
+	observers := h.section("observers")
+	for _, name := range sortedKeys(observers) {
+		if !wanted("observers", name) {
+			continue
+		}
+		if handlers.Observers == nil {
+			handlers.Observers = map[string]reins.Observer{}
+		}
+		handlers.Observers[name] = h.observer(name, observers[name].(map[string]any))
+	}
+	return handlers, nil
+}
+
+// named are the handlers of the items a provide step names, per kind; naming an item the host
+// does not describe fails the step.
+func (h *host) named(provides any) (reins.Handlers, error) {
+	members, _ := provides.(map[string]any)
+	wanted := map[[2]string]bool{}
+	for _, kind := range kinds {
+		for _, name := range stringList(members[kind]) {
+			if _, ok := h.section(kind)[name]; !ok {
+				return reins.Handlers{}, fmt.Errorf("the provide step names %s %q, which the host does not describe", kind, name)
+			}
+			wanted[[2]string{kind, name}] = true
 		}
 	}
-	return opts, nil
+	return h.handlers(func(kind, name string) bool { return wanted[[2]string{kind, name}] })
+}
+
+// hasProvideItems reports whether the host has what the provide that follows hello sends (a
+// controller with capabilities, a model with features, a context builder or an observer), the
+// deferred items included: over HTTP its remote worker then lists the worker capability provide.
+func (h *host) hasProvideItems() bool {
+	for _, name := range sortedKeys(h.section("controllers")) {
+		if _, ok := h.section("controllers")[name].(map[string]any)["capabilities"]; ok {
+			return true
+		}
+	}
+	for _, name := range sortedKeys(h.section("models")) {
+		if _, ok := h.section("models")[name].(map[string]any)["features"]; ok {
+			return true
+		}
+	}
+	return len(h.section("context_builders")) > 0 || len(h.section("observers")) > 0
+}
+
+// hasPuts reports whether a tool of the host puts artifacts.
+func (h *host) hasPuts() bool {
+	for _, name := range sortedKeys(h.section("tools")) {
+		if _, ok := h.section("tools")[name].(map[string]any)["puts"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func protocolError(value any) *reins.Error {
@@ -244,6 +407,11 @@ func decideContext(call reins.DecideCall) (map[string]any, error) {
 	}
 	if call.DeadlineMS > 0 {
 		members["deadline_ms"] = json.Number(fmt.Sprint(call.DeadlineMS))
+	}
+	if call.RunInfo != nil {
+		if members["run_info"], err = toJSON(call.RunInfo); err != nil {
+			return nil, err
+		}
 	}
 	return members, nil
 }
@@ -317,9 +485,9 @@ func pickReply(spec map[string]any, index int) map[string]any {
 	return reply
 }
 
-// answer plays a reply: progress items, then a value, an error, or blocking until cancelled;
-// a reply with a hold waits for its release before its value or error.
-func (h *host) answer(ctx context.Context, kind, name string, reply map[string]any, request any, progress func(any)) (any, []reins.Evidence, error) {
+// answer plays a reply: progress items, then before (a tool's puts), then a value, an error, or
+// blocking until cancelled; a reply with a hold waits for its release before its value or error.
+func (h *host) answer(ctx context.Context, kind, name string, reply map[string]any, request any, progress func(any), before func() error) (any, []reins.Evidence, error) {
 	deltas, _ := reply["progress"].([]any)
 	for _, delta := range deltas {
 		expanded, err := expand(delta, nil, request)
@@ -328,6 +496,11 @@ func (h *host) answer(ctx context.Context, kind, name string, reply map[string]a
 			continue
 		}
 		progress(json.RawMessage(mustJSON(expanded)))
+	}
+	if before != nil {
+		if err := before(); err != nil {
+			return nil, nil, err
+		}
 	}
 	if _, ok := reply["block"]; ok {
 		limit := time.NewTimer(60 * time.Second)
@@ -372,6 +545,7 @@ func (h *host) answer(ctx context.Context, kind, name string, reply map[string]a
 }
 
 func (h *host) tool(name string, spec map[string]any) reins.ToolFunc {
+	puts, hasPuts := spec["puts"].([]any)
 	return func(ctx context.Context, call reins.ToolCall, progress func(any)) (reins.ToolResult, error) {
 		args, err := decodeJSON(call.Args)
 		if err != nil {
@@ -384,7 +558,11 @@ func (h *host) tool(name string, spec map[string]any) reins.ToolFunc {
 			}
 		}
 		index := h.invoked("tool", name, request)
-		value, evidence, err := h.answer(ctx, "tool", name, pickReply(spec, index), request, progress)
+		var before func() error
+		if hasPuts {
+			before = func() error { return h.put(ctx, name, puts, request) }
+		}
+		value, evidence, err := h.answer(ctx, "tool", name, pickReply(spec, index), request, progress, before)
 		if err != nil {
 			return reins.ToolResult{}, err
 		}
@@ -400,8 +578,93 @@ func (h *host) model(name string, spec map[string]any) reins.Model {
 		}
 		request := map[string]any{"args": args}
 		index := h.invoked("model", name, request)
-		value, _, err := h.answer(ctx, "model", name, pickReply(spec, index), request, delta)
+		value, _, err := h.answer(ctx, "model", name, pickReply(spec, index), request, delta, nil)
 		return value, err
+	})
+}
+
+// put creates a tool's puts during its call, in order, and adds their ArtifactRefs to the view
+// of the invocation; a put that fails is a problem, and the tool replies with its error.
+func (h *host) put(ctx context.Context, name string, puts []any, request map[string]any) error {
+	artifacts := reins.ArtifactsFrom(ctx)
+	refs := []any{}
+	defer func() {
+		h.mu.Lock()
+		request["puts"] = refs
+		h.changed.Broadcast()
+		h.mu.Unlock()
+	}()
+	for index, item := range puts {
+		var put reins.ArtifactPut
+		if err := json.Unmarshal(mustJSON(item), &put); err != nil {
+			h.problem("tool %s: put %d: the binding cannot express it: %v", name, index, err)
+			return &reins.Error{Code: reins.CodeInternal, Message: err.Error()}
+		}
+		if artifacts == nil {
+			h.problem("tool %s: the call has no artifacts", name)
+			return &reins.Error{Code: reins.CodeInternal, Message: "the call has no artifacts"}
+		}
+		ref, err := artifacts.PutArtifact(ctx, put)
+		if err != nil {
+			h.problem("tool %s: put %d failed: %v", name, index, err)
+			return err
+		}
+		value, err := toJSON(ref)
+		if err != nil {
+			return err
+		}
+		refs = append(refs, value)
+	}
+	return nil
+}
+
+// contextBuilder serves a context builder of the scenario: its view is {args, options?,
+// workspace?} and its reply's value is the ContextValue.
+func (h *host) contextBuilder(name string, spec map[string]any) reins.ContextBuilder {
+	return reins.ContextBuilderFunc(func(ctx context.Context, request reins.ContextRequest) (reins.ContextValue, error) {
+		args, err := toJSON(request)
+		if err != nil {
+			return reins.ContextValue{}, err
+		}
+		view := map[string]any{"args": args}
+		if len(request.Options) > 0 {
+			if view["options"], err = decodeJSON(request.Options); err != nil {
+				return reins.ContextValue{}, err
+			}
+		}
+		if request.Workspace != nil {
+			if view["workspace"], err = toJSON(request.Workspace); err != nil {
+				return reins.ContextValue{}, err
+			}
+		}
+		index := h.invoked("context_builder", name, view)
+		value, _, err := h.answer(ctx, "context_builder", name, pickReply(spec, index), view, func(any) {}, nil)
+		if err != nil {
+			return reins.ContextValue{}, err
+		}
+		var assembled reins.ContextValue
+		if err := json.Unmarshal(value.(json.RawMessage), &assembled); err != nil {
+			h.problem("context builder %s: the binding cannot express the value: %v", name, err)
+			return reins.ContextValue{}, &reins.Error{Code: reins.CodeInternal, Message: err.Error()}
+		}
+		return assembled, nil
+	})
+}
+
+// observer serves an observer of the scenario: its view is the batch, and without replies it
+// answers every batch with {}.
+func (h *host) observer(name string, spec map[string]any) reins.Observer {
+	return reins.ObserverFunc(func(ctx context.Context, batch reins.ObserverBatch) error {
+		view, err := toJSON(batch)
+		if err != nil {
+			return err
+		}
+		index := h.invoked("observer", name, view)
+		if replies, _ := spec["replies"].([]any); len(replies) == 0 {
+			return nil
+		}
+		_, _, err = h.answer(ctx, "observer", name, pickReply(spec, index), view, func(any) {}, nil)
+		return err
 	})
 }
 
@@ -421,7 +684,7 @@ func (h *host) policy(name string, spec map[string]any) reins.Policy {
 			if _, ok := rule["block"]; ok {
 				// A rule with block never answers: it waits for the runtime's cancel (counted)
 				// or for the query's deadline, as a block reply of a tool does.
-				_, _, err := h.answer(ctx, "policy", name, map[string]any{"block": true}, request, func(any) {})
+				_, _, err := h.answer(ctx, "policy", name, map[string]any{"block": true}, request, func(any) {}, nil)
 				return reins.PolicyDecision{}, err
 			}
 			decision := reins.PolicyDecision{Decision: fmt.Sprint(rule["decision"])}

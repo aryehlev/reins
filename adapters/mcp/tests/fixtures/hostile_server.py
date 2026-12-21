@@ -164,6 +164,9 @@ def call_tool(id_, params):
         return
     if name == "echo":
         reply(id_, text(arguments.get("text", "")))
+    elif name == "structured":
+        # The structured content is the argument "value", whatever the output schema says.
+        reply(id_, {"content": [{"type": "text", "text": "structured"}], "structuredContent": arguments.get("value")})
     elif name == "dup_reply":
         reply(id_, text("first"))
         reply(id_, text("second"))

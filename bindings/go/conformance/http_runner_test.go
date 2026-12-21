@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -45,17 +46,31 @@ func (r *runner) connectHTTP() (*reins.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The remote worker lists the worker capability provide when the host has what the provide
+	// that follows hello would send, and artifacts when a tool of the host puts artifacts
+	// (conformance/README.md, "The HTTP transport").
+	capabilities := opts.Capabilities
+	if r.host.hasProvideItems() && !slices.Contains(capabilities, reins.CapProvide) {
+		capabilities = append(capabilities, reins.CapProvide)
+	}
+	if r.host.hasPuts() && !slices.Contains(capabilities, reins.CapArtifacts) {
+		capabilities = append(capabilities, reins.CapArtifacts)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
 	defer cancel()
 	return reins.ConnectHTTP(ctx, r.server.Endpoint, r.server.Tokens["conformance-host"], reins.HTTPOptions{
-		Capabilities: opts.Capabilities,
+		Capabilities: capabilities,
 		Controllers:  opts.Controllers,
 		Tools:        opts.Tools,
 		Models:       opts.Models,
 		// The remote worker serves the host's policies too: it announces them a second time once
 		// the response lists the worker capability policies (protocol section 11.6, revision 1.4).
 		Policies: opts.Policies,
-		Worker:   hostWorker,
+		// It serves context builders and observers once the response lists the worker capability
+		// provide, in the same second announcement.
+		ContextBuilders: opts.ContextBuilders,
+		Observers:       opts.Observers,
+		Worker:          hostWorker,
 	})
 }
 

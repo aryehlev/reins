@@ -50,7 +50,11 @@ fn run_with(
         .path()
         .canonicalize()
         .map_err(|error| format!("the scratch directory: {error}"))?;
-    let scenario = substitute(scenario, &placeholders(scenario, &root)?);
+    let values = placeholders(scenario, &root)?;
+    let scenario = substitute(scenario, &values);
+    if let Some(missing) = missing_program(&scenario, &values) {
+        return Err(missing);
+    }
     for (path, content) in scenario["files"].as_object().cloned().unwrap_or_default() {
         let target = root.join(&path);
         if let Some(parent) = target.parent() {
@@ -209,6 +213,59 @@ fn on_path(program: &str) -> Option<PathBuf> {
     std::env::split_paths(&path)
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
+}
+
+/// The programs and scripts that workers of the scenario run from the repository (`{repo}`) or
+/// from the Go test workers (`{gobin}`) and that do not exist, as the problem to report (named
+/// with their placeholder): without them the workers would only fail their handshakes. The
+/// commands are those of `remote_workers` and of the `config.workers` of every step.
+fn missing_program(scenario: &Value, placeholders: &[(&str, String)]) -> Option<String> {
+    let mut roots: Vec<(&str, &str)> = placeholders
+        .iter()
+        .filter(|(placeholder, _)| matches!(*placeholder, "{repo}" | "{gobin}"))
+        .map(|(placeholder, value)| (*placeholder, value.as_str()))
+        .collect();
+    // `{gobin}` is inside the repository (cargo's scratch directory): the longer root first.
+    roots.sort_by_key(|(_, root)| std::cmp::Reverse(root.len()));
+    let mut commands: Vec<&Value> = scenario["remote_workers"]
+        .as_object()
+        .into_iter()
+        .flat_map(|workers| workers.values())
+        .map(|worker| &worker["command"])
+        .collect();
+    for step in scenario["steps"].as_array().into_iter().flatten() {
+        commands.extend(
+            step["config"]["workers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|workers| workers.values())
+                .map(|worker| &worker["command"]),
+        );
+    }
+    let mut missing: Vec<String> = Vec::new();
+    for word in commands
+        .into_iter()
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let Some((placeholder, rest)) = roots
+            .iter()
+            .find_map(|(placeholder, root)| Some((*placeholder, word.strip_prefix(root)?)))
+        else {
+            continue;
+        };
+        let named = format!("{placeholder}{rest}");
+        if !Path::new(word).exists() && !missing.contains(&named) {
+            missing.push(named);
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "the scenario's workers run programs that do not exist: {}",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Replace the placeholders in every string.
@@ -623,6 +680,25 @@ impl Runner {
                 call(&peer()?, "artifact", params)?
             }
             "read_artifact" => read_artifact(&peer()?, &run, &step["ref"])?,
+            "provide" => {
+                // The host serves what the step adds before the runtime learns of it, and stops
+                // serving what it withdraws; a provide that fails changes nothing.
+                let provides = step.get("provides").cloned().unwrap_or(Value::Null);
+                let withdraw = step.get("withdraw").cloned().unwrap_or(Value::Null);
+                let mut params = json!({});
+                if !provides.is_null() {
+                    params["provides"] = self.host.provide_items(&provides);
+                }
+                if !withdraw.is_null() {
+                    params["withdraw"] = withdraw.clone();
+                }
+                let before = self.host.provide(&provides, &withdraw);
+                let outcome = call(&peer()?, "provide", params)?;
+                if outcome.is_err() {
+                    self.host.restore(before);
+                }
+                outcome
+            }
             "await" => Ok(wait_for(&peer()?, &run, step)?),
             "calls" => {
                 let kind = step["kind"].as_str().unwrap_or_default();
@@ -766,15 +842,6 @@ impl Runner {
         // The host's policies are served by its remote worker with the worker capability
         // `policies` and the double announcement of section 11.6 (revision 1.4): see
         // `http::Bridge`. A policy of kind `host` is not rewritten.
-        let params = self.host.hello_params();
-        let controllers: Vec<String> = params["provides"]["controllers"]
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter_map(|item| item["name"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
         let host = self.host.clone();
         let server = self.server().map_err(CallError::Broken)?;
         let (bridge, reader, writer) = Bridge::new(
@@ -782,7 +849,6 @@ impl Runner {
             &server.token("conformance-host"),
             host.clone(),
             Some(http::HOST_WORKER),
-            controllers,
         );
         let peer = Peer::new(Box::new(reader), Box::new(writer), host, true);
         let mut conn = Conn {
@@ -823,8 +889,7 @@ impl Runner {
         } else {
             server.token(name)
         };
-        let (bridge, reader, writer) =
-            Bridge::new(&server.address(), &token, host.clone(), None, Vec::new());
+        let (bridge, reader, writer) = Bridge::new(&server.address(), &token, host.clone(), None);
         let peer = Peer::new(Box::new(reader), Box::new(writer), host, true);
         http.principals.insert(
             principal.to_owned(),
@@ -885,6 +950,22 @@ impl Runner {
         }
         conn.negotiated = negotiate(&self.host.capabilities(), &hello["capabilities"]);
         conn.hello = hello;
+        // The provide that follows hello (protocol sections 3.2 and 8.15, revision 1.4): what
+        // hello cannot carry, when both sides list `provide`. Over HTTP the bridge's remote
+        // worker announces it instead (its second announcement), so nothing is sent here.
+        if conn.bridge.is_none() && conn.negotiated.iter().any(|name| name == "provide") {
+            let provides = self.host.follow_up_provides();
+            if !provides.is_empty() {
+                conn.peer
+                    .call("provide", json!({"provides": provides}))
+                    .map_err(|error| match error {
+                        CallError::Protocol(error) => CallError::Broken(format!(
+                            "the provide that follows hello failed: {error}"
+                        )),
+                        broken => broken,
+                    })?;
+            }
+        }
         Ok(())
     }
 
@@ -1590,6 +1671,41 @@ mod tests {
         assert!(broken
             .unwrap_err()
             .starts_with("go build of the Go test workers failed"));
+    }
+
+    /// A worker program missing from the repository or from `{gobin}` (which is inside it) is
+    /// reported by its placeholder, once, with the others; programs outside both are not checked.
+    #[test]
+    fn missing_worker_programs_are_named() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().to_string_lossy().into_owned();
+        let gobin = repo.path().join("target/gobin");
+        std::fs::create_dir_all(&gobin).unwrap();
+        std::fs::write(repo.path().join("present.py"), "").unwrap();
+        let values = vec![
+            ("{repo}", root.clone()),
+            ("{gobin}", gobin.to_string_lossy().into_owned()),
+        ];
+        let worker = |command: Vec<String>| serde_json::json!({"command": command});
+        let scenario = serde_json::json!({
+            "remote_workers": {"remote": worker(vec![format!("{root}/target/gobin/remote")])},
+            "steps": [
+                {"op": "start", "config": {"workers": {
+                    "a": worker(vec!["/usr/bin/python3".into(), format!("{root}/present.py")]),
+                    "b": worker(vec!["/usr/bin/python3".into(), format!("{root}/absent.py")]),
+                }}},
+                {"op": "start", "config": {"workers": {
+                    "c": worker(vec![format!("{root}/target/gobin/remote")]),
+                }}},
+            ],
+        });
+        assert_eq!(
+            super::missing_program(&scenario, &values).unwrap(),
+            "the scenario's workers run programs that do not exist: {gobin}/remote, {repo}/absent.py"
+        );
+        std::fs::write(gobin.join("remote"), "").unwrap();
+        std::fs::write(repo.path().join("absent.py"), "").unwrap();
+        assert_eq!(super::missing_program(&scenario, &values), None);
     }
 
     #[test]

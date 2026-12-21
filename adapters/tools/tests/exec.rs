@@ -391,11 +391,13 @@ async fn without_a_launcher_the_sandbox_is_unavailable() {
     assert!(matches!(error, ExecError::Invalid(_)), "{error:?}");
 }
 
-/// Review finding: a child that starts a new session leaves the command's process group, so
-/// the group kill does not reach it. At the `process` level that is a documented limit (the
-/// sandbox half, where such children die with the command, is in `tests/sandbox.rs`).
+/// A child that starts a new session leaves the command's process group, so the group kill
+/// does not reach it. Without a launcher (and on macOS, which has no subreaper) that is a
+/// documented limit. On Linux with a launcher such children die: the launcher is a child
+/// subreaper (`tests/launch.rs`, `children_in_a_new_session_die_*`); in the sandbox they die
+/// with the command's PID namespace (`tests/sandbox.rs`).
 #[tokio::test]
-async fn children_in_a_new_session_outlive_the_process_level() {
+async fn children_in_a_new_session_outlive_a_command_without_a_launcher() {
     let has_setsid = std::process::Command::new("setsid")
         .arg("true")
         .status()

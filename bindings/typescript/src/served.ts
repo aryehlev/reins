@@ -3,6 +3,7 @@
 // requests; the client answers them.
 
 import { type ErrorObject, ReinsError } from "./errors.ts";
+import type { CallArtifacts, RunInfo } from "./extensions.ts";
 import {
   JsonNumber,
   type JsonObject,
@@ -94,6 +95,18 @@ export interface DecideCall {
    * TimeoutError), and when the client closes.
    */
   signal: AbortSignal;
+  /**
+   * The run as the runtime resolved it (capability run_info, revision 1.4): its tools, the chat
+   * features of its model roles, verify, grants and the controller's options; absent without the
+   * capability. It is never stored: a controller must not let it change earlier actions.
+   */
+  runInfo?: RunInfo;
+  /**
+   * The artifacts of the request (section 7.10, revision 1.4): a controller reads the artifacts
+   * the request names (put is conflict not_in_flight); absent when the connection does not serve
+   * them (decideCall).
+   */
+  artifacts?: CallArtifacts;
   /** The request as it arrived, numbers kept exactly (script controllers journal it). */
   readonly raw: { input: Tree; state: Tree; event: Tree };
 }
@@ -267,6 +280,12 @@ export interface ToolCall {
   deadline: number;
   /** Aborted on a cancel notification, at the deadline, and when the client closes. */
   signal: AbortSignal;
+  /**
+   * The artifacts of the call (section 7.10, revision 1.4): put creates an artifact the call may
+   * return or read, read reads one the call names or created. Absent when the connection does not
+   * serve them.
+   */
+  artifacts?: CallArtifacts;
 }
 
 /** What a tool returns: a value (absent means null) and evidence, which the engine binds. */
@@ -344,6 +363,11 @@ export function chatRequest(call: ModelCall): ChatRequest {
 export interface ModelProvider {
   call(call: ModelCall, delta: (delta: unknown) => void): unknown;
   description?: string;
+  /**
+   * The chat features the provider supports (ChatFeature, revision 1.4), provided with provide
+   * (Client.provision) and listed by a worker.
+   */
+  features?: readonly string[];
 }
 
 /** A model provider as a function. */
@@ -429,11 +453,49 @@ export const Stop = {
   Refusal: "refusal",
 } as const;
 
-/** A content block: text, a tool call the model proposed (tool_use), or its result. */
+/** The media types an image block may hold (section 7.7, revision 1.4). */
+export const IMAGE_MEDIA_TYPES: readonly string[] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+/** The media types a document block may hold (section 7.7, revision 1.4). */
+export const DOCUMENT_MEDIA_TYPES: readonly string[] = ["application/pdf", "text/plain"];
+
+/**
+ * Where the bytes of an image or a document come from (MediaSource, revision 1.4): base64 data
+ * with its media type, an artifact of the run (or of a descendant, run), or text (documents).
+ */
+export type MediaSource =
+  | { type: "base64"; media_type: string; data: string }
+  | { type: "artifact"; ref: string; run?: string }
+  | { type: "text"; media_type: string; data: string };
+
+/** An image block (revision 1.4; a model role needs the feature image). */
+export interface ImageBlock {
+  type: "image";
+  source: MediaSource;
+}
+
+/** A document block (revision 1.4; a model role needs the feature document). */
+export interface DocumentBlock {
+  type: "document";
+  source: MediaSource;
+  title?: string;
+}
+
+/** A text block. */
+export interface TextBlock {
+  type: "text";
+  text: string;
+}
+
+/**
+ * A content block: text, a tool call the model proposed (tool_use), its result (text, or text and
+ * images since revision 1.4), an image or a document.
+ */
 export type ContentBlock =
-  | { type: "text"; text: string }
+  | TextBlock
   | { type: "tool_use"; id: string; name: string; input: JsonObject }
-  | { type: "tool_result"; tool_use_id: string; content: string | { type: "text"; text: string }[]; is_error?: boolean };
+  | { type: "tool_result"; tool_use_id: string; content: string | (TextBlock | ImageBlock)[]; is_error?: boolean }
+  | ImageBlock
+  | DocumentBlock;
 
 /** One message of a conversation: content is a string or a list of blocks. */
 export interface Message {
@@ -449,6 +511,17 @@ export interface ChatTool {
   input_schema: JsonValue;
 }
 
+/**
+ * A structured output request (section 7.7, revision 1.4): the answer's structured member is one
+ * JSON value that satisfies schema (a JSON Schema: an object or a boolean). A model role needs the
+ * feature structured.
+ */
+export interface StructuredRequest {
+  name: string;
+  schema: JsonValue | object;
+  description?: string;
+}
+
 /** The canonical args of a model action. */
 export interface ChatRequest {
   system?: string;
@@ -458,6 +531,8 @@ export interface ChatRequest {
   temperature?: number;
   stop?: string[];
   options?: Record<string, JsonObject>;
+  /** Revision 1.4: ask for one structured value. */
+  structured?: StructuredRequest;
 }
 
 /**
@@ -476,6 +551,11 @@ export interface ChatOutput {
   tool_calls: ProposedCall[];
   stop: string;
   usage: ModelUsage;
+  /**
+   * The structured value of a structured request (revision 1.4). Absent: the model gave none;
+   * null, false and 0 are values.
+   */
+  structured?: JsonValue;
   raw?: Record<string, JsonValue>;
 }
 
@@ -509,6 +589,50 @@ export function toolResultBlock(toolUseID: string, text: string, isError = false
   return isError
     ? { type: "tool_result", tool_use_id: toolUseID, content: text, is_error: true }
     : { type: "tool_result", tool_use_id: toolUseID, content: text };
+}
+
+/** A media source of base64 data. */
+export function base64Source(mediaType: string, data: Uint8Array): MediaSource {
+  return { type: "base64", media_type: mediaType, data: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
+}
+
+/** A media source naming an artifact of the run, or of a descendant run. */
+export function artifactSource(ref: string, run?: string): MediaSource {
+  return run === undefined ? { type: "artifact", ref } : { type: "artifact", ref, run };
+}
+
+/** A media source of plain text (documents). */
+export function textSource(text: string): MediaSource {
+  return { type: "text", media_type: "text/plain", data: text };
+}
+
+/** The bytes of a base64 or text media source; an artifact source has none here. */
+export function mediaBytes(source: MediaSource): Uint8Array {
+  if (source.type === "base64") return new Uint8Array(Buffer.from(source.data, "base64"));
+  if (source.type === "text") return new TextEncoder().encode(source.data);
+  throw new TypeError(`reins: the media source names the artifact ${source.ref}; read it with readArtifact`);
+}
+
+/** An image block of bytes. */
+export function imageFromBytes(mediaType: string, data: Uint8Array): ImageBlock {
+  return { type: "image", source: base64Source(mediaType, data) };
+}
+
+/** A user message of content blocks. */
+export function userBlocks(...blocks: ContentBlock[]): Message {
+  return { role: "user", content: blocks };
+}
+
+/** The result of a proposed tool call as text and image parts (revision 1.4). */
+export function toolResultParts(toolUseID: string, parts: readonly (TextBlock | ImageBlock)[], isError = false): ContentBlock {
+  for (const part of parts) {
+    if (part === null || typeof part !== "object" || (part.type !== "text" && part.type !== "image")) {
+      throw new TypeError("reins: a tool result holds text and image blocks only");
+    }
+  }
+  return isError
+    ? { type: "tool_result", tool_use_id: toolUseID, content: [...parts], is_error: true }
+    : { type: "tool_result", tool_use_id: toolUseID, content: [...parts] };
 }
 
 /** Checks that a value is a JSON object (null and undefined are {}) and returns its tree. */
@@ -587,6 +711,7 @@ export function decideCall(request: string | TreeObject, signal: AbortSignal = n
     signals: toPlain(message["signals"] ?? []) as unknown as Signal[],
     ...(message["budget"] !== undefined ? { budget: toPlain(message["budget"]) as unknown as BudgetRemaining } : {}),
     ...(deadlineMs !== undefined ? { deadlineMs, deadline: Date.now() + deadlineMs } : {}),
+    ...(isTreeObject(message["run_info"]) ? { runInfo: toPlain(message["run_info"]) as unknown as RunInfo } : {}),
     signal,
     raw: { input, state, event },
   };

@@ -648,13 +648,27 @@ impl McpServer {
             description = format!("{} ...", cut(&description, MAX_DESCRIPTION_BYTES));
         }
         let input_schema = JsonSchema::new(input).map_err(|error| error.to_string())?;
+        // The spec declares the whole value; the adapter checks the structured content itself
+        // either way.
+        let declared = match tool.get("outputSchema") {
+            Some(schema) if output_schema.is_some() => {
+                let declared = output_spec(schema);
+                if declared.is_none() {
+                    self.say(&format!(
+                        "the outputSchema of the tool {name} cannot be declared in its specification; the adapter still checks its structured content"
+                    ));
+                }
+                declared
+            }
+            _ => None,
+        };
         Ok(ToolDef {
             mcp_name: name.to_owned(),
             spec: ToolSpec {
                 name: reins_name,
                 description,
                 input_schema,
-                output_schema: None,
+                output_schema: declared,
                 effects: self.config.effects_of(name),
                 idempotent: self.config.idempotent_of(name),
                 isolation: None,
@@ -698,6 +712,8 @@ impl McpServer {
             server: &self.name,
             tool: &tool.mcp_name,
             run: &call.run,
+            artifacts: call.artifacts.as_ref(),
+            #[allow(deprecated)]
             store: self.options.artifacts.as_ref(),
             inline_bytes: self.options.max_inline_bytes,
             output_schema: tool.output_schema.as_ref(),
@@ -1073,6 +1089,109 @@ impl McpServer {
     }
 }
 
+/// Where the wrapper of [`output_spec`] keeps the server's output schema.
+const SERVER_OUTPUT: &str = "#/$defs/mcp_output";
+
+/// The `output_schema` of the [`ToolSpec`] of a tool whose server declares `schema` (which
+/// [`compile`] accepted) as its `outputSchema`: a schema of the whole value the adapter returns
+/// (`content`, `more_content`, and `structured` or `structured_artifact`), whose `structured`
+/// must satisfy the server's schema.
+///
+/// The server's schema is kept under `$defs/mcp_output` as part of the wrapper's own resource:
+/// its root `$id` is dropped and its `$schema` moves to the wrapper's root, and every `$ref`
+/// and `$dynamicRef` that points into it by JSON Pointer (`#` or `#/...`) is made to point to
+/// the same place under `#/$defs/mcp_output`. (An embedded resource with an `$id` of its own
+/// would keep the references as they are, but [`check_cost`](reins_protocol::schema::check_cost)
+/// cannot follow one.) The references [`compile`] accepted are all of that form or an anchor
+/// (`#name`), which needs no change. `None` when the schema uses `$recursiveRef` (which always
+/// means the root), or when the wrapper does not compile offline or does not pass the cost
+/// check.
+fn output_spec(schema: &Value) -> Option<JsonSchema> {
+    let Value::Object(server) = schema else {
+        return None;
+    };
+    let mut server = server.clone();
+    server.remove("$id");
+    let dialect = server.remove("$schema");
+    let mut server = Value::Object(server);
+    if !retarget(&mut server) {
+        return None;
+    }
+    let mut wrapper = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "content": {"type": "array"},
+            "more_content": {"type": "object"},
+            "structured": {"$ref": SERVER_OUTPUT},
+            "structured_artifact": {"type": "object"},
+        },
+        "required": ["content"],
+        "additionalProperties": false,
+        "$defs": {"mcp_output": server},
+    });
+    if let Some(dialect) = dialect {
+        wrapper["$schema"] = dialect;
+    }
+    CompiledSchema::compile(&wrapper).ok()?;
+    reins_protocol::schema::check_cost(&wrapper).ok()?;
+    JsonSchema::new(wrapper).ok()
+}
+
+/// Make the references of the subschema `schema` of a server's output schema that point into
+/// it by JSON Pointer point under [`SERVER_OUTPUT`], in it and in every subschema under it (the
+/// keywords the cost check follows; values such as `const` or `default` are left alone). False
+/// when it uses `$recursiveRef`.
+fn retarget(schema: &mut Value) -> bool {
+    let Value::Object(object) = schema else {
+        return true;
+    };
+    if object.contains_key("$recursiveRef") {
+        return false;
+    }
+    for keyword in ["$ref", "$dynamicRef"] {
+        if let Some(Value::String(reference)) = object.get_mut(keyword) {
+            if reference == "#" {
+                *reference = SERVER_OUTPUT.to_owned();
+            } else if let Some(pointer) = reference.strip_prefix("#/") {
+                *reference = format!("{SERVER_OUTPUT}/{pointer}");
+            }
+        }
+    }
+    let mut every = true;
+    for (keyword, value) in object.iter_mut() {
+        match keyword.as_str() {
+            "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contentSchema"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "propertyNames"
+            | "additionalItems"
+            | "contains"
+            | "unevaluatedItems" => every &= retarget(value),
+            "items" => match value {
+                Value::Array(items) => every &= items.iter_mut().all(retarget),
+                item => every &= retarget(item),
+            },
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Value::Array(items) = value {
+                    every &= items.iter_mut().all(retarget);
+                }
+            }
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas"
+            | "dependencies" => {
+                if let Value::Object(members) = value {
+                    every &= members.values_mut().all(retarget);
+                }
+            }
+            _ => {}
+        }
+    }
+    every
+}
+
 /// Compile a schema of a tool, within the size and depth bounds.
 fn compile(schema: &Value) -> Result<CompiledSchema, String> {
     let bytes = schema.to_string().len();
@@ -1096,5 +1215,93 @@ fn depth(value: &Value) -> usize {
         Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
         Value::Object(members) => 1 + members.values().map(depth).max().unwrap_or(0),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A schema whose error reports double at every level (the cost check refuses it).
+    fn doubling(levels: usize) -> Value {
+        let mut defs = Map::new();
+        for level in 0..levels {
+            let next = format!("#/$defs/a{}", level + 1);
+            defs.insert(
+                format!("a{level}"),
+                json!({"anyOf": [{"$ref": next}, {"$ref": next}]}),
+            );
+        }
+        defs.insert(format!("a{levels}"), json!({"type": "string"}));
+        json!({"type": "object", "$defs": defs, "properties": {"x": {"$ref": "#/$defs/a0"}}})
+    }
+
+    #[test]
+    fn uncompilable_output_schema_leaves_it_empty() {
+        // A reference outside the document is never fetched: the wrapper does not compile.
+        // (The adapter does not offer such a tool at all: its own check needs the schema.)
+        let remote =
+            json!({"type": "object", "properties": {"x": {"$ref": "https://example.com/x.json"}}});
+        assert!(compile(&remote).is_err());
+        assert!(output_spec(&remote).is_none());
+        // $recursiveRef always means the root of its resource, which the wrapper moves.
+        let recursive = json!({"type": "object", "properties": {"next": {"$recursiveRef": "#"}}});
+        assert!(compile(&recursive).is_ok());
+        assert!(output_spec(&recursive).is_none());
+        // A plain schema is declared.
+        assert!(output_spec(&json!({"type": "object"})).is_some());
+    }
+
+    #[test]
+    fn costly_output_schema_is_not_declared() {
+        let costly = doubling(40);
+        assert!(CompiledSchema::compile(&costly).is_ok());
+        assert!(reins_protocol::schema::check_cost(&costly).is_err());
+        assert!(output_spec(&costly).is_none());
+        // Few enough levels pass, and the wrapper is declared.
+        assert!(output_spec(&doubling(4)).is_some());
+    }
+
+    #[test]
+    fn references_are_retargeted_but_values_are_not() {
+        let schema = json!({
+            "$id": "https://example.com/out.json",
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {"item": {"$anchor": "item", "type": "integer"}},
+            "properties": {
+                "a": {"$ref": "#/$defs/item"},
+                "b": {"items": {"$ref": "#item"}},
+                "self": {"$ref": "#"},
+                "const": {"const": {"$ref": "#/$defs/item"}},
+                "default": {"type": "object", "default": {"$ref": "#"}},
+            },
+        });
+        let declared = output_spec(&schema).unwrap().into_value();
+        assert_eq!(
+            declared["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        let inner = &declared["$defs"]["mcp_output"];
+        assert!(inner.get("$id").is_none() && inner.get("$schema").is_none());
+        let properties = &inner["properties"];
+        assert_eq!(properties["a"]["$ref"], "#/$defs/mcp_output/$defs/item");
+        assert_eq!(properties["b"]["items"]["$ref"], "#item");
+        assert_eq!(properties["self"]["$ref"], "#/$defs/mcp_output");
+        assert_eq!(
+            properties["const"]["const"],
+            json!({"$ref": "#/$defs/item"})
+        );
+        assert_eq!(properties["default"]["default"], json!({"$ref": "#"}));
+        let compiled = CompiledSchema::compile(&declared).unwrap();
+        assert!(compiled.reports_details());
+        let value = |structured: Value| json!({"content": [], "structured": structured});
+        assert!(compiled.is_valid(&value(json!({"a": 1, "b": [2], "self": {"a": 3}}))));
+        assert!(compiled.is_valid(&value(json!({"const": {"$ref": "#/$defs/item"}}))));
+        assert!(!compiled.is_valid(&value(json!({"self": {"a": "x"}}))));
+        assert!(!compiled.is_valid(&value(json!({"b": ["x"]}))));
+        assert!(!compiled.is_valid(&value(json!({"const": 1}))));
     }
 }

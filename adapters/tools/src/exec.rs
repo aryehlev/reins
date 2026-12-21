@@ -17,11 +17,15 @@
 //! * a **timeout**, after which the command's whole process group is killed (`SIGKILL`); the
 //!   group is also killed when the command exits, so that background children cannot keep
 //!   running or hold the output pipes open. A child that leaves the group (`setsid`, Python's
-//!   `start_new_session=True`, daemons) is not reached by this at the `none` and `process`
-//!   levels and can outlive the command; at the `sandbox` level the command runs as PID 1 of
-//!   its own PID namespace, and every process in it is killed when the command ends. On
-//!   Windows the command's tree is in a kill-on-close job object (`reins-sys`), the launcher's
-//!   or, without a launcher, one of its own assigned right after it starts;
+//!   `start_new_session=True`, daemons) is not reached by the group kill. On Linux with a
+//!   launcher it is reached all the same at the `none` and `process` levels: the launcher is
+//!   a child subreaper and kills every descendant when the command ends, and at the deadline
+//!   and on cancellation the executor has every descendant of the launcher killed
+//!   ([`crate::launch::end_descendants`]) before it kills the group. Without a launcher, and
+//!   on macOS, such a child can outlive the command. At the `sandbox` level the command runs
+//!   as PID 1 of its own PID namespace, and every process in it is killed when the command
+//!   ends. On Windows the command's tree is in a kill-on-close job object (`reins-sys`), the
+//!   launcher's or, without a launcher, one of its own assigned right after it starts;
 //! * **output caps**: each of stdout and stderr keeps its first and last bytes up to
 //!   [`ExecConfig::max_output_bytes`] and counts the rest, with a truncation marker in between;
 //! * **cancellation** through core's [`CancelToken`]: the group is killed and the call returns
@@ -699,6 +703,18 @@ impl Executor {
             _ = tokio::time::sleep(command.timeout) => Ended::TimedOut,
             _ = cancel.cancelled() => Ended::Cancelled,
         };
+        // At the deadline and on cancellation the launcher is still running: every descendant
+        // of it ends first, those that left the group (`setsid`) included, which were
+        // reparented to the launcher, a child subreaper on Linux. Killing the group first would
+        // end the launcher and hand them to a process above it.
+        #[cfg(target_os = "linux")]
+        if let (Some(pid), Some(_), false) = (
+            pid,
+            &self.config.launcher,
+            matches!(ended, Ended::Exited(_)),
+        ) {
+            let _ = tokio::task::spawn_blocking(move || crate::launch::end_descendants(pid)).await;
+        }
         // Whatever happened, nothing of the command's process group survives it.
         #[cfg(windows)]
         drop(job);

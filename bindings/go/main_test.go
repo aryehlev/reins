@@ -143,6 +143,18 @@ func (tr *tracer) transcript() []string {
 	return append([]string(nil), tr.lines...)
 }
 
+// sent reports whether the binding sent a host request with the op.
+func (tr *tracer) sent(op string) bool {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	for _, line := range tr.lines {
+		if strings.HasPrefix(line, "send ") && strings.Contains(line, `"op":"`+op+`"`) {
+			return true
+		}
+	}
+	return false
+}
+
 // validateOutbound checks a line the host sent: a host request, a decide reply, an invoke
 // reply, a delta or an error reply.
 func validateOutbound(line []byte) error {

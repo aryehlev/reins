@@ -27,12 +27,37 @@ object per line with its process ID, and answers (protocol sections 3 and 7):
 The worker lists the capabilities in the variable WORKER_CAPABILITIES, separated by commas (none
 when it is not set). A `cancel` notification is logged and not answered.
 
+With the variable WORKER_HOLD set, the worker never answers a `decide` and also provides the
+controllers `hold` and `hold_signal` (revision 1.4). When its capabilities name `provide`, or
+when WORKER_HOLD is `always` (a worker that breaks the schema), `hold_signal` declares the
+capability `signal` as its own (protocol section 3.2).
+
 When that list names the worker capability `policies` (revision 1.4), the worker also provides
 the policies `review` and `silent`:
 
 * `policy:review` allows the tool `pid`, defers `environment` to an approval, and denies every
   other tool;
 * `policy:silent` never answers.
+
+When it names `provide` (revision 1.4, section 7.9), the worker also provides the context
+builder `ctx`, which puts the message "Context from the test worker." before the model action's
+messages and reports one item, and the observer `watch`, which answers every batch with `{}`
+(the batches are in the log).
+
+When it names `artifacts` (revision 1.4, section 7.10), the worker also provides, each sending
+the runtime the requests `artifact` and `put_artifact` and answering with their replies:
+
+* the tool `save`, which puts `args.content` (kind `args.kind`, default `text`) naming its own
+  call, then reads the artifact back: `{"put": reply, "read": reply}`;
+* the tool `peek`, which reads `args.ref` (with `run`, `offset`, `limit` when given; with
+  `args.reversed`, the reverse of that string, which is then not in its arguments) naming its
+  own call, or `args.invoke` when given: `{"read": reply}`;
+* the model `look`, which reads `args.ref` naming its own call and answers a chat reply whose
+  text is the JSON of the reply;
+* the controller `reader`, which saves an artifact with the tool `save`, then in its next
+  decision reads the artifact named in the tool's value and `input.x` and tries a put, each
+  naming the decide request, has the tool `peek` read the artifact by `reversed`, and finishes
+  with `{"ref", "read", "x", "put", "hidden"}`: the replies.
 """
 
 import json
@@ -117,6 +142,20 @@ if SANDBOX is not None:
 PROVIDES = {"tools": TOOLS, "models": [{"name": "echo"}], "controllers": [{"name": "flaky"}]}
 if "policies" in CAPABILITIES:
     PROVIDES["policies"] = [{"name": "review"}, {"name": "silent"}]
+if "provide" in CAPABILITIES:
+    PROVIDES["context_builders"] = [{"name": "ctx"}]
+    PROVIDES["observers"] = [{"name": "watch"}]
+# WORKER_ASK_ANYWAY: the artifact tools without the capability (a worker that breaks the rule).
+if "artifacts" in CAPABILITIES or os.environ.get("WORKER_ASK_ANYWAY"):
+    TOOLS += [tool("save"), tool("peek")]
+    PROVIDES["models"].append({"name": "look"})
+    PROVIDES["controllers"].append({"name": "reader"})
+HOLD = os.environ.get("WORKER_HOLD")
+if HOLD is not None:
+    signalling = {"name": "hold_signal"}
+    if "provide" in CAPABILITIES or HOLD == "always":
+        signalling["capabilities"] = ["signal"]
+    PROVIDES["controllers"] += [{"name": "hold"}, signalling]
 
 
 def log(message):
@@ -133,8 +172,44 @@ def value(request, result):
     send({"v": 1, "id": request["id"], "value": result})
 
 
+# Messages read while waiting for the reply to one of the worker's own requests.
+PENDING = []
+ASKED = [0]
+
+
+def ask(op, params):
+    """Send the runtime the request `op` and wait for its reply (an object with `result` or
+    `error`); what else arrives meanwhile is handled afterwards."""
+    ASKED[0] += 1
+    rid = "w%d" % ASKED[0]
+    send({"v": 1, "id": rid, "op": op, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            sys.exit(0)
+        message = json.loads(line)
+        if message.get("id") == rid and "op" not in message:
+            return message
+        PENDING.append(message)
+
+
+def chat(text):
+    return {"text": text, "tool_calls": [], "stop": "end", "usage": {"input_tokens": 1, "output_tokens": 1}}
+
+
 def invoke(request):
     capability = request["capability"]
+    if capability == "context:ctx":
+        assembled = dict(request["args"]["args"])
+        first = {"role": "user", "content": "Context from the test worker."}
+        assembled["messages"] = [first] + list(assembled.get("messages", []))
+        items = [{"source": "worker", "ref": "tool_worker", "bytes": 29, "tokens": 5, "selected": True}]
+        return value(request, {"args": assembled, "items": items, "tokens": 5})
+    if capability == "observer:watch":
+        return value(request, {})
+    if capability == "model:look":
+        answer = ask("artifact", {"invoke": request["id"], "ref": request["args"].get("ref", "none")})
+        return value(request, chat(json.dumps(answer, sort_keys=True)))
     if capability == "model:echo":
         return value(request, {"args": request["args"], "options": request.get("options")})
     if capability == "policy:silent":
@@ -195,6 +270,26 @@ def invoke(request):
             finally:
                 client.close()
         return value(request, answer)
+    if name == "save":
+        args = request.get("args") or {}
+        put = {"invoke": request["id"], "kind": args.get("kind", "text"), "content": args.get("content", "")}
+        for member in ("encoding", "media_type"):
+            if member in args:
+                put[member] = args[member]
+        answer = {"put": ask("put_artifact", put)}
+        if "result" in answer["put"]:
+            reference = answer["put"]["result"]["ref"]
+            answer["read"] = ask("artifact", {"invoke": request["id"], "ref": reference})
+        return value(request, answer)
+    if name == "peek":
+        args = request.get("args") or {}
+        params = {"invoke": args.get("invoke", request["id"])}
+        for member in ("ref", "run", "offset", "limit"):
+            if member in args:
+                params[member] = args[member]
+        if "reversed" in args:
+            params["ref"] = args["reversed"][::-1]
+        return value(request, {"read": ask("artifact", params)})
     if name == "progress":
         send({"v": 1, "id": request["id"], "delta": {"step": 1}})
         send({"v": 1, "id": request["id"], "delta": {"step": 2}})
@@ -203,7 +298,35 @@ def invoke(request):
     return None
 
 
+def reader(request):
+    """The controller `reader` (see the module's documentation)."""
+    state = request.get("state") or {}
+    step = state.get("step", 0)
+    if step == 0:
+        action = {"type": "tool", "name": "save", "args": {"content": "hello artifacts"}}
+        state = {"step": 1}
+    elif step == 1:
+        reference = request["event"]["value"]["put"]["result"]["ref"]
+        state = {
+            "step": 2,
+            "ref": reference,
+            "read": ask("artifact", {"invoke": request["id"], "ref": reference}),
+            "x": ask("artifact", {"invoke": request["id"], "ref": request["input"]["x"]}),
+            "put": ask("put_artifact", {"invoke": request["id"], "kind": "text", "content": "no"}),
+        }
+        action = {"type": "tool", "name": "peek", "args": {"reversed": reference[::-1]}}
+    else:
+        output = {key: state[key] for key in ("ref", "read", "x", "put")}
+        output["hidden"] = request["event"]["value"]["read"]
+        action = {"type": "finish", "output": output}
+    send({"v": 1, "id": request["id"], "state": state, "action": action})
+
+
 def decide(request):
+    if request.get("controller") == "reader":
+        return reader(request)
+    if HOLD is not None:
+        return
     if not os.path.exists(CONTROLLER_MARKER):
         with open(CONTROLLER_MARKER, "w", encoding="utf-8") as file:
             file.write("crashed once\n")
@@ -216,8 +339,14 @@ def decide(request):
 def main():
     if SANDBOX is not None:
         log({"started": True, "sandboxed": sandboxed()})
-    for line in sys.stdin:
-        message = json.loads(line)
+    while True:
+        if PENDING:
+            message = PENDING.pop(0)
+        else:
+            line = sys.stdin.readline()
+            if not line:
+                break
+            message = json.loads(line)
         log(message)
         op = message.get("op")
         if op == "hello":

@@ -20,8 +20,9 @@ import {
   utf8Length,
 } from "./json.ts";
 import { def, validator } from "./internal/schema.ts";
+import { type RunInfo, runInfoFeatures, runInfoHasTool, runInfoVerifyRequire } from "./extensions.ts";
 import type { Action, ChildResult, ChildSpec, Controller, DecideCall, Decision, EmitItem, SpawnedChild } from "./served.ts";
-import type { BoundEvidence } from "./types.ts";
+import type { BoundEvidence, ToolSpec } from "./types.ts";
 
 /**
  * The default bound of the state a script controller writes: 1 MiB, measured as the length in
@@ -43,8 +44,8 @@ export const MAX_MCP_ROUNDS = 64;
 
 /**
  * The protocol capabilities a script controller uses, the same as the Rust and Go script
- * controllers': children (spawn and join), not signal (a signal's arrival is not part of the
- * journal), verify or budget.
+ * controllers': children (spawn and join) and run_info (ctx.runInfo, never journaled), not signal
+ * (a signal's arrival is not part of the journal), verify or budget.
  */
 export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
   "model",
@@ -56,7 +57,14 @@ export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
   "checkpoint",
   "workspaces",
   "children",
+  "run_info",
 ]);
+
+/** The tool that discards a workspace of the run (tools.DISCARD, section 5, P7). */
+const DISCARD = "workspace.discard";
+
+/** ScriptContext's answer to whether the end of a trial discards its workspace (Trial[Symbol.asyncDispose]). */
+const SHOULD_DISCARD = Symbol("shouldDiscard");
 
 /**
  * The data.reason of the internal error a script controller fails a decide request with
@@ -203,18 +211,46 @@ export class Trial {
     return new TrialDiff(this.workspace);
   }
 
-  /** Ends the run with finish for the trial's candidate revision. */
+  /**
+   * Ends the run with finish for the trial's candidate revision. The trial is then selected: its
+   * end (Symbol.asyncDispose) leaves it.
+   */
   success(output?: unknown): Outcome {
     return this.#ctx.success(output, { workspace: this.workspace });
   }
 
   /**
-   * Nothing: the helper does not discard the fork, and the script never uses it again. A run whose
-   * tools include workspace.discard (tools.DISCARD) can discard it itself, for example with
-   * `await trial.tool(DISCARD)`. A helper that does it is planned for phase 4 of step 8
-   * (docs/missing-primitives.md, P7). It lets `await using trial = ...` compile.
+   * Discards the trial's workspace now (the tool workspace.discard on it, a journaled tool
+   * action): the fork's files are deleted and later actions on it fail. The trial's end does
+   * nothing after it.
    */
-  async [Symbol.asyncDispose](): Promise<void> {}
+  discard(): Promise<ToolOutcome> {
+    return this.#ctx.toolIn(this.workspace, DISCARD);
+  }
+
+  /**
+   * The end of the trial (`await using trial = await ctx.workspace.trial(patch)`, or a call in a
+   * finally block on a runtime without `await using`): discards the fork (the tool
+   * workspace.discard on it, a journaled tool action) unless it was selected for the run's outcome
+   * (trial.success, or ctx.success naming the trial), it was discarded already (trial.discard, or
+   * the tool workspace.discard on it), or the run does not have the tool: without run information
+   * (capability run_info) or when it does not list workspace.discard, the fork stays until the
+   * run's workspaces are released, as before revision 1.4. While the script is suspended at an
+   * action, or its replay is broken, nothing is discarded. Run information is not journaled, so
+   * while the journal still records later steps the end follows the journal instead: it discards
+   * exactly when the next recorded step is workspace.discard. A discard that fails does not change
+   * the script's outcome: the fork then stays until the run's workspaces are released.
+   */
+  async [Symbol.asyncDispose](): Promise<void> {
+    if (!this.#ctx[SHOULD_DISCARD](this.workspace)) return;
+    try {
+      await this.discard();
+    } catch (error) {
+      // A failed discard (journaled) leaves the fork until the run's workspaces are released; it
+      // is not the script's outcome.
+      if (!(error instanceof ReinsError)) throw error;
+    }
+  }
 
   toJSON(): { workspace: string } {
     return { workspace: this.workspace };
@@ -227,7 +263,9 @@ export interface ScriptWorkspaces {
    * Forks the run's workspace (the tool workspace.fork), applies patch to the fork
    * (workspace.apply_patch) when one is given, and returns the Trial. patch is the text of a
    * unified diff or an object with a patch member. Every trial forks the run's workspace, so each
-   * starts from the same base revision.
+   * starts from the same base revision. Hold it with `await using` (or call its
+   * Symbol.asyncDispose in a finally block): at its end the fork is discarded when the run has the
+   * tool workspace.discard and the run's outcome does not name the trial (see Trial).
    */
   trial(patch?: string | { patch: string } | null): Promise<Trial>;
 }
@@ -654,15 +692,57 @@ export class ScriptContext {
   readonly rawTask: Tree;
   /** Trials: forks of the run's workspace (capability workspaces). */
   readonly workspace: ScriptWorkspaces;
+  /**
+   * The run information of the request being decided (capability run_info, section 6.1, revision
+   * 1.4); undefined when the request carries none. Like the task input it is never journaled, and
+   * a request sent again after a recovery may carry another value: a script must not let it change
+   * which actions it asks for in steps the journal already records.
+   */
+  readonly runInfo: RunInfo | undefined;
   readonly #replay: Replay;
+  /** The workspaces an ending selected for the run's outcome; the end of a trial leaves them. */
+  readonly #finishing = new Set<string>();
+  /** The workspaces the script asked to discard; the end of a trial does not discard them again. */
+  readonly #discarded = new Set<string>();
 
   /** @internal */
-  constructor(run: string, input: Tree, replay: Replay) {
+  constructor(run: string, input: Tree, replay: Replay, runInfo?: RunInfo) {
     this.run = run;
     this.rawTask = input;
     this.task = toPlain(input);
     this.#replay = replay;
+    this.runInfo = runInfo;
     this.workspace = { trial: (patch) => this.#trial(patch) };
+  }
+
+  /** The run's tools, from the run information; empty without it. */
+  get tools(): ToolSpec[] {
+    return [...(this.runInfo?.tools ?? [])];
+  }
+
+  /** The evidence names the verification gate requires, from the run information; empty without it or a gate. */
+  get verifyRequire(): string[] {
+    return runInfoVerifyRequire(this.runInfo);
+  }
+
+  /**
+   * The chat features of the model role (ChatFeature), from the run information; undefined
+   * without it or for a role the run does not configure.
+   */
+  features(role: string): string[] | undefined {
+    return runInfoFeatures(this.runInfo, role);
+  }
+
+  /** @internal Whether the end of a trial discards the workspace (Trial[Symbol.asyncDispose]). */
+  [SHOULD_DISCARD](workspace: string): boolean {
+    const replay = this.#replay;
+    if (replay.stopped || this.#finishing.has(workspace) || this.#discarded.has(workspace)) return false;
+    if (replay.cursor < replay.journal.length) {
+      // Replaying: the journal decides, not the run information of this request.
+      const entry = replay.journal[replay.cursor];
+      return text(entry, "type") === "tool" && text(entry, "name") === DISCARD;
+    }
+    return runInfoHasTool(this.runInfo, DISCARD);
   }
 
   /**
@@ -797,6 +877,51 @@ export class ScriptContext {
     );
   }
 
+  /**
+   * Asks the model role for one JSON value that satisfies schema (chat feature structured,
+   * section 7.7, revision 1.4) and returns the output's structured value. The request is one user
+   * message, the RFC 8785 JSON of fields (any JSON value; undefined is null), and structured
+   * {name, schema}, journaled as an ordinary model entry, so a journal written by the Rust, Go or
+   * Python script continues here. A name that is not a name, a schema that is neither a JSON
+   * object nor a boolean, or fields that cannot be encoded fail the decide call (bad_arguments).
+   * An output without structured (or with null) rejects with model_failed and data.reason
+   * no_structured_output, as the runtime answers a provider that wrote none. A model without the
+   * feature is refused by the runtime (validation_failed); use ctx.ask for it.
+   */
+  structured(role: string, name: string, fields: unknown, schema: unknown): Promise<JsonValue> {
+    return this.#step(
+      () => {
+        checkName(name);
+        const tree = encode(schema, `the schema of the structured call ${name}`);
+        if (!isTreeObject(tree) && typeof tree !== "boolean") {
+          throw badArguments(`the schema of the structured call ${name} must be a JSON object or a boolean`);
+        }
+        let content: string;
+        try {
+          content = canonical(fields);
+        } catch (error) {
+          throw badArguments(`the fields of the structured call ${name} cannot be encoded: ${(error as Error).message}`);
+        }
+        const request = Object.create(null) as TreeObject;
+        request["messages"] = [Object.assign(Object.create(null) as TreeObject, { role: "user", content })];
+        request["structured"] = Object.assign(Object.create(null) as TreeObject, { name, schema: tree });
+        checkName(role);
+        return { kind: "model", name: role, args: argsDigest(request), action: { type: "model", name: role, args: request } };
+      },
+      (recorded) => {
+        const [value, present] = member(recorded.value, "structured");
+        if (!present || value === null || value === undefined) {
+          throw new ReinsError(
+            "model_failed",
+            `the model role ${role} answered the structured call ${name} without a structured value`,
+            { data: { reason: "no_structured_output" } },
+          );
+        }
+        return toPlain(value);
+      },
+    );
+  }
+
   /** Executes the tool on the run's default workspace and returns its value and evidence. */
   tool(name: string, args?: unknown): Promise<ToolOutcome> {
     return this.#toolOn(undefined, name, args);
@@ -818,6 +943,7 @@ export class ScriptContext {
         if (workspace !== undefined && workspace !== "") {
           keyed = Object.assign(Object.create(null) as TreeObject, object);
           keyed["\u0000workspace"] = workspace;
+          if (name === DISCARD) this.#discarded.add(workspace);
         }
         const action: Action =
           workspace !== undefined && workspace !== ""
@@ -1068,13 +1194,16 @@ export class ScriptContext {
       workspace = found.size === 1 ? [...found][0] : undefined;
     }
     if (workspace instanceof Trial || workspace instanceof TrialDiff) workspace = workspace.workspace;
+    let outcome: Outcome;
     try {
       if (workspace !== undefined) checkWorkspace(workspace);
-      return Outcome.finish(encode(output, "the output"), workspace as string | undefined);
+      outcome = Outcome.finish(encode(output, "the output"), workspace as string | undefined);
     } catch (error) {
       if (error instanceof ReinsError) throw this.#refuse(error);
       throw error;
     }
+    if (outcome.workspace !== undefined) this.#finishing.add(outcome.workspace);
+    return outcome;
   }
 
   /** Ends the run with finish for the candidate revision of a workspace (capability workspaces). */
@@ -1239,7 +1368,7 @@ export class ScriptController implements Controller {
     }
 
     const replay = new Replay(journal);
-    const ctx = new ScriptContext(call.run, raw.input ?? null, replay);
+    const ctx = new ScriptContext(call.run, raw.input ?? null, replay, call.runInfo);
     let settled: { value: unknown } | { error: unknown } | undefined;
     try {
       Promise.resolve(this.script(ctx)).then(

@@ -22,6 +22,7 @@ import {
   namedItems,
   servedCapabilities,
   servedMaps,
+  servedProvision,
   splitLines,
   surrogateError,
   versionError,
@@ -52,6 +53,16 @@ import {
   chunkBytes,
 } from "./types.ts";
 import type { RunConfig } from "./config.ts";
+import {
+  type ContextBuilder,
+  type ContextBuilderFunction,
+  type Observer,
+  type ObserverFunction,
+  type ProvidedNames,
+  type Provision,
+  type Withdrawal,
+  provideParams,
+} from "./extensions.ts";
 import { type VerifiedDiff, verifiedDiffOf } from "./vdiff.ts";
 
 /** The environment variable that names the reins-runtime executable when options.runtime is empty. */
@@ -139,6 +150,13 @@ export interface ClientOptions extends RuntimeFlags {
   models?: Readonly<Record<string, ModelProvider | ModelFunction>>;
   /** Policies this host serves, by name; runs refer to one with hostPolicy(name). */
   policies?: Readonly<Record<string, Policy | PolicyFunction>>;
+  /**
+   * Context builders this host serves, by name (section 7.9, revision 1.4), as context:<name>. The
+   * runtime learns of them through provide (provision()), which needs the host capability provide.
+   */
+  contextBuilders?: Readonly<Record<string, ContextBuilder | ContextBuilderFunction>>;
+  /** Observers this host serves, by name (section 7.9, revision 1.4), as observer:<name>; see contextBuilders. */
+  observers?: Readonly<Record<string, Observer | ObserverFunction>>;
   /** Receives the binding's diagnostics: late and unknown replies, invalid messages, handler failures. */
   log?: (message: string) => void;
   /** Called with every line sent ("send") and received ("recv"), without the line feed. */
@@ -230,6 +248,8 @@ const REPLY_DEFINITIONS: Record<string, string> = {
   resolve: "ResolveReply",
   cancel: "CancelReply",
   resume: "ResumeReply",
+  provide: "ProvideReply",
+  put_artifact: "PutArtifactReply",
   result: "ResultReply",
   artifact: "ArtifactReply",
 };
@@ -630,8 +650,8 @@ export class Client implements SubscriptionOwner {
     return this.negotiated.includes(name);
   }
 
-  /** Whether this connection serves a controller, tool, model provider or policy of that name. */
-  serves(kind: "controller" | "tool" | "model" | "policy", name: string): boolean {
+  /** Whether this connection serves a controller, tool, model provider, policy, context builder or observer of that name. */
+  serves(kind: "controller" | "tool" | "model" | "policy" | "context_builder" | "observer", name: string): boolean {
     const served = this.served;
     switch (kind) {
       case "controller":
@@ -642,9 +662,44 @@ export class Client implements SubscriptionOwner {
         return served.models.has(name);
       case "policy":
         return served.policies.has(name);
+      case "context_builder":
+        return served.contextBuilders.has(name);
+      case "observer":
+        return served.observers.has(name);
       default:
         return false;
     }
+  }
+
+  /**
+   * What the handlers this client serves need beyond hello (revision 1.4): the controllers that
+   * declare their capabilities, the models that declare chat features, the context builders and
+   * the observers, each list sorted. Pass it to provide once provide is negotiated.
+   */
+  provision(): Provision {
+    return servedProvision(this.served);
+  }
+
+  /**
+   * Changes what this host serves on its connection (host operation provide, section 8.15,
+   * revision 1.4): provision adds or replaces items, withdrawal removes names; the answer is what
+   * the connection provides afterwards. It needs the host capability provide (offer it with
+   * capabilities); over HTTP there is no such request (unsupported_op). The request is checked
+   * against the protocol schema before it is sent, so an item that is not well-formed fails here
+   * with invalid_message; nothing to change is invalid_message too. provide only tells the
+   * runtime: the handlers of what it adds must be served by this client.
+   */
+  async provide(provision?: Provision, withdrawal?: Withdrawal, options: CallOptions = {}): Promise<ProvidedNames> {
+    const params = provideParams(provision, withdrawal);
+    const problem = validator().validate(def("host.schema.json", "ProvideRequest"), toTree({ v: 1, id: "h0", op: "provide", params }));
+    if (problem !== undefined) {
+      throw new ReinsError("invalid_message", `the provide request does not validate: ${problem.message}`, { data: { path: problem.path } });
+    }
+    const result = toPlain(await this.call("provide", params, options)) as { provides?: ProvidedNames };
+    if (result.provides === undefined || result.provides === null || typeof result.provides !== "object") {
+      throw new ReinsError("invalid_message", "the reply to provide has no provides", { data: { path: "/result/provides" } });
+    }
+    return result.provides;
   }
 
   /** The process ID of the runtime connect started; undefined for attach. */
