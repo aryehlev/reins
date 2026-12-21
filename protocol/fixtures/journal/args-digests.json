@@ -12,5 +12,9 @@
   {"type": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}, "digest": "sha256:523b947e02f0025e2ec34306283f91c82f46c0df384614592e2d9e3b9ab240fa"},
   {"type": "input", "prompt": "", "schema": true, "digest": "sha256:63426022d32753292f6ddaf44fc44475f3efd32a1dd923ac5e6ed37f129e0070"},
   {"type": "checkpoint", "label": "after-plan", "digest": "sha256:2b56c761ba95b8be977e0f23bbd0dd1e346a4376753ec7184cb927ab438d6e28"},
-  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"}
+  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"},
+  {"type": "spawn", "children": [{"key": "lexer", "input": {"part": "lexer"}}], "digest": "sha256:dd487e4e33e5f2ad4e7a6435529241390ef0f3d54980445446f990bc2ac4cb73"},
+  {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": null, "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]}, {"key": "lexer", "input": [1, "\u00e9"]}], "digest": "sha256:eb7829003d6bd68b9790589be920a36165fb529b2c58d7b1ab9c24d91b357d05"},
+  {"type": "join", "runs": ["port/3/lexer", "port/3/ast"], "digest": "sha256:a5062459423fc9ff9ab705ef3be90c24dc17d6b73b9192f6e949a6617ddd4091"},
+  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
 ]

@@ -30,7 +30,9 @@ DEFAULT_LIMIT = 1_048_576
 NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 ID = re.compile(r"^[!-~]{1,200}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
-ENTRY_TYPES = ("model", "tool", "input", "checkpoint")
+ENTRY_TYPES = ("model", "tool", "input", "checkpoint", "spawn", "join")
+CHILD_MEMBERS = {"key", "controller", "input", "budget", "grants"}
+DEFAULT_MCP_ROUNDS, MAX_MCP_ROUNDS = 8, 64
 
 
 def digest(value) -> str:
@@ -56,7 +58,21 @@ class Suspend(Exception):
 # --------------------------------------------------------------------------- args digest (6.8.4)
 
 
-def action_args(kind: str, *, name=None, args=None, workspace=None, prompt=None, schema=None, label=None):
+def child_spec(value) -> bool:
+    """Is `value` a child specification (section 6.4, ChildSpec)?"""
+    if not isinstance(value, dict) or set(value) - CHILD_MEMBERS or "input" not in value:
+        return False
+    if not isinstance(value.get("key"), str) or not NAME.match(value["key"]):
+        return False
+    if "controller" in value and not (isinstance(value["controller"], str) and NAME.match(value["controller"])):
+        return False
+    if "budget" in value and not isinstance(value["budget"], dict):
+        return False
+    return "grants" not in value or (isinstance(value["grants"], list) and all(isinstance(g, str) for g in value["grants"]))
+
+
+def action_args(kind: str, *, name=None, args=None, workspace=None, prompt=None, schema=None, label=None,
+                children=None, runs=None):
     """The object whose digest is `args` of an entry, or Failure(bad_arguments)."""
     if kind in ("model", "tool"):
         if name is None or not isinstance(name, str) or not NAME.match(name):
@@ -84,6 +100,17 @@ def action_args(kind: str, *, name=None, args=None, workspace=None, prompt=None,
         if label is not None and not isinstance(label, str):
             raise Failure("bad_arguments")
         return None, {"label": label}
+    if kind == "spawn":
+        if not isinstance(children, list) or not children or not all(child_spec(child) for child in children):
+            raise Failure("bad_arguments")
+        return None, {"children": children}
+    if kind == "join":
+        if runs is None:
+            return None, {}
+        if not isinstance(runs, list) or not runs or len(set(map(str, runs))) != len(runs) \
+                or not all(isinstance(run, str) and ID.match(run) for run in runs):
+            raise Failure("bad_arguments")
+        return None, {"runs": runs}
     raise ValueError(kind)
 
 
@@ -157,42 +184,116 @@ class ActionError(Exception):
         self.error = error
 
 
+def act(ctx: Context, step: dict) -> dict:
+    """Perform the action of one step: `{"value", "evidence"?}` or `{"error"}`."""
+    do = step["do"]
+    if do in ("model", "tool"):
+        args, keyed = action_args(do, name=step.get("name"), args=step.get("args"), workspace=step.get("workspace"))
+        action = {"type": do, "name": step["name"], "args": args}
+        if do == "tool" and step.get("workspace") is not None:
+            action["workspace"] = step["workspace"]
+        name = step["name"]
+    elif do == "input":
+        _, keyed = action_args(do, prompt=step.get("prompt"), schema=step.get("schema"))
+        action = {"type": "input", "prompt": step["prompt"]}
+        if step.get("schema") is not None:
+            action["schema"] = step["schema"]
+        name = None
+    elif do == "checkpoint":
+        _, keyed = action_args(do, label=step.get("label"))
+        action = {"type": "checkpoint"}
+        if step.get("label") is not None:
+            action["label"] = step["label"]
+        name = None
+    elif do == "spawn":
+        _, keyed = action_args(do, children=step.get("children"))
+        action = {"type": "spawn", "children": step["children"]}
+        name = None
+    else:
+        _, keyed = action_args(do, runs=step.get("runs"))
+        action = {"type": "join"}
+        if step.get("runs") is not None:
+            action["runs"] = step["runs"]
+        name = None
+    entry = ctx.perform(do, name, keyed, action)
+    if "error" in entry:
+        return {"error": absent_if_null(entry["error"], "retryable", "data")}
+    result = {"value": entry.get("value")}
+    evidence = entry.get("evidence")
+    if do == "tool" and evidence is not None:
+        result["evidence"] = [absent_if_null(item, "summary", "workspace", "revision") for item in evidence]
+    return result
+
+
+def utf16_order(key: str):
+    return key.encode("utf-16-be")
+
+
+def input_requests(data: dict):
+    """The continuation and the requests of an `input_required` failure, or None when they are not readable."""
+    continuation, requests = data.get("continuation"), data.get("input_requests")
+    if not isinstance(continuation, str) or not isinstance(requests, dict) or not requests:
+        return None
+    for request in requests.values():
+        if not isinstance(request, dict):
+            return None
+        if request.get("kind") == "elicitation":
+            schema = request.get("schema")
+            if not isinstance(request.get("prompt"), str) or not (schema is None or isinstance(schema, (dict, bool))):
+                return None
+        elif request.get("kind") == "sampling":
+            role = request.get("role")
+            if not isinstance(role, str) or not NAME.match(role) or not isinstance(request.get("request"), dict):
+                return None
+        else:
+            return None
+    return continuation, requests
+
+
+def mcp_call(ctx: Context, step: dict) -> dict:
+    """The input loop of a tool of an MCP server (section 6.8.8): the outcome that ends it."""
+    server, rounds = step.get("server"), step.get("max_rounds")
+    rounds = DEFAULT_MCP_ROUNDS if rounds is None else min(max(rounds, 1), MAX_MCP_ROUNDS)
+    outcome = act(ctx, {"do": "tool", "name": f"mcp.{server}.{step.get('tool')}", "args": step.get("args")})
+    answered = 0
+    while True:
+        error = outcome.get("error")
+        data = error.get("data") if error is not None else None
+        if error is None or error.get("code") != "tool_failed" or not isinstance(data, dict) \
+                or data.get("reason") != "input_required":
+            return outcome
+        if answered == rounds:
+            return {"error": {"code": "blocked",
+                              "message": f"the MCP server {server} kept asking for input after {rounds} rounds"}}
+        readable = input_requests(data)
+        if readable is None:
+            return outcome
+        continuation, requests = readable
+        responses = {}
+        for key in sorted(requests, key=utf16_order):
+            request = requests[key]
+            if request["kind"] == "elicitation":
+                answer = act(ctx, {"do": "input", "prompt": request["prompt"], "schema": request.get("schema")})
+            else:
+                answer = act(ctx, {"do": "model", "name": request["role"], "args": request["request"]})
+            if "error" in answer:
+                return answer
+            responses[key] = answer["value"]
+        answered += 1
+        outcome = act(ctx, {"do": "tool", "name": f"mcp.{server}",
+                            "args": {"continuation": continuation, "responses": responses}})
+
+
 def journal_echo(ctx: Context, task):
     """The reference script of section 6.8.8. Returns the ending action."""
     results = []
     for step in task["steps"]:
         do = step["do"]
-        if do in ENTRY_TYPES:
-            if do in ("model", "tool"):
-                args, keyed = action_args(do, name=step.get("name"), args=step.get("args"), workspace=step.get("workspace"))
-                action = {"type": do, "name": step["name"], "args": args}
-                if do == "tool" and step.get("workspace") is not None:
-                    action["workspace"] = step["workspace"]
-                name = step["name"]
-            elif do == "input":
-                _, keyed = action_args(do, prompt=step.get("prompt"), schema=step.get("schema"))
-                action = {"type": "input", "prompt": step["prompt"]}
-                if step.get("schema") is not None:
-                    action["schema"] = step["schema"]
-                name = None
-            else:
-                _, keyed = action_args(do, label=step.get("label"))
-                action = {"type": "checkpoint"}
-                if step.get("label") is not None:
-                    action["label"] = step["label"]
-                name = None
-            entry = ctx.perform(do, name, keyed, action)
-            if "error" in entry:
-                error = absent_if_null(entry["error"], "retryable", "data")
-                if step.get("on_error", "record") == "raise":
-                    raise ActionError(error)
-                results.append({"error": error})
-            else:
-                result = {"value": entry.get("value")}
-                evidence = entry.get("evidence")
-                if do == "tool" and evidence is not None:
-                    result["evidence"] = [absent_if_null(item, "summary", "workspace", "revision") for item in evidence]
-                results.append(result)
+        if do in ENTRY_TYPES or do == "mcp_call":
+            result = mcp_call(ctx, step) if do == "mcp_call" else act(ctx, step)
+            if "error" in result and step.get("on_error", "record") == "raise":
+                raise ActionError(result["error"])
+            results.append(result)
         elif do == "emit":
             ctx.emit(step.get("name"), step.get("value"), "value" in step)
         elif do == "success":
@@ -501,6 +602,146 @@ def fixtures() -> dict[str, tuple[list[dict], dict]]:
         run.send(START)
         lines += run.lines
     files["echo-bad-arguments"] = (lines, {})
+    files.update(children_fixtures())
+    files.update(mcp_fixtures())
+    return files
+
+
+def spawned(run: str, *keys) -> dict:
+    """A `spawn` event: the children of the first decision of `run` (section 6.4: `<effect>/<key>`)."""
+    return {"type": "spawn", "value": {"children": [{"key": key, "run": f"{run}/0/{key}"} for key in keys]}}
+
+
+def children_fixtures() -> dict[str, tuple[list[dict], dict]]:
+    """Section 6.8.9: `spawn` and `join` entries (revision 1.4, phase 3)."""
+    files: dict[str, tuple[list[dict], dict]] = {}
+    run = Run("echo-children", [
+        {"do": "spawn", "children": [
+            {"key": "lexer", "input": {"part": "lexer"}},
+            {"key": "ast", "controller": "reviewer", "input": {"part": "ast"},
+             "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read", "fs.write"]},
+        ]},
+        {"do": "join", "runs": ["echo-children/0/lexer"]},
+        {"do": "join"},
+    ])
+    run.send(START)
+    run.send(spawned("echo-children", "lexer", "ast"))
+    run.send({"type": "join", "value": {"children": [{
+        "key": "lexer", "run": "echo-children/0/lexer", "status": "completed", "output": {"tokens": 12},
+        "diffs": [{"ref": "diff_4", "workspace": "ws_1", "base_revision": "rev_1", "revision": "rev_2", "bytes": 120,
+                   "digest": digest({"diff": "lexer"}),
+                   "files": [{"path": "lexer.py", "change": "modified"}, {"path": "tokens.py", "change": "added"}]}],
+        "evidence": [{"name": "tests", "passed": True, "summary": "12 passed", "data": {"passed": 12},
+                      "call": "call_2", "effect": "echo-children/0/lexer/1", "tool": "check", "workspace": "ws_1",
+                      "revision": "rev_2"}],
+    }]}})
+    run.send({"type": "join", "value": {"children": [{
+        "key": "ast", "run": "echo-children/0/ast", "status": "failed", "diffs": [], "evidence": [],
+        "error": {"code": "budget_exceeded", "message": "the child used all 20 steps",
+                  "data": {"limit": "max_steps", "max": 20, "used": 20}},
+    }]}})
+    files["echo-spawn-join"] = (run.lines, {})
+
+    run = Run("echo-refused", [
+        {"do": "spawn", "children": [{"key": "a", "input": 1}, {"key": "a", "input": 2}]},
+        {"do": "join", "runs": ["elsewhere/0/x"]},
+        {"do": "spawn", "children": [{"key": "b", "input": None}], "on_error": "raise"},
+    ])
+    run.send(START)
+    run.send({"type": "spawn", "error": {"code": "validation_failed", "message": "two children have the key a",
+                                         "data": {"stage": "input", "path": "/children/1/key", "reason": "duplicate_key"}}})
+    run.send({"type": "join", "error": {"code": "validation_failed", "message": "elsewhere/0/x is not a child of this run",
+                                        "data": {"stage": "input", "path": "/runs/0", "reason": "not_a_child"}}})
+    run.send({"type": "spawn", "error": {"code": "validation_failed", "message": "a child would be 3 levels deep; the bound is 2",
+                                         "data": {"stage": "input", "path": "", "reason": "fan_out",
+                                                  "bound": "children.depth", "limit": 2, "size": 3}}})
+    files["echo-spawn-join-refused"] = (run.lines, {})
+
+    # Duplicate keys are the runtime's `duplicate_key`, not the script's bad_arguments (above).
+    lines = []
+    for name, steps in [
+        ("echo-spawn-none", [{"do": "spawn", "children": []}]),
+        ("echo-join-none", [{"do": "join", "runs": []}]),
+        ("echo-join-twice", [{"do": "join", "runs": ["echo-join-twice/0/a", "echo-join-twice/0/a"]}]),
+    ]:
+        run = Run(name, steps)
+        run.send(START)
+        lines += run.lines
+    files["echo-spawn-join-bad-arguments"] = (lines, {})
+
+    run = Run("bad-children", [
+        {"do": "spawn", "children": [{"key": "a", "input": {"n": 1}}]},
+        {"do": "join"},
+    ])
+    run.send(START)
+    run.send(spawned("bad-children", "a"))
+    state = copy.deepcopy(run.state)
+    state["journal"][0]["args"] = digest({"children": [{"key": "a", "input": {"n": 2}}]})
+    run.send({"type": "join", "value": {"children": []}}, state=state)
+    files["bad-children-not-deterministic"] = (run.lines, {})
+    return files
+
+
+CONTINUATION = "mc_" + "0" * 31
+
+
+def input_required(rounds: int, requests: dict, continuation=None) -> dict:
+    data = {"server": "tracker", "tool": "create_issue", "reason": "input_required", "expires_in_ms": 86_400_000,
+            "input_requests": requests}
+    if continuation is not False:
+        data["continuation"] = continuation or f"{CONTINUATION}{rounds}"
+    return tool("mcp.tracker.create_issue" if rounds == 1 else "mcp.tracker",
+                error={"code": "tool_failed", "message": "the MCP tool create_issue of the server tracker needs input "
+                       "before it can complete", "data": data})
+
+
+def elicit(prompt: str) -> dict:
+    return {"kind": "elicitation", "mode": "form", "prompt": f"The MCP server tracker asks: {prompt}",
+            "schema": {"type": "object", "required": ["action"], "properties": {"action": {"enum": ["accept", "decline"]}}}}
+
+
+def mcp_fixtures() -> dict[str, tuple[list[dict], dict]]:
+    """Section 6.8.8, `mcp_call`: the input loop of a tool of an MCP server (revision 1.4, phase 3)."""
+    files: dict[str, tuple[list[dict], dict]] = {}
+    call = {"do": "mcp_call", "server": "tracker", "tool": "create_issue", "args": {"title": "Crash on start"}}
+    run = Run("echo-mcp", [call])
+    run.send(START)
+    # The keys are answered in RFC 8785 order: "confirm" before "draft".
+    run.send(input_required(1, {
+        "draft": {"kind": "sampling", "role": "writer",
+                  "request": {"messages": [{"role": "user", "content": "Describe the crash."}], "max_tokens": 256}},
+        "confirm": elicit("Which project?"),
+    }))
+    run.send({"type": "input", "value": {"action": "accept", "content": {"project": "core"}}})
+    run.send(model("writer", {"text": "The program stops before its first screen."}))
+    # By UTF-16 code units U+1F600 (a surrogate pair from U+D83D) comes before U+E000.
+    run.send(input_required(2, {"\ue000": elicit("File it now?"), "\U0001F600": elicit("Add a label?")}))
+    run.send({"type": "input", "value": {"action": "accept"}})
+    run.send({"type": "input", "value": {"action": "decline"}})
+    run.send(tool("mcp.tracker", {"issue": 42}))
+    files["echo-mcp-call"] = (run.lines, {})
+
+    lines = []
+    run = Run("echo-mcp-rounds", [{**call, "max_rounds": 2}])
+    run.send(START)
+    run.send(input_required(1, {"q": elicit("Which project?")}))
+    run.send({"type": "input", "value": {"action": "accept"}})
+    run.send(input_required(2, {"q": elicit("Which project, really?")}))
+    run.send({"type": "input", "value": {"action": "accept"}})
+    run.send(input_required(3, {"q": elicit("Which project, once more?")}))
+    lines += run.lines
+    run = Run("echo-mcp-unreadable", [call, {**call, "tool": "close_issue"}])
+    run.send(START)
+    run.send(input_required(1, {"q": elicit("Which project?")}, continuation=False))
+    run.send(tool("mcp.tracker.close_issue", error={"code": "tool_failed", "message": "no such issue",
+                                                    "data": {"reason": "not_found"}}))
+    lines += run.lines
+    run = Run("echo-mcp-input-error", [{**call, "on_error": "raise"}])
+    run.send(START)
+    run.send(input_required(1, {"q": elicit("Which project?")}))
+    run.send({"type": "input", "error": {"code": "request_expired", "message": "nobody answered"}})
+    lines += run.lines
+    files["echo-mcp-call-ends"] = (lines, {})
     return files
 
 
@@ -520,11 +761,18 @@ def args_digests() -> list[dict]:
         {"type": "input", "prompt": "", "schema": True},
         {"type": "checkpoint", "label": "after-plan"},
         {"type": "checkpoint"},
+        {"type": "spawn", "children": [{"key": "lexer", "input": {"part": "lexer"}}]},
+        {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": None,
+                                        "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]},
+                                       {"key": "lexer", "input": [1, "\u00e9"]}]},
+        {"type": "join", "runs": ["port/3/lexer", "port/3/ast"]},
+        {"type": "join"},
     ]
     for case in cases:
         kind = case["type"]
         _, keyed = action_args(kind, name=case.get("name"), args=case.get("args"), workspace=case.get("workspace"),
-                               prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label"))
+                               prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label"),
+                               children=case.get("children"), runs=case.get("runs"))
         case["digest"] = digest(keyed)
     return cases
 

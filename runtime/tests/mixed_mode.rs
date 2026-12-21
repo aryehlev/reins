@@ -40,6 +40,12 @@ impl Mixed {
 
     /// A runtime whose `http` settings are merged with `http`.
     async fn start_with(store: Arc<dyn Store>, http: Value) -> Mixed {
+        Self::start_announcing(store, http, json!(["tool", "finish", "model"])).await
+    }
+
+    /// A runtime whose `http` settings are merged with `http`, and whose remote worker declares
+    /// `capabilities`.
+    async fn start_announcing(store: Arc<dyn Store>, http: Value, capabilities: Value) -> Mixed {
         let dir = tempfile::tempdir().unwrap();
         let host_token = fake_token("host");
         let worker_token = fake_token("worker");
@@ -69,7 +75,7 @@ impl Mixed {
                 false,
                 &format!("/v1/workers/{WORKER}/hello"),
                 json!({"protocol": {"min": 1, "max": 1}, "worker": {"name": "w", "version": "1"},
-                    "capabilities": ["tool", "finish", "model"], "provides": worker_provides()}),
+                    "capabilities": capabilities, "provides": worker_provides()}),
             )
             .await;
         assert_eq!(announced.status, 200, "{:?}", announced.json());
@@ -306,5 +312,83 @@ async fn a_pipe_host_sees_the_runs_of_a_principal_limited_to_its_own() {
     let theirs = get("/v1/runs/p1/result").await;
     assert_eq!(theirs.status, 404, "{:?}", theirs.json());
     assert_eq!(theirs.data(), json!({"run": "p1"}));
+    mixed.host.close().await;
+}
+
+/// A child run of a run started over HTTP is an HTTP run too (revision 1.4): it inherits the
+/// parent's origin mark (and its remote worker's announcement), so what the pipe host serves is
+/// never offered to it. The pipe host also provides `ci.run`; the child's call goes to the
+/// remote worker, and the pipe host is asked nothing, whichever task drives the child.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_of_an_http_run_does_not_use_pipe_host_extensions() {
+    let mixed = Mixed::start_announcing(
+        Arc::new(MemoryStore::new()),
+        json!({"stdio": true}),
+        json!(["tool", "finish", "model", "children"]),
+    )
+    .await;
+    let started = mixed.post(true, "/v1/runs", remote_run("fan", false)).await;
+    assert_eq!(started.status, 200, "{:?}", started.json());
+    let decide = mixed.leased().await;
+    assert_eq!(decide["request"]["run"], "fan", "{decide}");
+    let reply = mixed
+        .reply(
+            &decide,
+            decision(
+                &decide["request"],
+                json!({"type": "spawn", "children": [{"key": "a", "input": {"task": "child"}}]}),
+            ),
+        )
+        .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+
+    // The parent joins; the child calls ci.run and finishes with what it returned.
+    let mut child_called = false;
+    let mut joined = None;
+    for _ in 0..12 {
+        let lease = mixed.leased().await;
+        let request = &lease["request"];
+        let run = request["run"].as_str().unwrap_or_default().to_owned();
+        let capability = request["capability"].as_str().unwrap_or_default();
+        let event = &request["event"];
+        let answer = match (run.as_str(), capability) {
+            ("fan/0/a", "tool:ci.run") => {
+                child_called = true;
+                json!({"v": 1, "id": request["id"], "value": {"suite": "green"}})
+            }
+            ("fan/0/a", _) if event["type"] == "start" => decision(
+                request,
+                json!({"type": "tool", "name": "ci.run", "args": {}}),
+            ),
+            ("fan/0/a", _) => decision(
+                request,
+                json!({"type": "finish", "output": event["value"].clone()}),
+            ),
+            ("fan", _) if event["type"] == "spawn" => decision(request, json!({"type": "join"})),
+            ("fan", _) if event["type"] == "join" => {
+                joined = Some(event["value"].clone());
+                decision(request, json!({"type": "finish", "output": "joined"}))
+            }
+            _ => panic!("an unexpected request: {lease}"),
+        };
+        let reply = mixed.reply(&lease, answer).await;
+        assert_eq!(reply.status, 200, "{:?}", reply.json());
+        if joined.is_some() {
+            break;
+        }
+    }
+    assert!(
+        child_called,
+        "the child's call of ci.run went to the remote worker"
+    );
+    let joined = joined.expect("the parent joined its child");
+    assert_eq!(joined["children"][0]["run"], "fan/0/a", "{joined}");
+    assert_eq!(joined["children"][0]["status"], "completed", "{joined}");
+    assert_eq!(
+        joined["children"][0]["output"],
+        json!({"suite": "green"}),
+        "{joined}"
+    );
+    mixed.assert_pipe_host_asked_nothing().await;
     mixed.host.close().await;
 }

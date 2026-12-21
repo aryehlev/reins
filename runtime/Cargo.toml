@@ -53,6 +53,11 @@ getrandom = "0.4"
 # Bearer tokens are kept as SHA-256 digests and compared in constant time (section 11.2).
 sha2 = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# The kill-on-close job object the runtime puts itself in at start (`with_kill_on_exit_job`), in
+# safe code over win32job: every process it starts dies with it however it ends.
+reins-sys = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 # Workers run in a process group of their own; stopping one kills the whole group (a safe wrapper
 # over kill(2) and waitid(2): the workspace forbids `unsafe`).

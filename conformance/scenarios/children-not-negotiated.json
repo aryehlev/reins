@@ -1,0 +1,35 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-not-negotiated",
+  "category": "children",
+  "title": "A spawn from a controller whose connection did not negotiate children fails the run",
+  "description": "The runtime offers children, but the host does not, so the connection's negotiated capabilities lack it. A host controller that answers with a spawn fails its run with controller_failed, whose cause is unsupported_action naming the action type, and no child is created (protocol sections 3.3, 6.5 and 8.2).",
+  "spec": ["3.3", "6.5", "8.2"],
+  "capabilities": ["children"],
+  "transport": "runtime",
+  "host": {
+    "capabilities": ["model", "tool", "finish", "fail", "input"],
+    "controllers": {
+      "eager": {"decisions": [{"action": {"type": "spawn", "children": [{"key": "a", "input": {}}]}}]}
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "children"}, "negotiated": {"$exact": ["model", "tool", "finish", "fail", "input"]}}},
+    {
+      "op": "start",
+      "run": "eager",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "eager"}}
+    },
+    {
+      "op": "await",
+      "run": "eager",
+      "status": "failed",
+      "expect": {"error": {"code": "controller_failed", "data": {"cause": {"code": "unsupported_action", "data": {"type": "spawn"}}}}}
+    },
+    {"op": "events", "run": "eager", "after": 0, "types": ["run.started", "run.failed"], "expect": {"done": true}},
+    {"op": "result", "run": "eager/0/a", "error": {"code": "not_found"}},
+    {"op": "calls", "kind": "controller", "name": "eager", "expect": {"invoked": 1}}
+  ]
+}

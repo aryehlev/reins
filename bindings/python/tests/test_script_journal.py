@@ -659,3 +659,105 @@ def test_reordered_effects_in_a_journal(languages: Languages) -> None:
         for name, outcome in decided:
             assert outcome.error is not None and outcome.error["code"] == "internal", (order, name, outcome)
             assert outcome.error["message"] == "the script is not deterministic: " + want, (order, name, outcome)
+
+
+# --- child runs and MCP servers that ask for input (sections 6.8.8 and 6.8.9) -----------------------------------
+
+CHILDREN_INPUT = (
+    '{"children":[{"key":"lexer","input":{"part":"lexer","big":12345678901234567890}},'
+    '{"key":"ast","controller":"reviewer","input":[1,"\\u00e9"],"budget":{"max_steps":20,"max_cost_usd":0.5},"grants":[]}]}'
+)
+
+
+@pytest.mark.parametrize("refuse_first", [False, True])
+def test_spawn_and_join_journals_are_shared(languages: Languages, refuse_first: bool) -> None:
+    """The children script spawns two children, joins the first, then the rest; every language decides
+    every request identically and continues the others' journals, the refusal of a join included."""
+
+    def respond(step: int, action: dict[str, Any]) -> str:
+        if action["type"] == "spawn":
+            return '{"type":"spawn","value":{"children":[{"key":"lexer","run":"run/0/lexer"},{"key":"ast","run":"run/0/ast"}]}}'
+        if "runs" in action and refuse_first:
+            return (
+                '{"type":"join","error":{"code":"validation_failed","message":"run/0/lexer is not a child of this run",'
+                '"data":{"stage":"input","path":"/runs/0","reason":"not_a_child"}}}'
+            )
+        if "runs" in action:
+            return (
+                '{"type":"join","value":{"children":[{"key":"lexer","run":"run/0/lexer","status":"completed","output":{"tokens":12},'
+                '"diffs":[{"ref":"diff_4","workspace":"ws_1","base_revision":"rev_1","revision":"rev_2","bytes":120,'
+                '"digest":"sha256:786176297c9eeed3eb1b3836e365ccbad88407049c07bb6e5484e1c80dcd9c9f",'
+                '"files":[{"path":"lexer.py","change":"modified"}]}],"evidence":[{"name":"tests","passed":true,"summary":"3 passed",'
+                '"data":{"n":3},"call":"call_1","effect":"run/0/lexer/3","tool":"exec.run","workspace":"ws_1","revision":"rev_2"}]}]}}'
+            )
+        return (
+            '{"type":"join","value":{"children":[{"key":"ast","run":"run/0/ast","status":"failed","diffs":[],"evidence":[],'
+            '"error":{"code":"blocked","message":"no plan","data":{"why":1.50}}}]}}'
+        )
+
+    decisions = journal_scenario(languages, "children", CHILDREN_INPUT, respond)
+    assert len(decisions) == 4 and decisions[-1].action()["type"] == "finish", decisions
+    assert "12345678901234567890" in decisions[0].line
+
+
+@pytest.mark.parametrize(
+    "input",
+    [
+        pytest.param('{"children":[]}', id="no children"),
+        pytest.param('{"children":[{"key":"a","input":1},{"key":"a","input":2}]}', id="duplicate keys"),
+    ],
+)
+def test_spawns_are_refused_or_proposed_alike(languages: Languages, input: str) -> None:
+    """No children is bad_arguments in every language, with the same message; duplicate keys are proposed
+    (the runtime refuses them)."""
+    languages.decide_all("children", request_line("run/0", input, "{}", '{"type":"start"}'))
+
+
+MCP_REQUESTS = (
+    '{"\\ue000":{"kind":"elicitation","mode":"form","prompt":"File it now?","schema":{"type":"object"}},'
+    '"\\ud83d\\ude00":{"kind":"elicitation","prompt":"Add a label?","schema":null},'
+    '"draft":{"kind":"sampling","role":"writer","request":{"messages":[{"role":"user","content":"Describe it."}],"max_tokens":256}}}'
+)
+
+
+def mcp_input_required(name: str, continuation: str, requests: str) -> str:
+    return (
+        '{"type":"tool","name":"' + name + '","error":{"code":"tool_failed","message":"needs input","data":'
+        '{"reason":"input_required","continuation":"' + continuation + '","input_requests":' + requests + "}}}"
+    )
+
+
+@pytest.mark.parametrize(
+    "input,ends",
+    [
+        ('{"args":{"title":"Crash"}}', '"issue":42'),
+        ('{"args":{"title":"Crash"},"rounds":1}', "kept asking for input after 1 rounds"),
+        ('{"rounds":0}', "kept asking for input after 1 rounds"),
+    ],
+)
+def test_mcp_call_journals_are_shared(languages: Languages, input: str, ends: str) -> None:
+    """mcp_call answers the requests of each round in UTF-16 order of their keys, in every language alike."""
+
+    def respond(step: int, action: dict[str, Any]) -> str:
+        if action["type"] == "tool":
+            if action["name"] == "mcp.tracker.create_issue" or step < 6:
+                return mcp_input_required(action["name"], f"mc_{step}", MCP_REQUESTS)
+            return (
+                '{"type":"tool","name":"mcp.tracker","value":{"issue":42},"evidence":[{"name":"filed","passed":true,'
+                '"call":"c","effect":"run/9","tool":"mcp.tracker"}]}'
+            )
+        if action["type"] == "input":
+            return '{"type":"input","value":{"action":"accept","content":{"n":1.50}}}'
+        return '{"type":"model","name":"writer","value":{"text":"drafted"}}'
+
+    decisions = journal_scenario(languages, "mcp", input, respond)
+    last = decisions[-1]
+    assert last.reply is not None and ends in dumps(last.action()), last
+
+
+def test_an_mcp_failure_whose_requests_cannot_be_read_is_returned_alike(languages: Languages) -> None:
+    unreadable = '{"q":{"kind":"elicitation","prompt":"p","schema":"text"}}'
+    decisions = journal_scenario(
+        languages, "mcp", "{}", lambda step, action: mcp_input_required(action["name"], "mc_1", unreadable)
+    )
+    assert len(decisions) == 2 and "needs input" in dumps(decisions[-1].action())

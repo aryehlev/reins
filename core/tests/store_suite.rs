@@ -190,6 +190,22 @@ async fn the_suite_finds_a_store_that_breaks_the_retention_rules() {
     assert_eq!(failed, ["final_runs_pages_by_end_time"], "{failures:#?}");
 }
 
+/// The check of child-run records (revision 1.4) is not vacuous: a store that keeps only the
+/// members of a record it knew before child runs fails exactly that check.
+#[tokio::test]
+async fn the_suite_finds_a_store_that_drops_the_members_of_child_runs() {
+    let failures = store_suite::run(|| async {
+        let store = MemoryStore::new();
+        Subject::new(
+            Arc::new(Bent::new(store.clone(), Bend::Dated)),
+            Arc::new(Bent::new(store, Bend::Dated)),
+        )
+    })
+    .await;
+    let failed: Vec<&str> = failures.iter().map(|failure| failure.check).collect();
+    assert_eq!(failed, ["child_run_records_round_trip"], "{failures:#?}");
+}
+
 /// How a [`Bent`] store breaks a retention rule.
 #[derive(Clone, Copy)]
 enum Bend {
@@ -197,6 +213,9 @@ enum Bend {
     Hoarding,
     /// `final_runs` lists every final run, whenever it ended.
     Unbounded,
+    /// Records lose the members of child runs (`parent`, `children`, `child_usage`) when they
+    /// are written.
+    Dated,
 }
 
 /// A `MemoryStore` with one retention rule broken.
@@ -209,6 +228,15 @@ impl Bent {
     fn new(inner: MemoryStore, bend: Bend) -> Self {
         Self { inner, bend }
     }
+
+    fn written(&self, mut commit: reins_core::store::Commit) -> reins_core::store::Commit {
+        if let (Bend::Dated, Some(record)) = (self.bend, commit.record.as_object_mut()) {
+            for member in ["parent", "children", "child_usage"] {
+                record.remove(member);
+            }
+        }
+        commit
+    }
 }
 
 #[async_trait::async_trait]
@@ -217,7 +245,7 @@ impl Store for Bent {
         &self,
         commit: reins_core::store::Commit,
     ) -> Result<u64, reins_core::store::StoreError> {
-        self.inner.create(commit).await
+        self.inner.create(self.written(commit)).await
     }
 
     async fn load(
@@ -231,7 +259,7 @@ impl Store for Bent {
         &self,
         commit: reins_core::store::Commit,
     ) -> Result<u64, reins_core::store::StoreError> {
-        self.inner.commit(commit).await
+        self.inner.commit(self.written(commit)).await
     }
 
     async fn events(
@@ -299,7 +327,7 @@ impl Store for Bent {
     ) -> Result<reins_core::store::FinalRuns, reins_core::store::StoreError> {
         let bound = match self.bend {
             Bend::Unbounded => u64::MAX,
-            Bend::Hoarding => ended_before_ms,
+            Bend::Hoarding | Bend::Dated => ended_before_ms,
         };
         self.inner.final_runs(bound, after, limit).await
     }
@@ -310,7 +338,7 @@ impl Store for Bent {
     ) -> Result<(), reins_core::store::StoreError> {
         match self.bend {
             Bend::Hoarding => Ok(()),
-            Bend::Unbounded => self.inner.delete_run(run).await,
+            Bend::Unbounded | Bend::Dated => self.inner.delete_run(run).await,
         }
     }
 }

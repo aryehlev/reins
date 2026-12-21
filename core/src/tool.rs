@@ -190,6 +190,23 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// The isolation levels at which the process that serves this tool is contained (section
+    /// 10.12, revision 1.4). The engine checks the level the tool requires against the levels
+    /// the machine provides ([`EngineBuilder::isolation`](crate::engine::EngineBuilder::isolation))
+    /// and, when this returns `Some`, against these too: a level the machine provides but this
+    /// list lacks disables the tool with `isolation_unavailable` and `data.reason`
+    /// `not_contained` ([`IsolationReason::NotContained`]).
+    ///
+    /// The default, `None`, means the machine's levels: right for a tool linked into the
+    /// engine, which runs where the engine runs it, and for a tool of a peer whose claim the
+    /// runtime accepts. A tool of a process worker returns the levels the runtime started that
+    /// worker at; a tool served by a host or a remote worker returns
+    /// `Some(vec![IsolationLevel::None])` when the runtime refuses peer claims. The engine asks
+    /// before every call, so the answer may change while the tool is registered.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        None
+    }
+
     /// Determine whether an interrupted call took effect. Asked only for tools that are not
     /// idempotent: after a restart, and also when [`invoke`](Tool::invoke) reports
     /// `unknown_outcome` (revision 1.4), at once and within what is left of the call's deadline.
@@ -733,6 +750,62 @@ pub fn isolation_available(spec: &ToolSpec, available: &[IsolationLevel]) -> boo
     required == IsolationLevel::None || available.contains(&required)
 }
 
+/// Why the isolation level a tool requires is not provided: `data.reason` of
+/// `isolation_unavailable` (section 4.3, revision 1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IsolationReason {
+    /// The level is not available on this machine.
+    Machine,
+    /// The machine provides the level, but the process that serves the tool is not contained
+    /// at it (section 10.12): a tool of a host or a remote worker whose claim the runtime
+    /// refuses, or a process worker started at a lower level.
+    NotContained,
+    /// The kind of workspace a `start` asks for is not available (section 8.3); `isolation` and
+    /// `tool` are then absent.
+    Workspace,
+}
+
+impl IsolationReason {
+    /// The wire value of `data.reason`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IsolationReason::Machine => "machine",
+            IsolationReason::NotContained => "not_contained",
+            IsolationReason::Workspace => "workspace",
+        }
+    }
+}
+
+impl fmt::Display for IsolationReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The isolation check of a tool call (section 10.12, revision 1.4). The level `spec` requires
+/// must be among `available`, the levels the machine provides (else
+/// [`IsolationReason::Machine`]), and, when the tool's server says at which levels it is
+/// contained ([`Tool::contained`]), among those too (else [`IsolationReason::NotContained`]).
+/// The level `none` always passes.
+pub fn isolation_check(
+    spec: &ToolSpec,
+    available: &[IsolationLevel],
+    contained: Option<&[IsolationLevel]>,
+) -> Result<(), IsolationReason> {
+    let required = spec.required_isolation();
+    if required == IsolationLevel::None {
+        return Ok(());
+    }
+    if !available.contains(&required) {
+        return Err(IsolationReason::Machine);
+    }
+    match contained {
+        Some(levels) if !levels.contains(&required) => Err(IsolationReason::NotContained),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -808,5 +881,38 @@ mod tests {
             &[IsolationLevel::None, IsolationLevel::Process]
         ));
         assert!(isolation_available(&spec, &[IsolationLevel::Sandbox]));
+    }
+
+    #[test]
+    fn the_isolation_check_tells_the_machine_from_the_server() {
+        use IsolationLevel::{None as Plain, Process, Sandbox};
+        let mut spec = ScriptedTool::new("t", vec![], true).spec();
+        let machine = [Plain, Process];
+        // `none` passes whatever the server says.
+        assert_eq!(isolation_check(&spec, &[], Some(&[])), Ok(()));
+        spec.isolation = Some(Process);
+        assert_eq!(isolation_check(&spec, &machine, None), Ok(()));
+        assert_eq!(
+            isolation_check(&spec, &machine, Some(&[Plain, Process])),
+            Ok(())
+        );
+        assert_eq!(
+            isolation_check(&spec, &machine, Some(&[Plain])),
+            Err(IsolationReason::NotContained)
+        );
+        // The machine is checked first: a level it lacks is `machine` even for a contained
+        // server.
+        spec.isolation = Some(Sandbox);
+        assert_eq!(
+            isolation_check(&spec, &machine, Some(&[Sandbox])),
+            Err(IsolationReason::Machine)
+        );
+        assert_eq!(
+            isolation_check(&spec, &[Plain, Process, Sandbox], Some(&[Plain, Process])),
+            Err(IsolationReason::NotContained)
+        );
+        assert_eq!(IsolationReason::NotContained.as_str(), "not_contained");
+        assert_eq!(IsolationReason::Machine.to_string(), "machine");
+        assert_eq!(IsolationReason::Workspace.as_str(), "workspace");
     }
 }

@@ -228,6 +228,11 @@ git_tool! {
 
 #[async_trait]
 impl Tool for GitStatus {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "git.status",
@@ -318,6 +323,11 @@ impl Tool for GitStatus {
 
 #[async_trait]
 impl Tool for GitDiff {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "git.diff",
@@ -372,6 +382,11 @@ impl Tool for GitDiff {
 
 #[async_trait]
 impl Tool for GitLog {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "git.log",
@@ -456,6 +471,11 @@ impl Tool for GitLog {
 
 #[async_trait]
 impl Tool for GitShow {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "git.show",

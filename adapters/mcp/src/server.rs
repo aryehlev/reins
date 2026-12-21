@@ -1,4 +1,4 @@
-//! One MCP server: its process, its session and its tools.
+//! One MCP server: its process or endpoint, its session and its tools.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -8,16 +8,24 @@ use std::time::Duration;
 
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::error::errors;
+use reins_core::tool::ToolCall;
 use reins_protocol::common::{JsonSchema, ToolSpec};
 use reins_protocol::schema::CompiledSchema;
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
+use crate::companion::McpCompanion;
 use crate::config::{ConfigError, McpOptions, ServerConfig};
 use crate::connection::{Connection, Ended, Reply};
-use crate::content::cut;
+use crate::content::{self, cut, Context};
+use crate::continuation::{self, Continuation, Continuations, Refusal};
+use crate::headers::{self, HeaderParam};
+#[cfg(feature = "http")]
+use crate::http::{HttpLink, HttpTarget};
+use crate::input;
 use crate::jsonrpc::RpcError;
+use crate::link::{Extras, Link};
 use crate::process::Launch;
 pub use crate::session::Era;
 use crate::session::{self, Session};
@@ -82,6 +90,15 @@ impl std::fmt::Display for StartError {
 
 impl std::error::Error for StartError {}
 
+/// How a server is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// A child process over its standard input and output.
+    Stdio,
+    /// An endpoint over Streamable HTTP.
+    StreamableHttp,
+}
+
 /// One tool of the server, as offered.
 pub(crate) struct ToolDef {
     pub mcp_name: String,
@@ -89,10 +106,26 @@ pub(crate) struct ToolDef {
     pub output_schema: Option<CompiledSchema>,
     pub annotations: Option<Value>,
     pub definition: Value,
+    /// The parameters mirrored into `Mcp-Param-*` headers (Streamable HTTP only).
+    pub headers: Vec<HeaderParam>,
+}
+
+/// How the server is reached, prepared.
+enum Prepared {
+    Stdio(Launch),
+    #[cfg(feature = "http")]
+    Http(HttpTarget),
+}
+
+/// What a call sends again after a round of input: `inputResponses` and the exact
+/// `requestState`.
+pub(crate) struct Retry {
+    pub responses: Map<String, Value>,
+    pub state: Option<String>,
 }
 
 struct Live {
-    connection: Arc<Connection>,
+    link: Link,
     session: Session,
 }
 
@@ -159,7 +192,9 @@ pub struct McpServer {
     label: String,
     config: ServerConfig,
     options: McpOptions,
-    launch: Launch,
+    prepared: Prepared,
+    /// The continuations of calls that need input.
+    continuations: Continuations,
     /// The running server and whether the server was stopped. Never held across an await, so
     /// that [`McpServer::stop`] never waits for a start in progress.
     state: Mutex<State>,
@@ -184,26 +219,44 @@ impl std::fmt::Debug for McpServer {
 
 impl McpServer {
     /// A server named `name` (`[A-Za-z0-9_-]`, at most 64 characters, not starting with `-`)
-    /// configured by `config`. Nothing starts yet; the configuration is checked, the program
-    /// looked up and the environment resolved now.
+    /// configured by `config`. Nothing starts yet; the configuration is checked now, and the
+    /// program looked up and the environment resolved (stdio), or the token read (HTTP).
     pub fn new(
         name: impl Into<String>,
         config: ServerConfig,
         options: McpOptions,
     ) -> Result<Arc<Self>, ConfigError> {
         let name = name.into();
-        let launch = Launch::prepare(
-            &name,
-            &config,
-            &options.environment,
-            options.launcher.clone(),
-        )?;
+        let prepared = if config.url.is_some() {
+            #[cfg(feature = "http")]
+            {
+                Prepared::Http(HttpTarget::prepare(&name, &config, &options.environment)?)
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                config.check(&name)?;
+                return Err(ConfigError::new(
+                    "/url",
+                    format!(
+                        "the MCP server {name} is reached at a url, and this build of reins-mcp has no Streamable HTTP transport (feature http)"
+                    ),
+                ));
+            }
+        } else {
+            Prepared::Stdio(Launch::prepare(
+                &name,
+                &config,
+                &options.environment,
+                options.launcher.clone(),
+            )?)
+        };
         Ok(Arc::new(Self {
             label: format!("the MCP server {name}"),
             name,
             config,
             options,
-            launch,
+            prepared,
+            continuations: Continuations::default(),
             state: Mutex::new(State {
                 live: None,
                 stopped: false,
@@ -223,6 +276,25 @@ impl McpServer {
     /// The server's configuration.
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// How the server is reached.
+    pub fn transport(&self) -> Transport {
+        match self.prepared {
+            Prepared::Stdio(_) => Transport::Stdio,
+            #[cfg(feature = "http")]
+            Prepared::Http(_) => Transport::StreamableHttp,
+        }
+    }
+
+    /// The companion tool `mcp.<server>`, which continues a call that needed input, when the
+    /// configuration enables elicitation or sampling ([`ServerConfig::has_companion`]).
+    pub fn companion(self: &Arc<Self>) -> Option<Arc<McpCompanion>> {
+        self.config
+            .has_companion()
+            .then(|| McpCompanion::new(self.clone()))
+            .flatten()
+            .map(Arc::new)
     }
 
     /// Start the server unless it is running: the process, the version probe, the handshake and
@@ -273,19 +345,20 @@ impl McpServer {
         self.starts.load(Ordering::SeqCst)
     }
 
-    /// The process ID of the running server (or of its launcher, which executes it in its
-    /// place), when one is running.
+    /// The process ID of the running server (or of its launcher, which runs it), when one is
+    /// running; `None` over HTTP.
     pub async fn pid(&self) -> Option<u32> {
         self.lock_state()
             .live
             .as_ref()
-            .filter(|live| live.connection.ended().is_none())
-            .and_then(|live| live.connection.pid())
+            .filter(|live| live.link.ended().is_none())
+            .and_then(|live| live.link.pid())
     }
 
     /// Stop the server for good: close its input, then SIGTERM and SIGKILL its process group
-    /// when it does not exit within [`McpOptions::stop_ms`] each. A start in progress is given
-    /// up at once and its process killed. Calls in flight fail with `internal`; later calls too.
+    /// when it does not exit within [`McpOptions::stop_ms`] each (stdio), or end the requests in
+    /// flight and a legacy session with `DELETE` (HTTP). A start in progress is given up at once
+    /// and its process killed. Calls in flight fail with `internal`; later calls too.
     ///
     /// It does not wait for a start in progress: the start sees that the server was stopped at
     /// its next step (between two tools of the listing at the latest) and kills its process.
@@ -297,7 +370,7 @@ impl McpServer {
             state.live.take()
         };
         if let Some(live) = live {
-            live.connection
+            live.link
                 .stop(Duration::from_millis(self.options.stop_ms))
                 .await;
         }
@@ -316,7 +389,7 @@ impl McpServer {
             return Err(Unavailable::Stopped);
         }
         match &state.live {
-            Some(live) if live.connection.ended().is_none() => Ok(Some(live.clone())),
+            Some(live) if live.link.ended().is_none() => Ok(Some(live.clone())),
             _ => {
                 state.live = None;
                 Ok(None)
@@ -387,53 +460,65 @@ impl McpServer {
         }
     }
 
-    fn connect(&self) -> Result<Arc<Connection>, String> {
-        let connection = Connection::start(
-            &self.launch,
-            self.label.clone(),
-            self.options.diagnostics.clone(),
-            Duration::from_millis(self.options.stop_ms),
-        )
-        .map_err(|error| format!("{}: {error}", self.label))?;
+    fn connect(&self) -> Result<Link, String> {
+        let link = match &self.prepared {
+            Prepared::Stdio(launch) => Link::Stdio(
+                Connection::start(
+                    launch,
+                    self.label.clone(),
+                    self.options.diagnostics.clone(),
+                    Duration::from_millis(self.options.stop_ms),
+                )
+                .map_err(|error| format!("{}: {error}", self.label))?,
+            ),
+            #[cfg(feature = "http")]
+            Prepared::Http(target) => Link::Http(HttpLink::new(
+                target,
+                self.label.clone(),
+                self.options.diagnostics.clone(),
+                self.options.http,
+            )?),
+        };
         self.starts.fetch_add(1, Ordering::SeqCst);
-        Ok(connection)
+        Ok(link)
     }
 
-    /// Start a process and open a session with it.
+    /// Start a process (or make a link to the endpoint) and open a session with it.
     async fn open(&self) -> Result<Live, String> {
         let probe = Duration::from_millis(self.options.probe_ms);
         let say = |line: &str| self.say(line);
-        let mut connection = self.connect()?;
-        let opened = match session::open(&connection, &self.label, probe, false, &say).await {
+        let mut link = self.connect()?;
+        let opened = match session::open(&link, &self.label, probe, false, &self.config, &say).await
+        {
             Err(session::Failure::EndedDuringProbe(how)) => {
                 // Some legacy servers exit on any request before `initialize`.
                 self.say(&format!(
-                    "{} during the version probe: a legacy server; starting it again for initialize",
-                    how.describe("it")
-                ));
-                connection = self.connect()?;
-                session::open(&connection, &self.label, probe, true, &say).await
+                        "{} during the version probe: a legacy server; starting it again for initialize",
+                        how.describe("it")
+                    ));
+                link = self.connect()?;
+                session::open(&link, &self.label, probe, true, &self.config, &say).await
             }
             other => other,
         };
         let session = match opened {
             Ok(session) => session,
             Err(failure) => {
-                connection.kill().await;
+                link.kill().await;
                 return Err(match failure {
                     session::Failure::Failed(message) => message,
                     session::Failure::EndedDuringProbe(how) => how.describe(&self.label),
                 });
             }
         };
-        let listed = match session::list_tools(&connection, &session, &self.label).await {
+        let listed = match session::list_tools(&link, &session, &self.label).await {
             Ok(listed) => listed,
             Err(message) => {
-                connection.kill().await;
+                link.kill().await;
                 return Err(message);
             }
         };
-        let (tools, skipped) = self.define(listed).await;
+        let (tools, skipped) = self.define(listed, link.is_http()).await;
         for skip in &skipped {
             self.say(&format!(
                 "does not offer the tool {}: {}",
@@ -457,17 +542,18 @@ impl McpServer {
                 instructions: session.instructions.clone(),
             }),
         };
-        Ok(Live {
-            connection,
-            session,
-        })
+        Ok(Live { link, session })
     }
 
     /// The tools of a listing that can be offered, and the others with the reason. It yields
     /// after every tool, so that [`McpOptions::init_ms`] and [`McpServer::stop`] bound it: a
     /// listing of [`session::MAX_TOOLS`] tools with schemas at the limits takes a while to
     /// compile.
-    async fn define(&self, listed: Vec<Value>) -> (Vec<Arc<ToolDef>>, Vec<SkippedTool>) {
+    async fn define(
+        &self,
+        listed: Vec<Value>,
+        http: bool,
+    ) -> (Vec<Arc<ToolDef>>, Vec<SkippedTool>) {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for tool in &listed {
             if let Some(name) = tool.get("name").and_then(Value::as_str) {
@@ -495,7 +581,7 @@ impl McpServer {
                 }
                 continue;
             }
-            match self.define_one(&name, tool) {
+            match self.define_one(&name, tool, http) {
                 Ok(definition) => tools.push(Arc::new(definition)),
                 Err(reason) => skipped.push(SkippedTool { name, reason }),
             }
@@ -504,7 +590,7 @@ impl McpServer {
         (tools, skipped)
     }
 
-    fn define_one(&self, name: &str, tool: Value) -> Result<ToolDef, String> {
+    fn define_one(&self, name: &str, tool: Value, http: bool) -> Result<ToolDef, String> {
         let Some(reins_name) = crate::tool_name(&self.name, name) else {
             return Err(format!(
                 "{name:?} cannot be offered as mcp.{}.<tool>: a tool name is 1 to 128 characters from A-Z a-z 0-9 _ - . and the whole name at most 128",
@@ -525,6 +611,13 @@ impl McpServer {
             None => return Err("it has no inputSchema".to_owned()),
         };
         compile(&input).map_err(|reason| format!("its inputSchema cannot be used: {reason}"))?;
+        // Over Streamable HTTP a tool whose x-mcp-header annotations break the rules is not
+        // offered (MCP 2026-07-28); stdio ignores the annotations.
+        let headers = if http {
+            headers::header_params(&input)?
+        } else {
+            Vec::new()
+        };
         let output_schema = match tool.get("outputSchema") {
             None | Some(Value::Null) => None,
             Some(schema @ Value::Object(_)) => Some(
@@ -570,22 +663,241 @@ impl McpServer {
             output_schema,
             annotations,
             definition: tool,
+            headers,
         })
     }
 
-    /// Call the MCP tool `tool`. A server that is not running is started first; an idempotent
-    /// call in flight when the server exits is sent once more to a new process.
-    pub(crate) async fn call_tool(
+    /// Call the tool `tool` with `arguments` for `call` (its run, deadline and workspace), after
+    /// a round of input when `retry` holds the answers. An `InputRequiredResult` whose requests
+    /// the adapter answers itself (roots, automatic declines) is answered and the call made
+    /// again, at most [`ServerConfig::input_rounds`] times; one that needs the controller is kept
+    /// as a continuation and fails with `input_required`. Any other result becomes the tool's
+    /// value or error.
+    pub(crate) async fn run_tool(
         &self,
-        tool: &str,
+        tool: &Arc<ToolDef>,
+        call: &ToolCall,
         arguments: Map<String, Value>,
+        mut retry: Option<Retry>,
+        progress: &DeltaSink,
+        cancel: &CancelToken,
+    ) -> Result<Value, ErrorObject> {
+        let deadline_ms = call.deadline_ms;
+        let until = (deadline_ms > 0).then(|| Instant::now() + Duration::from_millis(deadline_ms));
+        let roots = if self.config.roots {
+            input::roots_of(
+                call.handle
+                    .as_ref()
+                    .and_then(|handle| handle.root.as_deref()),
+            )
+        } else {
+            Vec::new()
+        };
+        let say = |line: &str| self.say(line);
+        let context = Context {
+            server: &self.name,
+            tool: &tool.mcp_name,
+            run: &call.run,
+            store: self.options.artifacts.as_ref(),
+            inline_bytes: self.options.max_inline_bytes,
+            output_schema: tool.output_schema.as_ref(),
+            say: &say,
+        };
+        let limit = self.config.input_rounds_or_default();
+        let mut rounds = 0u32;
+        loop {
+            let result = self
+                .call_tool(
+                    tool,
+                    &arguments,
+                    retry.take(),
+                    until,
+                    deadline_ms,
+                    &roots,
+                    progress,
+                    cancel,
+                )
+                .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(CallError::Error(error)) => return Err(error),
+                Err(CallError::Rpc(error)) => return Err(content::refused(&error, &context).await),
+            };
+            let result = match result {
+                Value::Object(result)
+                    if result.get("resultType").and_then(Value::as_str)
+                        == Some("input_required") =>
+                {
+                    result
+                }
+                other => return content::convert(other, &context).await,
+            };
+            let round = input::round(result, &self.name, &self.config, &roots, &say)
+                .map_err(|failure| failure.into_error(&self.name, &tool.mcp_name))?;
+            if round.asked.is_empty() {
+                rounds += 1;
+                if rounds > limit {
+                    return Err(ErrorObject::new(
+                        ErrorCode::ToolFailed,
+                        format!(
+                            "the MCP tool {} of the server {} kept asking for input the adapter answers after {limit} rounds",
+                            tool.mcp_name, self.name
+                        ),
+                    )
+                    .with_data("server", self.name.as_str())
+                    .with_data("tool", tool.mcp_name.as_str())
+                    .with_data("reason", "input_rounds_exceeded")
+                    .with_data("limit", limit)
+                    .with_data("bound", format!("mcp.servers.{}.input_rounds", self.name)));
+                }
+                retry = Some(Retry {
+                    responses: round.answered,
+                    state: round.state,
+                });
+                continue;
+            }
+            return Err(self.keep(tool, call, arguments, round));
+        }
+    }
+
+    /// Keep a continuation for a round that needs the controller; the `input_required` error.
+    fn keep(
+        &self,
+        tool: &Arc<ToolDef>,
+        call: &ToolCall,
+        arguments: Map<String, Value>,
+        round: input::Round,
+    ) -> ErrorObject {
+        let handle = match continuation::new_handle() {
+            Ok(handle) => handle,
+            Err(reason) => return errors::internal(reason),
+        };
+        let lifetime = self.options.continuation_ms_clamped();
+        let requests: Map<String, Value> = round
+            .asked
+            .iter()
+            .map(|(key, asked)| (key.clone(), asked.data.clone()))
+            .collect();
+        self.continuations.insert(
+            handle.clone(),
+            Continuation {
+                run: call.run.clone(),
+                tool: tool.clone(),
+                arguments,
+                state: round.state,
+                answered: round.answered,
+                asked: round.asked,
+            },
+            Instant::now(),
+            self.options.continuations_clamped(),
+            Duration::from_millis(lifetime),
+        );
+        ErrorObject::new(
+            ErrorCode::ToolFailed,
+            format!(
+                "the MCP tool {} of the server {} needs input before it can complete",
+                tool.mcp_name, self.name
+            ),
+        )
+        .with_data("server", self.name.as_str())
+        .with_data("tool", tool.mcp_name.as_str())
+        .with_data("reason", "input_required")
+        .with_data("continuation", handle)
+        .with_data("expires_in_ms", lifetime)
+        .with_data("input_requests", Value::Object(requests))
+    }
+
+    /// Continue the call kept under `handle` with the controller's `responses`, for `call` (the
+    /// companion tool's call). The responses are checked first: an invalid one fails with
+    /// `validation_failed` and leaves the continuation usable.
+    pub(crate) async fn resume(
+        &self,
+        handle: &str,
+        responses: &Map<String, Value>,
+        call: &ToolCall,
+        progress: &DeltaSink,
+        cancel: &CancelToken,
+    ) -> Result<Value, ErrorObject> {
+        let lifetime = Duration::from_millis(self.options.continuation_ms_clamped());
+        let unknown = |why: &str| {
+            ErrorObject::new(
+                ErrorCode::ToolFailed,
+                format!(
+                    "the continuation of the MCP server {} cannot be used: {why}",
+                    self.name
+                ),
+            )
+            .with_data("server", self.name.as_str())
+            .with_data("reason", "continuation_unknown")
+            .with_retryable(false)
+        };
+        if !continuation::is_handle(handle) {
+            return Err(unknown("it is not a continuation handle"));
+        }
+        let kept = match self.continuations.peek(handle, &call.run, Instant::now(), lifetime) {
+            Ok(kept) => kept,
+            Err(Refusal::Unknown) => {
+                return Err(unknown(
+                    "it is unknown: it was never issued, was evicted, was used already, or the runtime restarted",
+                ))
+            }
+            Err(Refusal::Expired) => return Err(unknown("it expired")),
+            Err(Refusal::OtherRun) => return Err(unknown("it was issued to another run")),
+        };
+        let mut answers = kept.answered.clone();
+        for (key, value) in responses {
+            let path = format!("/responses/{}", crate::config::pointer_escape(key));
+            let Some(asked) = kept.asked.get(key) else {
+                return Err(errors::validation_failed_at(
+                    "input",
+                    &path,
+                    format!(
+                        "the call of {} did not ask for {:?}",
+                        kept.tool.mcp_name,
+                        cut(key, input::MAX_INPUT_KEY_BYTES)
+                    ),
+                ));
+            };
+            let answer = input::response(&asked.pending, value).map_err(|(inner, why)| {
+                errors::validation_failed_at("input", &format!("{path}{inner}"), why)
+            })?;
+            answers.insert(key.clone(), answer);
+        }
+        // Keys without a response are left out: the server asks again for what it still needs.
+        if !self.continuations.take(handle) {
+            return Err(unknown("it was used by another call"));
+        }
+        self.run_tool(
+            &kept.tool,
+            call,
+            kept.arguments.clone(),
+            Some(Retry {
+                responses: answers,
+                state: kept.state.clone(),
+            }),
+            progress,
+            cancel,
+        )
+        .await
+    }
+
+    /// Call the MCP tool `tool` once (once more after the server exited, when the tool is
+    /// idempotent). A server that is not running is started first.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_tool(
+        &self,
+        tool: &ToolDef,
+        arguments: &Map<String, Value>,
+        retry: Option<Retry>,
+        until: Option<Instant>,
         deadline_ms: u64,
-        idempotent: bool,
+        roots: &[Value],
         progress: &DeltaSink,
         cancel: &CancelToken,
     ) -> Result<Value, CallError> {
-        let what = format!("the MCP tool {tool} of the server {}", self.name);
-        let until = (deadline_ms > 0).then(|| Instant::now() + Duration::from_millis(deadline_ms));
+        let name = tool.mcp_name.as_str();
+        let idempotent = tool.spec.idempotent;
+        let what = format!("the MCP tool {name} of the server {}", self.name);
         let mut resent = false;
         let mut unsent = 0u32;
         loop {
@@ -599,16 +911,43 @@ impl McpServer {
                     return Err(errors::internal(format!("{} was stopped", self.label)).into())
                 }
                 Err(Unavailable::Start(message)) => {
-                    return Err(self.unavailable(tool, message).into())
+                    return Err(self.unavailable(name, message).into())
                 }
             };
             let mut params = Map::new();
-            params.insert("name".to_owned(), Value::String(tool.to_owned()));
+            params.insert("name".to_owned(), Value::String(name.to_owned()));
             params.insert("arguments".to_owned(), Value::Object(arguments.clone()));
-            let call = match live.connection.call(
+            if let Some(retry) = &retry {
+                if !retry.responses.is_empty() {
+                    params.insert(
+                        "inputResponses".to_owned(),
+                        Value::Object(retry.responses.clone()),
+                    );
+                }
+                if let Some(state) = &retry.state {
+                    params.insert("requestState".to_owned(), Value::String(state.clone()));
+                }
+            }
+            let mut extras = Extras {
+                roots: self.config.roots.then(|| roots.to_vec()),
+                ..Extras::default()
+            };
+            if live.link.is_http() && live.session.era == Era::Modern {
+                extras.headers = headers::param_headers(&tool.headers, arguments).map_err(
+                    |(pointer, reason)| {
+                        CallError::Error(
+                            errors::validation_failed_at("input", &pointer, reason)
+                                .with_data("server", self.name.as_str())
+                                .with_data("tool", name),
+                        )
+                    },
+                )?;
+            }
+            let call = match live.link.call(
                 "tools/call",
                 live.session.params(params),
                 Some(progress.clone()),
+                extras,
             ) {
                 Ok(call) => call,
                 // It ended a moment ago and the call was not sent: start it again.
@@ -616,19 +955,18 @@ impl McpServer {
                     unsent += 1;
                     continue;
                 }
-                Err(how) => return Err(self.unavailable(tool, how.describe(&self.label)).into()),
+                Err(how) => return Err(self.unavailable(name, how.describe(&self.label)).into()),
             };
             let id = call.id;
             let reply = match bounded(call.reply, until, Some(cancel)).await {
                 Bounded::Done(Ok(reply)) => reply,
                 Bounded::Done(Err(_)) => Reply::Gone(Ended::Exited),
                 Bounded::Cancelled => {
-                    live.connection.cancel(id, "the call was cancelled");
+                    live.link.cancel(id, "the call was cancelled");
                     return Err(errors::cancelled(&what).into());
                 }
                 Bounded::Deadline => {
-                    live.connection
-                        .cancel(id, "the deadline of the call passed");
+                    live.link.cancel(id, "the deadline of the call passed");
                     return Err(errors::deadline_exceeded(&what, deadline_ms).into());
                 }
             };
@@ -639,38 +977,72 @@ impl McpServer {
                     return Err(ErrorObject::new(
                         ErrorCode::ToolFailed,
                         format!(
-                            "{} answered a call of {tool} with a malformed response: {reason}",
+                            "{} answered a call of {name} with a malformed response: {reason}",
                             self.label
                         ),
                     )
                     .with_data("server", self.name.as_str())
-                    .with_data("tool", tool)
+                    .with_data("tool", name)
                     .with_cause(&ErrorObject::invalid_message(reason, None))
                     .into())
                 }
+                Reply::Http(failure) => {
+                    let message =
+                        format!("{} {} during a call of {name}", self.label, failure.message);
+                    let mut error = ErrorObject::new(ErrorCode::ToolFailed, message.clone())
+                        .with_data("server", self.name.as_str())
+                        .with_data("tool", name);
+                    if failure.reason == "invalid_message" {
+                        error = error.with_cause(&ErrorObject::invalid_message(message, None));
+                    } else {
+                        error = error.with_data("reason", failure.reason);
+                    }
+                    if let Some(status) = failure.status {
+                        error = error.with_data("status", status);
+                    }
+                    if let Some(limit) = failure.limit {
+                        error = error
+                            .with_data("limit", limit)
+                            .with_data("bound", "mcp.http.max_response_bytes");
+                    }
+                    // A request that never reached the server can be made again; a 5xx only
+                    // when the tool is idempotent.
+                    let retryable =
+                        failure.reason == "server_unavailable" || (failure.retryable && idempotent);
+                    return Err(error.with_retryable(retryable).into());
+                }
                 Reply::Gone(Ended::Stopped) => {
                     return Err(errors::internal(format!(
-                        "{} was stopped while a call of {tool} was in flight",
+                        "{} was stopped while a call of {name} was in flight",
                         self.label
                     ))
                     .into())
+                }
+                // The legacy session ended and the request was not processed: a new session
+                // takes it.
+                Reply::Gone(Ended::SessionExpired) if unsent < 2 => {
+                    unsent += 1;
+                    self.say(&format!(
+                        "the session ended while a call of {name} was in flight; the call is sent again in a new session"
+                    ));
+                    continue;
                 }
                 Reply::Gone(how) => {
                     let message = how.describe(&self.label);
                     if idempotent && !resent {
                         resent = true;
                         self.say(&format!(
-                            "{message} while a call of {tool} was in flight; the call is sent again to a new process"
+                            "{message} while a call of {name} was in flight; the call is sent again"
                         ));
                         continue;
                     }
                     if idempotent {
                         return Err(ErrorObject::new(
                             ErrorCode::ToolFailed,
-                            format!("{message} while a call of {tool} was in flight, twice"),
+                            format!("{message} while a call of {name} was in flight, twice"),
                         )
                         .with_data("server", self.name.as_str())
-                        .with_data("tool", tool)
+                        .with_data("tool", name)
                         .with_data("reason", "server_exited")
                         .with_retryable(true)
                         .into());
@@ -678,11 +1050,11 @@ impl McpServer {
                     return Err(ErrorObject::new(
                         ErrorCode::UnknownOutcome,
                         format!(
-                            "{message} while a call of {tool}, which is not idempotent, was in flight; whether it took effect is unknown"
+                            "{message} while a call of {name}, which is not idempotent, was in flight; whether it took effect is unknown"
                         ),
                     )
                     .with_data("server", self.name.as_str())
-                    .with_data("tool", tool)
+                    .with_data("tool", name)
                     .into());
                 }
             }
@@ -698,10 +1070,6 @@ impl McpServer {
         .with_data("tool", tool)
         .with_data("reason", "server_unavailable")
         .with_retryable(true)
-    }
-
-    pub(crate) fn options(&self) -> &McpOptions {
-        &self.options
     }
 }
 

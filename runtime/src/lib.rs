@@ -39,6 +39,7 @@ mod remote;
 mod resolver;
 mod retention;
 pub mod settings;
+mod supervise;
 mod worker;
 
 use std::future::Future;
@@ -54,9 +55,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Notify;
 
 pub use crate::settings::{HttpSettings, Invocation, ResultSettings, Settings, StoreSetting};
-#[cfg(target_os = "linux")]
-pub use crate::worker::launch_worker;
-pub use crate::worker::LAUNCH_WORKER;
+pub use crate::supervise::{plan as supervision_plan, Os, Supervision};
+pub use crate::worker::SANDBOX_MEMO;
 
 use crate::allow::Allowlist;
 use crate::builtins::StateDir;
@@ -109,13 +109,24 @@ pub struct RuntimeOptions {
     /// process that already has one, and for serving several connections, one after the other
     /// or at once, over one store.
     pub store: Option<Arc<dyn Store>>,
-    /// On Linux, the program that starts each worker so that the kernel kills it when the
-    /// runtime dies ([`launch_worker`]): a program that hands its arguments after
-    /// [`LAUNCH_WORKER`] to [`launch_worker`]. `None` (the default, for a runtime embedded in a
-    /// program that is no such launcher) starts workers directly; they then outlive a runtime
-    /// that is killed, until they see their input end. The `reins-runtime` binary sets
-    /// `/proc/self/exe`, itself. Ignored on other platforms.
+    /// The resident launcher (`reins_tools::launch`): a program that calls
+    /// `reins_tools::launch::dispatch()` first in its `main`, usually the program itself. Every
+    /// worker, MCP server started with a `command` and command of the built-in tools is
+    /// started through it: it applies `workers.limits` or `tools.limits`, disables core dumps,
+    /// and kills the whole process group when the runtime is gone (on Windows it holds a
+    /// kill-on-close job object); on Linux it also provides the level `sandbox`. `None` (the
+    /// default, for a runtime embedded in a program that is no launcher) starts them directly:
+    /// they then outlive a runtime that is killed until they see their input end, limits are
+    /// refused, and `sandbox` is not available. The `reins-runtime` binary sets itself
+    /// (`/proc/self/exe` on Linux, `std::env::current_exe()` elsewhere).
     pub worker_launcher: Option<std::path::PathBuf>,
+    /// On Windows, put the runtime process in a kill-on-close job object when it starts
+    /// (`reins_sys::job::contain_current_process`), so that every process it starts, and
+    /// theirs, dies with it however it ends. If that fails (an outer job forbids it), one line
+    /// is written to standard error and the runtime goes on: workers then end when their input
+    /// closes. Ignored on other platforms, where the launcher's parent watch does the same. The
+    /// `reins-runtime` binary sets it; default false.
+    pub kill_on_exit_job: bool,
     /// A socket to serve the HTTP endpoint on, already bound to a loopback address, instead of
     /// binding `http.listen`. The endpoint is served only when the settings have `http`; a
     /// listener bound to any other address refuses to serve ([`RuntimeError::Setup`]), as
@@ -133,6 +144,7 @@ impl std::fmt::Debug for RuntimeOptions {
             .field("settings", &self.settings)
             .field("store", &self.store.as_ref().map(|_| "Store"))
             .field("worker_launcher", &self.worker_launcher)
+            .field("kill_on_exit_job", &self.kill_on_exit_job)
             .field("http_listener", &self.http_listener.is_some())
             .field("clock", &self.clock.as_ref().map(|_| "Clock"))
             .finish()
@@ -146,9 +158,18 @@ impl RuntimeOptions {
             settings,
             store: None,
             worker_launcher: None,
+            kill_on_exit_job: false,
             http_listener: None,
             clock: None,
         }
+    }
+
+    /// Put the runtime in a kill-on-close job object on Windows (see
+    /// [`RuntimeOptions::kill_on_exit_job`]).
+    #[must_use]
+    pub fn with_kill_on_exit_job(mut self, enabled: bool) -> Self {
+        self.kill_on_exit_job = enabled;
+        self
     }
 
     /// Measure time with `clock` (see [`RuntimeOptions::clock`]).
@@ -386,14 +407,37 @@ impl Process {
             Some(store) => store,
             None => builtins::open_store(&settings).await?,
         };
+        if options.kill_on_exit_job {
+            supervise::contain_runtime(log);
+        }
         let state = StateDir::new(settings.state_dir.as_deref())?;
         let clock = options.clock.unwrap_or_else(|| Arc::new(SystemClock));
-        let (builder, builtin, workspaces) =
-            builtins::engine_builder(&settings, store.clone(), &state).await?;
-        let launcher = options
-            .worker_launcher
-            .filter(|_| cfg!(target_os = "linux"));
-        let mcp = McpRegistry::new(&settings.mcp, store.clone(), launcher.clone(), log)
+        let launcher = options.worker_launcher;
+        let worker_limits = settings.workers.limits.limits();
+        if launcher.is_none() && !worker_limits.is_empty() {
+            return Err(RuntimeError::Setup(
+                "workers.limits: resource limits need the launcher (RuntimeOptions::worker_launcher)"
+                    .to_owned(),
+            ));
+        }
+        let builtins::Built {
+            builder,
+            builtin,
+            workspaces,
+            executor,
+        } = builtins::engine_builder(&settings, store.clone(), &state, launcher.clone()).await?;
+        let containment = supervise::containment(
+            launcher.clone(),
+            worker_limits,
+            &executor,
+            workspaces.state_dir(),
+        )
+        .await;
+        let mcp_launcher = launcher.clone().map(|program| reins_mcp::Launcher {
+            program,
+            args: reins_tools::launch::Launch::new(worker_limits).args(),
+        });
+        let mcp = McpRegistry::new(&settings.mcp, store.clone(), mcp_launcher, log)
             .map_err(RuntimeError::Setup)?;
         let remote = match &settings.http {
             Some(http) => Remote::new(
@@ -404,6 +448,7 @@ impl Process {
                     leases_per_principal: http.limits.leases_per_principal,
                     leases_total: http.limits.leases_total,
                     queued_per_worker: http.limits.queued_per_worker,
+                    children: settings.children.enabled,
                 },
                 store.clone(),
                 log,
@@ -418,14 +463,17 @@ impl Process {
                 builtin,
                 Allowlist::new(&settings.models, &settings.workers),
                 settings.workers.clone(),
-                launcher,
+                containment,
                 log,
             )
+            .with_policy(settings.isolation.peer_claims, settings.children.enabled)
             .with_mcp(mcp)
             .with_remote(remote.clone()),
         );
         let engine = builder
             .clock(clock.clone())
+            .children(settings.children.engine())
+            .inherited_marks(Arc::new(ops::inherited_marks))
             .extensions(resolver.clone())
             .build()
             .map_err(|error| RuntimeError::Setup(error.object().message.clone()))?;

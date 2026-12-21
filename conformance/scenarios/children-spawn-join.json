@@ -1,0 +1,159 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-spawn-join",
+  "category": "children",
+  "title": "Spawn two child runs, answer their inputs under their own run IDs, join them and finish with their outputs",
+  "description": "hello negotiates children. The parent (max_concurrency 1) spawns a and b with the host controller kid, joins all of them, and finishes with both answers. Each child first asks for an input, so the order is exact: b waits for a slot, created but not driven (only run.started in its log), until a ends. The parent stays running with an empty pending list while its children wait for the host, which resolves each input under the child's run ID. A child's log starts with run.started naming the parent; the parent's log has one child.started per child and one child.finished per child, in the order the children ended (protocol sections 6.4, 8.14 and 10.11, revision 1.4).",
+  "spec": ["6.2", "6.4", "8.2", "8.14", "10.8", "10.11"],
+  "capabilities": ["children", "input", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "fan": {
+        "decisions": [
+          {
+            "expect": {"run": "fan", "event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "a", "controller": "kid", "input": {"part": "alpha"}},
+                {"key": "b", "controller": "kid", "input": {"part": "beta"}}
+              ]
+            }
+          },
+          {
+            "expect": {"event": {"$exact": {"type": "spawn", "value": {"children": [{"key": "a", "run": "fan/0/a"}, {"key": "b", "run": "fan/0/b"}]}}}},
+            "action": {"type": "join"}
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "join",
+                "value": {
+                  "children": [
+                    {"key": "a", "run": "fan/0/a", "status": "completed", "output": {"$exact": {"part": "alpha", "answer": "one"}}, "diffs": [], "evidence": [], "error": {"$absent": true}},
+                    {"key": "b", "run": "fan/0/b", "status": "completed", "output": {"$exact": {"part": "beta", "answer": "two"}}, "diffs": [], "evidence": [], "error": {"$absent": true}}
+                  ]
+                }
+              }
+            },
+            "action": {"type": "finish", "output": {"a": {"$from": "/event/value/children/0/output/answer"}, "b": {"$from": "/event/value/children/1/output/answer"}}}
+          }
+        ]
+      },
+      "kid": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": {"$from": "/input/part"}}},
+          {
+            "expect": {"event": {"type": "input", "value": {"$type": "string"}}},
+            "action": {"type": "finish", "output": {"part": {"$from": "/input/part"}, "answer": {"$from": "/event/value"}}}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {"op": "hello", "expect": {"capabilities": {"$contains": "children"}, "negotiated": {"$contains": "children"}}},
+    {
+      "op": "start",
+      "run": "fan",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "fan"}, "budget": {"max_concurrency": 1}}
+    },
+    {"op": "await", "run": "fan", "event": {"type": "step.decided", "action": {"type": "join"}}, "note": "The parent waits in its join."},
+    {
+      "op": "await",
+      "run": "fan/0/a",
+      "status": "awaiting_input",
+      "expect": {"pending": [{"kind": "input", "prompt": "alpha"}]},
+      "save": {"request_a": "/pending/0/id"}
+    },
+    {
+      "op": "events",
+      "run": "fan/0/b",
+      "after": 0,
+      "note": "b is created but waits for a slot: it is running and has not decided anything.",
+      "types": ["run.started"],
+      "expect": {"events": [{"run": "fan/0/b", "parent": "fan", "controller": "kid"}]}
+    },
+    {"op": "result", "run": "fan/0/b", "expect": {"status": "running", "pending": []}},
+    {"op": "result", "run": "fan", "note": "The parent's pending list holds only its own requests.", "expect": {"status": "running", "pending": []}},
+    {
+      "op": "events",
+      "run": "fan",
+      "after": 0,
+      "types": ["run.started", "step.decided", "child.started", "child.started", "step.decided"],
+      "expect": {
+        "events": [
+          {"parent": {"$absent": true}},
+          {"revision": 0, "effect": "fan/0", "action": {"type": "spawn"}},
+          {"child": "fan/0/a", "key": "a", "effect": "fan/0"},
+          {"child": "fan/0/b", "key": "b", "effect": "fan/0"},
+          {"revision": 1, "action": {"type": "join"}}
+        ]
+      }
+    },
+    {"op": "resolve", "run": "fan/0/a", "request": {"$var": "request_a"}, "response": {"value": "one"}},
+    {"op": "await", "run": "fan/0/a", "status": "completed", "expect": {"output": {"part": "alpha", "answer": "one"}}},
+    {"op": "await", "run": "fan", "event": {"type": "child.finished", "child": "fan/0/a"}, "expect": {"key": "a", "status": "completed"}},
+    {
+      "op": "await",
+      "run": "fan/0/b",
+      "status": "awaiting_input",
+      "expect": {"pending": [{"kind": "input", "prompt": "beta"}]},
+      "save": {"request_b": "/pending/0/id"}
+    },
+    {"op": "resolve", "run": "fan/0/b", "request": {"$var": "request_b"}, "response": {"value": "two"}},
+    {"op": "await", "run": "fan", "status": "completed", "expect": {"output": {"$exact": {"a": "one", "b": "two"}}, "pending": []}},
+    {"op": "result", "run": "fan/0/b", "expect": {"status": "completed", "output": {"part": "beta", "answer": "two"}}},
+    {
+      "op": "events",
+      "run": "fan",
+      "after": 0,
+      "types": ["run.started", "step.decided", "child.started", "child.started", "step.decided", "child.finished", "child.finished", "step.decided", "run.completed"],
+      "expect": {
+        "events": [
+          {},
+          {},
+          {"key": "a"},
+          {"key": "b"},
+          {},
+          {"child": "fan/0/a", "key": "a", "status": "completed"},
+          {"child": "fan/0/b", "key": "b", "status": "completed"},
+          {"action": {"type": "finish"}},
+          {}
+        ],
+        "done": true
+      }
+    },
+    {
+      "op": "events",
+      "run": "fan/0/a",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "input.resolved", "run.status", "step.decided", "run.completed"],
+      "expect": {"events": [{"parent": "fan", "controller": "kid"}, {}, {"id": {"$var": "request_a"}, "prompt": "alpha"}, {}, {}, {}, {}, {}], "done": true}
+    },
+    {
+      "op": "events",
+      "run": "fan/0/b",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "input.resolved", "run.status", "step.decided", "run.completed"]
+    },
+    {
+      "op": "calls",
+      "kind": "controller",
+      "name": "kid",
+      "expect": {
+        "invoked": 4,
+        "requests": [
+          {"run": "fan/0/a", "controller": "kid", "input": {"part": "alpha"}, "event": {"type": "start"}},
+          {"run": "fan/0/a", "controller": "kid", "event": {"type": "input", "value": "one"}},
+          {"run": "fan/0/b", "controller": "kid", "input": {"part": "beta"}, "event": {"type": "start"}},
+          {"run": "fan/0/b", "controller": "kid", "event": {"type": "input", "value": "two"}}
+        ]
+      }
+    },
+    {"op": "calls", "kind": "controller", "name": "fan", "expect": {"invoked": 3}}
+  ]
+}

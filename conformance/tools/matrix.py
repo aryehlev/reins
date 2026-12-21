@@ -54,7 +54,8 @@ HOST_OPS = ["hello", "start", "events", "subscribe", "unsubscribe", "signal", "r
             "resume", "result", "artifact"]
 SERVED = ["controllers", "tools", "models", "policies"]
 CATEGORIES = ["results", "signals", "resolution", "cancellation", "recovery", "permissions",
-              "host-extensions", "workers", "malformed", "unknown-types", "payloads", "version", "http"]
+              "host-extensions", "workers", "children", "malformed", "unknown-types", "payloads", "version",
+              "http"]
 OUTCOMES = ["passed", "failed", "unsupported", "expected_failure", "unexpected_pass", "not_applicable"]
 # The transport of a scenario's run other than HTTP, by the scenario's transport.
 NATIVE = {"runtime": "pipes", "fake": "attach", "raw": "raw"}

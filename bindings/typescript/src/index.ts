@@ -13,7 +13,9 @@ export * from "./config.ts";
 export * from "./served.ts";
 export {
   DEFAULT_JOURNAL_LIMIT,
+  DEFAULT_MCP_ROUNDS,
   MAX_JOURNAL_LIMIT,
+  MAX_MCP_ROUNDS,
   MIN_JOURNAL_LIMIT,
   Outcome,
   SCRIPT_CAPABILITIES,

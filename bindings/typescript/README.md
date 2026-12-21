@@ -19,7 +19,8 @@ JavaScript and declarations built with `tsc` (`npm run build` writes `dist/`).
 `reins-runtime` from `PATH` (`findRuntime`). Build it from this repository with `cargo build -p reins-runtime` (the
 binary is `target/debug/reins-runtime`). The runtime's flags are options: `store` (`--store memory` or
 `sqlite:PATH`), `stateDir`, `settings`, `recover`, `leaseMs`, `runtimeLog` (`--log`), and the allowlists
-`allowEndpoint`, `allowEndpointKey` (`{NAME: URL}`), `allowKeyEnv` and `allowEnvFrom`; `args` adds anything else
+`allowEndpoint`, `allowEndpointKey` (`{NAME: URL}`), `allowKeyEnv` and `allowEnvFrom`, and `isolationClaims`
+(`--isolation-claims accept|refuse`); `args` adds anything else
 (see [`runtime/README.md`](../../runtime/README.md)). `options.stderr` receives what the runtime writes on standard
 error, and the last 8 KiB are quoted in the error when it exits unexpectedly. `client.pid` is its process ID.
 
@@ -286,7 +287,7 @@ logged. A line that is not a JSON object, or has no usable `id`, is a connection
 
 **Capabilities** are negotiated per connection. Without `options.capabilities` the binding offers every capability
 of version 1 narrowed by the served controllers: a controller that declares `capabilities` (a script declares
-`SCRIPT_CAPABILITIES`: no `signal`, `verify`, `budget` or `children`) removes what it does not handle, so a signal
+`SCRIPT_CAPABILITIES`, with `children` since revision 1.4: no `signal`, `verify` or `budget`) removes what it does not handle, so a signal
 to a script's run fails with `unsupported_capability` instead of reaching a script that would drop it.
 `options.capabilities` sets the offer exactly.
 
@@ -354,6 +355,34 @@ outside is clamped). A state written by Rust, Go, Python or TypeScript is contin
 (`test/journal.test.ts` runs the Rust, Go and Python helpers), and `test/script-fixtures.test.ts` replays the
 conversations of `protocol/fixtures/journal/`.
 
+**Child runs** (capability `children`, protocol sections 6.8.9 and 10.11). `await ctx.spawn([...])` creates
+child runs from `ChildSpec` values (`key`, `input`, and optionally `controller`, `budget`, `grants`; an `input`
+left `undefined` is written as `null`) and returns a `SpawnedChild[]` (key and run ID, `<effect>/<key>`, in the order
+given); it does not wait. `await ctx.join(runs)` waits for the runs named, or with no argument for every child not yet
+joined, and returns their `ChildResult[]` (`status`, `output`, `diffs`, `evidence`, `error`; plain JSON values, with a
+`bigint` for an integer beyond 2^53) in the order of their spawns. A child that failed is a result; a refusal
+(`validation_failed` with `data.reason` `duplicate_key`, `not_a_child`, `fan_out` and so on) rejects with a
+`ReinsError`, which the script may catch. Both are journaled like the other actions: the digest of a spawn is over
+`{"children": [...]}`, that of a join over `{"runs": [...]}`, or `{}` without runs. A child without `grants` takes the
+parent's grants and one with `grants: []` none. The results of a join count in full towards the journal bound.
+
+```ts
+const spawned = await ctx.spawn([
+  { key: "lexer", input: { part: "lexer" } },
+  { key: "ast", controller: "reviewer", input: { part: "ast" }, grants: ["fs.read"] },
+]);
+const results = await ctx.join(); // every child: results[0].status, results[0].output, results[0].diffs
+```
+
+**Tools of MCP servers that ask for input** (section 6.8.8). `await ctx.mcpCall(server, tool, args)` calls the tool
+`mcp.<server>.<tool>` and, while it fails with `tool_failed` and `data.reason` `input_required`, answers the
+server's requests in RFC 8785 order of their keys (UTF-16 code units): an elicitation with `input(prompt, schema)`, a
+sampling request with `model` on its role, then the companion tool `mcp.<server>` with the continuation and the
+responses. It resolves to the tool's `ToolOutcome`, or rejects with its error (also an `input_required` whose
+requests cannot be read) or the error of an `input` or `model` action. After `{maxRounds}` rounds
+(`DEFAULT_MCP_ROUNDS`, 8; clamped into 1 to `MAX_MCP_ROUNDS`, 64) a server that still asks rejects with `blocked`.
+Every step is an ordinary journaled action, and the loop starts when the call is first awaited.
+
 A script's own errors fail the decision with code `internal` and a `data.reason` (`ScriptErrorReason`,
 `SCRIPT_ERROR_REASONS`; `scriptErrorReason(error)` reads it):
 
@@ -362,7 +391,7 @@ A script's own errors fail the decision with code `internal` and a `data.reason`
 | `not_deterministic` | An action differs from the journal entry at its place (`data.step` is the entry's index). |
 | `unexpected_event` | The event is not the outcome of the pending action (or a start event after the script ran). |
 | `bad_journal` | The state is not a journal (a stray member, an entry that is not one, an unreadable error or evidence). |
-| `bad_arguments` | The script asked for an action it cannot describe: a bad name, arguments that cannot be encoded, an ending it cannot form. The script cannot catch it. |
+| `bad_arguments` | The script asked for an action it cannot describe: a bad name, arguments that cannot be encoded, an ending it cannot form, a spawn without children or with a child that is not a child specification, a join whose runs are given but empty, name a run twice or hold a value that is not a run ID, a `maxRounds` that is not an integer. The script cannot catch it. |
 | `awaited_outside` | The script awaited something other than its context. |
 | `journal_limit` | The new state would exceed the bound (`data.limit`, `data.size`); a finish the gate rejected is measured too. |
 
@@ -498,6 +527,21 @@ runtime passes only when it was started with `--allow-env-from NAME`. A worker t
 package needs nothing more. This is by design: inheriting the runtime's environment would hand its credentials to
 every worker (docs/missing-primitives.md, S3).
 
+**Isolation.** A tool declares the isolation it requires with `isolation` in its specification
+(`Isolation.Process`, `Isolation.Sandbox`), and since revision 1.4 the runtime contains a process worker as a
+whole, at the highest level that the tools it serves declare (protocol section 10.12). **A worker that serves a
+`sandbox` tool takes the network away from all of its tools**: they all run without network, with a file system
+that is read-only except the run's workspaces (those that exist when the worker starts) and a private temporary
+directory, and with an empty home directory. Put tools that need the network (a download, a package registry, a
+web API) in another worker. The runtime learns the level from the worker's `hello`: it starts the worker at
+`process`, and when the answer lists a `sandbox` tool it starts the worker again in the sandbox and requires the
+same answer, so the worker's code before `serve` runs once outside the sandbox and must not depend on where it
+runs. `sandbox` is provided on Linux only; elsewhere such a worker's start fails with `isolation_unavailable`. A
+remote worker (`serveHTTP`) runs in a process the runtime did not start: its tools' levels are its own claims,
+which a runtime may refuse (`not_contained`). So are the levels of tools this host serves: a runtime started with
+`isolationClaims: "refuse"` disables them with `isolation_unavailable` and `data.reason` `not_contained` before its
+policy is asked, and never invokes them.
+
 ## Tests
 
 `npm ci && npx tsc --noEmit && npm test` runs everything (`node --test`). The tests that need a runtime use
@@ -512,11 +556,13 @@ Python out, saying why, without one.
 | File | What it covers |
 |---|---|
 | `json.test.ts`, `schema.test.ts`, `errors.test.ts` | Strict parsing, numbers, RFC 8785 and serde forms; the embedded schemas against the protocol's and its fixtures; the 28 codes. |
-| `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime; the release test "run without a terminal": a host program in a new session, with standard input closed and an empty environment, answers an approval through the API and prints the structured result. |
+| `client.test.ts`, `wire.test.ts` | Every host operation against the runtime; the runtime's flags, `isolationClaims: "refuse"` disabling a host tool that declares process isolation (`not_contained`), which runs by default; aborted waits never cancel a run; `wait` near its deadline; unknown events and members kept; artifacts checked against their descriptor (base64 text); subscriptions ended by either side; surrogates, long lines and fatal lines against a fake runtime; the release test "run without a terminal": a host program in a new session, with standard input closed and an empty environment, answers an approval through the API and prints the structured result. |
 | `served.test.ts` | A script with host tools, models and a policy against the runtime; capability narrowing; cancellation of a tool call in flight; handlers that throw, block, ignore deadlines, return what cannot be encoded; duplicate IDs; deadlines beyond the longest timer (2^31 ms up to 2^53 − 1 ms) kept, and chained timers that fire at their time; a served controller's signal aborted at the `deadline_ms` of its decide request. |
-| `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go, Python and TypeScript deciding the same requests and continuing each other's journals (an action created but awaited later, or never, takes its step when awaited, as in Rust and Python), the recorded exchanges, edge cases, the journal bound to the byte, journals in another member order, strings that differ only in normalization, and reordered effects (the same determinism error in every language). |
+| `script.test.ts`, `journal.test.ts` | The script controller; Rust, Go, Python and TypeScript deciding the same requests and continuing each other's journals (spawns and joins, MCP tools that ask for input; an action created but awaited later, or never, takes its step when awaited, as in Rust and Python), the recorded exchanges, edge cases, the journal bound to the byte, journals in another member order, strings that differ only in normalization, and reordered effects (the same determinism error in every language). |
 | `vdiff-fixtures.test.ts`, `vdiff.test.ts` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `check` agrees with `applyTo`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines and groups, header numbers of thousands of digits, unpaired surrogate escapes (refused at step 1, also in a path step 2 would refuse), `1.0` or `true` for the version, repeated members, a mode that is a list, bytes that are not UTF-8, strings that are not Unicode text; White_Space (not JavaScript's `\s`) and format characters at the end of paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); every NTFS and HFS+ alias of `.git` refused as a path and as a link's target (names that only look alike apply), a link target with a NUL byte refused as `bad_path`; a directory replaced by a link outside the root just before a mkdir, a temporary, a rename or a deletion refused there as `bad_path`, with nothing written or deleted outside; the Windows names and links refused with the Windows rules on; `Run.verifiedDiff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`) and `Client.verifiedDiff` on a run that modifies, creates and deletes files in a disposable workspace, applied to a copy of its source. |
 | `script-fixtures.test.ts` | The conversations of `protocol/fixtures/journal/` replayed through `script()` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, a journal of 70,000 entries replayed in bounded time. |
+| `script-children.test.ts` | `spawn`, `join` and `mcpCall` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped, numbers kept exactly), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds, requests that cannot be read returned as the tool's error, the error of an input, and the loop starting only when the call is first awaited. |
+| `children.test.ts` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcpCall` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
 | `agent.test.ts` | The composed configuration of the plan's sketch (validated against the schema), composition errors (`validation_failed`), agents with served models, tools and policies, host-chosen run IDs, the capability check, a given client, two agents on one SQLite store; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`. |
 | `worker.test.ts` | The worker loop of section 13, the worker process (standard output protected, exit at the end of its input), and a worker the runtime starts for a run. |
 | `worker-policies.test.ts` | Policies of `reins/worker` over in-memory streams: listed and provided only when the runtime's hello offers `policies` and withdrawn by a hello without it, a query before then `unsupported_capability`, a worker without policies never listing it; a policy query ended by its `deadline_ms` (`deadline_exceeded`) and by `cancel` (no reply); against a fake lease endpoint, `serveHTTP` announcing twice (without, then with `provides.policies`, otherwise equal; `ready` after both) when the answer lists `policies`, a policy lease answered, both announcements again after a `409 conflict` `hello_required`, and one announcement with `unsupported_capability` when the answer does not list it; a leased policy query's signal aborted at its `deadline_ms` (`deadline_exceeded`) and when a renewal answers `cancelled`; `Client.connectHTTP` with `policies` as the remote worker; `workerPolicy` in a run configuration and through an `Agent`, checked against the configuration schema; `Client.attach` offering `worker_policies` by default, `hasCapability` for host capabilities, never in `capabilities`, and a given set as it is. |
@@ -546,4 +592,5 @@ runtime) were resolved by protocol revision 1.4: the capability `deadline`
 ([above](#serving-controllers-tools-models-and-policies)), section 6.8 ([Script controllers](#script-controllers))
 and the worker capability `durable_leases` ([Over HTTP](#over-http)). Step 8 also closed P3 (`parseVerifiedDiff`,
 `client.verifiedDiff`: the binding applies a verified diff itself) and the worker side of H1 (policies served by
-workers and remote workers, `workerPolicy`; [Workers](#workers)).
+workers and remote workers, `workerPolicy`; [Workers](#workers)), and phase 3 gave scripts child runs (`spawn`,
+`join`) and MCP tools that ask for input (`mcpCall`; [Script controllers](#script-controllers)).

@@ -58,7 +58,7 @@ describe("host operations", { skip }, () => {
     const { client } = await connect(t, { controllers: { finisher } });
     assert.equal(client.hello.protocol, 1);
     assert.ok(client.hello.runtime.name !== "");
-    assert.ok(client.hasCapability("checkpoint") && !client.hasCapability("children"), String(client.capabilities));
+    assert.ok(client.hasCapability("checkpoint"), String(client.capabilities));
 
     const snapshot = await client.start({ task: { goal: "say hello", input: { n: 1 } }, config: { controller: hosted("finisher") } }, step());
     assert.equal(snapshot.status, "running");
@@ -309,15 +309,47 @@ describe("the runtime process", () => {
         allowEndpointKey: { LOCAL_KEY: "http://127.0.0.1:2/v1" },
         allowKeyEnv: ["PROVIDER_KEY"],
         allowEnvFrom: ["WORKER_TOKEN"],
+        isolationClaims: "refuse",
         runtimeLog: true,
         args: ["--extra"],
       }),
       [
         "--settings", "/s.json", "--store", "sqlite:/runs.db", "--state-dir", "/state", "--recover", "--lease-ms", "30000",
         "--allow-endpoint", "http://127.0.0.1:1/v1", "--allow-endpoint-key", "LOCAL_KEY=http://127.0.0.1:2/v1",
-        "--allow-key-env", "PROVIDER_KEY", "--allow-env-from", "WORKER_TOKEN", "--log", "--extra",
+        "--allow-key-env", "PROVIDER_KEY", "--allow-env-from", "WORKER_TOKEN", "--isolation-claims", "refuse", "--log", "--extra",
       ],
     );
+  });
+
+  test("isolationClaims reaches the runtime", { skip }, async (t) => {
+    // --isolation-claims refuse (revision 1.4): a host tool that declares process isolation is
+    // disabled with isolation_unavailable and data.reason not_contained, and never invoked; by
+    // default (accept) the same tool runs.
+    const ran: unknown[] = [];
+    const boxed = tool(
+      { name: "boxed", description: "Claims to run in a separate process.", input_schema: { type: "object" }, idempotent: true, isolation: "process" },
+      (call) => {
+        ran.push(call.args);
+        return { value: { ran: true } };
+      },
+    );
+    const tryBoxed = (call: { event: { type: string; value?: unknown; error?: { code: string; data?: unknown } } }) => {
+      if (call.event.type === "start") return { action: callTool("boxed", {}) };
+      const error = call.event.error;
+      return { action: finish(error === undefined ? { ran: call.event.value ?? null } : { code: error.code, data: error.data ?? null }) };
+    };
+    const attempt = async (isolationClaims: "refuse" | undefined) => {
+      const { client } = await connect(t, { isolationClaims, controllers: { tryBoxed }, tools: [boxed] });
+      const snapshot = await client.start({ config: { controller: hosted("tryBoxed"), tools: ["boxed"], policy: staticPolicy("allow") } }, step());
+      const result = await client.wait(snapshot.run, step());
+      await client.close();
+      assert.equal(result.status, "completed", JSON.stringify(result));
+      return result.output;
+    };
+    assert.deepEqual(await attempt("refuse"), { code: "isolation_unavailable", data: { reason: "not_contained", tool: "boxed", isolation: "process" } });
+    assert.deepEqual(ran, []);
+    assert.deepEqual(await attempt(undefined), { ran: { ran: true } });
+    assert.deepEqual(ran, [{}]);
   });
 
   test("a runtime that refuses its arguments says how it ended", { skip }, async () => {

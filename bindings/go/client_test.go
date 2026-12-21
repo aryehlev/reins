@@ -26,7 +26,7 @@ func TestHelloAndStartWithAHostedController(t *testing.T) {
 	if hello.Protocol != 1 || hello.Runtime.Name == "" {
 		t.Fatalf("hello: %+v", hello)
 	}
-	if !client.HasCapability(reins.CapCheckpoint) || client.HasCapability(reins.CapChildren) {
+	if !client.HasCapability(reins.CapCheckpoint) {
 		t.Fatalf("negotiated %v", client.Capabilities())
 	}
 

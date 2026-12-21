@@ -163,3 +163,58 @@ async fn the_coding_controllers_are_built_in() {
     host.close().await;
     host.assert_clean();
 }
+
+/// The built-in tools' executor runs commands through the binary's launcher with
+/// `tools.limits` (revision 1.4): `exec.run` sees the limit of open files it sets.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exec_run_gets_the_tool_limits_through_the_launcher() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("shout.py"), SHOUT).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let settings = Settings::from_json(
+        &json!({
+            "state_dir": state.path(),
+            "tools": {"exec": [{"argv": ["sh", "-c", "ulimit -n"]}], "limits": {"open_files": 48}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = Host::with(
+        RuntimeOptions::new(settings).with_worker_launcher(env!("CARGO_BIN_EXE_reins-runtime")),
+    );
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    let config = json!({
+        "version": 1,
+        "controller": {"kind": "host", "name": "ctl"},
+        "tools": ["exec.run"],
+        "grants": ["fs.read", "fs.write", "exec"],
+        "policy": {"default": "allow"},
+    });
+    let workspace = json!({
+        "kind": "disposable",
+        "root": root.path().to_str().unwrap(),
+        "grants": ["fs.read", "fs.write", "exec"],
+    });
+    host.ok(
+        "start",
+        start_params("r1", json!({}), config, Some(workspace)),
+    )
+    .await;
+    let decide = host.next_request().await;
+    host.decide(
+        &decide,
+        json!({}),
+        json!({"type": "tool", "name": "exec.run", "args": {"argv": ["sh", "-c", "ulimit -n"]}}),
+    )
+    .await;
+    let decide = host.next_request().await;
+    assert_eq!(decide["event"]["value"]["exit_code"], 0, "{decide}");
+    assert_eq!(decide["event"]["value"]["stdout"], "48\n", "{decide}");
+    host.decide(&decide, json!({}), json!({"type": "finish"}))
+        .await;
+    let result = host.settle("r1").await;
+    assert_eq!(result["status"], "completed", "{result}");
+    host.close().await;
+    host.assert_clean();
+}

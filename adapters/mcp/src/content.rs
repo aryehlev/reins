@@ -125,6 +125,7 @@ pub(crate) const MAX_BLOCK_ARTIFACTS: usize = 16;
 
 /// Convert the result of `tools/call`. An `isError` result, a result that is not a complete
 /// `CallToolResult`, and structured content that fails the tool's output schema are errors.
+/// (An `InputRequiredResult` is handled by the server before it gets here.)
 pub(crate) async fn convert(result: Value, context: &Context<'_>) -> Result<Value, ErrorObject> {
     let Value::Object(mut result) = result else {
         return Err(context.malformed("", "the result is not an object"));
@@ -132,18 +133,6 @@ pub(crate) async fn convert(result: Value, context: &Context<'_>) -> Result<Valu
     match result.get("resultType") {
         None => {}
         Some(Value::String(kind)) if kind == "complete" => {}
-        Some(Value::String(kind)) if kind == "input_required" => {
-            return Err(ErrorObject::new(
-                ErrorCode::ToolFailed,
-                format!(
-                    "the MCP tool {} of the server {} asked the client for input, which this client does not provide",
-                    context.tool, context.server
-                ),
-            )
-            .with_data("server", context.server)
-            .with_data("tool", context.tool)
-            .with_data("reason", "input_required"));
-        }
         Some(other) => {
             return Err(context.malformed(
                 "/resultType",

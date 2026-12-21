@@ -1,7 +1,7 @@
 """Support of the cross-language script journal tests.
 
-* The Python scripts ``repair``, ``probe``, ``echo``, ``unstable`` and ``deferred``, line for line the scripts of the Rust
-  helper ``bindings/go/testdata/scriptjournal/src/main.rs`` and of the Go tests.
+* The Python scripts ``repair``, ``probe``, ``echo``, ``unstable``, ``deferred``, ``children`` and ``mcp``, line
+  for line the scripts of the Rust helper ``bindings/go/testdata/scriptjournal/src/main.rs`` and of the Go tests.
 * The Rust helper, built from that source in ``target/reins-py-journal-check`` with a generated manifest
   (``cargo build --offline``), and the Go helper ``tests/gojournal`` (the Go binding's scripts), built in
   ``target/reins-py-journal-go``. Both read ``{"script", "request"}`` lines and write ``{"reply"}`` or
@@ -177,12 +177,44 @@ async def deferred_script(ctx: reins.ScriptContext) -> reins.Outcome:
     return ctx.success({"a": first.value, "b": second.value})
 
 
+async def children_script(ctx: reins.ScriptContext) -> reins.Outcome:
+    """The children script of the Rust helper: spawn the task's children, join the first, then the rest."""
+    specs = field(ctx.task, "children")
+    try:
+        spawned = await ctx.spawn(specs if isinstance(specs, list) else [])
+    except reins.Error as error:
+        return ctx.blocked("the spawn failed", {"cause": error})
+    try:
+        first: Any = {"ok": await ctx.join([spawned[0].run])}
+    except reins.Error as error:
+        first = {"error": error}
+    try:
+        rest = await ctx.join()
+    except reins.Error as error:
+        return ctx.blocked("the join failed", {"cause": error})
+    return ctx.success({"spawned": spawned, "first": first, "rest": rest})
+
+
+async def mcp_script(ctx: reins.ScriptContext) -> reins.Outcome:
+    """The mcp script of the Rust helper: ``mcp_call`` with the task's rounds (8 when it has none)."""
+    rounds = field(ctx.task, "rounds")
+    if not isinstance(rounds, int) or isinstance(rounds, bool) or not 0 <= rounds < (1 << 64):
+        rounds = 8
+    try:
+        output = await ctx.mcp_call("tracker", "create_issue", field(ctx.task, "args"), max_rounds=rounds)
+    except reins.Error as error:
+        return ctx.success({"error": error})
+    return ctx.success({"value": output.value, "evidence": output.evidence})
+
+
 SCRIPTS: dict[str, Callable[..., Any]] = {
     "repair": repair_script,
     "probe": probe_script,
     "echo": echo_script,
     "unstable": unstable_script,
     "deferred": deferred_script,
+    "children": children_script,
+    "mcp": mcp_script,
 }
 
 

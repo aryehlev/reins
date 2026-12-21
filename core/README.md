@@ -257,7 +257,9 @@ time.
   reads at most `limit` heads and records, so its pages can be short, even empty, while `next` goes on);
   `Store::delete_run` deletes a final run with its events, effects and artifacts (`Rejected` for a run that is
   not final, `Ok` for a missing one); `store::eligible(store, run)` is the hook a sweeper asks first (the run
-  exists and is final; child runs add their rule there); `WorkspaceProvider::release_run` releases a final
+  exists and is final; a child run is not eligible while its parent exists, and a parent only once every
+  run of its tree is final: the tree goes as a whole, children first, in the order of
+  `store::descendants(store, run)`); `WorkspaceProvider::release_run` releases a final
   run's workspaces without changing its result (`Ok(true)` when it let something go, `Ok(false)` for a
   repeat); `Store::reclaim(pages)` returns free space where a store can (`Reclaimed`). A deleted run is
   `not_found` for every operation.
@@ -274,11 +276,100 @@ time.
   `run_1`, a deadline of 60 s, nothing else); `ToolCall` is `#[non_exhaustive]`, so code outside the crate
   builds calls with it and sets the fields it needs.
 
+## Child runs (revision 1.4)
+
+A controller that negotiated `children` (offered unless `ChildSettings::enabled` is false) proposes
+`spawn` and `join` (sections 6.2, 6.4, 10.8 to 10.11); the engine executes them, never the controller.
+
+* **Identifiers.** A child's run ID is `ids::child_run_id(effect, key)`: `<effect of the spawn>/<key>`, or,
+  when that would be longer than 179 characters, the first 100 characters of the effect, `/~` and 16 hex
+  digits of the SHA-256 of the long form. Every effect ID of the child stays within the 200 characters of a
+  run ID's derived identifiers.
+* **Checks before any child exists** (`validation_failed`, stage `input`, the first failure in this order):
+  `fan_out` (more than `per_spawn` children in one action, more than `per_run` in the run, a run at `depth`
+  that spawns; with `bound`, `limit` and `size`), `duplicate_key`, `grant_not_held` (a grant the parent does
+  not hold), `unknown_controller`, `budget` (a limit the parent cannot share: `bound` names the member,
+  `limit` what it had left) and `run_exists` (a run that is not this child already has the identifier). A
+  refused spawn changes nothing but the step.
+* **Budgets.** A child's limit is the one its specification asks for, capped by what the parent has left,
+  or a share of it: what is left (steps keep two for the parent) divided by the children without one plus
+  the parent. The parent's limits count what its children hold in reserve until each is observed to end;
+  then its actual usage replaces its reservation, in both `usage` and `child_usage`. `budget_exceeded`
+  reports the reserved part as `data.reserved`. Active time is capped, not shared.
+* **What a child gets.** The parent's configuration with its own budget, its grants when it names some,
+  and its controller when it names one; capabilities are the parent's intersected with what the child's
+  controller declares. The task is the item's `input`. When the parent has a default workspace, the child
+  opens a disposable workspace at the parent's revision at the time of the spawn
+  (`OpenWorkspace.source`), with the grants of both; `run.started` of the child names `parent` and
+  `workspace_revision`. `EngineBuilder::inherited_marks(hook)` names the marks of the parent (`x-...`) a
+  child is created with; the hook gets the child's configuration.
+* **Joins.** `join` waits for the named children (or every one not joined yet), then returns one
+  `ChildResult` per child in order: status, output, diffs, evidence with its original binding, error (a
+  cancelled child reports "the run was cancelled: <reason>"). The evidence joins the parent's ledger and
+  counts at its gate only for the identical revision. A run that is not a child is `not_a_child`, a child
+  joined before is `already_joined`, and a value larger than `join_bytes` is `too_large` at `/runs` and
+  joins nothing. A child's `finish` output larger than `output_bytes` fails the child with
+  `controller_failed` (`data.cause`: `validation_failed`, stage `output`, `too_large`).
+* **Settings.** `EngineBuilder::children(ChildSettings)`, clamped: `per_spawn` 8 (1 ..= 64), `per_run` 32
+  (1 ..= 256), `depth` 2 (1 ..= 8), `concurrency` 4 (1 ..= 64), `engine_active` 64 (1 ..= 1024),
+  `output_bytes` 1 MiB (1 KiB ..= 8 MiB), `join_bytes` 8 MiB (64 KiB ..= 12 MiB).
+* **A foreign run is never touched.** A run that appears under a child's identifier between the plan and the
+  creation, without the child's `parent` link, stays as it is; the child counts as failed with `conflict`
+  (`data.reason` `run_exists`) and is not announced with `child.started`.
+
+### Who drives a child
+
+* **Admission.** A spawn admits its children, first created first, while fewer than the parent's slots are
+  admitted: `ChildSettings::slots(budget)`, the parent's `max_concurrency` capped by
+  `children.concurrency`. The others wait (`run.started` only in their logs). Each child observed to end
+  frees its slot for the next one, in the same commit.
+* **The supervisor.** While a parent is active in an engine and has children waiting, admitted or being
+  joined, the parent's timer supervises them: at every `watch_ms` tick, and at once when a child ending in
+  the same engine wakes it. It reads each child's head (an unreadable head is tried again at the next
+  tick, a child missing from the store counts as failed with `internal`), records the children that ended
+  (`child.finished`, write W3, not while the parent waits for its own controller's decision) and admits the
+  next, and activates admitted children that are `running`, not active here and not leased by another
+  engine (write A1). It activates at most `children.engine_active` children at once in one engine; the
+  others wait for a later tick or another engine. A child's first activation commits nothing (its log keeps
+  only `run.started`); an activation that cannot open the child here (a controller or tool this engine
+  lacks) fails the child, since otherwise no engine might ever drive it.
+* **Any engine may drive an admitted child**, by `resume`, `recover_all`, a host operation on the child or
+  its own supervisor; the store's lease keeps it to one at a time. A child that waits for admission is never
+  driven: `resume` and `recover_all` leave it, and a `signal` to it is recorded in the store for its first
+  decision (`Input::SignalWaiting`). A child waiting for an approval or an input is resumed by its host's
+  `resolve`, like any run.
+* **Recovery per state.** A recovered child is first checked against its parent's record: admitted,
+  ended or joined, it is driven; waiting or not listed, it is left; its parent final or missing, it is
+  cancelled ("the parent run <id> ended"). A host's `resolve` on such a child is `request_not_pending`
+  (the request was invalidated by the cancel).
+* **Cascade.** After an engine commits a parent's final state (completed, failed or cancelled, also a
+  `cancel` of a stored parent), it cancels every child not ended in the store, with the reason "the parent
+  run <id> ended"; a child's cancel cascades to its own children. A cancelled child's approvals and inputs
+  are invalidated. A child whose parent ended while its engine was down sees it at its timer's next tick
+  (the parent watch) and cancels itself; `resume` of a final parent finishes a cascade that its engine left
+  undone. A run ended in the store by another engine (a stored cancel, a cascade, a failed activation)
+  gives up the lease, whoever held it.
+* **What the runtime must provide.** Every engine that may drive a child needs its controller and tools
+  (the parent's configuration); a child is activated with `RunInfo.recovering` true and `RunInfo.parent`
+  set, and inherits the marks the `inherited_marks` hook names. Dead engines' children are taken over when
+  their leases expire, at once where the store tells a dead owner (SQLite owner locks) through `resume`
+  or `recover_all`; a supervisor waits for the lease to expire.
+
+## Contained tools (revision 1.4)
+
+`Tool::contained()` lists the isolation levels a tool enforces itself (default `None`: it relies on the
+engine's `isolation`). A tool whose required level is neither among the engine's levels nor among its own is
+disabled with `isolation_unavailable`, `data.reason` `machine` (no level is available), `not_contained` (the
+machine has it, the tool does not run inside it) or `workspace` (the workspace kind cannot be opened here;
+`errors::workspace_unavailable`). `errors::isolation_unavailable(tool, isolation, reason)` builds the error;
+`tool::isolation_check` is the rule.
+
 ## What is not implemented
 
-* Child runs (section 10.11, capability `children`) and `max_concurrency`. The engine does not offer
-  `children`, so `spawn` and `join` are rejected with `unsupported_action`. The record, the phases and the
-  identifiers are laid out so that child runs can be added without changing them.
+* Child runs (revision 1.4): a supervisor does not ask the store whether the engine that holds a child's
+  lease is alive; it waits for the lease to expire (`resume` and `recover_all` take it over at once where
+  the store knows its owner died). Children are joined in order of their keys' creation, not of their
+  ends.
 * Controllers of kind `host` or `worker`, and `config.workers`, without a resolver: `start` rejects them with
   `validation_failed`. The runtime process is expected to install an `Extensions` resolver that serves them
   from its host connection and its worker processes; the crate ships none.
@@ -305,7 +396,7 @@ time.
 |---|---|
 | `tests/week1.rs` | A host starts a task and receives a structured result through the host API alone. |
 | `tests/conformance.rs` | The engine reproduces the recorded exchanges of `protocol/fixtures/exchanges/` request for request and reply for reply, and every message it produces validates against the schemas. |
-| `tests/approvals.rs` | Durable approvals resolved by a new engine, denials and repeated denials, duplicate and stale answers, invalidation when bound files change, expiry. |
+| `tests/approvals.rs` | Durable approvals resolved by a new engine, denials and repeated denials, duplicate and stale answers, invalidation when bound files change, expiry; an allowed idempotent tool executed again after a fault at every write, although its first execution changed what the approval was bound to (the binding is verified before the first start only). |
 | `tests/recovery.rs` | Failure and crash at every persistence boundary; reconciliation `applied`, `not_applied`, `unknown`, after a restart and during a call that reports `unknown_outcome`; re-execution of idempotent tools; leases. |
 | `tests/deadlines.rs` | Stop reasons on call tokens (a deadline, a run cancel), the time a host policy is given, `deadline_ms` in decide requests with and without the capability. |
 | `tests/nesting.rs` | Values 101 levels deep (state 113) refused where they enter, with their path, 100 accepted, and every message derived from a run full of 100-level values within the codec's 128 levels. |
@@ -313,13 +404,15 @@ time.
 | `tests/control.rs` | Cancellation during a model stream and a tool call, late results, every budget limit, signals, the verification gate, capability gating, model fallback, values over 64 KiB as artifact references. |
 | `tests/script.rs` | A script controller decides exactly like the hand-written `repair` controller, and survives a new engine. |
 | `tests/agent.rs` | The `Agent` layer through `Run` handles only; `Agent::shutdown` with handles held gives a `running` run's lease up at once (a second agent resumes it without the clock moving) and refuses to start or take back runs afterwards; a `start` in progress at the shutdown leaves its run in the store without a lease (the host is told) for another agent to resume. |
-| `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases, one that claims to delete runs but keeps them, and one whose `final_runs` ignores the end time. |
-| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result; the cases `unknown_in_call`, `result_too_large` and `discard` (a fork written, discarded and refused afterwards, created with a mark that exists exactly when the run does, and a discard interrupted between its tombstone and its removal); for every case and fault, the effect records equal what the events show and the events pass the audit rule of section 10.3. |
-| `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call. |
+| `tests/store_suite.rs` | `MemoryStore` (and `FaultyStore` without a fault) passes the store conformance suite `testing::store_suite`, on one thread and on several, and the suite fails a store that ignores leases, one that claims to delete runs but keeps them, one whose `final_runs` ignores the end time, and one that drops the members of child runs from records. |
+| `tests/crash_matrix.rs` | A failure and a crash at every store write of one run with a model call, a deferred patch, a reconciled tool, evidence and a rejected then accepted `finish`, each finished by a fresh engine with the same result; the cases `unknown_in_call`, `result_too_large` and `discard` (a fork written, discarded and refused afterwards, created with a mark that exists exactly when the run does, and a discard interrupted between its tombstone and its removal); for every case and fault, the effect records equal what the events show and the events pass the audit rule of section 10.3. The deployments `children` (a parent's first spawn is refused, then it spawns three children with two slots, one asks for an approval, the parent's join of all three is refused as too large, it joins them in two parts and applies two diffs with a tool that is not idempotent) and `children-cancel` (the host cancels the parent while one child calls, one waits for its approval and one for a slot) fail and crash at every write of the tree, then at the first write of a recovery: the same results, each child created once, each diff applied once, every child cancelled for its parent. |
+| `tests/races.rs` | Resolve against cancel, host operations through an engine that does not own the run, two engines resuming one run, a decision from an engine that lost the run, a cancel by another engine during a call; two engines that share a parent and its children (one recovering everything over and over: each child's call runs once, in one engine), and the parent's engine dying during the join, completed by another. |
 | `tests/adversarial.rs` | Extensions that panic (controllers, tools, providers, builders, policies, reconciliation), a decision after a cancel, actions outside the capabilities or tool list, arguments that fail a tool schema whose error report would be exponential (refused at once), scripts that break the replay rule. |
 | `tests/streams.rs` | A cursor carried across an engine restart, a slow subscriber, a subscription on an engine that does not execute the run, an elapsed budget that runs out mid-stream. |
 | `tests/permissions.rs` | Automatic, deferring and denying hosts; the permission order; a host policy that never answers; isolation; approval bindings; an input request that expires while no engine runs. |
-| `tests/gate.rs` | The verification gate against evidence that should not count. |
+| `tests/gate.rs` | The verification gate against evidence that should not count; evidence a child joined counts for the identical revision only. |
+| `tests/children.rs` | Who drives children: more children than slots, the concurrency setting, a waiting child never driven by another engine, a signal to a waiting child, `engine_active`, a child ending in the same engine waking its parent, approvals of children, the cascade on cancel and on finish, a child cancelling itself when its parent ended, recovery of a child of a final parent, grandchildren, a child missing from the store, head reads that fail, a child ending during a parent's tool call, a run ended in the store keeping no lease, and the exit test of child runs on memory workspaces (five children, a stale diff refused, a merge whose evidence counts at the parent's gate). |
+| `tests/spawn.rs` | Child runs: derived identifiers, the configuration and share a child gets, each check that refuses a spawn (and creates nothing), the depth bound, joins of runs that are not children or were joined, a join too large, a child output too large, failed and cancelled children, a join that outlives the parent's time, inherited marks, the parent's revision, a foreign run that appears after the plan, negotiation. |
 | `tests/resilience.rs` | A store that is unavailable for one commit or for a while, panicking workspaces, observers and taps, a cancellation by another engine during a call, a restarted process drawing run IDs, readers that back off. |
 | `tests/discards.rs` | Discarding a fork marks it and a recovery does not reopen it; an action on a discarded workspace is refused before any policy, also after a call that failed once it had discarded; the default workspace and an unknown one cannot be discarded. |
 | `tests/retention.rs` | `ended_ms` is the time a run became final (completed or cancelled) and never moves; `final_runs` and `eligible` follow it; released workspaces keep the result and the events; a deleted run is `not_found` for every operation; a running run is not deleted. |

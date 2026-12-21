@@ -1,0 +1,13 @@
+{
+  "type": "run.cancelled",
+  "run": "port/3/ast",
+  "seq": 14,
+  "reason": "the parent run port ended",
+  "usage": {
+    "steps": 3,
+    "input_tokens": 912,
+    "output_tokens": 230,
+    "cost_usd": 0.0061,
+    "elapsed_ms": 4120
+  }
+}

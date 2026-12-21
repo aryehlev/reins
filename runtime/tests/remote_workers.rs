@@ -1757,3 +1757,30 @@ async fn a_restarting_instance_does_not_withdraw_the_policy_of_the_others() {
     assert_eq!(server.settle("r1").await["status"], "completed");
     server.stop().await;
 }
+
+/// `isolation.peer_claims: refuse`: a remote worker's tool that declares an isolation level is
+/// not contained at it (the runtime did not start that process), so its call fails with
+/// `isolation_unavailable`, reason `not_contained`, and is never leased (revision 1.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_peer_claims_disable_remote_tools_that_declare_isolation() {
+    let server = Server::with(json!({}), json!({"isolation": {"peer_claims": "refuse"}})).await;
+    let mut provides = worker_provides();
+    provides["tools"][0]["isolation"] = json!("process");
+    let announced = server.announce(provides).await;
+    assert_eq!(announced.status, 200, "{:?}", announced.json());
+    start(&server, remote_run("r1", false)).await;
+    let decide = server.leased().await;
+    let reply = answer(
+        &server,
+        &decide,
+        json!({"type": "tool", "name": "ci.run", "args": {}}),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{:?}", reply.json());
+    let next = server.leased().await;
+    assert_eq!(next["request"]["op"], "decide", "never leased: {next}");
+    let error = &next["request"]["event"]["error"];
+    assert_eq!(error["code"], "isolation_unavailable", "{next}");
+    assert_eq!(error["data"]["reason"], "not_contained", "{next}");
+    assert_eq!(error["data"]["tool"], "ci.run", "{next}");
+}

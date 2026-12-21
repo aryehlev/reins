@@ -11,7 +11,7 @@ use reins_core::store::{MemoryStore, Store};
 use reins_core::workspace::{MemoryWorkspaces, WorkspaceProvider};
 use reins_core::{Engine, EngineBuilder};
 use reins_models::{ReplayProvider, Router};
-use reins_tools::{CheckTool, DirWorkspaces, Executor, StoreArtifacts, Toolbox};
+use reins_tools::{CheckTool, DirWorkspaces, ExecConfig, Executor, StoreArtifacts, Toolbox};
 
 use crate::resolver::Builtin;
 use crate::settings::{Settings, StoreSetting};
@@ -110,14 +110,44 @@ pub(crate) async fn open_store(settings: &Settings) -> Result<Arc<dyn Store>, Ru
     }
 }
 
-/// The engine builder with every built-in registered, what the resolver needs to know about
-/// them, and the directory workspaces (for the retention sweeper).
+/// What [`engine_builder`] makes.
+pub(crate) struct Built {
+    /// The engine builder with every built-in registered.
+    pub builder: EngineBuilder,
+    /// What the resolver needs to know about the built-ins.
+    pub builtin: Builtin,
+    /// The directory workspaces (for the retention sweeper).
+    pub workspaces: DirWorkspaces,
+    /// The executor of the built-in tools: it knows whether the sandbox works here.
+    pub executor: Arc<Executor>,
+}
+
+/// The engine builder with every built-in registered, and what goes with it. `launcher` is the
+/// resident launcher (`reins_tools::launch`) the executor starts every command through, with
+/// the `tools.limits`; without one, commands are started directly and the level `sandbox` is
+/// not available.
 pub(crate) async fn engine_builder(
     settings: &Settings,
     store: Arc<dyn Store>,
     state: &StateDir,
-) -> Result<(EngineBuilder, Builtin, DirWorkspaces), RuntimeError> {
-    let executor = Arc::new(Executor::new());
+    launcher: Option<PathBuf>,
+) -> Result<Built, RuntimeError> {
+    let limits = settings.tools.limits.limits();
+    let executor =
+        match &launcher {
+            Some(launcher) => Executor::with_config(ExecConfig {
+                launcher: Some(launcher.clone()),
+                limits,
+                ..ExecConfig::default()
+            })
+            .map_err(|error| RuntimeError::Setup(format!("tools.limits: {}", error.message)))?,
+            None if !limits.is_empty() => return Err(RuntimeError::Setup(
+                "tools.limits: resource limits need the launcher (RuntimeOptions::worker_launcher)"
+                    .to_owned(),
+            )),
+            None => Executor::new(),
+        };
+    let executor = Arc::new(executor);
     let isolation = executor.available().await;
     let workspaces = DirWorkspaces::builder(state.path().join("workspaces"))
         .executor(executor.clone())
@@ -178,5 +208,10 @@ pub(crate) async fn engine_builder(
         }
         builder = builder.model_provider(name, Arc::new(provider));
     }
-    Ok((builder, builtin, workspaces))
+    Ok(Built {
+        builder,
+        builtin,
+        workspaces,
+        executor,
+    })
 }

@@ -296,7 +296,7 @@ func writeCanonical(out *strings.Builder, value any) {
 		for key := range value {
 			keys = append(keys, key)
 		}
-		sort.Slice(keys, func(i, j int) bool { return lessUTF16(keys[i], keys[j]) })
+		sort.Slice(keys, func(i, j int) bool { return LessUTF16(keys[i], keys[j]) })
 		out.WriteByte('{')
 		for index, key := range keys {
 			if index > 0 {
@@ -323,7 +323,8 @@ func writeCanonical(out *strings.Builder, value any) {
 	}
 }
 
-func lessUTF16(a, b string) bool {
+// LessUTF16 orders strings by their UTF-16 code units, as RFC 8785 orders object members.
+func LessUTF16(a, b string) bool {
 	x := utf16.Encode([]rune(a))
 	y := utf16.Encode([]rune(b))
 	for index := 0; index < len(x) && index < len(y); index++ {

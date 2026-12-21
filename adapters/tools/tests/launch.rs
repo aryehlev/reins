@@ -1,0 +1,390 @@
+//! The resident launcher (specification section 10.12, level `process`): what it guarantees
+//! about the processes it starts. This binary is its own launcher (see `launcher/mod.rs`).
+
+mod launcher;
+
+use launcher::Test;
+
+fn main() -> std::process::ExitCode {
+    reins_tools::launch::dispatch();
+    launcher::run(TESTS)
+}
+
+#[cfg(unix)]
+const TESTS: &[Test] = &[
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "a_launched_group_dies_with_its_parent",
+        run: unix::a_launched_group_dies_with_its_parent,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "an_executor_command_dies_with_its_parent",
+        run: unix::an_executor_command_dies_with_its_parent,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "limits_are_applied_before_the_program_runs",
+        run: unix::limits_are_applied_before_the_program_runs,
+    },
+    Test {
+        name: "exit_codes_and_signals_are_forwarded",
+        run: unix::exit_codes_and_signals_are_forwarded,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "core_dumps_are_disabled",
+        run: unix::core_dumps_are_disabled,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "leftovers_of_the_group_die_when_the_program_exits",
+        run: unix::leftovers_of_the_group_die_when_the_program_exits,
+    },
+    Test {
+        name: "the_launcher_refuses_a_parent_that_is_already_gone",
+        run: unix::the_launcher_refuses_a_parent_that_is_already_gone,
+    },
+    #[cfg(target_os = "linux")]
+    Test {
+        name: "the_launcher_leads_its_own_process_group",
+        run: unix::the_launcher_leads_its_own_process_group,
+    },
+    Test {
+        name: "limits_need_a_launcher_and_their_bounds",
+        run: unix::limits_need_a_launcher_and_their_bounds,
+    },
+];
+
+#[cfg(not(unix))]
+const TESTS: &[Test] = &[];
+
+#[cfg(unix)]
+mod unix {
+    #[cfg(target_os = "linux")]
+    use std::io::BufRead;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "linux")]
+    use std::time::Duration;
+
+    use reins_core::call::CancelToken;
+    use reins_tools::launch::{Launch, Limits};
+    use reins_tools::{ExecConfig, Executor};
+
+    #[cfg(target_os = "linux")]
+    use super::launcher::{self, eventually, read_pid};
+    use super::launcher::{block_on, launcher};
+
+    fn sh(script: &str) -> [String; 3] {
+        ["sh".to_owned(), "-c".to_owned(), script.to_owned()]
+    }
+
+    /// The launcher started directly by this process (its parent), in a group of its own.
+    fn launch(limits: Limits, dir: &Path, argv: &[String]) -> Command {
+        let mut command = Command::new(launcher());
+        command
+            .args(Launch::new(limits).args())
+            .args(argv)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .process_group(0);
+        command
+    }
+
+    fn executor(limits: Limits) -> Executor {
+        Executor::with_config(ExecConfig {
+            launcher: Some(launcher()),
+            limits,
+            ..ExecConfig::default()
+        })
+        .expect("an executor with a launcher")
+    }
+
+    /// Start `<this binary> --test-parent <args>` in `dir`, which writes the process IDs of
+    /// its programs to `bg` and `fg`; kill it with SIGKILL once they are written and return
+    /// those IDs and whether both ended within 2 s (the launcher polls every 100 ms).
+    #[cfg(target_os = "linux")]
+    fn kill_the_parent(dir: &Path, args: &[&str]) -> (i32, i32, bool) {
+        let mut parent = Command::new(launcher())
+            .arg(launcher::PARENT)
+            .args(args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the parent helper starts");
+        let (bg, fg) = (dir.join("bg"), dir.join("fg"));
+        assert!(
+            eventually(Duration::from_secs(20), || read_pid(&bg).is_some()
+                && read_pid(&fg).is_some()),
+            "the program did not start"
+        );
+        let (bg, fg) = (read_pid(&bg).unwrap(), read_pid(&fg).unwrap());
+        assert!(!launcher::ended(bg) && !launcher::ended(fg));
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let gone = eventually(Duration::from_secs(2), || {
+            launcher::ended(bg) && launcher::ended(fg)
+        });
+        if !gone {
+            launcher::kill(bg);
+            launcher::kill(fg);
+        }
+        (bg, fg, gone)
+    }
+
+    /// `sh -c 'sleep 600 & ...; exec sleep 600'` under a launcher whose parent is killed with
+    /// SIGKILL: the program and its background child both end. Revert check: without the
+    /// parent poll, both sleeps survive.
+    #[cfg(target_os = "linux")]
+    pub fn a_launched_group_dies_with_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec!["launch"];
+        let script = sh("sleep 600 & echo $! > bg; echo $$ > fg; exec sleep 600");
+        args.extend(script.iter().map(String::as_str));
+        let (bg, fg, gone) = kill_the_parent(dir.path(), &args);
+        assert!(gone, "{bg} or {fg} outlived the launcher's parent");
+    }
+
+    /// The same through the executor: a command of an executor whose process is killed ends,
+    /// background children included.
+    #[cfg(target_os = "linux")]
+    pub fn an_executor_command_dies_with_its_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let (bg, fg, gone) = kill_the_parent(
+            dir.path(),
+            &[
+                "executor",
+                &path,
+                "sleep 600 & echo $! > bg; echo $$ > fg; exec sleep 600",
+            ],
+        );
+        assert!(gone, "{bg} or {fg} outlived the executor's process");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn limit_line<'a>(limits: &'a str, name: &str) -> (&'a str, &'a str) {
+        let line = limits
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} in {limits}"));
+        let mut fields = line[name.len()..].split_whitespace();
+        (fields.next().unwrap(), fields.next().unwrap())
+    }
+
+    /// The limits are those of the program from its first instruction: `/proc/self/limits` of
+    /// the program itself shows them as soft and hard limits, and a write past `file_size_mb`
+    /// fails. Revert check: without the exec stage's `apply`, the limits are unlimited.
+    #[cfg(target_os = "linux")]
+    pub fn limits_are_applied_before_the_program_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limits = Limits::default();
+        limits.set("open_files", 64).unwrap();
+        limits.set("cpu_seconds", 600).unwrap();
+        limits.set("file_size_mb", 1).unwrap();
+        limits.set("memory_mb", 4096).unwrap();
+        let executor = executor(limits);
+        let output = block_on(executor.run(
+            reins_tools::Command::new(
+                vec!["cat".to_owned(), "/proc/self/limits".to_owned()],
+                dir.path(),
+            ),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        assert!(output.success(), "{}", output.stderr.text());
+        let text = output.stdout.text();
+        assert_eq!(limit_line(&text, "Max open files"), ("64", "64"));
+        assert_eq!(limit_line(&text, "Max cpu time"), ("600", "600"));
+        assert_eq!(limit_line(&text, "Max file size"), ("1048576", "1048576"));
+        assert_eq!(
+            limit_line(&text, "Max address space"),
+            ("4294967296", "4294967296")
+        );
+        assert_eq!(limit_line(&text, "Max core file size"), ("0", "0"));
+        // The limit bites: a 2 MiB write stops at 1 MiB.
+        let output = block_on(executor.run(
+            reins_tools::Command::new(sh("head -c 2097152 /dev/zero > big").to_vec(), dir.path()),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        assert!(!output.success());
+        assert!(std::fs::metadata(dir.path().join("big")).unwrap().len() <= 1 << 20);
+        // Directly through the launcher, with the same limits.
+        let output = launch(limits, dir.path(), &sh("ulimit -n"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "64");
+    }
+
+    /// The program's exit code, or the signal that ended it, is the launcher's, so callers see
+    /// the program's own status, with limits (through the exec stage) or without. Revert check:
+    /// without the signal raised again, a signal becomes exit code 128 + n.
+    pub fn exit_codes_and_signals_are_forwarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut limited = Limits::default();
+        limited.set("open_files", 256).unwrap();
+        for limits in [Limits::default(), limited] {
+            let status = |script: &str| launch(limits, dir.path(), &sh(script)).status().unwrap();
+            assert_eq!(status("exit 0").code(), Some(0));
+            assert_eq!(status("exit 3").code(), Some(3));
+            assert_eq!(status("exit 255").code(), Some(255));
+            for signal in [15, 9, 11, 6] {
+                let status = status(&format!("kill -{signal} $$"));
+                assert_eq!(status.signal(), Some(signal), "{status:?}");
+                assert_eq!(status.code(), None);
+            }
+            // A program that does not exist: 127, as a shell says.
+            let status = launch(
+                limits,
+                dir.path(),
+                &["/nonexistent/reins-program".to_owned()],
+            )
+            .status()
+            .unwrap();
+            assert_eq!(status.code(), Some(127));
+        }
+        // The executor reports the program's signal.
+        let output = block_on(executor(Limits::default()).run(
+            reins_tools::Command::new(sh("kill -TERM $$").to_vec(), dir.path()),
+            &CancelToken::new(),
+        ))
+        .unwrap();
+        assert_eq!((output.code, output.signal), (None, Some(15)));
+    }
+
+    /// Core dumps are disabled even when the caller allows them: the launcher sets the soft and
+    /// hard `RLIMIT_CORE` to 0, so a crashing program leaves no core file. Revert check:
+    /// without that, the program inherits this process's limit and the crash dumps core
+    /// (`core_pattern` is a file name here).
+    #[cfg(target_os = "linux")]
+    pub fn core_dumps_are_disabled() {
+        use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+        let dir = tempfile::tempdir().unwrap();
+        let mut allowed = getrlimit(Resource::Core);
+        allowed.current = allowed.maximum;
+        let _ = setrlimit(Resource::Core, allowed);
+        let output = launch(
+            Limits::default(),
+            dir.path(),
+            &["cat".into(), "/proc/self/limits".into()],
+        )
+        .output()
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(limit_line(&text, "Max core file size"), ("0", "0"));
+        let status = launch(Limits::default(), dir.path(), &sh("kill -SEGV $$"))
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(11));
+        assert!(!status.core_dumped(), "{status:?}");
+        let cores: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(cores.is_empty(), "{cores:?}");
+        let _ = setrlimit(
+            Resource::Core,
+            Rlimit {
+                current: Some(0),
+                maximum: allowed.maximum,
+            },
+        );
+    }
+
+    /// When the program exits, the launcher kills what is left of its group before it exits
+    /// itself, so a background child does not outlive it even when the caller does not kill
+    /// the group. Revert check: without `end_leftovers`, the background sleep survives.
+    #[cfg(target_os = "linux")]
+    pub fn leftovers_of_the_group_die_when_the_program_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = launch(
+            Limits::default(),
+            dir.path(),
+            &sh("sleep 600 >/dev/null 2>&1 & echo $! > bg"),
+        )
+        .status()
+        .unwrap();
+        assert_eq!(status.code(), Some(0));
+        let bg = read_pid(&dir.path().join("bg")).unwrap();
+        let gone = eventually(Duration::from_millis(500), || launcher::ended(bg));
+        if !gone {
+            launcher::kill(bg);
+        }
+        assert!(gone, "the background child {bg} outlived the launcher");
+    }
+
+    /// A launcher whose parent is not the process its arguments name (the parent ended before
+    /// the launcher started) starts nothing and exits with 125. Revert check: without the
+    /// check, the program runs.
+    pub fn the_launcher_refuses_a_parent_that_is_already_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gone = Launch::new(Limits::default());
+        // No process has this ID as this one's child: the parent it names is gone.
+        gone.parent = std::process::id() + 1_000_000;
+        let output = Command::new(launcher())
+            .args(gone.args())
+            .args(sh("touch ran"))
+            .current_dir(dir.path())
+            .process_group(0)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(125));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("has already ended"), "{stderr}");
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    /// The launcher leads a process group of its own even when its parent did not make one,
+    /// so its group kill never reaches the parent's group. Revert check: without `setpgid`,
+    /// the program is in this process's group.
+    #[cfg(target_os = "linux")]
+    pub fn the_launcher_leads_its_own_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = Command::new(launcher())
+            .args(Launch::new(Limits::default()).args())
+            .args(sh("cut -d' ' -f5 /proc/self/stat"))
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(line.trim(), child.id().to_string());
+    }
+
+    /// Limits without a launcher would be ignored, so they are refused; so are values out of
+    /// bounds, naming the member.
+    pub fn limits_need_a_launcher_and_their_bounds() {
+        let mut limits = Limits::default();
+        limits.set("open_files", 64).unwrap();
+        let error = Executor::with_config(ExecConfig {
+            limits,
+            ..ExecConfig::default()
+        })
+        .unwrap_err();
+        assert!(error.message.contains("launcher"), "{}", error.message);
+        let error = Executor::with_config(ExecConfig {
+            launcher: Some(launcher()),
+            limits: Limits {
+                cpu_seconds: Some(0),
+                ..Limits::default()
+            },
+            ..ExecConfig::default()
+        })
+        .unwrap_err();
+        assert!(
+            error.message.contains("limits.cpu_seconds"),
+            "{}",
+            error.message
+        );
+    }
+}

@@ -726,8 +726,8 @@ ARGS_DIGESTS = "args-digests.json"
 JOURNAL_SCRIPT = "journal-echo"
 JOURNAL_LIMIT_DEFAULT = 1_048_576
 JOURNAL_LIMIT_BOUNDS = (1_024, 8_388_608)
-JOURNAL_ENTRY_TYPES = ("model", "tool", "input", "checkpoint")
-JOURNAL_STEPS = ("model", "tool", "input", "checkpoint", "emit", "success", "blocked", "fail")
+JOURNAL_ENTRY_TYPES = ("model", "tool", "input", "checkpoint", "spawn", "join")
+JOURNAL_STEPS = ("model", "tool", "input", "checkpoint", "spawn", "join", "mcp_call", "emit", "success", "blocked", "fail")
 # data.reason of a script controller's errors, and the members that go with each (section 6.8.7).
 JOURNAL_REASONS = {
     "not_deterministic": {"step"},
@@ -739,7 +739,8 @@ JOURNAL_REASONS = {
 }
 
 
-def journal_args(kind: str, *, args=None, workspace=None, prompt=None, schema=None, label=None):
+def journal_args(kind: str, *, args=None, workspace=None, prompt=None, schema=None, label=None, children=None,
+                 runs=None):
     """The object whose digest is the `args` of a journal entry (section 6.8.4)."""
     if kind in ("model", "tool"):
         keyed = dict(args or {})
@@ -751,13 +752,18 @@ def journal_args(kind: str, *, args=None, workspace=None, prompt=None, schema=No
         if schema is not None:
             keyed["schema"] = schema
         return keyed
+    if kind == "spawn":
+        return {"children": children}
+    if kind == "join":
+        return {} if runs is None else {"runs": runs}
     return {"label": label}
 
 
 def action_digest(action: dict) -> str:
     kind = action.get("type")
     return args_digest(journal_args(kind, args=action.get("args"), workspace=action.get("workspace"),
-                                    prompt=action.get("prompt"), schema=action.get("schema"), label=action.get("label")))
+                                    prompt=action.get("prompt"), schema=action.get("schema"), label=action.get("label"),
+                                    children=action.get("children"), runs=action.get("runs")))
 
 
 def journal_size(state) -> int:
@@ -776,14 +782,15 @@ def check_args_digests(key: str, raw: bytes, problems: Problems) -> int:
     kinds = set()
     for index, case in enumerate(cases):
         where = f"{key}#/{index}"
-        allowed = {"type", "name", "args", "workspace", "prompt", "schema", "label", "digest"}
+        allowed = {"type", "name", "args", "workspace", "prompt", "schema", "label", "children", "runs", "digest"}
         if not isinstance(case, dict) or set(case) - allowed or case.get("type") not in JOURNAL_ENTRY_TYPES \
                 or not isinstance(case.get("digest"), str):
             problems.add(where, f"a case has type (one of {', '.join(JOURNAL_ENTRY_TYPES)}), digest and only {sorted(allowed)}")
             continue
         kinds.add(case["type"])
         want = args_digest(journal_args(case["type"], args=case.get("args"), workspace=case.get("workspace"),
-                                        prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label")))
+                                        prompt=case.get("prompt"), schema=case.get("schema"), label=case.get("label"),
+                                        children=case.get("children"), runs=case.get("runs")))
         if case["digest"] != want:
             problems.add(where, f"digest is not the digest of section 6.8.4 ({want})")
     if kinds != set(JOURNAL_ENTRY_TYPES):

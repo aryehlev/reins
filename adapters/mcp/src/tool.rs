@@ -9,8 +9,7 @@ use reins_protocol::common::ToolSpec;
 use reins_protocol::ErrorObject;
 use serde_json::Value;
 
-use crate::content::{self, Context};
-use crate::server::{CallError, McpServer, ToolDef};
+use crate::server::{McpServer, ToolDef};
 
 /// One tool of an [`McpServer`], named `mcp.<server>.<tool>`.
 ///
@@ -25,12 +24,17 @@ use crate::server::{CallError, McpServer, ToolDef};
 /// | the server refused the arguments or does not know the tool (JSON-RPC -32602) | `validation_failed`, `data.stage` `input` |
 /// | another JSON-RPC error | `tool_failed` with `data.rpc_error` |
 /// | the result is malformed | `tool_failed` with `data.cause` `invalid_message` |
-/// | the tool asked for input (`resultType` `input_required`) | `tool_failed` with `data.reason` `input_required` |
+/// | the tool asked for input the controller gives (`resultType` `input_required`) | `tool_failed` with `data.reason` `input_required`, a `data.continuation` and `data.input_requests` ([`crate::McpCompanion`]) |
+/// | the tool asked for input that was not enabled for the server | `tool_failed`, `data.reason` `undeclared_input` or `sampling_unsupported` |
+/// | it asked for input the adapter answers itself (roots, declines) more than `input_rounds` times | `tool_failed`, `data.reason` `input_rounds_exceeded` |
+/// | it asked for more input than the bounds allow | `tool_failed`, `data.reason` `input_requests_too_large` |
+/// | a parameter mirrored into an `Mcp-Param-*` header cannot be encoded (HTTP) | `validation_failed`, `data.stage` `input` |
+/// | an HTTP status, a refused redirect, a response over `mcp.http.max_response_bytes` | `tool_failed`, `data.reason` (`unauthorized`, `http_status`, `response_too_large`, ...) |
 /// | structured content missing or failing the tool's `outputSchema` | `validation_failed`, `data.stage` `output` |
 /// | the deadline passed / the call was cancelled | `deadline_exceeded` / `cancelled`, after `notifications/cancelled` |
 /// | the server exited during the call, idempotent tool | sent once more to a new process; then `tool_failed`, `data.reason` `server_exited`, retryable |
 /// | the server exited during the call, other tool | `unknown_outcome` |
-/// | the server cannot be started | `tool_failed`, `data.reason` `server_unavailable`, retryable |
+/// | the server cannot be started or reached | `tool_failed`, `data.reason` `server_unavailable`, retryable |
 /// | the server was stopped | `internal` |
 pub struct McpTool {
     server: Arc<McpServer>,
@@ -85,36 +89,11 @@ impl Tool for McpTool {
         progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let result = self
-            .server
-            .call_tool(
-                &self.definition.mcp_name,
-                call.args,
-                call.deadline_ms,
-                self.definition.spec.idempotent,
-                &progress,
-                &cancel,
-            )
-            .await;
-        let options = self.server.options();
-        let say =
-            |line: &str| options.say(&format!("[the MCP server {}] {line}", self.server.name()));
-        let context = Context {
-            server: self.server.name(),
-            tool: &self.definition.mcp_name,
-            run: &call.run,
-            store: options.artifacts.as_ref(),
-            inline_bytes: options.max_inline_bytes,
-            output_schema: self.definition.output_schema.as_ref(),
-            say: &say,
-        };
-        match result {
-            Ok(result) => content::convert(result, &context)
-                .await
-                .map(ToolOutput::new),
-            Err(CallError::Error(error)) => Err(error),
-            Err(CallError::Rpc(error)) => Err(content::refused(&error, &context).await),
-        }
+        let arguments = call.args.clone();
+        self.server
+            .run_tool(&self.definition, &call, arguments, None, &progress, &cancel)
+            .await
+            .map(ToolOutput::new)
     }
 
     fn restricts_errors(&self) -> bool {

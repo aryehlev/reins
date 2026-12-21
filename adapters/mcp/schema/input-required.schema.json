@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aryehlev/reins/adapters/mcp/schema/input-required.schema.json",
+  "title": "The data of an MCP tool call that needs input",
+  "description": "The data of the error tool_failed with reason input_required that reins-mcp returns when a tool of an MCP server asks for input the controller gives (protocol README 6.8.8). The script helper mcp_call reads continuation and input_requests and calls the companion tool mcp.<server> with {continuation, responses}.",
+  "type": "object",
+  "required": ["server", "tool", "reason", "continuation", "expires_in_ms", "input_requests"],
+  "properties": {
+    "server": {"type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$"},
+    "tool": {"type": "string"},
+    "reason": {"const": "input_required"},
+    "continuation": {"type": "string", "pattern": "^mc_[0-9a-f]{32}$"},
+    "expires_in_ms": {"type": "integer", "minimum": 1000, "maximum": 604800000},
+    "input_requests": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 16,
+      "propertyNames": {"maxLength": 256},
+      "additionalProperties": {"$ref": "#/$defs/request"}
+    }
+  },
+  "$defs": {
+    "request": {
+      "oneOf": [
+        {"$ref": "#/$defs/form"},
+        {"$ref": "#/$defs/url"},
+        {"$ref": "#/$defs/sampling"}
+      ]
+    },
+    "form": {
+      "description": "A form elicitation: the input action's schema is the ElicitResult envelope over the server's requestedSchema.",
+      "type": "object",
+      "required": ["kind", "mode", "prompt", "schema"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "elicitation"},
+        "mode": {"const": "form"},
+        "prompt": {"type": "string"},
+        "schema": {
+          "type": "object",
+          "required": ["oneOf"],
+          "properties": {"oneOf": {"type": "array", "minItems": 2, "maxItems": 2}}
+        }
+      }
+    },
+    "url": {
+      "description": "A URL elicitation: the host shows the URL; the response is {action} only.",
+      "type": "object",
+      "required": ["kind", "mode", "url", "host", "prompt", "schema"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "elicitation"},
+        "mode": {"const": "url"},
+        "url": {"type": "string", "maxLength": 2048, "pattern": "^https?://"},
+        "host": {"type": "string"},
+        "prompt": {"type": "string"},
+        "schema": {"type": "object"}
+      }
+    },
+    "sampling": {
+      "description": "A sampling request: the model action on role with request, a canonical chat request.",
+      "type": "object",
+      "required": ["kind", "role", "request"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"const": "sampling"},
+        "role": {"type": "string", "minLength": 1},
+        "request": {
+          "type": "object",
+          "required": ["messages"],
+          "properties": {"messages": {"type": "array", "minItems": 1}}
+        }
+      }
+    }
+  }
+}

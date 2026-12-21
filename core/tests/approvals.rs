@@ -9,6 +9,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use reins_core::controller::{DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
+use reins_core::store::Store;
+use reins_core::testing::{Fault, FaultyStore};
+use reins_core::tool::{FnTool, ToolOutput};
 use reins_core::workspace::{Diff, MemoryWorkspaces, OpenWorkspace, Workspace, WorkspaceProvider};
 use reins_protocol::common::{BaseHashes, EffectClasses, RunStatus, WorkspaceKind};
 use reins_protocol::controller::{Action, ControllerEvent};
@@ -611,4 +614,153 @@ async fn a_digest_that_cannot_be_read_when_the_allow_arrives_invalidates_the_app
     assert_eq!(count(&events, "approval.invalidated"), 1);
     assert_eq!(count(&events, "tool.started"), 0);
     harness.check.assert_clean();
+}
+
+/// An idempotent tool the host allowed whose result was never recorded is executed again by the
+/// next engine, although its first execution changed the workspace the approval was bound to:
+/// the binding is verified before the first start, and the execution again after the started
+/// mark is the same allowed action (sections 10.3 and 10.4). The store fails, then separately
+/// "crashes", at every write after the request.
+#[tokio::test]
+async fn an_allowed_idempotent_tool_runs_again_after_a_fault() {
+    const WRITTEN: &str = "def shout(text):\n    return text\n";
+    fn write(call: DecideCall) -> Result<Decision, ErrorObject> {
+        let next = match &call.event {
+            ControllerEvent::Start => {
+                json!({"type": "tool", "name": "write", "args": {"content": WRITTEN}})
+            }
+            ControllerEvent::Tool {
+                result: Ok(output), ..
+            } => json!({"type": "finish", "output": output.value}),
+            ControllerEvent::Tool {
+                result: Err(error), ..
+            } => {
+                json!({"type": "fail", "error": {"code": "blocked", "message": "the file was not written", "data": {"cause": error.to_value()}}})
+            }
+            other => {
+                json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+            }
+        };
+        Ok(Decision::new(call.state.clone(), action(next)))
+    }
+    let writer = FnTool::new(
+        spec(json!({
+            "name": "write",
+            "description": "Set shout.py.",
+            "input_schema": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]},
+            "effects": ["fs.read", "fs.write"],
+            "idempotent": true
+        })),
+        |call, _progress, _cancel| async move {
+            let workspace = call
+                .workspace
+                .clone()
+                .ok_or_else(|| ErrorObject::new(ErrorCode::ToolFailed, "no workspace"))?;
+            let content = call.args["content"].as_str().unwrap_or_default();
+            workspace
+                .write("shout.py", Some(content.as_bytes().to_vec()))
+                .await?;
+            Ok(ToolOutput::new(
+                json!({"revision": workspace.revision().await?}),
+            ))
+        },
+    );
+    let writer = Counting::new(writer);
+    let build = |harness: &Harness, store: Arc<dyn Store>| {
+        harness
+            .builder()
+            .store(store)
+            .controller("write", controller(FnController::new(write)))
+            .tool(tool(writer.share()))
+            .build()
+            .unwrap()
+    };
+    let begin = |harness: Harness| async move {
+        let engine = build(&harness, Arc::new(harness.store.clone()));
+        let config = config(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "write"},
+            "tools": ["write"],
+            "policy": {"default": "deny", "rules": [{"tool": "write", "decision": "defer"}]},
+            "grants": ["fs.read", "fs.write"]
+        }));
+        let run = engine
+            .start(start_params(
+                "rewrite",
+                json!({"task": TASK}),
+                Some(shout_workspace(&all_grants())),
+                config,
+            ))
+            .await
+            .unwrap()
+            .run;
+        let approval = asked(&engine, &run).await;
+        engine.shutdown().await;
+        (harness, run, approval)
+    };
+
+    // The writes from the answer to the end.
+    let (harness, run, approval) = begin(Harness::new()).await;
+    let counting = Arc::new(FaultyStore::counting(Arc::new(harness.store.clone())));
+    let engine = build(&harness, counting.clone());
+    engine.resolve(&run, &approval.id, allow()).await.unwrap();
+    assert_eq!(settle(&engine, &run).await.status, RunStatus::Completed);
+    let writes = counting.writes();
+    assert!(writes >= 4, "{writes}");
+
+    for boundary in 1..=writes {
+        for fault in [Fault::Fail, Fault::Crash] {
+            let case = format!("{fault:?} at write {boundary} of {writes}");
+            let before = writer.executions();
+            let (harness, run, approval) = begin(Harness::new()).await;
+            let faulty = Arc::new(FaultyStore::new(
+                Arc::new(harness.store.clone()),
+                boundary,
+                fault,
+            ));
+            let first = build(&harness, faulty.clone());
+            let _ = first.resolve(&run, &approval.id, allow()).await;
+            for _ in 0..400 {
+                let ended = harness
+                    .store
+                    .head(&run)
+                    .await
+                    .unwrap()
+                    .and_then(|head| head.status)
+                    .is_some_and(RunStatus::is_final);
+                if faulty.tripped() || ended {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(faulty.tripped(), "{case}: the fault happened");
+            drop(first);
+            harness.clock.advance(3_600_000);
+
+            let second = build(&harness, Arc::new(harness.store.clone()));
+            second.resume(&run).await.unwrap();
+            match second.resolve(&run, &approval.id, allow()).await {
+                Ok(_) => {}
+                Err(error) => assert!(
+                    matches!(
+                        code(&error).as_str(),
+                        "already_resolved" | "request_not_pending"
+                    ),
+                    "{case}: {error}"
+                ),
+            }
+            let result = settle(&second, &run).await;
+            assert_eq!(result.status, RunStatus::Completed, "{case}: {result:?}");
+            assert_eq!(
+                file(&harness, &run, "shout.py").await.as_deref(),
+                Some(WRITTEN),
+                "{case}"
+            );
+            let events = all_events(&second, &run).await;
+            assert_eq!(count(&events, "tool.failed"), 0, "{case}");
+            assert_eq!(count(&events, "approval.resolved"), 1, "{case}");
+            assert!(writer.executions() > before, "{case}");
+            harness.check.assert_clean();
+        }
+    }
 }

@@ -54,7 +54,9 @@ from .errors import CODES, Code, ConnectionClosed, Error, TransportError, code_o
 from .events import EVENT_TYPES, Event, EventsPage, UnknownEvent
 from .script import (
     DEFAULT_JOURNAL_LIMIT,
+    DEFAULT_MCP_ROUNDS,
     MAX_JOURNAL_LIMIT,
+    MAX_MCP_ROUNDS,
     MIN_JOURNAL_LIMIT,
     SCRIPT_CAPABILITIES,
     Fields,
@@ -72,6 +74,7 @@ from .script import (
 from .served import (
     MISSING,
     Action,
+    ChildResult,
     ChildSpec,
     Controller,
     ControllerEvent,
@@ -83,6 +86,7 @@ from .served import (
     Policy,
     PolicyDecision,
     PolicyQuery,
+    SpawnedChild,
     Tool,
     ToolCall,
     ToolResult,

@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/8",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "fan_out"
+  },
+  "event": {
+    "type": "spawn",
+    "error": {
+      "code": "validation_failed",
+      "message": "a spawn may create at most 8 children; this one asks for 9",
+      "data": {
+        "stage": "input",
+        "path": "/children",
+        "reason": "fan_out",
+        "bound": "children.per_spawn",
+        "limit": 8,
+        "size": 9
+      }
+    }
+  }
+}

@@ -1,0 +1,108 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-conflict",
+  "category": "children",
+  "title": "Two children edit the same file: the parent applies the first diff, the second is refused with stale_revision",
+  "description": "The parent works on a local repository and spawns two children (max_concurrency 1) that each patch notes.txt in their private copies, from the same base revision. The parent joins the first child and applies its diff with workspace.apply_patch and a diff_ref (the run and the DiffRef.ref of a joined child), which succeeds. It joins the rest and applies the second child's diff the same way: that diff overlaps a change made since its base revision, so the call is refused with stale_revision and data.paths [notes.txt] before the policy is asked, and nothing changes. The runtime does not merge; the parent decides, and here it finishes with the error code. The repository holds the first child's content (protocol sections 4.3, 10.10 and 10.11, revision 1.4; the diff_ref argument of the reference runtime's workspace.apply_patch).",
+  "spec": ["4.3", "6.2", "10.10", "10.11"],
+  "capabilities": ["children", "tool", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--state-dir", "{tmp}/state"]},
+  "files": {"repo/notes.txt": "old\n"},
+  "host": {
+    "controllers": {
+      "merge": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "one", "controller": "writer", "input": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+one\n"}},
+                {"key": "two", "controller": "writer", "input": {"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-old\n+two\n"}}
+              ]
+            }
+          },
+          {
+            "expect": {"event": {"type": "spawn", "value": {"children": [{"key": "one"}, {"key": "two"}]}}},
+            "action": {"type": "join", "runs": [{"$from": "/event/value/children/0/run"}]}
+          },
+          {
+            "expect": {"event": {"type": "join", "value": {"children": [{"key": "one", "status": "completed", "diffs": [{"files": [{"path": "notes.txt", "change": "modified"}]}]}]}}},
+            "action": {
+              "type": "tool",
+              "name": "workspace.apply_patch",
+              "args": {"diff_ref": {"run": {"$from": "/event/value/children/0/run"}, "ref": {"$from": "/event/value/children/0/diffs/0/ref"}}}
+            }
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "value": {"$type": "object"}}},
+            "action": {"type": "join"}
+          },
+          {
+            "expect": {"event": {"type": "join", "value": {"children": [{"key": "two", "status": "completed", "diffs": [{"files": [{"path": "notes.txt", "change": "modified"}]}]}]}}},
+            "action": {
+              "type": "tool",
+              "name": "workspace.apply_patch",
+              "args": {"diff_ref": {"run": {"$from": "/event/value/children/0/run"}, "ref": {"$from": "/event/value/children/0/diffs/0/ref"}}}
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "workspace.apply_patch",
+                "error": {"code": "stale_revision", "data": {"paths": ["notes.txt"], "expected": {"$type": "string"}, "actual": {"$type": "string"}}}
+              }
+            },
+            "action": {"type": "finish", "output": {"$from": "/event/error/code"}}
+          }
+        ]
+      },
+      "writer": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {"type": "tool", "name": "workspace.apply_patch", "args": {"patch": {"$from": "/input/patch"}}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "workspace.apply_patch", "value": {"$type": "object"}}},
+            "action": {"type": "finish", "output": "written"}
+          }
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "merge",
+      "task": {"input": {}, "workspace": {"kind": "local", "root": "{tmp}/repo", "grants": ["fs.read", "fs.write"]}},
+      "config": {
+        "version": 1,
+        "controller": {"kind": "host", "name": "merge"},
+        "tools": ["workspace.apply_patch"],
+        "grants": ["fs.read", "fs.write"],
+        "policy": {"default": "allow"},
+        "budget": {"max_concurrency": 1}
+      }
+    },
+    {"op": "await", "run": "merge", "status": "completed", "expect": {"output": "stale_revision"}},
+    {"op": "files", "expect": {"repo/notes.txt": "one\n"}},
+    {"op": "result", "run": "merge/0/one", "expect": {"status": "completed", "diffs": {"$len": 1}}},
+    {"op": "result", "run": "merge/0/two", "expect": {"status": "completed", "diffs": {"$len": 1}}},
+    {
+      "op": "events",
+      "run": "merge",
+      "after": 0,
+      "note": "The second child may end while the parent applies the first diff, so where its child.finished falls is not fixed.",
+      "expect": {
+        "events": {"$contains": {"type": "tool.failed", "tool": "workspace.apply_patch", "error": {"code": "stale_revision", "data": {"paths": ["notes.txt"]}}}},
+        "done": true
+      }
+    },
+    {"op": "calls", "kind": "controller", "name": "merge", "expect": {"invoked": 6}},
+    {"op": "calls", "kind": "controller", "name": "writer", "expect": {"invoked": 4}}
+  ]
+}

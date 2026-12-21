@@ -1,0 +1,70 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-cancel-cascade",
+  "category": "children",
+  "title": "Cancelling a parent cancels its children, with a reason that names the parent",
+  "description": "The parent spawns two children that wait for inputs and joins them. The host cancels the parent. The parent ends cancelled with the host's reason and no child.finished; each child ends cancelled with run.cancelled as its last event and the reason the reference runtime gives, which names the parent. The children's pending inputs are gone and no controller is asked anything more (protocol sections 8.8, 10.7 and 10.11, revision 1.4).",
+  "spec": ["8.8", "10.7", "10.11"],
+  "capabilities": ["children", "input"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "boss": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "a", "controller": "waiter", "input": {}},
+                {"key": "b", "controller": "waiter", "input": {}}
+              ]
+            }
+          },
+          {"expect": {"event": {"type": "spawn"}}, "action": {"type": "join"}}
+        ]
+      },
+      "waiter": {"decisions": [{"action": {"type": "input", "prompt": "Wait."}}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "boss",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "boss"}, "budget": {"max_concurrency": 2}}
+    },
+    {"op": "await", "run": "boss", "event": {"type": "step.decided", "action": {"type": "join"}}},
+    {"op": "await", "run": "boss/0/a", "status": "awaiting_input"},
+    {"op": "await", "run": "boss/0/b", "status": "awaiting_input"},
+    {"op": "cancel", "run": "boss", "reason": "no longer needed", "expect": {"status": "cancelled"}},
+    {"op": "await", "run": "boss/0/a", "status": "cancelled", "expect": {"pending": [], "output": {"$absent": true}}},
+    {"op": "await", "run": "boss/0/b", "status": "cancelled", "expect": {"pending": []}},
+    {"op": "result", "run": "boss", "expect": {"status": "cancelled", "pending": []}},
+    {
+      "op": "events",
+      "run": "boss",
+      "after": 0,
+      "note": "A child that ends after its parent produces no child.finished.",
+      "types": ["run.started", "step.decided", "child.started", "child.started", "step.decided", "run.cancelled"],
+      "expect": {"events": [{}, {}, {}, {}, {}, {"reason": "no longer needed"}], "done": true}
+    },
+    {
+      "op": "events",
+      "run": "boss/0/a",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "run.cancelled"],
+      "expect": {"events": [{"parent": "boss"}, {}, {}, {}, {"reason": "the parent run boss ended"}], "done": true}
+    },
+    {
+      "op": "events",
+      "run": "boss/0/b",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "run.cancelled"],
+      "expect": {"events": [{"parent": "boss"}, {}, {}, {}, {"reason": "the parent run boss ended"}], "done": true}
+    },
+    {"op": "calls", "kind": "controller", "name": "boss", "expect": {"invoked": 2}},
+    {"op": "calls", "kind": "controller", "name": "waiter", "expect": {"invoked": 2}}
+  ]
+}

@@ -68,9 +68,11 @@ impl From<Error> for ErrorObject {
 
 /// Constructors for the error objects the engine emits, with the `data` members of section 4.3.
 pub mod errors {
-    use reins_protocol::common::RunStatus;
+    use reins_protocol::common::{IsolationLevel, RunStatus};
     use reins_protocol::{ErrorCode, ErrorObject};
     use serde_json::Value;
+
+    use crate::tool::IsolationReason;
 
     /// `not_found`; `member` is the `data` member that identifies what is missing (`run`,
     /// `request`, `ref`, `tool`, `sub`, ...).
@@ -163,9 +165,60 @@ pub mod errors {
         .with_data("limit", limit as u64)
     }
 
+    /// `isolation_unavailable` for a tool (section 4.3; `data.reason` revision 1.4):
+    /// `data.tool`, `data.isolation` the level it requires and `data.reason` why that level is
+    /// not provided, [`machine`](crate::tool::IsolationReason::Machine) or
+    /// [`not_contained`](crate::tool::IsolationReason::NotContained). For an unavailable kind
+    /// of workspace use [`workspace_unavailable`].
+    pub fn isolation_unavailable(
+        tool: &str,
+        isolation: IsolationLevel,
+        reason: IsolationReason,
+    ) -> ErrorObject {
+        let message = match reason {
+            IsolationReason::NotContained => format!(
+                "{tool} requires the isolation level {}, and the process that serves it is not \
+                 contained at that level",
+                isolation.as_str()
+            ),
+            IsolationReason::Workspace => format!(
+                "{tool} requires the isolation level {}, and its workspace is not available",
+                isolation.as_str()
+            ),
+            _ => format!(
+                "{tool} requires the isolation level {}, which this engine cannot provide",
+                isolation.as_str()
+            ),
+        };
+        ErrorObject::new(ErrorCode::IsolationUnavailable, message)
+            .with_data("tool", tool)
+            .with_data("isolation", isolation.as_str())
+            .with_data("reason", reason.as_str())
+    }
+
+    /// `isolation_unavailable` with `data.reason` `workspace` and no `isolation` or `tool`: the
+    /// kind of workspace a `start` asks for is not available here (sections 4.3 and 8.3,
+    /// revision 1.4). `message` says which kind.
+    pub fn workspace_unavailable(message: impl Into<String>) -> ErrorObject {
+        ErrorObject::new(ErrorCode::IsolationUnavailable, message)
+            .with_data("reason", IsolationReason::Workspace.as_str())
+    }
+
     /// `cancelled`.
     pub fn cancelled(what: &str) -> ErrorObject {
         ErrorObject::new(ErrorCode::Cancelled, format!("{what} was cancelled"))
+    }
+
+    /// `validation_failed` for a `spawn` or `join` action (sections 4.3 and 10.11, revision
+    /// 1.4): `data.stage` `input`, `data.path` into the action and `data.reason` one of the
+    /// reasons of section 10.11 (`fan_out`, `duplicate_key`, `grant_not_held`,
+    /// `unknown_controller`, `budget`, `run_exists`, `not_a_child`, `already_joined`,
+    /// `too_large`). Callers add `bound`, `limit` and `size` where the reason has them.
+    pub fn action_refused(path: &str, reason: &str, message: impl Into<String>) -> ErrorObject {
+        ErrorObject::new(ErrorCode::ValidationFailed, message)
+            .with_data("stage", "input")
+            .with_data("path", path)
+            .with_data("reason", reason)
     }
 
     /// `budget_exceeded` with `data.limit`, `data.max` and `data.used`.
@@ -233,6 +286,23 @@ mod tests {
             errors::cancelled("the call"),
             errors::budget_exceeded("max_cost_usd", 0.5, 0.75),
             errors::too_deep("/task/input/0", 100),
+            errors::isolation_unavailable(
+                "exec.run",
+                reins_protocol::common::IsolationLevel::Sandbox,
+                crate::tool::IsolationReason::Machine,
+            ),
+            errors::isolation_unavailable(
+                "boxed",
+                reins_protocol::common::IsolationLevel::Process,
+                crate::tool::IsolationReason::NotContained,
+            ),
+            errors::workspace_unavailable("workspaces of kind x_cloud are not available here"),
+            errors::action_refused("/runs/0", "not_a_child", "the run r is not a child"),
+            errors::action_refused("/children", "fan_out", "too many")
+                .with_data("bound", "children.per_spawn")
+                .with_data("limit", 8)
+                .with_data("size", 9),
+            errors::budget_exceeded("max_steps", 40.0, 40.0).with_data("reserved", 12),
         ] {
             Definition::ERROR
                 .validate(&error.to_value())
@@ -243,6 +313,23 @@ mod tests {
         assert_eq!(error.data_member("state").unwrap(), "resolved");
         assert_eq!(errors::number(3.0), Value::from(3));
         assert_eq!(errors::number(0.5), serde_json::json!(0.5));
+        let refused = errors::isolation_unavailable(
+            "boxed",
+            reins_protocol::common::IsolationLevel::Process,
+            crate::tool::IsolationReason::NotContained,
+        );
+        assert_eq!(
+            refused.data,
+            serde_json::json!({"tool": "boxed", "isolation": "process", "reason": "not_contained"})
+                .as_object()
+                .cloned()
+        );
+        assert_eq!(
+            errors::workspace_unavailable("no").data,
+            serde_json::json!({"reason": "workspace"})
+                .as_object()
+                .cloned()
+        );
         let deep = errors::too_deep("/input/0", 100);
         assert_eq!(deep.code, ErrorCode::InvalidMessage);
         assert_eq!(

@@ -1,15 +1,24 @@
 [package]
 name = "reins-mcp"
-description = "Reins MCP adapter: a Model Context Protocol client over stdio that offers the tools of MCP servers as Reins tools."
+description = "Reins MCP adapter: a Model Context Protocol client over stdio and Streamable HTTP that offers the tools of MCP servers as Reins tools."
 readme = "README.md"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The feature `http` (on by default) links reins-models, whose reqwest needs Rust 1.88 in the
+# versions of the lock file. Cargo's rust-version is per package, so it is 1.88 with or without
+# the feature (docs/releasing.md).
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[features]
+default = ["http"]
+# The Streamable HTTP transport (`ServerConfig::url`): reqwest and the bounded SSE parser of
+# reins-models.
+http = ["dep:reins-models"]
 
 [dependencies]
 reins-protocol = { workspace = true }
@@ -22,15 +31,39 @@ tokio = { workspace = true, features = ["process", "io-util"] }
 # MCP carries image, audio and blob content in base64; it is checked and decoded before it is
 # stored as an artifact. The version already in the lock file (through reqwest).
 base64 = "0.22.1"
+# URL checks of `ServerConfig::url` and of the URLs of elicitation requests (already in the lock
+# through reqwest).
+url = "2.5"
+# Continuation handles of input requests: 128 random bits from the operating system (the version
+# the runtime uses).
+getrandom = "0.4"
+# The HTTP client and the SSE parser (feature `http`).
+reins-models = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # A server runs in a process group of its own; stopping it signals the whole group (safe wrappers
 # over kill(2) and waitid(2): the workspace forbids `unsafe`).
 rustix = { version = "1", features = ["process"] }
 
+[target.'cfg(windows)'.dependencies]
+# Without a launcher, each server runs in a kill-on-close job object of its own, so that ending it
+# ends its whole process tree (safe code over win32job).
+reins-sys = { workspace = true }
+
 [dev-dependencies]
 # Scratch directories for the fixture server's records.
 tempfile = "3.10"
+# The resident launcher of the runtime (`--launch`), for the launcher tests: the test binary is its
+# own launcher.
+reins-tools = { workspace = true }
+# The local HTTP fixture's port and its connections in the HTTP tests.
+tokio = { workspace = true, features = ["net", "io-util"] }
+
+# The launcher tests call `reins_tools::launch::dispatch` before anything else, which the standard
+# test harness does not allow.
+[[test]]
+name = "launcher"
+harness = false
 
 [lints]
 workspace = true

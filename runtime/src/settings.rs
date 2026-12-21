@@ -55,10 +55,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use reins_core::engine::ResultLimits;
+use reins_core::engine::{ChildSettings, ResultLimits};
 use reins_mcp::{ServerConfig, ToolConfig};
 use reins_protocol::common::EffectClass;
 use reins_protocol::config::{EnvName, EnvValue};
+use reins_tools::launch::{Limits, Platform};
 use reins_tools::ExecRule;
 use serde::de::{self, Deserializer};
 use serde::Deserialize;
@@ -84,7 +85,8 @@ usage: reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir
                      [--recover] [--lease-ms N] [--allow-endpoint URL]...
                      [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
                      [--allow-env-from NAME]... [--http ADDR] [--stdio]
-                     [--http-address-file FILE] [--log]
+                     [--http-address-file FILE] [--isolation-claims accept|refuse]
+                     [--log]
        reins-runtime [--settings FILE] --store sqlite:PATH --compact
        reins-runtime --help | --version
 
@@ -190,6 +192,231 @@ pub struct Settings {
     /// Settings of an SQLite store (`store` `sqlite:<path>`); ignored with any other store.
     #[serde(default)]
     pub sqlite: SqliteSettings,
+    /// Child runs (protocol section 10.8, revision 1.4): whether the runtime offers the
+    /// capability `children`, and the bounds of every run's children.
+    #[serde(default)]
+    pub children: ChildrenSettings,
+    /// What the runtime believes about the isolation of tools it does not contain (protocol
+    /// section 10.12, revision 1.4).
+    #[serde(default)]
+    pub isolation: IsolationSettings,
+}
+
+/// The settings `children.*` (protocol section 10.8): [`ChildSettings`] of the engine. Every
+/// member has a default and bounds; a settings file with a value out of bounds is refused,
+/// naming its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenSettings {
+    /// Whether the runtime offers the capability `children` (default true).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// The most children one `spawn` creates, 1 ..= 64 (default 8).
+    #[serde(default = "default_children_per_spawn")]
+    pub per_spawn: u64,
+    /// The most children one run creates over its life, 1 ..= 256 (default 32).
+    #[serde(default = "default_children_per_run")]
+    pub per_run: u64,
+    /// The largest depth of a child, 1 ..= 8 (default 2): a run at this depth cannot spawn.
+    #[serde(default = "default_children_depth")]
+    pub depth: u64,
+    /// The most children of one parent admitted at once, 1 ..= 64 (default 4); a parent's
+    /// `max_concurrency` admits fewer.
+    #[serde(default = "default_children_concurrency")]
+    pub concurrency: u64,
+    /// The most child runs this runtime drives at once, 1 ..= 1024 (default 64). Each child run
+    /// starts the process workers of its configuration, so this also bounds their number.
+    #[serde(default = "default_children_engine_active")]
+    pub engine_active: u64,
+    /// The largest `finish` output of a child run, in bytes, 1024 ..= 8388608 (default 1048576).
+    #[serde(default = "default_children_output_bytes")]
+    pub output_bytes: u64,
+    /// The largest `join` event value, in bytes, 65536 ..= 12582912 (default 8388608).
+    #[serde(default = "default_children_join_bytes")]
+    pub join_bytes: u64,
+}
+
+impl Default for ChildrenSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            per_spawn: ChildSettings::DEFAULT_PER_SPAWN,
+            per_run: ChildSettings::DEFAULT_PER_RUN,
+            depth: ChildSettings::DEFAULT_DEPTH,
+            concurrency: ChildSettings::DEFAULT_CONCURRENCY,
+            engine_active: ChildSettings::DEFAULT_ENGINE_ACTIVE,
+            output_bytes: ChildSettings::DEFAULT_OUTPUT_BYTES,
+            join_bytes: ChildSettings::DEFAULT_JOIN_BYTES,
+        }
+    }
+}
+
+impl ChildrenSettings {
+    /// The engine's settings.
+    pub fn engine(&self) -> ChildSettings {
+        ChildSettings::default()
+            .with_enabled(self.enabled)
+            .with_per_spawn(self.per_spawn)
+            .with_per_run(self.per_run)
+            .with_depth(self.depth)
+            .with_concurrency(self.concurrency)
+            .with_engine_active(self.engine_active)
+            .with_output_bytes(self.output_bytes)
+            .with_join_bytes(self.join_bytes)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        within(
+            "children.per_spawn",
+            self.per_spawn,
+            &ChildSettings::PER_SPAWN,
+        )?;
+        within("children.per_run", self.per_run, &ChildSettings::PER_RUN)?;
+        within("children.depth", self.depth, &ChildSettings::DEPTH)?;
+        within(
+            "children.concurrency",
+            self.concurrency,
+            &ChildSettings::CONCURRENCY,
+        )?;
+        within(
+            "children.engine_active",
+            self.engine_active,
+            &ChildSettings::ENGINE_ACTIVE,
+        )?;
+        within(
+            "children.output_bytes",
+            self.output_bytes,
+            &ChildSettings::OUTPUT_BYTES,
+        )?;
+        within(
+            "children.join_bytes",
+            self.join_bytes,
+            &ChildSettings::JOIN_BYTES,
+        )
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_children_per_spawn() -> u64 {
+    ChildSettings::DEFAULT_PER_SPAWN
+}
+
+fn default_children_per_run() -> u64 {
+    ChildSettings::DEFAULT_PER_RUN
+}
+
+fn default_children_depth() -> u64 {
+    ChildSettings::DEFAULT_DEPTH
+}
+
+fn default_children_concurrency() -> u64 {
+    ChildSettings::DEFAULT_CONCURRENCY
+}
+
+fn default_children_engine_active() -> u64 {
+    ChildSettings::DEFAULT_ENGINE_ACTIVE
+}
+
+fn default_children_output_bytes() -> u64 {
+    ChildSettings::DEFAULT_OUTPUT_BYTES
+}
+
+fn default_children_join_bytes() -> u64 {
+    ChildSettings::DEFAULT_JOIN_BYTES
+}
+
+/// The settings `isolation.*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationSettings {
+    /// What the runtime does with the isolation level a tool served by a host or a remote worker
+    /// declares (flag `--isolation-claims`): `accept` it as the peer's claim (the default) or
+    /// `refuse` it, so that such a tool declaring `process` or `sandbox` is disabled with
+    /// `isolation_unavailable` and `data.reason` `not_contained`.
+    #[serde(default)]
+    pub peer_claims: PeerClaims,
+}
+
+/// `isolation.peer_claims`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerClaims {
+    /// The level a peer's tool declares is its claim, as in revision 1.3.
+    #[default]
+    Accept,
+    /// The runtime does not contain a peer's tool, so one declaring `process` or `sandbox` is
+    /// disabled.
+    Refuse,
+}
+
+impl FromStr for PeerClaims {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "accept" => Ok(PeerClaims::Accept),
+            "refuse" => Ok(PeerClaims::Refuse),
+            _ => Err(format!(
+                "--isolation-claims is accept or refuse, not {text:?}"
+            )),
+        }
+    }
+}
+
+/// Resource limits of the processes the runtime starts (`workers.limits` for workers and MCP
+/// servers, `tools.limits` for the commands of the built-in tools): [`Limits`] of the
+/// launcher. Each member is optional; an absent one leaves the limit the runtime has. A member
+/// the platform cannot enforce is refused when the settings are loaded, never ignored:
+/// `memory_mb` on macOS, every member on Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsSetting {
+    /// The address space in MiB, 16 ..= 1048576.
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    /// CPU time in seconds over the life of the process, 1 ..= 2592000. A worker that uses it up
+    /// is ended by the kernel and restarted within `workers.max_restarts`.
+    #[serde(default)]
+    pub cpu_seconds: Option<u64>,
+    /// Open file descriptors, 16 ..= 1048576.
+    #[serde(default)]
+    pub open_files: Option<u64>,
+    /// The largest file the process may write, in MiB, 1 ..= 1048576.
+    #[serde(default)]
+    pub file_size_mb: Option<u64>,
+}
+
+impl LimitsSetting {
+    /// The launcher's limits, checked for `platform`; an error names the member under `section`
+    /// (`workers.limits.memory_mb: ...`).
+    pub fn limits_for(&self, section: &str, platform: Platform) -> Result<Limits, String> {
+        let mut limits = Limits::default();
+        let members = [
+            ("memory_mb", self.memory_mb),
+            ("cpu_seconds", self.cpu_seconds),
+            ("open_files", self.open_files),
+            ("file_size_mb", self.file_size_mb),
+        ];
+        for (member, value) in members {
+            if let Some(value) = value {
+                limits.set(member, value).map_err(|error| {
+                    format!("{section}.limits.{}: {}", error.member, error.message)
+                })?;
+            }
+        }
+        limits
+            .check(platform)
+            .map_err(|error| format!("{section}.limits.{}: {}", error.member, error.message))?;
+        Ok(limits)
+    }
+
+    /// The launcher's limits on this platform (checked by [`Settings::check`]).
+    pub fn limits(&self) -> Limits {
+        self.limits_for("", Platform::current()).unwrap_or_default()
+    }
 }
 
 /// The longest retention period, in milliseconds: 365 days.
@@ -726,8 +953,8 @@ impl HttpSettings {
                     if allowed_elsewhere.contains(variable.as_str()) {
                         return Err(format!(
                             "http.principals.{name}.tokens: the variable {variable} is also allowed \
-                             to leave the process (workers.allow_env_from, models or an MCP \
-                             server's env); a token variable must not be"
+                             to leave the process (workers.allow_env_from, models, an MCP \
+                             server's env or token); a token variable must not be"
                         ));
                     }
                 }
@@ -840,6 +1067,9 @@ pub struct ToolSettings {
     /// The commands `exec.run` may run. Empty (the default): there is no `exec.run`.
     #[serde(default)]
     pub exec: Vec<ExecRule>,
+    /// The resource limits of the commands the built-in tools run (`exec.run`, git, checks).
+    #[serde(default)]
+    pub limits: LimitsSetting,
 }
 
 /// Settings of the built-in model adapters (`reins-models`).
@@ -960,6 +1190,9 @@ pub struct WorkerSettings {
     /// with `denied`, because the worker is a program the configuration chooses.
     #[serde(default)]
     pub allow_env_from: Vec<String>,
+    /// The resource limits of worker processes and of MCP servers started with a `command`.
+    #[serde(default)]
+    pub limits: LimitsSetting,
 }
 
 impl Default for WorkerSettings {
@@ -969,6 +1202,7 @@ impl Default for WorkerSettings {
             max_restarts: DEFAULT_MAX_RESTARTS,
             stop_ms: DEFAULT_STOP_MS,
             allow_env_from: Vec::new(),
+            limits: LimitsSetting::default(),
         }
     }
 }
@@ -1011,6 +1245,17 @@ pub struct McpSettings {
     /// artifact of the run.
     #[serde(default = "default_mcp_max_inline_bytes")]
     pub max_inline_bytes: usize,
+    /// The bounds of the Streamable HTTP transport.
+    #[serde(default)]
+    pub http: McpHttpSettings,
+    /// How many continuations of tool calls that wait for input (elicitation, sampling) are kept
+    /// per server, 1 ..= 65536 (default 1024); the oldest go first.
+    #[serde(default = "default_mcp_continuations")]
+    pub continuations: usize,
+    /// How long such a continuation can be used, in milliseconds, 1000 ..= 604800000 (default
+    /// 86400000, a day).
+    #[serde(default = "default_mcp_continuation_ms")]
+    pub continuation_ms: u64,
 }
 
 impl Default for McpSettings {
@@ -1021,6 +1266,9 @@ impl Default for McpSettings {
             probe_ms: reins_mcp::DEFAULT_PROBE_MS,
             stop_ms: reins_mcp::DEFAULT_STOP_MS,
             max_inline_bytes: reins_mcp::DEFAULT_MAX_INLINE_BYTES,
+            http: McpHttpSettings::default(),
+            continuations: reins_mcp::DEFAULT_CONTINUATIONS,
+            continuation_ms: reins_mcp::DEFAULT_CONTINUATION_MS,
         }
     }
 }
@@ -1041,13 +1289,27 @@ fn default_mcp_max_inline_bytes() -> usize {
     reins_mcp::DEFAULT_MAX_INLINE_BYTES
 }
 
-/// One MCP server: [`reins_mcp::ServerConfig`] and its scope.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+/// One MCP server: [`reins_mcp::ServerConfig`] and its scope. A server has exactly one of
+/// `command` (a process the runtime starts, speaking stdio) and `url` (a Streamable HTTP
+/// endpoint).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServerSetting {
     /// The argument vector. Never run through a shell; the first item is looked up on the
-    /// runtime's `PATH` when it holds no path separator.
+    /// runtime's `PATH` when it holds no path separator. Empty with `url`.
+    #[serde(default)]
     pub command: Vec<String>,
+    /// The MCP endpoint of a server reached over Streamable HTTP: an absolute `https` URL, or
+    /// `http` to a loopback host; no user information, no fragment, at most 2048 bytes. Not with
+    /// `command` or `env`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Where the bearer token of a `url` server is: `{"file": PATH}` or `{"env": NAME}`, read
+    /// when the runtime starts. Never from the wire or a run configuration; the variable must
+    /// not also be allowed to leave the process (`workers.allow_env_from`,
+    /// `models.allow_key_env`, a `key_env` of `models.allow_endpoints`, an MCP server's `env`).
+    #[serde(default)]
+    pub token: Option<reins_mcp::TokenSource>,
     /// Variables added to the baseline of protocol section 9: literals, or `{"from": NAME}` to
     /// copy a variable of the runtime's environment, which must then be set. The settings are
     /// the operator's, so no allowlist applies (unlike `workers.allow_env_from`).
@@ -1063,9 +1325,27 @@ pub struct McpServerSetting {
     /// Settings of single tools, by their MCP name: `effects`, `idempotent`.
     #[serde(default)]
     pub tools: BTreeMap<String, ToolConfig>,
-    /// Who shares a process of the server: `runtime` (the default) or `run`.
+    /// Who shares a process of the server: `runtime` (the default) or `run`. With `url`, `run`
+    /// keeps one link per run (for the session state of a legacy server).
     #[serde(default)]
     pub scope: McpScope,
+    /// Declare form and URL elicitation to the server (modern servers only): a tool may then ask
+    /// the run's host for input through the companion tool `mcp.<server>`. Off by default.
+    #[serde(default)]
+    pub elicitation: bool,
+    /// Declare sampling to the server (modern servers only): `{"role": ROLE, "max_tokens": N}`
+    /// (`max_tokens` 1 ..= 1000000, default 4096). The run's controller answers with a `model`
+    /// action on the role and the companion tool `mcp.<server>`. Absent: not declared.
+    #[serde(default)]
+    pub sampling: Option<reins_mcp::SamplingConfig>,
+    /// Declare roots and answer roots requests with the root of the call's workspace as a
+    /// `file://` URI. Off by default: it discloses an absolute local path to the server.
+    #[serde(default)]
+    pub roots: bool,
+    /// How many rounds of input requests the adapter answers by itself within one call,
+    /// 1 ..= 64; absent: 8.
+    #[serde(default)]
+    pub input_rounds: Option<u32>,
 }
 
 impl McpServerSetting {
@@ -1073,11 +1353,134 @@ impl McpServerSetting {
     pub fn config(&self) -> ServerConfig {
         ServerConfig {
             command: self.command.clone(),
+            url: self.url.clone(),
+            token: self.token.clone(),
             env: self.env.clone(),
             effects: self.effects.clone(),
             idempotent: self.idempotent,
             tools: self.tools.clone(),
+            elicitation: self.elicitation,
+            sampling: self.sampling.clone(),
+            roots: self.roots,
+            input_rounds: self.input_rounds,
         }
+    }
+
+    /// The variable the token is read from, if any.
+    pub fn token_variable(&self) -> Option<&str> {
+        match &self.token {
+            Some(reins_mcp::TokenSource::Env(name)) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// The bounds of the Streamable HTTP transport of MCP servers (`mcp.http`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpHttpSettings {
+    /// The largest JSON body, or SSE event, of a response, in bytes, 1024 ..= 268435456
+    /// (default 16777216); a larger one fails the call with `data.reason`
+    /// `response_too_large`.
+    #[serde(default = "default_mcp_http_max_response_bytes")]
+    pub max_response_bytes: usize,
+    /// How many notifications of one response stream are handled, 0 ..= 1000000 (default
+    /// 10000); the rest are dropped and counted in one diagnostic.
+    #[serde(default = "default_mcp_http_max_notifications")]
+    pub max_notifications: usize,
+    /// How many requests to one server are in flight at once, 1 ..= 256 (default 16).
+    #[serde(default = "default_mcp_http_max_concurrent")]
+    pub max_concurrent: usize,
+    /// How long connecting to a server may take, in milliseconds, 100 ..= 120000 (default
+    /// 10000).
+    #[serde(default = "default_mcp_http_connect_ms")]
+    pub connect_ms: u64,
+}
+
+impl Default for McpHttpSettings {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: reins_mcp::DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_notifications: reins_mcp::DEFAULT_HTTP_MAX_NOTIFICATIONS,
+            max_concurrent: reins_mcp::DEFAULT_HTTP_MAX_CONCURRENT,
+            connect_ms: reins_mcp::DEFAULT_HTTP_CONNECT_MS,
+        }
+    }
+}
+
+impl McpHttpSettings {
+    /// The options of `reins-mcp`.
+    pub fn options(&self) -> reins_mcp::HttpOptions {
+        reins_mcp::HttpOptions {
+            max_response_bytes: self.max_response_bytes,
+            max_notifications: self.max_notifications,
+            max_concurrent: self.max_concurrent,
+            connect_ms: self.connect_ms,
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        within(
+            "mcp.http.max_response_bytes",
+            self.max_response_bytes,
+            &reins_mcp::HTTP_MAX_RESPONSE_BYTES,
+        )?;
+        within(
+            "mcp.http.max_notifications",
+            self.max_notifications,
+            &reins_mcp::HTTP_MAX_NOTIFICATIONS,
+        )?;
+        within(
+            "mcp.http.max_concurrent",
+            self.max_concurrent,
+            &reins_mcp::HTTP_MAX_CONCURRENT,
+        )?;
+        within(
+            "mcp.http.connect_ms",
+            self.connect_ms,
+            &reins_mcp::HTTP_CONNECT_MS,
+        )
+    }
+}
+
+fn default_mcp_http_max_response_bytes() -> usize {
+    reins_mcp::DEFAULT_HTTP_MAX_RESPONSE_BYTES
+}
+
+fn default_mcp_http_max_notifications() -> usize {
+    reins_mcp::DEFAULT_HTTP_MAX_NOTIFICATIONS
+}
+
+fn default_mcp_http_max_concurrent() -> usize {
+    reins_mcp::DEFAULT_HTTP_MAX_CONCURRENT
+}
+
+fn default_mcp_http_connect_ms() -> u64 {
+    reins_mcp::DEFAULT_HTTP_CONNECT_MS
+}
+
+fn default_mcp_continuations() -> usize {
+    reins_mcp::DEFAULT_CONTINUATIONS
+}
+
+fn default_mcp_continuation_ms() -> u64 {
+    reins_mcp::DEFAULT_CONTINUATION_MS
+}
+
+/// `value` is within `bounds`; otherwise an error naming the setting `path`.
+fn within<T: PartialOrd + fmt::Display>(
+    path: &str,
+    value: T,
+    bounds: &std::ops::RangeInclusive<T>,
+) -> Result<(), String> {
+    if bounds.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{path} is {value}; it is from {} to {}",
+            bounds.start(),
+            bounds.end()
+        ))
     }
 }
 
@@ -1171,6 +1574,7 @@ impl Settings {
                     | "--allow-env-from"
                     | "--http"
                     | "--http-address-file"
+                    | "--isolation-claims"
             );
             let value = if takes_value {
                 match inline {
@@ -1205,6 +1609,7 @@ impl Settings {
                 | "--allow-env-from"
                 | "--http"
                 | "--http-address-file"
+                | "--isolation-claims"
                 | "--stdio"
                 | "--recover"
                 | "--compact"
@@ -1288,6 +1693,7 @@ impl Settings {
                         .get_or_insert_with(HttpSettings::default)
                         .stdio = true
                 }
+                "--isolation-claims" => settings.isolation.peer_claims = value.parse()?,
                 "--recover" => settings.recover = true,
                 "--log" => settings.log = true,
                 _ => unreachable!("only known flags are collected"),
@@ -1342,6 +1748,11 @@ impl Settings {
         }
         self.results.check()?;
         self.retention.check()?;
+        self.children.check()?;
+        self.workers
+            .limits
+            .limits_for("workers", Platform::current())?;
+        self.tools.limits.limits_for("tools", Platform::current())?;
         if let Some(checks) = &self.tools.checks {
             if !checks.is_object() {
                 return Err("tools.checks must be an object".to_owned());
@@ -1356,6 +1767,17 @@ impl Settings {
         if mcp.init_ms == 0 || mcp.probe_ms == 0 || mcp.stop_ms == 0 {
             return Err("mcp.init_ms, mcp.probe_ms and mcp.stop_ms must be positive".to_owned());
         }
+        mcp.http.check()?;
+        within(
+            "mcp.continuations",
+            mcp.continuations,
+            &reins_mcp::CONTINUATIONS,
+        )?;
+        within(
+            "mcp.continuation_ms",
+            mcp.continuation_ms,
+            &reins_mcp::CONTINUATION_MS,
+        )?;
         for (name, server) in &mcp.servers {
             server.config().check(name).map_err(|error| {
                 format!(
@@ -1364,23 +1786,50 @@ impl Settings {
                 )
             })?;
         }
+        // The variables other settings allow to leave the process, to workers, model endpoints
+        // or MCP server processes. A token variable must not be one of them, or a run
+        // configuration could have the token sent elsewhere.
+        let mut leaving: BTreeSet<&str> = self
+            .workers
+            .allow_env_from
+            .iter()
+            .chain(&self.models.allow_key_env)
+            .map(String::as_str)
+            .collect();
+        for endpoint in &self.models.allow_endpoints {
+            leaving.extend(endpoint.key_env.iter().map(String::as_str));
+        }
+        for server in self.mcp.servers.values() {
+            leaving.extend(server.env.values().filter_map(|value| match value {
+                EnvValue::FromEnvironment(name) => Some(name.as_str()),
+                EnvValue::Literal(_) => None,
+            }));
+        }
+        for (name, server) in &mcp.servers {
+            let Some(variable) = server.token_variable() else {
+                continue;
+            };
+            if !crate::allow::is_variable_name(variable) {
+                return Err(format!(
+                    "mcp.servers.{name}.token: {variable:?} is not the name of an environment variable"
+                ));
+            }
+            if leaving.contains(variable) {
+                return Err(format!(
+                    "mcp.servers.{name}.token: the variable {variable} is also allowed to leave \
+                     the process (workers.allow_env_from, models or an MCP server's env); a \
+                     token variable must not be"
+                ));
+            }
+        }
         if let Some(http) = &self.http {
-            let mut leaving: BTreeSet<&str> = self
-                .workers
-                .allow_env_from
-                .iter()
-                .chain(&self.models.allow_key_env)
-                .map(String::as_str)
-                .collect();
-            for endpoint in &self.models.allow_endpoints {
-                leaving.extend(endpoint.key_env.iter().map(String::as_str));
-            }
-            for server in self.mcp.servers.values() {
-                leaving.extend(server.env.values().filter_map(|value| match value {
-                    EnvValue::FromEnvironment(name) => Some(name.as_str()),
-                    EnvValue::Literal(_) => None,
-                }));
-            }
+            // A principal's token must not be sent to an MCP server either.
+            let mut leaving = leaving;
+            leaving.extend(
+                mcp.servers
+                    .values()
+                    .filter_map(McpServerSetting::token_variable),
+            );
             http.check(&leaving)?;
         }
         Ok(())
@@ -1618,6 +2067,323 @@ mod tests {
         let config = mcp.servers["other"].config();
         assert_eq!(config.effects_of("any"), EffectClass::ALL);
         assert_eq!(Settings::default().mcp, McpSettings::default());
+    }
+
+    /// `children.*`: defaults are the engine's, every member is bounded and refused out of
+    /// bounds naming its path.
+    #[test]
+    fn children_settings_are_validated() {
+        let children = |value: serde_json::Value| {
+            Settings::from_json(&serde_json::json!({"children": value}).to_string())
+                .map(|settings| settings.children)
+        };
+        let default = children(serde_json::json!({})).unwrap();
+        assert_eq!(default, ChildrenSettings::default());
+        assert_eq!(Settings::default().children, default);
+        assert_eq!(default.engine(), ChildSettings::default());
+        assert!(default.enabled);
+        let off = children(serde_json::json!({"enabled": false})).unwrap();
+        assert!(!off.engine().enabled);
+        let set = children(serde_json::json!({
+            "per_spawn": 64, "per_run": 1, "depth": 8, "concurrency": 1,
+            "engine_active": 1024, "output_bytes": 1024, "join_bytes": 65536
+        }))
+        .unwrap();
+        let engine = set.engine();
+        assert_eq!(
+            (
+                engine.per_spawn,
+                engine.per_run,
+                engine.depth,
+                engine.concurrency
+            ),
+            (64, 1, 8, 1)
+        );
+        assert_eq!(
+            (engine.engine_active, engine.output_bytes, engine.join_bytes),
+            (1024, 1024, 65536)
+        );
+        for (member, value) in [
+            ("per_spawn", 0),
+            ("per_spawn", 65),
+            ("per_run", 257),
+            ("depth", 0),
+            ("depth", 9),
+            ("concurrency", 65),
+            ("engine_active", 1025),
+            ("output_bytes", 1023),
+            ("join_bytes", 12_582_913),
+        ] {
+            let error = children(serde_json::json!({ member: value })).unwrap_err();
+            assert!(
+                error.starts_with(&format!("children.{member} is {value}; it is from ")),
+                "{member} = {value}: {error}"
+            );
+        }
+        assert!(children(serde_json::json!({"spawns": 1}))
+            .unwrap_err()
+            .contains("unknown field"));
+    }
+
+    /// `isolation.peer_claims` and `--isolation-claims`.
+    #[test]
+    fn isolation_claims_are_parsed() {
+        assert_eq!(
+            Settings::default().isolation.peer_claims,
+            PeerClaims::Accept
+        );
+        let settings = Settings::from_json(r#"{"isolation": {"peer_claims": "refuse"}}"#).unwrap();
+        assert_eq!(settings.isolation.peer_claims, PeerClaims::Refuse);
+        assert!(Settings::from_json(r#"{"isolation": {"peer_claims": "maybe"}}"#).is_err());
+        assert_eq!(
+            serve(&["--isolation-claims", "refuse"])
+                .isolation
+                .peer_claims,
+            PeerClaims::Refuse
+        );
+        assert_eq!(
+            serve(&["--isolation-claims", "accept"])
+                .isolation
+                .peer_claims,
+            PeerClaims::Accept
+        );
+        let error = Settings::from_args(["--isolation-claims", "never"]).unwrap_err();
+        assert!(
+            error.contains("--isolation-claims is accept or refuse"),
+            "{error}"
+        );
+        assert!(Settings::from_args(["--isolation-claims"]).is_err());
+    }
+
+    /// `workers.limits` and `tools.limits`: bounded members, refused on a platform that cannot
+    /// enforce them, naming the member.
+    #[test]
+    fn limits_are_refused_where_they_cannot_be_enforced() {
+        let limits = LimitsSetting {
+            memory_mb: Some(512),
+            cpu_seconds: Some(60),
+            open_files: Some(256),
+            file_size_mb: Some(64),
+        };
+        let linux = limits.limits_for("workers", Platform::Linux).unwrap();
+        assert_eq!(linux.memory_mb, Some(512));
+        assert_eq!(linux.file_size_mb, Some(64));
+        assert_eq!(
+            limits.limits_for("tools", Platform::MacOs).unwrap_err(),
+            "tools.limits.memory_mb: macOS cannot enforce this limit; remove it from the settings"
+        );
+        let macos = LimitsSetting {
+            memory_mb: None,
+            ..limits
+        };
+        assert!(macos.limits_for("tools", Platform::MacOs).is_ok());
+        // Windows enforces none of them (the job object of the reins-sys crate sets no limit).
+        for member in Limits::MEMBERS {
+            let mut one = LimitsSetting::default();
+            match member {
+                "memory_mb" => one.memory_mb = Some(64),
+                "cpu_seconds" => one.cpu_seconds = Some(64),
+                "open_files" => one.open_files = Some(64),
+                _ => one.file_size_mb = Some(64),
+            }
+            let error = one.limits_for("workers", Platform::Windows).unwrap_err();
+            assert!(
+                error.starts_with(&format!("workers.limits.{member}: Windows cannot enforce")),
+                "{error}"
+            );
+        }
+        assert!(LimitsSetting::default()
+            .limits_for("workers", Platform::Windows)
+            .unwrap()
+            .is_empty());
+        let error = LimitsSetting {
+            open_files: Some(8),
+            ..LimitsSetting::default()
+        }
+        .limits_for("tools", Platform::Linux)
+        .unwrap_err();
+        assert!(
+            error.starts_with("tools.limits.open_files: 8 is not within"),
+            "{error}"
+        );
+        // In a settings file, on this platform.
+        let file = Settings::from_json(r#"{"workers": {"limits": {"open_files": 8}}}"#);
+        assert!(file.unwrap_err().starts_with("workers.limits.open_files: "));
+        assert!(
+            Settings::from_json(r#"{"tools": {"limits": {"stack_mb": 8}}}"#)
+                .unwrap_err()
+                .contains("unknown field")
+        );
+        if Platform::current() == Platform::Linux {
+            let settings =
+                Settings::from_json(r#"{"tools": {"limits": {"cpu_seconds": 30}}}"#).unwrap();
+            assert_eq!(settings.tools.limits.limits().cpu_seconds, Some(30));
+        }
+    }
+
+    /// `mcp.http.*`, `mcp.continuations` and `mcp.continuation_ms`: defaults from reins-mcp,
+    /// refused out of bounds naming the path.
+    #[test]
+    fn mcp_bounds_are_validated() {
+        let mcp = |value: serde_json::Value| {
+            Settings::from_json(&serde_json::json!({"mcp": value}).to_string())
+                .map(|settings| settings.mcp)
+        };
+        let default = mcp(serde_json::json!({})).unwrap();
+        assert_eq!(default.http.max_response_bytes, 16_777_216);
+        assert_eq!(default.http.max_notifications, 10_000);
+        assert_eq!(default.http.max_concurrent, 16);
+        assert_eq!(default.http.connect_ms, 10_000);
+        assert_eq!(default.continuations, 1024);
+        assert_eq!(default.continuation_ms, 86_400_000);
+        let options = default.http.options();
+        assert_eq!(options.max_concurrent, 16);
+        let edges = mcp(serde_json::json!({
+            "http": {"max_response_bytes": 1024, "max_notifications": 0, "max_concurrent": 256, "connect_ms": 120_000},
+            "continuations": 65_536,
+            "continuation_ms": 1000
+        }))
+        .unwrap();
+        assert_eq!(edges.http.options().max_notifications, 0);
+        for (value, path) in [
+            (
+                serde_json::json!({"http": {"max_response_bytes": 1023}}),
+                "mcp.http.max_response_bytes",
+            ),
+            (
+                serde_json::json!({"http": {"max_response_bytes": 268_435_457}}),
+                "mcp.http.max_response_bytes",
+            ),
+            (
+                serde_json::json!({"http": {"max_notifications": 1_000_001}}),
+                "mcp.http.max_notifications",
+            ),
+            (
+                serde_json::json!({"http": {"max_concurrent": 0}}),
+                "mcp.http.max_concurrent",
+            ),
+            (
+                serde_json::json!({"http": {"max_concurrent": 257}}),
+                "mcp.http.max_concurrent",
+            ),
+            (
+                serde_json::json!({"http": {"connect_ms": 99}}),
+                "mcp.http.connect_ms",
+            ),
+            (
+                serde_json::json!({"http": {"connect_ms": 120_001}}),
+                "mcp.http.connect_ms",
+            ),
+            (serde_json::json!({"continuations": 0}), "mcp.continuations"),
+            (
+                serde_json::json!({"continuations": 65_537}),
+                "mcp.continuations",
+            ),
+            (
+                serde_json::json!({"continuation_ms": 999}),
+                "mcp.continuation_ms",
+            ),
+            (
+                serde_json::json!({"continuation_ms": 604_800_001}),
+                "mcp.continuation_ms",
+            ),
+        ] {
+            let error = mcp(value.clone()).unwrap_err();
+            assert!(
+                error.starts_with(&format!("{path} is ")),
+                "{value}: {error}"
+            );
+        }
+    }
+
+    /// An MCP server at a url: the token and input settings reach its configuration; what does
+    /// not go together is refused, naming the server and member.
+    #[test]
+    fn mcp_http_settings_are_validated() {
+        let settings = Settings::from_json(
+            r#"{"mcp": {"servers": {
+                "remote": {"url": "https://mcp.example.test/mcp", "token": {"env": "MCP_REMOTE_TOKEN"},
+                           "elicitation": true, "sampling": {"role": "fast", "max_tokens": 512},
+                           "roots": true, "input_rounds": 3},
+                "local": {"url": "http://127.0.0.1:9/mcp", "token": {"file": "/run/mcp.token"}},
+                "plain": {"command": ["/opt/mcp"]}
+            }}}"#,
+        )
+        .unwrap();
+        let remote = &settings.mcp.servers["remote"];
+        assert_eq!(remote.token_variable(), Some("MCP_REMOTE_TOKEN"));
+        let config = remote.config();
+        assert_eq!(config.url.as_deref(), Some("https://mcp.example.test/mcp"));
+        assert!(config.elicitation && config.roots && config.has_companion());
+        assert_eq!(config.sampling.as_ref().map(|s| s.max_tokens), Some(512));
+        assert_eq!(config.input_rounds, Some(3));
+        assert_eq!(settings.mcp.servers["local"].token_variable(), None);
+        let plain = settings.mcp.servers["plain"].config();
+        assert!(!plain.elicitation && !plain.roots && plain.sampling.is_none());
+        assert!(!plain.has_companion());
+
+        let refused = |servers: serde_json::Value, wanted: &str| {
+            let error =
+                Settings::from_json(&serde_json::json!({"mcp": {"servers": servers}}).to_string())
+                    .expect_err(wanted);
+            assert!(error.contains(wanted), "{error}");
+        };
+        refused(
+            serde_json::json!({"s": {"command": ["/opt/mcp"], "url": "https://h.test/mcp"}}),
+            "mcp.servers.s.url: ",
+        );
+        refused(
+            serde_json::json!({"s": {"url": "http://h.example.test/mcp"}}),
+            "mcp.servers.s.url: ",
+        );
+        refused(
+            serde_json::json!({"s": {"url": "https://user:secret@h.test/mcp"}}),
+            "mcp.servers.s.url: ",
+        );
+        refused(
+            serde_json::json!({"s": {"url": "https://h.test/mcp", "env": {"A": "1"}}}),
+            "mcp.servers.s.env: ",
+        );
+        refused(
+            serde_json::json!({"s": {"command": ["/opt/mcp"], "token": {"env": "T"}}}),
+            "mcp.servers.s.token: ",
+        );
+        refused(
+            serde_json::json!({"s": {"command": ["/opt/mcp"], "input_rounds": 0}}),
+            "mcp.servers.s.input_rounds: ",
+        );
+        refused(
+            serde_json::json!({"s": {"url": "https://h.test/mcp", "token": {"env": "A=B"}}}),
+            "mcp.servers.s.token: ",
+        );
+        // A token variable that is also allowed to leave the process, either way round.
+        let both = |extra: serde_json::Value| {
+            let mut settings = serde_json::json!({"mcp": {"servers": {
+                "s": {"url": "https://h.test/mcp", "token": {"env": "MCP_TOKEN"}}
+            }}});
+            for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+                if key == "mcp" {
+                    for (name, server) in value["servers"].as_object().cloned().unwrap() {
+                        settings["mcp"]["servers"][name] = server;
+                    }
+                } else {
+                    settings[key] = value;
+                }
+            }
+            Settings::from_json(&settings.to_string())
+        };
+        assert!(both(serde_json::json!({})).is_ok());
+        for extra in [
+            serde_json::json!({"workers": {"allow_env_from": ["MCP_TOKEN"]}}),
+            serde_json::json!({"models": {"allow_key_env": ["MCP_TOKEN"]}}),
+            serde_json::json!({"mcp": {"servers": {"other": {"command": ["/opt/mcp"], "env": {"X": {"from": "MCP_TOKEN"}}}}}}),
+        ] {
+            let error = both(extra.clone()).expect_err("the token variable leaves");
+            assert!(
+                error.starts_with("mcp.servers.s.token: the variable MCP_TOKEN is also allowed"),
+                "{extra}: {error}"
+            );
+        }
     }
 
     /// A settings file with one host principal whose token is in a file, and `extra` merged

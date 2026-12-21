@@ -23,11 +23,16 @@ fn tool_worker() -> String {
 
 /// A run of the host controller `driver` with the test worker `tw` and its tool `pid`.
 fn with_worker(run: &str, log: &Path) -> Value {
+    with_worker_under("python3", run, log)
+}
+
+/// [`with_worker`] with the worker run by the Python interpreter `python`.
+fn with_worker_under(python: &str, run: &str, log: &Path) -> Value {
     let config = json!({
         "version": 1,
         "controller": {"kind": "host", "name": "driver"},
         "workers": {"tw": {
-            "command": ["python3", "-I", tool_worker()],
+            "command": [python, "-I", tool_worker()],
             "env": {"WORKER_LOG": log.to_str().unwrap()},
         }},
         "tools": ["pid"],
@@ -240,4 +245,77 @@ async fn serve_until_stops_when_asked_and_writes_what_is_queued() {
     #[cfg(target_os = "linux")]
     exits(pid.unwrap()).await;
     drop(host_writer);
+}
+
+/// Whether the process `pid` runs, as `tasklist` (part of every Windows) reports it.
+#[cfg(windows)]
+fn running(pid: u64) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .expect("tasklist runs");
+    String::from_utf8_lossy(&output.stdout).contains(&format!("\"{pid}\""))
+}
+
+/// The Windows twin of the Linux test in `adversarial_process.rs`: the runtime puts itself in a
+/// job object that kills its processes when its last handle closes (`reins_sys::job`), so a
+/// runtime ended with `TerminateProcess` takes its workers along. `ci/cross-check.sh` builds it;
+/// it runs on a Windows host as a release step.
+#[cfg(windows)]
+#[tokio::test]
+async fn workers_die_when_the_runtime_is_killed() {
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("worker.log");
+    let mut runtime = tokio::process::Command::new(env!("CARGO_BIN_EXE_reins-runtime"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut writer = runtime.stdin.take().unwrap();
+    let mut lines = BufReader::new(runtime.stdout.take().unwrap()).lines();
+    let hello = json!({"v": 1, "id": "h1", "op": "hello", "params": {
+        "protocol": {"min": 1, "max": 1},
+        "host": {"name": "test-host", "version": "0.0.1"},
+        "capabilities": ["model", "tool", "finish", "fail"],
+        "provides": {"controllers": [{"name": "driver"}]},
+    }});
+    writer.write_all(&line_of(&hello)).await.unwrap();
+    // Windows installs Python as `python`.
+    let params = with_worker_under("python", "r1", &log);
+    let start = json!({"v": 1, "id": "h2", "op": "start", "params": params});
+    writer.write_all(&line_of(&start)).await.unwrap();
+    let mut asked = false;
+    let pid = loop {
+        let line = tokio::time::timeout(WAIT, lines.next_line())
+            .await
+            .expect("a line from the runtime")
+            .unwrap()
+            .expect("the output is open");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["op"] != "decide" {
+            continue;
+        }
+        if asked {
+            break message["event"]["value"]["pid"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{message}"));
+        }
+        let reply = json!({"v": 1, "id": message["id"], "state": {},
+            "action": {"type": "tool", "name": "pid", "args": {}}});
+        writer.write_all(&line_of(&reply)).await.unwrap();
+        asked = true;
+    };
+    assert!(running(pid), "the worker {pid} runs");
+    runtime.kill().await.unwrap();
+    for _ in 0..400 {
+        if !running(pid) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the worker {pid} outlived the runtime");
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 use reins_core::call::{CancelToken, DeltaSink, ProgressSink};
 use reins_core::context::{AssembledContext, ContextBuilder, ContextRequest};
 use reins_core::controller::{Controller, DecideCall, Decision, FnController};
-use reins_core::engine::Engine;
+use reins_core::engine::{ChildSettings, Engine};
 use reins_core::model::{
     ModelCall, ModelOutput, ModelProvider, ScriptedProvider, ScriptedResponse,
 };
@@ -583,12 +583,23 @@ async fn a_decision_that_arrives_after_a_cancel_is_discarded() {
 }
 
 async fn rejected(name: &str, next: Value, capabilities: CapabilitySet) -> ErrorObject {
+    rejected_by(name, next, capabilities, ChildSettings::default()).await
+}
+
+/// [`rejected`] on an engine with the given child-run settings.
+async fn rejected_by(
+    name: &str,
+    next: Value,
+    capabilities: CapabilitySet,
+    children: ChildSettings,
+) -> ErrorObject {
     let harness = Harness::new();
     let decide = move |_call: DecideCall| -> Result<Decision, ErrorObject> {
         Ok(Decision::new(Map::new(), action(next.clone())))
     };
     let engine = harness
         .builder()
+        .children(children)
         .controller(
             "c",
             controller(FnController::new(decide).with_capabilities(capabilities)),
@@ -628,10 +639,25 @@ async fn checkpoint_join_and_a_finish_workspace_need_their_capabilities() {
     assert_eq!(checkpoint.code, ErrorCode::UnsupportedAction);
     assert_eq!(checkpoint.data.unwrap()["type"], "checkpoint");
 
-    // This engine does not offer `children`: a join is refused even from a controller that
-    // claims every capability.
-    let join = rejected("no-join", json!({"type": "join"}), CapabilitySet::all()).await;
+    // An engine whose settings turn child runs off does not offer `children`: a join is
+    // refused even from a controller that claims every capability.
+    let join = rejected_by(
+        "no-join",
+        json!({"type": "join"}),
+        CapabilitySet::all(),
+        ChildSettings::default().with_enabled(false),
+    )
+    .await;
     assert_eq!(join.code, ErrorCode::UnsupportedAction);
+    // One that offers it refuses a join from a controller that does not claim it.
+    let join = rejected(
+        "unclaimed-join",
+        json!({"type": "join"}),
+        CapabilitySet::base(),
+    )
+    .await;
+    assert_eq!(join.code, ErrorCode::UnsupportedAction);
+    assert_eq!(join.data.unwrap()["type"], "join");
 
     let finish = rejected(
         "no-finish-workspace",

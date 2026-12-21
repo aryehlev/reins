@@ -19,8 +19,10 @@ import type {
   BoundEvidence,
   Budget,
   BudgetRemaining,
+  DiffRef,
   Evidence,
   ModelUsage,
+  RunStatus,
   Signal,
   ToolSpec,
   WorkspaceHandle,
@@ -110,13 +112,39 @@ export interface Decision {
   emit?: EmitItem[];
 }
 
-/** A child run to create with spawn (capability children). */
+/**
+ * A child run to create with spawn (capability children, section 10.11): its key (a name, unique
+ * among the children of one spawn) and its task input, and optionally its controller (absent: the
+ * parent's), budget and grants (absent: the parent's; an empty list: none). A script's ctx.spawn
+ * writes an input that is undefined as null.
+ */
 export interface ChildSpec {
   key: string;
   controller?: string;
   input: unknown;
   budget?: Budget;
   grants?: string[];
+}
+
+/** A child run a spawn created: its key and its run ID (<effect>/<key>). */
+export interface SpawnedChild {
+  key: string;
+  run: string;
+}
+
+/**
+ * The final result of a child run, as a join returns it (section 10.11): its terminal status, the
+ * output of its finish (absent when it has none), the diffs of its workspaces, its evidence with
+ * its original binding, and the error it failed or was cancelled with.
+ */
+export interface ChildResult {
+  key: string;
+  run: string;
+  status: RunStatus | string;
+  output?: JsonValue;
+  diffs: DiffRef[];
+  evidence: BoundEvidence[];
+  error?: ErrorObject;
 }
 
 /** An action a controller proposes (section 6.4), in its wire form. Build it with the helpers below. */

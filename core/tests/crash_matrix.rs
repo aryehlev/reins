@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex};
 
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::controller::{DecideCall, Decision, FnController};
-use reins_core::engine::{Engine, ResultLimits};
+use reins_core::diff::Files;
+use reins_core::engine::{ChildSettings, Engine, ResultLimits};
 use reins_core::model::ScriptedProvider;
 use reins_core::store::{ArtifactRecord, EffectRecord, Store};
 use reins_core::testing::{Fault, FaultyStore};
@@ -40,7 +41,7 @@ use reins_core::tool::{
 use reins_core::wire::{MessageKind, SchemaCheck, Tap};
 use reins_core::workspace::MemoryWorkspaces;
 use reins_protocol::capability::{Capability, CapabilitySet};
-use reins_protocol::common::{EffectClass, RunStatus, ToolSpec};
+use reins_protocol::common::{DiffRef, EffectClass, RunStatus, ToolSpec};
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::host::{ApprovalResponse, ResolveResponse, ResultResult, StartParams};
 use reins_protocol::ident::{RunId, WorkspaceId};
@@ -1507,6 +1508,726 @@ async fn effect_records_can_be_rebuilt_from_events() {
             let case = format!("result_too_large: {fault:?} at write {boundary}");
             let outcome = run_case(&[(boundary, fault)], &ResultTooLarge::new()).await;
             effects_match(&case, &outcome, &[]);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The deployments `children` and `children-cancel` (revision 1.4, sections 10.8 and 10.11). A
+// parent's first spawn is refused (a key given twice), then it spawns `a`, `b` and `c` with two
+// slots, so `c` waits for one. In `children` each child writes its file and checks it (`b`'s
+// write is deferred to the host, which allows it); the parent's join of all three is refused
+// (their results exceed `children.join_bytes`), so it joins `a` and `b`, then `c`, applies the
+// diffs of `a` and `b` with `take` (not idempotent; it reconciles from the content) and
+// finishes. In `children-cancel` `a` blocks in its call, `b`
+// waits for its approval and `c` for a slot when the host cancels the parent; every child is
+// cancelled for it. The faults are counted over every write of the tree (the engines share the
+// faulty store), so a row is a different write as the children interleave differently: what is
+// checked holds for any interleaving. After a fault, a new engine is given only `resume` of the
+// parent (and, for `children-cancel`, the startup `recover_all`), and its host answers the
+// children's approvals by their run IDs.
+
+const TREE: [&str; 3] = ["a", "b", "c"];
+const LEFT: &str = "a, written by a child\n";
+const MIDDLE: &str = "b, written by a child\n";
+const RIGHT: &str = "c, written by a child\n";
+/// The padding of each child's output: three results exceed `JOIN_BYTES`, two do not.
+const PAD: usize = 25_000;
+/// The join bound of the trees (the lowest `children.join_bytes`).
+const JOIN_BYTES: u64 = 65_536;
+
+fn tree_child(key: &str) -> RunId {
+    run_id(&format!("matrix/1/{key}"))
+}
+
+/// spawn with a key given twice (refused) → spawn a, b, c → join all three (refused: their
+/// results exceed `children.join_bytes`) → join a and b → join c → take a's diff → take b's
+/// diff → finish with what was joined.
+fn tree_parent(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let mut state = call.state.clone();
+    let step = state.get("step").and_then(Value::as_u64).unwrap_or(0);
+    state.insert("step".into(), json!(step + 1));
+    let event = serde_json::to_value(&call.event).unwrap();
+    let first = if call.input["cancel"] == true {
+        "block"
+    } else {
+        "write"
+    };
+    let leaf = |key: &str, tool: &str, path: &str, content: &str| json!({"key": key, "controller": "leaf", "input": {"tool": tool, "path": path, "content": content}});
+    let take = |joined: &Value| json!({"type": "tool", "name": "take", "args": {"diff": joined["diffs"][0]}});
+    let refused = |reason: &str| event["error"]["data"]["reason"] == reason;
+    let join = |keys: &[&str]| json!({"type": "join", "runs": keys.iter().map(|key| tree_child(key).as_str().to_owned()).collect::<Vec<_>>()});
+    let next = match (step, event.get("error")) {
+        (0, _) => json!({"type": "spawn", "children": [
+            leaf("a", first, "a.txt", LEFT),
+            leaf("a", first, "a.txt", LEFT)
+        ]}),
+        (1, Some(_)) if refused("duplicate_key") => json!({"type": "spawn", "children": [
+            leaf("a", first, "a.txt", LEFT),
+            leaf("b", "ask", "b.txt", MIDDLE),
+            leaf("c", "write", "c.txt", RIGHT)
+        ]}),
+        (2, None) => json!({"type": "join"}),
+        (3, Some(_)) if refused("too_large") => join(&["a", "b"]),
+        (4, None) => {
+            state.insert("joined".into(), event["value"]["children"].clone());
+            join(&["c"])
+        }
+        (5, None) => {
+            let mut joined = state["joined"].as_array().unwrap().clone();
+            joined.extend(
+                event["value"]["children"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .cloned(),
+            );
+            state.insert("joined".into(), json!(joined));
+            take(&joined[0])
+        }
+        (6, None) => take(&state["joined"][1]),
+        (7, None) => {
+            let joined: Vec<Value> = state["joined"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|child| json!({"key": child["key"], "status": child["status"], "path": child["output"]["path"], "revision": child["diffs"][0]["revision"]}))
+                .collect();
+            json!({"type": "finish", "output": {"children": joined, "revision": event["value"]["revision"]}})
+        }
+        _ => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected at step {step}: {event}")}})
+        }
+    };
+    Ok(Decision::new(state, action(next)))
+}
+
+/// `input.tool` on `input.path` → check → finish.
+fn leaf(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let input = &call.input;
+    let next = match &call.event {
+        ControllerEvent::Start => {
+            json!({"type": "tool", "name": input["tool"], "args": {"path": input["path"], "content": input["content"]}})
+        }
+        ControllerEvent::Tool {
+            name,
+            result: Ok(_),
+        } if name.as_str() != "check" => json!({"type": "tool", "name": "check", "args": {}}),
+        ControllerEvent::Tool { result: Ok(_), .. } => {
+            json!({"type": "finish", "output": {"path": input["path"], "pad": "x".repeat(PAD)}})
+        }
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}: {:?}", other.event_type(), other.error())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+/// `name` sets `args.path` to `args.content` (idempotent).
+fn tree_write(name: &str) -> FnTool {
+    let declaration = spec(json!({
+        "name": name, "description": "Writes a file.", "input_schema": {"type": "object"},
+        "effects": ["fs.read", "fs.write"], "idempotent": true
+    }));
+    FnTool::new(declaration, |call, _progress, _cancel| async move {
+        let workspace = call.workspace.clone().unwrap();
+        let path = call.args["path"].as_str().unwrap().to_owned();
+        let content = call.args["content"].as_str().unwrap().as_bytes().to_vec();
+        let revision = workspace.write(&path, Some(content)).await?;
+        Ok(ToolOutput::new(json!({"revision": revision})))
+    })
+}
+
+fn tree_check() -> FnTool {
+    let declaration = spec(json!({
+        "name": "check", "description": "Runs the tests.", "input_schema": {"type": "object"},
+        "effects": ["fs.read"], "idempotent": true
+    }));
+    FnTool::new(declaration, |_call, _progress, _cancel| async move {
+        Ok(ToolOutput::new(json!({"passed": true})).with_evidence(
+            "tests".parse().unwrap(),
+            true,
+            Some("all tests passed"),
+        ))
+    })
+}
+
+/// Returns only when its call is cancelled (idempotent: a recovery calls it again).
+fn tree_block() -> FnTool {
+    let declaration = spec(json!({
+        "name": "block", "description": "Waits until it is cancelled.",
+        "input_schema": {"type": "object"}, "effects": ["fs.read"], "idempotent": true
+    }));
+    FnTool::new(declaration, |_call, _progress, cancel| async move {
+        cancel.cancelled().await;
+        Err(ErrorObject::new(
+            reins_protocol::ErrorCode::Cancelled,
+            "the call was cancelled",
+        ))
+    })
+}
+
+/// Applies a joined child's diff (`args.diff`, its `DiffRef`) where the workspace still holds
+/// the base content, reading both sides at their revisions. Not idempotent; it reconciles from
+/// the content: the files at the diff's revision mean applied, at its base not applied.
+struct Take {
+    executions: Arc<AtomicUsize>,
+}
+
+impl Take {
+    /// The content of the diff's files at its base revision and at its revision.
+    async fn sides(
+        workspace: &dyn reins_core::workspace::Workspace,
+        diff: &DiffRef,
+    ) -> Result<(Files, Files), ErrorObject> {
+        let (mut before, mut after) = (Files::new(), Files::new());
+        for change in diff.files.iter().flatten() {
+            for (revision, side) in [
+                (&diff.base_revision, &mut before),
+                (&diff.revision, &mut after),
+            ] {
+                if let Some((bytes, _)) = workspace.read_at(revision, &change.path, 1 << 20).await?
+                {
+                    side.insert(change.path.clone(), bytes);
+                }
+            }
+        }
+        Ok((before, after))
+    }
+
+    /// Whether the workspace holds `side` for every file of the diff.
+    async fn holds(
+        workspace: &dyn reins_core::workspace::Workspace,
+        diff: &DiffRef,
+        side: &Files,
+    ) -> bool {
+        for change in diff.files.iter().flatten() {
+            match workspace.read(&change.path).await {
+                Ok(content) if content.as_ref() == side.get(&change.path) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for Take {
+    fn spec(&self) -> ToolSpec {
+        spec(json!({
+            "name": "take", "description": "Applies a child's diff.",
+            "input_schema": {"type": "object", "properties": {"diff": {"type": "object"}}, "required": ["diff"]},
+            "effects": ["fs.read", "fs.write"], "idempotent": false
+        }))
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        _progress: ProgressSink,
+        _cancel: CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        let workspace = call.workspace.unwrap();
+        let diff: DiffRef = serde_json::from_value(call.args["diff"].clone()).unwrap();
+        let (before, after) = Self::sides(workspace.as_ref(), &diff).await?;
+        let expected = before
+            .keys()
+            .chain(after.keys())
+            .map(|path| {
+                (
+                    path.clone(),
+                    before
+                        .get(path)
+                        .map(|bytes| reins_core::hash::digest(bytes)),
+                )
+            })
+            .collect();
+        let (text, _) = reins_core::diff::diff_files(&before, &after).unwrap();
+        let revision = workspace.apply_diff(&text, &expected).await?;
+        Ok(ToolOutput::new(json!({"revision": revision})))
+    }
+
+    async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+        let Some(workspace) = call.workspace else {
+            return Reconciliation::Unknown;
+        };
+        let diff: DiffRef = serde_json::from_value(call.args["diff"].clone()).unwrap();
+        let Ok((before, after)) = Self::sides(workspace.as_ref(), &diff).await else {
+            return Reconciliation::Unknown;
+        };
+        if Self::holds(workspace.as_ref(), &diff, &after).await {
+            match workspace.revision().await {
+                Ok(revision) => {
+                    Reconciliation::Applied(ToolOutput::new(json!({"revision": revision})))
+                }
+                Err(_) => Reconciliation::Unknown,
+            }
+        } else if Self::holds(workspace.as_ref(), &diff, &before).await {
+            Reconciliation::NotApplied
+        } else {
+            Reconciliation::Unknown
+        }
+    }
+}
+
+/// One of the two deployments; every engine of a case uses the same instances.
+struct Tree {
+    cancel: bool,
+    requests: Arc<Requests>,
+    takes: Arc<AtomicUsize>,
+}
+
+impl Tree {
+    fn new(cancel: bool) -> Self {
+        Self {
+            cancel,
+            requests: Arc::default(),
+            takes: Arc::default(),
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        if self.cancel {
+            "children-cancel"
+        } else {
+            "children"
+        }
+    }
+}
+
+impl Case for Tree {
+    fn engine(&self, harness: &Harness, store: Arc<dyn Store>) -> Engine {
+        harness
+            .builder()
+            .store(store)
+            .watch_ms(5)
+            .children(ChildSettings::default().with_join_bytes(JOIN_BYTES))
+            .tap(self.requests.clone())
+            .controller(
+                "tree",
+                controller(FnController::new(tree_parent).with_capabilities(CapabilitySet::all())),
+            )
+            .controller(
+                "leaf",
+                controller(FnController::new(leaf).with_capabilities(CapabilitySet::all())),
+            )
+            .tool(tool(tree_write("write")))
+            .tool(tool(tree_write("ask")))
+            .tool(tool(tree_check()))
+            .tool(tool(tree_block()))
+            .tool(tool(Take {
+                executions: self.takes.clone(),
+            }))
+            .build()
+            .unwrap()
+    }
+
+    fn params(&self) -> StartParams {
+        let config = config(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "tree"},
+            "tools": ["write", "ask", "check", "block", "take"],
+            "policy": {"default": "allow", "rules": [{"tool": "ask", "decision": "defer"}]},
+            "grants": ["fs.read", "fs.write"],
+            "budget": {"max_steps": 60, "max_concurrency": 2}
+        }));
+        let workspace = MemoryWorkspaces::spec(
+            &[("a.txt", "a\n"), ("b.txt", "b\n"), ("c.txt", "c\n")],
+            vec![EffectClass::FsRead, EffectClass::FsWrite],
+        );
+        start_params(
+            "matrix",
+            json!({"cancel": self.cancel}),
+            Some(workspace),
+            config,
+        )
+    }
+}
+
+/// Act as the host of the tree until the parent is final and every child too. In `children`
+/// it allows every approval of a child; in `children-cancel` it cancels the parent once `a` has
+/// started its call, `b` waits for its approval and `c` for a slot. Reads only, but for those
+/// operations. False when the store went away (the injected fault) first.
+async fn tree_host(engine: &Engine, tree: &Tree, faulty: Option<&FaultyStore>) -> bool {
+    let tripped = || faulty.is_some_and(FaultyStore::tripped);
+    let parent = run_id("matrix");
+    for _ in 0..4000 {
+        if tripped() {
+            return false;
+        }
+        let status = match engine.events(&parent, 0, Some(1), None).await {
+            Ok(page) => page.status,
+            Err(error) => {
+                assert!(tripped(), "events failed without a fault: {error}");
+                return false;
+            }
+        };
+        let mut pages = Vec::new();
+        for key in TREE {
+            match engine.events(&tree_child(key), 0, Some(1000), None).await {
+                Ok(page) => pages.push(Some(page)),
+                Err(error) if code(&error) == "not_found" => pages.push(None),
+                Err(error) => {
+                    assert!(tripped(), "events failed without a fault: {error}");
+                    return false;
+                }
+            }
+        }
+        let ended = |page: &Option<reins_protocol::host::EventsResult>| {
+            page.as_ref().is_some_and(|page| page.status.is_final())
+        };
+        if status.is_final() {
+            if pages.iter().all(ended) {
+                return true;
+            }
+        } else if tree.cancel {
+            let ready = match &pages[..] {
+                [Some(a), Some(b), Some(c)] => {
+                    a.events
+                        .iter()
+                        .any(|event| event.event_type() == "tool.started")
+                        && b.status == RunStatus::AwaitingApproval
+                        && c.events.len() == 1
+                }
+                _ => false,
+            };
+            if ready {
+                if let Err(error) = engine.cancel(&parent, Some("enough".into())).await {
+                    assert!(tripped(), "cancel failed without a fault: {error}");
+                    return false;
+                }
+            }
+        } else {
+            for (key, page) in TREE.iter().zip(&pages) {
+                if !page
+                    .as_ref()
+                    .is_some_and(|page| page.status == RunStatus::AwaitingApproval)
+                {
+                    continue;
+                }
+                let run = tree_child(key);
+                let pending = match engine.pending(&run).await {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        assert!(tripped(), "pending failed without a fault: {error}");
+                        return false;
+                    }
+                };
+                for request in pending {
+                    match engine.resolve(&run, request.id(), allow()).await {
+                        Ok(_) => {}
+                        Err(error) if code(&error) == "already_resolved" => {}
+                        Err(error) => {
+                            assert!(tripped(), "resolve failed without a fault: {error}");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    }
+    panic!("the host gave up waiting for the tree");
+}
+
+/// The outcome of one case of a tree.
+struct TreeOutcome {
+    /// The results of the parent and of `a`, `b` and `c`.
+    results: Vec<ResultResult>,
+    /// Their logs.
+    logs: Vec<Vec<Value>>,
+    /// Their effect records in the store.
+    effects: Vec<Vec<EffectRecord>>,
+    /// Every run of the store.
+    runs: Vec<RunId>,
+    /// The parent's files.
+    files: Vec<Option<String>>,
+    /// Writes of the first engine (for the baseline: of the whole tree).
+    writes: usize,
+}
+
+fn tree_runs() -> Vec<RunId> {
+    let mut runs = vec![run_id("matrix")];
+    runs.extend(TREE.iter().map(|key| tree_child(key)));
+    runs
+}
+
+/// Run a case of a tree: one engine per entry of `faults`, then one without a fault that
+/// finishes the tree. After a dead engine, the leases it held have expired before the next
+/// one starts.
+async fn run_tree(faults: &[(usize, Fault)], tree: &Tree) -> TreeOutcome {
+    let harness = Harness::new();
+    let parent = run_id("matrix");
+    let mut first_writes = None;
+    let mut stages: Vec<Option<(usize, Fault)>> = faults.iter().copied().map(Some).collect();
+    stages.push(None);
+    for (stage, fault) in stages.iter().enumerate() {
+        let faulty = Arc::new(match fault {
+            Some((n, fault)) => FaultyStore::new(Arc::new(harness.store.clone()), *n, *fault),
+            None => FaultyStore::counting(Arc::new(harness.store.clone())),
+        });
+        let engine = tree.engine(&harness, faulty.clone());
+        let case = format!("{}: {faults:?}, engine {}", tree.name(), stage + 1);
+        let alive = if harness.store.load(&parent).await.unwrap().is_none() {
+            let started = engine.start(tree.params()).await;
+            assert_eq!(
+                started.is_err(),
+                matches!(fault, Some((1, _))),
+                "{case}: start fails exactly when its own write does"
+            );
+            started.is_ok()
+        } else {
+            let now = harness.clock.now();
+            let mut leased = false;
+            for run in harness.store.runs().await.unwrap() {
+                let head = harness.store.head(&run).await.unwrap().unwrap();
+                leased |= head.lease.is_some_and(|lease| lease.expires_at_ms > now);
+            }
+            if leased {
+                harness.clock.advance(AFTER_LEASE_MS);
+            }
+            if tree.cancel {
+                // As a runtime does when it starts; its errors are the fault's.
+                let _ = engine.recover_all().await;
+            }
+            let resumed = engine.resume(&parent).await;
+            assert!(resumed.is_ok() || faulty.tripped(), "{case}: {resumed:?}");
+            resumed.is_ok()
+        };
+        let finished = alive && tree_host(&engine, tree, fault.map(|_| faulty.as_ref())).await;
+        first_writes.get_or_insert(faulty.writes());
+        if fault.is_none() {
+            assert!(finished, "{case}: the last engine finishes the tree");
+            let mut outcome = TreeOutcome {
+                results: Vec::new(),
+                logs: Vec::new(),
+                effects: Vec::new(),
+                runs: harness.store.runs().await.unwrap(),
+                files: Vec::new(),
+                writes: first_writes.unwrap(),
+            };
+            for run in tree_runs() {
+                outcome
+                    .results
+                    .push(engine.result(&run, None).await.unwrap());
+                outcome.logs.push(all_events(&engine, &run).await);
+                outcome.effects.push(harness.store.effects(&run));
+            }
+            for path in ["a.txt", "b.txt", "c.txt"] {
+                outcome.files.push(file(&harness, &parent, path).await);
+            }
+            outcome.runs.sort();
+            return outcome;
+        }
+        if !faulty.tripped() {
+            assert!(finished, "{case}");
+        }
+        // The process dies.
+        drop(engine);
+    }
+    unreachable!()
+}
+
+/// What must not depend on interruptions, for every run of the tree: call IDs removed.
+fn tree_essence(result: &ResultResult) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Object(members) => {
+                members.remove("call");
+                members.values_mut().for_each(strip);
+            }
+            Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut essence = essence(result);
+    strip(&mut essence);
+    essence
+}
+
+/// Everything that must hold after every case of a tree, whatever was interrupted.
+fn check_tree(case: &str, outcome: &TreeOutcome, baseline: &TreeOutcome, tree: &Tree) {
+    let runs = tree_runs();
+    // No child lost, none created twice, nothing else created.
+    let mut expected = runs.clone();
+    expected.sort();
+    assert_eq!(outcome.runs, expected, "{case}");
+    for (index, run) in runs.iter().enumerate() {
+        let case = format!("{case}, {run}");
+        assert_eq!(
+            tree_essence(&outcome.results[index]),
+            tree_essence(&baseline.results[index]),
+            "{case}"
+        );
+        let events = &outcome.logs[index];
+        contiguous(events, &case);
+        assert_eq!(count(events, "run.started"), 1, "{case}");
+        assert_eq!(
+            count(events, "run.completed") + count(events, "run.cancelled"),
+            1,
+            "{case}"
+        );
+        assert!(
+            matches!(
+                events.last().unwrap()["type"].as_str(),
+                Some("run.completed" | "run.cancelled")
+            ),
+            "{case}: nothing after the end"
+        );
+        assert_eq!(count(events, "run.failed"), 0, "{case}");
+        // The calls the store records are those the events show, executed at most once.
+        let calls: Vec<EffectRecord> = outcome.effects[index]
+            .iter()
+            .filter(|record| matches!(record.action.as_str(), "model" | "tool"))
+            .cloned()
+            .collect();
+        assert_eq!(rebuild(events), stored(&calls), "{case}");
+        audit(&case, events, &["take"]);
+    }
+    let parent = &outcome.logs[0];
+    assert_eq!(count(parent, "child.started"), 3, "{case}");
+    // The refused spawn and, in `children`, the refused join are each recorded once, as the
+    // parent's effects, with the reason the controller was given.
+    let refusal = |effect: &str| {
+        let records: Vec<&EffectRecord> = outcome.effects[0]
+            .iter()
+            .filter(|record| record.effect.as_str() == effect)
+            .collect();
+        assert_eq!(records.len(), 1, "{case}: {effect}");
+        records[0]
+            .result
+            .as_ref()
+            .map(|result| result["error"]["data"]["reason"].clone())
+    };
+    assert_eq!(refusal("matrix/0"), Some(json!("duplicate_key")), "{case}");
+    if !tree.cancel {
+        assert_eq!(refusal("matrix/2"), Some(json!("too_large")), "{case}");
+    }
+    if tree.cancel {
+        assert_eq!(count(parent, "child.finished"), 0, "{case}");
+        assert_eq!(parent.last().unwrap()["reason"], "enough", "{case}");
+        for events in &outcome.logs[1..] {
+            assert_eq!(
+                events.last().unwrap()["reason"],
+                "the parent run matrix ended",
+                "{case}"
+            );
+        }
+        assert_eq!(
+            types(&outcome.logs[3]),
+            ["run.started", "run.cancelled"],
+            "{case}: c waited for a slot until the end"
+        );
+        assert_eq!(count(&outcome.logs[2], "approval.requested"), 1, "{case}");
+        assert_eq!(count(&outcome.logs[2], "approval.invalidated"), 1, "{case}");
+        assert_eq!(tree.takes.load(Ordering::SeqCst), 0, "{case}");
+    } else {
+        assert_eq!(count(parent, "child.finished"), 3, "{case}");
+        assert_eq!(count(&outcome.logs[2], "approval.requested"), 1, "{case}");
+        assert_eq!(count(&outcome.logs[2], "approval.resolved"), 1, "{case}");
+        assert_eq!(
+            tree.takes.load(Ordering::SeqCst),
+            2,
+            "{case}: each diff was applied exactly once"
+        );
+    }
+    assert_eq!(outcome.files, baseline.files, "{case}");
+    tree.requests.check.assert_clean();
+}
+
+async fn tree_baseline(cancel: bool) -> TreeOutcome {
+    let tree = Tree::new(cancel);
+    let outcome = run_tree(&[], &tree).await;
+    check_tree("baseline", &outcome, &outcome, &tree);
+    outcome
+}
+
+#[tokio::test]
+async fn the_trees_without_faults() {
+    let base = tree_baseline(false).await;
+    let parent = &base.results[0];
+    assert_eq!(parent.status, RunStatus::Completed, "{parent:?}");
+    let output = parent.output.as_ref().unwrap();
+    for (joined, key) in output["children"].as_array().unwrap().iter().zip(TREE) {
+        assert_eq!(joined["key"], key);
+        assert_eq!(joined["status"], "completed");
+    }
+    // The parent's steps, and each child's three.
+    assert_eq!(parent.usage.steps, 8 + 3 * 3);
+    let applied = reins_core::testing::revision_of_files(&[
+        ("a.txt", LEFT),
+        ("b.txt", MIDDLE),
+        ("c.txt", "c\n"),
+    ]);
+    assert_eq!(output["revision"], applied.as_str());
+    assert_eq!(
+        base.files,
+        [
+            Some(LEFT.to_owned()),
+            Some(MIDDLE.to_owned()),
+            Some("c\n".to_owned())
+        ]
+    );
+    for result in &base.results[1..] {
+        assert_eq!(result.status, RunStatus::Completed);
+        assert_eq!(result.evidence.len(), 1);
+    }
+    assert!(base.writes >= 30, "{}", base.writes);
+
+    let cancelled = tree_baseline(true).await;
+    for result in &cancelled.results {
+        assert_eq!(result.status, RunStatus::Cancelled, "{result:?}");
+    }
+    assert_eq!(
+        cancelled.files,
+        [
+            Some("a\n".to_owned()),
+            Some("b\n".to_owned()),
+            Some("c\n".to_owned())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_trees_survive_a_fault_at_every_write() {
+    for cancel in [false, true] {
+        let base = tree_baseline(cancel).await;
+        let boundaries = base.writes;
+        for boundary in 1..=boundaries {
+            for fault in [Fault::Fail, Fault::Crash] {
+                let tree = Tree::new(cancel);
+                let case = format!(
+                    "{}: {fault:?} at write {boundary} of {boundaries}",
+                    tree.name()
+                );
+                let outcome = run_tree(&[(boundary, fault)], &tree).await;
+                check_tree(&case, &outcome, &base, &tree);
+                tree.requests.resent_unchanged(&case);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_trees_survive_an_interrupted_recovery() {
+    for cancel in [false, true] {
+        let base = tree_baseline(cancel).await;
+        let boundaries = base.writes;
+        for boundary in 1..=boundaries {
+            for second in [1, 2] {
+                for fault in [Fault::Fail, Fault::Crash] {
+                    let tree = Tree::new(cancel);
+                    let case = format!(
+                        "{}: Crash at write {boundary}, then {fault:?} at write {second} of the recovery",
+                        tree.name()
+                    );
+                    let outcome =
+                        run_tree(&[(boundary, Fault::Crash), (second, fault)], &tree).await;
+                    check_tree(&case, &outcome, &base, &tree);
+                    tree.requests.resent_unchanged(&case);
+                }
+            }
         }
     }
 }

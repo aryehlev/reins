@@ -668,3 +668,79 @@ describe("journals in another shape than the script's", { skip }, () => {
     }
   });
 });
+
+describe("child runs and MCP input are journaled alike in every language", { skip }, () => {
+  let helpers: ReturnType<typeof startHelpers>;
+  before(() => {
+    helpers = startHelpers();
+  });
+  after(() => helpers.close());
+
+  const childrenInput =
+    '{"children":[{"key":"lexer","input":{"part":"lexer","big":12345678901234567890}},' +
+    '{"key":"ast","controller":"reviewer","input":[1,"\\u00e9"],"budget":{"max_steps":20,"max_cost_usd":0.5},"grants":[]}]}';
+
+  for (const refuseFirst of [false, true]) {
+    test(`spawn and join (the first join refused: ${refuseFirst})`, async () => {
+      const decisions = await journalScenario(helpers, "children", childrenInput, (_step, action) => {
+        if (action["type"] === "spawn") {
+          return '{"type":"spawn","value":{"children":[{"key":"lexer","run":"run/0/lexer"},{"key":"ast","run":"run/0/ast"}]}}';
+        }
+        if (Object.hasOwn(action, "runs") && refuseFirst) {
+          return '{"type":"join","error":{"code":"validation_failed","message":"run/0/lexer is not a child of this run","data":{"stage":"input","path":"/runs/0","reason":"not_a_child"}}}';
+        }
+        if (Object.hasOwn(action, "runs")) {
+          return (
+            '{"type":"join","value":{"children":[{"key":"lexer","run":"run/0/lexer","status":"completed","output":{"tokens":12},' +
+            '"diffs":[{"ref":"diff_4","workspace":"ws_1","base_revision":"rev_1","revision":"rev_2","bytes":120,' +
+            '"digest":"sha256:786176297c9eeed3eb1b3836e365ccbad88407049c07bb6e5484e1c80dcd9c9f","files":[{"path":"lexer.py","change":"modified"}]}],' +
+            '"evidence":[{"name":"tests","passed":true,"summary":"3 passed","data":{"n":3},"call":"call_1","effect":"run/0/lexer/3","tool":"exec.run","workspace":"ws_1","revision":"rev_2"}]}]}}'
+          );
+        }
+        return '{"type":"join","value":{"children":[{"key":"ast","run":"run/0/ast","status":"failed","diffs":[],"evidence":[],"error":{"code":"blocked","message":"no plan","data":{"why":1.50}}}]}}';
+      });
+      assert.equal(decisions.length, 4);
+      assert.equal(actionOf(decisions.at(-1)!)["type"], "finish");
+      assert.ok(writeWire(decisions[0]!).includes("12345678901234567890"));
+    });
+  }
+
+  test("no children is refused, duplicate keys are proposed, alike", async () => {
+    for (const input of ['{"children":[]}', '{"children":[{"key":"a","input":1},{"key":"a","input":2}]}']) {
+      await decideAll(helpers, "children", requestText("run/0", input, "{}", '{"type":"start"}'), input);
+    }
+  });
+
+  const requests =
+    '{"\\ue000":{"kind":"elicitation","mode":"form","prompt":"File it now?","schema":{"type":"object"}},' +
+    '"\\ud83d\\ude00":{"kind":"elicitation","prompt":"Add a label?","schema":null},' +
+    '"draft":{"kind":"sampling","role":"writer","request":{"messages":[{"role":"user","content":"Describe it."}],"max_tokens":256}}}';
+  const inputRequired = (name: string, continuation: string, asked: string) =>
+    `{"type":"tool","name":"${name}","error":{"code":"tool_failed","message":"needs input","data":{"reason":"input_required","continuation":"${continuation}","input_requests":${asked}}}}`;
+
+  for (const [input, ends] of [
+    ['{"args":{"title":"Crash"}}', '"issue":42'],
+    ['{"args":{"title":"Crash"},"rounds":1}', "kept asking for input after 1 rounds"],
+    ['{"rounds":0}', "kept asking for input after 1 rounds"],
+  ] as const) {
+    test(`mcp_call ${input}`, async () => {
+      const decisions = await journalScenario(helpers, "mcp", input, (step, action) => {
+        if (action["type"] === "tool") {
+          if (action["name"] === "mcp.tracker.create_issue" || step < 6) return inputRequired(String(action["name"]), `mc_${step}`, requests);
+          return '{"type":"tool","name":"mcp.tracker","value":{"issue":42},"evidence":[{"name":"filed","passed":true,"call":"c","effect":"run/9","tool":"mcp.tracker"}]}';
+        }
+        if (action["type"] === "input") return '{"type":"input","value":{"action":"accept","content":{"n":1.50}}}';
+        return '{"type":"model","name":"writer","value":{"text":"drafted"}}';
+      });
+      assert.ok(writeWire(actionOf(decisions.at(-1)!)).includes(ends), show(decisions.at(-1)!));
+    });
+  }
+
+  test("an MCP failure whose requests cannot be read is returned", async () => {
+    const decisions = await journalScenario(helpers, "mcp", "{}", (_step, action) =>
+      inputRequired(String(action["name"]), "mc_1", '{"q":{"kind":"elicitation","prompt":"p","schema":"text"}}'),
+    );
+    assert.equal(decisions.length, 2);
+    assert.ok(writeWire(actionOf(decisions.at(-1)!)).includes("needs input"));
+  });
+});

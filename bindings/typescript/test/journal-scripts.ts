@@ -1,5 +1,5 @@
-// The scripts of the cross-language script journal tests: repair, probe, echo, unstable and
-// deferred, line for line the scripts of the Rust helper
+// The scripts of the cross-language script journal tests: repair, probe, echo, unstable,
+// deferred, children and mcp, line for line the scripts of the Rust helper
 // bindings/go/testdata/scriptjournal/src/main.rs and of the Go tests
 // (bindings/go/script_journal_test.go, bindings/go/script_edge_test.go). They are in a module of
 // their own so that the TypeScript journal helper (journal-helper.ts), which the Python journal
@@ -203,10 +203,48 @@ async function deferred(ctx: ScriptContext): Promise<Outcome> {
   return ctx.success({ a: first.value, b: second.value });
 }
 
+/** The children script of the Rust helper: spawn the task's children, join the first, then the rest. */
+async function children(ctx: ScriptContext): Promise<Outcome> {
+  const specs = field(ctx.rawTask, "children");
+  let spawned;
+  try {
+    spawned = await ctx.spawn(Array.isArray(specs) ? specs : []);
+  } catch (error) {
+    return ctx.blocked("the spawn failed", { cause: rethrowUnless(error) });
+  }
+  let first: unknown;
+  try {
+    first = { ok: await ctx.join([spawned[0]!.run]) };
+  } catch (error) {
+    first = { error: rethrowUnless(error) };
+  }
+  let rest;
+  try {
+    rest = await ctx.join();
+  } catch (error) {
+    return ctx.blocked("the join failed", { cause: rethrowUnless(error) });
+  }
+  return ctx.success({ spawned, first, rest });
+}
+
+/** The mcp script of the Rust helper: mcpCall with the task's rounds (8 when it has none). */
+async function mcp(ctx: ScriptContext): Promise<Outcome> {
+  const given = field(ctx.rawTask, "rounds");
+  const rounds = given instanceof JsonNumber && given.integerLiteral && !given.text.startsWith("-") ? Number(given.text) : 8;
+  try {
+    const output = await ctx.mcpCall("tracker", "create_issue", field(ctx.rawTask, "args"), { maxRounds: rounds });
+    return ctx.success({ value: output.raw, evidence: output.evidence });
+  } catch (error) {
+    return ctx.success({ error: rethrowUnless(error) });
+  }
+}
+
 export const SCRIPTS: Record<string, () => ScriptController> = {
   repair: () => script(repair),
   probe: () => script(probe),
   echo: () => script(echo),
   unstable: () => script(unstable),
   deferred: () => script(deferred),
+  children: () => script(children),
+  mcp: () => script(mcp),
 };

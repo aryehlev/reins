@@ -34,7 +34,8 @@
 //! holds a **journal**: one entry per completed action, recording what the script asked for and
 //! the outcome. On every decide call the controller appends the outcome of the previous action to
 //! the journal and runs the script **from the beginning**: each `ctx.model`, `ctx.tool`,
-//! `ctx.input` or `ctx.checkpoint` that has a journal entry returns the recorded outcome at once;
+//! `ctx.input`, `ctx.checkpoint`, `ctx.spawn` or `ctx.join` that has a journal entry returns the
+//! recorded outcome at once;
 //! the first one without an entry becomes the decision's action, and the script is suspended
 //! there (its future is dropped). When the script returns, its result becomes `finish` or `fail`.
 //! Because the journal is part of the state, which the engine stores with every accepted
@@ -45,7 +46,8 @@
 //! is the controller event that answered an action plus `args`, the digest of what was asked for
 //! (section 6.8.4: SHA-256 of the RFC 8785 form of the arguments; a tool on a named workspace adds
 //! the member `"\u0000workspace"`; `input` hashes `{"prompt"}` and its `"schema"` when given;
-//! `checkpoint` hashes `{"label"}`). [`action_digest`] computes it.
+//! `checkpoint` hashes `{"label"}`; `spawn` hashes `{"children"}` and `join` `{"runs"}`, or `{}`
+//! without runs). [`action_digest`] computes it.
 //!
 //! # The determinism rule
 //!
@@ -68,9 +70,10 @@
 //! (section 6.8.7), one of [`ScriptErrorReason`]: `not_deterministic` (with `data.step`),
 //! `unexpected_event`, `bad_journal`, `bad_arguments`, `awaited_outside` and `journal_limit` (with
 //! `data.limit` and `data.size`). Messages are for people and not normative. Arguments that
-//! cannot be hashed (not a JSON object or `null`), a name or workspace ID that is not valid, or an
-//! input schema that is not a schema are `bad_arguments`: the decide call fails, the script does
-//! not see an error it could catch.
+//! cannot be hashed (not a JSON object or `null`), a name or workspace ID that is not valid, an
+//! input schema that is not a schema, a `spawn` without children, or a `join` whose runs are
+//! empty or name a run twice are `bad_arguments`: the decide call fails, the script does not see
+//! an error it could catch.
 //!
 //! # Cost
 //!
@@ -86,14 +89,34 @@
 //! (1 MiB) by default. [`ScriptController::with_journal_limit`] changes it, clamped into
 //! [`MIN_JOURNAL_LIMIT`]`..=`[`MAX_JOURNAL_LIMIT`] (1 KiB to 8 MiB). A decision that would make
 //! the state longer fails the decide call with `data.reason` `journal_limit`, which fails the run
-//! with `controller_failed`. Large model outputs and tool values count in full.
+//! with `controller_failed`. Large model outputs and tool values count in full, and so do the
+//! results of a `join`, with the children's outputs, diffs and evidence: a script that joins large
+//! outputs needs a larger bound, or joins fewer children at a time.
+//!
+//! # Child runs
+//!
+//! [`ScriptContext::spawn`] creates child runs and [`ScriptContext::join`] waits for them
+//! (capability `children`, section 6.8.9 and 10.11). Both are journaled like the other actions.
+//! The runtime derives the run IDs of the children from the `spawn` (`<effect>/<key>`), so a replay
+//! returns the IDs the journal recorded, and a script may name them in a later `join`. A refusal,
+//! for example `validation_failed` with `data.reason` `fan_out`, is the action's error, which the
+//! script sees and may handle.
+//!
+//! # Tools of MCP servers that ask for input
+//!
+//! [`ScriptContext::mcp_call`] calls the tool `mcp.<server>.<tool>` and, while the call fails with
+//! `tool_failed` and `data.reason` `input_required`, answers the server's requests: an elicitation
+//! with an `input` action, a sampling request with a `model` action, then the companion tool
+//! `mcp.<server>` with the continuation and the responses (section 6.8.8). It answers at most
+//! [`DEFAULT_MCP_ROUNDS`] rounds; [`ScriptContext::mcp_call_with_rounds`] sets another number,
+//! clamped into `1..=`[`MAX_MCP_ROUNDS`].
 //!
 //! # What a script can use
 //!
-//! The script controller negotiates `emit`, `input`, `checkpoint` and `workspaces` besides the
-//! base capabilities. It does not negotiate `signal` (a signal's arrival is not part of the
-//! journal), `verify` (a `finish` that the verification gate rejects fails the run with
-//! `verification_failed`), `children` or `deadline` (a script decides at once).
+//! The script controller negotiates `emit`, `input`, `checkpoint`, `workspaces` and `children`
+//! besides the base capabilities. It does not negotiate `signal` (a signal's arrival is not part of
+//! the journal), `verify` (a `finish` that the verification gate rejects fails the run with
+//! `verification_failed`) or `deadline` (a script decides at once).
 
 use std::future::Future;
 use std::pin::pin;
@@ -103,8 +126,10 @@ use std::task::{Context, Poll, Waker};
 use async_trait::async_trait;
 use reins_protocol::capability::{Capability, CapabilitySet};
 use reins_protocol::common::{BoundEvidence, JsonSchema};
-use reins_protocol::controller::{Action, ControllerEvent, ToolOutput};
-use reins_protocol::ident::{Digest, Name, WorkspaceId};
+use reins_protocol::controller::{
+    Action, ChildResult, ChildSpec, ControllerEvent, Joined, Spawned, SpawnedChild, ToolOutput,
+};
+use reins_protocol::ident::{Digest, Name, RunId, WorkspaceId};
 use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
 
@@ -120,6 +145,12 @@ pub const MIN_JOURNAL_LIMIT: usize = 1 << 10;
 
 /// The largest journal bound [`ScriptController::with_journal_limit`] sets: 8 MiB.
 pub const MAX_JOURNAL_LIMIT: usize = 8 << 20;
+
+/// The rounds of input [`ScriptContext::mcp_call`] answers before it gives up (section 6.8.8).
+pub const DEFAULT_MCP_ROUNDS: usize = 8;
+
+/// The most rounds of input [`ScriptContext::mcp_call_with_rounds`] answers.
+pub const MAX_MCP_ROUNDS: usize = 64;
 
 /// What a script returns: how the run ends.
 #[derive(Clone, Debug, PartialEq)]
@@ -255,15 +286,22 @@ fn keyed_args(action: &Action) -> Option<Map<String, Value>> {
             Some(keyed)
         }
         Action::Checkpoint { label } => Some(Map::from_iter([("label".to_owned(), json!(label))])),
-        _ => None,
+        Action::Spawn { children } => {
+            Some(Map::from_iter([("children".to_owned(), json!(children))]))
+        }
+        Action::Join { runs: None } => Some(Map::new()),
+        Action::Join { runs: Some(runs) } => {
+            Some(Map::from_iter([("runs".to_owned(), json!(runs))]))
+        }
+        Action::Finish { .. } | Action::Fail { .. } => None,
     }
 }
 
 /// The `args` digest a journal records for an action (section 6.8.4): SHA-256 of the RFC 8785
 /// form of the action's arguments, with `"\u0000workspace"` added for a tool on a named
 /// workspace; `{"prompt"}`, plus `"schema"` when one is given, for `input`; `{"label"}` (`null`
-/// without a label) for `checkpoint`. `None` for an action a journal does not record (`finish`,
-/// `fail`, `spawn`, `join`).
+/// without a label) for `checkpoint`; `{"children"}` for `spawn`; `{"runs"}`, or `{}` without
+/// runs, for `join`. `None` for an action a journal does not record (`finish`, `fail`).
 pub fn action_digest(action: &Action) -> Option<Digest> {
     keyed_args(action).map(|keyed| args_hash(&keyed))
 }
@@ -288,6 +326,8 @@ impl Request {
             Action::Model { name, .. } => ("model", Some(name.to_string())),
             Action::Tool { name, .. } => ("tool", Some(name.to_string())),
             Action::Input { .. } => ("input", None),
+            Action::Spawn { .. } => ("spawn", None),
+            Action::Join { .. } => ("join", None),
             _ => ("checkpoint", None),
         };
         let args = action_digest(&action)
@@ -567,6 +607,142 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// Create child runs (capability `children`, sections 6.8.9 and 10.11): the key and run ID of
+    /// each, in the order of `children`. It does not wait for them; [`join`](Self::join) does. A
+    /// refusal, such as `validation_failed`, is the error. An empty `children` fails the decide
+    /// call (`bad_arguments`).
+    pub async fn spawn(&self, children: Vec<ChildSpec>) -> Result<Vec<SpawnedChild>, ErrorObject> {
+        if children.is_empty() {
+            return self
+                .refuse(bad_arguments(
+                    "a spawn creates at least one child".to_owned(),
+                ))
+                .await;
+        }
+        let recorded = self
+            .perform(Request::new(Action::Spawn { children }))
+            .await?;
+        match serde_json::from_value::<Spawned>(recorded.value) {
+            Ok(spawned) => Ok(spawned.children),
+            Err(error) => {
+                self.refuse(bad_journal(format!(
+                    "a spawn entry does not hold the children of a spawn: {error}"
+                )))
+                .await
+            }
+        }
+    }
+
+    /// Wait for child runs to end (capability `children`, sections 6.8.9 and 10.11): their
+    /// results, in the order of their spawns. `None` waits for every child that has not been
+    /// joined. A refusal, such as `validation_failed` with `data.reason` `not_a_child`, is the
+    /// error; a child that failed or was cancelled is a result, not an error. Runs that are empty
+    /// or name a run twice fail the decide call (`bad_arguments`).
+    pub async fn join(&self, runs: Option<Vec<RunId>>) -> Result<Vec<ChildResult>, ErrorObject> {
+        if let Some(runs) = &runs {
+            if runs.is_empty() {
+                return self
+                    .refuse(bad_arguments(
+                        "a join that names runs names at least one".to_owned(),
+                    ))
+                    .await;
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            if let Some(twice) = runs.iter().find(|run| !seen.insert(run.as_str())) {
+                return self
+                    .refuse(bad_arguments(format!(
+                        "the join names the run {twice} twice"
+                    )))
+                    .await;
+            }
+        }
+        let recorded = self.perform(Request::new(Action::Join { runs })).await?;
+        match serde_json::from_value::<Joined>(recorded.value) {
+            Ok(joined) => Ok(joined.children),
+            Err(error) => {
+                self.refuse(bad_journal(format!(
+                    "a join entry does not hold the results of a join: {error}"
+                )))
+                .await
+            }
+        }
+    }
+
+    /// Call the tool `tool` of the MCP server `server` (the tool `mcp.<server>.<tool>`) and answer
+    /// the input it asks for, at most [`DEFAULT_MCP_ROUNDS`] rounds (section 6.8.8). See
+    /// [`mcp_call_with_rounds`](Self::mcp_call_with_rounds).
+    pub async fn mcp_call(
+        &self,
+        server: &str,
+        tool: &str,
+        args: Value,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.mcp_call_with_rounds(server, tool, args, DEFAULT_MCP_ROUNDS)
+            .await
+    }
+
+    /// Call the tool `mcp.<server>.<tool>` with `args` and, while it fails with `tool_failed` and
+    /// `data.reason` `input_required`, answer one round: each request of `data.input_requests`,
+    /// in RFC 8785 order of its key, is an `input` action (`elicitation`, with its `prompt` and
+    /// `schema`) or a `model` action (`sampling`, on its `role` with its `request`), and the
+    /// responses go to the companion tool `mcp.<server>` with `data.continuation`. The outcome
+    /// that ends the loop is returned: the tool's value, its error (an `input_required` whose
+    /// requests cannot be read included), or the error of an `input` or `model` action. After
+    /// `max_rounds` rounds (clamped into `1..=`[`MAX_MCP_ROUNDS`]) a server that still asks ends
+    /// the call with `blocked`. Every step is an ordinary journaled action.
+    pub async fn mcp_call_with_rounds(
+        &self,
+        server: &str,
+        tool: &str,
+        args: Value,
+        max_rounds: usize,
+    ) -> Result<ToolOutput, ErrorObject> {
+        let rounds = max_rounds.clamp(1, MAX_MCP_ROUNDS);
+        let companion = format!("mcp.{server}");
+        let mut outcome = self.tool(&format!("{companion}.{tool}"), args).await;
+        let mut answered = 0;
+        loop {
+            let Err(error) = &outcome else {
+                return outcome;
+            };
+            let data = match (&error.code, &error.data) {
+                (ErrorCode::ToolFailed, Some(data))
+                    if data.get("reason").and_then(Value::as_str) == Some("input_required") =>
+                {
+                    data
+                }
+                _ => return outcome,
+            };
+            if answered == rounds {
+                return Err(ErrorObject::new(
+                    ErrorCode::Blocked,
+                    format!("the MCP server {server} kept asking for input after {rounds} rounds"),
+                ));
+            }
+            let Some((continuation, requests)) = input_requests(data) else {
+                return outcome;
+            };
+            let mut responses = Map::new();
+            for (key, request) in requests {
+                let response = match request {
+                    InputRequest::Elicitation {
+                        prompt,
+                        schema: None,
+                    } => self.input(&prompt).await?,
+                    InputRequest::Elicitation {
+                        prompt,
+                        schema: Some(schema),
+                    } => self.input_with_schema(&prompt, schema).await?,
+                    InputRequest::Sampling { role, request } => self.model(&role, request).await?,
+                };
+                responses.insert(key, response);
+            }
+            answered += 1;
+            let args = json!({"continuation": continuation, "responses": responses});
+            outcome = self.tool(&companion, args).await;
+        }
+    }
+
     /// Publish a custom event with the next decision (capability `emit`). Events emitted while
     /// replaying recorded steps were published when those steps were decided and are not
     /// repeated. A name that is not a valid name fails the decide call (`bad_arguments`).
@@ -622,6 +798,54 @@ impl ScriptContext {
     }
 }
 
+/// One request of an MCP server's `input_required` failure (section 6.8.8).
+enum InputRequest {
+    /// Answered by an `input` action.
+    Elicitation {
+        prompt: String,
+        schema: Option<Value>,
+    },
+    /// Answered by a `model` action.
+    Sampling { role: String, request: Value },
+}
+
+/// The continuation and the requests of an `input_required` failure, in RFC 8785 order of their
+/// keys (UTF-16 code units), or `None` when they cannot be read.
+fn input_requests(data: &Map<String, Value>) -> Option<(String, Vec<(String, InputRequest)>)> {
+    let continuation = data.get("continuation")?.as_str()?.to_owned();
+    let requests = data.get("input_requests")?.as_object()?;
+    if requests.is_empty() {
+        return None;
+    }
+    let mut read = Vec::with_capacity(requests.len());
+    for (key, request) in requests {
+        let request = request.as_object()?;
+        let parsed = match request.get("kind")?.as_str()? {
+            "elicitation" => InputRequest::Elicitation {
+                prompt: request.get("prompt")?.as_str()?.to_owned(),
+                schema: match request.get("schema") {
+                    None | Some(Value::Null) => None,
+                    Some(schema @ (Value::Object(_) | Value::Bool(_))) => Some(schema.clone()),
+                    Some(_) => return None,
+                },
+            },
+            "sampling" => {
+                let role = request.get("role")?.as_str()?;
+                role.parse::<Name>().ok()?;
+                let body = request.get("request").filter(|body| body.is_object())?;
+                InputRequest::Sampling {
+                    role: role.to_owned(),
+                    request: body.clone(),
+                }
+            }
+            _ => return None,
+        };
+        read.push((key.clone(), parsed));
+    }
+    read.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+    Some((continuation, read))
+}
+
 type ScriptFn = dyn Fn(ScriptContext) -> std::pin::Pin<Box<dyn Future<Output = ScriptResult> + Send>>
     + Send
     + Sync;
@@ -658,8 +882,10 @@ where
 fn recordable(value: &Value) -> bool {
     let kind = value.get("type").and_then(Value::as_str);
     let args = value.get("args").and_then(Value::as_str);
-    matches!(kind, Some("model" | "tool" | "input" | "checkpoint"))
-        && args.is_some_and(Digest::is_valid)
+    matches!(
+        kind,
+        Some("model" | "tool" | "input" | "checkpoint" | "spawn" | "join")
+    ) && args.is_some_and(Digest::is_valid)
 }
 
 /// The journal and pending action of a state, or `bad_journal`.
@@ -873,6 +1099,7 @@ impl Controller for ScriptController {
             .with(Capability::Input)
             .with(Capability::Checkpoint)
             .with(Capability::Workspaces)
+            .with(Capability::Children)
     }
 }
 

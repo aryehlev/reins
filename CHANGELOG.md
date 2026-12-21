@@ -20,7 +20,9 @@ complete: the specification and the packages that implement it (the engine, the 
 TypeScript bindings, the platforms and the conformance results). The entries marked "1.4 phase 2" are its
 second phase (workspaces across runs, verified diffs, retention and ownership), which is also complete in the
 same sense; what it left open is listed in [`docs/missing-primitives.md`](docs/missing-primitives.md), "Still
-open from phase 2".
+open from phase 2". The entries marked "1.4 phase 3" are its third phase (child runs and contained processes),
+which is in progress: they record the specification, the reference script helpers and the conformance
+scenarios of that phase.
 Revision 1.4 is unreleased.
 **Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
 no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
@@ -123,6 +125,72 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   `http/announce/policies.json`; the `announce` description of `openapi.yaml`.
 - `VERSIONING.md` records phase 2 in the 1.4 entry, with why each change is not breaking; sections 14 and 15
   of `README.md` gain the rows of these changes.
+
+#### Protocol, revision 1.4, phase 3 (`protocol/`)
+
+- **Child runs** (sections 4.3, 6.2, 6.4, 8.14, 10.8 to 10.11): `spawn` creates every child or none, after
+  checks in a fixed order that refuse with `validation_failed`, `data.stage` `input` and `data.reason`
+  `fan_out` (the runtime's bounds on the children of one `spawn`, of one run and on depth: `data.bound` names
+  the bound, `data.limit` is its value, `data.size` the number the `spawn` would reach), `duplicate_key`,
+  `grant_not_held`, `unknown_controller`, `budget` (`data.bound` the member of `Budget`, `data.limit` the
+  largest value the parent could give) or `run_exists`, each with the `data.path` of what failed. A child's run
+  ID is derived from the effect and the key (the reference runtime: `<effect>/<key>`), so that a `spawn`
+  executed again creates no run twice. At most `max_concurrency` children are admitted; the others are
+  `running` with only `run.started` in their log until a slot frees, and a child that waits for the host keeps
+  its slot. Limits are capped by what the parent has left or shared out of it, and what a child consumes counts
+  against the parent. `join` returns one `ChildResult` per child, in the order of `runs` or of spawning, with
+  its diffs and evidence; a failed or cancelled child is a result, not an error (`error` is its error, or the
+  `cancelled` error with its reason). A `join` is refused with `not_a_child`, `already_joined` or `too_large`
+  (`data.path` `/runs/<i>` or `/runs`), and a child's `finish` output beyond the runtime's bound fails the
+  child with `controller_failed`. A child negotiates its own capabilities, works on a private copy of the
+  parent's default workspace at the parent's revision, with the same identifier, and is resolved under its own
+  run ID while the parent stays `running` and its `pending` lists only its own requests. When a run ends, its
+  children that have not ended are cancelled with a reason that names it, and a child that ends after its
+  parent produces no `child.finished`. Fixtures `DecideRequest/spawn-error-fan-out.json`,
+  `spawn-error-grant.json`, `join-error-not-a-child.json` and `join-value-results.json`, and
+  `RunCancelled/parent-ended.json`.
+- **`budget_exceeded.reserved`** (4.3, 10.8): the part of `used` that a parent holds in reserve for its
+  children that have not ended (`RunFailed/budget-reserved.json`).
+- **Revisions of descendants** (10.10, `RevisionId`): within a run and its descendants, equal revision
+  identifiers imply identical workspace content.
+- **The journal of child runs** (6.8.9, filled): entries of type `spawn` and `join` (no `name`), whose
+  arguments digest is taken over `{"children": [...]}` and `{"runs": [...]}` (or `{}` for a `join` of every
+  child); the `JournalEntry` and `JournalPending` type enums gain both; `bad_arguments` covers a `spawn`
+  without children and a `join` whose `runs` is empty, repeats a run or holds a value that is not a RunId;
+  a duplicate key is the runtime's `duplicate_key`, not `bad_arguments`; join values count against the
+  journal bound.
+- **The input loop of MCP tools** (6.8.8): the script helper `mcp_call` performs `mcp.<server>.<tool>` and,
+  while the outcome is `tool_failed` with `data.reason` `input_required`, answers each request of
+  `data.input_requests`, in the order of RFC 8785, with an `input` action (an elicitation) or a `model` action
+  (a sampling request), then performs `mcp.<server>` with the continuation and the responses, for at most
+  `max_rounds` rounds (default 8, clamped into 1 to 64; then `blocked`). Data it cannot read ends the loop with
+  the `input_required` error as it is.
+- **`journal-echo`** gains the steps `spawn`, `join` and `mcp_call`; six new conversations
+  (`echo-spawn-join`, `echo-spawn-join-refused`, `echo-spawn-join-bad-arguments`,
+  `bad-children-not-deterministic`, `echo-mcp-call`, `echo-mcp-call-ends`; 26 in all) and four new cases of
+  `args-digests.json` (18 in all), written by `tools/journal_fixtures.py` and checked by `tools/validate.py`.
+- **Isolation** (4.3, 5.2, 10.12, 12 rule 6, `IsolationLevel`): what `process` and `sandbox` guarantee, stated
+  as one list (`sandbox`: no network, its own process namespace, a file system read-only outside the call's
+  workspaces and a private temporary directory, the home directory hidden, no gain of privileges); process
+  workers are contained by the runtime as a whole, at the highest level their tools declare, so a worker
+  that provides a `sandbox` tool has no network for any of its tools; tools served by a host or a remote
+  worker run where the runtime cannot contain them, and a runtime MAY refuse their claims. The
+  `isolation_unavailable` row of 4.3 lists `data.isolation`, `data.tool` and `data.reason` (`machine`,
+  `not_contained` or `workspace`; `ErrorReply/isolation-unavailable-not-contained.json`). `openapi.yaml` is
+  unchanged.
+- `VERSIONING.md` records phase 3 in the 1.4 entry, with why each change is not breaking and the borderline
+  reading of sandboxed process workers; section 15 of `README.md` gains the rows of these changes.
+
+#### Rust crates, 1.4 phase 3
+
+- `reins-protocol`: `JournalEntryType::Spawn` and `JournalEntryType::Join` (entries without a name); the
+  definitions of the isolation levels on `IsolationLevel`.
+- `reins-core`, `script`: `ScriptContext::spawn(Vec<ChildSpec>)` returns the `SpawnedChild`ren and
+  `ScriptContext::join(Option<Vec<RunId>>)` the `ChildResult`s, both journaled and replayed like the other
+  actions (section 6.8.9); `ScriptContext::mcp_call(server, tool, args)` and `mcp_call_with_rounds(..,
+  max_rounds)` run the input loop of an MCP tool (section 6.8.8), with `DEFAULT_MCP_ROUNDS` (8) and
+  `MAX_MCP_ROUNDS` (64); a script controller declares the capability `children`. `core/tests/script.rs` and
+  `core/tests/script_fixtures.rs` play the new conversations and digest cases.
 
 #### Rust crates, 1.4 phase 2
 
@@ -302,6 +370,21 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   and the policy rule `block`; a policy can be played over HTTP when a remote worker serves it (kind `worker`,
   worker capability `policies`), while a scenario whose policy is of kind `host` still declares
   `not_applicable.http`, because the runtime refuses that kind over HTTP (section 11.4).
+
+#### Conformance, 1.4 phase 3
+
+- The category `children` (`scenario.schema.json`, `tools/matrix.py`, `README.md`) and its nine scenarios:
+  `children-spawn-join` (negotiation, a waiting child, inputs resolved under child run IDs, the exact logs of
+  parent and child), `children-concurrency` (`max_concurrency` 2 of three children, the join in spawn order),
+  `children-child-approval` (a child's deferred patch, the parent `running` with an empty `pending`, the child's
+  base revision equal to the parent's), `children-cancel-cascade`, `children-conflict` (two children's diffs
+  applied through `diff_ref`, the second refused with `stale_revision`), `children-validation`
+  (`grant_not_held`, `duplicate_key`, `not_a_child`, `fan_out`, `unknown_controller`),
+  `children-not-negotiated`, `children-recovery-kill-during-join` and `children-join-failed-cancelled` (a
+  failed and a cancelled child are results of the join). Also `permissions-isolation-not-contained` (with
+  `--isolation-claims refuse`, a host tool that declares `process` is disabled with `not_contained`). The
+  scenario format is otherwise unchanged; the README says how child runs reach the host. `MATRIX.md` is
+  regenerated: 73 scenarios, the ten new ones not run yet.
 
 #### Protocol, revision 1.3 (`protocol/`)
 

@@ -2239,13 +2239,12 @@ impl WorkspaceProvider for DirWorkspaces {
                 if let Some(fallback) = &self.shared.fallback {
                     return fallback.open(request).await;
                 }
-                return Err(ErrorObject::new(
-                    ErrorCode::IsolationUnavailable,
-                    format!(
-                        "workspaces of kind {} are not available here",
-                        request.spec.kind
-                    ),
-                ));
+                // `data.reason` `workspace` (sections 4.3 and 8.3, revision 1.4): the kind of
+                // workspace is what is unavailable, not an isolation level.
+                return Err(reins_core::error::errors::workspace_unavailable(format!(
+                    "workspaces of kind {} are not available here",
+                    request.spec.kind
+                )));
             }
         }
         Ok(match self.open_any(request).await? {

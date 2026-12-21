@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod http;
+pub mod mcp_http;
 pub mod wire;
 
 use std::collections::HashMap;

@@ -14,6 +14,7 @@ import { ReinsError } from "../src/errors.ts";
 import { type Tree, type TreeObject, argsHash, canonical, isTreeObject, parseTree, serdeText, toPlain, utf8Length, writeWire } from "../src/json.ts";
 import {
   DEFAULT_JOURNAL_LIMIT,
+  DEFAULT_MCP_ROUNDS,
   MAX_JOURNAL_LIMIT,
   MIN_JOURNAL_LIMIT,
   type Outcome,
@@ -119,6 +120,38 @@ async function journalEcho(ctx: ScriptContext): Promise<Outcome> {
         record(outcome, failure, step, results);
         break;
       }
+      case "spawn": {
+        const children = member(step, "children");
+        const [outcome, failure] = await attempt(async () => {
+          const spawned = await ctx.spawn((Array.isArray(children) ? children : []) as never);
+          return { value: { children: spawned } as unknown as Tree };
+        });
+        record(outcome, failure, step, results);
+        break;
+      }
+      case "join": {
+        const runs = member(step, "runs");
+        const [outcome, failure] = await attempt(async () => {
+          const joined = await ctx.join(runs === undefined || runs === null ? undefined : (runs as string[]));
+          return { value: { children: joined } as unknown as Tree };
+        });
+        record(outcome, failure, step, results);
+        break;
+      }
+      case "mcp_call": {
+        const rounds = member(step, "max_rounds");
+        const [outcome, failure] = await attempt(async () => {
+          const output = await ctx.mcpCall(text(step, "server"), text(step, "tool"), args, {
+            maxRounds: rounds === undefined ? DEFAULT_MCP_ROUNDS : Number(toPlain(rounds)),
+          });
+          const out: TreeObject = Object.create(null);
+          out["value"] = output.raw;
+          if (output.evidence !== null) out["evidence"] = output.evidence as unknown as Tree;
+          return out;
+        });
+        record(outcome, failure, step, results);
+        break;
+      }
       case "emit":
         if (isTreeObject(step) && Object.hasOwn(step, "value")) ctx.emit(text(step, "name"), step["value"]);
         else ctx.emit(text(step, "name"));
@@ -185,7 +218,8 @@ describe("the journal fixtures", { skip }, () => {
   }
 
   test("every journal conversation is replayed", () => {
-    assert.ok(conversations().length >= 20, `only ${conversations().length} journal conversations`);
+    // 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9).
+    assert.ok(conversations().length >= 26, `only ${conversations().length} journal conversations`);
   });
 
   test("action digests match the fixture", () => {
@@ -194,7 +228,7 @@ describe("the journal fixtures", { skip }, () => {
       .map(([file]) => file);
     assert.equal(files.length, 1, files.join(", "));
     const cases = parseTree(readFileSync(join(protocolDir, files[0]!), "utf8")).value;
-    assert.ok(Array.isArray(cases) && cases.length >= 10);
+    assert.ok(Array.isArray(cases) && cases.length >= 18);
     for (const item of cases) {
       const action: TreeObject = Object.assign(Object.create(null) as TreeObject, item as TreeObject);
       const expected = action["digest"];
@@ -202,6 +236,26 @@ describe("the journal fixtures", { skip }, () => {
       assert.equal(actionDigest(action), expected, writeWire(item));
     }
     assert.equal(actionDigest({ type: "finish", output: null }), undefined);
+  });
+
+  test("the children digests of the fixture are what the script asks with", async () => {
+    const files = Object.entries(manifestJournal())
+      .filter(([, entry]) => entry.kind === "args-digests")
+      .map(([file]) => file);
+    const cases = (parseTree(readFileSync(join(protocolDir, files[0]!), "utf8")).value as TreeObject[]).filter(
+      (item) => item["type"] === "spawn" || item["type"] === "join",
+    );
+    assert.ok(cases.length >= 4);
+    for (const item of cases) {
+      const controller = script(async (ctx) => {
+        if (item["type"] === "spawn") await ctx.spawn(item["children"] as never);
+        else await ctx.join(Object.hasOwn(item, "runs") ? (item["runs"] as string[]) : undefined);
+        return ctx.success(null);
+      });
+      const decided = await controller.decide(start());
+      const pending = member(decided.state as Tree, "pending");
+      assert.equal(canonical(pending), canonical({ type: item["type"], args: item["digest"] }), writeWire(item));
+    }
   });
 });
 

@@ -576,6 +576,188 @@ async fn an_approval_resolved_on_an_engine_without_the_isolation_does_not_run_th
     harness.check.assert_clean();
 }
 
+/// A tool whose server reports the isolation levels it is contained at (`Tool::contained`).
+struct Contained {
+    inner: FnTool,
+    levels: Option<Vec<IsolationLevel>>,
+}
+
+#[async_trait::async_trait]
+impl reins_core::tool::Tool for Contained {
+    fn spec(&self) -> reins_protocol::common::ToolSpec {
+        self.inner.spec()
+    }
+
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.levels.clone()
+    }
+
+    async fn invoke(
+        &self,
+        call: reins_core::tool::ToolCall,
+        progress: reins_core::call::ProgressSink,
+        cancel: reins_core::call::CancelToken,
+    ) -> Result<ToolOutput, ErrorObject> {
+        self.inner.invoke(call, progress, cancel).await
+    }
+}
+
+/// The error of the one `tool.failed` event of `run`.
+async fn tool_failure(engine: &Engine, run: &RunId) -> Value {
+    let events = all_events(engine, run).await;
+    let failed: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool.failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{events:?}");
+    failed[0]["error"].clone()
+}
+
+/// Run the tool `sandboxed` (requires `process`) once on an engine whose machine provides
+/// `machine`, served by a process contained at `contained`; the error it failed with, if any.
+async fn isolation_outcome(
+    machine: &[IsolationLevel],
+    contained: Option<Vec<IsolationLevel>>,
+) -> (Vec<Value>, usize, Option<Value>) {
+    let harness = Harness::new();
+    let executions = Arc::new(AtomicUsize::new(0));
+    let engine = harness
+        .builder()
+        .isolation(machine)
+        .controller(
+            "c",
+            controller(sequence(vec![
+                json!({"type": "tool", "name": "sandboxed", "args": {}}),
+            ])),
+        )
+        .tool(Arc::new(Contained {
+            inner: sandboxed(executions.clone()),
+            levels: contained,
+        }))
+        .build()
+        .unwrap();
+    let run = start(
+        &engine,
+        "contained",
+        &all_grants(),
+        isolation_config("allow"),
+    )
+    .await;
+    let result = ended(&engine, &run).await;
+    let events = all_events(&engine, &run).await;
+    let failure = (count(&events, "tool.failed") > 0).then_some(());
+    let error = match failure {
+        Some(()) => Some(tool_failure(&engine, &run).await),
+        None => None,
+    };
+    assert_eq!(
+        count(&events, "policy.decided"),
+        usize::from(error.is_none()),
+        "a disabled operation is not put to the policy"
+    );
+    harness.check.assert_clean();
+    (outcomes(&result), executions.load(Ordering::SeqCst), error)
+}
+
+#[tokio::test]
+async fn a_tool_that_is_not_contained_is_disabled_with_reason_not_contained() {
+    use IsolationLevel::{None as Plain, Process};
+    // The machine provides `process`, but the process that serves the tool is not contained.
+    let (outcomes, executions, error) =
+        isolation_outcome(&[Plain, Process], Some(vec![Plain])).await;
+    assert_eq!(
+        outcomes,
+        [json!({"code": "isolation_unavailable", "source": null})]
+    );
+    assert_eq!(executions, 0, "a tool that is not contained never runs");
+    let error = error.unwrap();
+    assert_eq!(
+        error["data"],
+        json!({"tool": "sandboxed", "isolation": "process", "reason": "not_contained"}),
+        "{error}"
+    );
+
+    // A server contained at the level runs the tool; so does one that leaves it to the machine.
+    for contained in [Some(vec![Plain, Process]), None] {
+        let (outcomes, executions, error) =
+            isolation_outcome(&[Plain, Process], contained.clone()).await;
+        assert_eq!(outcomes, [json!({"value": {"ran": true}})], "{contained:?}");
+        assert_eq!(executions, 1, "{contained:?}");
+        assert_eq!(error, None);
+    }
+}
+
+#[tokio::test]
+async fn machine_reason_is_kept_for_unavailable_levels() {
+    use IsolationLevel::{None as Plain, Process};
+    // A machine without the level gives `machine`, whatever the server says.
+    for contained in [None, Some(vec![Plain, Process]), Some(vec![Plain])] {
+        let (outcomes, executions, error) = isolation_outcome(&[Plain], contained.clone()).await;
+        assert_eq!(
+            outcomes,
+            [json!({"code": "isolation_unavailable", "source": null})],
+            "{contained:?}"
+        );
+        assert_eq!(executions, 0);
+        assert_eq!(
+            error.unwrap()["data"],
+            json!({"tool": "sandboxed", "isolation": "process", "reason": "machine"}),
+            "{contained:?}"
+        );
+    }
+}
+
+/// A provider that refuses every kind of workspace without saying why.
+struct NoWorkspaces;
+
+#[async_trait::async_trait]
+impl reins_core::workspace::WorkspaceProvider for NoWorkspaces {
+    async fn open(
+        &self,
+        _request: reins_core::workspace::OpenWorkspace,
+    ) -> Result<Arc<dyn Workspace>, ErrorObject> {
+        Err(ErrorObject::new(
+            reins_protocol::ErrorCode::IsolationUnavailable,
+            "no workspaces here",
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_start_with_an_unavailable_workspace_kind_says_workspace() {
+    // The memory provider names the reason itself; for a provider that does not, the engine
+    // adds it (sections 4.3 and 8.3, revision 1.4).
+    for silent in [false, true] {
+        let harness = Harness::new();
+        let mut builder = harness
+            .builder()
+            .controller("c", controller(sequence(vec![])));
+        if silent {
+            builder = builder.workspaces(Arc::new(NoWorkspaces));
+        }
+        let engine = builder.build().unwrap();
+        let mut workspace = shout_workspace(&all_grants());
+        workspace.kind = reins_protocol::common::WorkspaceKind::Disposable;
+        let error = engine
+            .start(start_params(
+                "no-kind",
+                json!({}),
+                Some(workspace),
+                config(json!({"version": 1, "controller": {"kind": "builtin", "name": "c"}})),
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            &reins_protocol::ErrorCode::IsolationUnavailable,
+            "{error}"
+        );
+        assert_eq!(error.data_member("reason").unwrap(), "workspace", "{error}");
+        assert_eq!(error.data_member("tool"), None);
+        assert_eq!(error.data_member("isolation"), None);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // What an approval is bound to
 

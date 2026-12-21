@@ -42,7 +42,7 @@ use reins_core::store::Store;
 use reins_core::tool::Tool;
 use reins_protocol::adapter::WorkerProvides;
 use reins_protocol::capability::CapabilitySet;
-use reins_protocol::common::ToolSpec;
+use reins_protocol::common::{IsolationLevel, ToolSpec, WorkspaceKind};
 use reins_protocol::config::{ControllerKind, RunConfig};
 use reins_protocol::ident::{Name, RunId};
 use reins_protocol::{ErrorCode, ErrorObject};
@@ -56,8 +56,8 @@ use crate::peer::Peer;
 use crate::remote::{
     Channel, HostChannel, RemoteController, RemoteModel, RemotePolicy, RemoteTool,
 };
-use crate::settings::WorkerSettings;
-use crate::worker::{Launch, WorkerHandle};
+use crate::settings::{PeerClaims, WorkerSettings};
+use crate::worker::{Containment, Launch, WorkerHandle};
 
 /// The decide deadline when the configuration sets none (section 9).
 const DEFAULT_DECIDE_MS: u64 = 30_000;
@@ -160,8 +160,13 @@ pub(crate) struct Resolver {
     builtin: Builtin,
     allow: Allowlist,
     workers: WorkerSettings,
-    /// The launcher every worker is started through (`RuntimeOptions::worker_launcher`).
-    launcher: Option<PathBuf>,
+    /// How worker processes are started: the launcher (`RuntimeOptions::worker_launcher`), the
+    /// `workers.limits`, the sandbox and its memo.
+    containment: Containment,
+    /// `isolation.peer_claims`.
+    peer_claims: PeerClaims,
+    /// `children.enabled`: whether the workers' `hello` offers `children`.
+    children: bool,
     /// The MCP servers of the settings.
     mcp: Arc<McpRegistry>,
     /// The remote workers of the process.
@@ -203,7 +208,7 @@ impl Resolver {
         builtin: Builtin,
         allow: Allowlist,
         workers: WorkerSettings,
-        launcher: Option<PathBuf>,
+        containment: Containment,
         log: Log,
     ) -> Self {
         Self {
@@ -213,12 +218,28 @@ impl Resolver {
             builtin,
             allow,
             workers,
-            launcher,
+            containment,
+            peer_claims: PeerClaims::Accept,
+            children: true,
             mcp: Arc::new(McpRegistry::empty(log)),
             log,
             runs: Mutex::new(HashMap::new()),
             closing: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Treat the isolation claims of host- and remote-served tools as `claims` says, and offer
+    /// workers `children` when `children` is true.
+    pub(crate) fn with_policy(mut self, claims: PeerClaims, children: bool) -> Self {
+        self.peer_claims = claims;
+        self.children = children;
+        self
+    }
+
+    /// The levels a tool of a peer the runtime does not contain is contained at: the peer's
+    /// claim (`None`) or nothing (`[none]`) when the settings refuse such claims.
+    fn peer_contained(&self) -> Option<Vec<IsolationLevel>> {
+        (self.peer_claims == PeerClaims::Refuse).then(|| vec![IsolationLevel::None])
     }
 
     /// Serve the remote workers of `remote`.
@@ -264,10 +285,15 @@ impl Resolver {
         if self.host.served.get().is_none() {
             return false;
         }
-        if matches!(crate::ops::current_origin(), Some(Origin::Http(_))) {
-            return false;
+        match crate::ops::current_origin() {
+            Some(Origin::Http(_)) => false,
+            // A pipe operation starts a run of the pipe host: it has no mark yet.
+            Some(_) if !info.recovering => true,
+            // A pipe operation on a stored run, or an activation inside the engine (a child
+            // run the supervisor activates, which inherited its root's marks): the run's own
+            // mark decides.
+            _ => !self.started_over_http(info.run).await,
         }
-        !(info.recovering && self.started_over_http(info.run).await)
     }
 
     /// Whether a stored run carries the mark of a start over HTTP. A store that cannot answer
@@ -283,10 +309,8 @@ impl Resolver {
 
     fn tool_sources(&self, opened: &Opened, name: &str) -> Vec<Source> {
         let mut sources = self.other_tool_sources(&opened.workers, name, opened.host);
-        if opened.mcp.tool(name).is_some() {
-            if let Some((server, _)) = reins_mcp::split_tool_name(name) {
-                sources.push(Source::Mcp(server.to_owned()));
-            }
+        if let Some(server) = opened.mcp.server_of(name) {
+            sources.push(Source::Mcp(server.to_owned()));
         }
         sources
     }
@@ -556,6 +580,14 @@ impl Extensions for Resolver {
             .check(config, |provider| self.builtin.live.contains(provider))?;
         let host = self.host_serves(&info).await;
         let mut workers = RunWorkers::new();
+        // A sandboxed worker may write the run's local workspace root.
+        let local_root = info
+            .task
+            .workspace
+            .as_ref()
+            .filter(|spec| spec.kind == WorkspaceKind::Local)
+            .and_then(|spec| spec.root.as_deref())
+            .map(PathBuf::from);
         for (name, worker) in config.workers.iter().flatten() {
             if worker.is_remote() {
                 match self
@@ -572,11 +604,13 @@ impl Extensions for Resolver {
                     }
                 }
             }
+            let sandbox = self.containment.sandbox_for(local_root.as_deref());
             let started =
                 match Launch::prepare(info.run, name, worker, &|key| std::env::var_os(key)) {
                     Ok(launch) => WorkerHandle::start(
-                        launch.with_launcher(self.launcher.clone()),
+                        launch.contained(&self.containment, sandbox),
                         self.workers.clone(),
+                        self.children,
                         self.log,
                     )
                     .await
@@ -640,11 +674,10 @@ impl Extensions for Resolver {
             .served(opened.host)
             .and_then(|served| served.tools.get(name.as_str()))
         {
-            return Some(Arc::new(RemoteTool::new(
-                self.host.channel.clone(),
-                spec.clone(),
-                false,
-            )));
+            return Some(Arc::new(
+                RemoteTool::new(self.host.channel.clone(), spec.clone(), false)
+                    .contained_at(self.peer_contained()),
+            ));
         }
         opened
             .workers
@@ -657,20 +690,19 @@ impl Extensions for Resolver {
                     .flatten()
                     .find(|spec| spec.name == *name)?
                     .clone();
-                let channel: Arc<dyn Channel> = match worker {
-                    RunWorker::Process(handle) => handle.clone(),
-                    RunWorker::Remote(_) => {
-                        LeasedChannel::adapter(self.remote.clone(), worker_name)
-                    }
+                let (channel, contained): (Arc<dyn Channel>, _) = match worker {
+                    RunWorker::Process(handle) => (handle.clone(), handle.contained()),
+                    RunWorker::Remote(_) => (
+                        LeasedChannel::adapter(self.remote.clone(), worker_name),
+                        self.peer_contained(),
+                    ),
                 };
-                Some(Arc::new(RemoteTool::new(channel, spec, true)) as Arc<dyn Tool>)
+                Some(
+                    Arc::new(RemoteTool::new(channel, spec, true).contained_at(contained))
+                        as Arc<dyn Tool>,
+                )
             })
-            .or_else(|| {
-                opened
-                    .mcp
-                    .tool(name.as_str())
-                    .map(|tool| tool as Arc<dyn Tool>)
-            })
+            .or_else(|| opened.mcp.tool(name.as_str()))
     }
 
     async fn model_provider(

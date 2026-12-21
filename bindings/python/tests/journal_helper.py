@@ -3,7 +3,7 @@
 script controller. It reads one JSON object per line on standard input and writes one per line on standard
 output, as the Rust and Go helpers do:
 
-* in: ``{"script": "repair" | "probe" | "echo" | "unstable" | "deferred", "request": <DecideRequest>}``
+* in: ``{"script": "repair" | "probe" | "echo" | "unstable" | "deferred" | "children" | "mcp", "request": <DecideRequest>}``
 * out: ``{"reply": <DecideReply>}`` or ``{"error": <ErrorObject>}``
 
 Run it with Python 3.10 or later: ``python3 tests/journal_helper.py``.

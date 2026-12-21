@@ -1,0 +1,83 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "permissions-isolation-not-contained",
+  "category": "permissions",
+  "title": "With peer claims refused, a host tool that declares process isolation is disabled with not_contained",
+  "description": "The runtime is started with --isolation-claims refuse (the reference runtime's setting isolation.peer_claims), so it does not accept the isolation level a host-served tool declares as the host's claim: the runtime did not start the host's process and cannot contain it. A host tool that declares process is disabled: the action fails with isolation_unavailable, data.reason not_contained, data.tool and data.isolation, before the policy is asked, and the host is never invoked. A host tool that declares no isolation still runs (protocol sections 4.3, 5.2 and 10.12, revision 1.4).",
+  "spec": ["4.3", "5.2", "8.12", "10.12"],
+  "capabilities": ["tool", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--isolation-claims", "refuse"]},
+  "host": {
+    "controllers": {
+      "try": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "tool", "name": "boxed", "args": {}}},
+          {
+            "expect": {
+              "event": {
+                "type": "tool",
+                "name": "boxed",
+                "error": {"code": "isolation_unavailable", "data": {"reason": "not_contained", "tool": "boxed", "isolation": "process"}}
+              }
+            },
+            "action": {"type": "tool", "name": "plain", "args": {}}
+          },
+          {
+            "expect": {"event": {"type": "tool", "name": "plain", "value": {"ran": true}}},
+            "action": {"type": "finish", "output": {"$from": "/event/value"}}
+          }
+        ]
+      }
+    },
+    "tools": {
+      "boxed": {
+        "description": "Claims to run in a separate process.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "isolation": "process",
+        "replies": [{"value": {"ran": true}}]
+      },
+      "plain": {
+        "description": "Declares no isolation.",
+        "input_schema": {"type": "object"},
+        "effects": [],
+        "idempotent": true,
+        "replies": [{"value": {"ran": true}}]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "try",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "try"}, "tools": ["boxed", "plain"], "policy": {"default": "allow"}}
+    },
+    {"op": "await", "run": "try", "status": "completed", "expect": {"output": {"ran": true}}},
+    {
+      "op": "events",
+      "run": "try",
+      "after": 0,
+      "types": ["run.started", "step.decided", "tool.failed", "step.decided", "policy.decided", "tool.started", "tool.completed", "step.decided", "run.completed"],
+      "expect": {
+        "events": [
+          {},
+          {},
+          {"tool": "boxed", "error": {"code": "isolation_unavailable", "data": {"reason": "not_contained", "tool": "boxed", "isolation": "process"}}},
+          {},
+          {},
+          {"tool": "plain"},
+          {"tool": "plain"},
+          {},
+          {}
+        ],
+        "done": true
+      }
+    },
+    {"op": "calls", "kind": "tool", "name": "boxed", "expect": {"invoked": 0}},
+    {"op": "calls", "kind": "tool", "name": "plain", "expect": {"invoked": 1}}
+  ]
+}

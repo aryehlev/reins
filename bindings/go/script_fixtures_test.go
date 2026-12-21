@@ -116,6 +116,41 @@ func journalEcho() *reins.ScriptController {
 					failure = ctx.Checkpoint()
 				}
 				err = record(map[string]any{"value": map[string]any{}}, failure)
+			case "spawn":
+				var children []reins.ChildSpec
+				if err := json.Unmarshal(step["children"], &children); err != nil {
+					return ctx.Blocked("journal-echo: a spawn step without children", nil)
+				}
+				if children == nil {
+					children = []reins.ChildSpec{}
+				}
+				spawned, failure := ctx.Spawn(children...)
+				err = record(map[string]any{"value": map[string]any{"children": spawned}}, failure)
+			case "join":
+				var runs []string
+				if listed, present := step["runs"]; present && string(listed) != "null" {
+					if err := json.Unmarshal(listed, &runs); err != nil {
+						return ctx.Blocked("journal-echo: a join step whose runs are not strings", nil)
+					}
+					if runs == nil {
+						runs = []string{}
+					}
+				}
+				joined, failure := ctx.Join(runs...)
+				err = record(map[string]any{"value": map[string]any{"children": joined}}, failure)
+			case "mcp_call":
+				rounds := reins.DefaultMCPRounds
+				if value, present := step["max_rounds"]; present {
+					if err := json.Unmarshal(value, &rounds); err != nil {
+						return ctx.Blocked("journal-echo: max_rounds is not a number", nil)
+					}
+				}
+				output, failure := ctx.MCPCallWithRounds(text("server"), text("tool"), optional("args"), rounds)
+				result := map[string]any{"value": output.Value}
+				if output.Evidence != nil {
+					result["evidence"] = output.Evidence
+				}
+				err = record(result, failure)
 			case "emit":
 				if value, present := step["value"]; present {
 					ctx.Emit(text("name"), value)
@@ -274,7 +309,7 @@ func TestScriptControllerReplaysEveryJournalConversation(t *testing.T) {
 		})
 		conversations++
 	}
-	if conversations < 20 {
+	if conversations < 26 {
 		t.Fatalf("only %d journal conversations", conversations)
 	}
 }
@@ -287,7 +322,7 @@ func TestScriptActionDigestsOfTheFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var cases []map[string]json.RawMessage
-	if err := json.Unmarshal(data, &cases); err != nil || len(cases) < 10 {
+	if err := json.Unmarshal(data, &cases); err != nil || len(cases) < 18 {
 		t.Fatalf("args-digests.json: %d cases, %v", len(cases), err)
 	}
 	for index, c := range cases {
@@ -325,6 +360,22 @@ func TestScriptActionDigestsOfTheFixture(t *testing.T) {
 				} else {
 					err = ctx.Checkpoint()
 				}
+			case "spawn":
+				var children []reins.ChildSpec
+				if err := json.Unmarshal(c["children"], &children); err != nil {
+					t.Fatalf("case %d: %v", index, err)
+				}
+				_, err = ctx.Spawn(children...)
+			case "join":
+				var runs []string
+				if listed, present := c["runs"]; present {
+					if err := json.Unmarshal(listed, &runs); err != nil {
+						t.Fatalf("case %d: %v", index, err)
+					}
+				}
+				_, err = ctx.Join(runs...)
+			default:
+				t.Fatalf("case %d: the action type %s", index, kind)
 			}
 			if err != nil {
 				return reins.Outcome{}, err

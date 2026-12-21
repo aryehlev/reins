@@ -3,16 +3,27 @@
 //! The record is what [`Store`](crate::store::Store) keeps per run and replaces atomically with
 //! each commit. It holds the task and configuration as given to `start`, the negotiated
 //! capabilities, the status, the controller state and revision, the current [`Phase`] (waiting
-//! for a decision, executing an action, or ended), usage, the counters that number call, request
-//! and signal identifiers, the workspaces with their base revisions, the earlier denials, the
-//! evidence ledger, queued signals, every approval and input request, and the final result.
+//! for a decision, executing an action, waiting in a `join`, or ended), usage, the counters that
+//! number call, request and signal identifiers, the workspaces with their base revisions, the
+//! earlier denials, the evidence ledger, queued signals, every approval and input request, and
+//! the final result.
+//!
+//! Revision 1.4 adds child runs. A child's record names its parent ([`ParentLink`]: the parent
+//! run, the key and effect of the `spawn`, the depth). A parent's record lists its children
+//! ([`ChildRecord`], in creation order, each with its [`ChildPlan`] and [`ChildState`]:
+//! planned, waiting, admitted, ended, joined) and what the ended ones used (`child_usage`, also
+//! counted in `usage`). The limits of children that have not been observed to end are held in
+//! reserve ([`Reservation`], [`RunRecord::reserved`]); [`RunRecord::budget_used`] is what
+//! counts against the parent's own limits. A record without these members is a record of a run
+//! without children.
 //!
 //! Nothing in it is a Rust closure or a handle: a record written by one process is read by
 //! another, possibly a different implementation of the store.
 
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{
-    BaseHashes, BoundEvidence, BudgetRemaining, DiffRef, RunStatus, Usage, WorkspaceSpec,
+    BaseHashes, BoundEvidence, Budget, BudgetRemaining, DiffRef, EffectClasses, RunStatus,
+    TerminalStatus, Usage, WorkspaceSpec,
 };
 use reins_protocol::config::RunConfig;
 use reins_protocol::controller::{Action, ControllerEvent, Signal};
@@ -88,6 +99,157 @@ pub struct RunRecord {
     /// of runs that ended before revision 1.4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<u64>,
+    /// The parent, when the run is a child run (section 10.11, revision 1.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ParentLink>,
+    /// The children the run planned or created, in the order of their `spawn` actions and,
+    /// within one action, of its items (revision 1.4). The engine bounds their number
+    /// (`ChildSettings::per_run`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildRecord>,
+    /// The steps, tokens and cost of the children that ended, as their final usage reported
+    /// them (revision 1.4). [`usage`](Self::usage) includes them; elapsed time is each run's
+    /// own and is not added.
+    #[serde(default, skip_serializing_if = "usage_is_zero")]
+    pub child_usage: Usage,
+}
+
+fn usage_is_zero(usage: &Usage) -> bool {
+    *usage == Usage::default()
+}
+
+/// The link from a child run to its parent (revision 1.4): what `run.started.parent`
+/// announces, and what proves that a run under a derived identifier is this parent's child.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentLink {
+    /// The parent run.
+    pub run: RunId,
+    /// The key of the child specification in the parent's `spawn` action.
+    pub key: Name,
+    /// The effect of that `spawn` action in the parent.
+    pub effect: EffectId,
+    /// How deep the child is: 1 for a child of a run without a parent.
+    pub depth: u32,
+}
+
+impl ParentLink {
+    /// The link of the child `key` of the `spawn` effect `effect` of `run`, at `depth`.
+    pub fn new(run: RunId, key: Name, effect: EffectId, depth: u32) -> Self {
+        Self {
+            run,
+            key,
+            effect,
+            depth,
+        }
+    }
+}
+
+/// Where a child run is in its parent's view (revision 1.4).
+///
+/// ```text
+/// Planned --create, outcome--> Waiting --a slot frees--> Admitted --ends--> Ended --join--> Joined
+///                    \--------------- a slot is free ------------/
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildState {
+    /// In the plan of the parent's current `spawn`; the run may or may not exist yet.
+    Planned,
+    /// Created and not admitted: no engine drives it.
+    Waiting,
+    /// Created and admitted: it holds one of the parent's slots.
+    Admitted,
+    /// The parent observed that it ended: its slot is free and its usage counted.
+    Ended,
+    /// A `join` returned it.
+    Joined,
+}
+
+impl ChildState {
+    /// Whether the child still holds a reservation of the parent's budget: it has not been
+    /// observed to end.
+    pub fn reserves(self) -> bool {
+        matches!(
+            self,
+            ChildState::Planned | ChildState::Waiting | ChildState::Admitted
+        )
+    }
+}
+
+/// What the parent fixed for a child when it planned the `spawn` (revision 1.4). A recovery
+/// creates the child from it, never from a new computation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildPlan {
+    /// The effective controller name: the specification's, else the parent's.
+    pub controller: Name,
+    /// The child's limits: the specification's capped by what the parent had left, or shares
+    /// of it (section 10.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<Budget>,
+    /// The child's grants: the specification's, else the parent's.
+    #[serde(default)]
+    pub grants: EffectClasses,
+    /// The child's capabilities: the parent's, intersected with what its controller declares.
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityName>,
+    /// The revision of the parent's default workspace the child's workspace opens from;
+    /// absent when the parent has no default workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RevisionSource>,
+}
+
+/// A child run, as its parent records it (revision 1.4). It holds no input and no output:
+/// those are in the child's own record.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildRecord {
+    /// The child's run ID, derived with [`child_run_id`](crate::ids::child_run_id).
+    pub run: RunId,
+    /// The key of its specification.
+    pub key: Name,
+    /// The `spawn` effect that created it.
+    pub effect: EffectId,
+    /// Where it is.
+    pub state: ChildState,
+    /// What the parent fixed for it.
+    pub plan: ChildPlan,
+    /// How it ended, once the parent observed its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TerminalStatus>,
+    /// Its final usage, once the parent observed its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// Why it failed when the parent could not create it, or found it missing: a join reports
+    /// this error instead of reading the child's record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+impl ChildRecord {
+    /// A child of the `spawn` effect `effect` in state [`ChildState::Planned`].
+    pub fn planned(run: RunId, key: Name, effect: EffectId, plan: ChildPlan) -> Self {
+        Self {
+            run,
+            key,
+            effect,
+            state: ChildState::Planned,
+            plan,
+            status: None,
+            usage: None,
+            error: None,
+        }
+    }
+}
+
+/// The parts of the parent's limits that its children hold in reserve (section 10.8, revision
+/// 1.4): the limits of the children that have not been observed to end.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reservation {
+    /// Steps.
+    pub steps: u64,
+    /// Tokens.
+    pub tokens: u64,
+    /// Cost in US dollars.
+    pub cost_usd: f64,
 }
 
 /// What a run is doing at its current revision.
@@ -111,6 +273,16 @@ pub enum Phase {
         action: Action,
         /// How far execution got.
         progress: Progress,
+    },
+    /// Waiting for children to end, for a `join` action (revision 1.4). The run is `running`;
+    /// nothing executes for it until the named children have ended.
+    Join {
+        /// The effect ID of the `join` action.
+        effect: EffectId,
+        /// The children to wait for, in the order of the action's `runs`, else in spawn order.
+        runs: Vec<RunId>,
+        /// The `seq` of the last durable event when the phase began.
+        since: u64,
     },
     /// The run has ended.
     Ended,
@@ -366,24 +538,81 @@ impl RunRecord {
         })
     }
 
-    /// What is left of the configured limits, `None` when no limit is configured.
+    /// What is left of the configured limits, `None` when no limit is configured. What the
+    /// run's children hold in reserve counts as used (section 10.8, revision 1.4).
     pub fn remaining(&self, elapsed_ms: u64) -> Option<BudgetRemaining> {
         let budget = self.config.budget.as_ref()?;
+        let used = self.budget_used();
         let remaining = BudgetRemaining {
-            steps: budget
-                .max_steps
-                .map(|max| max.saturating_sub(self.usage.steps)),
-            tokens: budget
-                .max_tokens
-                .map(|max| max.saturating_sub(self.usage.input_tokens + self.usage.output_tokens)),
+            steps: budget.max_steps.map(|max| max.saturating_sub(used.steps)),
+            tokens: budget.max_tokens.map(|max| max.saturating_sub(used.tokens)),
             elapsed_ms: budget
                 .max_elapsed_ms
                 .map(|max| max.saturating_sub(elapsed_ms)),
             cost_usd: budget
                 .max_cost_usd
-                .map(|max| (max - self.usage.cost_usd).max(0.0)),
+                .map(|max| (max - used.cost_usd).max(0.0)),
         };
         (!remaining.is_empty()).then_some(remaining)
+    }
+
+    /// What the run's children hold in reserve: the sum of the step, token and cost limits of
+    /// the children that have not been observed to end (section 10.8, revision 1.4).
+    pub fn reserved(&self) -> Reservation {
+        let mut reserved = Reservation::default();
+        for child in self.children.iter().filter(|child| child.state.reserves()) {
+            if let Some(budget) = &child.plan.budget {
+                reserved.steps += budget.max_steps.unwrap_or(0);
+                reserved.tokens += budget.max_tokens.unwrap_or(0);
+                reserved.cost_usd += budget.max_cost_usd.unwrap_or(0.0);
+            }
+        }
+        reserved
+    }
+
+    /// What counts against the run's step, token and cost limits: its usage (its own and that
+    /// of its ended children) plus what its other children hold in reserve.
+    pub fn budget_used(&self) -> Reservation {
+        let reserved = self.reserved();
+        Reservation {
+            steps: self.usage.steps + reserved.steps,
+            tokens: self.usage.input_tokens + self.usage.output_tokens + reserved.tokens,
+            cost_usd: self.usage.cost_usd + reserved.cost_usd,
+        }
+    }
+
+    /// The number of admitted children: the parent's slots in use (section 10.8).
+    pub fn slots_used(&self) -> usize {
+        self.children
+            .iter()
+            .filter(|child| child.state == ChildState::Admitted)
+            .count()
+    }
+
+    /// A child of this run.
+    pub fn child(&self, run: &RunId) -> Option<&ChildRecord> {
+        self.children.iter().find(|child| &child.run == run)
+    }
+
+    /// Whether the run is a child run that no engine ever drove (revision 1.4): running, in the
+    /// decide phase of its start, with no accepted decision. Its first activation commits nothing
+    /// (no `run.resumed`), and a signal to it is due at its first decision.
+    pub fn never_driven(&self) -> bool {
+        self.parent.is_some()
+            && self.status == RunStatus::Running
+            && self.revision == 0
+            && matches!(
+                &self.phase,
+                Phase::Decide {
+                    event: ControllerEvent::Start,
+                    ..
+                }
+            )
+    }
+
+    /// How deep the run is: 0 for a run without a parent.
+    pub fn depth(&self) -> u32 {
+        self.parent.as_ref().map_or(0, |parent| parent.depth)
     }
 
     /// The signals the decide request of the current revision carries: those queued up to the

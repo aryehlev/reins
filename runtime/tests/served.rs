@@ -716,3 +716,79 @@ async fn a_host_policy_is_told_the_time_the_engine_waits_and_a_query_given_up_is
     host.close().await;
     host.assert_clean();
 }
+
+/// `isolation.peer_claims: refuse` (`--isolation-claims refuse`): the runtime did not start the
+/// host's process, so a host tool that declares an isolation level is not contained at it. Its
+/// call fails with `isolation_unavailable` (reason `not_contained`) before the policy or the
+/// host is asked; a tool that declares none still runs (protocol section 10.12, revision 1.4).
+#[tokio::test]
+async fn refused_peer_claims_disable_host_tools_that_declare_isolation() {
+    for (claims, contained) in [("refuse", false), ("accept", true)] {
+        let settings =
+            Settings::from_json(&json!({"isolation": {"peer_claims": claims}}).to_string())
+                .unwrap();
+        let host = Host::with(RuntimeOptions::new(settings));
+        let mut boxed = plain_tool("boxed", true);
+        boxed["isolation"] = json!("process");
+        host.hello(json!({"controllers": [{"name": "ctl"}],
+            "tools": [boxed, plain_tool("plain", true)]}))
+            .await;
+        host.ok(
+            "start",
+            hosted(
+                "r1",
+                json!({"tools": ["boxed", "plain"], "policy": {"default": "allow"}}),
+            ),
+        )
+        .await;
+        let decide = host.next_request().await;
+        host.decide(
+            &decide,
+            json!({}),
+            json!({"type": "tool", "name": "boxed", "args": {}}),
+        )
+        .await;
+        let next = host.next_request().await;
+        if contained {
+            // Accepted, the host's claim stands: the host is asked to run the tool.
+            assert_eq!(next["op"], "invoke", "{claims}: {next}");
+            host.reply_value(&next, json!({"ran": true})).await;
+            let decide = host.next_request().await;
+            assert_eq!(decide["event"]["value"], json!({"ran": true}), "{decide}");
+            host.decide(
+                &decide,
+                json!({}),
+                json!({"type": "finish", "output": "done"}),
+            )
+            .await;
+        } else {
+            assert_eq!(next["op"], "decide", "{claims}: {next}");
+            let error = &next["event"]["error"];
+            assert_eq!(error["code"], "isolation_unavailable", "{next}");
+            assert_eq!(error["data"]["reason"], "not_contained", "{next}");
+            assert_eq!(error["data"]["tool"], "boxed", "{next}");
+            assert_eq!(error["data"]["isolation"], "process", "{next}");
+            host.decide(
+                &next,
+                json!({}),
+                json!({"type": "tool", "name": "plain", "args": {}}),
+            )
+            .await;
+            let invoke = host.next_request().await;
+            assert_eq!(invoke["op"], "invoke", "{invoke}");
+            assert_eq!(invoke["capability"], "tool:plain", "{invoke}");
+            host.reply_value(&invoke, json!({"ran": true})).await;
+            let decide = host.next_request().await;
+            host.decide(
+                &decide,
+                json!({}),
+                json!({"type": "finish", "output": "done"}),
+            )
+            .await;
+        }
+        let result = host.settle("r1").await;
+        assert_eq!(result["status"], "completed", "{claims}: {result}");
+        host.close().await;
+        host.assert_clean();
+    }
+}

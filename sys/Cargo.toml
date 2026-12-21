@@ -1,0 +1,21 @@
+[package]
+name = "reins-sys"
+description = "Reins operating-system support in safe code: Windows job objects that end a process tree, through the win32job crate. Empty on other platforms."
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+# Windows only. A safe wrapper over job objects (MIT OR Apache-2.0); it brings `windows` 0.62 and
+# `thiserror` 1. This crate adds no unsafe code of its own: it inherits the workspace's
+# `unsafe_code = "forbid"`. On every other platform the crate is empty and pulls in nothing.
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1.0"
+
+[lints]
+workspace = true

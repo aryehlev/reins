@@ -18,23 +18,33 @@
 //!   requests fail with `internal`.
 //! * **Malformed output.** A line that is not well-formed fails every request in flight with
 //!   `invalid_message` and ends the connection; the process is killed (section 2.7).
-//! * **Process group.** On Unix a worker runs in a process group of its own. When the runtime
-//!   kills a worker, and once a worker has exited, whatever is left of its group (processes it
-//!   started, such as test runners) is killed too, so a stopped worker leaves nothing running.
-//! * **Death of the runtime.** On Linux, with a launcher ([`RuntimeOptions::worker_launcher`],
-//!   which the `reins-runtime` binary always sets), every worker is started through
-//!   [`launch_worker`]: it asks the kernel to send it SIGKILL when the runtime dies
-//!   (`PR_SET_PDEATHSIG`) and then executes the worker in its place. A runtime that is killed
-//!   or crashes therefore leaves no worker behind to go on acting on a workspace while another
-//!   process recovers its runs. Processes a worker starts are its own to end the same way (a
-//!   worker killed so leaves them running unless they asked for the same signal). A kill of the
-//!   host's process group does not reach workers, which run in groups of their own.
-//!
-//! [`RuntimeOptions::worker_launcher`]: crate::RuntimeOptions::worker_launcher
+//! * **Process group and launcher.** Every worker is started through the resident launcher
+//!   ([`RuntimeOptions::worker_launcher`], which the `reins-runtime` binary sets to itself;
+//!   `reins_tools::launch`), in a process group of its own on Unix. The launcher applies the
+//!   `workers.limits`, disables core dumps, starts the worker in its group, polls its parent
+//!   every 100 ms and kills the whole group when the runtime is gone, however it ended; on
+//!   Windows it holds a kill-on-close job object instead. When the runtime kills a worker, and
+//!   once a worker has exited, whatever is left of its group (processes it started, such as test
+//!   runners) is killed too, so a stopped worker leaves nothing running. Without a launcher (a
+//!   runtime embedded in a program that is no launcher) workers are started directly and outlive
+//!   a runtime that is killed until they see their input end.
+//! * **Sandbox** (Linux, protocol section 10.12): a worker whose tools declare the level
+//!   `sandbox`, on a machine that provides it, runs in the sandbox as a whole: no network, its
+//!   own PID namespace, a file system that is read-only except the run's workspace directories
+//!   and a private temporary directory, the home directory hidden. With a handshake the worker
+//!   first starts at the level `process`, answers `hello`, is stopped and is started again in the
+//!   sandbox, where it must answer `hello` identically; the level is then remembered for its
+//!   argument vector and environment (at most [`SANDBOX_MEMO`] entries, the least recently used
+//!   forgotten), so later runs start it in the sandbox at once. Without a handshake its
+//!   configured `provides` decides at once. The tools of a worker are contained at the levels it
+//!   was started at (`Tool::contained`).
 //! * **Standard error** is read whatever it holds and logged with `--log`, lossily as UTF-8, a line
 //!   at most [`STDERR_LINE_BYTES`] long (the rest of a longer line is counted, not kept); without
 //!   `--log` it goes nowhere.
+//!
+//! [`RuntimeOptions::worker_launcher`]: crate::RuntimeOptions::worker_launcher
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -45,12 +55,13 @@ use async_trait::async_trait;
 use reins_protocol::adapter::{WorkerHelloRequest, WorkerHelloResult, WorkerProvides};
 use reins_protocol::capability::{Capability, CapabilitySet, WorkerCapability};
 use reins_protocol::codec::{self, Disposition, LineBuffer, MessageClass, Receiver};
-use reins_protocol::common::{PeerInfo, ProtocolRange};
+use reins_protocol::common::{IsolationLevel, PeerInfo, ProtocolRange};
 use reins_protocol::config::{EnvValue, Worker};
 use reins_protocol::envelope::ErrorReply;
 use reins_protocol::ident::{EffectId, Name, RunId};
 use reins_protocol::schema::Definition;
 use reins_protocol::{ErrorCode, ErrorObject};
+use reins_tools::launch::{Limits, Sandbox};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
@@ -90,12 +101,105 @@ pub(crate) fn runtime_info() -> PeerInfo {
 }
 
 /// What the engine implements, which the runtime offers in every `hello`: every capability of
-/// version 1 but `children`.
-pub(crate) fn supported() -> CapabilitySet {
+/// version 1, `children` included (revision 1.4) unless `children.enabled` is false.
+pub(crate) fn supported(children: bool) -> CapabilitySet {
     CapabilitySet::all()
         .iter()
-        .filter(|capability| *capability != Capability::Children)
+        .filter(|capability| children || *capability != Capability::Children)
         .collect()
+}
+
+/// How many argument vectors and environments the sandbox memo keeps.
+pub const SANDBOX_MEMO: usize = 256;
+
+/// The workers known to declare a `sandbox` tool, by argument vector and environment, the most
+/// recently used first, at most [`SANDBOX_MEMO`].
+#[derive(Debug, Default)]
+pub(crate) struct SandboxMemo {
+    entries: std::sync::Mutex<VecDeque<MemoKey>>,
+}
+
+/// What identifies a worker for the memo: its program, arguments and environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MemoKey {
+    program: PathBuf,
+    args: Vec<String>,
+    env: Vec<(String, OsString)>,
+}
+
+impl SandboxMemo {
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<MemoKey>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `key` is remembered as a sandbox worker; a hit becomes the most recent entry.
+    fn sandboxed(&self, key: &MemoKey) -> bool {
+        let mut entries = self.lock();
+        match entries.iter().position(|entry| entry == key) {
+            Some(index) => {
+                if let Some(entry) = entries.remove(index) {
+                    entries.push_front(entry);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Remember `key` as a sandbox worker (`true`) or forget it (`false`).
+    fn set(&self, key: &MemoKey, sandboxed: bool) {
+        let mut entries = self.lock();
+        entries.retain(|entry| entry != key);
+        if sandboxed {
+            entries.push_front(key.clone());
+            entries.truncate(SANDBOX_MEMO);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// How the runtime contains the worker processes it starts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Containment {
+    /// The resident launcher (the runtime's own binary); `None` starts workers directly.
+    pub launcher: Option<PathBuf>,
+    /// `workers.limits`.
+    pub limits: Limits,
+    /// The sandbox, when this machine provides the level `sandbox` (Linux with the launcher
+    /// and `unshare`); its `writable` holds the directories every run may write (the state
+    /// directory's workspace copies), to which a run adds its own.
+    pub sandbox: Option<Sandbox>,
+    /// The sandbox memo.
+    pub memo: Arc<SandboxMemo>,
+}
+
+impl Containment {
+    /// The sandbox of a worker of a run whose local workspace root (if any) is `root`.
+    pub(crate) fn sandbox_for(&self, root: Option<&Path>) -> Option<Sandbox> {
+        let mut sandbox = self.sandbox.clone()?;
+        if let Some(root) = root.filter(|root| root.is_absolute() && root.is_dir()) {
+            let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+            if root.parent().is_some() && !sandbox.writable.contains(&root) {
+                sandbox.writable.push(root);
+            }
+        }
+        Some(sandbox)
+    }
+}
+
+/// Whether `provides` lists a tool that declares the level `sandbox`.
+fn declares_sandbox(provides: &WorkerProvides) -> bool {
+    provides
+        .tools
+        .iter()
+        .flatten()
+        .any(|spec| spec.isolation == Some(IsolationLevel::Sandbox))
 }
 
 /// A worker of a run's configuration, ready to start.
@@ -115,56 +219,16 @@ pub(crate) struct Launch {
     pub handshake: bool,
     /// `provides` of the configuration (handshake false).
     pub provides: Option<WorkerProvides>,
-    /// The program that starts the worker with its life tied to the runtime's
-    /// ([`launch_worker`]); `None` starts it directly.
+    /// The resident launcher that starts the worker with its life tied to the runtime's
+    /// (`reins_tools::launch`); `None` starts it directly.
     pub launcher: Option<PathBuf>,
-}
-
-/// The first argument that makes the `reins-runtime` binary a worker launcher:
-/// `reins-runtime --launch-worker <runtime pid> -- <program> <arguments>...`. Internal to the
-/// runtime: it is how the runtime starts its own workers (see [`launch_worker`]).
-pub const LAUNCH_WORKER: &str = "--launch-worker";
-
-/// The launcher's part of starting a worker, for a binary whose first argument was
-/// [`LAUNCH_WORKER`]; `args` are the arguments after it: the runtime's process ID, `--`, the
-/// program and its arguments.
-///
-/// It asks the kernel to kill this process with SIGKILL when its parent, the runtime, dies
-/// (`PR_SET_PDEATHSIG`, which survives `exec`), checks that the parent is still the runtime (it
-/// may have died before the request), and then executes the program in its place, with the
-/// environment, standard streams and process group the runtime gave it. It returns only when
-/// that fails, with the reason; the caller then exits with a failure status, and the runtime
-/// sees a worker that ended before its handshake.
-#[cfg(target_os = "linux")]
-pub fn launch_worker(args: Vec<OsString>) -> String {
-    use std::os::unix::process::CommandExt;
-    let mut args = args.into_iter();
-    let parent = args
-        .next()
-        .and_then(|pid| pid.to_str().and_then(|pid| pid.parse::<i32>().ok()));
-    let separator = args.next();
-    let (Some(parent), Some("--"), Some(program)) = (
-        parent,
-        separator.as_ref().and_then(|s| s.to_str()),
-        args.next(),
-    ) else {
-        return format!("usage: {LAUNCH_WORKER} <runtime pid> -- <program> [arguments]");
-    };
-    if let Err(error) =
-        rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL))
-    {
-        return format!("cannot tie the worker to the runtime: {error}");
-    }
-    if rustix::process::getppid().map(rustix::process::Pid::as_raw_nonzero)
-        != std::num::NonZeroI32::new(parent)
-    {
-        return "the runtime ended before its worker started".to_owned();
-    }
-    let error = std::process::Command::new(&program).args(args).exec();
-    format!(
-        "{} cannot be started: {error}",
-        Path::new(&program).display()
-    )
+    /// The resource limits the launcher applies (`workers.limits`).
+    pub limits: Limits,
+    /// The sandbox the worker runs in when its tools declare `sandbox`; `None` when this
+    /// machine does not provide the level.
+    pub sandbox: Option<Sandbox>,
+    /// The memo of workers that declare a `sandbox` tool.
+    pub memo: Option<Arc<SandboxMemo>>,
 }
 
 fn config_error(path: String, reason: String) -> ErrorObject {
@@ -228,13 +292,28 @@ impl Launch {
             handshake: worker.handshake(),
             provides: worker.provides.clone(),
             launcher: None,
+            limits: Limits::default(),
+            sandbox: None,
+            memo: None,
         })
     }
 
-    /// Start the worker through `launcher` ([`launch_worker`]) rather than directly.
-    pub(crate) fn with_launcher(mut self, launcher: Option<PathBuf>) -> Self {
-        self.launcher = launcher;
+    /// Start the worker through the launcher of `containment`, with its limits, and in
+    /// `sandbox` when its tools declare that level.
+    pub(crate) fn contained(mut self, containment: &Containment, sandbox: Option<Sandbox>) -> Self {
+        self.launcher = containment.launcher.clone();
+        self.limits = containment.limits;
+        self.sandbox = sandbox.filter(|_| self.launcher.is_some());
+        self.memo = Some(containment.memo.clone());
         self
+    }
+
+    fn memo_key(&self) -> MemoKey {
+        MemoKey {
+            program: self.program.clone(),
+            args: self.args.clone(),
+            env: self.env.clone(),
+        }
     }
 
     fn label(&self) -> String {
@@ -297,6 +376,27 @@ impl Served {
     }
 }
 
+/// A kill-on-close job object holding `child` alone (Windows, `Supervision::ChildJob`): when
+/// the runtime ends, however it ends, the system closes the job and ends the worker. `None`,
+/// after a line in the log, when the system refuses (the worker then ends when its input
+/// closes).
+#[cfg(windows)]
+fn child_job(child: &Child, label: &str, log: Log) -> Option<reins_sys::job::KillOnCloseJob> {
+    let handle = child.raw_handle()?;
+    let job = reins_sys::job::KillOnCloseJob::new()
+        .and_then(|job| job.assign_raw_handle(handle).map(|()| job));
+    match job {
+        Ok(job) => Some(job),
+        Err(error) => {
+            log.say(format_args!(
+                "{label}: cannot put the worker in a kill-on-close job object ({error}); it \
+                 ends when its input closes"
+            ));
+            None
+        }
+    }
+}
+
 /// One process and its connection.
 struct Connection {
     peer: Arc<Peer>,
@@ -307,9 +407,10 @@ struct Connection {
 }
 
 impl Connection {
-    fn start(launch: &Launch, log: Log) -> Result<Self, String> {
+    /// Start the process: through the launcher when there is one, in the sandbox when
+    /// `sandboxed`.
+    fn start(launch: &Launch, sandboxed: bool, log: Log) -> Result<Self, String> {
         let mut command = match &launch.launcher {
-            #[cfg(target_os = "linux")]
             Some(launcher) => {
                 // The launcher reports a program it cannot execute only by exiting; refuse
                 // one that is plainly not executable here, as a direct start would.
@@ -319,15 +420,17 @@ impl Connection {
                         launch.program.display()
                     ));
                 }
+                let mut how = reins_tools::launch::Launch::new(launch.limits);
+                if sandboxed {
+                    if let Some(sandbox) = &launch.sandbox {
+                        how = how.sandbox(sandbox.clone());
+                    }
+                }
                 let mut command = Command::new(launcher);
-                command
-                    .arg(LAUNCH_WORKER)
-                    .arg(std::process::id().to_string())
-                    .arg("--")
-                    .arg(&launch.program);
+                command.args(how.args()).arg(&launch.program);
                 command
             }
-            _ => Command::new(&launch.program),
+            None => Command::new(&launch.program),
         };
         command
             .args(&launch.args)
@@ -346,6 +449,13 @@ impl Connection {
         let mut child = command
             .spawn()
             .map_err(|error| format!("{} cannot be started: {error}", launch.program.display()))?;
+        // Windows without the launcher (an embedder that set none): the worker goes in a
+        // kill-on-close job of its own, held while it runs, so that it ends with the runtime.
+        #[cfg(windows)]
+        let job = match launch.launcher {
+            Some(_) => None,
+            None => child_job(&child, &launch.label(), log),
+        };
         let label = launch.label();
         let stdin = child.stdin.take().expect("stdin is piped");
         let stdout = child.stdout.take().expect("stdout is piped");
@@ -379,7 +489,7 @@ impl Connection {
                 // Dropping stdin closes the worker's input.
             }
         });
-        let reader = tokio::spawn(read(
+        let reading = read(
             child,
             stdout,
             stderr,
@@ -387,7 +497,13 @@ impl Connection {
             outbox,
             kill.clone(),
             log,
-        ));
+        );
+        #[cfg(windows)]
+        let reading = async move {
+            let _job = job;
+            reading.await
+        };
+        let reader = tokio::spawn(reading);
         Ok(Self {
             peer,
             close_input,
@@ -636,48 +752,111 @@ pub(crate) struct WorkerHandle {
     settings: WorkerSettings,
     log: Log,
     served: Served,
+    /// Whether it runs in the sandbox.
+    sandboxed: bool,
+    /// Whether the offered capabilities include `children`.
+    children: bool,
     state: Mutex<State>,
     /// Set once a `stop` has finished: a later `stop` waits for the first one.
     stopped: tokio::sync::watch::Sender<bool>,
 }
 
 impl WorkerHandle {
-    /// Start the worker and complete the handshake.
+    /// Start the worker and complete the handshake; a worker whose tools declare `sandbox` ends
+    /// up in the sandbox when the launch has one (see the module documentation).
     pub(crate) async fn start(
         launch: Launch,
         settings: WorkerSettings,
+        children: bool,
         log: Log,
     ) -> Result<Arc<Self>, String> {
-        let connection = Connection::start(&launch, log)?;
-        let served = if launch.handshake {
-            match hello(&connection, &launch, &settings).await {
-                Ok(served) => served,
+        let grace = Duration::from_millis(settings.stop_ms);
+        let key = launch.memo_key();
+        let can_sandbox = launch.sandbox.is_some();
+        let (connection, served, sandboxed) = if launch.handshake {
+            let remembered = can_sandbox
+                && launch
+                    .memo
+                    .as_ref()
+                    .is_some_and(|memo| memo.sandboxed(&key));
+            let connection = Connection::start(&launch, remembered, log)?;
+            let (served, answer) = match hello(&connection, &launch, &settings, children).await {
+                Ok(hello) => hello,
                 Err(reason) => {
-                    connection
-                        .stop(Duration::from_millis(settings.stop_ms), &reason)
-                        .await;
+                    connection.stop(grace, &reason).await;
                     return Err(reason);
                 }
+            };
+            let wants = can_sandbox && declares_sandbox(&served.provides);
+            if wants == remembered {
+                (connection, served, remembered)
+            } else {
+                // The level changes: stop the worker before it served anything and start it
+                // again at the level its tools declare.
+                let reason = if wants {
+                    "the worker declares a sandbox tool: it is started again in the sandbox"
+                } else {
+                    "the worker no longer declares a sandbox tool: it is started again without it"
+                };
+                connection.stop(grace, reason).await;
+                if let Some(memo) = &launch.memo {
+                    memo.set(&key, wants);
+                }
+                log.say(format_args!("{}: {reason}", launch.label()));
+                let connection = Connection::start(&launch, wants, log)?;
+                let (again, second) = match hello(&connection, &launch, &settings, children).await {
+                    Ok(hello) => hello,
+                    Err(reason) => {
+                        connection.stop(grace, &reason).await;
+                        return Err(reason);
+                    }
+                };
+                if wants && second != answer {
+                    let reason = format!(
+                        "{} answered hello differently in the sandbox than outside it",
+                        launch.label()
+                    );
+                    connection.stop(grace, &reason).await;
+                    if let Some(memo) = &launch.memo {
+                        memo.set(&key, false);
+                    }
+                    return Err(reason);
+                }
+                if !wants && can_sandbox && declares_sandbox(&again.provides) {
+                    let reason = format!(
+                        "{} declares a sandbox tool only when it runs outside the sandbox",
+                        launch.label()
+                    );
+                    connection.stop(grace, &reason).await;
+                    return Err(reason);
+                }
+                (connection, again, wants)
             }
         } else {
             let provides = launch.provides.clone().unwrap_or_default();
-            Served {
+            let sandboxed = can_sandbox && declares_sandbox(&provides);
+            let connection = Connection::start(&launch, sandboxed, log)?;
+            let served = Served {
                 capabilities: CapabilitySet::base(),
                 // The host capability `worker_policies` governs this entry (crate::ops).
                 policies: provides.policies.is_some(),
                 provides,
-            }
+            };
+            (connection, served, sandboxed)
         };
         log.say(format_args!(
-            "started {} ({})",
+            "started {} ({}{})",
             launch.label(),
-            launch.program.display()
+            launch.program.display(),
+            if sandboxed { ", in the sandbox" } else { "" }
         ));
         Ok(Arc::new(Self {
             launch,
             settings,
             log,
             served,
+            sandboxed,
+            children,
             state: Mutex::new(State {
                 connection: Some(Arc::new(connection)),
                 restarts: 0,
@@ -690,6 +869,18 @@ impl WorkerHandle {
     /// What the worker serves.
     pub(crate) fn served(&self) -> &Served {
         &self.served
+    }
+
+    /// The isolation levels its tools are contained at (`Tool::contained`): `process`, and
+    /// `sandbox` when it runs in the sandbox. `None` without a launcher: the runtime then
+    /// accepts the levels the machine provides, as in revision 1.3.
+    pub(crate) fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.launch.launcher.as_ref()?;
+        let mut levels = vec![IsolationLevel::None, IsolationLevel::Process];
+        if self.sandboxed {
+            levels.push(IsolationLevel::Sandbox);
+        }
+        Some(levels)
     }
 
     /// The live connection, restarting the worker when it exited.
@@ -726,10 +917,12 @@ impl WorkerHandle {
             state.restarts,
             self.settings.max_restarts
         ));
-        let connection = Connection::start(&self.launch, self.log)
+        let connection = Connection::start(&self.launch, self.sandboxed, self.log)
             .map_err(|reason| ErrorObject::new(ErrorCode::Internal, reason))?;
         if self.launch.handshake {
-            if let Err(reason) = hello(&connection, &self.launch, &self.settings).await {
+            if let Err(reason) =
+                hello(&connection, &self.launch, &self.settings, self.children).await
+            {
                 connection
                     .stop(Duration::from_millis(self.settings.stop_ms), &reason)
                     .await;
@@ -787,13 +980,14 @@ impl WorkerHandle {
     }
 }
 
-/// Send `hello` and read what the worker serves.
+/// Send `hello` and read what the worker serves, with the `result` member of its reply.
 async fn hello(
     connection: &Connection,
     launch: &Launch,
     settings: &WorkerSettings,
-) -> Result<Served, String> {
-    let offered = supported();
+    children: bool,
+) -> Result<(Served, Value), String> {
+    let offered = supported(children);
     // The worker capabilities the runtime supports come after the protocol ones.
     let mut names = offered.to_names();
     names.push(WorkerCapability::Policies.name());
@@ -826,7 +1020,8 @@ async fn hello(
     };
     let reply = payload(reply, Definition::WORKER_HELLO_REPLY)
         .map_err(|error| format!("{label} refused hello: {} ({})", error.message, error.code))?;
-    let result: WorkerHelloResult = serde_json::from_value(reply["result"].clone())
+    let answer = reply["result"].clone();
+    let result: WorkerHelloResult = serde_json::from_value(answer.clone())
         .map_err(|error| format!("{label} answered hello with an invalid result: {error}"))?;
     if result.protocol < ProtocolRange::SUPPORTED.min
         || result.protocol > ProtocolRange::SUPPORTED.max
@@ -837,11 +1032,14 @@ async fn hello(
         ));
     }
     let capabilities = CapabilitySet::negotiate(&offered.to_names(), &result.capabilities);
-    Ok(Served {
-        capabilities,
-        policies: WorkerCapability::Policies.negotiated(&result.capabilities, &names),
-        provides: result.provides,
-    })
+    Ok((
+        Served {
+            capabilities,
+            policies: WorkerCapability::Policies.negotiated(&result.capabilities, &names),
+            provides: result.provides,
+        },
+        answer,
+    ))
 }
 
 /// The `id` of attempt `attempt` (from 2) of the `invoke` request whose first attempt had
@@ -1073,5 +1271,38 @@ mod tests {
         .unwrap();
         assert_eq!(launch.program, PathBuf::from("./bin/worker"));
         assert!(launch.env.is_empty() && !launch.handshake);
+    }
+
+    fn key(n: usize) -> MemoKey {
+        MemoKey {
+            program: PathBuf::from(format!("/bin/worker-{n}")),
+            args: vec![format!("--n={n}")],
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_sandbox_memo_keeps_the_most_recent_workers() {
+        let memo = SandboxMemo::default();
+        for n in 0..SANDBOX_MEMO {
+            memo.set(&key(n), true);
+        }
+        assert_eq!(memo.len(), SANDBOX_MEMO);
+        // A hit makes worker 0 the most recent: the next new worker pushes out worker 1.
+        assert!(memo.sandboxed(&key(0)));
+        memo.set(&key(SANDBOX_MEMO), true);
+        assert_eq!(memo.len(), SANDBOX_MEMO);
+        assert!(memo.sandboxed(&key(0)) && memo.sandboxed(&key(SANDBOX_MEMO)));
+        assert!(!memo.sandboxed(&key(1)));
+        // Setting again does not duplicate; forgetting removes.
+        memo.set(&key(0), true);
+        assert_eq!(memo.len(), SANDBOX_MEMO);
+        memo.set(&key(0), false);
+        assert!(!memo.sandboxed(&key(0)));
+        assert_eq!(memo.len(), SANDBOX_MEMO - 1);
+        // Another environment is another worker.
+        let mut other = key(2);
+        other.env.push(("A".into(), "1".into()));
+        assert!(memo.sandboxed(&key(2)) && !memo.sandboxed(&other));
     }
 }

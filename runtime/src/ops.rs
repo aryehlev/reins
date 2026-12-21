@@ -154,6 +154,25 @@ pub(crate) fn announcement_ref(worker: &str) -> String {
     format!("x-remote-worker/{worker}")
 }
 
+/// The marks a child run copies from its parent when it is created (`EngineBuilder::
+/// inherited_marks`): the origin ([`ORIGIN_REF`]) and owner ([`OWNER_REF`]) of a run started
+/// over HTTP, so that a child of such a run is not served what a pipe host provides and
+/// belongs to the same principal, and the announcements of the remote workers of the child's
+/// configuration ([`announcement_ref`]), so that a process the worker has not announced to yet
+/// can recover the child. Never a lease mark (`x-lease/...`): a lease belongs to one run.
+pub(crate) fn inherited_marks(config: &RunConfig) -> Vec<String> {
+    let mut marks = vec![ORIGIN_REF.to_owned(), OWNER_REF.to_owned()];
+    marks.extend(
+        config
+            .workers
+            .iter()
+            .flatten()
+            .filter(|(_, worker)| worker.is_remote())
+            .map(|(name, _)| announcement_ref(name.as_str())),
+    );
+    marks
+}
+
 /// The host operations of a runtime process.
 pub(crate) struct Ops {
     engine: Arc<Engine>,

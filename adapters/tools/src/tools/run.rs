@@ -233,6 +233,11 @@ pub(crate) fn log(argv: &[String], cwd: &str, output: &Output) -> Vec<u8> {
 
 #[async_trait]
 impl Tool for ExecTool {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         let allowed: Vec<String> = self
             .rules
@@ -315,12 +320,13 @@ impl Tool for ExecTool {
         resolved[0] = program_in(&root, &dir, &argv[0])?;
         let command = Command::new(resolved, dir)
             .timeout(timeout)
-            .isolation(self.isolation);
+            .isolation(self.isolation)
+            .writable(vec![root.clone()]);
         let output = self
             .executor
             .run(command, &cancel)
             .await
-            .map_err(|problem| problem.into_error())?;
+            .map_err(|problem| problem.into_tool_error("exec.run"))?;
         let stdout = output.stdout.tail_text(self.inline_bytes);
         let stderr = output.stderr.tail_text(self.inline_bytes);
         let truncated = output.stdout.truncated()

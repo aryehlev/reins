@@ -1,0 +1,454 @@
+//! The sandbox (Linux; specification section 10.12, level `sandbox`): what `--sandbox-exec`
+//! does inside the new user, network, mount and PID namespaces that `unshare(1)` created with
+//! [`SANDBOX_ARGS`](crate::launch::SANDBOX_ARGS), as their mapped root, before it becomes the
+//! program. Safe rustix calls only:
+//!
+//! 1. every mount becomes private (`MS_PRIVATE | MS_REC` on `/`), so nothing below propagates
+//!    back to the host;
+//! 2. a descriptor (`O_PATH`) is opened on each writable directory, before anything hides it;
+//! 3. every mount of `/proc/self/mountinfo` is remounted read-only (a bind remount), keeping
+//!    its `nosuid`, `nodev`, `noexec` and access-time flags, which the kernel locks;
+//! 4. an empty `tmpfs` replaces the temporary directory (mode 1777) and the home directory
+//!    (mode 0700; unless it is `/` or does not exist), the outer one first;
+//! 5. each writable directory is bound back from its descriptor (its mount point is created
+//!    first if a `tmpfs` now hides it) and that bind is remounted read-write;
+//! 6. a fresh `proc` is mounted on `/proc`, so the program sees its own PID namespace only;
+//! 7. every capability is dropped: the bounding, ambient, effective, permitted and inheritable
+//!    sets. The program runs as the mapped root, and without this it could remount the file
+//!    system read-write again;
+//! 8. `no_new_privs` is set, so no program it executes gains privileges (set-user-ID files,
+//!    file capabilities);
+//! 9. it returns to its working directory, through the new mounts.
+//!
+//! Any failure ends the stage with one line on standard error and exit code 125
+//! ([`SETUP_FAILED`](crate::launch::SETUP_FAILED)), before the program ran: the executor's probe
+//! performs the whole sequence once, so a machine where a step fails does not offer `sandbox`.
+//!
+//! Limits: a Unix socket the host binds on a path the sandbox can read stays reachable (the
+//! network namespace removes network interfaces, not the file system's sockets); the `tmpfs`
+//! mounts are bounded only by the kernel's default (half the memory) and the program's
+//! `file_size_mb` limit; programs installed under the home directory are hidden with it.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags};
+use rustix::mount::{MountFlags, MountPropagationFlags};
+use rustix::thread::{CapabilitySet, CapabilitySets};
+
+/// What `--sandbox-exec` sets up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Setup {
+    /// The directories that stay writable.
+    pub(crate) writable: Vec<PathBuf>,
+    /// The home directory to hide.
+    pub(crate) home: Option<PathBuf>,
+    /// The temporary directory to replace.
+    pub(crate) tmp: PathBuf,
+}
+
+/// Perform steps 1 to 9 of the module documentation on this process.
+pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
+    let cwd = std::env::current_dir()
+        .map_err(|error| format!("cannot read the working directory: {error}"))?;
+    rustix::mount::mount_change(
+        "/",
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .map_err(|error| format!("cannot make the mounts private: {error}"))?;
+
+    let mut writable: Vec<(PathBuf, OwnedFd)> = Vec::new();
+    for path in &setup.writable {
+        let real = fs::canonicalize(path)
+            .map_err(|error| format!("cannot find the writable {}: {error}", path.display()))?;
+        if real.parent().is_none() {
+            return Err("the root directory cannot be writable".to_owned());
+        }
+        let fd = rustix::fs::open(
+            &real,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| format!("cannot open the writable {}: {error}", real.display()))?;
+        writable.push((real, fd));
+    }
+    writable.sort_by_key(|(path, _)| depth(path));
+    writable.dedup_by(|a, b| a.0 == b.0);
+
+    let mounts = parse_mountinfo(
+        &fs::read("/proc/self/mountinfo")
+            .map_err(|error| format!("cannot read the mounts: {error}"))?,
+    )?;
+    for mount in &mounts {
+        rustix::mount::mount_remount(
+            &mount.point,
+            MountFlags::BIND | MountFlags::RDONLY | mount.locked(),
+            "",
+        )
+        .map_err(|error| format!("cannot make {} read-only: {error}", mount.point.display()))?;
+    }
+
+    for (dir, mode) in private_dirs(setup)? {
+        if !dir.exists() {
+            fs::create_dir_all(&dir).map_err(|error| {
+                format!("cannot create the mount point {}: {error}", dir.display())
+            })?;
+        }
+        rustix::mount::mount(
+            "tmpfs",
+            &dir,
+            "tmpfs",
+            MountFlags::NOSUID | MountFlags::NODEV,
+            Some(mode),
+        )
+        .map_err(|error| format!("cannot replace {} by an empty one: {error}", dir.display()))?;
+    }
+
+    for (path, fd) in &writable {
+        if !path.exists() {
+            fs::create_dir_all(path).map_err(|error| {
+                format!("cannot create the mount point {}: {error}", path.display())
+            })?;
+        }
+        let source = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        rustix::mount::mount_bind_recursive(source.as_str(), path)
+            .map_err(|error| format!("cannot bind the writable {}: {error}", path.display()))?;
+        let locked = mount_of(&mounts, path).map_or(MountFlags::empty(), Mount::locked);
+        rustix::mount::mount_remount(path, MountFlags::BIND | locked, "")
+            .map_err(|error| format!("cannot make {} writable: {error}", path.display()))?;
+    }
+    drop(writable);
+
+    rustix::mount::mount(
+        "proc",
+        "/proc",
+        "proc",
+        MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+        None,
+    )
+    .map_err(|error| format!("cannot mount a fresh /proc: {error}"))?;
+    drop_capabilities()?;
+    rustix::thread::set_no_new_privs(true)
+        .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
+    std::env::set_current_dir(&cwd).map_err(|error| {
+        format!(
+            "cannot enter the working directory {} in the sandbox: {error}",
+            cwd.display()
+        )
+    })
+}
+
+/// The directories replaced by an empty `tmpfs`, outer first, with the mount data.
+fn private_dirs(setup: &Setup) -> Result<Vec<(PathBuf, &'static std::ffi::CStr)>, String> {
+    let tmp = fs::canonicalize(&setup.tmp).map_err(|error| {
+        format!(
+            "cannot find the temporary directory {}: {error}",
+            setup.tmp.display()
+        )
+    })?;
+    let mut dirs = Vec::new();
+    if tmp.parent().is_some() {
+        dirs.push((tmp, c"mode=1777"));
+    }
+    if let Some(home) = &setup.home {
+        match fs::canonicalize(home) {
+            // Nothing to hide.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot find the home directory {}: {error}",
+                    home.display()
+                ))
+            }
+            Ok(home) if home.parent().is_none() => {}
+            Ok(home) if !home.is_dir() => {
+                return Err(format!(
+                    "the home directory {} is not a directory",
+                    home.display()
+                ))
+            }
+            Ok(home) => dirs.push((home, c"mode=0700")),
+        }
+    }
+    dirs.sort_by_key(|(dir, _)| depth(dir));
+    dirs.dedup_by(|a, b| a.0 == b.0);
+    Ok(dirs)
+}
+
+fn depth(path: &Path) -> usize {
+    path.components().count()
+}
+
+fn drop_capabilities() -> Result<(), String> {
+    for bit in 0..64u32 {
+        match rustix::thread::remove_capability_from_bounding_set(CapabilitySet::from_bits_retain(
+            1 << bit,
+        )) {
+            // Past the kernel's last capability.
+            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot drop capability {bit} from the bounding set: {error}"
+                ))
+            }
+        }
+    }
+    match rustix::thread::clear_ambient_capability_set() {
+        Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+        Err(error) => return Err(format!("cannot clear the ambient capabilities: {error}")),
+    }
+    rustix::thread::set_capabilities(
+        None,
+        CapabilitySets {
+            effective: CapabilitySet::empty(),
+            permitted: CapabilitySet::empty(),
+            inheritable: CapabilitySet::empty(),
+        },
+    )
+    .map_err(|error| format!("cannot drop the capabilities: {error}"))
+}
+
+/// One line of `/proc/self/mountinfo`: where the mount is and its per-mount options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Mount {
+    /// The mount point.
+    pub(crate) point: PathBuf,
+    /// The per-mount options (`rw`, `nosuid`, `relatime`, ...).
+    pub(crate) options: Vec<String>,
+}
+
+impl Mount {
+    /// The flags a remount must keep: those the kernel locks in a user namespace (`nosuid`,
+    /// `nodev`, `noexec` and the access-time flags, `strictatime` when neither `relatime` nor
+    /// `noatime` is set), and `nosymfollow`.
+    pub(crate) fn locked(&self) -> MountFlags {
+        let mut flags = MountFlags::empty();
+        for option in &self.options {
+            flags |= match option.as_str() {
+                "nosuid" => MountFlags::NOSUID,
+                "nodev" => MountFlags::NODEV,
+                "noexec" => MountFlags::NOEXEC,
+                "noatime" => MountFlags::NOATIME,
+                "nodiratime" => MountFlags::NODIRATIME,
+                "relatime" => MountFlags::RELATIME,
+                "nosymfollow" => MountFlags::NOSYMFOLLOW,
+                _ => MountFlags::empty(),
+            };
+        }
+        if !flags.intersects(MountFlags::NOATIME | MountFlags::RELATIME) {
+            flags |= MountFlags::STRICTATIME;
+        }
+        flags
+    }
+}
+
+/// Parse `/proc/self/mountinfo` (`proc(5)`): the fifth field is the mount point, with spaces,
+/// tabs, newlines and backslashes escaped in octal, the sixth the per-mount options.
+pub(crate) fn parse_mountinfo(text: &[u8]) -> Result<Vec<Mount>, String> {
+    let mut mounts = Vec::new();
+    for line in text.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+        let (Some(point), Some(options)) = (fields.get(4), fields.get(5)) else {
+            return Err(format!(
+                "cannot read the mount line {:?}",
+                String::from_utf8_lossy(line)
+            ));
+        };
+        let point = PathBuf::from(OsString::from_vec(unescape(point)));
+        if !point.is_absolute() {
+            return Err(format!(
+                "the mount point {} is not absolute",
+                point.display()
+            ));
+        }
+        mounts.push(Mount {
+            point,
+            options: String::from_utf8_lossy(options)
+                .split(',')
+                .map(str::to_owned)
+                .collect(),
+        });
+    }
+    Ok(mounts)
+}
+
+fn unescape(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut at = 0;
+    while at < field.len() {
+        let octal = field.get(at + 1..at + 4).filter(|digits| {
+            field[at] == b'\\' && digits.iter().all(|digit| (b'0'..=b'7').contains(digit))
+        });
+        match octal {
+            Some(digits) => {
+                let value = digits
+                    .iter()
+                    .fold(0u32, |value, digit| value * 8 + u32::from(digit - b'0'));
+                out.push(u8::try_from(value).unwrap_or(b'?'));
+                at += 4;
+            }
+            None => {
+                out.push(field[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The mount `path` is on: the one with the longest mount point that contains it (whole
+/// components), the last listed among equals (it is on top).
+pub(crate) fn mount_of<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
+    let mut best: Option<&Mount> = None;
+    for mount in mounts {
+        if path.starts_with(&mount.point)
+            && best.is_none_or(|best| depth(&mount.point) >= depth(&best.point))
+        {
+            best = Some(mount);
+        }
+    }
+    best
+}
+
+/// Whether `path` is normal: absolute, no `.` or `..`.
+#[cfg(test)]
+fn normal(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOUNTINFO: &str = "\
+22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/root rw
+23 22 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw
+24 22 0:23 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw
+25 22 0:24 / /home/a\\040b rw,noatime,nodiratime - ext4 /dev/x rw
+26 25 0:25 / /home/a\\040b/c\\134d rw,nosymfollow - ext4 /dev/y rw
+27 22 0:26 / /tmp ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+";
+
+    #[test]
+    fn mountinfo_is_parsed_with_escapes() {
+        let mounts = parse_mountinfo(MOUNTINFO.as_bytes()).unwrap();
+        let points: Vec<&Path> = mounts.iter().map(|mount| mount.point.as_path()).collect();
+        assert_eq!(
+            points,
+            [
+                Path::new("/"),
+                Path::new("/proc"),
+                Path::new("/tmp"),
+                Path::new("/home/a b"),
+                Path::new("/home/a b/c\\d"),
+                Path::new("/tmp"),
+            ]
+        );
+        assert!(points.iter().all(|point| normal(point)));
+        assert_eq!(
+            mounts[1].options,
+            ["rw", "nosuid", "nodev", "noexec", "relatime"]
+        );
+        assert!(parse_mountinfo(b"1 2 3\n").is_err());
+        assert!(parse_mountinfo(b"1 2 0:1 / relative rw - x y rw\n").is_err());
+        assert_eq!(unescape(b"a\\012b\\"), b"a\nb\\");
+        assert_eq!(unescape(b"\\08x"), b"\\08x");
+    }
+
+    /// The flags a remount must carry, or the kernel refuses it in a user namespace (EPERM).
+    /// Revert check: without the strictatime rule the root mount of a strictatime system would
+    /// be remounted relatime and refused.
+    #[test]
+    fn locked_flags_are_carried() {
+        let mounts = parse_mountinfo(MOUNTINFO.as_bytes()).unwrap();
+        assert_eq!(mounts[0].locked(), MountFlags::RELATIME);
+        assert_eq!(
+            mounts[1].locked(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC | MountFlags::RELATIME
+        );
+        assert_eq!(
+            mounts[2].locked(),
+            MountFlags::NOSUID | MountFlags::NODEV | MountFlags::STRICTATIME
+        );
+        assert_eq!(
+            mounts[3].locked(),
+            MountFlags::NOATIME | MountFlags::NODIRATIME
+        );
+        assert_eq!(
+            mounts[4].locked(),
+            MountFlags::NOSYMFOLLOW | MountFlags::STRICTATIME
+        );
+    }
+
+    #[test]
+    fn a_path_is_on_the_deepest_mount_that_contains_it() {
+        let mounts = parse_mountinfo(MOUNTINFO.as_bytes()).unwrap();
+        let point =
+            |path: &str| mount_of(&mounts, Path::new(path)).map(|mount| mount.point.clone());
+        assert_eq!(point("/etc/x"), Some(PathBuf::from("/")));
+        assert_eq!(point("/home/a b/x"), Some(PathBuf::from("/home/a b")));
+        assert_eq!(
+            point("/home/a b/c\\d/e"),
+            Some(PathBuf::from("/home/a b/c\\d"))
+        );
+        // Whole components only.
+        assert_eq!(point("/tmpfoo"), Some(PathBuf::from("/")));
+        // The last of two mounts on one point is on top.
+        assert_eq!(
+            mount_of(&mounts, Path::new("/tmp/w")).unwrap().options[0],
+            "ro"
+        );
+    }
+
+    #[test]
+    fn private_dirs_go_outer_first_and_skip_a_missing_home() {
+        let dir = std::env::temp_dir();
+        let real = fs::canonicalize(&dir).unwrap();
+        let inner = real.join(format!("reins-sandbox-unit-{}", std::process::id()));
+        fs::create_dir_all(&inner).unwrap();
+        let dirs = private_dirs(&Setup {
+            writable: Vec::new(),
+            home: Some(inner.clone()),
+            tmp: dir.clone(),
+        })
+        .unwrap();
+        let order: Vec<&Path> = dirs.iter().map(|(path, _)| path.as_path()).collect();
+        assert_eq!(order, [real.as_path(), inner.as_path()]);
+        let file = inner.join("file");
+        fs::write(&file, b"x").unwrap();
+        let error = private_dirs(&Setup {
+            writable: Vec::new(),
+            home: Some(file),
+            tmp: dir.clone(),
+        })
+        .unwrap_err();
+        assert!(error.contains("not a directory"), "{error}");
+        let missing = private_dirs(&Setup {
+            writable: Vec::new(),
+            home: Some(inner.join("missing")),
+            tmp: dir.clone(),
+        })
+        .unwrap();
+        assert_eq!(missing.len(), 1);
+        let root_home = private_dirs(&Setup {
+            writable: Vec::new(),
+            home: Some(PathBuf::from("/")),
+            tmp: dir,
+        })
+        .unwrap();
+        assert_eq!(root_home.len(), 1);
+        fs::remove_dir_all(&inner).unwrap();
+    }
+}

@@ -73,7 +73,7 @@ function internal(contains: string | RegExp, reason?: ScriptErrorReason) {
 describe("the script controller", () => {
   test("declares the script capabilities", () => {
     const controller = script(async (ctx) => ctx.success(null));
-    assert.deepEqual([...controller.capabilities], ["model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces"]);
+    assert.deepEqual([...controller.capabilities], ["model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces", "children"]);
     assert.deepEqual(servedCapabilities([controller]).sort(), [...SCRIPT_CAPABILITIES].sort());
     assert.equal(controller.journalLimit, DEFAULT_JOURNAL_LIMIT);
     // The bound is clamped into 1 KiB to 8 MiB (section 6.8.7).

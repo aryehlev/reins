@@ -1,7 +1,7 @@
 //! The state of a script controller (specification section 6.8, revision 1.4).
 //!
 //! A script controller writes its program as ordinary code that awaits model calls, tool calls,
-//! input and checkpoints. It is replayed from the start for every decide request, with the
+//! input, checkpoints and child runs. It is replayed from the start for every decide request, with the
 //! outcomes so far kept in its `state` as a journal. The layout of that state is a convention of
 //! the specification, so that every binding's script controller reads what another one wrote:
 //! [`ScriptState`], [`JournalEntry`] and [`JournalPending`] are the schema definitions of the
@@ -31,6 +31,10 @@ string_enum! {
         Input = "input",
         /// A `checkpoint` action and its `checkpoint` event.
         Checkpoint = "checkpoint",
+        /// A `spawn` action and its `spawn` event (section 6.8.9, capability `children`).
+        Spawn = "spawn",
+        /// A `join` action and its `join` event (section 6.8.9, capability `children`).
+        Join = "join",
     }
 }
 
@@ -175,9 +179,29 @@ mod tests {
         assert!(error.is_err());
         let digest = format!("sha256:{}", "0".repeat(64));
         let error =
-            serde_json::from_value::<JournalPending>(json!({"type": "spawn", "args": digest}));
+            serde_json::from_value::<JournalPending>(json!({"type": "finish", "args": digest}));
         assert!(error.is_err());
         assert!(JournalEntryType::Tool.has_name());
         assert!(!JournalEntryType::Checkpoint.has_name());
+    }
+
+    #[test]
+    fn spawn_and_join_entries_have_no_name() {
+        let digest = format!("sha256:{}", "0".repeat(64));
+        let text = json!({
+            "journal": [
+                {"type": "spawn", "args": digest,
+                 "value": {"children": [{"key": "a", "run": "parent/0/a"}]}},
+                {"type": "join", "args": digest,
+                 "error": {"code": "validation_failed", "message": "not a child"}}
+            ],
+            "pending": {"type": "join", "args": digest}
+        });
+        let state: ScriptState = serde_json::from_value(text.clone()).unwrap();
+        assert_eq!(state.journal[0].entry_type, JournalEntryType::Spawn);
+        assert_eq!(state.journal[1].entry_type, JournalEntryType::Join);
+        assert_eq!(serde_json::to_value(&state).unwrap(), text);
+        assert!(!JournalEntryType::Spawn.has_name());
+        assert!(!JournalEntryType::Join.has_name());
     }
 }

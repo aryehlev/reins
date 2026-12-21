@@ -1,0 +1,85 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-recovery-kill-during-join",
+  "category": "children",
+  "title": "Kill the runtime while a parent waits in its join; a new process resumes it and no child is created twice",
+  "description": "A parent on a SQLite store spawns two children that wait for inputs and waits for them in a join. The runtime process is killed. A new runtime process on the same store and state directory resumes the parent once the dead process's lease has lapsed, the host resumes the children and answers their inputs under their run IDs, and the parent completes with both answers. Each child.started appears exactly once, and the join lists both children (protocol sections 9, 10.3 and 10.11, revision 1.4).",
+  "spec": ["8.9", "10.3", "10.11"],
+  "capabilities": ["children", "input", "finish"],
+  "transport": "runtime",
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"]},
+  "host": {
+    "controllers": {
+      "keep": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "a", "controller": "asker", "input": "a"},
+                {"key": "b", "controller": "asker", "input": "b"}
+              ]
+            }
+          },
+          {"expect": {"event": {"type": "spawn", "value": {"children": {"$len": 2}}}}, "action": {"type": "join"}},
+          {
+            "expect": {"event": {"type": "join", "value": {"children": [{"key": "a", "status": "completed"}, {"key": "b", "status": "completed"}]}}},
+            "action": {
+              "type": "finish",
+              "output": [{"$from": "/event/value/children/0/output"}, {"$from": "/event/value/children/1/output"}]
+            }
+          }
+        ]
+      },
+      "asker": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": {"$from": "/input"}}},
+          {"expect": {"event": {"type": "input"}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "keep",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "keep"}, "budget": {"max_concurrency": 2}}
+    },
+    {"op": "await", "run": "keep", "event": {"type": "step.decided", "action": {"type": "join"}}},
+    {"op": "await", "run": "keep/0/a", "status": "awaiting_input", "save": {"request_a": "/pending/0/id"}},
+    {"op": "await", "run": "keep/0/b", "status": "awaiting_input", "save": {"request_b": "/pending/0/id"}},
+    {"op": "restart", "mode": "kill", "note": "The process dies holding the leases of the parent and of both children."},
+    {
+      "op": "resume",
+      "run": "keep",
+      "retry_ms": 10000,
+      "note": "Until the lease lapses resume fails with conflict, data.reason run_owned; the runner retries.",
+      "expect": {"run": "keep", "status": "running"}
+    },
+    {"op": "resume", "run": "keep/0/a", "retry_ms": 10000, "expect": {"status": "awaiting_input"}},
+    {"op": "resume", "run": "keep/0/b", "retry_ms": 10000, "expect": {"status": "awaiting_input"}},
+    {"op": "result", "run": "keep/0/a", "expect": {"status": "awaiting_input", "pending": [{"id": {"$var": "request_a"}}]}},
+    {"op": "resolve", "run": "keep/0/a", "request": {"$var": "request_a"}, "response": {"value": "first"}},
+    {"op": "await", "run": "keep", "event": {"type": "child.finished", "key": "a"}},
+    {"op": "resolve", "run": "keep/0/b", "request": {"$var": "request_b"}, "response": {"value": "second"}},
+    {"op": "await", "run": "keep", "status": "completed", "expect": {"output": ["first", "second"]}},
+    {
+      "op": "events",
+      "run": "keep",
+      "after": 0,
+      "note": "Each child was created once, before the crash.",
+      "types": [
+        "run.started", "step.decided", "child.started", "child.started", "step.decided",
+        "run.resumed",
+        "child.finished", "child.finished", "step.decided", "run.completed"
+      ],
+      "expect": {"events": [{}, {}, {"key": "a"}, {"key": "b"}, {}, {}, {"key": "a"}, {"key": "b"}, {}, {}], "done": true}
+    },
+    {"op": "result", "run": "keep/0/a", "expect": {"status": "completed", "output": "first"}},
+    {"op": "result", "run": "keep/0/b", "expect": {"status": "completed", "output": "second"}},
+    {"op": "calls", "kind": "controller", "name": "keep", "expect": {"invoked": 3}}
+  ]
+}

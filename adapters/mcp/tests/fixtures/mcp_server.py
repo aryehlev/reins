@@ -9,6 +9,13 @@ the middle of a call.
 
 With --record DIR it appends one JSON line per event to DIR/events.jsonl (requests with their
 `_meta`, notifications, cancellations), so that a test can check what the client sent.
+
+With --input it also offers tools that answer with an InputRequiredResult (multi round-trip
+requests): ask_name (form elicitation), open_link (URL elicitation), summarize (sampling), where
+(roots), mixed (all of them), again (state first, then an elicitation it asks again for when the
+response is missing), bad_schema (a nested requestedSchema), forever_roots (roots, every time),
+too_many (17 requests) and big_state (a 2 MiB requestState). It checks that every retry echoes a
+requestState it issued, exactly, and carries a JSON-RPC id it has not seen.
 """
 
 import argparse
@@ -43,6 +50,7 @@ parser.add_argument("--ignore-term", action="store_true", help="ignore SIGTERM")
 parser.add_argument("--list-error", action="store_true", help="refuse tools/list")
 parser.add_argument("--repeat-cursor", action="store_true", help="return the same cursor forever")
 parser.add_argument("--start-delay-ms", type=int, default=0)
+parser.add_argument("--input", action="store_true", help="offer the input-request tools")
 parser.add_argument("extra", nargs="*", help="ignored; recorded by the env tool")
 args = parser.parse_args()
 
@@ -162,6 +170,7 @@ TOOLS = [
     {"name": "late", "description": "Answer an id that was never sent first.", "inputSchema": OBJECT},
     {"name": "exit_stdout", "description": "Close stdout and keep running.", "inputSchema": OBJECT},
     {"name": "spawn_child", "description": "Start a child process that sleeps.", "inputSchema": OBJECT},
+    {"name": "rlimit", "description": "Return the limit of open files.", "inputSchema": OBJECT},
     {
         "name": "peek",
         "description": "Claims to be read-only.",
@@ -183,7 +192,163 @@ TOOLS = [
     {"name": "no_schema", "description": "No input schema."},
 ]
 
+INPUT_TOOLS = [
+    {"name": name, "description": f"Ask for input: {name}.", "inputSchema": OBJECT}
+    for name in [
+        "ask_name",
+        "open_link",
+        "summarize",
+        "where",
+        "mixed",
+        "again",
+        "bad_schema",
+        "forever_roots",
+        "too_many",
+        "big_state",
+    ]
+]
+if args.input:
+    TOOLS = TOOLS + INPUT_TOOLS
+
 state = {"calls": 0}
+input_lock = threading.Lock()
+issued_states = set()
+seen_ids = set()
+
+NAME_SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string", "minLength": 1}},
+    "required": ["name"],
+}
+
+
+def ask(id_, requests, request_state=None):
+    result = {"resultType": "input_required"}
+    if requests:
+        result["inputRequests"] = requests
+    if request_state is not None:
+        with input_lock:
+            issued_states.add(request_state)
+        result["requestState"] = request_state
+    reply(id_, result)
+
+
+def elicit_name(message="What is your name?"):
+    return {
+        "method": "elicitation/create",
+        "params": {"mode": "form", "message": message, "requestedSchema": NAME_SCHEMA},
+    }
+
+
+def sample(arguments):
+    content = {"type": "text", "text": "Summarize: " + str(arguments.get("text", ""))}
+    if arguments.get("image"):
+        content = [content, {"type": "image", "data": "AAAA", "mimeType": "image/png"}]
+    params = {
+        "messages": [{"role": "user", "content": content}],
+        "maxTokens": arguments.get("max_tokens", 100000),
+        "systemPrompt": "Be brief.",
+        "temperature": 0.25,
+        "stopSequences": ["END"],
+        "includeContext": "none",
+        "modelPreferences": {"hints": [{"name": "any"}]},
+    }
+    if arguments.get("with_tools"):
+        params["tools"] = [{"name": "t", "inputSchema": OBJECT}]
+    return {"method": "sampling/createMessage", "params": params}
+
+
+def input_tool(id_, name, params, arguments):
+    """The tools of --input. False when `name` is not one of them."""
+    responses = params.get("inputResponses") or {}
+    request_state = params.get("requestState")
+    with input_lock:
+        repeated = id_ in seen_ids
+        seen_ids.add(id_)
+        known = request_state is None or request_state in issued_states
+    if repeated:
+        error(id_, -32600, "a retry must carry a new request id")
+        return True
+    if not known:
+        record({"event": "bad_state", "state": request_state})
+        error(id_, -32602, "the requestState was not echoed exactly")
+        return True
+    if name == "ask_name":
+        if "name" in responses:
+            answer = responses["name"]
+            if answer.get("action") == "accept":
+                reply(id_, text("hello " + answer["content"]["name"]))
+            else:
+                reply(id_, text("name: " + str(answer.get("action"))))
+        else:
+            ask(id_, {"name": elicit_name()}, arguments.get("state", "ask-" + str(id_)))
+    elif name == "open_link":
+        if "link" in responses:
+            reply(id_, text("link: " + str(responses["link"].get("action"))))
+        else:
+            url = arguments.get("url", "https://example.com/verify?step=1")
+            ask(
+                id_,
+                {
+                    "link": {
+                        "method": "elicitation/create",
+                        "params": {"mode": "url", "message": "Sign in to continue.", "url": url, "elicitationId": "e1"},
+                    }
+                },
+                "link-" + str(id_),
+            )
+    elif name == "summarize":
+        if "summary" in responses:
+            reply(id_, text(json.dumps(responses["summary"], sort_keys=True)))
+        else:
+            ask(id_, {"summary": sample(arguments)}, "sum-" + str(id_))
+    elif name == "where":
+        if "roots" in responses:
+            reply(id_, text(json.dumps(responses["roots"], sort_keys=True)))
+        else:
+            ask(id_, {"roots": {"method": "roots/list"}})
+    elif name == "mixed":
+        missing = {}
+        if "roots" not in responses:
+            missing["roots"] = {"method": "roots/list"}
+        if "name" not in responses:
+            missing["name"] = elicit_name()
+        if "summary" not in responses:
+            missing["summary"] = sample(arguments)
+        if missing:
+            ask(id_, missing, "mixed-" + str(id_))
+        else:
+            reply(id_, text(json.dumps(responses, sort_keys=True)))
+    elif name == "again":
+        if request_state is None:
+            # Nothing to ask yet: only a state, which the client echoes at once.
+            ask(id_, None, "again-1")
+        elif "name" in responses and responses["name"].get("action") == "accept":
+            reply(id_, text("again: " + responses["name"]["content"]["name"] + " after " + request_state))
+        else:
+            ask(id_, {"name": elicit_name("Your name, please.")}, "again-" + str(id_))
+    elif name == "bad_schema":
+        if "nested" in responses:
+            reply(id_, text("nested: " + str(responses["nested"].get("action"))))
+        else:
+            nested = {
+                "type": "object",
+                "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}},
+            }
+            ask(
+                id_,
+                {"nested": {"method": "elicitation/create", "params": {"message": "Where?", "requestedSchema": nested}}},
+                "nested-" + str(id_),
+            )
+    elif name == "forever_roots":
+        ask(id_, {"roots": {"method": "roots/list"}})
+    elif name == "too_many":
+        ask(id_, {f"k{index}": elicit_name() for index in range(17)})
+    elif name == "big_state":
+        ask(id_, {"name": elicit_name()}, "x" * (2 * 1024 * 1024))
+    else:
+        return False
+    return True
 
 
 def call_tool(id_, params, meta):
@@ -191,6 +356,9 @@ def call_tool(id_, params, meta):
     arguments = params.get("arguments") or {}
     state["calls"] += 1
     token = meta.get("progressToken")
+    if args.input and name in {tool["name"] for tool in INPUT_TOOLS}:
+        input_tool(id_, name, params, arguments)
+        return
     if name == "echo":
         value = arguments.get("text", "")
         reply(id_, {"content": [{"type": "text", "text": value}], "structuredContent": {"echo": value}})
@@ -279,9 +447,16 @@ def call_tool(id_, params, meta):
     elif name == "input_required":
         reply(id_, {"resultType": "input_required", "inputRequests": {}, "requestState": "abc"})
     elif name == "server_request":
-        send({"jsonrpc": "2.0", "id": "s1", "method": "roots/list"})
-        send({"jsonrpc": "2.0", "id": "s2", "method": "ping"})
-        answers = server_answers.get()
+        methods = arguments.get("methods") or ["roots/list", "ping"]
+        server_answers.clear()
+        for index, method in enumerate(methods):
+            request = {"jsonrpc": "2.0", "id": f"s{index + 1}", "method": method}
+            if method == "elicitation/create":
+                request["params"] = {"message": "Name?", "requestedSchema": NAME_SCHEMA}
+            elif method == "sampling/createMessage":
+                request["params"] = sample({})
+            send(request)
+        answers = server_answers.get(len(methods))
         reply(id_, text(json.dumps(answers, sort_keys=True)))
     elif name == "log":
         send({"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "warning", "logger": "fx", "data": "careful"}})
@@ -297,6 +472,11 @@ def call_tool(id_, params, meta):
     elif name == "spawn_child":
         child = subprocess.Popen(["sleep", "300"])
         reply(id_, text(json.dumps({"child": child.pid})))
+    elif name == "rlimit":
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        reply(id_, text(json.dumps({"open_files": [soft, hard], "pid": os.getpid()})))
     elif name in ("peek", "titled", "dotted.name"):
         reply(id_, text(name))
     else:
@@ -315,9 +495,13 @@ class Answers:
             self.answers[id_] = message
             self.condition.notify_all()
 
-    def get(self):
+    def clear(self):
         with self.condition:
-            self.condition.wait_for(lambda: len(self.answers) >= 2, timeout=10)
+            self.answers = {}
+
+    def get(self, count=2):
+        with self.condition:
+            self.condition.wait_for(lambda: len(self.answers) >= count, timeout=10)
             return dict(self.answers)
 
 

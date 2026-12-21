@@ -1,0 +1,86 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/9",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "join"
+  },
+  "event": {
+    "type": "join",
+    "value": {
+      "children": [
+        {
+          "key": "lexer",
+          "run": "port/3/lexer",
+          "status": "completed",
+          "output": {
+            "files": 3
+          },
+          "diffs": [
+            {
+              "ref": "diff_30",
+              "workspace": "ws_2",
+              "base_revision": "rev_5",
+              "revision": "rev_8",
+              "bytes": 1832,
+              "digest": "sha256:a0313fb9e2041a196f28100f7dd0b247631316c2546a1af740d1279047db6b97",
+              "files": [
+                {
+                  "path": "lexer.py",
+                  "change": "modified"
+                },
+                {
+                  "path": "tokens.py",
+                  "change": "added"
+                }
+              ]
+            }
+          ],
+          "evidence": [
+            {
+              "name": "parity",
+              "passed": true,
+              "summary": "214 of 214 cases match",
+              "call": "call_3",
+              "effect": "port/3/lexer/4",
+              "tool": "parity",
+              "workspace": "ws_2",
+              "revision": "rev_8"
+            }
+          ]
+        },
+        {
+          "key": "ast",
+          "run": "port/3/ast",
+          "status": "failed",
+          "diffs": [],
+          "evidence": [],
+          "error": {
+            "code": "budget_exceeded",
+            "message": "the child used all 8 steps",
+            "data": {
+              "limit": "max_steps",
+              "max": 8,
+              "used": 8
+            }
+          }
+        },
+        {
+          "key": "printer",
+          "run": "port/3/printer",
+          "status": "cancelled",
+          "diffs": [],
+          "evidence": [],
+          "error": {
+            "code": "cancelled",
+            "message": "the run was cancelled: the host cancelled it"
+          }
+        }
+      ]
+    }
+  }
+}

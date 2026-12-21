@@ -38,6 +38,7 @@ The runtime's process settings are keyword arguments that become its flags (`rei
 | `allow_endpoint_keys={"LLM_KEY": "https://llm.internal/v1"}` | `--allow-endpoint-key NAME=URL`, once each pair |
 | `allow_key_env=["SOME_KEY"]` | `--allow-key-env NAME`, once each |
 | `allow_env_from=["SOME_VAR"]` | `--allow-env-from NAME`, once each |
+| `isolation_claims="refuse"` (or `"accept"`, the runtime's default) | `--isolation-claims` |
 
 Model credentials are never part of a configuration, an event or a result. The runtime's adapters read them from
 the runtime's environment, which is this process's environment unless `env=` replaces it. The runtime's settings
@@ -323,7 +324,7 @@ or a reply for an ID that is not in flight is ignored and logged.
 
 **Capabilities** are negotiated per connection. `connect` without `capabilities=` offers every capability of
 version 1 narrowed by the served controllers (`reins.aio.served_capabilities`): a controller that declares
-`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`: no `signal`, `verify`, `budget` or `children`) removes what
+`capabilities` (a `Script` declares `reins.SCRIPT_CAPABILITIES`, with `children` since revision 1.4: no `signal`, `verify` or `budget`) removes what
 it does not handle. So a signal to a script's run fails with `unsupported_capability` instead of reaching a script
 that would drop it. `capabilities=` sets the offer exactly.
 
@@ -386,6 +387,32 @@ the same determinism checks and the same error messages. The state is bounded by
 TypeScript or Python is continued by any of them (`tests/test_script_journal.py` runs the Rust, Go and TypeScript
 helpers), and `tests/test_script_fixtures.py` replays the conversations of `protocol/fixtures/journal/`.
 
+**Child runs** (capability `children`, protocol sections 6.8.9 and 10.11). `await ctx.spawn([...])` creates
+child runs from `reins.ChildSpec` values (or mappings of the same members: `key`, `input`, and optionally
+`controller`, `budget`, `grants`) and returns a `list[reins.SpawnedChild]` (key and run ID, `<effect>/<key>`, in the
+order given); it does not wait. `await ctx.join(runs)` waits for the runs named, or with no argument for every child
+not yet joined, and returns their `list[reins.ChildResult]` (`status`, `output`, `diffs`, `evidence`, `error`) in the
+order of their spawns. A child that failed is a result; a refusal (`validation_failed` with `data.reason`
+`duplicate_key`, `not_a_child`, `fan_out` and so on) is raised as a `reins.Error`, which the script may catch. Both
+are journaled like the other actions: the digest of a spawn is over `{"children": [...]}`, that of a join over
+`{"runs": [...]}`, or `{}` without runs. `grants=None` takes the parent's grants and `grants=[]` none. The results
+of a join count in full towards the journal bound.
+
+```python
+spawned = await ctx.spawn([reins.ChildSpec("lexer", {"part": "lexer"}),
+                           reins.ChildSpec("ast", {"part": "ast"}, controller="reviewer", grants=["fs.read"])])
+results = await ctx.join()  # every child: results[0].status, results[0].output, results[0].diffs
+```
+
+**Tools of MCP servers that ask for input** (section 6.8.8). `await ctx.mcp_call(server, tool, args)` (or keyword
+arguments, as for `tool`) calls the tool `mcp.<server>.<tool>` and, while it fails with `tool_failed` and
+`data.reason` `input_required`, answers the server's requests in RFC 8785 order of their keys (UTF-16 code units):
+an elicitation with `input(prompt, schema)`, a sampling request with `model` on its role, then the companion tool
+`mcp.<server>` with the continuation and the responses. It returns the tool's `ToolOutcome`, or raises its error
+(also an `input_required` whose requests cannot be read) or the error of an `input` or `model` action. After
+`max_rounds=` rounds (`reins.DEFAULT_MCP_ROUNDS`, 8; clamped into 1 to `reins.MAX_MCP_ROUNDS`, 64) a server that
+still asks raises `blocked`. Every step is an ordinary journaled action.
+
 A script's own errors fail the decision with code `internal` and a `data.reason` (`reins.ScriptErrorReason`,
 `reins.ScriptErrorReason.of(error)` reads it):
 
@@ -394,7 +421,7 @@ A script's own errors fail the decision with code `internal` and a `data.reason`
 | `not_deterministic` | An action differs from the journal entry at its place (`data.step` is the entry's index). |
 | `unexpected_event` | The event is not the outcome of the pending action (or a start event after the script ran). |
 | `bad_journal` | The state is not a journal (a stray member, an entry that is not one, an unreadable error or evidence). |
-| `bad_arguments` | The script asked for an action it cannot describe: a bad name, arguments that cannot be encoded, an ending it cannot form. The script cannot catch it. |
+| `bad_arguments` | The script asked for an action it cannot describe: a bad name, arguments that cannot be encoded, an ending it cannot form, a spawn without children or with a child that is not a child specification, a join whose runs are given but empty, name a run twice or hold a value that is not a run ID, a `max_rounds` that is not an integer. The script cannot catch it. |
 | `awaited_outside` | The script awaited something other than its context. |
 | `journal_limit` | The new state would exceed the bound (`data.limit`, `data.size`); a finish the gate rejected is measured too. |
 
@@ -458,7 +485,7 @@ Loops are `coding.repair()`, `coding.review()`, `reins.builtin_loop(name)`, `rei
 `connect`) and serves what the configuration needs: host controllers of the loop, host tools, `served_model`
 models and `served_policy` policies. `agent.start_with(task, run_id)` starts a run with an ID the host chose, so a
 host that lost a `start` reply can send it again (`conflict`, `run_exists`, starts nothing twice). The runtime the
-agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`, `verify`, `budget` or `children`), and
+agent starts offers only the capabilities the loop's served controllers handle (a `Script` loop: no `signal`, `verify` or `budget`), and
 an agent refuses a connection that negotiated more. A `Run` handle carries every host operation for its run;
 `agent.run(run_id)` makes one for an existing run.
 
@@ -528,6 +555,21 @@ survives a restart of the runtime (see [above](#over-http)). With `policies=` it
 does. It serves until SIGTERM or SIGINT, then stops leasing and cancels what is in flight as `serve` does at the end of
 its input. `serve_http_async(..., stop=event)` is the same on a running loop.
 
+**Isolation.** A tool declares the isolation it requires with `isolation=` (`reins.Isolation.PROCESS`,
+`reins.Isolation.SANDBOX`), and since revision 1.4 the runtime contains a process worker as a whole, at the
+highest level that the tools it serves declare (protocol section 10.12). **A worker that serves a `sandbox` tool
+takes the network away from all of its tools**: they all run without network, with a file system that is
+read-only except the run's workspaces (those that exist when the worker starts) and a private temporary
+directory, and with an empty home directory. Put tools that need the network (a download, a package index, a web
+API) in another worker. The runtime learns the level from the worker's `hello`: it starts the worker at `process`,
+and when the answer lists a `sandbox` tool it starts the worker again in the sandbox and requires the same answer,
+so the worker's code before `serve` runs once outside the sandbox and must not depend on where it runs.
+`sandbox` is provided on Linux only; elsewhere such a worker's start fails with `isolation_unavailable`. A remote
+worker (`serve_http`) runs in a process the runtime did not start: its tools' levels are its own claims, which a
+runtime may refuse (`not_contained`). So are the levels of tools this host serves: a runtime started with
+`isolation_claims="refuse"` disables them with `isolation_unavailable` and `data.reason` `not_contained` before its
+policy is asked, and never invokes them.
+
 ## Tests
 
 `cd bindings/python && python3 -m pytest -q` runs everything, offline, without credentials, a terminal or
@@ -549,12 +591,14 @@ Every line the binding sends in the tests is validated against the protocol's sc
 |---|---|
 | `test_json.py`, `test_schema.py` | RFC 8785 canonical JSON, strict parsing, `serde_json` number text, unpaired surrogates found by path, the line splitter and encoder at 16 MiB, the schema validator against the protocol's fixtures, schema drift. |
 | `test_client.py` | `hello`, capabilities, `start`, `events`, typed events, idempotent `cancel`, `run_exists`, `not_found`, the synchronous client; the release test "run without a terminal": a host program in a new session, with standard input at end of file and an empty environment, answers an approval through the API and prints the structured result. |
-| `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
+| `test_run.py` | A script served through the runtime with host tools (progress), host models (deltas), a host policy that defers, approvals and inputs, emits and checkpoints; closing and abandoning subscriptions; `signal`, `cancel` and abandoned waits; `unsupported_capability` for a script's signals; 24 concurrent runs; the verification gate; finding the runtime and runtime flags; `isolation_claims="refuse"` disabling a host tool that declares process isolation (`not_contained`), which runs by default; a runtime that refuses its arguments; `resume` of a SQLite run in a second process; the runtime killed in the middle of calls. |
 | `test_fake.py` | A fake runtime over a socket pair (`aio.attach`): lines of 16 MiB and one byte more, `unsupported_version`, `unsupported_op`, `invalid_message` with `data.path`, decide without `op`, ignored cancels and replies, connection faults, unknown event types and members, ephemeral floods, no deltas after `cancel`, handlers that raise, return bad codes, values, evidence or data, block, or ignore their deadline, duplicate request IDs, artifact reads that are not the artifact, `wait` near its deadline (one `result` request), every registry code; a served controller cancelled at the `deadline_ms` of its decide request. |
 | `test_vdiff_fixtures.py`, `test_vdiff.py` | Every case of `protocol/fixtures/vdiff` (each file's digest checked against `MANIFEST.json`): `check` agrees with `apply_to`, the tree after it or the refusal with its `data` and the directory unchanged, applying twice is `stale_revision` with every path; malformed literals, lengths, base85 lines and groups, header numbers of thousands of digits, unpaired surrogate escapes (refused at step 1, also in a path step 2 would refuse), `1.0` or `true` for the version, repeated members, a mode that is a list, bytes that are not UTF-8; White_Space and format characters at the end of paths; a symlinked root, link loops; a sparse file over 1 GiB (`too_large`); a named pipe (`not_regular`); a write that fails at each step (no temporary file left, the written paths reported as stale); every NTFS and HFS+ alias of `.git` refused as a path and as a link's target (names that only look alike apply), a link target with a NUL byte refused as `bad_path`; a directory replaced by a link outside the root just before a mkdir, a temporary, a rename or a deletion refused there as `bad_path`, with nothing written or deleted outside; the Windows names and links refused with the Windows rules on; `verified_diff` against a fake runtime (`digest_mismatch` and `bad_format` with `data.ref`) and, with the sync client, on a run that modifies, creates and deletes files in a disposable workspace, applied to a copy of its source. |
 | `test_script.py` | The plan's `port_package` decision by decision, structured model requests, trials, emits, task parameters, foreign awaits, scripts that raise, return nothing or catch their suspension, the verification gate, the journal bound. |
 | `test_script_fixtures.py` | The conversations of `protocol/fixtures/journal/` replayed through `reins.Script` running the reference script `journal-echo` (section 6.8.8), reply by reply, and the digests of `args-digests.json`; the journal bound (clamped to 1 KiB..8 MiB, measured as RFC 8785 text), every `data.reason`, `bad_arguments` that a script cannot catch, unreadable journal entries, stray state members named in code point order, a journal of 70,000 entries replayed in bounded time. |
-| `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
+| `test_script_children.py` | `spawn`, `join` and `mcp_call` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds (0, negative, 1, 3, 65 and the default), requests that cannot be read returned as the tool's error, the error of an input. |
+| `test_children_runtime.py` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcp_call` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
+| `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, spawns and joins, MCP tools that ask for input, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
 | `test_agent.py` | The composed configuration of the plan's sketch, composition errors, a store with a given client, `start_with` with a host-chosen ID, an agent that repairs a file in a disposable workspace with `coding.repair`, a served model and a host `parity` check, reviewer options, a script loop that refuses signals, capability narrowing; `tools.DISCARD` (`workspace.discard`, revision 1.4) granting `fs.write`. |
 | `test_worker.py` | A Python worker (`tests/workers/sample_worker.py`) started by the runtime: its script controller, tool and model complete a run. The same worker driven line by line: `hello`, malformed lines on standard error, `invalid_message`, `unsupported_op`, `unsupported_version`, concurrency, `cancel`, `deadline_exceeded`, streamed deltas, `unsupported_capability`, `not_found`, a `print` kept off the protocol; exit at end of input once a thread handler honours `call.cancelled`, and after the grace with a thread that does not stop. |
 | `test_mixed.py` | Workers of two languages in one run: a Python controller worker (`tests/workers/mixed_controller_worker.py`) whose run uses a TypeScript tool worker (`bindings/typescript/test/workers/text-tool-worker.ts`) and the built-in workspace tools, both started by the runtime from `config.workers`; skipped, saying why, without a Node that strips TypeScript types (22.18 or later). `tests/workers/text_tool_worker.py` is the Python tool worker that the TypeScript and Go mixed-language tests use. |
@@ -583,4 +627,5 @@ fixture. G4 (a decide request carries no deadline), G8 (the journal format is sp
 revision 1.4: the capability `deadline` ([above](#serving-controllers-tools-models-and-policies)), section 6.8
 ([Script controllers](#script-controllers)) and the worker capability `durable_leases` ([Over HTTP](#over-http)).
 Step 8 also closed P3 (`reins.vdiff`: the binding applies a verified diff itself) and the worker side of H1 (policies
-served by workers and remote workers, `worker_policy`; [Workers](#workers)).
+served by workers and remote workers, `worker_policy`; [Workers](#workers)), and phase 3 gave scripts child runs
+(`spawn`, `join`) and MCP tools that ask for input (`mcp_call`; [Script controllers](#script-controllers)).

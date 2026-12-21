@@ -35,7 +35,7 @@
     },
     "WorkspaceId": {"description": "Identifier of a workspace handle, scoped to a run.", "$ref": "#/$defs/Id"},
     "RevisionId": {
-      "description": "Identifier of one content state of a workspace. Within a run, equal revision identifiers imply identical workspace content.",
+      "description": "Identifier of one content state of a workspace. Within a run and its descendants, equal revision identifiers imply identical workspace content.",
       "$ref": "#/$defs/Id"
     },
     "LeaseId": {
@@ -74,7 +74,7 @@
       "uniqueItems": true
     },
     "IsolationLevel": {
-      "description": "Minimum isolation a tool requires: `none` (may run inside a trusted process), `process` (a child process with a scrubbed environment, confined working directory, timeout and output cap) or `sandbox` (filesystem and network containment).",
+      "description": "Minimum isolation a tool requires: `none` (may run inside a trusted process), `process` (a separate process with a scrubbed environment, its own process group, a deadline and output caps, ended with the runtime) or `sandbox` (also: no network, its own process namespace, and a file system that is read-only outside the call's workspace and a private temporary directory, with the home directory hidden).",
       "enum": ["none", "process", "sandbox"]
     },
     "RunStatus": {

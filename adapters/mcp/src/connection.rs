@@ -6,8 +6,10 @@
 //! * A line that is not a JSON-RPC 2.0 message ends the connection: every request in flight
 //!   fails and the process is killed. A response that is malformed in itself fails only its
 //!   request.
-//! * Requests from the server are answered: `ping` with an empty result, anything else with
-//!   "method not found" (this client declares no capabilities).
+//! * Requests from the server are answered in a legacy session only: `ping` with an empty result,
+//!   `roots/list` with the roots of the calls in flight when roots are enabled, anything else
+//!   with "method not found" (legacy sampling and elicitation are not served: their answer would
+//!   have to come from a human or a model inside the open call).
 //! * Notifications: `notifications/progress` goes to the progress sink of its request,
 //!   `notifications/message` to the diagnostics, the rest is ignored.
 
@@ -27,10 +29,11 @@ use tokio::task::JoinHandle;
 use crate::config::Diagnostics;
 use crate::content::cut;
 use crate::jsonrpc::{self, Incoming, RpcError};
-use crate::process::{self, GroupGuard, Launch, Signal};
+use crate::link::HttpFailure;
+use crate::process::{self, Containment, GroupGuard, Launch, Signal};
 
 /// How much of a name the server chose (a method, an id, a logger) a diagnostic shows.
-const SHOWN_NAME_BYTES: usize = 256;
+pub(crate) const SHOWN_NAME_BYTES: usize = 256;
 /// How much of the message of a progress notification is passed on.
 const PROGRESS_MESSAGE_BYTES: usize = 1024;
 /// How many bytes of answers to the server's requests may wait to be written. A server that
@@ -38,7 +41,7 @@ const PROGRESS_MESSAGE_BYTES: usize = 1024;
 pub(crate) const MAX_ANSWER_BACKLOG: usize = 1024 * 1024;
 /// How many ignored requests from the server (outside a legacy session) are reported as
 /// diagnostics; the rest are ignored silently.
-const REPORTED_IGNORED_REQUESTS: usize = 8;
+pub(crate) const REPORTED_IGNORED_REQUESTS: usize = 8;
 
 /// A line for the server's input.
 struct Line {
@@ -67,6 +70,9 @@ pub(crate) enum Reply {
     Malformed(String),
     /// The connection ended before a response arrived.
     Gone(Ended),
+    /// The request failed at the HTTP level (Streamable HTTP only).
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    Http(HttpFailure),
 }
 
 /// Why a connection ended.
@@ -82,6 +88,14 @@ pub(crate) enum Ended {
     InputClosed,
     /// The client stopped it.
     Stopped,
+    /// Streamable HTTP: the response stream of one request ended without its response. The link
+    /// itself is still usable.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    Dropped,
+    /// Streamable HTTP: the server answered a request of the legacy session with 404, so the
+    /// session ended; the request was not processed and the next call opens a new session.
+    #[cfg_attr(not(feature = "http"), allow(dead_code))]
+    SessionExpired,
 }
 
 impl Ended {
@@ -96,6 +110,8 @@ impl Ended {
                 )
             }
             Ended::Stopped => format!("{label} was stopped"),
+            Ended::Dropped => format!("{label} closed the response stream without a response"),
+            Ended::SessionExpired => format!("{label} ended the session (HTTP 404)"),
         }
     }
 }
@@ -112,6 +128,8 @@ struct State {
     next_id: u64,
     pending: HashMap<u64, oneshot::Sender<Reply>>,
     progress: HashMap<u64, DeltaSink>,
+    /// The roots of the calls in flight, by request id (when roots are answered).
+    roots: HashMap<u64, Vec<Value>>,
     ended: Option<Ended>,
     /// Whether a JSON array of messages (a batch, MCP 2025-03-26 only) is accepted.
     batches: bool,
@@ -119,6 +137,8 @@ struct State {
     /// 2026-07-28 the client MUST NOT write responses on stdio (and the server MUST NOT write
     /// requests), and before the era is known nothing is answered either.
     answers: bool,
+    /// Whether `roots/list` is answered (with the roots of the calls in flight).
+    answer_roots: bool,
     /// How many requests from the server were ignored so far (only the first
     /// [`REPORTED_IGNORED_REQUESTS`] are reported).
     ignored: usize,
@@ -155,6 +175,7 @@ impl Shared {
             }
             state.ended = Some(how.clone());
             state.progress.clear();
+            state.roots.clear();
             std::mem::take(&mut state.pending)
         };
         for (_, reply) in pending {
@@ -166,6 +187,7 @@ impl Shared {
         let waiting = id.as_u64().and_then(|id| {
             let mut state = self.lock();
             state.progress.remove(&id);
+            state.roots.remove(&id);
             state.pending.remove(&id)
         });
         match waiting {
@@ -180,50 +202,68 @@ impl Shared {
     }
 
     fn progress(&self, params: Option<&Value>) {
-        let Some(params) = params.and_then(Value::as_object) else {
-            return;
-        };
-        let Some(token) = params.get("progressToken").and_then(Value::as_u64) else {
-            return;
-        };
-        let Some(progress) = params.get("progress").filter(|value| value.is_number()) else {
-            self.say("discarded a progress notification without a numeric progress");
-            return;
-        };
-        let sink = self.lock().progress.get(&token).cloned();
-        let Some(sink) = sink else { return };
-        let mut delta = json!({"progress": progress});
-        if let Some(total) = params.get("total").filter(|value| value.is_number()) {
-            delta["total"] = total.clone();
+        match progress_delta(params) {
+            Err(reason) => self.say(reason),
+            Ok(None) => {}
+            Ok(Some((token, delta))) => {
+                let sink = self.lock().progress.get(&token).cloned();
+                if let Some(sink) = sink {
+                    sink.send(delta);
+                }
+            }
         }
-        if let Some(message) = params.get("message").and_then(Value::as_str) {
-            delta["message"] = Value::String(cut(message, PROGRESS_MESSAGE_BYTES).to_owned());
-        }
-        sink.send(delta);
     }
 
     fn log_message(&self, params: Option<&Value>) {
-        let params = params.and_then(Value::as_object);
-        let level = params
-            .and_then(|params| params.get("level"))
-            .and_then(Value::as_str)
-            .map(|level| cut(level, SHOWN_NAME_BYTES))
-            .unwrap_or("info");
-        let logger = params
-            .and_then(|params| params.get("logger"))
-            .and_then(Value::as_str)
-            .map(|logger| format!(" {}", cut(logger, SHOWN_NAME_BYTES)))
-            .unwrap_or_default();
-        let data = params
-            .and_then(|params| params.get("data"))
-            .map(|data| match data {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            })
-            .unwrap_or_default();
-        let data = cut(&data, process::STDERR_LINE_BYTES);
-        self.say(&format!("log {level}{logger}: {data}"));
+        self.say(&log_line(params));
     }
+}
+
+/// The progress token (a request id of this client) and the delta of a `notifications/progress`;
+/// `Ok(None)` for a token that is not one of ours, `Err` for a notification without a numeric
+/// progress.
+pub(crate) fn progress_delta(params: Option<&Value>) -> Result<Option<(u64, Value)>, &'static str> {
+    let Some(params) = params.and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let Some(token) = params.get("progressToken").and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    let Some(progress) = params.get("progress").filter(|value| value.is_number()) else {
+        return Err("discarded a progress notification without a numeric progress");
+    };
+    let mut delta = json!({"progress": progress});
+    if let Some(total) = params.get("total").filter(|value| value.is_number()) {
+        delta["total"] = total.clone();
+    }
+    if let Some(message) = params.get("message").and_then(Value::as_str) {
+        delta["message"] = Value::String(cut(message, PROGRESS_MESSAGE_BYTES).to_owned());
+    }
+    Ok(Some((token, delta)))
+}
+
+/// The diagnostic line of a `notifications/message`, its parts cut to their bounds.
+pub(crate) fn log_line(params: Option<&Value>) -> String {
+    let params = params.and_then(Value::as_object);
+    let level = params
+        .and_then(|params| params.get("level"))
+        .and_then(Value::as_str)
+        .map(|level| cut(level, SHOWN_NAME_BYTES))
+        .unwrap_or("info");
+    let logger = params
+        .and_then(|params| params.get("logger"))
+        .and_then(Value::as_str)
+        .map(|logger| format!(" {}", cut(logger, SHOWN_NAME_BYTES)))
+        .unwrap_or_default();
+    let data = params
+        .and_then(|params| params.get("data"))
+        .map(|data| match data {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default();
+    let data = cut(&data, process::STDERR_LINE_BYTES);
+    format!("log {level}{logger}: {data}")
 }
 
 /// The controls of the task that owns the process.
@@ -252,7 +292,7 @@ impl Connection {
         diagnostics: Option<Diagnostics>,
         grace: Duration,
     ) -> Result<Arc<Self>, String> {
-        let mut child = launch.spawn()?;
+        let (mut child, containment) = launch.spawn()?;
         let pid = child.id();
         let stdin = child
             .stdin
@@ -270,9 +310,11 @@ impl Connection {
                 next_id: 1,
                 pending: HashMap::new(),
                 progress: HashMap::new(),
+                roots: HashMap::new(),
                 ended: None,
                 batches: false,
                 answers: false,
+                answer_roots: false,
                 ignored: 0,
             }),
             answers_queued: AtomicUsize::new(0),
@@ -287,7 +329,7 @@ impl Connection {
         let (outbox, queue) = mpsc::unbounded_channel::<Line>();
         tokio::spawn(write(stdin, queue, shared.clone(), controls.clone()));
         let supervisor = tokio::spawn(supervise(
-            child,
+            (child, containment),
             stdout,
             stderr,
             shared.clone(),
@@ -319,20 +361,25 @@ impl Connection {
         self.shared.lock().batches = true;
     }
 
-    /// Answer requests from the server from now on (a legacy session): `ping` with `{}`, any
-    /// other with -32601. Until then they are ignored.
-    pub fn answer_requests(&self) {
-        self.shared.lock().answers = true;
+    /// Answer requests from the server from now on (a legacy session): `ping` with `{}`,
+    /// `roots/list` with the roots of the calls in flight when `roots`, any other with -32601.
+    /// Until then they are ignored.
+    pub fn answer_requests(&self, roots: bool) {
+        let mut state = self.shared.lock();
+        state.answers = true;
+        state.answer_roots = roots;
     }
 
     /// Send a request. With `progress`, the request asks for progress notifications
-    /// (`_meta.progressToken`, which is the request's id) and they go to `progress`. Fails when
-    /// the connection has ended: the request was not sent.
+    /// (`_meta.progressToken`, which is the request's id) and they go to `progress`. `roots` are
+    /// the roots of the call, for `roots/list` requests the server makes while it is in flight.
+    /// Fails when the connection has ended: the request was not sent.
     pub fn call(
         &self,
         method: &str,
         mut params: Map<String, Value>,
         progress: Option<DeltaSink>,
+        roots: Option<Vec<Value>>,
     ) -> Result<Call, Ended> {
         let (sender, reply) = oneshot::channel();
         let id = {
@@ -343,6 +390,9 @@ impl Connection {
             let id = state.next_id;
             state.next_id += 1;
             state.pending.insert(id, sender);
+            if let Some(roots) = roots {
+                state.roots.insert(id, roots);
+            }
             if let Some(progress) = progress {
                 state.progress.insert(id, progress);
                 let meta = params
@@ -375,6 +425,7 @@ impl Connection {
         let waiting = {
             let mut state = self.shared.lock();
             state.progress.remove(&id);
+            state.roots.remove(&id);
             state.pending.remove(&id).is_some() && state.ended.is_none()
         };
         if waiting {
@@ -393,6 +444,7 @@ impl Connection {
     pub fn forget(&self, id: u64) {
         let mut state = self.shared.lock();
         state.progress.remove(&id);
+        state.roots.remove(&id);
         state.pending.remove(&id);
     }
 
@@ -473,7 +525,7 @@ async fn write(
 const STDERR_FLUSH: Duration = Duration::from_millis(500);
 
 async fn supervise(
-    mut child: Child,
+    (mut child, containment): (Child, Containment),
     stdout: ChildStdout,
     stderr: Option<JoinHandle<()>>,
     shared: Arc<Shared>,
@@ -501,6 +553,8 @@ async fn supervise(
         wind_down(&mut child, &shared, &controls, grace).await;
     }
     guard.0 = None;
+    // On Windows, closing the server's own job object ends whatever is left of its tree.
+    containment.release();
     if let Some(stderr) = stderr {
         let _ = tokio::time::timeout(STDERR_FLUSH, stderr).await;
     }
@@ -629,8 +683,14 @@ fn handle(
                 }
                 return Ok(());
             }
+            let roots = {
+                let state = shared.lock();
+                state.answer_roots.then(|| roots_in_flight(&state))
+            };
             let line = if method == "ping" {
                 jsonrpc::response(&id, json!({}))
+            } else if let (true, Some(roots)) = (method == "roots/list", roots) {
+                jsonrpc::response(&id, json!({"roots": roots}))
             } else {
                 shared.say(&format!(
                     "sent the request {method:?}, which this client does not serve"
@@ -662,6 +722,17 @@ fn handle(
         },
     }
     Ok(())
+}
+
+/// The distinct roots of the calls in flight.
+fn roots_in_flight(state: &State) -> Vec<Value> {
+    let mut roots: Vec<Value> = Vec::new();
+    for root in state.roots.values().flatten() {
+        if !roots.contains(root) {
+            roots.push(root.clone());
+        }
+    }
+    roots
 }
 
 /// The server closed its output: give it `grace` to exit, then SIGTERM, then SIGKILL. Whatever

@@ -135,10 +135,12 @@ string_enum! {
     IsolationLevel, kind = "isolation level" {
         /// The tool may run inside a trusted process.
         None = "none",
-        /// A child process with a scrubbed environment, confined working directory, timeout and
-        /// output cap.
+        /// A separate process with a scrubbed environment, its own process group, a deadline and
+        /// output caps, ended with the runtime (section 10.12).
         Process = "process",
-        /// Filesystem and network containment.
+        /// Everything of `process`, and also: no network, its own process namespace, and a file
+        /// system that is read-only outside the call's workspace and a private temporary
+        /// directory, with the home directory hidden (section 10.12).
         Sandbox = "sandbox",
     }
 }

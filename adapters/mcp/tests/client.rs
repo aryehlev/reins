@@ -453,11 +453,21 @@ async fn tool_errors_carry_the_servers_words() {
         assert_eq!(cause.code, ErrorCode::InvalidMessage, "{tool}");
     }
 
+    // It keeps answering with an InputRequiredResult that asks for nothing but holds a request
+    // state: the call is made again with the state, at most input_rounds (8) times.
     let error = invoke(&fx.tool("input_required"), json!({}))
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::ToolFailed);
-    assert_eq!(error.data_member("reason").unwrap(), "input_required");
+    assert_eq!(
+        error.data_member("reason").unwrap(),
+        "input_rounds_exceeded"
+    );
+    assert_eq!(error.data_member("limit").unwrap(), 8);
+    assert_eq!(
+        error.data_member("bound").unwrap(),
+        "mcp.servers.fx.input_rounds"
+    );
 
     // None of this stopped the server.
     assert_eq!(fx.server.starts(), 1);

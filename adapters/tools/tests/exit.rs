@@ -16,21 +16,23 @@ use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::controller::{Controller, DecideCall, Decision, FnController};
 use reins_core::engine::Engine;
 use reins_core::model::ScriptedProvider;
-use reins_core::store::{MemoryStore, Store};
+use reins_core::store::{Commit, LeaseChange, MemoryStore, Store};
 use reins_core::testing::{Fault, FaultyStore};
 use reins_core::time::{Clock, ManualClock};
 use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_core::wire::SchemaCheck;
 use reins_core::workspace::{Workspace, WorkspaceProvider};
+use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{EffectClass, RunStatus, ToolSpec, WorkspaceKind};
 use reins_protocol::config::RunConfig;
 use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::host::{
-    ApprovalResponse, PendingRequest, ResolveResponse, ResultResult, StartParams, Task,
+    ApprovalResponse, PendingApproval, PendingRequest, ResolveResponse, ResultResult, StartParams,
+    Task,
 };
-use reins_protocol::ident::{RunId, WorkspaceId};
-use reins_protocol::ErrorObject;
-use reins_tools::tools::ApplyPatch;
+use reins_protocol::ident::{ArtifactId, RunId, WorkspaceId};
+use reins_protocol::{ErrorCode, ErrorObject};
+use reins_tools::tools::{ApplyPatch, ReadTool, WriteTool};
 use reins_tools::{
     ArtifactSink, CheckProfile, CheckTool, Counts, DirWorkspaces, Executor, StoreArtifacts,
 };
@@ -822,4 +824,536 @@ async fn a_crash_at_any_write_never_applies_the_patch_twice() {
     // applied but before its result was recorded.
     assert!(outcomes.contains("not_applied"), "{outcomes:?}");
     assert!(outcomes.contains("applied"), "{outcomes:?}");
+}
+
+// ----------------------------------------------------------------------------------------
+// Child runs (revision 1.4, children C11 and C18): children produce checked patches, the
+// parent applies them with `workspace.apply_patch` and `diff_ref`, and resolves a conflict
+// ----------------------------------------------------------------------------------------
+
+const LEFT: &str = "a, edited on the left\n";
+const RIGHT: &str = "b, edited on the right\n";
+const ONE: &str = "c, as one wrote it\n";
+const TWO: &str = "c, as two wrote it\n";
+/// The check `tests` of the tree: every text file ends with a newline.
+const FILE_TESTS: &str = "import pathlib\nimport unittest\n\n\nclass FilesTest(unittest.TestCase):\n    def test_lines_end(self):\n        for path in sorted(pathlib.Path('.').glob('*.txt')):\n            self.assertTrue(path.read_text().endswith('\\n'), path)\n\n\nif __name__ == '__main__':\n    unittest.main()\n";
+
+/// A repository with `a.txt`, `b.txt`, `c.txt` and the test of the check `tests`.
+fn tree_repo() -> Repo {
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("checkout");
+    fs::create_dir_all(&original).unwrap();
+    for (name, content) in [
+        ("a.txt", "a\n"),
+        ("b.txt", "b\n"),
+        ("c.txt", "c\n"),
+        ("test_files.py", FILE_TESTS),
+    ] {
+        fs::write(original.join(name), content).unwrap();
+    }
+    Repo {
+        original: fs::canonicalize(&original).unwrap(),
+        state: dir.path().join("state"),
+        _dir: dir,
+    }
+}
+
+/// A child: reads `input.path`, writes `input.content` over it (bound to the digest it read),
+/// runs the check `tests` unless `input.check` is false, and finishes with what it wrote. Any
+/// other event fails it.
+fn editor() -> FnController {
+    FnController::new(|call: DecideCall| -> Result<Decision, ErrorObject> {
+        let input = &call.input;
+        let wrote = json!({"type": "finish", "output": {"path": input["path"], "content": input["content"]}});
+        let next = match &call.event {
+            ControllerEvent::Start => {
+                json!({"type": "tool", "name": "workspace.read", "args": {"path": input["path"]}})
+            }
+            ControllerEvent::Tool {
+                name,
+                result: Ok(output),
+            } if name.as_str() == "workspace.read" => json!({"type": "tool", "name": "workspace.write", "args": {
+                "path": input["path"], "content": input["content"], "base_hash": output.value["digest"]
+            }}),
+            ControllerEvent::Tool {
+                name,
+                result: Ok(_),
+            } if name.as_str() == "workspace.write" => {
+                if input["check"] == false {
+                    wrote
+                } else {
+                    json!({"type": "tool", "name": "check", "args": {"name": "tests"}})
+                }
+            }
+            ControllerEvent::Tool {
+                name,
+                result: Ok(output),
+            } if name.as_str() == "check" && output.value["passed"] == true => wrote,
+            other => {
+                json!({"type": "fail", "error": {"code": "blocked", "message": format!("unexpected {}", serde_json::to_value(other).unwrap())}})
+            }
+        };
+        Ok(Decision::new(call.state.clone(), action(next)))
+    })
+    .with_capabilities(CapabilitySet::all())
+}
+
+fn spawn(children: Value) -> Value {
+    json!({"type": "spawn", "children": children})
+}
+
+fn edit(key: &str, path: &str, content: &str) -> Value {
+    json!({"key": key, "controller": "editor", "input": {"path": path, "content": content}})
+}
+
+/// Apply the diff of a joined child with `workspace.apply_patch` and `diff_ref`.
+fn take(joined: &Value) -> Value {
+    json!({"type": "tool", "name": "workspace.apply_patch", "args": {
+        "diff_ref": {"run": joined["run"], "ref": joined["diffs"][0]["ref"]}
+    }})
+}
+
+/// A parent that runs `script`: at step `n` (the start is step 0) it records the event it
+/// received in `state.events` and takes the action `script(n, events, state)`; at the end it
+/// finishes with the events.
+fn scripted_parent(
+    script: impl Fn(u64, &Value, &mut Map<String, Value>) -> Value + Send + Sync + 'static,
+) -> FnController {
+    FnController::new(move |call: DecideCall| -> Result<Decision, ErrorObject> {
+        let mut state = call.state.clone();
+        let step = state.get("step").and_then(Value::as_u64).unwrap_or(0);
+        let mut events = state.get("events").cloned().unwrap_or_else(|| json!([]));
+        if step > 0 {
+            events
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::to_value(&call.event).unwrap());
+        }
+        state.insert("step".into(), json!(step + 1));
+        let next = script(step, &events, &mut state);
+        state.insert("events".into(), events);
+        Ok(Decision::new(state, action(next)))
+    })
+    .with_capabilities(CapabilitySet::all())
+}
+
+/// An engine for trees of runs over `store`: the parent controller `parent`, the child
+/// controller `editor`, and the built-in tools `workspace.read`, `workspace.write`,
+/// `workspace.apply_patch` (reading diff_refs through `StoreArtifacts`) and `check`.
+async fn tree_engine(
+    store: Arc<dyn Store>,
+    state: &Path,
+    parent: FnController,
+    check: &Arc<SchemaCheck>,
+) -> Engine {
+    let executor = Arc::new(Executor::new());
+    let workspaces = DirWorkspaces::builder(state)
+        .executor(executor.clone())
+        .build()
+        .unwrap();
+    let sink: Arc<dyn ArtifactSink> = StoreArtifacts::new(store.clone());
+    let tests = CheckTool::new(executor.clone())
+        .detect(false)
+        .profile(
+            CheckProfile::new("tests", &["python3", "-m", "unittest", "-q"])
+                .counts(Counts::Unittest)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .timeout_ms(60_000),
+        )
+        .unwrap()
+        .artifacts(sink.clone());
+    Engine::builder()
+        .store(store)
+        .workspaces(Arc::new(workspaces) as Arc<dyn WorkspaceProvider>)
+        .clock(Arc::new(ManualClock::at_example_time()))
+        .tap(check.clone())
+        .isolation(&executor.available().await)
+        .watch_ms(20)
+        .controller("parent", Arc::new(parent))
+        .controller("editor", Arc::new(editor()))
+        .tool(Arc::new(ReadTool))
+        .tool(Arc::new(WriteTool))
+        .tool(Arc::new(ApplyPatch::new(Some(sink))))
+        .tool(Arc::new(tests))
+        .build()
+        .unwrap()
+}
+
+fn tree_params(run: &str, original: &Path, kind: WorkspaceKind, extra: Value) -> StartParams {
+    let mut config = json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "parent"},
+        "tools": ["workspace.read", "workspace.write", "workspace.apply_patch", "check"],
+        "policy": {"default": "allow"},
+        "grants": ["fs.read", "fs.write", "exec"],
+        "budget": {"max_steps": 100}
+    });
+    for (key, member) in extra.as_object().unwrap() {
+        config[key] = member.clone();
+    }
+    let mut task = Task::new(json!({}));
+    task.workspace = Some(DirWorkspaces::spec(
+        kind,
+        original,
+        vec![EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec],
+    ));
+    StartParams {
+        task,
+        config: serde_json::from_value(config).unwrap(),
+        run: Some(RunId::new(run).unwrap()),
+    }
+}
+
+/// Settle `run`, allowing every approval it asks for; the approvals, in order.
+async fn allowing(engine: &Engine, run: &RunId) -> (ResultResult, Vec<PendingApproval>) {
+    let mut approvals = Vec::new();
+    loop {
+        let result = settle(engine, run).await;
+        if result.status != RunStatus::AwaitingApproval {
+            return (result, approvals);
+        }
+        for pending in engine.pending(run).await.unwrap() {
+            if let PendingRequest::Approval(approval) = pending {
+                engine
+                    .resolve(
+                        run,
+                        &approval.id,
+                        ResolveResponse::Approval(ApprovalResponse::allow()),
+                    )
+                    .await
+                    .unwrap();
+                approvals.push(approval);
+            }
+        }
+    }
+}
+
+async fn all_events(engine: &Engine, run: &RunId) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = engine.events(run, after, Some(1000), None).await.unwrap();
+        if page.events.is_empty() {
+            return events;
+        }
+        after = page.next;
+        events.extend(
+            page.events
+                .iter()
+                .map(|event| serde_json::to_value(event).unwrap()),
+        );
+    }
+}
+
+fn count(events: &[Value], kind: &str) -> usize {
+    events.iter().filter(|event| event["type"] == kind).count()
+}
+
+/// The plan's exit test (children C18): two children produce checked patches, the parent
+/// applies both; two more rewrite the same file, the second patch is a conflict
+/// (`stale_revision`), and a third child merges both versions. The parent finishes on the
+/// merge's joined evidence and runs no check of its own.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn children_produce_checked_patches_and_the_controller_resolves_a_conflict() {
+    if !python() {
+        return;
+    }
+    let repo = tree_repo();
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let check = Arc::new(SchemaCheck::new());
+    // Every action succeeds but the apply of the second overlapping patch (step 8).
+    let parent = scripted_parent(|step, events, state| {
+        let event = events
+            .as_array()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        if step > 0 && event.get("error").is_some() != (step == 8) {
+            return json!({"type": "fail", "error": {"code": "blocked", "message": format!("unexpected at step {step}: {event}")}});
+        }
+        let children = event["value"]["children"].clone();
+        match step {
+            0 => spawn(json!([
+                edit("left", "a.txt", LEFT),
+                edit("right", "b.txt", RIGHT)
+            ])),
+            1 | 5 | 9 => json!({"type": "join"}),
+            2 => {
+                state.insert("first".into(), children.clone());
+                take(&children[0])
+            }
+            3 => take(&state["first"][1]),
+            4 => spawn(json!([
+                edit("one", "c.txt", ONE),
+                edit("two", "c.txt", TWO)
+            ])),
+            6 => {
+                state.insert("second".into(), children.clone());
+                take(&children[0])
+            }
+            7 => take(&state["second"][1]),
+            8 => {
+                // The conflict: a child merges what `two` wrote into what `one` left.
+                let ours = state["second"][0]["output"]["content"].as_str().unwrap();
+                let theirs = state["second"][1]["output"]["content"].as_str().unwrap();
+                spawn(json!([edit("merge", "c.txt", &format!("{ours}{theirs}"))]))
+            }
+            10 => take(&children[0]),
+            11 => json!({"type": "finish", "output": events}),
+            _ => json!({"type": "fail", "error": {"code": "blocked", "message": "out of steps"}}),
+        }
+    });
+    let engine = tree_engine(store.clone(), &repo.state, parent, &check).await;
+    let run = RunId::new("tree").unwrap();
+    let policy = json!({"default": "allow", "rules": [{"tool": "workspace.apply_patch", "decision": "defer"}]});
+    engine
+        .start(tree_params(
+            run.as_str(),
+            &repo.original,
+            WorkspaceKind::Local,
+            json!({"policy": policy, "verify": {"require": ["tests"]}}),
+        ))
+        .await
+        .unwrap();
+    let (result, approvals) = allowing(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:#?}");
+    let events = result.output.clone().unwrap();
+    let events = events.as_array().unwrap();
+
+    // 1-2: two children from R0, each with one diff from R0 and passing evidence at its own
+    // final revision.
+    let first = events[1]["value"]["children"].as_array().unwrap();
+    let r0 = first[0]["diffs"][0]["base_revision"].clone();
+    for joined in first {
+        assert_eq!(joined["status"], "completed", "{joined}");
+        assert_eq!(joined["diffs"].as_array().unwrap().len(), 1, "{joined}");
+        assert_eq!(joined["diffs"][0]["base_revision"], r0);
+        assert_eq!(joined["evidence"][0]["name"], "tests");
+        assert_eq!(joined["evidence"][0]["passed"], true);
+        assert_eq!(
+            joined["evidence"][0]["revision"],
+            joined["diffs"][0]["revision"]
+        );
+    }
+    // 3: applying the left diff gives the left child's revision: equal content, equal revision
+    // across runs. The right one touches another file and applies on top.
+    assert_eq!(events[2]["value"]["base_revision"], r0);
+    assert_eq!(
+        events[2]["value"]["revision"],
+        first[0]["diffs"][0]["revision"]
+    );
+    let r2 = events[3]["value"]["revision"].clone();
+    assert_ne!(r2, first[1]["diffs"][0]["revision"]);
+    // 4-5: two children from R2 rewrite the same file; the first applies, the second is a
+    // conflict that names the overlap, the base and the current revision, and changes nothing.
+    let second = events[5]["value"]["children"].as_array().unwrap();
+    assert_eq!(second[0]["diffs"][0]["base_revision"], r2);
+    assert_eq!(second[1]["diffs"][0]["base_revision"], r2);
+    let r3 = events[6]["value"]["revision"].clone();
+    assert_eq!(r3, second[0]["diffs"][0]["revision"]);
+    let conflict = &events[7]["error"];
+    assert_eq!(conflict["code"], "stale_revision", "{conflict}");
+    assert_eq!(conflict["data"]["paths"], json!(["c.txt"]));
+    assert_eq!(conflict["data"]["expected"], r2);
+    assert_eq!(conflict["data"]["actual"], r3);
+    // 6-7: the merge starts from R3, and its diff applies to the unchanged parent, which gets
+    // the merge's revision M.
+    let merge = events[9]["value"]["children"][0].clone();
+    assert_eq!(merge["status"], "completed", "{merge}");
+    assert_eq!(merge["diffs"][0]["base_revision"], r3);
+    let m = merge["diffs"][0]["revision"].clone();
+    assert_eq!(events[10]["value"]["revision"], m);
+
+    // The run's result leads from R0 to M and carries the merge's joined evidence, which
+    // passed the gate: the parent ran no check of its own.
+    assert_eq!(result.diffs.len(), 1);
+    assert_eq!(json!(result.diffs[0].base_revision), r0);
+    assert_eq!(json!(result.diffs[0].revision), m);
+    let merge_run = merge["run"].as_str().unwrap();
+    let item = result
+        .evidence
+        .iter()
+        .find(|item| json!(item.revision) == m)
+        .expect("the merge's evidence");
+    assert!(item.passed);
+    assert_eq!(item.name.as_str(), "tests");
+    assert!(item.effect.as_str().starts_with(&format!("{merge_run}/")));
+    assert_eq!(serde_json::to_value(item).unwrap(), merge["evidence"][0]);
+    assert!(result
+        .evidence
+        .iter()
+        .all(|item| item.effect.as_str().contains('/')));
+
+    // The local repository holds the merged content; the children's workspaces were their own.
+    assert_eq!(
+        fs::read_to_string(repo.original.join("a.txt")).unwrap(),
+        LEFT
+    );
+    assert_eq!(
+        fs::read_to_string(repo.original.join("b.txt")).unwrap(),
+        RIGHT
+    );
+    assert_eq!(
+        fs::read_to_string(repo.original.join("c.txt")).unwrap(),
+        format!("{ONE}{TWO}")
+    );
+
+    let log = all_events(&engine, &run).await;
+    let failed: Vec<&Value> = log
+        .iter()
+        .filter(|event| event["type"] == "tool.failed")
+        .collect();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["error"]["code"], "stale_revision");
+    assert_eq!(failed[0]["error"]["data"]["paths"], json!(["c.txt"]));
+    assert_eq!(count(&log, "child.started"), 5);
+    assert_eq!(count(&log, "child.finished"), 5);
+    // Every apply_patch asked for an approval, the conflicting one too: a diff_ref is resolved
+    // when the call executes, after the policy (the engine does not resolve it before the
+    // policy yet). The approval binds the workspace revision; the patch has no patch_ref.
+    assert_eq!(approvals.len(), 5);
+    for approval in &approvals {
+        assert_eq!(approval.tool.as_str(), "workspace.apply_patch");
+        assert_eq!(approval.patch_ref, None);
+        assert_eq!(approval.base_hashes, None);
+    }
+    // Every child completed on its own, with evidence at its own final revision.
+    for joined in first.iter().chain(second).chain([&merge]) {
+        let child = RunId::new(joined["run"].as_str().unwrap()).unwrap();
+        let own = engine.result(&child, None).await.unwrap();
+        assert_eq!(own.status, RunStatus::Completed, "{child}");
+        assert_eq!(own.evidence.len(), 1, "{child}");
+        assert_eq!(
+            Some(&own.diffs[0].revision),
+            own.evidence[0].revision.as_ref(),
+            "{child}"
+        );
+    }
+    check.assert_clean();
+}
+
+/// `diff_ref` names a child the run joined and a diff of its result; `StoreArtifacts` reads
+/// it from the store and checks its digest.
+#[tokio::test]
+async fn diff_refs_name_the_diffs_of_joined_children_only() {
+    let repo = tree_repo();
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let check = Arc::new(SchemaCheck::new());
+    let missing = "diff_0000000000000000";
+    let parent = scripted_parent(move |step, events, state| {
+        let event = events
+            .as_array()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default();
+        let apply = |run: &Value, reference: &Value| json!({"type": "tool", "name": "workspace.apply_patch", "args": {"diff_ref": {"run": run, "ref": reference}}});
+        match step {
+            // A run that is not a child.
+            0 => apply(&json!("nobody"), &json!(missing)),
+            1 => spawn(
+                json!([{"key": "left", "controller": "editor", "input": {"path": "a.txt", "content": LEFT, "check": false}}]),
+            ),
+            // A child that is not joined yet.
+            2 => {
+                let child = event["value"]["children"][0]["run"].clone();
+                state.insert("child".into(), child.clone());
+                apply(&child, &json!(missing))
+            }
+            3 => json!({"type": "join"}),
+            // A diff its result does not list.
+            4 => {
+                state.insert("joined".into(), event["value"]["children"][0].clone());
+                apply(&state["child"], &json!(missing))
+            }
+            5 => take(&state["joined"]),
+            _ => json!({"type": "finish", "output": events}),
+        }
+    });
+    let engine = tree_engine(store.clone(), &repo.state, parent, &check).await;
+    let run = RunId::new("refs").unwrap();
+    engine
+        .start(tree_params(
+            run.as_str(),
+            &repo.original,
+            WorkspaceKind::Disposable,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let result = settle(&engine, &run).await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:#?}");
+    let events = result.output.clone().unwrap();
+    let reasons: Vec<Value> = [0, 2, 4]
+        .into_iter()
+        .map(|index| {
+            let error = &events[index]["error"];
+            assert_eq!(error["code"], "validation_failed", "{error}");
+            json!([error["data"]["path"], error["data"]["reason"]])
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            json!(["/diff_ref/run", "not_joined"]),
+            json!(["/diff_ref/run", "not_joined"]),
+            json!(["/diff_ref/ref", "unknown_diff"]),
+        ]
+    );
+    let joined = &events[3]["value"]["children"][0];
+    assert_eq!(
+        events[5]["value"]["revision"],
+        joined["diffs"][0]["revision"]
+    );
+    assert_eq!(
+        result.diffs[0].revision.as_str(),
+        joined["diffs"][0]["revision"]
+    );
+
+    // Read through the sink directly: the diff of the joined child, then the refusals.
+    let sink = StoreArtifacts::new(store.clone());
+    let child = RunId::new(joined["run"].as_str().unwrap()).unwrap();
+    let reference: ArtifactId = joined["diffs"][0]["ref"].as_str().unwrap().parse().unwrap();
+    let diff = sink.joined_diff(&run, &child, &reference).await.unwrap();
+    assert_eq!(json!(diff.diff), joined["diffs"][0]);
+    assert!(
+        diff.text.contains(&format!("+{}", LEFT.trim_end())),
+        "{}",
+        diff.text
+    );
+    let error = sink
+        .joined_diff(&RunId::new("nowhere").unwrap(), &child, &reference)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound);
+    // A result whose digest does not match the stored diff: not a diff it can apply.
+    let stored = store.load(&child).await.unwrap().unwrap();
+    let mut record = stored.record.clone();
+    record["result"]["diffs"][0]["digest"] = json!(reins_core::hash::digest(b"other"));
+    store
+        .commit(Commit {
+            run: child.clone(),
+            owner: "test".to_owned(),
+            expected_version: stored.version,
+            now_ms: 0,
+            record,
+            events: Vec::new(),
+            effects: Vec::new(),
+            artifacts: Vec::new(),
+            lease: LeaseChange::Keep,
+            force: true,
+        })
+        .await
+        .unwrap();
+    let error = sink
+        .joined_diff(&run, &child, &reference)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ValidationFailed);
+    let data = error.data.as_ref().unwrap();
+    assert_eq!(data["reason"], "not_a_diff");
+    assert_eq!(data["path"], "/diff_ref/ref");
+    check.assert_clean();
 }

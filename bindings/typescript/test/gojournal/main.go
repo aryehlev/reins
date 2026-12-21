@@ -1,11 +1,12 @@
 // Command reins-ts-journal-go is a test helper of the TypeScript binding: it runs the Go binding's
-// script controller with the scripts of bindings/go/script_journal_test.go and
-// bindings/go/script_edge_test.go (repair, probe, echo, unstable), so that
+// script controller with the scripts of bindings/go/script_journal_test.go,
+// bindings/go/script_edge_test.go and bindings/go/script_children_test.go (repair, probe, echo,
+// unstable, deferred, children, mcp), so that
 // test/journal.test.ts can check that a journal written by TypeScript, Go or Rust is replayed
 // identically by the others. It speaks the protocol of the Rust helper
 // (bindings/go/testdata/scriptjournal), one JSON object per line:
 //
-//   - in: {"script": "repair" | "probe" | "echo" | "unstable" | "deferred", "request": <DecideRequest>}
+//   - in: {"script": "repair" | "probe" | "echo" | "unstable" | "deferred" | "children" | "mcp", "request": <DecideRequest>}
 //   - out: {"reply": <DecideReply>} or {"error": <ErrorObject>}
 //
 // The scripts are those of the Go tests, line for line. decodeAny uses encoding/json with
@@ -271,9 +272,60 @@ func unstableScript() *reins.ScriptController {
 	})
 }
 
+// childrenScript is the children script of bindings/go/testdata/scriptjournal/src/main.rs (and of
+// bindings/go/script_children_test.go): spawn the task's children, join the first, then the rest.
+func childrenScript() *reins.ScriptController {
+	return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		var task struct {
+			Children []reins.ChildSpec `json:"children"`
+		}
+		_ = ctx.DecodeTask(&task)
+		spawned, err := ctx.Spawn(task.Children...)
+		if err != nil {
+			return ctx.Blocked("the spawn failed", map[string]any{"cause": err})
+		}
+		var first any
+		if results, err := ctx.Join(spawned[0].Run); err != nil {
+			first = map[string]any{"error": err}
+		} else {
+			first = map[string]any{"ok": results}
+		}
+		rest, err := ctx.Join()
+		if err != nil {
+			return ctx.Blocked("the join failed", map[string]any{"cause": err})
+		}
+		return ctx.Success(map[string]any{"spawned": spawned, "first": first, "rest": rest})
+	})
+}
+
+// mcpScript is the mcp script of bindings/go/testdata/scriptjournal/src/main.rs: MCPCallWithRounds
+// with the task's rounds and arguments.
+func mcpScript() *reins.ScriptController {
+	return reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+		var task struct {
+			Rounds *int            `json:"rounds"`
+			Args   json.RawMessage `json:"args"`
+		}
+		_ = ctx.DecodeTask(&task)
+		rounds := reins.DefaultMCPRounds
+		if task.Rounds != nil {
+			rounds = *task.Rounds
+		}
+		var args any
+		if task.Args != nil {
+			args = task.Args
+		}
+		output, err := ctx.MCPCallWithRounds("tracker", "create_issue", args, rounds)
+		if err != nil {
+			return ctx.Success(map[string]any{"error": err})
+		}
+		return ctx.Success(map[string]any{"value": output.Value, "evidence": output.Evidence})
+	})
+}
+
 var scripts = map[string]func() *reins.ScriptController{
 	"repair": repairScript, "probe": probeScript, "echo": echoScript, "unstable": unstableScript,
-	"deferred": deferredScript,
+	"deferred": deferredScript, "children": childrenScript, "mcp": mcpScript,
 }
 
 type decideRequest struct {

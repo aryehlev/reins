@@ -711,6 +711,7 @@ async fn other_kinds_and_bad_specs_are_refused() {
         .await
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::IsolationUnavailable);
+    assert_eq!(error.data.as_ref().unwrap()["reason"], "workspace");
     for root in [Path::new("relative"), Path::new("/definitely/not/here")] {
         let error = fixture
             .provider

@@ -1,4 +1,5 @@
-//! JSON-RPC 2.0 messages as MCP uses them on stdio: one message per line.
+//! JSON-RPC 2.0 messages as MCP uses them: one message per line on stdio, one per POST body or
+//! SSE event over Streamable HTTP.
 
 use serde_json::{json, Map, Value};
 
@@ -20,6 +21,8 @@ pub(crate) struct RpcError {
     pub code: i64,
     pub message: String,
     pub data: Option<Value>,
+    /// The HTTP status of the response that carried it, when it was not 2xx (Streamable HTTP).
+    pub http_status: Option<u16>,
 }
 
 impl RpcError {
@@ -140,6 +143,7 @@ fn rpc_error(error: Value) -> Result<RpcError, String> {
         code,
         message,
         data: error.remove("data"),
+        http_status: None,
     })
 }
 
@@ -207,7 +211,8 @@ mod tests {
                 outcome: Err(RpcError {
                     code: -32602,
                     message: "no".to_owned(),
-                    data: Some(json!(7))
+                    data: Some(json!(7)),
+                    http_status: None,
                 })
             }
         );

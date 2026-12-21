@@ -1,0 +1,92 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-join-failed-cancelled",
+  "category": "children",
+  "title": "A child that failed and a child the host cancelled are results of the join, not errors of it",
+  "description": "The parent spawns two children that wait for inputs and joins them. The host answers the first, whose controller then gives up with fail (blocked); the host cancels the second under its own run ID. The join succeeds and returns both results in spawn order: the failed child with its error and the cancelled child with the cancelled error, neither with an output. The parent's log has child.finished with the final status of each, and the parent completes (protocol sections 6.2, 8.8 and 10.11, revision 1.4).",
+  "spec": ["6.2", "8.8", "8.14", "10.11"],
+  "capabilities": ["children", "input", "fail", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "mixed": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "quits", "controller": "quitter", "input": {}},
+                {"key": "waits", "controller": "waiter", "input": {}}
+              ]
+            }
+          },
+          {"expect": {"event": {"type": "spawn", "value": {"children": {"$len": 2}}}}, "action": {"type": "join"}},
+          {
+            "expect": {
+              "event": {
+                "type": "join",
+                "value": {
+                  "children": [
+                    {"key": "quits", "status": "failed", "output": {"$absent": true}, "diffs": [], "evidence": [], "error": {"code": "blocked", "message": "the host said no"}},
+                    {"key": "waits", "status": "cancelled", "output": {"$absent": true}, "diffs": [], "evidence": [], "error": {"code": "cancelled"}}
+                  ]
+                }
+              }
+            },
+            "action": {
+              "type": "finish",
+              "output": [
+                {"$from": "/event/value/children/0/status"},
+                {"$from": "/event/value/children/1/status"}
+              ]
+            }
+          }
+        ]
+      },
+      "quitter": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": "Go on?"}},
+          {"expect": {"event": {"type": "input", "value": "no"}}, "action": {"type": "fail", "error": {"code": "blocked", "message": "the host said no"}}}
+        ]
+      },
+      "waiter": {"decisions": [{"action": {"type": "input", "prompt": "Wait."}}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "mixed",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "mixed"}, "budget": {"max_concurrency": 2}}
+    },
+    {"op": "await", "run": "mixed", "event": {"type": "step.decided", "action": {"type": "join"}}},
+    {"op": "await", "run": "mixed/0/quits", "status": "awaiting_input", "save": {"request": "/pending/0/id"}},
+    {"op": "await", "run": "mixed/0/waits", "status": "awaiting_input"},
+    {"op": "resolve", "run": "mixed/0/quits", "request": {"$var": "request"}, "response": {"value": "no"}},
+    {"op": "await", "run": "mixed/0/quits", "status": "failed", "expect": {"error": {"code": "blocked"}}},
+    {"op": "await", "run": "mixed", "event": {"type": "child.finished", "key": "quits"}, "expect": {"status": "failed"}},
+    {"op": "result", "run": "mixed", "expect": {"status": "running", "pending": []}},
+    {"op": "cancel", "run": "mixed/0/waits", "reason": "not needed", "expect": {"status": "cancelled"}},
+    {"op": "await", "run": "mixed", "status": "completed", "expect": {"output": ["failed", "cancelled"]}},
+    {
+      "op": "events",
+      "run": "mixed",
+      "after": 0,
+      "types": ["run.started", "step.decided", "child.started", "child.started", "step.decided", "child.finished", "child.finished", "step.decided", "run.completed"],
+      "expect": {
+        "events": [{}, {}, {}, {}, {}, {"key": "quits", "status": "failed"}, {"key": "waits", "status": "cancelled"}, {}, {}],
+        "done": true
+      }
+    },
+    {
+      "op": "events",
+      "run": "mixed/0/waits",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "run.cancelled"],
+      "expect": {"events": [{"parent": "mixed"}, {}, {}, {}, {"reason": "not needed"}], "done": true}
+    },
+    {"op": "calls", "kind": "controller", "name": "mixed", "expect": {"invoked": 3}}
+  ]
+}

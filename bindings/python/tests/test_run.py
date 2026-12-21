@@ -488,13 +488,14 @@ def test_runtime_arguments() -> None:
         allow_endpoint_keys={"KEY_A": ["https://a.example", "https://b.example"]},
         allow_key_env=["KEY_A"],
         allow_env_from=["HOME"],
+        isolation_claims="refuse",
         log=True,
     )
     assert args == [
         "--store", "sqlite:/tmp/x.db", "--state-dir", "/tmp/state", "--recover", "--lease-ms", "500",
         "--allow-endpoint", "https://models.example",
         "--allow-endpoint-key", "KEY_A=https://a.example", "--allow-endpoint-key", "KEY_A=https://b.example",
-        "--allow-key-env", "KEY_A", "--allow-env-from", "HOME", "--log",
+        "--allow-key-env", "KEY_A", "--allow-env-from", "HOME", "--isolation-claims", "refuse", "--log",
     ]
 
 
@@ -540,6 +541,46 @@ def test_store_settings_reach_the_runtime(runtime: str, tmp_path: Path) -> None:
 
     run(main())
     assert os.path.exists(tmp_path / "runs.db")
+
+
+def test_isolation_claims_reach_the_runtime(runtime: str) -> None:
+    """``isolation_claims="refuse"`` becomes ``--isolation-claims refuse`` (revision 1.4): the runtime then
+    disables a host tool that declares process isolation with ``isolation_unavailable`` and ``data.reason``
+    ``not_contained``, and never invokes it; by default (``accept``) the same tool runs."""
+    ran: list[Any] = []
+
+    @reins.tool("boxed", description="Claims to run in a separate process.", isolation="process", idempotent=True)
+    def boxed(call: reins.ToolCall, progress: Any) -> reins.ToolResult:
+        ran.append(call.args)
+        return reins.ToolResult({"ran": True})
+
+    async def script(ctx: reins.ScriptContext) -> reins.Outcome:
+        try:
+            outcome = await ctx.tool("boxed")
+            return ctx.success(ran=outcome.value)
+        except reins.Error as error:
+            return ctx.success(code=error.code, data=error.data)
+
+    async def attempt(claims: str | None) -> Any:
+        client = await connect(runtime, isolation_claims=claims, controllers={"script": reins.Script(script)}, tools=[boxed])
+        try:
+            snapshot = await client.start(
+                reins.Task(),
+                reins.RunConfig(controller=reins.hosted("script"), tools=["boxed"], policy=reins.static_policy(reins.ALLOW)),
+            )
+            result = await client.wait(snapshot.run)
+            assert result.status == reins.Status.COMPLETED, result
+            return result.output
+        finally:
+            await client.close()
+
+    assert run(attempt("refuse")) == {
+        "code": "isolation_unavailable",
+        "data": {"reason": "not_contained", "tool": "boxed", "isolation": "process"},
+    }
+    assert ran == []
+    assert run(attempt(None)) == {"ran": {"ran": True}}
+    assert ran == [{}]
 
 
 def test_the_runtime_dying_mid_call(runtime: str, tracer: Tracer) -> None:

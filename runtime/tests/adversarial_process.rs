@@ -363,13 +363,14 @@ async fn sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over
     ends(again).await;
 }
 
-/// A runtime killed with SIGKILL cannot stop anything; the kernel then kills its workers with
-/// it (they are started through the binary's launcher, which asks for that), even one that is
+/// A runtime killed with SIGKILL cannot stop anything; its workers end with it all the same
+/// (they are started through the binary's resident launcher, which sees its parent go within
+/// 100 ms and kills its process group), even one that is
 /// busy in a tool call and never sees its input end. Otherwise it would go on acting on a
 /// workspace while another process recovers the run.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_worker_does_not_outlive_a_runtime_that_is_killed() {
+async fn a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("worker.log");
     let mut runtime = Process::spawn(&[], &[]);
@@ -382,10 +383,21 @@ async fn a_worker_does_not_outlive_a_runtime_that_is_killed() {
         .await;
     let mut worker = test_worker("adversarial_worker.py", &log);
     worker["env"]["WORKER_IGNORE_EOF"] = json!("1");
-    let config =
-        json!({"workers": {"w": worker}, "tools": ["stall"], "policy": {"default": "allow"}});
+    let config = json!({"workers": {"w": worker}, "tools": ["stall", "spawn"],
+        "policy": {"default": "allow"}});
     runtime.request("h2", "start", start("r1", config)).await;
+    // The worker starts a process of its own (a grandchild of the runtime), then stalls.
     let decide = runtime.decide_of("r1").await;
+    runtime
+        .decide(
+            &decide,
+            json!({"type": "tool", "name": "spawn", "args": {}}),
+        )
+        .await;
+    let decide = runtime.decide_of("r1").await;
+    let grandchild = decide["event"]["value"]["pid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{decide}"));
     runtime
         .decide(
             &decide,
@@ -393,17 +405,33 @@ async fn a_worker_does_not_outlive_a_runtime_that_is_killed() {
         )
         .await;
     let (pid, _) = logged(&log, |message| message["capability"] == "tool:stall").await;
-    // The worker is the runtime's child (the launcher became the worker), in a group of its own.
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let fields: Vec<&str> = stat
-        .rsplit_once(')')
-        .unwrap()
-        .1
-        .split_whitespace()
-        .collect();
+    // The worker is the child of the runtime's resident launcher, which is the runtime's child
+    // and leads the process group of both.
+    let fields = |pid: &str| -> Vec<String> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let worker = fields(&pid.to_string());
+    let launcher = worker[1].clone();
     let runtime_pid = runtime.child.id().unwrap();
-    assert_eq!(fields[1], runtime_pid.to_string(), "the parent: {stat}");
-    assert_eq!(fields[2], pid.to_string(), "the process group: {stat}");
+    assert_eq!(
+        fields(&launcher)[1],
+        runtime_pid.to_string(),
+        "the launcher's parent"
+    );
+    assert_eq!(worker[2], launcher, "the process group is the launcher's");
+    let command_line = std::fs::read(format!("/proc/{launcher}/cmdline")).unwrap();
+    assert!(
+        command_line
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--launch"),
+        "the worker's parent is the launcher"
+    );
 
     signal(&runtime, "-KILL");
     tokio::time::timeout(WAIT, runtime.child.wait())
@@ -411,6 +439,9 @@ async fn a_worker_does_not_outlive_a_runtime_that_is_killed() {
         .expect("the runtime is killed")
         .unwrap();
     ends(pid).await;
+    ends(launcher.parse().unwrap()).await;
+    // So does what the worker started: the launcher kills its whole process group.
+    ends(grandchild).await;
 }
 
 #[cfg(unix)]
@@ -822,20 +853,38 @@ async fn planted_credentials_appear_in_no_message_event_error_log_artifact_or_wo
         .await;
     let decide = process.decide_of("r1").await;
     // Nor read it from the runtime's /proc entry, although the worker runs as the runtime's
-    // user with the runtime's capabilities: the runtime is not dumpable.
+    // user with the runtime's capabilities: the runtime is not dumpable. The worker's parent is
+    // the runtime's launcher, started with the worker's environment and nothing else.
     let parent = decide["event"]["value"].clone();
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        parent["readable"], false,
-        "a worker read the runtime's environment: {parent}"
-    );
-    for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
-        assert!(
-            !parent["names"]
-                .as_array()
-                .is_some_and(|names| names.contains(&json!(name))),
-            "{parent}"
+    {
+        assert_eq!(parent["launcher"], true, "{parent}");
+        assert_eq!(
+            parent["runtime"]["readable"], false,
+            "a worker read the runtime's environment: {parent}"
         );
+        let launcher: BTreeSet<&str> = parent["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect();
+        let own: BTreeSet<&str> = seen.keys().map(String::as_str).collect();
+        // (Python may add LC_CTYPE to its own.)
+        assert!(
+            launcher.is_subset(&own),
+            "the launcher has the worker's environment: {parent}"
+        );
+    }
+    for name in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
+        for names in [&parent["names"], &parent["runtime"]["names"]] {
+            assert!(
+                !names
+                    .as_array()
+                    .is_some_and(|names| names.contains(&json!(name))),
+                "{parent}"
+            );
+        }
     }
     let names: BTreeSet<&str> = seen.keys().map(String::as_str).collect();
     let allowed: BTreeSet<&str> = [

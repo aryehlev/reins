@@ -352,3 +352,95 @@ async fn a_failing_last_check_without_verify_fails_the_run_with_the_partial_resu
         "the partial result keeps the ledger items of the candidate"
     );
 }
+
+/// A child that writes `content` to `shout.py` and checks it, then finishes.
+fn kid(content: &'static str) -> FnController {
+    FnController::new(move |decide: DecideCall| -> Result<Decision, ErrorObject> {
+        let next = match decide.revision {
+            0 => call("write", json!({"path": "shout.py", "content": content})),
+            1 => call("check", json!({})),
+            _ => json!({"type": "finish", "output": "checked"}),
+        };
+        Ok(Decision::new(decide.state.clone(), action(next)))
+    })
+}
+
+/// A parent that spawns `kid`, joins it, writes `content` itself and finishes: the evidence
+/// its child joined counts only if the parent's candidate is the revision it describes.
+async fn joined_evidence(content: &str) -> (ResultResult, Vec<Value>) {
+    let harness = Harness::new();
+    let fixed = "def shout(text):\n    return text.upper()\n";
+    let actions = vec![
+        json!({"type": "spawn", "children": [{"key": "kid", "controller": "kid", "input": {}}]}),
+        json!({"type": "join"}),
+        call("write", json!({"path": "shout.py", "content": content})),
+        finish(),
+    ];
+    let parent = sequence(actions).with_capabilities(
+        CapabilitySet::base()
+            .with(Capability::Verify)
+            .with(Capability::Children),
+    );
+    let engine = harness
+        .builder()
+        .watch_ms(5)
+        .controller("c", controller(parent))
+        .controller("kid", controller(kid(fixed)))
+        .tool(tool(check(&[true])))
+        .tool(tool(write_tool()))
+        .build()
+        .unwrap();
+    let mut config = gated(&["tests"], true);
+    config.tools = Some(vec!["check".parse().unwrap(), "write".parse().unwrap()]);
+    let run = engine
+        .start(start_params(
+            "joined-evidence",
+            json!({}),
+            Some(shout_workspace(&all_grants())),
+            config,
+        ))
+        .await
+        .unwrap()
+        .run;
+    wait_for_events(&engine, &run, |events| count(events, "child.started") == 1).await;
+    let child = run_id("joined-evidence/0/kid");
+    engine.resume(&child).await.unwrap();
+    let child_result = ended(&engine, &child).await;
+    assert_eq!(
+        child_result.status,
+        RunStatus::Completed,
+        "{child_result:?}"
+    );
+    assert_eq!(child_result.evidence.len(), 1);
+    let result = ended(&engine, &run).await;
+    let events = all_events(&engine, &run).await;
+    harness.check.assert_clean();
+    // The joined item is recorded in the parent's ledger with the revision it was bound to.
+    let recorded: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "evidence.recorded")
+        .collect();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0]["evidence"]["revision"],
+        shout_revision(fixed).as_str()
+    );
+    (result, events)
+}
+
+#[tokio::test]
+async fn joined_evidence_counts_only_for_the_identical_revision() {
+    let (result, events) = joined_evidence("def shout(text):\n    return text.upper()\n").await;
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    assert_eq!(rejections(&events), 1, "the finish was accepted");
+    assert_eq!(result.evidence.len(), 1);
+    assert_eq!(result.evidence[0].summary.as_deref(), Some("check 1"));
+
+    // The parent's candidate differs from the child's: the child's evidence does not count.
+    let (result, events) = joined_evidence("def shout(text):\n    return text\n").await;
+    assert_eq!(result.status, RunStatus::Failed, "{result:?}");
+    assert_eq!(rejections(&events), 1);
+    let error = result.error.unwrap();
+    assert_eq!(error.code, ErrorCode::Blocked);
+    assert_eq!(error.data.unwrap()["rejected"], json!([["tests"]]));
+}

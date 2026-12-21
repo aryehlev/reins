@@ -1,7 +1,8 @@
 //! Races between host operations and between engines that share one store (sections 8.7, 10.2,
 //! 10.3 and 10.7): resolve against cancel, resolve and signal through an engine that does not own
 //! the run, two engines resuming one run at once, a decision from an engine that lost the run,
-//! and a cancel accepted by another engine while a call is in flight.
+//! a cancel accepted by another engine while a call is in flight, and two engines that share a
+//! parent run and its children (revision 1.4).
 
 mod support;
 
@@ -11,7 +12,8 @@ use std::time::Duration;
 
 use reins_core::call::CancelToken;
 use reins_core::controller::{Controller, DecideCall, Decision, FnController};
-use reins_core::engine::{Engine, Notification};
+use reins_core::engine::{ChildSettings, Engine, Notification};
+use reins_core::store::Store;
 use reins_core::time::ManualClock;
 use reins_core::tool::{FnTool, ScriptedTool, ToolOutput};
 use reins_protocol::common::{EffectClass, RunStatus};
@@ -753,4 +755,291 @@ async fn a_cancel_accepted_by_another_engine_closes_the_call_in_flight() {
     );
     assert_eq!(blocking.executions.load(Ordering::SeqCst), 1);
     harness.check.assert_clean();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two engines share a parent and its children (revision 1.4, sections 10.8 and 10.11)
+
+/// The keys of the tree's children; two slots, so two of them wait for one.
+const KEYS: [&str; 4] = ["k0", "k1", "k2", "k3"];
+
+/// spawn the four → join → finish with what was joined.
+fn spawning_parent(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let mut state = call.state.clone();
+    let step = state.get("step").and_then(Value::as_u64).unwrap_or(0);
+    state.insert("step".into(), json!(step + 1));
+    let event = serde_json::to_value(&call.event).unwrap();
+    let next = match (step, event.get("error")) {
+        (0, _) => {
+            let children: Vec<Value> = KEYS
+                .iter()
+                .map(|key| json!({"key": key, "controller": "worker", "input": key}))
+                .collect();
+            json!({"type": "spawn", "children": children})
+        }
+        (1, None) => json!({"type": "join"}),
+        (2, None) => {
+            let joined: Vec<Value> = event["value"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|child| json!({"key": child["key"], "status": child["status"], "output": child["output"]}))
+                .collect();
+            json!({"type": "finish", "output": joined})
+        }
+        _ => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected at step {step}: {event}")}})
+        }
+    };
+    Ok(Decision::new(state, action(next)))
+}
+
+/// work → finish with its key.
+fn worker(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => {
+            json!({"type": "tool", "name": "work", "args": {"key": call.input}})
+        }
+        ControllerEvent::Tool { result: Ok(_), .. } => {
+            json!({"type": "finish", "output": {"key": call.input}})
+        }
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    Ok(Decision::new(Map::new(), action(next)))
+}
+
+/// The children's tool: counts its executions per key, and while `held` returns only once it
+/// is released or its call is cancelled (idempotent: a recovery calls it again).
+#[derive(Clone, Default)]
+struct Work {
+    executions: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+    held: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Work {
+    fn tool(&self) -> FnTool {
+        let declaration = spec(json!({
+            "name": "work", "description": "Works for a while.", "input_schema": {"type": "object"},
+            "effects": ["fs.read"], "idempotent": true
+        }));
+        let work = self.clone();
+        FnTool::new(declaration, move |call, _progress, cancel| {
+            let work = work.clone();
+            async move {
+                let key = call.args["key"].as_str().unwrap().to_owned();
+                *work
+                    .executions
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_default() += 1;
+                while work.held.load(Ordering::SeqCst) {
+                    if cancel.is_cancelled() {
+                        return Err(ErrorObject::new(
+                            reins_protocol::ErrorCode::Cancelled,
+                            "the call was cancelled",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                Ok(ToolOutput::new(json!({"key": key})))
+            }
+        })
+    }
+
+    fn executions(&self) -> std::collections::BTreeMap<String, usize> {
+        self.executions.lock().unwrap().clone()
+    }
+}
+
+/// An engine of the tree whose supervisor drives at most `engine_active` children at once.
+fn tree_engine(harness: &Harness, work: &Work, engine_active: u64) -> Arc<Engine> {
+    Arc::new(
+        harness
+            .builder()
+            .watch_ms(5)
+            .children(ChildSettings::default().with_engine_active(engine_active))
+            .controller(
+                "parent",
+                controller(
+                    FnController::new(spawning_parent)
+                        .with_capabilities(reins_protocol::capability::CapabilitySet::all()),
+                ),
+            )
+            .controller(
+                "worker",
+                controller(
+                    FnController::new(worker)
+                        .with_capabilities(reins_protocol::capability::CapabilitySet::all()),
+                ),
+            )
+            .tool(tool(work.tool()))
+            .build()
+            .unwrap(),
+    )
+}
+
+async fn start_tree(engine: &Engine, name: &str) -> RunId {
+    let config = config(json!({
+        "version": 1,
+        "controller": {"kind": "builtin", "name": "parent"},
+        "tools": ["work"],
+        "policy": {"default": "allow"},
+        "grants": ["fs.read"],
+        "budget": {"max_steps": 40, "max_concurrency": 2}
+    }));
+    let workspace = reins_core::workspace::MemoryWorkspaces::spec(
+        &[("notes.txt", "notes\n")],
+        vec![EffectClass::FsRead],
+    );
+    engine
+        .start(start_params(name, json!({}), Some(workspace), config))
+        .await
+        .unwrap()
+        .run
+}
+
+fn tree_child(parent: &str, key: &str) -> RunId {
+    RunId::new(format!("{parent}/0/{key}")).unwrap()
+}
+
+/// What the tree's results must have, whichever engine drove what: the parent completed with
+/// every child joined, each child created and ended once, and nothing else created.
+async fn check_tree(
+    harness: &Harness,
+    engine: &Engine,
+    parent: &RunId,
+    baseline: &Value,
+    case: &str,
+) -> Vec<Vec<Value>> {
+    let result = ended(engine, parent).await;
+    assert_eq!(result.status, RunStatus::Completed, "{case}: {result:?}");
+    assert_eq!(result.output.as_ref(), Some(baseline), "{case}");
+    assert_eq!(result.usage.steps, 3 + 2 * KEYS.len() as u64, "{case}");
+    let events = all_events(engine, parent).await;
+    ends_once(&events);
+    assert_eq!(count(&events, "child.started"), KEYS.len(), "{case}");
+    assert_eq!(count(&events, "child.finished"), KEYS.len(), "{case}");
+    let mut logs = Vec::new();
+    for key in KEYS {
+        let run = tree_child(parent.as_str(), key);
+        let events = all_events(engine, &run).await;
+        assert_eq!(count(&events, "run.started"), 1, "{case}: {run}");
+        assert_eq!(ends_once(&events), "run.completed", "{case}: {run}");
+        logs.push(events);
+    }
+    let mut runs: Vec<String> = harness
+        .store
+        .runs()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|run| run.as_str().starts_with(parent.as_str()))
+        .map(|run| run.as_str().to_owned())
+        .collect();
+    runs.sort();
+    let mut expected: Vec<String> = KEYS
+        .iter()
+        .map(|key| tree_child(parent.as_str(), key).as_str().to_owned())
+        .collect();
+    expected.insert(0, parent.as_str().to_owned());
+    assert_eq!(runs, expected, "{case}: no child created twice, none lost");
+    harness.check.assert_clean();
+    logs
+}
+
+/// One engine starts a parent while another recovers what it can over and over, as runtimes
+/// over one store do: the children are driven by whichever engine activates them first, never
+/// by both, and the tree's result is that of one engine alone. The first engine's supervisor
+/// drives one child at a time (`children.engine_active`), so the other always drives some. Then
+/// the engine that drives the parent dies while it waits for its children to join: another one
+/// resumes the parent alone, and its supervisor takes over the children the dead engine was
+/// driving once their leases expire and admits the ones that still wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_engines_share_a_parent_and_its_children() {
+    let baseline = {
+        let harness = Harness::new();
+        let work = Work::default();
+        let engine = tree_engine(&harness, &work, 64);
+        let parent = start_tree(&engine, "tree").await;
+        let result = ended(&engine, &parent).await;
+        assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+        result.output.unwrap()
+    };
+    assert_eq!(baseline.as_array().unwrap().len(), KEYS.len());
+
+    for round in 0..10 {
+        let case = format!("round {round}");
+        let harness = Harness::new();
+        // The two engines count their calls apart.
+        let (work_a, work_b) = (Work::default(), Work::default());
+        let (a, b) = (
+            tree_engine(&harness, &work_a, 1),
+            tree_engine(&harness, &work_b, 64),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let recovering = {
+            let (b, stop) = (b.clone(), stop.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    // Runs leased by the other engine are refused; that is the point.
+                    let _ = b.recover_all().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        let parent = start_tree(&a, "tree").await;
+        check_tree(&harness, &a, &parent, &baseline, &case).await;
+        stop.store(true, Ordering::SeqCst);
+        recovering.await.unwrap();
+        let (by_a, by_b) = (work_a.executions(), work_b.executions());
+        for key in KEYS {
+            assert_eq!(
+                by_a.get(key).unwrap_or(&0) + by_b.get(key).unwrap_or(&0),
+                1,
+                "{case}: {key}'s call ran once, in one engine: {by_a:?} {by_b:?}"
+            );
+        }
+        assert!(!by_b.is_empty(), "{case}: the other engine drove a child");
+    }
+
+    // The engine that drives the parent dies while the parent waits in its join.
+    let harness = Harness::new();
+    let work = Work::default();
+    work.held.store(true, Ordering::SeqCst);
+    let a = tree_engine(&harness, &work, 64);
+    let parent = start_tree(&a, "joining").await;
+    for _ in 0..2000 {
+        if work.executions().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(work.executions().len(), 2, "two children run, two wait");
+    let joining = wait_for_events(&a, &parent, |events| {
+        events
+            .iter()
+            .any(|event| event["type"] == "step.decided" && event["action"]["type"] == "join")
+    })
+    .await;
+    assert_eq!(count(&joining, "child.finished"), 0);
+    drop(a);
+    harness.clock.advance(AFTER_LEASE_MS);
+    work.held.store(false, Ordering::SeqCst);
+
+    let b = tree_engine(&harness, &work, 64);
+    b.resume(&parent).await.unwrap();
+    let logs = check_tree(&harness, &b, &parent, &baseline, "joining").await;
+    let executions = work.executions();
+    for (key, events) in KEYS.iter().zip(&logs) {
+        // The two children the dead engine drove are resumed and call again; the two that
+        // waited for a slot are started by the new engine as if nothing happened.
+        let ran = usize::from(key == &"k0" || key == &"k1");
+        assert_eq!(count(events, "run.resumed"), ran, "{key}");
+        assert_eq!(executions[*key], 1 + ran, "{key}");
+    }
+    let parent_events = all_events(&b, &parent).await;
+    assert_eq!(count(&parent_events, "run.resumed"), 1);
 }

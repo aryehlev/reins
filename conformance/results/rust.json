@@ -41,6 +41,114 @@
       "transport": "pipes"
     },
     {
+      "digest": "eefdc3524b6d64f1745aff588f206ae5819bb30df22f9d9bb5bea701ad513505",
+      "name": "children-cancel-cascade",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "eefdc3524b6d64f1745aff588f206ae5819bb30df22f9d9bb5bea701ad513505",
+      "name": "children-cancel-cascade",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "ddc642bdf0c64c74a28f1984a3878449a97d0483e9bf9777fa152d681469ceea",
+      "name": "children-child-approval",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "ddc642bdf0c64c74a28f1984a3878449a97d0483e9bf9777fa152d681469ceea",
+      "name": "children-child-approval",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "06cf42077ba68a7fb6a077c144fbdc38319f4c878f52210dcd6d925eb8361104",
+      "name": "children-concurrency",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "06cf42077ba68a7fb6a077c144fbdc38319f4c878f52210dcd6d925eb8361104",
+      "name": "children-concurrency",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "16996379e94099f9f06aac1ff7e7bdfdf30d4723c884e681e67da338f581d05e",
+      "name": "children-conflict",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "16996379e94099f9f06aac1ff7e7bdfdf30d4723c884e681e67da338f581d05e",
+      "name": "children-conflict",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "e6f9aebd815a09f2e3b91a9733f1483bd77fe0a198da3b70e8c44697891173fe",
+      "name": "children-join-failed-cancelled",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "e6f9aebd815a09f2e3b91a9733f1483bd77fe0a198da3b70e8c44697891173fe",
+      "name": "children-join-failed-cancelled",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "e40fb40cbabb489cb149baa9f74d710e361b90de8b6004844eacf033f8f068d6",
+      "name": "children-not-negotiated",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "e40fb40cbabb489cb149baa9f74d710e361b90de8b6004844eacf033f8f068d6",
+      "name": "children-not-negotiated",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "a59c49aad948eaa114b991f1a1d120b6f106b300463ffb5cd973292ed3bdc1df",
+      "name": "children-recovery-kill-during-join",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "a59c49aad948eaa114b991f1a1d120b6f106b300463ffb5cd973292ed3bdc1df",
+      "name": "children-recovery-kill-during-join",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "d4de74692e62dfb3f73fdd68b8aeac60012ac00b3500eb6a3680b185ab2cc967",
+      "name": "children-spawn-join",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "d4de74692e62dfb3f73fdd68b8aeac60012ac00b3500eb6a3680b185ab2cc967",
+      "name": "children-spawn-join",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "7134ec4d0135f4df160207fb635c6745ffa655cb0ed2e099e2b59bddc591c0d9",
+      "name": "children-validation",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "7134ec4d0135f4df160207fb635c6745ffa655cb0ed2e099e2b59bddc591c0d9",
+      "name": "children-validation",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
       "digest": "99044790ff88c6e962af6eddbc8112219bd26c752e610adf7b79962b1f7f33d3",
       "name": "controller-decide-deadline",
       "outcome": "passed",
@@ -354,6 +462,18 @@
     {
       "digest": "7e53054a8ff18e4f721fbe8d57ed0c9b96058b37de60cf2a5ad8362058399710",
       "name": "permissions-host-policy-cancelled",
+      "outcome": "passed",
+      "transport": "pipes"
+    },
+    {
+      "digest": "d970ded1712385fdbf09959c687cfe46c29d92e3ecd2847f5886ca72c0b9b72f",
+      "name": "permissions-isolation-not-contained",
+      "outcome": "passed",
+      "transport": "http"
+    },
+    {
+      "digest": "d970ded1712385fdbf09959c687cfe46c29d92e3ecd2847f5886ca72c0b9b72f",
+      "name": "permissions-isolation-not-contained",
       "outcome": "passed",
       "transport": "pipes"
     },

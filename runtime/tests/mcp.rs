@@ -230,22 +230,34 @@ async fn servers_are_started_through_the_worker_launcher() {
     host.ok("start", params("r1", &["mcp.fx.pid"])).await;
     let events = drive(&host, "r1", &[call("mcp.fx.pid", json!({}))]).await;
     let server = pid(&events[1]);
-    // The launcher executed the server in its place, after asking for SIGKILL when its parent
-    // (this process) dies.
-    let status = std::fs::read_to_string(format!("/proc/{server}/status")).unwrap();
-    let parent = status
-        .lines()
-        .find_map(|line| line.strip_prefix("PPid:"))
-        .unwrap()
-        .trim()
-        .parse::<u32>()
-        .unwrap();
-    assert_eq!(parent, std::process::id());
+    // The server is the child of the resident launcher, which is the child of this process
+    // (the runtime) and ends the server's process group when this process goes.
+    let parent_of = |pid: u64| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let launcher = parent_of(server);
+    assert_eq!(parent_of(launcher), u64::from(std::process::id()));
+    let launcher_line = std::fs::read(format!("/proc/{launcher}/cmdline")).unwrap();
+    assert!(
+        launcher_line
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--launch"),
+        "{}",
+        String::from_utf8_lossy(&launcher_line)
+    );
     let cmdline = std::fs::read(format!("/proc/{server}/cmdline")).unwrap();
     assert!(String::from_utf8_lossy(&cmdline).contains("mcp_server.py"));
     host.close().await;
     host.assert_clean();
     eventually_gone(server).await;
+    eventually_gone(launcher).await;
 }
 
 #[tokio::test]
@@ -368,4 +380,195 @@ async fn settings_naming_a_missing_program_fail_the_setup() {
         }
         other => panic!("expected a setup error, got {other:?}"),
     }
+}
+
+/// Settings with one server `fx` configured by `server` alone (no command is added).
+fn settings_of(server: Value) -> Settings {
+    Settings::from_json(&json!({"mcp": {"stop_ms": 500, "servers": {"fx": server}}}).to_string())
+        .unwrap()
+}
+
+/// Settings with the fixture started with `--input` (its tools that ask for input) as `fx`,
+/// configured by `server`.
+fn input_settings(server: Value) -> Settings {
+    let mut settings = settings(server);
+    settings
+        .mcp
+        .servers
+        .get_mut("fx")
+        .unwrap()
+        .command
+        .push("--input".into());
+    settings
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn an_http_server_serves_a_run() {
+    if !python() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let token = dir.path().join("token");
+    std::fs::write(&token, "fixture-bearer-of-the-http-test\n").unwrap();
+    let server = support::mcp_http::McpHttpServer::start(Some(&token));
+    let host = Host::with(RuntimeOptions::new(settings_of(json!({
+        "url": server.url(),
+        "token": {"file": token},
+        "effects": []
+    }))));
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    host.ok("start", params("r1", &["mcp.fx.echo"])).await;
+    let events = drive(
+        &host,
+        "r1",
+        &[call("mcp.fx.echo", json!({"text": "over http"}))],
+    )
+    .await;
+    assert_eq!(events[1]["name"], "mcp.fx.echo");
+    assert_eq!(text(&events[1]), "over http", "{}", events[1]);
+    host.close().await;
+    host.assert_clean();
+    // The server listed its tools and served the call, each request with the bearer token.
+    let recorded = server.events();
+    let calls: Vec<&Value> = recorded
+        .iter()
+        .filter(|event| event["method"] == "tools/call")
+        .collect();
+    assert_eq!(calls.len(), 1, "{recorded:?}");
+    assert_eq!(
+        calls[0]["params"]["arguments"],
+        json!({"text": "over http"})
+    );
+    assert!(recorded.iter().any(|event| event["method"] == "tools/list"));
+    for event in recorded.iter().filter(|event| event["event"] == "request") {
+        assert_eq!(event["authorization"], "present", "{event}");
+    }
+}
+
+/// The run's host plays a script controller of `reins_core::script`: its `mcp_call` meets the
+/// `input_required` failure of the tool, asks the host with an `input` action, and continues
+/// the call through the companion tool `mcp.fx` with the continuation and the response.
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn a_script_continues_an_mcp_call_through_the_companion() {
+    if !python() {
+        return;
+    }
+    use reins_core::controller::{Controller, DecideCall};
+
+    let host = Host::with(RuntimeOptions::new(input_settings(
+        json!({"effects": [], "elicitation": true}),
+    )));
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    host.ok("start", params("r1", &["mcp.fx.ask_name", "mcp.fx"]))
+        .await;
+    let script = reins_core::script::controller(|ctx| async move {
+        let output = ctx.mcp_call("fx", "ask_name", json!({})).await?;
+        ctx.success(output.value)
+    });
+    let mut actions = Vec::new();
+    let result = loop {
+        let request = host.next_request().await;
+        assert_eq!(request["op"], "decide", "{request}");
+        let call = DecideCall::from_request(serde_json::from_value(request.clone()).unwrap(), 0);
+        let decision = script.decide(call).await.unwrap();
+        let action = serde_json::to_value(&decision.action).unwrap();
+        host.decide(&request, Value::Object(decision.state), action.clone())
+            .await;
+        actions.push(action.clone());
+        match action["type"].as_str().unwrap() {
+            "input" => {
+                let waiting = host
+                    .ok("result", json!({"run": "r1", "wait_ms": 10_000}))
+                    .await;
+                let pending = waiting["pending"][0]["id"].clone();
+                assert!(pending.is_string(), "{waiting}");
+                host.ok(
+                    "resolve",
+                    json!({"run": "r1", "request": pending, "response": {
+                        "value": {"action": "accept", "content": {"name": "Ada"}}
+                    }}),
+                )
+                .await;
+            }
+            "finish" => break host.settle("r1").await,
+            _ => {}
+        }
+    };
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        result["output"]["content"][0]["text"], "hello Ada",
+        "{result}"
+    );
+    // The tool, the input, the companion with the continuation, the finish.
+    assert_eq!(actions[0]["name"], "mcp.fx.ask_name");
+    assert_eq!(actions[1]["type"], "input");
+    assert_eq!(
+        actions[1]["prompt"],
+        "The MCP server fx asks: What is your name?"
+    );
+    assert_eq!(actions[2]["name"], "mcp.fx");
+    assert!(actions[2]["args"]["continuation"]
+        .as_str()
+        .unwrap()
+        .starts_with("mc_"));
+    assert_eq!(
+        actions[2]["args"]["responses"]["name"]["content"]["name"],
+        "Ada"
+    );
+    assert_eq!(actions[3]["type"], "finish");
+    // The failure the script met is an event of the run, with the input request in it.
+    let events = host.events("r1").await;
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "tool.failed" && event["tool"] == "mcp.fx.ask_name")
+        .unwrap_or_else(|| panic!("no failure of mcp.fx.ask_name in {events:?}"));
+    let data = &failed["error"]["data"];
+    assert_eq!(data["reason"], "input_required", "{failed}");
+    assert_eq!(data["continuation"], actions[2]["args"]["continuation"]);
+    assert_eq!(data["input_requests"]["name"]["kind"], "elicitation");
+    let completed = events
+        .iter()
+        .find(|event| event["type"] == "tool.completed" && event["tool"] == "mcp.fx")
+        .unwrap_or_else(|| panic!("no completed call of mcp.fx in {events:?}"));
+    assert_eq!(completed["value"]["content"][0]["text"], "hello Ada");
+    host.close().await;
+    host.assert_clean();
+}
+
+#[tokio::test]
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+async fn roots_are_not_declared_unless_the_settings_enable_them() {
+    if !python() {
+        return;
+    }
+    // Off by default: the server is not told about roots, and a tool that asks for them fails
+    // the call rather than learning a local path.
+    let host = Host::with(RuntimeOptions::new(input_settings(json!({"effects": []}))));
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    host.ok("start", params("r1", &["mcp.fx.where"])).await;
+    let events = drive(&host, "r1", &[call("mcp.fx.where", json!({}))]).await;
+    assert_eq!(events[1]["error"]["code"], "tool_failed", "{}", events[1]);
+    assert_eq!(
+        events[1]["error"]["data"]["reason"], "undeclared_input",
+        "{}",
+        events[1]
+    );
+    // A run without the companion is refused the companion tool.
+    let error = host.err("start", params("r2", &["mcp.fx"])).await;
+    assert_eq!(error["code"], "validation_failed", "{error}");
+    host.close().await;
+    host.assert_clean();
+
+    // Enabled: answered inside the call (a run without a workspace has no roots to give).
+    let host = Host::with(RuntimeOptions::new(input_settings(
+        json!({"effects": [], "roots": true}),
+    )));
+    host.hello(json!({"controllers": [{"name": "ctl"}]})).await;
+    host.ok("start", params("r1", &["mcp.fx.where"])).await;
+    let events = drive(&host, "r1", &[call("mcp.fx.where", json!({}))]).await;
+    assert_eq!(text(&events[1]), r#"{"roots": []}"#, "{}", events[1]);
+    host.close().await;
+    host.assert_clean();
 }

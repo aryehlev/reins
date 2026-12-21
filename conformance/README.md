@@ -118,7 +118,7 @@ call, and the tool is never invoked.
 |---|---|---|
 | `format` | yes | `1`, the version of this format. |
 | `name` | yes | The file's stem: `^[a-z0-9][a-z0-9-]{0,79}$`. |
-| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `workers`, `malformed`, `unknown-types`, `payloads`, `version`, `http` (the HTTP transport itself). MATRIX.md groups scenarios by category. |
+| `category` | yes | One of `results`, `signals`, `resolution`, `cancellation`, `recovery`, `permissions`, `host-extensions`, `workers`, `children` (child runs), `malformed`, `unknown-types`, `payloads`, `version`, `http` (the HTTP transport itself). MATRIX.md groups scenarios by category. |
 | `title` | yes | One line for people and for the matrix. |
 | `description` | no | Longer prose. |
 | `spec` | yes | Sections of `protocol/README.md` that the scenario exercises, for example `"8.7"`. |
@@ -434,6 +434,14 @@ journals the state. A decision:
 
 A request whose step has no decision is a problem, and it gets an `internal` error. When a request
 names no `controller` and the host serves exactly one controller, that controller answers.
+
+**Child runs** (category `children`; protocol sections 6.4 and 10.11, revision 1.4). A child run's
+decide requests reach the same host as its parent's, with `controller` set to the controller its
+child specification names (else the parent's) and with a `state` of its own, so a child's controller
+starts at decision 0 and its records name the child's run ID. Over HTTP they are leased to the
+host's remote worker, like the parent's. A step's `run` is not a template, so steps name child runs
+by the IDs that the reference runtime derives, `<parent>/<revision>/<key>` (the child `a` of the
+`spawn` that run `fan` decided at revision 0 is `fan/0/a`). Runners need no new step for children.
 
 **Tools and models.** The n-th invocation of a handler (n counted from 0 over the whole scenario,
 across restarts) gets `replies[n]`, and once the list is exhausted every further invocation gets the

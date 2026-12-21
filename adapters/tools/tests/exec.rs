@@ -321,18 +321,31 @@ async fn cancellation_kills_the_command() {
     assert!(!marker.exists());
 }
 
+/// Without a launcher there is no sandbox (it needs the launcher's `--sandbox-exec`): a
+/// command that requires it fails with `isolation_unavailable` (`reason` `machine`) and nothing
+/// runs; the other levels still run. The sandbox itself is tested in `tests/sandbox.rs`, whose
+/// binary is its own launcher.
 #[tokio::test]
-async fn an_unavailable_sandbox_runs_nothing() {
+async fn without_a_launcher_the_sandbox_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
-    let executor = Executor::with_config(ExecConfig {
-        unshare: PathBuf::from("/nonexistent/reins/unshare"),
-        ..ExecConfig::default()
-    })
-    .unwrap();
+    let executor = Executor::new();
     assert!(!executor.sandbox_available().await);
+    assert!(executor
+        .sandbox_problem()
+        .await
+        .unwrap()
+        .contains(if cfg!(target_os = "linux") {
+            "launcher"
+        } else {
+            "Linux"
+        }));
     assert_eq!(
         executor.available().await,
         vec![IsolationLevel::None, IsolationLevel::Process]
+    );
+    assert_eq!(
+        executor.contained(),
+        Some(vec![IsolationLevel::None, IsolationLevel::Process])
     );
     let marker = dir.path().join("ran");
     let error = executor
@@ -347,9 +360,14 @@ async fn an_unavailable_sandbox_runs_nothing() {
         error,
         ExecError::IsolationUnavailable(IsolationLevel::Sandbox)
     );
-    let error = error.into_error();
-    assert_eq!(error.code, ErrorCode::IsolationUnavailable);
-    assert_eq!(error.data.unwrap()["isolation"], "sandbox");
+    let object = error.clone().into_error();
+    assert_eq!(object.code, ErrorCode::IsolationUnavailable);
+    let data = object.data.unwrap();
+    assert_eq!(data["isolation"], "sandbox");
+    assert_eq!(data["reason"], "machine");
+    let data = error.into_tool_error("exec.run").data.unwrap();
+    assert_eq!(data["tool"], "exec.run");
+    assert_eq!(data["reason"], "machine");
     assert!(!marker.exists());
     // The other levels still run.
     for level in [IsolationLevel::None, IsolationLevel::Process] {
@@ -362,120 +380,22 @@ async fn an_unavailable_sandbox_runs_nothing() {
             .unwrap();
         assert_eq!(output.stdout.text(), "ok\n");
     }
-
-    // A program that exists but cannot create namespaces counts as unavailable too.
-    let fake = dir.path().join("fake-unshare");
-    std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let failing = Executor::with_config(ExecConfig {
-        unshare: fake,
-        ..ExecConfig::default()
-    })
-    .unwrap();
-    assert!(!failing.sandbox_available().await);
-}
-
-/// Connect to a listener of this process from a command: succeeds outside the sandbox, fails
-/// inside (new network namespace).
-fn connect_command(port: u16, cwd: &Path) -> Option<Command> {
-    let has = |program: &str| {
-        std::process::Command::new(program)
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-    };
-    if has("python3") {
-        let script = format!(
-            "import socket,sys\ntry:\n    socket.create_connection(('127.0.0.1', {port}), timeout=3)\nexcept OSError as error:\n    print('refused', error)\n    sys.exit(7)\nprint('connected')\n"
-        );
-        return Some(Command::new(argv(&["python3", "-c", &script]), cwd));
-    }
-    if has("bash") {
-        return Some(Command::new(
-            argv(&[
-                "bash",
-                "-c",
-                &format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected || exit 7"),
-            ]),
-            cwd,
-        ));
-    }
-    None
-}
-
-#[tokio::test]
-async fn the_sandbox_has_no_network_when_this_machine_supports_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let executor = Executor::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let Some(connect) = connect_command(port, dir.path()) else {
-        eprintln!("neither python3 nor bash is installed; skipping the network check");
-        return;
-    };
-    let outside = executor
+    // A writable directory must be absolute.
+    let error = executor
         .run(
-            connect.clone().timeout(Duration::from_secs(20)),
+            sh("true", dir.path()).writable(vec![PathBuf::from("relative")]),
             &CancelToken::new(),
         )
         .await
-        .unwrap();
-    assert!(outside.success(), "{}", outside.stdout.text());
-    assert_eq!(outside.stdout.text(), "connected\n");
-
-    let sandboxed = executor
-        .run(
-            connect
-                .timeout(Duration::from_secs(20))
-                .isolation(IsolationLevel::Sandbox),
-            &CancelToken::new(),
-        )
-        .await;
-    if executor.sandbox_available().await {
-        assert!(executor
-            .available()
-            .await
-            .contains(&IsolationLevel::Sandbox));
-        let output = sandboxed.unwrap();
-        assert_eq!(
-            output.code,
-            Some(7),
-            "{} {}",
-            output.stdout.text(),
-            output.stderr.text()
-        );
-        // The sandbox still has the working directory and the scrubbed environment.
-        let output = executor
-            .run(
-                sh("pwd; echo $HOME > here.txt", dir.path()).isolation(IsolationLevel::Sandbox),
-                &CancelToken::new(),
-            )
-            .await
-            .unwrap();
-        assert!(output.success(), "{}", output.stderr.text());
-        assert_eq!(
-            output.stdout.text().trim(),
-            std::fs::canonicalize(dir.path()).unwrap().to_string_lossy()
-        );
-        assert!(dir.path().join("here.txt").exists());
-    } else {
-        eprintln!("unshare does not work here; checking the refusal instead");
-        assert_eq!(
-            sandboxed.unwrap_err(),
-            ExecError::IsolationUnavailable(IsolationLevel::Sandbox)
-        );
-    }
+        .unwrap_err();
+    assert!(matches!(error, ExecError::Invalid(_)), "{error:?}");
 }
 
 /// Review finding: a child that starts a new session leaves the command's process group, so
-/// the group kill does not reach it. At the `process` level that is a documented limit; at
-/// the `sandbox` level the command is PID 1 of its own PID namespace and such children die
-/// with it.
+/// the group kill does not reach it. At the `process` level that is a documented limit (the
+/// sandbox half, where such children die with the command, is in `tests/sandbox.rs`).
 #[tokio::test]
-async fn children_in_a_new_session_outlive_process_but_not_sandbox() {
+async fn children_in_a_new_session_outlive_the_process_level() {
     let has_setsid = std::process::Command::new("setsid")
         .arg("true")
         .status()
@@ -485,40 +405,23 @@ async fn children_in_a_new_session_outlive_process_but_not_sandbox() {
         return;
     }
     let executor = Executor::new();
-    let run = |dir: &Path, isolation: IsolationLevel| {
-        // The pause lets the child leave the group before the command ends.
-        sh(
-            "setsid sh -c 'sleep 1; touch survived' >/dev/null 2>&1 & sleep 0.3",
-            dir,
-        )
-        .timeout(Duration::from_secs(20))
-        .isolation(isolation)
-    };
     let process = tempfile::tempdir().unwrap();
     let output = executor
         .run(
-            run(process.path(), IsolationLevel::Process),
+            // The pause lets the child leave the group before the command ends.
+            sh(
+                "setsid sh -c 'sleep 1; touch survived' >/dev/null 2>&1 & sleep 0.3",
+                process.path(),
+            )
+            .timeout(Duration::from_secs(20)),
             &CancelToken::new(),
         )
         .await
         .unwrap();
     assert!(output.success());
-    let sandbox = tempfile::tempdir().unwrap();
-    let sandboxed = executor
-        .run(
-            run(sandbox.path(), IsolationLevel::Sandbox),
-            &CancelToken::new(),
-        )
-        .await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
         process.path().join("survived").exists(),
         "the documented limit of the process level changed"
     );
-    if executor.sandbox_available().await {
-        assert!(sandboxed.unwrap().success());
-        assert!(!sandbox.path().join("survived").exists());
-    } else {
-        eprintln!("unshare does not work here; the sandbox half is not checked");
-    }
 }

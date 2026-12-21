@@ -59,6 +59,10 @@ pub struct RunInfo<'a> {
     pub controller: &'a Name,
     /// False at `start`, true when a stored run is recovered.
     pub recovering: bool,
+    /// The parent, when the run is a child run (revision 1.4). A child is opened like any run of
+    /// its configuration; a resolver that decides by where a run came from can follow the
+    /// parent.
+    pub parent: Option<&'a RunId>,
 }
 
 /// Supplies the extensions of a run. See the module documentation. Every method has a default:

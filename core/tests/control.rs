@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::controller::{DecideCall, Decision, FnController};
-use reins_core::engine::{Engine, Notification, Subscription};
+use reins_core::engine::{ChildSettings, Engine, Notification, Subscription};
 use reins_core::model::{
     ModelCall, ModelOutput, ModelProvider, ScriptedProvider, ScriptedResponse,
 };
@@ -926,6 +926,15 @@ async fn with_verify_the_controller_hears_about_the_rejection_and_can_check_the_
 // Capability gating
 
 async fn rejected(name: &str, reply: Value, capabilities: CapabilitySet) -> ErrorObject {
+    rejected_by(name, reply, capabilities, ChildSettings::default()).await
+}
+
+async fn rejected_by(
+    name: &str,
+    reply: Value,
+    capabilities: CapabilitySet,
+    children: ChildSettings,
+) -> ErrorObject {
     let harness = Harness::new();
     let decide = move |call: DecideCall| -> Result<Decision, ErrorObject> {
         let mut message = reply.clone();
@@ -937,6 +946,7 @@ async fn rejected(name: &str, reply: Value, capabilities: CapabilitySet) -> Erro
     };
     let engine = harness
         .builder()
+        .children(children)
         .controller(
             "c",
             controller(FnController::new(decide).with_capabilities(capabilities)),
@@ -997,14 +1007,26 @@ async fn actions_and_members_beyond_the_negotiated_capabilities_are_rejected() {
     assert_eq!(workspace.code, ErrorCode::UnsupportedCapability);
     assert_eq!(workspace.data.unwrap()["capability"], "workspaces");
 
-    // This engine does not offer `children`, so a controller that claims it still cannot spawn.
-    let spawn = rejected(
+    // An engine whose settings turn child runs off does not offer `children`, so a controller
+    // that claims it still cannot spawn (revision 1.4).
+    let spawn = rejected_by(
         "no-children",
-        json!({"state": {}, "action": {"type": "spawn", "children": []}}),
+        json!({"state": {}, "action": {"type": "spawn", "children": [{"key": "a", "input": 1}]}}),
         CapabilitySet::all(),
+        ChildSettings::default().with_enabled(false),
     )
     .await;
     assert_eq!(spawn.code, ErrorCode::UnsupportedAction);
+    assert_eq!(spawn.data.unwrap()["type"], "spawn");
+    // Nor can a controller that does not claim it, whatever the engine offers.
+    let join = rejected(
+        "join-not-claimed",
+        json!({"state": {}, "action": {"type": "join"}}),
+        CapabilitySet::base(),
+    )
+    .await;
+    assert_eq!(join.code, ErrorCode::UnsupportedAction);
+    assert_eq!(join.data.unwrap()["type"], "join");
 }
 
 // ---------------------------------------------------------------------------------------------

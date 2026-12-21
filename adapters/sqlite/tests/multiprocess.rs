@@ -16,7 +16,9 @@
 //!   processes that retry on conflicts build one contiguous log with every entry exactly once;
 //! * the exit test of weeks 4–5: a run that waits for an approval in one process (which then
 //!   exits cleanly, or is killed) is resolved by a host in another process, and the approved
-//!   effect happens exactly once, with the same result either way.
+//!   effect happens exactly once, with the same result either way;
+//! * a parent run killed with its process while it waits to join its children (revision 1.4) is
+//!   completed by another process: each child is created once, started once and joined once.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -133,6 +135,7 @@ async fn child() {
         "server" => serve(&path).await,
         "appender" => append(&path).await,
         "requester" => request_approval(&path).await,
+        "joiner" => join_then_wait(&path).await,
         other => panic!("unknown role {other}"),
     }
 }
@@ -768,4 +771,245 @@ async fn a_run_waiting_for_approval_is_finished_by_another_process_once() {
             .collect()
     };
     assert_eq!(types(&closed_events), types(&killed_events));
+}
+
+// ------------------------------------------------------------------------------------------------
+// A process killed while its parent run waits to join its children (revision 1.4, sections 10.8
+// and 10.11).
+
+const FAMILY: [&str; 3] = ["a", "b", "c"];
+
+/// spawn a, b, c (two slots) → join → finish with what was joined.
+fn family_decide(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let mut state = call.state.clone();
+    let step = state.get("step").and_then(Value::as_u64).unwrap_or(0);
+    state.insert("step".into(), json!(step + 1));
+    let event = serde_json::to_value(&call.event).unwrap();
+    let next = match (step, event.get("error")) {
+        (0, _) => {
+            let children: Vec<Value> = FAMILY
+                .iter()
+                .map(|key| json!({"key": key, "controller": "asker", "input": key}))
+                .collect();
+            json!({"type": "spawn", "children": children})
+        }
+        (1, None) => json!({"type": "join"}),
+        (2, None) => {
+            let joined: Vec<Value> = event["value"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|child| json!({"key": child["key"], "status": child["status"], "output": child["output"]}))
+                .collect();
+            json!({"type": "finish", "output": joined})
+        }
+        _ => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected at step {step}: {event}")}})
+        }
+    };
+    let action: Action = serde_json::from_value(next).unwrap();
+    Ok(Decision::new(state, action))
+}
+
+/// Asks its host for an answer, then finishes with it.
+fn asker_decide(call: DecideCall) -> Result<Decision, ErrorObject> {
+    let next = match &call.event {
+        ControllerEvent::Start => json!({"type": "input", "prompt": "an answer, please"}),
+        ControllerEvent::Input { result: Ok(value) } => json!({"type": "finish", "output": value}),
+        other => {
+            json!({"type": "fail", "error": {"code": "internal", "message": format!("unexpected {}", other.event_type())}})
+        }
+    };
+    let action: Action = serde_json::from_value(next).unwrap();
+    Ok(Decision::new(Map::new(), action))
+}
+
+/// The same code in every process: an engine on the file with the family's controllers. Short
+/// leases and a quick watch keep the test fast.
+async fn family_engine(path: &Path, check: Arc<SchemaCheck>) -> Engine {
+    let store = SqliteStore::open(path).await.unwrap();
+    let all = reins_protocol::capability::CapabilitySet::all();
+    Engine::builder()
+        .store(Arc::new(store))
+        .tap(check)
+        .lease_ms(300)
+        .watch_ms(10)
+        .controller(
+            "family",
+            Arc::new(FnController::new(family_decide).with_capabilities(all)),
+        )
+        .controller(
+            "asker",
+            Arc::new(FnController::new(asker_decide).with_capabilities(all)),
+        )
+        .build()
+        .unwrap()
+}
+
+fn family_params() -> StartParams {
+    StartParams {
+        task: Task::new(json!({})),
+        config: serde_json::from_value(json!({
+            "version": 1,
+            "controller": {"kind": "builtin", "name": "family"},
+            "policy": {"default": "allow"},
+            "budget": {"max_steps": 30, "max_concurrency": 2}
+        }))
+        .unwrap(),
+        run: Some(run_id("family")),
+    }
+}
+
+fn family_child(key: &str) -> RunId {
+    run_id(&format!("family/0/{key}"))
+}
+
+/// The types of a run's durable events.
+async fn family_log(engine: &Engine, run: &RunId) -> Vec<String> {
+    match engine.events(run, 0, Some(1000), None).await {
+        Ok(page) => page
+            .events
+            .iter()
+            .map(|event| event.event_type().to_owned())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Process A: start the parent, wait until it joins while `a` and `b` wait for their answers and
+/// `c` for a slot, report, then wait to be killed.
+async fn join_then_wait(path: &Path) {
+    let check = Arc::new(SchemaCheck::new());
+    let engine = family_engine(path, check.clone()).await;
+    let parent = run_id("family");
+    engine.start(family_params()).await.unwrap();
+    let deadline = std::time::Instant::now() + PATIENCE;
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the family never settled"
+        );
+        let joining = family_log(&engine, &parent)
+            .await
+            .iter()
+            .filter(|kind| kind.as_str() == "step.decided")
+            .count()
+            == 2;
+        let mut asking = 0;
+        for key in ["a", "b"] {
+            if let Ok(result) = engine.result(&family_child(key), None).await {
+                asking += usize::from(result.status == RunStatus::AwaitingInput);
+            }
+        }
+        let waiting = family_log(&engine, &family_child("c")).await == ["run.started"];
+        if joining && asking == 2 && waiting {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    check.assert_clean();
+    say(&json!({"joining": true, "pid": std::process::id()}));
+    // Wait to be killed.
+    read_line().await;
+    read_line().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_killed_process_during_a_join_is_completed_by_another() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("runs.db");
+    let mut first = Process::spawn("joiner", &path, &[]);
+    let report = first.receive();
+    assert_eq!(report["joining"], true);
+    assert_ne!(report["pid"], json!(std::process::id()));
+    first.send("hold");
+    first.kill();
+
+    // Process B: a new engine on the same file resumes the parent at once (the dead process's
+    // owner lock is free) and answers each child as it asks.
+    let check = Arc::new(SchemaCheck::new());
+    let engine = family_engine(&path, check.clone()).await;
+    let parent = run_id("family");
+    let resumed = engine.resume(&parent).await.unwrap();
+    assert_eq!(resumed.status, RunStatus::Running);
+    let deadline = std::time::Instant::now() + PATIENCE;
+    let mut answered = Vec::new();
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the family never finished"
+        );
+        if engine
+            .result(&parent, None)
+            .await
+            .unwrap()
+            .status
+            .is_final()
+        {
+            break;
+        }
+        for key in FAMILY {
+            let run = family_child(key);
+            let Ok(pending) = engine.pending(&run).await else {
+                continue;
+            };
+            for request in pending {
+                let answer = ResolveResponse::Input(reins_protocol::host::InputResponse::new(
+                    json!({"answer": key}),
+                ));
+                match engine.resolve(&run, request.id(), answer).await {
+                    Ok(_) => answered.push(key),
+                    Err(error) => assert_eq!(error.code().as_str(), "already_resolved"),
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    answered.sort_unstable();
+    assert_eq!(answered, FAMILY, "each child asked once");
+
+    let result = engine.result(&parent, None).await.unwrap();
+    assert_eq!(result.status, RunStatus::Completed, "{result:?}");
+    let joined: Vec<Value> = FAMILY
+        .iter()
+        .map(|key| json!({"key": key, "status": "completed", "output": {"answer": key}}))
+        .collect();
+    assert_eq!(result.output, Some(Value::Array(joined)));
+    let log = family_log(&engine, &parent).await;
+    let count = |log: &[String], kind: &str| log.iter().filter(|found| *found == kind).count();
+    assert_eq!(count(&log, "run.resumed"), 1);
+    assert_eq!(count(&log, "child.started"), FAMILY.len(), "{log:?}");
+    assert_eq!(count(&log, "child.finished"), FAMILY.len(), "{log:?}");
+    assert_eq!(log.last().map(String::as_str), Some("run.completed"));
+    for key in FAMILY {
+        let log = family_log(&engine, &family_child(key)).await;
+        assert_eq!(count(&log, "run.started"), 1, "{key}: {log:?}");
+        assert_eq!(count(&log, "input.requested"), 1, "{key}: {log:?}");
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("run.completed"),
+            "{key}"
+        );
+        assert_eq!(count(&log, "run.failed"), 0, "{key}");
+    }
+    check.assert_clean();
+    engine.shutdown().await;
+
+    // A third process reads the tree from the file alone: each child once, nothing leased.
+    let store = SqliteStore::open(&path).await.unwrap();
+    let mut runs: Vec<String> = store
+        .runs()
+        .await
+        .unwrap()
+        .iter()
+        .map(|run| run.as_str().to_owned())
+        .collect();
+    runs.sort();
+    assert_eq!(runs, ["family", "family/0/a", "family/0/b", "family/0/c"]);
+    for run in &runs {
+        let head = store.head(&run_id(run)).await.unwrap().unwrap();
+        assert_eq!(head.status, Some(RunStatus::Completed), "{run}");
+        assert_eq!(head.lease, None, "{run}");
+    }
+    assert!(store.active_runs().await.unwrap().is_empty());
 }

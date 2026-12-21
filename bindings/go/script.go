@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/aryehlev/reins/bindings/go/internal/jsonx"
 	"github.com/aryehlev/reins/bindings/go/internal/schema"
@@ -39,7 +41,8 @@ const (
 	// a bad name). The script does not see it as an error it could handle.
 	ScriptBadArguments = "bad_arguments"
 	// ScriptAwaitedOutside: the script stopped without asking its context for an action or
-	// returning (it ended its goroutine itself, with runtime.Goexit).
+	// returning (it ended its goroutine itself, with runtime.Goexit), or it stayed blocked on
+	// something other than its context for the blocked limit (WithBlockedLimit).
 	ScriptAwaitedOutside = "awaited_outside"
 	// ScriptJournalLimit: the state of the reply would be longer than the bound, data.limit;
 	// data.size is its length.
@@ -86,8 +89,9 @@ type ScriptFunc func(ctx *ScriptContext) (Outcome, error)
 // ScriptBadArguments, ScriptAwaitedOutside and ScriptJournalLimit (with data.limit and
 // data.size); the run then fails with controller_failed. ScriptErrorReason reads it. Two
 // failures are Go's own and have no reason: a script that panics, and one that returns the zero
-// Outcome; both are programming errors. A script whose decide context ends (it blocked on
-// something other than its context until the decide deadline) fails with the context's error.
+// Outcome; both are programming errors. A script whose decide context ends first (it computed,
+// or blocked where the watcher cannot see it, until the decide deadline) fails with the
+// context's error.
 //
 // # The determinism rule
 //
@@ -95,32 +99,72 @@ type ScriptFunc func(ctx *ScriptContext) (Outcome, error)
 // the same order with the same arguments: no clock, random numbers, environment, files or
 // network, nothing that the engine does not record. When a replay asks for something the
 // journal does not record, the decision fails with ScriptNotDeterministic. A script must call
-// its ScriptContext only from its own goroutine and must not block on anything else; a script
-// that blocks is stopped by the decide deadline (Go cannot detect it the way the Rust
-// controller detects a foreign await).
+// its ScriptContext only from its own goroutine and must not block on anything else.
+//
+// # Scripts that block
+//
+// In the replay a ScriptContext call either returns at once or ends the script's goroutine, so a
+// correct script never waits. One that waits on something else (a channel, a lock, a sleep, a
+// socket) is detected the way the Python and TypeScript controllers detect a foreign await: while
+// a decision runs longer than 10 ms, a watcher samples the goroutine dump (runtime.Stack), and
+// when the script's goroutine and every live goroutine it created, directly or not, stay parked
+// for BlockedLimit (DefaultBlockedLimit, WithBlockedLimit), the decide call fails with internal
+// and ScriptAwaitedOutside ("... (it was blocked in `chan receive` for 1s)"). A script that
+// computes, or waits on a goroutine of its own that computes, is not blocked. Its limits: a
+// goroutine whose creator has ended is no longer known as the script's, so a script that waits
+// on it while it computes can be taken for blocked; a dump this binding cannot read (over 16 MiB,
+// or a future format) detects nothing, and the decide deadline applies as before. Go cannot stop
+// a goroutine: the blocked one stays parked (one per failed run).
 //
 // # The journal bound
 //
 // The state a decision writes is at most JournalLimit bytes in its RFC 8785 form
 // (DefaultJournalLimit unless WithJournalLimit changes it); a longer one fails the decide call
-// with ScriptJournalLimit.
+// with ScriptJournalLimit. The results of a Join count in full, with the children's outputs,
+// diffs and evidence: a script that joins large outputs needs a larger bound, or joins fewer
+// children at a time.
+//
+// # Child runs and MCP servers that ask for input
+//
+// Spawn creates child runs and Join waits for them (capability children, section 6.8.9); both
+// are journaled like the other actions. MCPCall calls a tool of an MCP server and answers the
+// elicitation and sampling requests the server makes with Input and Model actions, then the
+// companion tool mcp.<server> (section 6.8.8).
 //
 // # Capabilities
 //
-// A script uses emit, input, checkpoint, workspaces and deadline besides the base
+// A script uses emit, input, checkpoint, workspaces, children and deadline besides the base
 // capabilities. It ignores signals and the budget of a decide request (a signal's arrival is
 // not part of the journal). When the host negotiated verify, a finish that the verification
 // gate rejects arrives as a finish event: the script then ends the run with fail and the gate's
 // error, which is what a run without verify does.
 type ScriptController struct {
-	script ScriptFunc
-	limit  int
+	script  ScriptFunc
+	limit   int
+	blocked time.Duration
 }
 
 // Script is a controller from a script.
 func Script(script ScriptFunc) *ScriptController {
-	return &ScriptController{script: script, limit: DefaultJournalLimit}
+	return &ScriptController{script: script, limit: DefaultJournalLimit, blocked: DefaultBlockedLimit}
 }
+
+// WithBlockedLimit is the controller with a script that stays blocked on something other than
+// its context (a channel, a lock, a sleep, the network) for d failing its decide call at once,
+// with ScriptAwaitedOutside, rather than when the decide deadline passes. 0 turns the detection
+// off; any other value is clamped into MinBlockedLimit..MaxBlockedLimit. The default is
+// DefaultBlockedLimit. See the section "Scripts that block" of ScriptController.
+func (s *ScriptController) WithBlockedLimit(d time.Duration) *ScriptController {
+	copied := *s
+	copied.blocked = 0
+	if d > 0 {
+		copied.blocked = min(max(d, MinBlockedLimit), MaxBlockedLimit)
+	}
+	return &copied
+}
+
+// BlockedLimit is the blocked-script limit in effect; 0 means detection is off.
+func (s *ScriptController) BlockedLimit() time.Duration { return s.blocked }
 
 // WithJournalLimit is the controller with the state a decision writes bounded to bytes of its
 // RFC 8785 form, clamped into MinJournalLimit..MaxJournalLimit.
@@ -134,10 +178,10 @@ func (s *ScriptController) WithJournalLimit(bytes int) *ScriptController {
 func (s *ScriptController) JournalLimit() int { return s.limit }
 
 // ScriptCapabilities are the protocol capabilities a script controller uses: those of the
-// Rust script controller (not signal, since a signal is not part of the journal, nor verify,
-// budget or children) and deadline, whose member a script ignores, so that its decide context
-// ends when the runtime stops waiting.
-var ScriptCapabilities = []string{CapModel, CapTool, CapFinish, CapFail, CapEmit, CapInput, CapCheckpoint, CapWorkspaces, CapDeadline}
+// Rust script controller (not signal, since a signal is not part of the journal, nor verify or
+// budget), children (Spawn and Join) and deadline, whose member a script ignores, so that its
+// decide context ends when the runtime stops waiting.
+var ScriptCapabilities = []string{CapModel, CapTool, CapFinish, CapFail, CapEmit, CapInput, CapCheckpoint, CapWorkspaces, CapChildren, CapDeadline}
 
 // Capabilities are ScriptCapabilities (CapabilityDeclarer): Connect without
 // Options.Capabilities offers no more on a connection that serves a script.
@@ -664,7 +708,7 @@ func recordable(value any) bool {
 	kind, _ := stringMember(value, "type")
 	args, _ := stringMember(value, "args")
 	switch kind {
-	case ActionModel, ActionTool, ActionInput, ActionCheckpoint:
+	case ActionModel, ActionTool, ActionInput, ActionCheckpoint, ActionSpawn, ActionJoin:
 		return digestPattern.MatchString(args)
 	}
 	return false
@@ -789,6 +833,7 @@ func (s *ScriptController) decide(ctx context.Context, call DecideCall) (Decisio
 
 	r := &replay{journal: journal}
 	sc := &ScriptContext{input: nonEmpty(call.Input, "null"), run: call.Run, replay: r}
+	var scriptID atomic.Int64
 	type finished struct {
 		outcome  Outcome
 		err      error
@@ -797,6 +842,7 @@ func (s *ScriptController) decide(ctx context.Context, call DecideCall) (Decisio
 	}
 	done := make(chan finished, 1)
 	go func() {
+		scriptID.Store(currentGoroutineID())
 		var result finished
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -807,11 +853,22 @@ func (s *ScriptController) decide(ctx context.Context, call DecideCall) (Decisio
 		result.outcome, result.err = s.script(sc)
 		result.returned = true
 	}()
+	var fired <-chan struct{}
+	var watch *scriptWatch
+	if s.blocked > 0 {
+		watch = watchScript(s.blocked, &scriptID)
+		defer close(watch.stop)
+		fired = watch.fired
+	}
 	var result finished
 	select {
 	case result = <-done:
 	case <-ctx.Done():
 		return Decision{}, ctx.Err()
+	case <-fired:
+		return Decision{}, scriptInternal(ScriptAwaitedOutside, nil,
+			"the script awaited something other than its context; scripts may only await ctx calls (it was blocked in `%s` for %s)",
+			watch.state, s.blocked)
 	}
 	sc.mu.Lock()
 	defer sc.mu.Unlock()

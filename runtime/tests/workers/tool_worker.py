@@ -15,8 +15,10 @@ object per line with its process ID, and answers (protocol sections 3 and 7):
 * `tool:hang` never;
 * `tool:garbage` with a line that is not JSON;
 * `tool:progress` with two deltas and then the value;
-* `tool:parent_environment` with whether `/proc/<parent>/environ` (the runtime's environment)
-  could be read and, if so, the *names* of the variables in it (never their values);
+* `tool:parent_environment` with whether `/proc/<parent>/environ` could be read and, if so, the
+  *names* of the variables in it (never their values); when the parent is the runtime's
+  launcher (`--launch` in its command line), also `launcher: true` and the same for the
+  runtime, the launcher's parent, under `runtime`;
 * `model:echo` with its arguments and options;
 * `decide` of the controller `flaky` by exiting without an answer 50 ms after the request the
   first time, which a second marker file records, and afterwards by finishing with the request's
@@ -44,6 +46,30 @@ CONTROLLER_MARKER = WORKER_LOG + ".flaky-controller"
 CAPABILITIES = [name for name in os.environ.get("WORKER_CAPABILITIES", "").split(",") if name]
 
 
+def environment_of(pid):
+    """Whether /proc/<pid>/environ could be read and, if so, the names in it (never values)."""
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as file:
+            entries = file.read().split(b"\0")
+    except OSError as error:
+        return {"readable": False, "error": error.strerror or str(error)}
+    names = sorted({entry.split(b"=", 1)[0].decode("utf-8", "replace") for entry in entries if entry})
+    return {"readable": True, "names": names}
+
+
+def command_line_of(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as file:
+            return file.read().split(b"\0")
+    except OSError:
+        return []
+
+
+def parent_of(pid):
+    with open("/proc/%d/stat" % pid, "rb") as file:
+        return int(file.read().rsplit(b")", 1)[1].split()[1])
+
+
 def tool(name, idempotent=True):
     return {
         "name": name,
@@ -65,6 +91,25 @@ TOOLS = [
     tool("progress"),
     tool("parent_environment"),
 ]
+# Containment (revision 1.4): with WORKER_SANDBOX set, the tool `where` answers whether the
+# worker runs in the sandbox (its network namespace is not WORKER_OUTSIDE_NET) and its process
+# ID; with `declare` the worker also declares the tool `boxed` (isolation sandbox), which answers
+# the same; with `differ` it does, and outside the sandbox it declares a tool `outside` too (a
+# worker whose hello changes in the sandbox). Each start is logged with where it runs.
+SANDBOX = os.environ.get("WORKER_SANDBOX")
+
+
+def sandboxed():
+    outside = os.environ.get("WORKER_OUTSIDE_NET")
+    return outside is not None and os.readlink("/proc/self/ns/net") != outside
+
+
+if SANDBOX is not None:
+    TOOLS.append(tool("where"))
+    if SANDBOX in ("declare", "differ"):
+        TOOLS.append(dict(tool("boxed"), isolation="sandbox"))
+    if SANDBOX == "differ" and not sandboxed():
+        TOOLS.append(tool("outside"))
 PROVIDES = {"tools": TOOLS, "models": [{"name": "echo"}], "controllers": [{"name": "flaky"}]}
 if "policies" in CAPABILITIES:
     PROVIDES["policies"] = [{"name": "review"}, {"name": "silent"}]
@@ -118,13 +163,16 @@ def invoke(request):
         sys.stdout.flush()
         return None
     if name == "parent_environment":
-        try:
-            with open("/proc/%d/environ" % os.getppid(), "rb") as file:
-                entries = file.read().split(b"\0")
-        except OSError as error:
-            return value(request, {"readable": False, "error": error.strerror or str(error)})
-        names = sorted({entry.split(b"=", 1)[0].decode("utf-8", "replace") for entry in entries if entry})
-        return value(request, {"readable": True, "names": names})
+        parent = os.getppid()
+        answer = environment_of(parent)
+        # Started through the runtime's launcher, the worker's parent is the launcher (the
+        # runtime's binary with --launch), and the runtime is the launcher's parent.
+        if b"--launch" in command_line_of(parent):
+            answer["launcher"] = True
+            answer["runtime"] = environment_of(parent_of(parent))
+        return value(request, answer)
+    if name in ("where", "boxed"):
+        return value(request, {"sandboxed": sandboxed(), "pid": os.getpid()})
     if name == "progress":
         send({"v": 1, "id": request["id"], "delta": {"step": 1}})
         send({"v": 1, "id": request["id"], "delta": {"step": 2}})
@@ -144,6 +192,8 @@ def decide(request):
 
 
 def main():
+    if SANDBOX is not None:
+        log({"started": True, "sandboxed": sandboxed()})
     for line in sys.stdin:
         message = json.loads(line)
         log(message)

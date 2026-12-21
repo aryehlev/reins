@@ -85,13 +85,15 @@
 // so a run started by a Rust script can be continued by the equivalent Go script and the other
 // way round (script_journal_test.go replays journals between the two, script_fixtures_test.go
 // plays the specification's journal fixtures). A script must be
-// deterministic: the same task and the same outcomes must lead to the same calls. Unlike
-// Rust, Go cannot tell when a script waits on something other than its ScriptContext (a
-// channel, a lock, the network); such a script holds its decide request until the runtime's
-// decide deadline cancels it, so scripts must reach every outside value through the context.
+// deterministic: the same task and the same outcomes must lead to the same calls, and it must
+// reach every outside value through the context. A script that waits on something else (a
+// channel, a lock, a sleep, the network) fails its decide call with awaited_outside once it
+// stayed blocked for ScriptController.BlockedLimit (1 s by default, WithBlockedLimit), as a
+// Python or TypeScript script that awaits something foreign does. Spawn and Join create and
+// wait for child runs (capability children); MCPCall answers the input an MCP server asks for.
 //
-// ScriptCapabilities are what the Rust script controller negotiates, and deadline: not signal
-// (a signal is not part of the journal), verify, budget or children. Capabilities are
+// ScriptCapabilities are what the Rust script controller negotiates, and deadline: children,
+// not signal (a signal is not part of the journal), verify or budget. Capabilities are
 // negotiated per connection, not per controller (see docs/missing-primitives.md, G3). A Go
 // script declares ScriptCapabilities (CapabilityDeclarer), and Connect with
 // Options.Capabilities nil offers only what every served controller that declares its

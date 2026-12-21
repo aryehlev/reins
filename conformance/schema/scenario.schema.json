@@ -344,7 +344,7 @@
       "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
     },
     "Category": {
-      "description": "What part of the suite a scenario belongs to. Each category the step 6 brief lists has at least one scenario; `http` holds the scenarios of the HTTP transport itself (protocol section 11).",
+      "description": "What part of the suite a scenario belongs to. Each category the step 6 brief lists has at least one scenario; `children` holds the scenarios of child runs (protocol sections 6.4 and 8.14); `http` holds the scenarios of the HTTP transport itself (protocol section 11).",
       "enum": [
         "results",
         "signals",
@@ -358,6 +358,7 @@
         "payloads",
         "version",
         "workers",
+        "children",
         "http"
       ]
     },

@@ -26,7 +26,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::MutexGuard;
 
-use super::{binding_broken, handle, ActiveRun, Cell, Inner};
+use super::{binding_broken, handle, ActiveRun, Cell, Inner, RegisteredTool};
 use crate::call::{CancelToken, DeltaSink, StopReason};
 use crate::context::ContextRequest;
 use crate::controller::Decision;
@@ -67,10 +67,13 @@ struct Deadline {
 const WORKSPACE_EFFECTS: [EffectClass; 3] =
     [EffectClass::FsRead, EffectClass::FsWrite, EffectClass::Exec];
 
+/// The limit that stops the run before its next decide request. What the run's children hold
+/// in reserve counts as used (section 10.8, revision 1.4).
 fn limit_before_decide(record: &RunRecord, elapsed_ms: u64) -> Option<(BudgetLimit, f64, f64)> {
     let budget = record.config.budget.as_ref()?;
-    if let Some(max) = budget.max_steps.filter(|max| record.usage.steps >= *max) {
-        return Some((BudgetLimit::MaxSteps, max as f64, record.usage.steps as f64));
+    let steps = record.budget_used().steps;
+    if let Some(max) = budget.max_steps.filter(|max| steps >= *max) {
+        return Some((BudgetLimit::MaxSteps, max as f64, steps as f64));
     }
     if let Some(max) = budget.max_elapsed_ms.filter(|max| elapsed_ms >= *max) {
         return Some((BudgetLimit::MaxElapsedMs, max as f64, elapsed_ms as f64));
@@ -206,25 +209,24 @@ impl Inner {
         outcome
     }
 
-    /// `isolation_unavailable` when this engine cannot provide the isolation the tool requires.
+    /// `isolation_unavailable` when the isolation the tool requires is not provided (section
+    /// 10.12): `data.reason` `machine` when this engine cannot provide the level, and
+    /// `not_contained` when it can but the process that serves the tool is not contained at it
+    /// ([`Tool::contained`](crate::tool::Tool::contained), revision 1.4).
     fn isolation_unavailable(
         &self,
-        spec: &reins_protocol::common::ToolSpec,
+        registered: &RegisteredTool,
         name: &Name,
     ) -> Option<ErrorObject> {
-        if crate::tool::isolation_available(spec, &self.isolation) {
-            return None;
-        }
-        let isolation = spec.required_isolation();
-        let error = ErrorObject::new(
-            ErrorCode::IsolationUnavailable,
-            format!(
-                "{name} requires the isolation level {}, which this engine cannot provide",
-                isolation.as_str()
-            ),
-        )
-        .with_data_object(json!({"tool": name, "isolation": isolation.as_str()}));
-        Some(error)
+        let contained = registered.tool.contained();
+        let reason =
+            crate::tool::isolation_check(&registered.spec, &self.isolation, contained.as_deref())
+                .err()?;
+        Some(errors::isolation_unavailable(
+            name.as_str(),
+            registered.spec.required_isolation(),
+            reason,
+        ))
     }
 
     fn deadline(&self, cell: &Cell, configured_ms: u64) -> Deadline {
@@ -253,7 +255,7 @@ impl Inner {
     }
 
     /// Record an input; on a reducer refusal (an engine error) fail the run rather than spin.
-    async fn commit(
+    pub(super) async fn commit(
         self: &Arc<Self>,
         active: &Arc<ActiveRun>,
         cell: &mut Cell,
@@ -306,7 +308,7 @@ impl Inner {
     }
 
     /// Whether the record still is where the step left it.
-    fn current(cell: &Cell, phase: &Phase) -> bool {
+    pub(super) fn current(cell: &Cell, phase: &Phase) -> bool {
         cell.alive && cell.record.status == RunStatus::Running && &cell.record.phase == phase
     }
 
@@ -325,6 +327,9 @@ impl Inner {
             } => match action {
                 Action::Model { .. } => self.model(active, cell, effect, action, progress).await,
                 Action::Tool { .. } => self.tool(active, cell, effect, action, progress).await,
+                Action::Spawn { children } => {
+                    self.spawn_children(active, cell, effect, children).await
+                }
                 other => {
                     let error = errors::internal(format!(
                         "a {} action cannot be executed while the run is running",
@@ -335,6 +340,24 @@ impl Inner {
                         .await
                 }
             },
+            Phase::Join { .. } => {
+                // Nothing executes while the run waits for its children: the join completes
+                // with one commit once they have ended. Only the elapsed budget can end the
+                // wait (section 6.4).
+                let elapsed = cell.elapsed_ms(self.clock.now_ms());
+                let over = cell
+                    .record
+                    .config
+                    .budget
+                    .as_ref()
+                    .and_then(|budget| budget.max_elapsed_ms)
+                    .is_some_and(|max| elapsed >= max);
+                if over {
+                    return self.elapsed_exceeded(active, &mut cell).await;
+                }
+                self.stop_driving(active);
+                Flow::Stop
+            }
             Phase::Ended => {
                 self.stop_driving(active);
                 Flow::Stop
@@ -410,6 +433,40 @@ impl Inner {
         Some((error, facts.clone()))
     }
 
+    /// `input`, or the controller's failure instead when it is the accepted `finish` of a child
+    /// run whose output is larger than [`ChildSettings::output_bytes`](super::ChildSettings)
+    /// (section 10.11, revision 1.4): `controller_failed` whose `data.cause` is the
+    /// `validation_failed` of [`output_too_large`](super::children::output_too_large). A
+    /// `finish` the verification gate rejects ends nothing and is left alone.
+    fn child_output(&self, cell: &Cell, input: Input) -> Input {
+        let Input::Decided {
+            decision,
+            facts: Some(facts),
+        } = &input
+        else {
+            return input;
+        };
+        let Some(cause) =
+            super::children::output_too_large(&cell.record, &decision.action, &self.children)
+        else {
+            return input;
+        };
+        let completes = reducer::reduce(&cell.record, input.clone(), self.clock.now_ms())
+            .is_ok_and(|reduced| {
+                reduced
+                    .events
+                    .iter()
+                    .any(|event| event["type"] == "run.completed")
+            });
+        if !completes {
+            return input;
+        }
+        Input::DecideFailed {
+            cause,
+            facts: facts.clone(),
+        }
+    }
+
     /// Commit `input`, which ends the run with what a controller gave, or the failure of
     /// [`too_large`](Self::too_large) instead when its result would not fit in one message.
     async fn commit_bounded(
@@ -418,6 +475,7 @@ impl Inner {
         cell: &mut Cell,
         input: Input,
     ) -> Flow {
+        let input = self.child_output(cell, input);
         let input = match self.too_large(cell, &input) {
             Some((error, facts)) => Input::Failed { error, facts },
             None => input,
@@ -1009,7 +1067,7 @@ impl Inner {
                     .commit(active, &mut cell, Input::ToolRejected { error })
                     .await;
             }
-            if let Some(error) = self.isolation_unavailable(&registered.spec, &name) {
+            if let Some(error) = self.isolation_unavailable(&registered, &name) {
                 return self
                     .commit(active, &mut cell, Input::ToolRejected { error })
                     .await;
@@ -1256,12 +1314,15 @@ impl Inner {
         // The engine that executes must provide the isolation (section 10.12), whichever engine
         // authorized the action: an approval may be resolved on another machine than the one
         // that asked for it, and a recovered run may move to one.
-        if let Some(error) = self.isolation_unavailable(&registered.spec, &name) {
+        if let Some(error) = self.isolation_unavailable(&registered, &name) {
             return self
                 .commit(active, &mut cell, Input::ToolRejected { error })
                 .await;
         }
-        if let Some(request) = &progress.request {
+        // The binding is verified before the first start only: an idempotent tool executed
+        // again after a started mark is the same allowed action, and its own first execution
+        // may have changed what the request was bound to.
+        if let (Some(request), None) = (&progress.request, &progress.started) {
             if let Some(PendingRequest::Approval(view)) = cell
                 .record
                 .request(request.as_str())

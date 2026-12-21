@@ -22,7 +22,10 @@
 //! Each pass handles at most `sweep_batch` runs and goes on after the last one the next time
 //! (the cursors are in memory, so a restart begins again from the first run); every step can be
 //! repeated. A run is reclaimed only when [`store::eligible`] says so (it is final; child runs
-//! add their parent's state). Only runs with an end time (`ended_ms`, revision 1.4) are ever
+//! add their parent's state), and runs are reclaimed by tree: a child run whose parent is
+//! stored is skipped, and an eligible root has the workspaces of every run of its tree released,
+//! then its descendants deleted, children before their parents ([`store::descendants`]), then
+//! itself. A child whose parent is gone is a root. Only runs with an end time (`ended_ms`, revision 1.4) are ever
 //! listed; a store migrated from an earlier revision gives its old final runs the migration time.
 
 use std::sync::Arc;
@@ -125,8 +128,11 @@ impl Sweeper {
             let (runs, next) = self.batch(now.saturating_sub(after_ms), cursor).await;
             self.workspaces_after = next;
             for run in runs {
-                if self.release(&run).await == Some(true) {
-                    report.released += 1;
+                let Some(tree) = self.tree(&run).await else {
+                    continue;
+                };
+                if let Some(released) = self.release(&tree).await {
+                    report.released += released;
                 }
             }
         }
@@ -135,17 +141,27 @@ impl Sweeper {
             let (runs, next) = self.batch(now.saturating_sub(after_ms), cursor).await;
             self.runs_after = next;
             for run in runs {
-                // Workspaces first: the run is how the sweeper finds them.
-                match self.release(&run).await {
+                let Some(tree) = self.tree(&run).await else {
+                    continue;
+                };
+                // Workspaces first: the runs are how the sweeper finds them.
+                match self.release(&tree).await {
                     None => continue,
-                    Some(true) => report.released += 1,
-                    Some(false) => {}
+                    Some(released) => report.released += released,
                 }
-                match self.store.delete_run(&run).await {
-                    Ok(()) => report.deleted += 1,
-                    Err(error) => self.log.say(format_args!(
-                        "retention: deleting the run {run} failed: {error}"
-                    )),
+                // Children before their parents, the root last: a sweep interrupted here
+                // leaves the root, which the next sweep finds again with what is left of its
+                // tree.
+                for member in &tree {
+                    match self.store.delete_run(member).await {
+                        Ok(()) => report.deleted += 1,
+                        Err(error) => {
+                            self.log.say(format_args!(
+                                "retention: deleting the run {member} failed: {error}"
+                            ));
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -202,10 +218,11 @@ impl Sweeper {
         }
     }
 
-    /// Release the workspaces of `run` when it is eligible: `None` when it is not (or the
-    /// release failed), `Some(true)` when the provider released something, `Some(false)` when
-    /// it had nothing left of the run (released by an earlier sweep).
-    async fn release(&self, run: &RunId) -> Option<bool> {
+    /// The tree of `run` when `run` is an eligible root ([`store::eligible`]): its descendants,
+    /// children before their parents ([`store::descendants`]), then `run`. `None` when it is not
+    /// eligible (a child whose parent is stored, a run of a tree not yet ended, a run that is
+    /// gone) or reading the store failed. A child whose parent is gone is a root.
+    async fn tree(&self, run: &RunId) -> Option<Vec<RunId>> {
         match store::eligible(self.store.as_ref(), run).await {
             Ok(true) => {}
             Ok(false) => return None,
@@ -217,16 +234,39 @@ impl Sweeper {
                 return None;
             }
         }
-        match self.workspaces.release_run(run).await {
-            Ok(released) => Some(released),
+        match store::descendants(self.store.as_ref(), run).await {
+            Ok(mut tree) => {
+                tree.push(run.clone());
+                Some(tree)
+            }
             Err(error) => {
                 self.log.say(format_args!(
-                    "retention: releasing the workspaces of the run {run} failed: {}",
-                    error.message
+                    "retention: reading the tree of the run {run} failed: {error}"
                 ));
                 None
             }
         }
+    }
+
+    /// Release the workspaces of every run of `tree`: `None` when a release failed (the rest
+    /// is left to the next sweep), otherwise the number of runs the provider released something
+    /// of (a run released by an earlier sweep is not counted).
+    async fn release(&self, tree: &[RunId]) -> Option<usize> {
+        let mut released = 0;
+        for run in tree {
+            match self.workspaces.release_run(run).await {
+                Ok(true) => released += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    self.log.say(format_args!(
+                        "retention: releasing the workspaces of the run {run} failed: {}",
+                        error.message
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(released)
     }
 }
 
@@ -257,6 +297,8 @@ mod tests {
         /// Answer `final_runs` with pages of at most one run that go on, as a store without an
         /// index of end times may.
         short_pages: AtomicBool,
+        /// Refuse the next deletion of this run (a sweep interrupted inside a tree).
+        refuse_delete_of: Mutex<Option<String>>,
     }
 
     #[async_trait]
@@ -333,6 +375,13 @@ mod tests {
             if self.refuse_delete.swap(false, Ordering::SeqCst) {
                 return Err(StoreError::Unavailable("interrupted".into()));
             }
+            {
+                let mut refused = self.refuse_delete_of.lock().unwrap();
+                if refused.as_deref() == Some(run.as_str()) {
+                    *refused = None;
+                    return Err(StoreError::Unavailable("interrupted".into()));
+                }
+            }
             self.inner.delete_run(run).await
         }
         async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
@@ -382,6 +431,36 @@ mod tests {
         if let Some(ended_ms) = ended_ms {
             record["ended_ms"] = json!(ended_ms);
         }
+        store
+            .create(Commit {
+                run: name.parse().unwrap(),
+                owner: "engine_test".into(),
+                expected_version: 0,
+                now_ms: 0,
+                record,
+                events: Vec::new(),
+                effects: Vec::new(),
+                artifacts: Vec::new(),
+                lease: LeaseChange::Release,
+                force: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A final run `name` of a tree: its parent (when it is a child) and its children.
+    async fn member(
+        store: &Probe,
+        name: &str,
+        status: &str,
+        parent: Option<&str>,
+        children: &[&str],
+    ) {
+        let mut record = json!({"status": status, "ended_ms": 1_000});
+        if let Some(parent) = parent {
+            record["parent"] = json!({"run": parent});
+        }
+        record["children"] = children.iter().map(|run| json!({"run": run})).collect();
         store
             .create(Commit {
                 run: name.parse().unwrap(),
@@ -651,5 +730,92 @@ mod tests {
         // The page after `r3` is empty and ends the listing; the next sweep starts again.
         let none: Vec<&str> = Vec::new();
         assert_eq!(seen, [vec!["r1"], vec!["r2"], vec!["r3"], none, vec!["r1"]]);
+    }
+
+    /// `root` with the children `c1` (whose child is `g1`) and `c2`, all final.
+    async fn tree(store: &Probe) {
+        member(store, "root", "completed", None, &["c1", "c2"]).await;
+        member(store, "c1", "completed", Some("root"), &["g1"]).await;
+        member(store, "g1", "failed", Some("c1"), &[]).await;
+        member(store, "c2", "cancelled", Some("root"), &[]).await;
+    }
+
+    #[tokio::test]
+    async fn a_tree_is_reclaimed_together_children_first() {
+        let store = Arc::new(Probe::default());
+        tree(&store).await;
+        let clock = Arc::new(ManualClock::new(10_000));
+        let settings = RetentionSettings {
+            workspaces_after_ms: Some(1_000),
+            runs_after_ms: Some(5_000),
+            ..RetentionSettings::default()
+        };
+        let (mut sweeper, releases) = sweeper(settings, &store, &clock);
+
+        let report = sweeper.sweep().await;
+        // The children are listed too, but skipped: their parent is stored. The root takes its
+        // whole tree, once per pass, children before their parents.
+        assert_eq!(
+            releases.take(),
+            ["g1", "c1", "c2", "root", "g1", "c1", "c2", "root"]
+        );
+        assert_eq!((report.released, report.deleted), (4, 4));
+        for name in ["root", "c1", "c2", "g1"] {
+            assert!(!exists(&store, name).await, "{name} is deleted");
+        }
+        // Every run's workspaces went while the run was still stored.
+        assert_eq!(releases.orphaned.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_child_is_not_reclaimed_alone_and_an_orphan_is_a_root() {
+        let store = Arc::new(Probe::default());
+        // A child that ended long ago, under a parent still running.
+        member(&store, "parent", "running", None, &["child"]).await;
+        member(&store, "child", "completed", Some("parent"), &[]).await;
+        // A child whose parent is gone (deleted by an earlier runtime).
+        member(&store, "orphan", "completed", Some("gone"), &[]).await;
+        let clock = Arc::new(ManualClock::new(1_000_000));
+        let settings = RetentionSettings {
+            workspaces_after_ms: Some(1_000),
+            runs_after_ms: Some(5_000),
+            ..RetentionSettings::default()
+        };
+        let (mut sweeper, releases) = sweeper(settings, &store, &clock);
+
+        let report = sweeper.sweep().await;
+        // Once per pass: the second release has nothing left.
+        assert_eq!(releases.take(), ["orphan", "orphan"]);
+        assert_eq!((report.released, report.deleted), (1, 1));
+        assert!(exists(&store, "child").await && exists(&store, "parent").await);
+        assert!(!exists(&store, "orphan").await);
+    }
+
+    #[tokio::test]
+    async fn a_tree_interrupted_before_its_root_is_finished_by_the_next_sweep() {
+        let store = Arc::new(Probe::default());
+        tree(&store).await;
+        *store.refuse_delete_of.lock().unwrap() = Some("root".into());
+        let clock = Arc::new(ManualClock::new(10_000));
+        let settings = RetentionSettings {
+            runs_after_ms: Some(5_000),
+            ..RetentionSettings::default()
+        };
+        let (mut sweeper, releases) = sweeper(settings, &store, &clock);
+
+        // The descendants go, the root's deletion fails: what is left is a root alone.
+        let report = sweeper.sweep().await;
+        assert_eq!(report.deleted, 3);
+        assert!(exists(&store, "root").await);
+        for name in ["c1", "c2", "g1"] {
+            assert!(!exists(&store, name).await);
+        }
+        releases.take();
+
+        // The next sweep finds the root again, with nothing left of its tree.
+        let report = sweeper.sweep().await;
+        assert_eq!(releases.take(), ["root"]);
+        assert_eq!((report.released, report.deleted), (0, 1));
+        assert!(!exists(&store, "root").await);
     }
 }

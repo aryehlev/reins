@@ -44,6 +44,7 @@ use reins_protocol::common::{ArtifactKind, RunStatus};
 use reins_protocol::ident::{CallId, EffectId, RunId};
 use serde_json::{json, Value};
 
+use crate::record::RunRecord;
 use crate::store::{
     ArtifactRecord, Commit, EffectRecord, Lease, LeaseChange, RunHead, Store, StoreError, StoredRun,
 };
@@ -100,6 +101,7 @@ pub const CHECKS: &[&str] = &[
     "head",
     "runs_and_active_runs",
     "values_round_trip",
+    "child_run_records_round_trip",
     "handles_share_data",
     "concurrent_writers",
     "final_runs_pages_by_end_time",
@@ -173,6 +175,7 @@ async fn dispatch(check: &'static str, subject: Subject) -> Result<(), String> {
         "head" => head(subject).await,
         "runs_and_active_runs" => runs_and_active_runs(subject).await,
         "values_round_trip" => values_round_trip(subject).await,
+        "child_run_records_round_trip" => child_run_records_round_trip(subject).await,
         "handles_share_data" => handles_share_data(subject).await,
         "concurrent_writers" => concurrent_writers(subject).await,
         "final_runs_pages_by_end_time" => final_runs_pages_by_end_time(subject).await,
@@ -1274,6 +1277,190 @@ async fn values_round_trip(subject: Subject) -> Outcome {
             "the effect record",
         )?;
     }
+    Ok(())
+}
+
+/// A parent waiting in a `join` for one ended and one admitted child, and the child's own
+/// record (revision 1.4): the members `parent`, `children` and `child_usage` and the phase
+/// `join` read back as they were written, from both handles.
+fn family() -> Result<(RunRecord, RunRecord), String> {
+    use crate::controller::Decision;
+    use crate::record::{ChildRecord, ParentLink, WorkspaceRecord};
+    use crate::reducer::{self, Input, NewRun};
+    use crate::workspace::RevisionSource;
+    use reins_protocol::capability::CapabilitySet;
+    use reins_protocol::common::{TerminalStatus, Usage};
+    use reins_protocol::host::Task;
+    use reins_protocol::ident::{Name, RevisionId, WorkspaceId};
+
+    let name = |text: &str| Name::new(text).map_err(|error| error.to_string());
+    let config = |grants: Value| {
+        serde_json::from_value(json!({
+            "version": 1, "controller": {"kind": "builtin", "name": "planner"},
+            "grants": grants, "budget": {"max_steps": 20, "max_tokens": 1000}
+        }))
+        .map_err(|error| error.to_string())
+    };
+    let workspace = WorkspaceRecord::new(
+        WorkspaceId::new("ws_1").map_err(|error| error.to_string())?,
+        RevisionId::new("rev_base").map_err(|error| error.to_string())?,
+    );
+    let reduce = |record: &RunRecord, input: Input| {
+        reducer::reduce(record, input, 7)
+            .map(|reduced| reduced.record)
+            .map_err(|error| format!("the reducer refused an input: {error:?}"))
+    };
+    let decision = |action: Value| -> Result<Decision, String> {
+        Ok(Decision::new(
+            Default::default(),
+            serde_json::from_value(action).map_err(|error| error.to_string())?,
+        ))
+    };
+    let parent_run = run_id("run_family");
+    let mut parent = reducer::start(
+        NewRun {
+            run: parent_run.clone(),
+            task: Task::new(json!({"goal": "fan out"})),
+            config: config(json!(["fs.read", "fs.write"]))?,
+            controller: name("planner")?,
+            capabilities: CapabilitySet::all(),
+            workspace: Some(workspace.clone()),
+            parent: None,
+        },
+        5,
+    )
+    .record;
+    parent = reduce(
+        &parent,
+        Input::Decided {
+            decision: decision(json!({"type": "spawn", "children": [
+                {"key": "a", "input": 1}, {"key": "b", "input": 2, "grants": ["fs.read"]}
+            ]}))?,
+            facts: None,
+        },
+    )?;
+    let effect = EffectId::new("run_family/0").map_err(|error| error.to_string())?;
+    let source = RevisionSource::new(
+        parent_run.clone(),
+        workspace.id.clone(),
+        workspace.base_revision.clone(),
+    );
+    let mut children = Vec::new();
+    for (key, steps, tokens, grants) in [
+        ("a", 5, 333, json!(["fs.read", "fs.write"])),
+        ("b", 5, 333, json!(["fs.read"])),
+    ] {
+        let plan = serde_json::from_value(json!({
+            "controller": "planner", "budget": {"max_steps": steps, "max_tokens": tokens},
+            "grants": grants, "capabilities": ["children", "verify"],
+            "source": source
+        }))
+        .map_err(|error| error.to_string())?;
+        children.push(ChildRecord::planned(
+            run_id(&format!("run_family/0/{key}")),
+            name(key)?,
+            effect.clone(),
+            plan,
+        ));
+    }
+    parent = reduce(&parent, Input::SpawnPlanned { children })?;
+    parent = reduce(
+        &parent,
+        Input::Spawned {
+            failed: Vec::new(),
+            slots: 4,
+        },
+    )?;
+    parent = reduce(
+        &parent,
+        Input::ChildEnded {
+            run: run_id("run_family/0/a"),
+            status: TerminalStatus::Completed,
+            usage: Usage {
+                steps: 3,
+                input_tokens: 40,
+                output_tokens: 2,
+                cost_usd: 0.125,
+                elapsed_ms: 9,
+            },
+            error: None,
+            slots: 4,
+        },
+    )?;
+    parent = reduce(
+        &parent,
+        Input::Decided {
+            decision: decision(json!({"type": "join"}))?,
+            facts: None,
+        },
+    )?;
+    let child = reducer::start(
+        NewRun {
+            run: run_id("run_family/0/b"),
+            task: Task::new(json!(2)),
+            config: config(json!(["fs.read"]))?,
+            controller: name("planner")?,
+            capabilities: CapabilitySet::all(),
+            workspace: Some(WorkspaceRecord {
+                source: Some(source),
+                ..workspace
+            }),
+            parent: Some(ParentLink::new(parent_run, name("b")?, effect, 1)),
+        },
+        6,
+    )
+    .record;
+    Ok((parent, child))
+}
+
+async fn child_run_records_round_trip(subject: Subject) -> Outcome {
+    let store = subject.store.as_ref();
+    let (parent, child) = family()?;
+    ensure!(
+        matches!(parent.phase, crate::record::Phase::Join { .. }),
+        "the parent is not joining: {:?}",
+        parent.phase
+    );
+    for (index, record) in [&parent, &child].into_iter().enumerate() {
+        let value = serde_json::to_value(record).map_err(|error| error.to_string())?;
+        let mut first = commit(&record.run, 0, value.clone());
+        first.events = vec![event(&record.run, 1)];
+        ok(store.create(first).await, "create")?;
+        // A second version, as the engine writes the next step.
+        ok(
+            store.commit(commit(&record.run, 1, value.clone())).await,
+            "commit",
+        )?;
+        for handle in [&subject.store, &subject.other] {
+            let stored = loaded(handle.as_ref(), &record.run).await?;
+            ensure!(
+                stored.record == value,
+                "record {index} did not round trip: {}",
+                difference(&stored.record, &value)
+            );
+            let read: RunRecord =
+                serde_json::from_value(stored.record).map_err(|error| error.to_string())?;
+            same(&read, record, "the run record read back")?;
+            same(&read.parent, &record.parent, "the parent link")?;
+            same(&read.children, &record.children, "the children")?;
+            same(
+                &read.child_usage,
+                &record.child_usage,
+                "the children's usage",
+            )?;
+            same(&read.reserved(), &record.reserved(), "the reservation")?;
+        }
+    }
+    same(
+        &child.parent.as_ref().map(|link| link.depth),
+        &Some(1),
+        "the child's depth",
+    )?;
+    let runs: BTreeSet<RunId> = ok(store.runs().await, "runs")?.into_iter().collect();
+    ensure!(
+        runs.contains(&parent.run) && runs.contains(&child.run),
+        "runs does not list both: {runs:?}"
+    );
     Ok(())
 }
 

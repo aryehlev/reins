@@ -45,7 +45,7 @@ let toolbox = Toolbox::new(executor.clone())
 let mut builder = Engine::builder()
     .store(store)
     .workspaces(Arc::new(workspaces))
-    .isolation(&executor.available().await); // none, process, and sandbox where unshare works
+    .isolation(&executor.available().await); // none and process; sandbox needs a launcher (below)
 for tool in toolbox.tools() {
     builder = builder.tool(tool);
 }
@@ -99,7 +99,9 @@ the directory is flushed after the rename (Unix), so what the state directory ho
 crash of the operating system or a power cut as a durable run journal does; a change of a
 workspace flushes its files and the directories it touched the same way. Kinds other than
 `local` and `disposable` go to an optional fallback provider (`DirWorkspacesBuilder::fallback`,
-for example `MemoryWorkspaces` for `x_memory`) or fail with `isolation_unavailable`.
+for example `MemoryWorkspaces` for `x_memory`) or fail with `isolation_unavailable`, `data.reason`
+`workspace` (`errors::workspace_unavailable`, revision 1.4), so the engine reports the workspace
+as what is unavailable.
 
 * **`local`** works in place on `root`.
 * **`disposable`** copies the content of `root` into `<state>/runs/<run>/workspaces/<id>/tree`
@@ -257,7 +259,7 @@ says so (`internal`).
 | `workspace.search` | `fs.read` | yes | `none` | `pattern` (Rust regex) or `literal`, `case_insensitive`, `glob`, `context` (0–20 lines), `max_matches`. Ignored files, binary files, files over 4 MiB (a larger file is never loaded) and paths that are not regular files (a link to a named pipe, never opened) are skipped. |
 | `workspace.diff` | `fs.read` | yes | `none` | The verified diff from `from` (default: the workspace's base revision; any revision of the workspace's root, in this run or another run of the state directory); inline up to `max_inline_bytes`, whole as an artifact. |
 | `workspace.write` | `fs.write` | no | `none` | `path`, `content` (null deletes), `encoding` (`utf-8`/`base64`), `base_hash` (required: current digest, or null for a new file). |
-| `workspace.apply_patch` | `fs.write` | no | `none` | `patch`: a unified diff (plain, git format, or a verified diff). Declares `paths()` (both sides of renames) and `patch()`, so approvals bind to the base hashes. |
+| `workspace.apply_patch` | `fs.write` | no | `none` | Exactly one of `patch`: a unified diff (plain, git format, or a verified diff), or `diff_ref` (revision 1.4): `{"run": <child>, "ref": <DiffRef.ref>}`, the diff of a child run this run joined, applied only when none of its files changed here since the child's base revision (see below). For `patch` it declares `paths()` (both sides of renames) and `patch()`, so approvals bind to the base hashes. |
 | `workspace.fork` | `fs.read` | yes | `none` | Needs the engine's fork registry (`ToolCall::forks`). |
 | `workspace.discard` | `fs.write` | yes | `none` | Discards the workspace the call addresses (a fork or another workspace of the run, never its default: `validation_failed`, `data.reason` `default_workspace`). Arguments `{}`, output `{"discarded": id}`; a repeat succeeds. Needs the engine's registry (`ToolCall::discards`). |
 | `git.status`, `git.diff`, `git.log`, `git.show` | `fs.read`, `exec` | yes | `process` | Read-only; see below. |
@@ -282,6 +284,39 @@ approval to the digest of every touched file (`base_hashes`), and passes those d
 (`stale_revision` otherwise). The engine itself already refuses an *allow* when a bound file
 changed while the request was pending (`request_not_pending`, `invalidated`).
 
+**The diff of a child run (`diff_ref`, revision 1.4; children C11).** A parent applies the
+diff a joined child produced with `{"diff_ref": {"run": <the child's run ID>, "ref": <the ref of
+a DiffRef of its result>}}`. The tool reads it through its artifact sink,
+`ArtifactSink::joined_diff`; `StoreArtifacts` (the sink the runtime and `reins-coding` already
+pass) reads it from the engine's store, and refuses with `validation_failed` (`data.stage`
+`input`, `data.path`, `data.reason`): `not_joined` at `/diff_ref/run` when the run is not a child
+the calling run has joined, `unknown_diff` at `/diff_ref/ref` when the child's result lists no
+such diff, `not_a_diff` when the artifact is missing, does not have the digest the `DiffRef`
+names, is not UTF-8 text or does not parse, and `too_large` (`data.limit`, `data.size`) past
+`MAX_JOINED_DIFF_BYTES` (16 MiB, the size of one message line, which also bounds an inline
+`patch`; a constant, not a setting). A sink that does not implement the method (the default)
+gives `tool_failed`, as does a tool built without a sink.
+
+The diff leads from the child's base revision, the parent's revision at the spawn. When the
+parent's workspace moved on since, the tool diffs it against that revision: if a file the diff
+touches (both sides of a rename) changed, the call fails with `stale_revision`, `data.paths` (the
+overlap, sorted), `data.expected` (the base revision) and `data.actual` (the current revision),
+and nothing changes. A file both sides changed is a conflict even when the changes are equal, and
+a workspace that cannot diff against the base revision (another root) reports every touched
+path. The controller resolves a conflict, for example with a child spawned from the current
+revision that merges both versions. Otherwise the patch applies bound to the touched files'
+digests at the base revision (read from the revision's manifest, or `Workspace::read_at` for
+other workspaces). Revisions are content-addressed across the runs of a state directory, so a
+parent whose workspace did not change since the spawn gets exactly the child's revision.
+
+*What the engine does not do yet.* The engine asks `Tool::paths` and `Tool::patch` before the
+policy, and both are synchronous: a `diff_ref` cannot be read there, so they return `None` for
+it. The policy therefore sees no paths (a rule with `paths` does not match the call), an approval
+has no `patch_ref` and binds only the workspace revision, and a conflicting call is approved (or
+deferred) before it fails at execution. The diff itself is immutable and applies only to its
+base content, and the child's own writes went through the policy it inherited. Resolving the
+reference before the policy is a change of reins-core (CH C11).
+
 **Reconciliation.** The two writing tools are not idempotent; after an interruption between the
 change and its record, the engine asks them what happened:
 
@@ -292,6 +327,8 @@ change and its record, the engine asks them what happened:
   digests and the patch turns it back into the current content → applied; otherwise unknown
   (someone else changed the files). A symbolic link is compared as a link (the digest of its
   target text), never through it, the same way `Workspace::hash` reports it.
+  With `diff_ref` the diff is read again (it is immutable) and compared the same way, against
+  the touched files' digests at its base revision.
 
 `tests/exit.rs` breaks the store at each of the run's writes in turn (refused, and taking effect
 without the engine learning of it) and checks that the patch is applied exactly once and the
@@ -387,18 +424,98 @@ which is what it should do.
 * a **timeout** after which the command's whole **process group** is killed (`SIGKILL`); the group
   is also killed when the command exits, so background children neither survive nor hold the
   output open. A child that leaves the group on purpose (`setsid`, a daemon) is out of reach of
-  the group kill at the `none` and `process` levels; only `sandbox` contains it (below);
+  the group kill at the `none` and `process` levels; only `sandbox` contains it (below). On
+  Windows the command's tree is in a kill-on-close job object instead (see Platforms);
 * **output caps**: the first and last bytes of each stream up to `max_output_bytes` (8 MiB) with a
   `[... N bytes truncated ...]` marker;
 * **cancellation** through core's `CancelToken` (the group is killed; `cancelled`).
 
-Isolation levels: `none` and `process` both get all of the above. `sandbox` runs the command
-through `unshare --user --map-root-user --net --mount --pid --fork --kill-child` (Linux): new user,
-network, mount and PID namespaces, so the command has no network, and when the command ends or is
-killed every process in its PID namespace ends with it, including those that called `setsid`. Whether that works is detected by running `unshare` once
-(`Executor::available`, which is what `EngineBuilder::isolation` should receive); when it does not, a
-command that requires `sandbox` fails with `isolation_unavailable` and nothing runs. The sandbox
-does not hide the file system: confinement of files is the workspace's business.
+### The launcher
+
+With `ExecConfig::launcher` set, every command starts through the **resident launcher**
+(`reins_tools::launch`): a program that calls `reins_tools::launch::dispatch()` first thing in
+`main` (the runtime binary does; an embedder points the setting at a binary of its own that does).
+The executor starts `<launcher> --launch <its pid> [limits] [sandbox] -- <program> <args>` in a
+process group of its own. The launcher
+
+* leads its process group and stays resident while the command runs;
+* sets `RLIMIT_CORE` to 0, so neither it nor the command dumps core;
+* refuses to start anything (exit 125) when the process that started it is already gone;
+* asks for its parent process every 100 ms (`getppid` through the standard library, the same code on
+  Linux, macOS and the BSDs) and, when the parent is gone however it ended (`SIGKILL` included),
+  kills its whole process group with `SIGKILL`: **a command never outlives the host process**;
+* when the command ends, kills what is left of its group (Linux; elsewhere the executor's own kill of
+  the group does that) and ends the way the command ended: the same exit code, or the same signal
+  raised on itself, so `Output` reports the command's own status. Its own codes: 125 when it could not
+  set up (one line on standard error says why), 127 when the program does not exist, 126 when it
+  cannot be executed.
+
+Without a launcher (the default, `Executor::new()`) commands start directly as before: a command
+that a killed host process leaves behind keeps running, `limits` are refused and `sandbox` is not
+available.
+
+**Crate API change (revision 1.4):** without a launcher, `Executor::available()` no longer lists
+`sandbox`, even where `unshare` works; it used to. An embedder that wants the sandbox sets
+`ExecConfig::launcher`. A tool that requires `sandbox` then fails with `isolation_unavailable` and
+`data.reason` `machine`, as it does on a machine without user namespaces.
+
+### Resource limits
+
+`ExecConfig::limits` (`launch::Limits`, the runtime's setting `tools.limits`; `workers.limits` uses the
+same type for worker processes) bounds every command. Every member is optional; unset means no
+limit. They need a launcher (`Executor::with_config` refuses them without one).
+
+| Member | Limit | Bounds | Platforms |
+|---|---|---|---|
+| `memory_mb` | address space (`RLIMIT_AS`), MiB | 16 to 1 048 576 | Linux, FreeBSD, NetBSD; refused on macOS (it does not enforce `RLIMIT_AS`), OpenBSD (it has none) and Windows |
+| `cpu_seconds` | CPU time (`RLIMIT_CPU`), s | 1 to 2 592 000 | Unix; refused on Windows |
+| `open_files` | open file descriptors (`RLIMIT_NOFILE`) | 16 to 1 048 576 | Unix; refused on Windows |
+| `file_size_mb` | size of a written file (`RLIMIT_FSIZE`), MiB | 1 to 1 048 576 | Unix; refused on Windows |
+
+Soft and hard limits are both set to the value (or to the current hard limit when that is lower),
+so the command cannot raise them. A value out of bounds, or a member this platform cannot enforce,
+is refused with `validation_failed` naming the member (`Limits::set`, `Limits::check(Platform)`).
+The limits are set by a short exec stage (the launcher started again with `--limit-exec`, which
+sets them on itself and replaces itself with the program), so they bind the command from its first
+instruction but not the resident launcher. The number of processes (`RLIMIT_NPROC`) is not offered:
+it counts every process of the user, not of the command.
+
+### Isolation levels
+
+`none` and `process` both get everything above (the executor never runs a command with less).
+
+`sandbox` (Linux, with a launcher) additionally runs the command through
+`unshare --user --map-root-user --net --mount --pid --fork --kill-child` (`exec::SANDBOX_ARGS`) and
+the launcher's `--sandbox-exec` stage, which inside the new namespaces, before the program runs:
+
+1. makes every mount private, so nothing below propagates to the host;
+2. opens the command's writable directories (`Command::writable`; by default its working directory;
+   `exec.run` and `check` pass the workspace root) before anything is hidden; `/` is refused;
+3. remounts every mount read-only, keeping its `nosuid`, `nodev`, `noexec` and access-time flags;
+4. mounts an empty `tmpfs` on the temporary directory (`TMPDIR` of the host process, or `/tmp`) and
+   on the home directory of the host process's user (`HOME`), which hides it (keys, credentials,
+   shell history);
+5. binds each writable directory back over itself, writable;
+6. mounts a fresh `/proc` that shows only the sandbox's processes;
+7. drops every capability (bounding, ambient, effective, permitted, inheritable) and sets
+   `no_new_privs`;
+8. returns to the working directory.
+
+So a sandboxed command has no network (only a loopback interface that is down), can write only its
+writable directories and its private temporary and home directories (both empty at start and gone
+when it ends), cannot read the host user's home directory, cannot mount anything or gain
+privileges, and everything it starts ends when it ends, including children that called `setsid`. When a step fails, the stage prints one line and exits 125:
+the command never runs with less than it asked for.
+
+Whether `sandbox` works is detected by performing exactly that sequence once, through the launcher
+with `true`, the configured limits and a scratch directory under the temporary directory
+(`Executor::available`, which is what `EngineBuilder::isolation` should receive;
+`Executor::sandbox_problem` says why not). When it does not, a command that requires `sandbox`
+fails with `isolation_unavailable` (`data.isolation`, `data.reason` `machine`, and `data.tool` through
+`ExecError::into_tool_error`) and nothing runs. Each tool of this crate that runs commands
+(`exec.run`, `check`, the `git.*` tools) reports the levels at which it is contained through
+`Tool::contained` (`Executor::contained`): the probed levels once known. The tools that run no
+program keep the default (`None`: the engine's own levels).
 
 ## Verified diffs
 
@@ -448,8 +565,19 @@ with `validation_failed`.
   only uncompressed (stored) literals, so `workspace.apply_patch` refuses a compressed git binary
   patch with `validation_failed`. Verified diffs of directory workspaces always use the readable
   form.
-* The file-system race described under Confinement; the executor's sandbox does not restrict files.
-* Outside the sandbox, a command's child that calls `setsid` can outlive the command.
+* The file-system race described under Confinement. The executor's sandbox makes the file system
+  read-only and hides the host user's home directory, but every other path stays readable.
+* Outside the sandbox, a command's child that calls `setsid` can outlive the command (until the host
+  process ends, with a launcher).
+* In the sandbox, a Unix socket on a readable path (a daemon's socket under `/run`, for example)
+  stays reachable: connecting to a socket is not a write. The private temporary directory and home
+  directory are `tmpfs` bounded only by the kernel's default (half the memory) and by
+  `limits.file_size_mb` per file. Programs installed under the hidden home directory (`~/.cargo/bin`,
+  `~/.local/bin`) are not visible inside it. Replacing the launcher's binary while the host process
+  runs makes the sandbox stage fail (exit 125) until the host restarts.
+* Without a launcher, a command keeps running when the host process is killed.
+* The sandbox probe leaves an empty `reins-sandbox-probe-*` directory in the temporary directory
+  when the host process is killed during the probe (once per start, at most).
 * The engine asks a workspace for its revision several times per tool call; a directory workspace
   answers from its stat cache, but that still walks the tree once per question, which is noticeable
   on very large repositories.
@@ -473,8 +601,9 @@ with `validation_failed`.
 
 ## Platforms
 
-The tests run on Linux. The crate also builds for other Unix systems (process groups via `rustix`) and for
-Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
+The tests run on Linux. The crate also builds for other Unix systems (process groups, resource limits and
+the launcher via `rustix`; the parent poll and limits other than `memory_mb` work as on Linux, the sandbox
+is Linux only) and for Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
 with clippy, but runs nothing there. Running `cargo test` on a Windows and on a macOS machine is a release step.
 The rules below are tested on Linux: as pure functions (names, program lookup, retries), or through a test seam
 that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder::platform`, hidden). Their
@@ -512,8 +641,18 @@ that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder:
   the executor runs argument vectors; name `cmd.exe` and its arguments explicitly to run one. The inherited
   baseline adds `SystemRoot`, `PATHEXT`, `TEMP`, `TMP` and `USERPROFILE` to the Unix one. The exit code is the
   full code; there are no signals. `sandbox` is never available (`Executor::available()` does not list it), so a
-  tool that requires it fails with `isolation_unavailable`. A timeout or cancellation kills the command itself;
-  its children are not yet killed with it (job objects are a later change).
+  tool that requires it fails with `isolation_unavailable`.
+* **Process trees** are held in kill-on-close job objects (crate `reins-sys`, safe code over `win32job`). With
+  a launcher, the launcher puts itself in a new job before it starts the command, so the whole tree is in it
+  from the first instruction; a timeout or cancellation terminates the launcher, which closes the job and ends
+  every process in it. Without a launcher, the executor puts the command in a job of its own right after
+  starting it (a process the command starts in that first instant is not in the job) and closes the job to
+  end the tree. Windows has no `getppid`: a command ends with the host process because the host process is in
+  a kill-on-close job of its own (the runtime does that at start; an embedder calls
+  `reins_sys::job::contain_current_process()`), which nested jobs inherit.
+* **Resource limits** are refused when settings load, naming the member: `win32job` offers no memory or CPU
+  limits for a job, and Reins writes no unsafe code to set them, so this crate enforces none of them on
+  Windows (`Platform::Windows`).
 * **Durable writes.** Directories are flushed after a rename or creation as on Unix (`FlushFileBuffers` on a
   handle opened with `FILE_FLAG_BACKUP_SEMANTICS`). A rename that fails because another process holds the file
   (an antivirus or an indexer: access denied or a sharing violation) is tried again up to 10 times, after 10, 20,
@@ -537,17 +676,24 @@ that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder:
 
 `cargo test -p reins-tools` runs offline. The tests that need `git` say so and skip without it.
 `tests/exit.rs` needs `python3` and fails when it is missing, unless `REINS_SKIP_PYTHON_TESTS=1` is
-set, so a machine without it cannot pass the exit test by accident. `unshare` is probed and both
-outcomes of the sandbox are tested.
+set, so a machine without it cannot pass the exit test by accident. `tests/launch.rs` and
+`tests/sandbox.rs` are their own launcher (`harness = false`: `main` calls `launch::dispatch()` and then
+a small runner in `tests/launcher/mod.rs` that accepts test names, `--exact`, `--skip` and `--list`).
+The sandbox tests skip, saying so, where the sandbox probe fails (no user namespaces, no `unshare`);
+with `REINS_REQUIRE_SANDBOX=1` they fail instead, which is how a release machine that has user
+namespaces runs them.
 
 | Test file | What it covers |
 |---|---|
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
-| `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`, not `sandbox`), output caps, cancellation, unavailable and available sandbox (network denied). |
-| `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`. |
+| `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive `process`), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
+| `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
+| `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
+| `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between), listings that read no file, 100 000 files. |
 | `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage). |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
-| `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. |
+| `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. Child runs (revision 1.4): `children_produce_checked_patches_and_the_controller_resolves_a_conflict` (children C18: two children produce checked patches on a `local` repository, the parent applies them with `diff_ref` and gets the children's revisions, two more rewrite the same file, the second is a conflict with `paths`, `expected` and `actual`, a merging child resolves it and the parent finishes on the merge's joined evidence), and `diff_ref`s refused through `StoreArtifacts` (a run that is not a child, a child not joined yet, a diff its result does not list, a digest that does not match). |
+| `tests/diff_ref.rs` | `workspace.apply_patch` with `diff_ref`, called directly: the diff applies on the child's base revision and on a parent that moved on elsewhere; an overlap (also the same change on both sides, also the source of a rename) is `stale_revision` with `paths`, `expected` and `actual` and changes nothing, on directory and memory workspaces; a conflict resolved by a merging child; reconciliation of an interrupted call; argument checks, the schema's one-of, sinks that cannot read the diff, not a diff, outside paths and the 16 MiB bound. |

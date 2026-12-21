@@ -53,10 +53,8 @@ async fn hello_negotiates_version_and_capabilities() {
         .map(|name| name.as_str().unwrap())
         .collect();
     assert!(capabilities.contains(&"model") && capabilities.contains(&"budget"));
-    assert!(
-        !capabilities.contains(&"children"),
-        "the engine does not implement children"
-    );
+    // Child runs (revision 1.4) are offered unless `children.enabled` is false.
+    assert!(capabilities.contains(&"children"), "{result}");
 
     // A second hello is refused.
     let error = host
@@ -67,6 +65,27 @@ async fn hello_negotiates_version_and_capabilities() {
         .await;
     assert_eq!(error["code"], "conflict");
     assert_eq!(error["data"]["reason"], "hello_repeated");
+    host.close().await;
+    host.assert_clean();
+}
+
+/// `children.enabled: false`: the runtime does not offer `children`, so it is not negotiated
+/// whatever the host asks for.
+#[tokio::test]
+async fn children_are_not_offered_when_the_settings_turn_them_off() {
+    let settings =
+        reins_runtime::Settings::from_json(r#"{"children": {"enabled": false}}"#).unwrap();
+    let host = Host::with(reins_runtime::RuntimeOptions::new(settings));
+    let result = host
+        .hello_with(json!(["input", "children"]), Value::Null)
+        .await;
+    assert!(
+        !result["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("children")),
+        "{result}"
+    );
     host.close().await;
     host.assert_clean();
 }

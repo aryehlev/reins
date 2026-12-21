@@ -1,0 +1,459 @@
+//! The `sandbox` level (specification section 10.12; Linux): what a command in the sandbox can
+//! and cannot do. This binary is its own launcher (see `launcher/mod.rs`).
+//!
+//! The tests skip, saying so, only when the probe fails on this machine (no user namespaces);
+//! with `REINS_REQUIRE_SANDBOX=1` they fail instead.
+
+mod launcher;
+
+use launcher::Test;
+
+fn main() -> std::process::ExitCode {
+    reins_tools::launch::dispatch();
+    launcher::run(TESTS)
+}
+
+#[cfg(target_os = "linux")]
+const TESTS: &[Test] = &[
+    Test {
+        name: "sandbox_cannot_write_outside_the_workspace",
+        run: linux::sandbox_cannot_write_outside_the_workspace,
+    },
+    Test {
+        name: "sandbox_can_write_its_workspace_and_tmp",
+        run: linux::sandbox_can_write_its_workspace_and_tmp,
+    },
+    Test {
+        name: "sandbox_hides_home",
+        run: linux::sandbox_hides_home,
+    },
+    Test {
+        name: "sandbox_has_no_network",
+        run: linux::sandbox_has_no_network,
+    },
+    Test {
+        name: "sandbox_kills_everything_on_exit",
+        run: linux::sandbox_kills_everything_on_exit,
+    },
+    Test {
+        name: "sandbox_drops_every_privilege",
+        run: linux::sandbox_drops_every_privilege,
+    },
+    Test {
+        name: "the_probe_fails_closed_when_a_mount_fails",
+        run: linux::the_probe_fails_closed_when_a_mount_fails,
+    },
+    Test {
+        name: "a_failing_unshare_means_no_sandbox",
+        run: linux::a_failing_unshare_means_no_sandbox,
+    },
+    Test {
+        name: "executor_tools_are_contained_at_the_probed_levels",
+        run: linux::executor_tools_are_contained_at_the_probed_levels,
+    },
+];
+
+#[cfg(not(target_os = "linux"))]
+const TESTS: &[Test] = &[];
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use reins_core::call::CancelToken;
+    use reins_core::tool::Tool;
+    use reins_protocol::common::IsolationLevel;
+    use reins_tools::exec::ExecError;
+    use reins_tools::{Command, ExecConfig, ExecRule, ExecTool, Executor, Output};
+
+    use super::launcher::{block_on, launcher};
+
+    fn sh(script: &str, cwd: &Path) -> Command {
+        Command::new(
+            vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            cwd,
+        )
+        .timeout(Duration::from_secs(30))
+        .isolation(IsolationLevel::Sandbox)
+    }
+
+    /// The parent environment of the tests: this process's `PATH` and `LANG`, the given home
+    /// and temporary directories.
+    fn parent_env(home: &Path, tmp: Option<&Path>) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        for name in ["PATH", "LANG"] {
+            if let Ok(value) = std::env::var(name) {
+                env.insert(name.to_owned(), value);
+            }
+        }
+        env.insert("HOME".to_owned(), home.to_string_lossy().into_owned());
+        if let Some(tmp) = tmp {
+            env.insert("TMPDIR".to_owned(), tmp.to_string_lossy().into_owned());
+        }
+        env
+    }
+
+    fn executor_with(parent: Option<BTreeMap<String, String>>) -> Executor {
+        Executor::with_config(ExecConfig {
+            launcher: Some(launcher()),
+            parent_env: parent,
+            ..ExecConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// An executor with this binary as launcher, or `None` (the test skips) when the sandbox
+    /// does not work on this machine.
+    fn sandboxed(parent: Option<BTreeMap<String, String>>) -> Option<Executor> {
+        let executor = executor_with(parent);
+        match block_on(executor.sandbox_problem()) {
+            None => Some(executor),
+            Some(problem) if std::env::var_os("REINS_REQUIRE_SANDBOX").is_some() => {
+                panic!("the sandbox does not work here: {problem}")
+            }
+            Some(problem) => {
+                eprintln!("skipped: the sandbox does not work here: {problem}");
+                None
+            }
+        }
+    }
+
+    fn run(executor: &Executor, command: Command) -> Output {
+        block_on(executor.run(command, &CancelToken::new())).expect("the command runs")
+    }
+
+    /// A directory below the target directory: inside the repository, not under the
+    /// temporary directory or the home directory the sandbox replaces.
+    fn outside_dir(name: &str) -> tempfile::TempDir {
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::Builder::new()
+            .prefix(name)
+            .tempdir_in(base)
+            .unwrap()
+    }
+
+    /// Writes outside the workspace either fail (a read-only file system) or land in a private
+    /// directory the host never sees: `/etc`, the home directory, the repository, another
+    /// directory of the temporary directory. Revert check: without the read-only remount, the
+    /// write into the repository lands.
+    pub fn sandbox_cannot_write_outside_the_workspace() {
+        let home = outside_dir("home");
+        let Some(executor) = sandboxed(Some(parent_env(home.path(), None))) else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        let repository = outside_dir("repository");
+        let name = format!("reins-sandbox-test-{}", std::process::id());
+        let targets = [
+            PathBuf::from("/etc").join(&name),
+            home.path().join(&name),
+            repository.path().join(&name),
+            sibling.path().join(&name),
+        ];
+        let script: String = targets
+            .iter()
+            .map(|target| {
+                format!(
+                    "if echo x > '{}' 2>/dev/null; then echo wrote; else echo refused; fi; ",
+                    target.display()
+                )
+            })
+            .collect();
+        let output = run(&executor, sh(&script, workspace.path()));
+        assert!(output.success(), "{}", output.stderr.text());
+        let lines: Vec<String> = output.stdout.text().lines().map(str::to_owned).collect();
+        let landed: Vec<&PathBuf> = targets.iter().filter(|target| target.exists()).collect();
+        for target in &landed {
+            let _ = std::fs::remove_file(target);
+        }
+        assert!(landed.is_empty(), "writes landed outside: {landed:?}");
+        // `/etc` and the repository are read-only; the home directory is private, empty and
+        // writable; the other directory of the temporary directory does not exist in the
+        // private one.
+        assert_eq!(
+            lines,
+            ["refused", "wrote", "refused", "refused"],
+            "{lines:?}"
+        );
+    }
+
+    /// The workspace is writable, under the temporary directory and under the home directory
+    /// (both replaced by private ones), also from a subdirectory with the workspace root
+    /// writable; the private temporary directory is writable and empty, and vanishes with the
+    /// command. Revert check: without binding the writable directories back, the writes fail.
+    pub fn sandbox_can_write_its_workspace_and_tmp() {
+        let home = outside_dir("home");
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(executor) = sandboxed(Some(parent_env(home.path(), Some(tmp.path())))) else {
+            return;
+        };
+        std::fs::write(tmp.path().join("planted"), b"host").unwrap();
+        for workspace in [
+            tmp.path().join("workspace"),
+            home.path().join("projects/workspace"),
+        ] {
+            std::fs::create_dir_all(workspace.join("sub")).unwrap();
+            let output = run(
+                &executor,
+                sh(
+                    "echo one > ../root.txt && echo two > here.txt && ls -A \"$TMPDIR\" | \
+                     grep -v '^workspace$' | grep -c . ; echo three > \"$TMPDIR/scratch\" && \
+                     cat \"$TMPDIR/scratch\"",
+                    &workspace.join("sub"),
+                )
+                .writable(vec![workspace.clone()]),
+            );
+            assert!(output.success(), "{}", output.stderr.text());
+            // The private temporary directory is empty (apart from the workspace's mount
+            // point when the workspace is in it) and writable.
+            assert_eq!(
+                output.stdout.text(),
+                "0\nthree\n",
+                "{}",
+                workspace.display()
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("root.txt")).unwrap(),
+                "one\n"
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.join("sub/here.txt")).unwrap(),
+                "two\n"
+            );
+            assert!(!tmp.path().join("scratch").exists());
+        }
+        assert_eq!(std::fs::read(tmp.path().join("planted")).unwrap(), b"host");
+    }
+
+    /// The home directory is replaced by an empty one: a file planted there is not visible.
+    /// Revert check: without the tmpfs on home, the command reads it.
+    pub fn sandbox_hides_home() {
+        let home = outside_dir("home");
+        std::fs::write(home.path().join("secret"), b"credentials").unwrap();
+        let Some(executor) = sandboxed(Some(parent_env(home.path(), None))) else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let output = run(
+            &executor,
+            sh(
+                "cat \"$HOME/secret\" 2>/dev/null; ls -A \"$HOME\" | grep -c .",
+                workspace.path(),
+            ),
+        );
+        assert_eq!(output.stdout.text(), "0\n", "{}", output.stderr.text());
+        // Outside the sandbox the same command sees it.
+        let output = run(
+            &executor,
+            sh("cat \"$HOME/secret\"", workspace.path()).isolation(IsolationLevel::Process),
+        );
+        assert_eq!(output.stdout.text(), "credentials");
+    }
+
+    /// Connect to a listener of this process from a command: succeeds outside the sandbox,
+    /// fails inside (new network namespace).
+    fn connect_command(port: u16, cwd: &Path) -> Option<Command> {
+        let has = |program: &str| {
+            std::process::Command::new(program)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        let argv = if has("python3") {
+            let script = format!(
+                "import socket,sys\ntry:\n    socket.create_connection(('127.0.0.1', {port}), timeout=3)\nexcept OSError as error:\n    print('refused', error)\n    sys.exit(7)\nprint('connected')\n"
+            );
+            vec!["python3".to_owned(), "-c".to_owned(), script]
+        } else if has("bash") {
+            vec![
+                "bash".to_owned(),
+                "-c".to_owned(),
+                format!("exec 3<>/dev/tcp/127.0.0.1/{port} && echo connected || exit 7"),
+            ]
+        } else {
+            return None;
+        };
+        Some(Command::new(argv, cwd).timeout(Duration::from_secs(20)))
+    }
+
+    /// No network: connecting to a listening loopback port of this process fails in the
+    /// sandbox and succeeds outside. Revert check: without `--net`, it connects.
+    pub fn sandbox_has_no_network() {
+        let Some(executor) = sandboxed(None) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let Some(connect) = connect_command(port, dir.path()) else {
+            eprintln!("skipped: neither python3 nor bash is installed");
+            return;
+        };
+        let outside = run(&executor, connect.clone());
+        assert_eq!(outside.stdout.text(), "connected\n");
+        let inside = run(&executor, connect.isolation(IsolationLevel::Sandbox));
+        assert_eq!(
+            inside.code,
+            Some(7),
+            "{} {}",
+            inside.stdout.text(),
+            inside.stderr.text()
+        );
+    }
+
+    /// A child that starts a new session leaves the command's process group, which a group
+    /// kill does not reach; in the sandbox it dies with the command all the same (its own PID
+    /// namespace). Revert check: without `--pid`, it survives and writes its file.
+    pub fn sandbox_kills_everything_on_exit() {
+        let Some(executor) = sandboxed(None) else {
+            return;
+        };
+        let has_setsid = std::process::Command::new("setsid")
+            .arg("true")
+            .status()
+            .is_ok_and(|status| status.success());
+        if !has_setsid {
+            eprintln!("skipped: setsid is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(
+            &executor,
+            sh(
+                "setsid sh -c 'sleep 1; touch survived' >/dev/null 2>&1 & sleep 0.3",
+                dir.path(),
+            ),
+        );
+        assert!(output.success(), "{}", output.stderr.text());
+        std::thread::sleep(Duration::from_millis(2500));
+        assert!(!dir.path().join("survived").exists());
+    }
+
+    /// The command runs with no capability in any set, `no_new_privs` and a fresh `/proc` of
+    /// its own PID namespace; it cannot make the file system writable again. Revert check:
+    /// without dropping the capabilities, the remount succeeds.
+    pub fn sandbox_drops_every_privilege() {
+        let Some(executor) = sandboxed(None) else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let output = run(
+            &executor,
+            sh(
+                "grep -E '^(CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status; \
+                 ls /proc | grep -c '^[0-9]'; \
+                 if mount -o remount,rw / 2>/dev/null; then echo remounted; else echo refused; fi; \
+                 if mount -t tmpfs none /mnt 2>/dev/null; then echo mounted; else echo refused; fi",
+                dir.path(),
+            ),
+        );
+        let text = output.stdout.text();
+        let fields: BTreeMap<&str, &str> = text
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name, value.trim()))
+            .collect();
+        for set in ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+            assert_eq!(fields.get(set), Some(&"0000000000000000"), "{set}: {text}");
+        }
+        assert_eq!(fields.get("NoNewPrivs"), Some(&"1"), "{text}");
+        let rest: Vec<&str> = text.lines().filter(|line| !line.contains(':')).collect();
+        // Only the processes of the sandbox's own PID namespace: sh, grep... at most a few.
+        let processes: usize = rest[0].parse().unwrap();
+        assert!(processes <= 4, "{text}");
+        assert_eq!(rest[1..], ["refused", "refused"], "{text}");
+    }
+
+    /// A machine where a step of the setup fails does not offer `sandbox`: here the home
+    /// directory is a regular file, so its tmpfs cannot be mounted. `available` lacks it, the
+    /// probe says why, and a sandboxed command fails with `isolation_unavailable` without
+    /// running. Revert check: with the probe's verdict ignored, `sandbox` is listed.
+    pub fn the_probe_fails_closed_when_a_mount_fails() {
+        let dir = outside_dir("probe");
+        let home = dir.path().join("home-is-a-file");
+        std::fs::write(&home, b"").unwrap();
+        let executor = executor_with(Some(parent_env(&home, None)));
+        assert!(!block_on(executor.sandbox_available()));
+        assert_eq!(
+            block_on(executor.available()),
+            [IsolationLevel::None, IsolationLevel::Process]
+        );
+        let problem = block_on(executor.sandbox_problem()).unwrap();
+        assert!(
+            problem.contains("home directory") || problem.contains("user namespace"),
+            "{problem}"
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let error = block_on(executor.run(sh("touch ran", workspace.path()), &CancelToken::new()))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ExecError::IsolationUnavailable(IsolationLevel::Sandbox)
+        );
+        let object = error.into_tool_error("exec.run");
+        assert_eq!(object.code, reins_protocol::ErrorCode::IsolationUnavailable);
+        let data = object.data.unwrap();
+        assert_eq!(data["reason"], "machine");
+        assert_eq!(data["tool"], "exec.run");
+        assert_eq!(data["isolation"], "sandbox");
+        assert!(!workspace.path().join("ran").exists());
+        // The probe leaves no scratch directory behind.
+        assert!(std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("reins-sandbox-probe-{}-", std::process::id()))));
+    }
+
+    /// An `unshare` that exists but cannot create namespaces counts as unavailable too.
+    pub fn a_failing_unshare_means_no_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-unshare");
+        std::fs::write(&fake, "#!/bin/sh\nexit 1\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let executor = Executor::with_config(ExecConfig {
+            launcher: Some(launcher()),
+            unshare: fake,
+            ..ExecConfig::default()
+        })
+        .unwrap();
+        assert!(!block_on(executor.sandbox_available()));
+        let missing = Executor::with_config(ExecConfig {
+            launcher: Some(launcher()),
+            unshare: PathBuf::from("/nonexistent/reins/unshare"),
+            ..ExecConfig::default()
+        })
+        .unwrap();
+        assert!(!block_on(missing.sandbox_available()));
+        assert!(block_on(missing.sandbox_problem())
+            .unwrap()
+            .contains("not on the PATH"));
+    }
+
+    /// The executor's tools report the levels at which the executor contains their commands:
+    /// unknown (the engine's machine levels) before the probe, then what it found.
+    pub fn executor_tools_are_contained_at_the_probed_levels() {
+        let executor = Arc::new(executor_with(None));
+        let tool = ExecTool::new(executor.clone(), vec![ExecRule::prefix(&["sh"])]);
+        assert_eq!(tool.contained(), None);
+        let available = block_on(executor.available());
+        assert_eq!(tool.contained(), Some(available.clone()));
+        assert_eq!(executor.contained(), Some(available));
+        let plain = Arc::new(Executor::new());
+        let tool = ExecTool::new(plain, Vec::new());
+        assert_eq!(
+            tool.contained(),
+            Some(vec![IsolationLevel::None, IsolationLevel::Process])
+        );
+    }
+}

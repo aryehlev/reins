@@ -313,7 +313,9 @@ def test_the_journal_limit_and_capabilities() -> None:
     assert raised.value.data is not None and raised.value.data["reason"] == "journal_limit"
     assert raised.value.data["limit"] == 1024 and raised.value.data["size"] > 1024
     assert reins.Script(script).capabilities == reins.SCRIPT_CAPABILITIES
-    assert set(reins.SCRIPT_CAPABILITIES) == {"model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces"}
+    assert set(reins.SCRIPT_CAPABILITIES) == {
+        "model", "tool", "finish", "fail", "emit", "input", "checkpoint", "workspaces", "children"
+    }
 
 
 def test_decide_is_a_coroutine_for_the_connection() -> None:

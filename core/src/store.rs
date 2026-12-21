@@ -198,13 +198,101 @@ impl Reclaimed {
 }
 
 /// Whether a run may be reclaimed by retention (section 10.3, revision 1.4): it exists and is
-/// final. A sweeper asks this before it releases a run's workspaces or deletes the run. Child
-/// runs add a rule here: a run whose parent has not ended is kept.
+/// final. A sweeper asks this before it releases a run's workspaces or deletes the run.
+///
+/// Runs are reclaimed by tree (revision 1.4): a child run whose parent's record exists is kept
+/// (its parent's `join` reads its final record, and the parent's tree goes as a whole), and a
+/// run with children is eligible only once every run of its tree has ended. A child whose
+/// parent's record is gone is a root. A sweeper deletes an eligible root's tree with
+/// [`descendants`], deepest first, then the root.
 pub async fn eligible(store: &dyn Store, run: &RunId) -> Result<bool, StoreError> {
-    Ok(store
+    let final_head = store
         .head(run)
         .await?
-        .is_some_and(|head| head.status.is_some_and(RunStatus::is_final)))
+        .is_some_and(|head| head.status.is_some_and(RunStatus::is_final));
+    if !final_head {
+        return Ok(false);
+    }
+    let Some(stored) = store.load(run).await? else {
+        return Ok(false);
+    };
+    if let Some(parent) = parent_of(&stored.record) {
+        if store.head(&parent).await?.is_some() {
+            return Ok(false);
+        }
+    }
+    for descendant in descendants(store, run).await? {
+        let ended = store
+            .head(&descendant)
+            .await?
+            .is_none_or(|head| head.status.is_some_and(RunStatus::is_final));
+        if !ended {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Every run of the tree under `run` that exists in the store, children before their parents
+/// and siblings in the order of the parent's `children` (revision 1.4): the order in which a
+/// sweeper deletes them before `run` itself. Planned children that were never created are not
+/// listed, nor is a run under a child's identifier whose record does not name its parent (a
+/// run that is not that child). Empty for a run without children or a run that is not stored.
+pub async fn descendants(store: &dyn Store, run: &RunId) -> Result<Vec<RunId>, StoreError> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::from([run.clone()]);
+    // Depth first, iteratively: (run, its children not yet visited).
+    let mut stack = vec![(run.clone(), children_of(store, run).await?, 0usize)];
+    while let Some((current, children, next)) = stack.last_mut() {
+        let Some(child) = children.get(*next).cloned() else {
+            let (done, _, _) = stack.pop().expect("the stack is not empty");
+            if &done != run {
+                found.push(done);
+            }
+            continue;
+        };
+        *next += 1;
+        let current = current.clone();
+        if !seen.insert(child.clone()) {
+            continue;
+        }
+        let Some(stored) = store.load(&child).await? else {
+            continue;
+        };
+        if parent_of(&stored.record) != Some(current) {
+            continue;
+        }
+        let grandchildren = child_runs(&stored.record);
+        stack.push((child, grandchildren, 0));
+    }
+    Ok(found)
+}
+
+/// The parent a stored record names, if any.
+fn parent_of(record: &Value) -> Option<RunId> {
+    record.get("parent")?.get("run")?.as_str()?.parse().ok()
+}
+
+/// The children a stored record lists, in order.
+fn child_runs(record: &Value) -> Vec<RunId> {
+    record
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|children| {
+            children
+                .iter()
+                .filter_map(|child| child.get("run")?.as_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn children_of(store: &dyn Store, run: &RunId) -> Result<Vec<RunId>, StoreError> {
+    Ok(store
+        .load(run)
+        .await?
+        .map(|stored| child_runs(&stored.record))
+        .unwrap_or_default())
 }
 
 /// A run as stored.

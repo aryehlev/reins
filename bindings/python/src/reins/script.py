@@ -25,7 +25,8 @@ nothing else. ``journal`` holds one entry per completed action: the controller e
 without its ``null`` members (``type``, ``name``, ``value`` or ``error``, ``evidence``) plus ``args``, the
 ``sha256:...`` digest of the RFC 8785 form of what the script asked with (section 6.8.4: the arguments,
 with ``"\\u0000workspace"`` for a tool on a named workspace; ``{"prompt"}`` plus ``"schema"`` for
-``input``; ``{"label"}`` for ``checkpoint``). While an action is outstanding the state also holds
+``input``; ``{"label"}`` for ``checkpoint``; ``{"children"}`` for ``spawn``; ``{"runs"}``, or ``{}``
+without runs, for ``join``). While an action is outstanding the state also holds
 ``pending``: ``{"type", "name"?, "args"}``. On every decide request the controller appends the outcome of
 the pending action to the journal and runs the script from the beginning:
 an awaited ``ctx`` call that has a journal entry returns the recorded outcome at once; the first one
@@ -48,13 +49,25 @@ a future) and ``journal_limit`` (with ``data.limit`` and ``data.size``); the run
 decision with ``internal`` without ``data.reason``.
 
 **The journal bound.** The state a decision writes is bounded by the length in bytes of its RFC 8785
-form: 1 MiB by default, ``journal_limit`` clamped into 1 KiB to 8 MiB (section 6.8.7).
+form: 1 MiB by default, ``journal_limit`` clamped into 1 KiB to 8 MiB (section 6.8.7). The results of a
+``join`` count in full, with the children's outputs, diffs and evidence.
 
-**Capabilities.** A script uses emit, input, checkpoint and workspaces besides the base capabilities. It
-ignores signals and the budget of a decide request; a connection that serves a script therefore offers
-neither (nor verify or children): see :data:`SCRIPT_CAPABILITIES`. When verify is negotiated anyway, a finish that the
-verification gate rejects arrives as a ``finish`` event and the script ends the run with ``fail`` and the
-gate's error.
+**Child runs** (capability children, sections 6.8.9 and 10.11). ``await ctx.spawn([ChildSpec(...), ...])``
+creates child runs and returns their :class:`SpawnedChild` (key and run ID ``<effect>/<key>``); ``await
+ctx.join(runs)`` waits for the runs named, or without runs for every child not yet joined, and returns
+their :class:`ChildResult`. A refusal (``validation_failed``) is raised as :class:`reins.Error`; a child that
+failed is a result.
+
+**MCP servers that ask for input** (section 6.8.8). ``await ctx.mcp_call(server, tool, args)`` calls the
+tool ``mcp.<server>.<tool>`` and answers the elicitation and sampling requests of an ``input_required``
+failure with ``input`` and ``model`` actions, then the companion tool ``mcp.<server>``, for at most
+``max_rounds`` rounds (:data:`DEFAULT_MCP_ROUNDS`, clamped into 1 to :data:`MAX_MCP_ROUNDS`).
+
+**Capabilities.** A script uses emit, input, checkpoint, workspaces and children besides the base
+capabilities. It ignores signals and the budget of a decide request; a connection that serves a script
+therefore offers neither (nor verify): see :data:`SCRIPT_CAPABILITIES`. When verify is negotiated anyway, a
+finish that the verification gate rejects arrives as a ``finish`` event and the script ends the run with
+``fail`` and the gate's error.
 """
 
 from __future__ import annotations
@@ -62,18 +75,31 @@ from __future__ import annotations
 import inspect
 import re
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Generator, Mapping
+from typing import Any, Awaitable, Callable, Generator, Mapping, Sequence
 
 from . import _json, _schema
 from ._record import encode
 from .errors import Code, Error, describe
-from .served import MISSING, Action, ControllerEvent, DecideCall, Decision, EmitItem, fail_with
+from .served import (
+    MISSING,
+    Action,
+    ChildResult,
+    ChildSpec,
+    ControllerEvent,
+    DecideCall,
+    Decision,
+    EmitItem,
+    SpawnedChild,
+    fail_with,
+)
 from .types import BoundEvidence, Capability
 
 __all__ = [
     "DEFAULT_JOURNAL_LIMIT",
     "MIN_JOURNAL_LIMIT",
     "MAX_JOURNAL_LIMIT",
+    "DEFAULT_MCP_ROUNDS",
+    "MAX_MCP_ROUNDS",
     "SCRIPT_CAPABILITIES",
     "ScriptErrorReason",
     "action_digest",
@@ -98,8 +124,14 @@ MIN_JOURNAL_LIMIT = 1 << 10
 #: The largest journal bound a script controller takes: 8 MiB. Larger values are lowered to it.
 MAX_JOURNAL_LIMIT = 8 << 20
 
-#: The protocol capabilities a script controller uses, the same as the Rust script controller's: not
-#: signal (a signal is not part of the journal), verify, budget or children.
+#: The rounds of input :meth:`ScriptContext.mcp_call` answers before it gives up (section 6.8.8).
+DEFAULT_MCP_ROUNDS = 8
+
+#: The most rounds of input :meth:`ScriptContext.mcp_call` answers; more are lowered to it.
+MAX_MCP_ROUNDS = 64
+
+#: The protocol capabilities a script controller uses, the same as the Rust script controller's: children
+#: (``spawn`` and ``join``), not signal (a signal is not part of the journal), verify or budget.
 SCRIPT_CAPABILITIES: tuple[str, ...] = (
     Capability.MODEL,
     Capability.TOOL,
@@ -109,6 +141,7 @@ SCRIPT_CAPABILITIES: tuple[str, ...] = (
     Capability.INPUT,
     Capability.CHECKPOINT,
     Capability.WORKSPACES,
+    Capability.CHILDREN,
 )
 
 _NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
@@ -116,7 +149,7 @@ _WORKSPACE = re.compile(r"[!-~]{1,200}\Z")
 
 
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_JOURNALED = ("model", "tool", "input", "checkpoint")
+_JOURNALED = ("model", "tool", "input", "checkpoint", "spawn", "join")
 
 
 class ScriptErrorReason:
@@ -226,6 +259,11 @@ def _keyed_args(action: Mapping[str, Any]) -> dict[str, Any] | None:
         return keyed
     if kind == "checkpoint":
         return {"label": action.get("label")}
+    if kind == "spawn":
+        return {"children": encode(action.get("children"))}
+    if kind == "join":
+        runs = action.get("runs")
+        return {"runs": list(runs)} if runs else {}
     return None
 
 
@@ -233,8 +271,8 @@ def action_digest(action: Action | Mapping[str, Any]) -> str | None:
     """The ``args`` digest a journal records for an action (section 6.8.4): the SHA-256 of the RFC 8785
     form of the action's arguments, with ``"\\u0000workspace"`` added for a tool on a named workspace;
     ``{"prompt"}``, plus ``"schema"`` when one is given, for ``input``; ``{"label"}`` (``null`` without a
-    label) for ``checkpoint``. None for an action a journal does not record (``finish``, ``fail``,
-    ``spawn``, ``join``)."""
+    label) for ``checkpoint``; ``{"children"}`` for ``spawn``; ``{"runs"}``, or ``{}`` without runs, for
+    ``join``. None for an action a journal does not record (``finish``, ``fail``)."""
     keyed = _keyed_args(action.to_json() if isinstance(action, Action) else action)
     return None if keyed is None else _digest(keyed)
 
@@ -458,6 +496,65 @@ def _journaled_evidence(evidence: Any, position: int) -> list[BoundEvidence]:
             raise _bad_journal(f"journal entry {position} holds unreadable evidence")
         items.append(BoundEvidence.from_json(item))
     return items
+
+
+def _without_child_nulls(value: Any) -> Any:
+    """The value of a spawn or join entry without the null members that a child result, its diffs and
+    its evidence may leave out."""
+    if not isinstance(value, dict) or not isinstance(value.get("children"), list):
+        return value
+    children = []
+    for child in value["children"]:
+        child = _without_nulls(child, "error")
+        if isinstance(child, dict):
+            if isinstance(child.get("diffs"), list):
+                child["diffs"] = [_without_nulls(diff, "bytes", "digest", "files") for diff in child["diffs"]]
+            if isinstance(child.get("evidence"), list):
+                child["evidence"] = [_without_nulls(item, "summary", "workspace", "revision") for item in child["evidence"]]
+        children.append(child)
+    return {**value, "children": children}
+
+
+@dataclass
+class _McpRequest:
+    """One request of an MCP server's ``input_required`` failure: an elicitation (prompt and schema,
+    None without one) or a sampling request (role and body)."""
+
+    key: str
+    prompt: str = ""
+    schema: Any = None
+    role: str | None = None
+    body: Any = None
+
+
+def _input_requests(data: Mapping[str, Any]) -> tuple[str, list[_McpRequest]] | None:
+    """The continuation and the requests of an ``input_required`` failure, in RFC 8785 order of their keys
+    (UTF-16 code units), or None when they cannot be read (section 6.8.8)."""
+    continuation = data.get("continuation")
+    asked = data.get("input_requests")
+    if not isinstance(continuation, str) or not isinstance(asked, dict) or not asked:
+        return None
+    requests = []
+    for key, item in asked.items():
+        if not isinstance(item, dict):
+            return None
+        kind = item.get("kind")
+        if kind == "elicitation":
+            prompt = item.get("prompt")
+            schema = item.get("schema")
+            if not isinstance(prompt, str) or not (schema is None or isinstance(schema, (dict, bool))):
+                return None
+            requests.append(_McpRequest(key, prompt=prompt, schema=schema))
+        elif kind == "sampling":
+            role = item.get("role")
+            body = item.get("request")
+            if not isinstance(role, str) or _NAME.match(role) is None or not isinstance(body, dict):
+                return None
+            requests.append(_McpRequest(key, role=role, body=body))
+        else:
+            return None
+    requests.sort(key=lambda request: _json._utf16_key(request.key))
+    return continuation, requests
 
 
 @dataclass
@@ -769,6 +866,137 @@ class ScriptContext:
             return _Request("checkpoint", None, _digest({"label": label}), Action(type="checkpoint", label=label))
 
         return self._step(request, lambda recorded: None)
+
+    def spawn(self, children: Sequence[ChildSpec | Mapping[str, Any]]) -> Awaitable[list[SpawnedChild]]:
+        """Create child runs (capability children, sections 6.8.9 and 10.11); the result is the key and
+        run ID of each, in the order of ``children``. It does not wait for them; :meth:`join` does. The
+        runtime derives the run IDs from the spawn (``<effect>/<key>``), so a replay returns the IDs the
+        journal recorded and a later join may name them. A refusal, such as ``validation_failed`` with
+        ``data.reason`` ``duplicate_key`` or ``fan_out``, is raised as :class:`reins.Error`.
+
+        A child is a :class:`ChildSpec` or its JSON object. No children, or a child that is not a child
+        specification (a key or controller that is not a name, an input that cannot be encoded, a bad
+        budget or grant), fails the decide call (``bad_arguments``); the script does not see an error."""
+
+        def request() -> _Request:
+            if not isinstance(children, (list, tuple)):
+                raise _bad_arguments("the children of a spawn are a list")
+            if not children:
+                raise _bad_arguments("a spawn creates at least one child")
+            trees = []
+            for index, child in enumerate(children):
+                tree = _tree(child, f"the child {index} of a spawn")
+                issues = _schema.default().issues(_schema.definition("controller.schema.json", "ChildSpec"), tree)
+                if issues:
+                    first = issues[0]
+                    raise _bad_arguments(
+                        f"the child {index} of a spawn is not a child specification: {first.path or 'the child'}: {first.reason}"
+                    )
+                trees.append(tree)
+            action = Action(type="spawn", children=[ChildSpec.from_json(tree) for tree in trees])
+            return _Request("spawn", None, _digest({"children": trees}), action)
+
+        def answer(recorded: _Recorded) -> Any:
+            value = self._recorded_children(recorded, "spawn", "SpawnEvent", "a spawn entry does not hold the children of a spawn")
+            if value is _SUSPEND:
+                return value
+            return [SpawnedChild.from_json(child) for child in value["children"]]
+
+        return self._step(request, answer)
+
+    def join(self, runs: Sequence[str] | None = None) -> Awaitable[list[ChildResult]]:
+        """Wait for child runs to end (capability children, sections 6.8.9 and 10.11); the result is their
+        :class:`ChildResult`, in the order of their spawns. Without runs (``None``) it waits for every
+        child that has not been joined. A refusal, such as ``validation_failed`` with ``data.reason``
+        ``not_a_child``, is raised as :class:`reins.Error`; a child that failed or was cancelled is a
+        result, not an error.
+
+        Runs that are given but empty, that name a run twice or that hold a value that is not a run ID
+        fail the decide call (``bad_arguments``)."""
+
+        def request() -> _Request:
+            if runs is None:
+                return _Request("join", None, _digest({}), Action(type="join"))
+            if not isinstance(runs, (list, tuple)):
+                raise _bad_arguments("the runs of a join are a list")
+            if not runs:
+                raise _bad_arguments("a join that names runs names at least one")
+            seen: set[str] = set()
+            for run in runs:
+                if not isinstance(run, str) or _WORKSPACE.match(run) is None:
+                    raise _bad_arguments(f"{_json.rust_debug(str(run))} is not a run ID")
+                if run in seen:
+                    raise _bad_arguments(f"the join names the run {run} twice")
+                seen.add(run)
+            listed = list(runs)
+            return _Request("join", None, _digest({"runs": listed}), Action(type="join", runs=listed))
+
+        def answer(recorded: _Recorded) -> Any:
+            value = self._recorded_children(recorded, "join", "JoinEvent", "a join entry does not hold the results of a join")
+            if value is _SUSPEND:
+                return value
+            return [ChildResult.from_json(child) for child in value["children"]]
+
+        return self._step(request, answer)
+
+    def _recorded_children(self, recorded: _Recorded, kind: str, definition: str, message: str) -> Any:
+        """The value of a spawn or join entry once it holds what the event of that kind carries (a null
+        optional member inside it counts as absent, as it does for the other readers), else _SUSPEND with
+        the replay broken by bad_journal."""
+        value = _without_child_nulls(recorded.value)
+        issues = _schema.default().issues(
+            _schema.definition("controller.schema.json", definition), {"type": kind, "value": value}
+        )
+        if issues:
+            first = issues[0]
+            self._replay.break_with(_bad_journal(f"{message}: {first.path or 'the value'}: {first.reason}"))
+            return _SUSPEND
+        return value
+
+    async def mcp_call(
+        self, server: str, tool: str, args: Any = None, /, *, max_rounds: int = DEFAULT_MCP_ROUNDS, **kwargs: Any
+    ) -> ToolOutcome:
+        """Call the tool ``tool`` of the MCP server ``server`` (the tool ``mcp.<server>.<tool>``) with the
+        arguments (an object, or keywords as for :meth:`tool`) and answer the input it asks for (section
+        6.8.8): while the call fails with ``tool_failed`` and ``data.reason`` ``input_required``, each
+        request of ``data.input_requests``, in RFC 8785 order of its key (UTF-16 code units), is an
+        :meth:`input` action (``elicitation``, with its ``prompt`` and ``schema``) or a :meth:`model`
+        action (``sampling``, on its ``role`` with its ``request``), and the responses go to the companion
+        tool ``mcp.<server>`` with ``data.continuation``. Every step is an ordinary journaled action.
+
+        The result is the outcome that ends the loop: the tool's :class:`ToolOutcome`, else its error (an
+        ``input_required`` whose requests cannot be read included) or the error of an input or model
+        action is raised. After ``max_rounds`` rounds (:data:`DEFAULT_MCP_ROUNDS`, clamped into 1 to
+        :data:`MAX_MCP_ROUNDS`) a server that still asks raises ``blocked``. ``max_rounds`` is not a tool
+        argument; a tool that takes one gets it in the arguments object."""
+        if isinstance(max_rounds, bool) or not isinstance(max_rounds, int):
+            raise self._refuse(_bad_arguments("the max_rounds of an MCP call is an integer"))
+        rounds = min(max(max_rounds, 1), MAX_MCP_ROUNDS)
+        companion = f"mcp.{server}"
+        call = self.tool(f"{companion}.{tool}", args, **kwargs)
+        answered = 0
+        while True:
+            try:
+                return await call
+            except Error as error:
+                failure = error
+            data = failure.data if failure.code == Code.TOOL_FAILED and isinstance(failure.data, dict) else None
+            if data is None or data.get("reason") != "input_required":
+                raise failure
+            if answered == rounds:
+                raise Error(Code.BLOCKED, f"the MCP server {server} kept asking for input after {rounds} rounds")
+            read = _input_requests(data)
+            if read is None:
+                raise failure
+            continuation, requests = read
+            responses: dict[str, Any] = {}
+            for request in requests:
+                if request.role is not None:
+                    responses[request.key] = await self.model(request.role, request.body)
+                else:
+                    responses[request.key] = await self.input(request.prompt, request.schema)
+            answered += 1
+            call = self.tool(companion, {"continuation": continuation, "responses": responses})
 
     def emit(self, name: str, data: Any = MISSING) -> Awaitable[None]:
         """Publish a custom event with the next decision (capability emit), with ``data`` when it is given

@@ -21,17 +21,11 @@ use reins_runtime::settings::{SqliteSettings, USAGE};
 use reins_runtime::{serve_http_until, serve_until, Invocation, RuntimeOptions, Settings};
 
 fn main() -> ExitCode {
-    // Started by a runtime to start one of its workers (`reins_runtime::launch_worker`): this
-    // process becomes the worker, or exits.
-    #[cfg(target_os = "linux")]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new(reins_runtime::LAUNCH_WORKER)) {
-            let problem = reins_runtime::launch_worker(args.collect());
-            eprintln!("reins-runtime: {problem}");
-            return ExitCode::from(127);
-        }
-    }
+    // Started by a runtime (or its executor, or the MCP adapter) as the resident launcher of a
+    // worker, a server or a command (`--launch`), or as one of its exec stages
+    // (`--limit-exec`, `--sandbox-exec`): this process then never returns from here. It must
+    // come first, before any thread, the async runtime or `PR_SET_DUMPABLE`.
+    reins_tools::launch::dispatch();
     // Workers run as the runtime's user. Without this, any of them could read the runtime's
     // environment, credentials included, from /proc/<pid>/environ; a process that is not
     // dumpable has its /proc entries readable only with CAP_SYS_PTRACE. Workers are dumpable
@@ -139,28 +133,35 @@ async fn compact_store(path: &std::path::Path, sqlite: SqliteSettings) -> ExitCo
     }
 }
 
-/// The options of the binary. On Linux it starts its workers through itself
-/// (`/proc/self/exe`, which names this program even after its file is replaced), so that each
-/// is killed by the kernel when the runtime dies; without `/proc`, workers are started directly.
+/// The options of the binary. It is its own resident launcher (`reins_tools::launch`): it
+/// starts its workers, MCP servers and tool commands through itself, so that they end with it
+/// and run under the limits of the settings. On Linux it names itself `/proc/self/exe`, which
+/// names this program even after its file is replaced; elsewhere (or without `/proc`) the path
+/// of its executable. On Windows it also puts itself in a kill-on-close job object.
 fn options(settings: Settings) -> RuntimeOptions {
-    let options = RuntimeOptions::new(settings);
-    #[cfg(target_os = "linux")]
-    {
-        let launcher = std::path::Path::new("/proc/self/exe");
-        if launcher.exists() {
-            return options.with_worker_launcher(launcher);
-        }
-        if options.settings.log {
-            eprintln!(
-                "reins-runtime: /proc is not mounted; workers are not killed when the runtime dies"
-            );
+    let options = RuntimeOptions::new(settings).with_kill_on_exit_job(true);
+    let proc_self = std::path::Path::new("/proc/self/exe");
+    let launcher = if cfg!(target_os = "linux") && proc_self.exists() {
+        Some(proc_self.to_path_buf())
+    } else {
+        std::env::current_exe().ok()
+    };
+    match launcher {
+        Some(launcher) => options.with_worker_launcher(launcher),
+        None => {
+            if options.settings.log {
+                eprintln!(
+                    "reins-runtime: the path of this program is unknown; workers are started \
+                     directly and are not killed when the runtime dies"
+                );
+            }
+            options
         }
     }
-    options
 }
 
-/// Install the handlers of SIGTERM and SIGINT (on other platforms: Ctrl-C) and return what
-/// completes when one of them arrives.
+/// Install the handlers of SIGTERM and SIGINT (on Windows: Ctrl-C, Ctrl-Break, closing the
+/// console, logoff and shutdown) and return what completes when one of them arrives.
 fn termination() -> Pin<Box<dyn Future<Output = ()> + Send>> {
     #[cfg(unix)]
     {
@@ -178,7 +179,41 @@ fn termination() -> Pin<Box<dyn Future<Output = ()> + Send>> {
             _ => Box::pin(std::future::pending()),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+        // Each handler waits for its event, or forever when it could not be installed. Windows
+        // allows about 5 s after a close event: the shutdown is the usual one, and the
+        // runtime's kill-on-close job ends whatever is left.
+        macro_rules! event {
+            ($handler:expr) => {
+                async move {
+                    match $handler {
+                        Ok(mut handler) => {
+                            handler.recv().await;
+                        }
+                        Err(_) => std::future::pending::<()>().await,
+                    }
+                }
+            };
+        }
+        let (breaks, closes, shutdowns, logoffs) =
+            (ctrl_break(), ctrl_close(), ctrl_shutdown(), ctrl_logoff());
+        Box::pin(async move {
+            tokio::select! {
+                () = async {
+                    if tokio::signal::ctrl_c().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => {}
+                () = event!(breaks) => {}
+                () = event!(closes) => {}
+                () = event!(shutdowns) => {}
+                () = event!(logoffs) => {}
+            }
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Box::pin(async {
             if tokio::signal::ctrl_c().await.is_err() {

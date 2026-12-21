@@ -1,0 +1,22 @@
+{
+  "type": "run.failed",
+  "run": "port",
+  "seq": 52,
+  "error": {
+    "code": "budget_exceeded",
+    "message": "the run used all 40 steps, 12 of them reserved for its children",
+    "data": {
+      "limit": "max_steps",
+      "max": 40,
+      "used": 40,
+      "reserved": 12
+    }
+  },
+  "usage": {
+    "steps": 28,
+    "input_tokens": 18400,
+    "output_tokens": 4120,
+    "cost_usd": 0.123,
+    "elapsed_ms": 94210
+  }
+}

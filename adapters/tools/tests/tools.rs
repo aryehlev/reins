@@ -288,6 +288,34 @@ fn tools_declaring_only_filters_by_subset() {
     assert!(toolbox.tools_declaring_only(&vec![]).is_empty());
 }
 
+/// Every tool that runs a program reports the levels at which the executor contains it
+/// (`Tool::contained`, section 10.12); the tools that run none leave it to the engine.
+#[test]
+fn tools_that_run_programs_report_the_executors_containment() {
+    let executor = Arc::new(Executor::new());
+    let toolbox = Toolbox::new(executor.clone()).exec_rules(vec![ExecRule::prefix(&["git"])]);
+    let runs_programs = [
+        "exec.run",
+        "check",
+        "git.status",
+        "git.diff",
+        "git.log",
+        "git.show",
+    ];
+    let contained = executor.contained();
+    assert!(contained.is_some());
+    let tools = toolbox.tools();
+    assert_eq!(names(&tools).len(), 15, "{:?}", names(&tools));
+    for tool in tools {
+        let name = tool.spec().name;
+        if runs_programs.contains(&name.as_str()) {
+            assert_eq!(tool.contained(), contained, "{name}");
+        } else {
+            assert_eq!(tool.contained(), None, "{name}");
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------
 // workspace.read / list / search
 // ----------------------------------------------------------------------------------------

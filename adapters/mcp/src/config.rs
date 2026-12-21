@@ -3,17 +3,30 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use reins_core::store::Store;
 use reins_protocol::common::EffectClass;
 use reins_protocol::config::{EnvName, EnvValue};
+use reins_protocol::ident::Name;
 use serde::{Deserialize, Serialize};
 
-use crate::{DEFAULT_INIT_MS, DEFAULT_MAX_INLINE_BYTES, DEFAULT_PROBE_MS, DEFAULT_STOP_MS};
+use crate::{
+    CONTINUATIONS, CONTINUATION_MS, DEFAULT_CONTINUATIONS, DEFAULT_CONTINUATION_MS,
+    DEFAULT_HTTP_CONNECT_MS, DEFAULT_HTTP_MAX_CONCURRENT, DEFAULT_HTTP_MAX_NOTIFICATIONS,
+    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_INIT_MS, DEFAULT_INPUT_ROUNDS,
+    DEFAULT_MAX_INLINE_BYTES, DEFAULT_PROBE_MS, DEFAULT_SAMPLING_MAX_TOKENS, DEFAULT_STOP_MS,
+    HTTP_CONNECT_MS, HTTP_MAX_CONCURRENT, HTTP_MAX_NOTIFICATIONS, HTTP_MAX_RESPONSE_BYTES,
+    INPUT_ROUNDS, MAX_TOKEN_BYTES, MAX_URL_BYTES, SAMPLING_MAX_TOKENS,
+};
 
-/// One MCP server: how to start it and what its tools may do.
+/// One MCP server: how to reach it, what its tools may do and which requests of the server the
+/// client answers.
+///
+/// A server is a process started with [`command`](Self::command) (stdio), or an endpoint at
+/// [`url`](Self::url) (Streamable HTTP, feature `http`): exactly one of the two.
 ///
 /// ```json
 /// {
@@ -24,14 +37,40 @@ use crate::{DEFAULT_INIT_MS, DEFAULT_MAX_INLINE_BYTES, DEFAULT_PROBE_MS, DEFAULT
 ///   "tools": {"create_issue": {"effects": ["net"], "idempotent": false}}
 /// }
 /// ```
+///
+/// ```json
+/// {
+///   "url": "https://mcp.example.com/mcp",
+///   "token": {"env": "TRACKER_MCP_TOKEN"},
+///   "effects": ["net"],
+///   "elicitation": true,
+///   "sampling": {"role": "helper", "max_tokens": 2048}
+/// }
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     /// The argument vector of the server. Never run through a shell; the first item is looked up
-    /// on `PATH` when it holds no path separator.
+    /// on `PATH` when it holds no path separator. Empty when the server is reached at
+    /// [`url`](Self::url).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
+    /// The MCP endpoint of a server reached over Streamable HTTP: an absolute `https` URL, or
+    /// `http` to a loopback host (`127.0.0.0/8`, `::1`, `localhost`); no user information, no
+    /// fragment, at most [`MAX_URL_BYTES`](crate::MAX_URL_BYTES) bytes. Not with
+    /// [`command`](Self::command) or [`env`](Self::env).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Where the bearer token of a [`url`](Self::url) server comes from. It is read when the
+    /// [`McpServer`](crate::McpServer) is made, trimmed, must be 1 to
+    /// [`MAX_TOKEN_BYTES`](crate::MAX_TOKEN_BYTES) visible ASCII characters, and is sent as
+    /// `Authorization: Bearer <token>` on every request to that URL and nowhere else (redirects are
+    /// never followed). It never appears in messages, diagnostics or `Debug` output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<TokenSource>,
     /// Variables added to the [baseline](crate::ENV_BASELINE): literals, or `{"from": NAME}` to
-    /// copy a variable of the caller's environment (which must then be set).
+    /// copy a variable of the caller's environment (which must then be set). Not with
+    /// [`url`](Self::url).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<EnvName, EnvValue>,
     /// The effects of every tool of the server that [`tools`](Self::tools) does not classify.
@@ -45,6 +84,128 @@ pub struct ServerConfig {
     /// Settings of single tools, by their MCP name (not the `mcp.<server>.` name).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolConfig>,
+    /// Declare form and URL elicitation to the server (modern servers only): a tool may then ask
+    /// for input from the run's host, through the companion tool `mcp.<server>`. Default false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub elicitation: bool,
+    /// Declare sampling to the server (modern servers only): a tool may then ask for a model
+    /// completion, which the run's controller makes with the model role [`SamplingConfig::role`]
+    /// and answers through the companion tool `mcp.<server>`. Absent: not declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<SamplingConfig>,
+    /// Declare roots and answer roots requests with the root of the call's workspace, as a
+    /// `file://` URI. Off by default: it discloses an absolute local path to the server.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub roots: bool,
+    /// How many rounds of input requests the adapter answers by itself within one call (roots,
+    /// and requests it declines itself), [`INPUT_ROUNDS`](crate::INPUT_ROUNDS). Absent:
+    /// [`DEFAULT_INPUT_ROUNDS`](crate::DEFAULT_INPUT_ROUNDS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_rounds: Option<u32>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Where a token comes from: `{"file": PATH}` (the file's content) or `{"env": NAME}` (a variable
+/// of the caller's environment, read through [`McpOptions::environment`]). `Debug` shows the
+/// source, never a token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum TokenSource {
+    /// The content of a file.
+    File(PathBuf),
+    /// A variable of the caller's environment.
+    Env(String),
+}
+
+impl TokenSource {
+    /// Read the token: trimmed, 1 to [`MAX_TOKEN_BYTES`](crate::MAX_TOKEN_BYTES) visible ASCII
+    /// characters. A message never holds the token or any part of it.
+    pub fn read(&self, environment: &EnvironmentSource) -> Result<String, String> {
+        let raw = match self {
+            TokenSource::File(path) => {
+                // A file much larger than a token is refused without reading it all.
+                let bound = (MAX_TOKEN_BYTES as u64) * 4 + 1024;
+                match std::fs::metadata(path) {
+                    Ok(metadata) if metadata.len() > bound => {
+                        return Err(format!(
+                            "the token file {} holds more than {bound} bytes",
+                            path.display()
+                        ))
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "the token file {} cannot be read: {}",
+                            path.display(),
+                            error.kind()
+                        ))
+                    }
+                }
+                let bytes = std::fs::read(path).map_err(|error| {
+                    format!(
+                        "the token file {} cannot be read: {}",
+                        path.display(),
+                        error.kind()
+                    )
+                })?;
+                String::from_utf8(bytes)
+                    .map_err(|_| format!("the token file {} is not UTF-8 text", path.display()))?
+            }
+            TokenSource::Env(name) => environment(name)
+                .ok_or_else(|| format!("the token variable {name} is not set"))?
+                .into_string()
+                .map_err(|_| format!("the token variable {name} is not UTF-8 text"))?,
+        };
+        let token = raw.trim();
+        let source = match self {
+            TokenSource::File(path) => format!("the token file {}", path.display()),
+            TokenSource::Env(name) => format!("the token variable {name}"),
+        };
+        if token.is_empty() {
+            return Err(format!("{source} holds no token"));
+        }
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(format!(
+                "{source} holds a token longer than {MAX_TOKEN_BYTES} characters"
+            ));
+        }
+        if !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(format!(
+                "{source} holds a token with characters other than visible ASCII"
+            ));
+        }
+        Ok(token.to_owned())
+    }
+}
+
+/// How a server's sampling requests are answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SamplingConfig {
+    /// The model role of the run that answers: the request becomes a `model` action on it.
+    pub role: Name,
+    /// The most output tokens a request may ask for; a larger `maxTokens` is lowered to it.
+    /// [`SAMPLING_MAX_TOKENS`](crate::SAMPLING_MAX_TOKENS), default
+    /// [`DEFAULT_SAMPLING_MAX_TOKENS`](crate::DEFAULT_SAMPLING_MAX_TOKENS).
+    #[serde(default = "default_sampling_max_tokens")]
+    pub max_tokens: u64,
+}
+
+fn default_sampling_max_tokens() -> u64 {
+    DEFAULT_SAMPLING_MAX_TOKENS
+}
+
+impl SamplingConfig {
+    /// Sampling answered by the model role `role`, with the default `max_tokens`.
+    pub fn new(role: Name) -> Self {
+        Self {
+            role,
+            max_tokens: DEFAULT_SAMPLING_MAX_TOKENS,
+        }
+    }
 }
 
 /// The settings of one tool of a server.
@@ -87,15 +248,93 @@ impl ServerConfig {
             .unwrap_or(false)
     }
 
-    /// Check what can be checked without starting the server: the name, the command and the
-    /// names in [`tools`](Self::tools).
+    /// How many rounds of input requests the adapter answers by itself within one call.
+    pub fn input_rounds_or_default(&self) -> u32 {
+        self.input_rounds.unwrap_or(DEFAULT_INPUT_ROUNDS)
+    }
+
+    /// Whether the server's tools may ask for input that the companion tool `mcp.<server>`
+    /// answers: [`elicitation`](Self::elicitation) or [`sampling`](Self::sampling) is enabled.
+    pub fn has_companion(&self) -> bool {
+        self.elicitation || self.sampling.is_some()
+    }
+
+    /// The effects of the companion tool `mcp.<server>`: those of every tool of the server
+    /// together, since a continuation may continue any of them. Sorted, without repetitions.
+    pub fn companion_effects(&self) -> Vec<EffectClass> {
+        let mut effects = match &self.effects {
+            Some(effects) => effects.clone(),
+            None => EffectClass::ALL.to_vec(),
+        };
+        for tool in self.tools.values() {
+            if let Some(own) = &tool.effects {
+                effects.extend(own.iter().copied());
+            }
+        }
+        effects.sort();
+        effects.dedup();
+        effects
+    }
+
+    /// Check what can be checked without starting the server: the name, the command or the URL,
+    /// the names in [`tools`](Self::tools) and the bounds of the input settings.
     pub fn check(&self, server: &str) -> Result<(), ConfigError> {
         check_server_name(server).map_err(|reason| ConfigError::new("", reason))?;
+        if let Some(rounds) = self.input_rounds {
+            check_bound("/input_rounds", "input_rounds", rounds, &INPUT_ROUNDS)?;
+        }
+        if let Some(sampling) = &self.sampling {
+            check_bound(
+                "/sampling/max_tokens",
+                "sampling.max_tokens",
+                sampling.max_tokens,
+                &SAMPLING_MAX_TOKENS,
+            )?;
+        }
+        if let Some(tool) = self.tools.keys().find(|tool| !is_tool_name(tool)) {
+            return Err(ConfigError::new(
+                format!("/tools/{}", pointer_escape(tool)),
+                format!(
+                    "{tool:?} is not an MCP tool name this adapter can offer: 1 to 128 characters from A-Z a-z 0-9 _ - ."
+                ),
+            ));
+        }
+        if let Some(url) = &self.url {
+            if !self.command.is_empty() {
+                return Err(ConfigError::new(
+                    "/url",
+                    format!(
+                        "the MCP server {server} has both a command and a url; it has one of them"
+                    ),
+                ));
+            }
+            if !self.env.is_empty() {
+                return Err(ConfigError::new(
+                    "/env",
+                    format!(
+                        "the MCP server {server} is reached at a url: it has no environment to set"
+                    ),
+                ));
+            }
+            check_url(url).map_err(|reason| {
+                ConfigError::new(
+                    "/url",
+                    format!("the url of the MCP server {server} {reason}"),
+                )
+            })?;
+            return Ok(());
+        }
+        if self.token.is_some() {
+            return Err(ConfigError::new(
+                "/token",
+                format!("the MCP server {server} is started with a command: a token is only sent to a url"),
+            ));
+        }
         match self.command.first() {
             None => {
                 return Err(ConfigError::new(
                     "/command",
-                    format!("the MCP server {server} has an empty command"),
+                    format!("the MCP server {server} has neither a command nor a url"),
                 ))
             }
             Some(program) if program.is_empty() => {
@@ -122,15 +361,66 @@ impl ServerConfig {
                 "the value holds a NUL character",
             ));
         }
-        if let Some(tool) = self.tools.keys().find(|tool| !is_tool_name(tool)) {
-            return Err(ConfigError::new(
-                format!("/tools/{}", pointer_escape(tool)),
-                format!(
-                    "{tool:?} is not an MCP tool name this adapter can offer: 1 to 128 characters from A-Z a-z 0-9 _ - ."
-                ),
-            ));
-        }
         Ok(())
+    }
+}
+
+fn check_bound<T: PartialOrd + fmt::Display>(
+    path: &str,
+    member: &str,
+    value: T,
+    bounds: &RangeInclusive<T>,
+) -> Result<(), ConfigError> {
+    if bounds.contains(&value) {
+        Ok(())
+    } else {
+        Err(ConfigError::new(
+            path,
+            format!(
+                "{member} is {value}; it is from {} to {}",
+                bounds.start(),
+                bounds.end()
+            ),
+        ))
+    }
+}
+
+/// Check the URL of a server; the reason completes "the url of the MCP server <s> ...".
+pub(crate) fn check_url(text: &str) -> Result<url::Url, String> {
+    if text.len() > MAX_URL_BYTES {
+        return Err(format!(
+            "is {} bytes long; at most {MAX_URL_BYTES} are accepted",
+            text.len()
+        ));
+    }
+    let url = url::Url::parse(text).map_err(|error| format!("is not an absolute URL ({error})"))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("holds user information; give a token instead".to_owned());
+    }
+    if url.fragment().is_some() {
+        return Err("holds a fragment".to_owned());
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback(&url) => {}
+        "http" => {
+            return Err("uses http to a host that is not a loopback host; use https".to_owned())
+        }
+        other => return Err(format!("uses the scheme {other}; it is https or http")),
+    }
+    if url.host().is_none() {
+        return Err("has no host".to_owned());
+    }
+    Ok(url)
+}
+
+/// Whether the host of `url` is a loopback host: `localhost`, `127.0.0.0/8` or `::1`.
+pub(crate) fn is_loopback(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        None => false,
     }
 }
 
@@ -203,8 +493,15 @@ pub type Diagnostics = Arc<dyn Fn(&str) + Send + Sync>;
 pub type EnvironmentSource = Arc<dyn Fn(&str) -> Option<OsString> + Send + Sync>;
 
 /// A program that starts a server in its place: it is run as `program args... <server program>
-/// <server arguments>...`. The Reins runtime uses its worker launcher here, which ties the
-/// server's life to the runtime's (on Linux, `PR_SET_PDEATHSIG`).
+/// <server arguments>...`, in a process group of its own on Unix.
+///
+/// The Reins runtime gives its resident launcher here (`reins_tools::launch`: `program` is the
+/// runtime's own executable, `args` is `Launch::new(limits).args()`, which ends with `--`). The
+/// launcher stays resident, kills its whole process group when the runtime is gone however it
+/// ended, starts the server under the resource limits of its arguments, and ends the way the
+/// server ended. On Windows it runs the server in a kill-on-close job object of its own, which
+/// [`McpServer::stop`](crate::McpServer::stop) ends by terminating the launcher; without a
+/// launcher the adapter puts each server in such a job itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Launcher {
     /// The launcher program.
@@ -238,6 +535,65 @@ pub struct McpOptions {
     pub diagnostics: Option<Diagnostics>,
     /// The caller's environment. Default: the environment of this process.
     pub environment: EnvironmentSource,
+    /// The bounds of the Streamable HTTP transport.
+    pub http: HttpOptions,
+    /// How many continuations of calls that need input are kept per server; the oldest go first.
+    /// Clamped into [`CONTINUATIONS`](crate::CONTINUATIONS); default
+    /// [`DEFAULT_CONTINUATIONS`](crate::DEFAULT_CONTINUATIONS).
+    pub continuations: usize,
+    /// How long a continuation can be used, in milliseconds. Clamped into
+    /// [`CONTINUATION_MS`](crate::CONTINUATION_MS); default
+    /// [`DEFAULT_CONTINUATION_MS`](crate::DEFAULT_CONTINUATION_MS).
+    pub continuation_ms: u64,
+}
+
+/// The bounds of the Streamable HTTP transport (runtime settings `mcp.http.*`). Each is clamped
+/// into its range when it is used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpOptions {
+    /// The largest JSON body, or SSE event, of a response, in bytes; a larger one fails the call
+    /// (`response_too_large`). [`HTTP_MAX_RESPONSE_BYTES`](crate::HTTP_MAX_RESPONSE_BYTES),
+    /// default [`DEFAULT_HTTP_MAX_RESPONSE_BYTES`](crate::DEFAULT_HTTP_MAX_RESPONSE_BYTES).
+    pub max_response_bytes: usize,
+    /// How many notifications of one response stream are handled; the rest are dropped and
+    /// counted in one diagnostic. [`HTTP_MAX_NOTIFICATIONS`](crate::HTTP_MAX_NOTIFICATIONS),
+    /// default [`DEFAULT_HTTP_MAX_NOTIFICATIONS`](crate::DEFAULT_HTTP_MAX_NOTIFICATIONS).
+    pub max_notifications: usize,
+    /// How many requests to one server are in flight at once; the others wait, within their
+    /// deadlines. [`HTTP_MAX_CONCURRENT`](crate::HTTP_MAX_CONCURRENT), default
+    /// [`DEFAULT_HTTP_MAX_CONCURRENT`](crate::DEFAULT_HTTP_MAX_CONCURRENT).
+    pub max_concurrent: usize,
+    /// How long connecting to the server may take, in milliseconds.
+    /// [`HTTP_CONNECT_MS`](crate::HTTP_CONNECT_MS), default
+    /// [`DEFAULT_HTTP_CONNECT_MS`](crate::DEFAULT_HTTP_CONNECT_MS).
+    pub connect_ms: u64,
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self {
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_notifications: DEFAULT_HTTP_MAX_NOTIFICATIONS,
+            max_concurrent: DEFAULT_HTTP_MAX_CONCURRENT,
+            connect_ms: DEFAULT_HTTP_CONNECT_MS,
+        }
+    }
+}
+
+impl HttpOptions {
+    /// The same bounds, each clamped into its range.
+    pub fn clamped(self) -> Self {
+        let clamp_usize =
+            |value: usize, range: &RangeInclusive<usize>| value.clamp(*range.start(), *range.end());
+        Self {
+            max_response_bytes: clamp_usize(self.max_response_bytes, &HTTP_MAX_RESPONSE_BYTES),
+            max_notifications: clamp_usize(self.max_notifications, &HTTP_MAX_NOTIFICATIONS),
+            max_concurrent: clamp_usize(self.max_concurrent, &HTTP_MAX_CONCURRENT),
+            connect_ms: self
+                .connect_ms
+                .clamp(*HTTP_CONNECT_MS.start(), *HTTP_CONNECT_MS.end()),
+        }
+    }
 }
 
 impl Default for McpOptions {
@@ -251,6 +607,9 @@ impl Default for McpOptions {
             launcher: None,
             diagnostics: None,
             environment: Arc::new(|name: &str| std::env::var_os(name)),
+            http: HttpOptions::default(),
+            continuations: DEFAULT_CONTINUATIONS,
+            continuation_ms: DEFAULT_CONTINUATION_MS,
         }
     }
 }
@@ -283,10 +642,28 @@ impl McpOptions {
         self
     }
 
+    /// Use the HTTP bounds `http`.
+    pub fn with_http(mut self, http: HttpOptions) -> Self {
+        self.http = http;
+        self
+    }
+
     pub(crate) fn say(&self, line: &str) {
         if let Some(diagnostics) = &self.diagnostics {
             diagnostics(line);
         }
+    }
+
+    /// [`continuations`](Self::continuations), clamped.
+    pub(crate) fn continuations_clamped(&self) -> usize {
+        self.continuations
+            .clamp(*CONTINUATIONS.start(), *CONTINUATIONS.end())
+    }
+
+    /// [`continuation_ms`](Self::continuation_ms), clamped.
+    pub(crate) fn continuation_ms_clamped(&self) -> u64 {
+        self.continuation_ms
+            .clamp(*CONTINUATION_MS.start(), *CONTINUATION_MS.end())
     }
 }
 
@@ -301,6 +678,9 @@ impl fmt::Debug for McpOptions {
             .field("artifacts", &self.artifacts.is_some())
             .field("launcher", &self.launcher)
             .field("diagnostics", &self.diagnostics.is_some())
+            .field("http", &self.http)
+            .field("continuations", &self.continuations)
+            .field("continuation_ms", &self.continuation_ms)
             .finish_non_exhaustive()
     }
 }

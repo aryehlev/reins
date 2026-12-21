@@ -23,7 +23,9 @@ use reins_protocol::adapter::{
     InvokeReply, InvokeRequest, ModelCallOptions, PolicyDecision, PolicyQuery,
 };
 use reins_protocol::capability::CapabilitySet;
-use reins_protocol::common::{AdapterCapability, Handles, PolicyDecisionKind, ToolSpec};
+use reins_protocol::common::{
+    AdapterCapability, Handles, IsolationLevel, PolicyDecisionKind, ToolSpec,
+};
 use reins_protocol::controller::DecideReply;
 use reins_protocol::ident::{EffectId, Name, RunId};
 use reins_protocol::schema::{self, Definition};
@@ -258,6 +260,10 @@ pub(crate) struct RemoteTool {
     /// Whether the connection may be a worker's that is restarted: then a call in flight is sent
     /// again when the tool is idempotent, and is `unknown_outcome` otherwise.
     restartable: bool,
+    /// The isolation levels the runtime contains the tool at (`Tool::contained`): those of the
+    /// process worker that serves it; `[none]` for a host or remote worker whose claims the
+    /// settings refuse (`isolation.peer_claims` `refuse`); `None` to accept the peer's claim.
+    contained: Option<Vec<IsolationLevel>>,
 }
 
 impl RemoteTool {
@@ -266,7 +272,14 @@ impl RemoteTool {
             channel,
             spec,
             restartable,
+            contained: None,
         }
+    }
+
+    /// The tool is contained at `levels` (see [`RemoteTool::contained`]).
+    pub(crate) fn contained_at(mut self, levels: Option<Vec<IsolationLevel>>) -> Self {
+        self.contained = levels;
+        self
     }
 }
 
@@ -274,6 +287,10 @@ impl RemoteTool {
 impl Tool for RemoteTool {
     fn spec(&self) -> ToolSpec {
         self.spec.clone()
+    }
+
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.contained.clone()
     }
 
     async fn invoke(

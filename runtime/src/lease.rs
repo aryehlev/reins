@@ -83,6 +83,8 @@ pub(crate) struct RemoteSettings {
     pub leases_total: usize,
     /// Requests waiting for one name.
     pub queued_per_worker: usize,
+    /// Whether the runtime offers the capability `children` (`children.enabled`).
+    pub children: bool,
 }
 
 /// An announcement in effect: what a remote worker provides, and the capability set
@@ -585,6 +587,7 @@ impl Remote {
                 leases_per_principal: 0,
                 leases_total: 0,
                 queued_per_worker: 0,
+                children: true,
             },
             store,
             log,
@@ -668,7 +671,7 @@ impl Remote {
                 return Err(twice("policies", index, item.name.as_str()));
             }
         }
-        let ours = supported();
+        let ours = supported(self.settings.children);
         let capabilities = CapabilitySet::negotiate(&announcement.capabilities, &ours.to_names());
         // The runtime lists the worker capabilities it supports after the protocol ones.
         let mut listed = ours.to_names();
@@ -1892,6 +1895,7 @@ mod tests {
                 leases_per_principal: 8,
                 leases_total: 8,
                 queued_per_worker: 8,
+                children: true,
             },
             store,
             Log::off(),

@@ -19,21 +19,32 @@
 //!   running or hold the output pipes open. A child that leaves the group (`setsid`, Python's
 //!   `start_new_session=True`, daemons) is not reached by this at the `none` and `process`
 //!   levels and can outlive the command; at the `sandbox` level the command runs as PID 1 of
-//!   its own PID namespace, and every process in it is killed when the command ends;
+//!   its own PID namespace, and every process in it is killed when the command ends. On
+//!   Windows the command's tree is in a kill-on-close job object (`reins-sys`), the launcher's
+//!   or, without a launcher, one of its own assigned right after it starts;
 //! * **output caps**: each of stdout and stderr keeps its first and last bytes up to
 //!   [`ExecConfig::max_output_bytes`] and counts the rest, with a truncation marker in between;
 //! * **cancellation** through core's [`CancelToken`]: the group is killed and the call returns
 //!   `cancelled`.
 //!
+//! **The launcher.** With [`ExecConfig::launcher`] (the runtime sets it to its own binary,
+//! which calls [`crate::launch::dispatch`]), every command starts through the resident launcher
+//! ([`crate::launch`]): it ends, with everything in its group, when this process ends, however
+//! it ends; core dumps are disabled; and the command runs under [`ExecConfig::limits`]. Without
+//! a launcher a command that outlives a killed host process keeps running, and limits are
+//! refused.
+//!
 //! Isolation levels: `none` and `process` both get everything above (the executor never runs a
-//! command with less). `sandbox` additionally runs the command in new user, network, mount
-//! and PID namespaces through `unshare(1)` (Linux): the command has no network (only a
-//! loopback interface that is down), its mounts are private and nothing it starts outlives
-//! it. Whether `sandbox` works on this machine is detected by actually running `unshare`
-//! once ([`Executor::available`]); when it does not,
-//! a command that requires it fails with `isolation_unavailable` and nothing runs. The sandbox
-//! does not hide the file system: confinement of files is the workspace's (and the tools')
-//! business, not the executor's.
+//! command with less). `sandbox` (Linux, and only with a launcher) additionally runs the
+//! command in new user, network, mount and PID namespaces through `unshare(1)`, with a file
+//! system that is read-only except the command's writable directories ([`Command::writable`],
+//! by default its working directory) and a private temporary directory, the home directory of
+//! this process's user replaced by an empty one, a fresh `/proc`, no capabilities and
+//! `no_new_privs` (the steps are in the launcher's `--sandbox-exec`). It has no network (only a
+//! loopback interface that is down), and nothing it starts outlives it. Whether `sandbox` works
+//! here is detected by performing the whole setup once, with `true` and a scratch directory
+//! ([`Executor::available`]); when it does not, a command that requires it fails with
+//! `isolation_unavailable` and nothing runs.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -44,6 +55,7 @@ use std::time::{Duration, Instant};
 
 use reins_core::call::CancelToken;
 use reins_core::error::errors;
+use reins_core::tool::IsolationReason;
 use reins_protocol::common::IsolationLevel;
 use reins_protocol::ErrorObject;
 use serde_json::{json, Value};
@@ -51,6 +63,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use crate::error;
+use crate::launch::{Launch, Limits, Platform, Sandbox};
+
+pub use crate::launch::SANDBOX_ARGS;
 
 /// The variables inherited by default: the baseline of specification section 9.
 #[cfg(not(windows))]
@@ -120,8 +135,18 @@ pub struct ExecConfig {
     /// The `unshare` program used for the `sandbox` level.
     pub unshare: PathBuf,
     /// The parent environment to inherit from; `None` is this process's environment. Lets a
-    /// host (or a test) state exactly what a command could inherit.
+    /// host (or a test) state exactly what a command could inherit. The sandbox also takes the
+    /// home directory it hides (`HOME`) and the temporary directory it replaces (`TMPDIR`, or
+    /// `/tmp`) from it, whatever [`inherit`](ExecConfig::inherit) says.
     pub parent_env: Option<BTreeMap<String, String>>,
+    /// The resident launcher ([`crate::launch`]): a program that calls
+    /// [`crate::launch::dispatch`] first in `main`, usually this process's own binary. `None` (the
+    /// default) starts commands directly: they do not end with this process, cannot have
+    /// [`limits`](ExecConfig::limits), and the `sandbox` level is not available.
+    pub launcher: Option<PathBuf>,
+    /// Resource limits of every command (setting `tools.limits`); they need a launcher, and
+    /// [`Executor::with_config`] refuses those this platform cannot enforce.
+    pub limits: Limits,
 }
 
 impl Default for ExecConfig {
@@ -132,6 +157,8 @@ impl Default for ExecConfig {
             max_output_bytes: 8 << 20,
             unshare: PathBuf::from("unshare"),
             parent_env: None,
+            launcher: None,
+            limits: Limits::default(),
         }
     }
 }
@@ -150,6 +177,10 @@ pub struct Command {
     pub isolation: IsolationLevel,
     /// Literal variables for this command (checked like [`ExecConfig::env`]).
     pub env: BTreeMap<String, String>,
+    /// The absolute directories the command may write at the `sandbox` level (with what is
+    /// below them), usually the workspace root; empty means the working directory. Ignored at
+    /// the other levels.
+    pub writable: Vec<PathBuf>,
 }
 
 impl Command {
@@ -161,7 +192,15 @@ impl Command {
             timeout: Duration::from_secs(60),
             isolation: IsolationLevel::Process,
             env: BTreeMap::new(),
+            writable: Vec::new(),
         }
+    }
+
+    /// The directories the command may write in the sandbox.
+    #[must_use]
+    pub fn writable(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.writable = dirs;
+        self
     }
 
     /// Set the timeout.
@@ -334,10 +373,24 @@ impl ExecError {
                 "the isolation level {} is not available on this machine; nothing ran",
                 level.as_str()
             ))
-            .with_data("isolation", level.as_str()),
+            .with_data("isolation", level.as_str())
+            .with_data("reason", IsolationReason::Machine.as_str()),
             ExecError::Cancelled => errors::cancelled("the command"),
             ExecError::Invalid(reason) => error::invalid(reason),
             ExecError::Io(message) => errors::internal(message),
+        }
+    }
+}
+
+impl ExecError {
+    /// [`into_error`](ExecError::into_error) for the tool `tool`: `isolation_unavailable` names
+    /// the tool too (section 4.3: `isolation`, `tool`, `reason` `machine`).
+    pub fn into_tool_error(self, tool: &str) -> ErrorObject {
+        match self {
+            ExecError::IsolationUnavailable(level) => {
+                errors::isolation_unavailable(tool, level, IsolationReason::Machine)
+            }
+            other => other.into_error(),
         }
     }
 }
@@ -352,7 +405,8 @@ impl std::fmt::Display for ExecError {
 #[derive(Debug)]
 pub struct Executor {
     config: ExecConfig,
-    sandbox: OnceCell<bool>,
+    /// The answer of the sandbox probe: `Ok` when it works, else why not.
+    sandbox: OnceCell<Result<(), String>>,
 }
 
 impl Default for Executor {
@@ -371,10 +425,21 @@ impl Executor {
     }
 
     /// An executor with `config`; `validation_failed` (stage `config`) when a variable name
-    /// looks like a credential.
+    /// looks like a credential, when a limit is out of its bounds or cannot be enforced on
+    /// this platform (the message names it), or when limits are set without a launcher.
     pub fn with_config(config: ExecConfig) -> Result<Self, ErrorObject> {
         for name in config.inherit.iter().chain(config.env.keys()) {
             check_name(name).map_err(error::config)?;
+        }
+        config
+            .limits
+            .check(Platform::current())
+            .map_err(|problem| error::config(problem.to_string()))?;
+        if !config.limits.is_empty() && config.launcher.is_none() {
+            return Err(error::config(
+                "resource limits need a launcher (ExecConfig::launcher); without one they \
+                 would be ignored",
+            ));
         }
         Ok(Self {
             config,
@@ -387,64 +452,134 @@ impl Executor {
         &self.config
     }
 
-    /// Whether the `sandbox` level works here: `unshare` is run once with new user, network and
-    /// mount namespaces, and the answer is kept.
+    /// Whether the `sandbox` level works here: the whole sandbox setup is performed once
+    /// through the launcher, with `true` and a scratch directory, and the answer is kept.
+    /// Always false without a launcher and off Linux.
     pub async fn sandbox_available(&self) -> bool {
-        *self
-            .sandbox
+        self.sandbox_problem().await.is_none()
+    }
+
+    /// Why the `sandbox` level does not work here (the launcher's own line when a step of
+    /// the setup failed), or `None` when it does.
+    pub async fn sandbox_problem(&self) -> Option<String> {
+        self.sandbox
             .get_or_init(|| async { self.probe_sandbox().await })
             .await
+            .clone()
+            .err()
     }
 
     /// The isolation levels this executor provides on this machine, for
     /// `EngineBuilder::isolation`.
     pub async fn available(&self) -> Vec<IsolationLevel> {
-        let mut levels = vec![IsolationLevel::None, IsolationLevel::Process];
-        if self.sandbox_available().await {
-            levels.push(IsolationLevel::Sandbox);
-        }
-        levels
+        levels(self.sandbox_available().await)
     }
 
-    async fn probe_sandbox(&self) -> bool {
-        if !cfg!(target_os = "linux") {
-            return false;
+    /// The levels at which this executor contains its commands, for `Tool::contained` of the
+    /// tools that run them: [`available`](Executor::available) once it is known, `None`
+    /// (the engine's machine levels) before the sandbox was probed.
+    pub fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        if !cfg!(target_os = "linux") || self.config.launcher.is_none() {
+            return Some(levels(false));
         }
+        self.sandbox.get().map(|probe| levels(probe.is_ok()))
+    }
+
+    async fn probe_sandbox(&self) -> Result<(), String> {
+        if !cfg!(target_os = "linux") {
+            return Err("the sandbox exists on Linux only".to_owned());
+        }
+        let Some(launcher) = &self.config.launcher else {
+            return Err("the sandbox needs a launcher (ExecConfig::launcher)".to_owned());
+        };
         let env = self.environment(&BTreeMap::new());
-        let Ok(unshare) = find_program(&self.config.unshare.to_string_lossy(), &env) else {
-            return false;
-        };
-        let Ok(truth) = find_program("true", &env) else {
-            return false;
-        };
-        let mut command = tokio::process::Command::new(unshare);
+        let truth = find_program("true", &env)
+            .map_err(|_| "the program true is not on the PATH of commands".to_owned())?;
+        let mut sandbox = self.sandbox_for(Vec::new(), &env)?;
+        let scratch = ProbeDir::create(&sandbox.tmp)?;
+        sandbox.writable = vec![scratch.path.clone()];
+        let launch = Launch::new(self.config.limits).sandbox(sandbox);
+        let mut command = tokio::process::Command::new(launcher);
         command
-            .args(SANDBOX_ARGS)
-            .arg("--")
+            .args(launch.args())
             .arg(truth)
+            .current_dir(&scratch.path)
             .env_clear()
             .envs(&env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let Ok(mut child) = command.spawn() else {
-            return false;
-        };
-        matches!(
-            tokio::time::timeout(Duration::from_secs(10), child.wait()).await,
-            Ok(Ok(status)) if status.success()
-        )
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command
+            .spawn()
+            .map_err(|problem| format!("cannot start the launcher: {problem}"))?;
+        let pid = child.id();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output()).await;
+        #[cfg(unix)]
+        kill_pid_group(pid);
+        #[cfg(not(unix))]
+        let _ = pid;
+        match outcome {
+            Ok(Ok(output)) if output.status.success() => Ok(()),
+            Ok(Ok(output)) => {
+                let mut text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                if text.len() > 1024 {
+                    let mut cut = 1024;
+                    while !text.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    text.truncate(cut);
+                }
+                Err(format!(
+                    "the sandbox setup failed ({}): {text}",
+                    output.status
+                ))
+            }
+            Ok(Err(problem)) => Err(format!("waiting for the sandbox probe failed: {problem}")),
+            Err(_) => Err("the sandbox probe did not finish within 10 s".to_owned()),
+        }
+    }
+
+    /// A variable of the parent environment (not of the commands' scrubbed one).
+    fn parent_var(&self, name: &str) -> Option<OsString> {
+        match &self.config.parent_env {
+            Some(parent) => parent.get(name).map(OsString::from),
+            None => std::env::var_os(name),
+        }
+    }
+
+    /// The sandbox of a command that may write `writable`: `unshare` found on the commands'
+    /// `PATH`, the parent's home directory hidden and its temporary directory replaced.
+    fn sandbox_for(
+        &self,
+        writable: Vec<PathBuf>,
+        env: &BTreeMap<OsString, OsString>,
+    ) -> Result<Sandbox, String> {
+        let unshare = find_program(&self.config.unshare.to_string_lossy(), env).map_err(|_| {
+            format!(
+                "{} is not on the PATH of commands",
+                self.config.unshare.display()
+            )
+        })?;
+        let absolute =
+            |value: OsString| Some(PathBuf::from(value)).filter(|path| path.is_absolute());
+        Ok(Sandbox {
+            unshare,
+            writable,
+            home: self.parent_var("HOME").and_then(absolute),
+            tmp: self
+                .parent_var("TMPDIR")
+                .and_then(absolute)
+                .unwrap_or_else(|| PathBuf::from("/tmp")),
+        })
     }
 
     fn environment(&self, extra: &BTreeMap<String, String>) -> BTreeMap<OsString, OsString> {
         let mut env: BTreeMap<OsString, OsString> = BTreeMap::new();
         for name in &self.config.inherit {
-            let value = match &self.config.parent_env {
-                Some(parent) => parent.get(name).map(OsString::from),
-                None => std::env::var_os(name),
-            };
-            if let Some(value) = value {
+            if let Some(value) = self.parent_var(name) {
                 env.insert(OsString::from(name), value);
             }
         }
@@ -469,6 +604,12 @@ impl Executor {
                 command.cwd.display()
             )));
         }
+        if let Some(dir) = command.writable.iter().find(|dir| !dir.is_absolute()) {
+            return Err(ExecError::Invalid(format!(
+                "the writable directory {} is not absolute",
+                dir.display()
+            )));
+        }
         let sandbox = command.isolation == IsolationLevel::Sandbox;
         if sandbox && !self.sandbox_available().await {
             return Err(ExecError::IsolationUnavailable(IsolationLevel::Sandbox));
@@ -478,14 +619,26 @@ impl Executor {
         }
         let env = self.environment(&command.env);
         let resolved = find_program_from(program, &command.cwd, &env)?;
-        let mut process = if sandbox {
-            let unshare = find_program(&self.config.unshare.to_string_lossy(), &env)
-                .map_err(|_| ExecError::IsolationUnavailable(IsolationLevel::Sandbox))?;
-            let mut process = tokio::process::Command::new(unshare);
-            process.args(SANDBOX_ARGS).arg("--").arg(&resolved);
-            process
-        } else {
-            tokio::process::Command::new(&resolved)
+        let mut process = match &self.config.launcher {
+            Some(launcher) => {
+                let mut launch = Launch::new(self.config.limits);
+                if sandbox {
+                    let writable = if command.writable.is_empty() {
+                        vec![command.cwd.clone()]
+                    } else {
+                        command.writable.clone()
+                    };
+                    launch =
+                        launch.sandbox(self.sandbox_for(writable, &env).map_err(|_| {
+                            ExecError::IsolationUnavailable(IsolationLevel::Sandbox)
+                        })?);
+                }
+                let mut process = tokio::process::Command::new(launcher);
+                process.args(launch.args()).arg(&resolved);
+                process
+            }
+            // Without a launcher `sandbox` is never available (checked above).
+            None => tokio::process::Command::new(&resolved),
         };
         process
             .args(&command.argv[1..])
@@ -499,11 +652,26 @@ impl Executor {
         #[cfg(unix)]
         process.process_group(0);
         let started = Instant::now();
-        let mut child = process.spawn().map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ExecError::NotFound(program.clone()),
-            _ => ExecError::Io(format!("cannot start {program}: {error}")),
-        })?;
+        let mut child =
+            process
+                .spawn()
+                .map_err(|error| match (&self.config.launcher, error.kind()) {
+                    (Some(launcher), _) => ExecError::Io(format!(
+                        "cannot start the launcher {}: {error}",
+                        launcher.display()
+                    )),
+                    (None, std::io::ErrorKind::NotFound) => ExecError::NotFound(program.clone()),
+                    (None, _) => ExecError::Io(format!("cannot start {program}: {error}")),
+                })?;
         let pid = child.id();
+        // Windows without a launcher: the command's own kill-on-close job, closed when the
+        // command ends, is cancelled or times out. A process it starts before the assignment
+        // escapes it; the launcher has no such window.
+        #[cfg(windows)]
+        let job = match self.config.launcher {
+            None => own_job(&child),
+            Some(_) => None,
+        };
         let limit = self.config.max_output_bytes;
         let stdout = Arc::new(Mutex::new(Capture::new(limit)));
         let stderr = Arc::new(Mutex::new(Capture::new(limit)));
@@ -532,6 +700,8 @@ impl Executor {
             _ = cancel.cancelled() => Ended::Cancelled,
         };
         // Whatever happened, nothing of the command's process group survives it.
+        #[cfg(windows)]
+        drop(job);
         kill_group(pid, &mut child);
         let status = match &ended {
             Ended::Exited(status) => Some(*status),
@@ -580,18 +750,38 @@ impl Executor {
     }
 }
 
-/// New user, network, mount and PID namespaces; the command is PID 1 of its PID namespace, so
-/// when it exits (or `unshare` is killed: `--kill-child`) every process it started dies with
-/// it, those that left its process group included.
-const SANDBOX_ARGS: [&str; 7] = [
-    "--user",
-    "--map-root-user",
-    "--net",
-    "--mount",
-    "--pid",
-    "--fork",
-    "--kill-child",
-];
+/// The levels of an executor, with `sandbox` when it works.
+fn levels(sandbox: bool) -> Vec<IsolationLevel> {
+    let mut levels = vec![IsolationLevel::None, IsolationLevel::Process];
+    if sandbox {
+        levels.push(IsolationLevel::Sandbox);
+    }
+    levels
+}
+
+/// The scratch directory of the sandbox probe, in the temporary directory the sandbox
+/// replaces, so that the probe also creates a hidden mount point. It is empty and removed after
+/// the probe; a crash in between leaves an empty directory in the temporary directory.
+struct ProbeDir {
+    path: PathBuf,
+}
+
+impl ProbeDir {
+    fn create(tmp: &Path) -> Result<Self, String> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = tmp.join(format!("reins-sandbox-probe-{}-{n}", std::process::id()));
+        std::fs::create_dir(&path)
+            .map_err(|problem| format!("cannot create {}: {problem}", path.display()))?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.path);
+    }
+}
 
 fn check_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('=') || name.contains('\0') {
@@ -620,18 +810,37 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut pipe: R, capture: Arc<Mutex<
 
 #[cfg(unix)]
 fn kill_group(pid: Option<u32>, child: &mut tokio::process::Child) {
+    kill_pid_group(pid);
+    let _ = child.start_kill();
+}
+
+/// `SIGKILL` to the process group `pid` leads (a group kill reaches the launcher and everything
+/// in its group, even after the launcher exited).
+#[cfg(unix)]
+fn kill_pid_group(pid: Option<u32>) {
     if let Some(pid) = pid
         .and_then(|pid| i32::try_from(pid).ok())
         .and_then(rustix::process::Pid::from_raw)
     {
         let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
-    let _ = child.start_kill();
 }
 
+/// Windows: terminating the launcher closes its job, which ends the command's whole tree;
+/// without a launcher the caller closed the command's own job first.
 #[cfg(not(unix))]
 fn kill_group(_pid: Option<u32>, child: &mut tokio::process::Child) {
     let _ = child.start_kill();
+}
+
+/// A kill-on-close job holding `child` (Windows), or `None` when one cannot be made: the
+/// command then runs as before job objects, its tree not ended with it.
+#[cfg(windows)]
+fn own_job(child: &tokio::process::Child) -> Option<reins_sys::job::KillOnCloseJob> {
+    let handle = child.raw_handle()?;
+    let job = reins_sys::job::KillOnCloseJob::new().ok()?;
+    job.assign_raw_handle(handle).ok()?;
+    Some(job)
 }
 
 #[cfg(unix)]

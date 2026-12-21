@@ -32,7 +32,9 @@ from .types import (
     DEFER,
     DENY,
     BoundEvidence,
+    Budget,
     BudgetRemaining,
+    DiffRef,
     Evidence,
     Signal,
     ToolSpec,
@@ -57,6 +59,8 @@ __all__ = [
     "spawn",
     "join",
     "ChildSpec",
+    "SpawnedChild",
+    "ChildResult",
     "Controller",
     "ToolCall",
     "ToolResult",
@@ -198,11 +202,42 @@ class DecideCall:
 
 @dataclass
 class ChildSpec(Record):
-    """A child run of a ``spawn`` action (capability children)."""
+    """A child run to create with ``spawn`` (capability children, section 10.11): its ``key`` (a name,
+    unique among the children of one spawn) and its task ``input`` (``None`` is ``null``), and optionally
+    its ``controller`` (``None``: the parent's), ``budget`` and ``grants`` (``None``: the parent's; an
+    empty list: none)."""
 
     key: str
-    task: Any
-    config: Any = None
+    input: Any = field(default=None, metadata={"null": True})
+    controller: str | None = None
+    budget: Budget | None = None
+    grants: list[str] | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class SpawnedChild(Record):
+    """A child run a ``spawn`` created: its key and its run ID (``<effect>/<key>``)."""
+
+    key: str
+    run: str
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass
+class ChildResult(Record):
+    """The final result of a child run, as a ``join`` returns it (section 10.11): its terminal
+    ``status``, the ``output`` of its finish (:data:`MISSING` when it has none), the diffs of its
+    workspaces, its evidence with its original binding, and the ``error`` it failed or was cancelled
+    with."""
+
+    key: str
+    run: str
+    status: str
+    diffs: list[DiffRef] = field(default_factory=list)
+    evidence: list[BoundEvidence] = field(default_factory=list)
+    output: Any = MISSING
+    error: Error | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
@@ -264,7 +299,9 @@ class Action:
         elif self.type == "spawn":
             out["children"] = encode(self.children or [])
         elif self.type == "join":
-            out["runs"] = list(self.runs or [])
+            # No runs means every child not yet joined: the member is absent.
+            if self.runs:
+                out["runs"] = list(self.runs)
         out.update(self.extra)
         return out
 
@@ -335,7 +372,7 @@ def spawn(*children: ChildSpec) -> Action:
 
 
 def join(*runs: str) -> Action:
-    """Wait for child runs (capability children)."""
+    """Wait for child runs (capability children); no runs means every child not yet joined."""
     return Action(type="join", runs=list(runs))
 
 

@@ -1,5 +1,6 @@
 //! Starting and stopping a server process: no shell, the section 9 environment baseline, a
-//! process group of its own.
+//! process group of its own (Unix) or a kill-on-close job object of its own (Windows), or the
+//! runtime's resident launcher, which provides both and the resource limits.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -77,8 +78,12 @@ impl Launch {
         })
     }
 
-    /// Spawn the process with piped standard streams, in a process group of its own (Unix).
-    pub fn spawn(&self) -> Result<Child, String> {
+    /// Spawn the process with piped standard streams, in a process group of its own (Unix). On
+    /// Windows, without a launcher, it is put in a kill-on-close job object of its own right
+    /// after it started (the [`Containment`], which the caller keeps until the process is gone);
+    /// with a launcher the launcher has a job of its own, which ends when the launcher is
+    /// terminated.
+    pub fn spawn(&self) -> Result<(Child, Containment), String> {
         let mut command = match &self.launcher {
             Some(launcher) => {
                 // A launcher reports a program it cannot execute only by exiting; refuse one that
@@ -105,10 +110,48 @@ impl Launch {
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
-        command
+        let child = command
             .spawn()
-            .map_err(|error| format!("{} cannot be started: {error}", self.program.display()))
+            .map_err(|error| format!("{} cannot be started: {error}", self.program.display()))?;
+        #[cfg(windows)]
+        let containment = Containment {
+            job: match self.launcher {
+                None => own_job(&child),
+                Some(_) => None,
+            },
+        };
+        #[cfg(not(windows))]
+        let containment = Containment {};
+        Ok((child, containment))
     }
+}
+
+/// What holds a server's process tree besides its process group: on Windows the kill-on-close job
+/// object of a server started without a launcher. Dropping it ends every process left in the job.
+pub(crate) struct Containment {
+    #[cfg(windows)]
+    job: Option<reins_sys::job::KillOnCloseJob>,
+}
+
+impl Containment {
+    /// Release what holds the tree: on Windows, close the job, which ends every process left in
+    /// it. Called once the server itself is gone.
+    pub(crate) fn release(self) {
+        #[cfg(windows)]
+        drop(self.job);
+    }
+}
+
+/// A kill-on-close job holding `child` (Windows), or `None` when one cannot be made: the server
+/// then runs as before job objects, and only the process itself is ended with it. A process the
+/// server starts between its start and the assignment escapes the job; the launcher has no such
+/// window.
+#[cfg(windows)]
+fn own_job(child: &Child) -> Option<reins_sys::job::KillOnCloseJob> {
+    let handle = child.raw_handle()?;
+    let job = reins_sys::job::KillOnCloseJob::new().ok()?;
+    job.assign_raw_handle(handle).ok()?;
+    Some(job)
 }
 
 /// Look `program` up on `path` unless it holds a path separator.

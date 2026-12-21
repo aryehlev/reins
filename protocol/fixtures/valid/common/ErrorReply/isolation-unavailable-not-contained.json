@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "id": "call_12",
+  "error": {
+    "code": "isolation_unavailable",
+    "message": "the tool lint.run declares the isolation level process, but the runtime's settings refuse that claim of a tool its host serves",
+    "data": {
+      "isolation": "process",
+      "tool": "lint.run",
+      "reason": "not_contained"
+    }
+  }
+}

@@ -20,7 +20,7 @@ import {
   utf8Length,
 } from "./json.ts";
 import { def, validator } from "./internal/schema.ts";
-import type { Action, Controller, DecideCall, Decision, EmitItem } from "./served.ts";
+import type { Action, ChildResult, ChildSpec, Controller, DecideCall, Decision, EmitItem, SpawnedChild } from "./served.ts";
 import type { BoundEvidence } from "./types.ts";
 
 /**
@@ -35,10 +35,16 @@ export const MIN_JOURNAL_LIMIT = 1 << 10;
 /** The largest journal bound a script controller takes: 8 MiB. Larger values are lowered to it. */
 export const MAX_JOURNAL_LIMIT = 8 << 20;
 
+/** The rounds of input ctx.mcpCall answers before it gives up (section 6.8.8). */
+export const DEFAULT_MCP_ROUNDS = 8;
+
+/** The most rounds of input ctx.mcpCall answers; more are lowered to it. */
+export const MAX_MCP_ROUNDS = 64;
+
 /**
  * The protocol capabilities a script controller uses, the same as the Rust and Go script
- * controllers': not signal (a signal's arrival is not part of the journal), verify, budget or
- * children.
+ * controllers': children (spawn and join), not signal (a signal's arrival is not part of the
+ * journal), verify or budget.
  */
 export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
   "model",
@@ -49,6 +55,7 @@ export const SCRIPT_CAPABILITIES: readonly string[] = Object.freeze([
   "input",
   "checkpoint",
   "workspaces",
+  "children",
 ]);
 
 /**
@@ -286,7 +293,7 @@ function unexpectedEvent(message: string): ReinsError {
 const NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
 const WORKSPACE = /^[!-~]{1,200}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
-const JOURNALED: readonly string[] = ["model", "tool", "input", "checkpoint"];
+const JOURNALED: readonly string[] = ["model", "tool", "input", "checkpoint", "spawn", "join"];
 
 function checkName(text: unknown): string {
   if (typeof text !== "string" || !NAME.test(text)) {
@@ -356,6 +363,14 @@ function keyedArgs(action: Record<string, unknown>): TreeObject | undefined {
     case "checkpoint":
       keyed["label"] = toTree(action["label"] ?? null);
       return keyed;
+    case "spawn":
+      keyed["children"] = toTree(action["children"] ?? null);
+      return keyed;
+    case "join": {
+      const runs = action["runs"];
+      if (Array.isArray(runs) && runs.length > 0) keyed["runs"] = toTree(runs);
+      return keyed;
+    }
     default:
       return undefined;
   }
@@ -365,7 +380,8 @@ function keyedArgs(action: Record<string, unknown>): TreeObject | undefined {
  * The args digest a journal records for an action (section 6.8.4): the SHA-256 of the RFC 8785
  * form of the action's arguments, with "\u0000workspace" added for a tool on a named workspace;
  * {"prompt"}, plus "schema" when one is given, for input; {"label"} (null without a label) for
- * checkpoint. undefined for an action a journal does not record (finish, fail, spawn, join).
+ * checkpoint; {"children"} for spawn; {"runs"}, or {} without runs, for join. undefined for an
+ * action a journal does not record (finish, fail).
  */
 export function actionDigest(action: Action | Record<string, unknown>): string | undefined {
   const keyed = keyedArgs(action as Record<string, unknown>);
@@ -450,13 +466,87 @@ function entryOf(event: TreeObject): TreeObject {
   return entry;
 }
 
+/**
+ * The data of the journaled errors as the journal holds it, numbers kept exactly: ctx.mcpCall
+ * reads an MCP server's input requests from it.
+ */
+const journaledData = new WeakMap<ReinsError, TreeObject>();
+
 /** The error journal entry position records, or bad_journal. */
 function journaledError(failure: Tree, position: number): ReinsError {
   const cleaned = withoutNulls(failure, "retryable", "data");
   if (validator().validate(def("common.schema.json", "Error"), cleaned) !== undefined) {
     throw badJournal(`journal entry ${position} holds an unreadable error`);
   }
-  return ReinsError.fromObject(toPlain(cleaned!) as unknown as ErrorObject);
+  const error = ReinsError.fromObject(toPlain(cleaned!) as unknown as ErrorObject);
+  const [data] = member(cleaned, "data");
+  if (isTreeObject(data)) journaledData.set(error, data);
+  return error;
+}
+
+/**
+ * The value of a spawn or join entry without the null members that a child result, its diffs and
+ * its evidence may leave out (a null optional member counts as absent, as for the other readers).
+ */
+function withoutChildNulls(value: Tree): Tree {
+  if (!isTreeObject(value) || !Array.isArray(value["children"])) return value;
+  const children = value["children"].map((child) => {
+    const cleaned = withoutNulls(child, "error")!;
+    if (!isTreeObject(cleaned)) return cleaned;
+    const diffs = cleaned["diffs"];
+    if (Array.isArray(diffs)) cleaned["diffs"] = diffs.map((diff) => withoutNulls(diff, "bytes", "digest", "files")!);
+    const evidence = cleaned["evidence"];
+    if (Array.isArray(evidence)) {
+      cleaned["evidence"] = evidence.map((item) => withoutNulls(item, "summary", "workspace", "revision")!);
+    }
+    return cleaned;
+  });
+  const copied: TreeObject = Object.assign(Object.create(null) as TreeObject, value);
+  copied["children"] = children;
+  return copied;
+}
+
+/** One request of an MCP server's input_required failure: an elicitation or a sampling request. */
+interface McpRequest {
+  key: string;
+  prompt: string;
+  /** The schema of an elicitation; null without one. */
+  schema: Tree;
+  /** The role of a sampling request; undefined for an elicitation. */
+  role: string | undefined;
+  body: TreeObject | undefined;
+}
+
+/**
+ * The continuation and the requests of an input_required failure, in RFC 8785 order of their keys
+ * (UTF-16 code units), or undefined when they cannot be read (section 6.8.8).
+ */
+function inputRequests(data: TreeObject): { continuation: string; requests: McpRequest[] } | undefined {
+  const continuation = data["continuation"];
+  const asked = data["input_requests"];
+  if (typeof continuation !== "string" || !isTreeObject(asked) || Object.keys(asked).length === 0) return undefined;
+  const requests: McpRequest[] = [];
+  for (const key of Object.keys(asked)) {
+    const item = asked[key];
+    if (!isTreeObject(item)) return undefined;
+    const kind = item["kind"];
+    if (kind === "elicitation") {
+      const prompt = item["prompt"];
+      const schema = Object.hasOwn(item, "schema") ? item["schema"]! : null;
+      if (typeof prompt !== "string" || !(schema === null || typeof schema === "boolean" || isTreeObject(schema))) return undefined;
+      requests.push({ key, prompt, schema, role: undefined, body: undefined });
+    } else if (kind === "sampling") {
+      const role = item["role"];
+      const body = item["request"];
+      if (typeof role !== "string" || !NAME.test(role) || !isTreeObject(body)) return undefined;
+      requests.push({ key, prompt: "", schema: null, role, body });
+    } else {
+      return undefined;
+    }
+  }
+  // The default sort compares UTF-16 code units, the order of RFC 8785.
+  requests.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  return { continuation, requests };
 }
 
 /** The evidence journal entry position records, or bad_journal. */
@@ -530,6 +620,12 @@ class LazyStep<T> extends Promise<T> {
 // Promises derived from a step (by then, catch and finally) are plain promises: they never
 // construct a LazyStep, whose constructor takes a step, not an executor.
 Object.defineProperty(LazyStep, Symbol.species, { get: () => Promise });
+
+/**
+ * What an action's outcome function throws when the recorded outcome cannot be read: it has broken
+ * the replay, and the script is suspended at the action.
+ */
+const SUSPEND = Symbol("suspend");
 
 /** A promise that never settles: the script is suspended at the call that returned it. */
 function suspended<T>(): Promise<T> {
@@ -626,6 +722,8 @@ export class ScriptContext {
     try {
       return Promise.resolve(outcome(recorded));
     } catch (error) {
+      // An outcome that cannot be read broke the replay: the script is suspended there.
+      if (error === SUSPEND) return suspended();
       return rejected(error);
     }
   }
@@ -641,13 +739,15 @@ export class ScriptContext {
    */
   model(role: string, args?: unknown): Promise<JsonValue> {
     return this.#step(
-      () => {
-        const object = scriptArgs(args, "a model call");
-        checkName(role);
-        return { kind: "model", name: role, args: argsDigest(object), action: { type: "model", name: role, args: object } };
-      },
+      () => this.#modelRequest(role, args),
       (recorded) => toPlain(recorded.value),
     );
+  }
+
+  #modelRequest(role: string, args: unknown): Request {
+    const object = scriptArgs(args, "a model call");
+    checkName(role);
+    return { kind: "model", name: role, args: argsDigest(object), action: { type: "model", name: role, args: object } };
   }
 
   /**
@@ -737,25 +837,25 @@ export class ScriptContext {
    */
   input(prompt: string, schema?: unknown): Promise<JsonValue> {
     return this.#step(
-      () => {
-        if (typeof prompt !== "string") throw badArguments("the prompt of an input action is a string");
-        const keyed = Object.assign(Object.create(null) as TreeObject, { prompt });
-        if (schema === undefined || schema === null) {
-          return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt } };
-        }
-        const tree = encode(schema, "the schema of an input");
-        if (!isTreeObject(tree) && typeof tree !== "boolean") {
-          const written = Array.from(serdeText(tree));
-          const shown = written.slice(0, 80).join("") + (written.length > 80 ? "\u2026" : "");
-          throw badArguments(
-            `the schema of an input: invalid JSON Schema ${rustDebug(shown)}: expected a JSON object or a boolean`,
-          );
-        }
-        keyed["schema"] = tree;
-        return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt, schema: tree } };
-      },
+      () => this.#inputRequest(prompt, schema),
       (recorded) => toPlain(recorded.value),
     );
+  }
+
+  #inputRequest(prompt: string, schema: unknown): Request {
+    if (typeof prompt !== "string") throw badArguments("the prompt of an input action is a string");
+    const keyed = Object.assign(Object.create(null) as TreeObject, { prompt });
+    if (schema === undefined || schema === null) {
+      return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt } };
+    }
+    const tree = encode(schema, "the schema of an input");
+    if (!isTreeObject(tree) && typeof tree !== "boolean") {
+      const written = Array.from(serdeText(tree));
+      const shown = written.slice(0, 80).join("") + (written.length > 80 ? "\u2026" : "");
+      throw badArguments(`the schema of an input: invalid JSON Schema ${rustDebug(shown)}: expected a JSON object or a boolean`);
+    }
+    keyed["schema"] = tree;
+    return { kind: "input", name: undefined, args: argsDigest(keyed), action: { type: "input", prompt, schema: tree } };
   }
 
   /** Records an explicit recovery point (capability checkpoint), with a label when one is given. */
@@ -772,6 +872,155 @@ export class ScriptContext {
       },
       () => undefined,
     );
+  }
+
+  /**
+   * Creates child runs (capability children, sections 6.8.9 and 10.11) and returns the key and run
+   * ID of each, in the order of children. It does not wait for them; join does. The runtime
+   * derives the run IDs from the spawn (<effect>/<key>), so a replay returns the IDs the journal
+   * recorded and a later join may name them. A refusal, such as validation_failed with data.reason
+   * duplicate_key or fan_out, rejects the promise with a ReinsError.
+   *
+   * A child's input that is undefined is null. No children, or a child that is not a child
+   * specification (a key or controller that is not a name, an input that cannot be encoded, a bad
+   * budget or grant), fails the decide call (bad_arguments); the script does not see an error.
+   */
+  spawn(children: readonly ChildSpec[]): Promise<SpawnedChild[]> {
+    return this.#step(
+      () => {
+        if (!Array.isArray(children)) throw badArguments("the children of a spawn are an array");
+        if (children.length === 0) throw badArguments("a spawn creates at least one child");
+        const trees = children.map((child: unknown, index) => {
+          const tree = encode(child, `the child ${index} of a spawn`);
+          if (isTreeObject(tree) && !Object.hasOwn(tree, "input")) tree["input"] = null;
+          const invalid = validator().validate(def("controller.schema.json", "ChildSpec"), tree);
+          if (invalid !== undefined) {
+            throw badArguments(`the child ${index} of a spawn is not a child specification: ${invalid.message}`);
+          }
+          return tree;
+        });
+        const keyed = Object.assign(Object.create(null) as TreeObject, { children: trees });
+        return {
+          kind: "spawn",
+          name: undefined,
+          args: argsDigest(keyed),
+          action: { type: "spawn", children: trees as unknown as ChildSpec[] },
+        };
+      },
+      (recorded) => {
+        const value = this.#recordedChildren(recorded, "spawn", "SpawnEvent", "a spawn entry does not hold the children of a spawn");
+        return toPlain(value["children"]!) as unknown as SpawnedChild[];
+      },
+    );
+  }
+
+  /**
+   * Waits for child runs to end (capability children, sections 6.8.9 and 10.11) and returns their
+   * results, in the order of their spawns. Without runs (undefined or null) it waits for every
+   * child that has not been joined. A refusal, such as validation_failed with data.reason
+   * not_a_child, rejects the promise with a ReinsError; a child that failed or was cancelled is a
+   * result, not an error.
+   *
+   * Runs that are given but empty, that name a run twice or that hold a value that is not a run ID
+   * fail the decide call (bad_arguments).
+   */
+  join(runs?: readonly string[] | null): Promise<ChildResult[]> {
+    return this.#step(
+      () => {
+        const keyed = Object.create(null) as TreeObject;
+        if (runs === undefined || runs === null) {
+          return { kind: "join", name: undefined, args: argsDigest(keyed), action: { type: "join" } };
+        }
+        if (!Array.isArray(runs)) throw badArguments("the runs of a join are an array");
+        if (runs.length === 0) throw badArguments("a join that names runs names at least one");
+        const seen = new Set<string>();
+        for (const run of runs as unknown[]) {
+          if (typeof run !== "string" || !WORKSPACE.test(run)) throw badArguments(`${rustDebug(String(run))} is not a run ID`);
+          if (seen.has(run)) throw badArguments(`the join names the run ${run} twice`);
+          seen.add(run);
+        }
+        const listed = [...runs];
+        keyed["runs"] = listed;
+        return { kind: "join", name: undefined, args: argsDigest(keyed), action: { type: "join", runs: listed } };
+      },
+      (recorded) => {
+        const value = this.#recordedChildren(recorded, "join", "JoinEvent", "a join entry does not hold the results of a join");
+        return toPlain(value["children"]!) as unknown as ChildResult[];
+      },
+    );
+  }
+
+  /**
+   * The value of a spawn or join entry once it holds what the event of that kind carries; else
+   * the replay breaks with bad_journal and SUSPEND is thrown (the step's promise never settles).
+   */
+  #recordedChildren(recorded: Recorded, kind: string, definition: string, message: string): TreeObject {
+    const value = withoutChildNulls(recorded.value);
+    const event = Object.assign(Object.create(null) as TreeObject, { type: kind, value });
+    const invalid = validator().validate(def("controller.schema.json", definition), event);
+    if (invalid !== undefined) {
+      this.#replay.breakWith(badJournal(`${message}: ${invalid.message}`));
+      throw SUSPEND;
+    }
+    return value as TreeObject;
+  }
+
+  /**
+   * Calls the tool tool of the MCP server server (the tool mcp.<server>.<tool>) with args and
+   * answers the input it asks for (section 6.8.8): while the call fails with tool_failed and
+   * data.reason input_required, each request of data.input_requests, in RFC 8785 order of its key
+   * (UTF-16 code units), is an input action (elicitation, with its prompt and schema) or a model
+   * action (sampling, on its role with its request), and the responses go to the companion tool
+   * mcp.<server> with data.continuation. Every step is an ordinary journaled action.
+   *
+   * The result is the outcome that ends the loop: the tool's ToolOutcome, else the promise rejects
+   * with the tool's error (an input_required whose requests cannot be read included) or the error
+   * of an input or model action. After options.maxRounds rounds (DEFAULT_MCP_ROUNDS, clamped into
+   * 1 to MAX_MCP_ROUNDS) a server that still asks rejects it with blocked. Like every action, the
+   * call starts when it is first awaited. maxRounds that is not an integer fails the decide call
+   * (bad_arguments).
+   */
+  mcpCall(server: string, tool: string, args?: unknown, options: { maxRounds?: number } = {}): Promise<ToolOutcome> {
+    return new LazyStep(() => {
+      const replay = this.#replay;
+      if (replay.stopped) return suspended<ToolOutcome>();
+      const asked = options?.maxRounds ?? DEFAULT_MCP_ROUNDS;
+      if (typeof asked !== "number" || !Number.isInteger(asked)) {
+        replay.breakWith(badArguments("the maxRounds of an MCP call is an integer"));
+        return suspended<ToolOutcome>();
+      }
+      return this.#mcpRounds(server, tool, args, Math.min(Math.max(asked, 1), MAX_MCP_ROUNDS));
+    });
+  }
+
+  async #mcpRounds(server: string, tool: string, args: unknown, rounds: number): Promise<ToolOutcome> {
+    const companion = `mcp.${server}`;
+    let call = this.tool(`${companion}.${tool}`, args);
+    for (let answered = 0; ; answered++) {
+      let failure: unknown;
+      try {
+        return await call;
+      } catch (error) {
+        failure = error;
+      }
+      if (!(failure instanceof ReinsError) || failure.code !== "tool_failed" || failure.data?.["reason"] !== "input_required") {
+        throw failure;
+      }
+      if (answered === rounds) {
+        throw new ReinsError("blocked", `the MCP server ${server} kept asking for input after ${rounds} rounds`);
+      }
+      const read = inputRequests(journaledData.get(failure) ?? (toTree(failure.data) as TreeObject));
+      if (read === undefined) throw failure;
+      const responses = Object.create(null) as TreeObject;
+      for (const request of read.requests) {
+        responses[request.key] =
+          request.role !== undefined
+            ? await this.#step(() => this.#modelRequest(request.role!, request.body), (recorded) => recorded.value)
+            : await this.#step(() => this.#inputRequest(request.prompt, request.schema), (recorded) => recorded.value);
+      }
+      const companionArgs = Object.assign(Object.create(null) as TreeObject, { continuation: read.continuation, responses });
+      call = this.tool(companion, companionArgs);
+    }
   }
 
   /**

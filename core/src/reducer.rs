@@ -12,20 +12,23 @@
 use reins_protocol::capability::Capability;
 use reins_protocol::common::{
     ApprovalDecision, BaseHashes, BoundEvidence, DiffRef, EffectClass, Evidence,
-    PolicyDecisionKind, RunStatus,
+    PolicyDecisionKind, RunStatus, TerminalStatus, Usage,
 };
-use reins_protocol::controller::{Action, ControllerEvent, ToolOutput as WireToolOutput};
+use reins_protocol::controller::{
+    Action, ChildResult, ControllerEvent, Joined, Spawned, SpawnedChild,
+    ToolOutput as WireToolOutput,
+};
 use reins_protocol::events::{
     ActionSummary, ActiveStatus, ApprovalExpired, ApprovalInvalidated, ApprovalRequested,
-    ApprovalResolved, BudgetExceeded, BudgetLimit, CheckpointSaved, ContextAssembled, ContextItem,
-    Custom, EffectReconciled, Event, EvidenceRecorded, InputExpired, InputRequested, InputResolved,
-    ModelCompleted, ModelFailed, ModelStarted, PolicyDecided, ReconcileOutcome, RunCancelled,
-    RunCompleted, RunFailed, RunResumed, RunStatusChanged, SignalAccepted, SignalDelivered,
-    StepDecided, ToolCompleted, ToolFailed, ToolStarted,
+    ApprovalResolved, BudgetExceeded, BudgetLimit, CheckpointSaved, ChildFinished, ChildStarted,
+    ContextAssembled, ContextItem, Custom, EffectReconciled, Event, EvidenceRecorded, InputExpired,
+    InputRequested, InputResolved, ModelCompleted, ModelFailed, ModelStarted, PolicyDecided,
+    ReconcileOutcome, RunCancelled, RunCompleted, RunFailed, RunResumed, RunStatusChanged,
+    SignalAccepted, SignalDelivered, StepDecided, ToolCompleted, ToolFailed, ToolStarted,
 };
 use reins_protocol::host::{PendingApproval, PendingInput, PendingRequest, ResolveResponse};
 use reins_protocol::ident::{
-    CallId, Digest, EffectId, Name, RequestId, RevisionId, SignalId, WorkspaceId,
+    CallId, Digest, EffectId, Name, RequestId, RevisionId, RunId, SignalId, WorkspaceId,
 };
 use reins_protocol::{CompiledSchema, ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
@@ -34,8 +37,8 @@ use crate::controller::Decision;
 use crate::error::{errors, WithDataObject};
 use crate::ids::ScopedKind;
 use crate::record::{
-    Denial, FinalResult, Phase, Progress, QueuedSignal, RequestRecord, RequestState, RunRecord,
-    Started,
+    ChildRecord, ChildState, Denial, FinalResult, Phase, Progress, QueuedSignal, RequestRecord,
+    RequestState, RunRecord, Started,
 };
 use crate::store::{ArtifactRecord, EffectRecord};
 use crate::time::timestamp;
@@ -93,6 +96,14 @@ pub enum Input {
     Resumed,
     /// A host accepted a signal.
     Signal {
+        /// Its content.
+        input: Value,
+    },
+    /// A host accepted a signal for a child run that waits for admission and was never driven
+    /// (revision 1.4, section 10.11): queued like [`Input::Signal`], and due at the child's first
+    /// decision. No decide request was ever sent for such a run, so moving the first request's
+    /// `signals` horizon changes no request that could be sent again.
+    SignalWaiting {
         /// Its content.
         input: Value,
     },
@@ -262,6 +273,62 @@ pub enum Input {
         /// `unknown` reports it as `data.cause` of `unknown_outcome`.
         cause: Option<ErrorObject>,
     },
+    /// The plan of the `spawn` being executed (revision 1.4; write P1): its children, in state
+    /// [`ChildState::Planned`], with their budgets reserved. The phase does not change.
+    SpawnPlanned {
+        /// One record per item of the action, in order.
+        children: Vec<ChildRecord>,
+    },
+    /// The `spawn` being executed is refused before any child exists (write P1'): the
+    /// controller receives `error`.
+    SpawnRefused {
+        /// The `validation_failed` of section 10.11.
+        error: ErrorObject,
+    },
+    /// The planned children of the `spawn` being executed exist (write P2), except those in
+    /// `failed`, whose identifier a run that is not their parent's child already has. The
+    /// children become waiting, or admitted while fewer than `slots` are admitted, in the order
+    /// they were created; the controller receives the `spawn` event.
+    Spawned {
+        /// The children that could not be created, with the error a `join` reports for them.
+        failed: Vec<(RunId, ErrorObject)>,
+        /// How many children may be admitted at once (section 10.8).
+        slots: u64,
+    },
+    /// The run observed that its child `run` ended (write W3): the child's reservation is
+    /// replaced by its final usage, `child.finished` is recorded, and waiting children are
+    /// admitted while fewer than `slots` are admitted.
+    ChildEnded {
+        /// The child.
+        run: RunId,
+        /// How it ended.
+        status: TerminalStatus,
+        /// Its final usage.
+        usage: Usage,
+        /// Why it failed, when its own record cannot say (it is missing from the store).
+        error: Option<ErrorObject>,
+        /// How many children may be admitted at once.
+        slots: u64,
+    },
+    /// Admit waiting children while fewer than `slots` are admitted (a W3 without an ended
+    /// child, for example after the settings changed).
+    Admitted {
+        /// How many children may be admitted at once.
+        slots: u64,
+    },
+    /// The children the run waits for in [`Phase::Join`] have ended (write W5): their results,
+    /// in the order of the phase's `runs`. Their evidence joins the ledger with its original
+    /// binding, and the controller receives the `join` event.
+    Joined {
+        /// One result per child of the phase, in order.
+        children: Vec<ChildResult>,
+    },
+    /// The join is refused once its children have ended (write W5): the value would be larger
+    /// than the engine accepts. Nothing is joined; the controller receives `error`.
+    JoinRefused {
+        /// The `validation_failed` with `data.reason` `too_large`.
+        error: ErrorObject,
+    },
 }
 
 /// What a transition produced.
@@ -306,6 +373,7 @@ pub fn reduce(record: &RunRecord, input: Input, now_ms: u64) -> Result<Reduced, 
     match input {
         Input::Resumed => tx.resumed(),
         Input::Signal { input } => tx.signal(input),
+        Input::SignalWaiting { input } => tx.signal_waiting(input)?,
         Input::Decided { decision, facts } => tx.decided(decision, facts)?,
         Input::DecideFailed { cause, facts } => {
             let error = ErrorObject::controller_failed(&cause);
@@ -410,6 +478,19 @@ pub fn reduce(record: &RunRecord, input: Input, now_ms: u64) -> Result<Reduced, 
             revision_after,
             cause,
         } => tx.reconciled(outcome, output, revision_after, cause)?,
+        Input::SpawnPlanned { children } => tx.spawn_planned(children)?,
+        Input::SpawnRefused { error } => tx.spawn_refused(error)?,
+        Input::Spawned { failed, slots } => tx.spawned(failed, slots)?,
+        Input::ChildEnded {
+            run,
+            status,
+            usage,
+            error,
+            slots,
+        } => tx.child_ended(&run, status, usage, error, slots)?,
+        Input::Admitted { slots } => tx.admit(slots),
+        Input::Joined { children } => tx.joined(children)?,
+        Input::JoinRefused { error } => tx.join_refused(error)?,
     }
     Ok(Reduced {
         record: tx.record,
@@ -433,6 +514,8 @@ pub struct NewRun {
     pub capabilities: reins_protocol::capability::CapabilitySet,
     /// The default workspace, when the task has one, with its revision when opened.
     pub workspace: Option<crate::record::WorkspaceRecord>,
+    /// The parent, for a child run (revision 1.4); `run.started` names it.
+    pub parent: Option<crate::record::ParentLink>,
 }
 
 /// Create the record of a new run.
@@ -461,6 +544,9 @@ pub fn start(new: NewRun, now_ms: u64) -> Reduced {
         requests: Vec::new(),
         result: None,
         ended_ms: None,
+        parent: new.parent,
+        children: Vec::new(),
+        child_usage: reins_protocol::common::Usage::default(),
     };
     let mut tx = Tx {
         record,
@@ -474,6 +560,7 @@ pub fn start(new: NewRun, now_ms: u64) -> Reduced {
         event.workspace = Some(workspace.id.clone());
         event.workspace_revision = Some(workspace.base_revision.clone());
     }
+    event.parent = tx.record.parent.as_ref().map(|parent| parent.run.clone());
     tx.emit(event);
     tx.record.counters.workspaces = u64::from(new.workspace.is_some());
     Reduced {
@@ -711,6 +798,7 @@ impl Tx {
                 action.action_type().as_str().to_owned(),
                 action.name().map(|name| name.as_str().to_owned()),
             ),
+            Phase::Join { .. } => ("join".to_owned(), None),
             _ => (String::new(), None),
         };
         self.effects.push(EffectRecord {
@@ -758,6 +846,20 @@ impl Tx {
         self.emit(SignalAccepted::new(self.run(), 0, id.clone()));
         let seq = self.record.seq;
         self.record.signals.push(QueuedSignal { id, input, seq });
+    }
+
+    fn signal_waiting(&mut self, input: Value) -> Result<(), ErrorObject> {
+        if !self.record.never_driven() {
+            return Err(invalid(
+                "only a child run that was never driven takes a signal for its first decision",
+            ));
+        }
+        self.signal(input);
+        let seq = self.record.seq;
+        if let Phase::Decide { since, .. } = &mut self.record.phase {
+            *since = seq;
+        }
+        Ok(())
     }
 
     fn end(
@@ -816,7 +918,18 @@ impl Tx {
         // The partial result is decided before the events, but budget.exceeded must directly
         // precede run.failed: pending requests are invalidated first.
         let evidence = evidence_at(&self.record, facts.revision.as_ref());
-        let error = errors::budget_exceeded(limit.as_str(), max, used);
+        // The part of `used` the run holds in reserve for its children (revision 1.4).
+        let reserved = self.record.reserved();
+        let reserved = match limit {
+            BudgetLimit::MaxSteps => reserved.steps as f64,
+            BudgetLimit::MaxTokens => reserved.tokens as f64,
+            BudgetLimit::MaxCostUsd => reserved.cost_usd,
+            _ => 0.0,
+        };
+        let mut error = errors::budget_exceeded(limit.as_str(), max, used);
+        if reserved > 0.0 {
+            error = error.with_data("reserved", errors::number(reserved));
+        }
         self.end(
             RunStatus::Failed,
             None,
@@ -1003,10 +1116,294 @@ impl Tx {
                     result: Ok(Default::default()),
                 });
             }
-            Action::Spawn { .. } | Action::Join { .. } => {
-                return Err(invalid("child runs are not negotiated by this engine"));
+            Action::Spawn { .. } | Action::Join { .. }
+                if !capabilities.contains(Capability::Children) =>
+            {
+                return Err(invalid("child runs were not negotiated for this run"));
+            }
+            action @ Action::Spawn { .. } => {
+                // Executed by the engine (revision 1.4): planned (P1 or P1'), created (W1) and
+                // announced (P2) under this effect.
+                self.record.phase = Phase::Act {
+                    effect: effect.clone(),
+                    action,
+                    progress: Progress::default(),
+                };
+                self.effect_record(&effect, None, None);
+            }
+            Action::Join { runs } => self.join(effect, runs),
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------- child runs
+
+    /// The `spawn` being executed, and whether it was planned.
+    fn spawn_action(&self) -> Result<(EffectId, bool), ErrorObject> {
+        match self.act()? {
+            (effect, Action::Spawn { .. }, _) => {
+                let planned = self
+                    .record
+                    .children
+                    .iter()
+                    .any(|child| &child.effect == effect);
+                Ok((effect.clone(), planned))
+            }
+            _ => Err(invalid("the current action is not a spawn action")),
+        }
+    }
+
+    fn spawn_planned(&mut self, children: Vec<ChildRecord>) -> Result<(), ErrorObject> {
+        let (effect, planned) = self.spawn_action()?;
+        if planned {
+            return Err(invalid("the spawn was planned already"));
+        }
+        if children.iter().any(|child| {
+            child.effect != effect
+                || child.state != ChildState::Planned
+                || self.record.child(&child.run).is_some()
+        }) {
+            return Err(invalid(
+                "a plan holds a child that is not a new child of the spawn",
+            ));
+        }
+        self.record.children.extend(children);
+        Ok(())
+    }
+
+    fn spawn_refused(&mut self, error: ErrorObject) -> Result<(), ErrorObject> {
+        let (effect, planned) = self.spawn_action()?;
+        if planned {
+            return Err(invalid(
+                "a planned spawn is not refused: its children are created",
+            ));
+        }
+        let result = self.result_of(Err(&error));
+        self.effect_record(&effect, None, Some(result));
+        self.decide_next(ControllerEvent::Spawn { result: Err(error) });
+        Ok(())
+    }
+
+    fn spawned(
+        &mut self,
+        failed: Vec<(RunId, ErrorObject)>,
+        slots: u64,
+    ) -> Result<(), ErrorObject> {
+        let (effect, planned) = self.spawn_action()?;
+        if !planned {
+            return Err(invalid("the spawn has no plan"));
+        }
+        let mut spawned = Vec::new();
+        for index in 0..self.record.children.len() {
+            let child = &self.record.children[index];
+            if child.effect != effect {
+                continue;
+            }
+            if child.state != ChildState::Planned {
+                return Err(invalid("the children of the spawn were announced already"));
+            }
+            spawned.push(SpawnedChild {
+                key: child.key.clone(),
+                run: child.run.clone(),
+            });
+            let (run, key) = (child.run.clone(), child.key.clone());
+            match failed.iter().find(|(id, _)| id == &run) {
+                Some((_, error)) => {
+                    // A run that is not this spawn's child holds the identifier: it is never
+                    // touched, and the child counts as failed without having run.
+                    let child = &mut self.record.children[index];
+                    child.state = ChildState::Ended;
+                    child.status = Some(TerminalStatus::Failed);
+                    child.usage = Some(Usage::default());
+                    child.error = Some(error.clone());
+                }
+                None => {
+                    self.record.children[index].state = ChildState::Waiting;
+                    let mut event = ChildStarted::new(self.run(), 0, run, key);
+                    event.effect = Some(effect.clone());
+                    self.emit(event);
+                }
             }
         }
+        self.admit(slots);
+        let value = Spawned { children: spawned };
+        let json = serde_json::to_value(&value).unwrap_or(Value::Null);
+        let result = self.result_of(Ok(&json));
+        self.effect_record(&effect, None, Some(result));
+        self.decide_next(ControllerEvent::Spawn { result: Ok(value) });
+        Ok(())
+    }
+
+    /// Admit waiting children, first created first, while fewer than `slots` are admitted.
+    fn admit(&mut self, slots: u64) {
+        let mut used = self.record.slots_used() as u64;
+        for child in &mut self.record.children {
+            if used >= slots {
+                break;
+            }
+            if child.state == ChildState::Waiting {
+                child.state = ChildState::Admitted;
+                used += 1;
+            }
+        }
+    }
+
+    fn child_ended(
+        &mut self,
+        run: &RunId,
+        status: TerminalStatus,
+        usage: Usage,
+        error: Option<ErrorObject>,
+        slots: u64,
+    ) -> Result<(), ErrorObject> {
+        let index = self
+            .record
+            .children
+            .iter()
+            .position(|child| &child.run == run)
+            .ok_or_else(|| invalid(&format!("the run has no child {run}")))?;
+        let child = &mut self.record.children[index];
+        if !matches!(child.state, ChildState::Waiting | ChildState::Admitted) {
+            return Err(invalid(&format!(
+                "the end of the child {run} was observed already"
+            )));
+        }
+        child.state = ChildState::Ended;
+        child.status = Some(status);
+        child.usage = Some(usage);
+        child.error = error;
+        let key = child.key.clone();
+        // The child's actual consumption replaces its reservation (section 10.8); elapsed time
+        // is each run's own.
+        for total in [&mut self.record.child_usage, &mut self.record.usage] {
+            total.steps += usage.steps;
+            total.input_tokens += usage.input_tokens;
+            total.output_tokens += usage.output_tokens;
+            total.cost_usd += usage.cost_usd;
+        }
+        self.emit(ChildFinished::new(self.run(), 0, run.clone(), key, status));
+        self.admit(slots);
+        Ok(())
+    }
+
+    /// The decision of a `join` (write J0): refused, answered at once, or waiting.
+    fn join(&mut self, effect: EffectId, runs: Option<Vec<RunId>>) {
+        let refused = |path: String, reason: &str, message: String| {
+            errors::action_refused(&path, reason, message)
+        };
+        let mut error = None;
+        let runs = match runs {
+            Some(runs) => {
+                for (index, run) in runs.iter().enumerate() {
+                    let path = format!("/runs/{index}");
+                    match self.record.child(run) {
+                        None => {
+                            error = Some(refused(
+                                path,
+                                "not_a_child",
+                                format!("the run {run} is not a child of the run {}", self.run()),
+                            ));
+                        }
+                        Some(child) if child.state == ChildState::Joined => {
+                            error = Some(refused(
+                                path,
+                                "already_joined",
+                                format!("the child {run} was joined already"),
+                            ));
+                        }
+                        Some(_) => continue,
+                    }
+                    break;
+                }
+                runs
+            }
+            None => self
+                .record
+                .children
+                .iter()
+                .filter(|child| child.state != ChildState::Joined)
+                .map(|child| child.run.clone())
+                .collect(),
+        };
+        if let Some(error) = error {
+            self.record.phase = Phase::Join {
+                effect: effect.clone(),
+                runs: Vec::new(),
+                since: self.record.seq,
+            };
+            let result = self.result_of(Err(&error));
+            self.effect_record(&effect, None, Some(result));
+            self.decide_next(ControllerEvent::Join { result: Err(error) });
+            return;
+        }
+        self.record.phase = Phase::Join {
+            effect: effect.clone(),
+            runs: runs.clone(),
+            since: self.record.seq,
+        };
+        if runs.is_empty() {
+            let value = Joined {
+                children: Vec::new(),
+            };
+            self.effect_record(&effect, None, Some(json!({"value": {"children": []}})));
+            self.decide_next(ControllerEvent::Join { result: Ok(value) });
+        } else {
+            self.effect_record(&effect, None, None);
+        }
+    }
+
+    /// The `join` the run waits for.
+    fn join_phase(&self) -> Result<(EffectId, Vec<RunId>), ErrorObject> {
+        match &self.record.phase {
+            Phase::Join { effect, runs, .. } => Ok((effect.clone(), runs.clone())),
+            _ => Err(invalid("the run is not waiting for a join")),
+        }
+    }
+
+    fn joined(&mut self, children: Vec<ChildResult>) -> Result<(), ErrorObject> {
+        let (effect, runs) = self.join_phase()?;
+        if children.len() != runs.len()
+            || children
+                .iter()
+                .zip(&runs)
+                .any(|(result, run)| &result.run != run)
+        {
+            return Err(invalid("the results do not match the children of the join"));
+        }
+        for run in &runs {
+            let child = self
+                .record
+                .children
+                .iter_mut()
+                .find(|child| &child.run == run)
+                .ok_or_else(|| invalid(&format!("the run has no child {run}")))?;
+            if child.state != ChildState::Ended {
+                return Err(invalid(&format!(
+                    "the child {run} has not been observed to end"
+                )));
+            }
+            child.state = ChildState::Joined;
+        }
+        // Joined evidence keeps its original binding (call, effect, tool, workspace and
+        // revision of the child): it counts at this run's gate for the identical revision only
+        // (section 10.9).
+        for item in children.iter().flat_map(|child| child.evidence.iter()) {
+            self.record.ledger.push(item.clone());
+            self.emit(EvidenceRecorded::new(self.run(), 0, item.clone()));
+        }
+        let value = Joined { children };
+        let json = serde_json::to_value(&value).unwrap_or(Value::Null);
+        let result = self.result_of(Ok(&json));
+        self.effect_record(&effect, None, Some(result));
+        self.decide_next(ControllerEvent::Join { result: Ok(value) });
+        Ok(())
+    }
+
+    fn join_refused(&mut self, error: ErrorObject) -> Result<(), ErrorObject> {
+        let (effect, _) = self.join_phase()?;
+        let result = self.result_of(Err(&error));
+        self.effect_record(&effect, None, Some(result));
+        self.decide_next(ControllerEvent::Join { result: Err(error) });
         Ok(())
     }
 
@@ -1098,14 +1495,16 @@ impl Tx {
         let result = self.result_of(Ok(&value));
         self.effect_record(&effect, Some(started.call), Some(result));
 
-        // Tokens and cost are checked after each model call.
+        // Tokens and cost are checked after each model call; what the run's children hold in
+        // reserve counts as used (section 10.8, revision 1.4).
         if let Some(budget) = self.record.config.budget {
-            let tokens = self.record.usage.input_tokens + self.record.usage.output_tokens;
+            let used = self.record.budget_used();
+            let tokens = used.tokens;
             if let Some(max) = budget.max_tokens.filter(|max| tokens >= *max) {
                 self.budget_exceeded(BudgetLimit::MaxTokens, max as f64, tokens as f64, facts);
                 return Ok(());
             }
-            let cost = self.record.usage.cost_usd;
+            let cost = used.cost_usd;
             if let Some(max) = budget.max_cost_usd.filter(|max| cost >= *max) {
                 self.budget_exceeded(BudgetLimit::MaxCostUsd, max, cost, facts);
                 return Ok(());
@@ -1631,7 +2030,7 @@ mod tests {
     use reins_protocol::schema::Definition;
 
     use super::*;
-    use crate::record::WorkspaceRecord;
+    use crate::record::{Reservation, WorkspaceRecord};
 
     const NOW: u64 = 1_797_240_600_000;
 
@@ -1649,6 +2048,7 @@ mod tests {
                         RevisionId::new("rev_1").unwrap(),
                     )
                 }),
+                parent: None,
             },
             NOW,
         );
@@ -2203,5 +2603,388 @@ mod tests {
             ),
             (1, Some("sig_1"), Some(1))
         );
+    }
+
+    // ------------------------------------------------------------- child runs (revision 1.4)
+
+    fn child_config() -> Value {
+        json!({"version": 1, "controller": {"kind": "builtin", "name": "c"},
+            "grants": ["fs.read"], "verify": {"require": ["tests"]},
+            "budget": {"max_steps": 20, "max_tokens": 100}})
+    }
+
+    fn planned(key: &str, effect: &str, steps: u64, tokens: u64) -> ChildRecord {
+        let plan = serde_json::from_value(json!({
+            "controller": "c", "budget": {"max_steps": steps, "max_tokens": tokens},
+            "grants": ["fs.read"]
+        }))
+        .unwrap();
+        ChildRecord::planned(
+            RunId::new(format!("r/{effect}/{key}")).unwrap(),
+            Name::new(key).unwrap(),
+            EffectId::new(format!("r/{effect}")).unwrap(),
+            plan,
+        )
+    }
+
+    fn spawn(record: &mut RunRecord, keys: &[&str], log: &mut Vec<Value>) {
+        let children: Vec<Value> = keys
+            .iter()
+            .map(|key| json!({"key": key, "input": {}}))
+            .collect();
+        apply(
+            record,
+            Input::Decided {
+                decision: decision(json!({"type": "spawn", "children": children})),
+                facts: None,
+            },
+            log,
+        );
+    }
+
+    fn child_result(key: &str, evidence: Vec<BoundEvidence>) -> ChildResult {
+        serde_json::from_value(json!({
+            "key": key, "run": format!("r/0/{key}"), "status": "completed", "output": key,
+            "diffs": [], "evidence": evidence
+        }))
+        .unwrap()
+    }
+
+    fn usage(steps: u64, tokens: u64) -> Usage {
+        Usage {
+            steps,
+            input_tokens: tokens,
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn a_spawn_reserves_budgets_admits_in_order_and_a_join_returns_the_results() {
+        let mut record = new_run(child_config(), CapabilitySet::all(), true);
+        let mut log = Vec::new();
+        spawn(&mut record, &["a", "b"], &mut log);
+        assert!(matches!(
+            record.phase,
+            Phase::Act {
+                action: Action::Spawn { .. },
+                ..
+            }
+        ));
+        // P1: the plan reserves the children's limits; the phase does not change.
+        let reduced = apply(
+            &mut record,
+            Input::SpawnPlanned {
+                children: vec![planned("a", "0", 5, 30), planned("b", "0", 5, 30)],
+            },
+            &mut log,
+        );
+        assert!(reduced.events.is_empty());
+        assert_eq!(record.reserved().steps, 10);
+        assert_eq!(record.reserved().tokens, 60);
+        assert_eq!(record.budget_used().steps, 11);
+        assert!(reduce(
+            &record,
+            Input::SpawnPlanned {
+                children: vec![planned("c", "0", 1, 1)]
+            },
+            NOW
+        )
+        .is_err());
+        // P2: one slot, so `a` is admitted and `b` waits; the controller hears of both.
+        let reduced = apply(
+            &mut record,
+            Input::Spawned {
+                failed: Vec::new(),
+                slots: 1,
+            },
+            &mut log,
+        );
+        assert_eq!(types(&reduced.events), ["child.started", "child.started"]);
+        assert_eq!(reduced.events[0]["child"], "r/0/a");
+        assert_eq!(reduced.events[1]["effect"], "r/0");
+        let states: Vec<ChildState> = record.children.iter().map(|child| child.state).collect();
+        assert_eq!(states, [ChildState::Admitted, ChildState::Waiting]);
+        assert_eq!(record.slots_used(), 1);
+        assert!(matches!(record.phase, Phase::Decide { .. }));
+        let call = record.decide_call(0).unwrap();
+        assert_eq!(
+            serde_json::to_value(&call.event).unwrap()["value"],
+            json!({"children": [{"key": "a", "run": "r/0/a"}, {"key": "b", "run": "r/0/b"}]})
+        );
+
+        // J0: a join of every child waits.
+        let reduced = apply(
+            &mut record,
+            Input::Decided {
+                decision: decision(json!({"type": "join"})),
+                facts: None,
+            },
+            &mut log,
+        );
+        assert_eq!(types(&reduced.events), ["step.decided"]);
+        let Phase::Join { runs, .. } = &record.phase else {
+            panic!("not joining: {:?}", record.phase);
+        };
+        assert_eq!(runs.len(), 2);
+        // W5 before both ended is not accepted.
+        assert!(reduce(
+            &record,
+            Input::Joined {
+                children: vec![child_result("a", Vec::new()), child_result("b", Vec::new())]
+            },
+            NOW
+        )
+        .is_err());
+
+        // W3: the child's actual usage replaces its reservation; `b` is admitted.
+        let reduced = apply(
+            &mut record,
+            Input::ChildEnded {
+                run: RunId::new("r/0/a").unwrap(),
+                status: TerminalStatus::Completed,
+                usage: usage(2, 7),
+                error: None,
+                slots: 1,
+            },
+            &mut log,
+        );
+        assert_eq!(types(&reduced.events), ["child.finished"]);
+        assert_eq!(reduced.events[0]["status"], "completed");
+        assert_eq!(record.children[1].state, ChildState::Admitted);
+        assert_eq!(record.reserved().steps, 5);
+        assert_eq!(record.child_usage.steps, 2);
+        assert_eq!(record.usage.steps, 2 + 2);
+        assert_eq!(record.usage.input_tokens, 7);
+        assert_eq!(record.budget_used().tokens, 7 + 30);
+        // A child's end is observed once.
+        assert!(reduce(
+            &record,
+            Input::ChildEnded {
+                run: RunId::new("r/0/a").unwrap(),
+                status: TerminalStatus::Completed,
+                usage: usage(2, 7),
+                error: None,
+                slots: 1,
+            },
+            NOW
+        )
+        .is_err());
+        apply(
+            &mut record,
+            Input::ChildEnded {
+                run: RunId::new("r/0/b").unwrap(),
+                status: TerminalStatus::Completed,
+                usage: usage(1, 0),
+                error: None,
+                slots: 1,
+            },
+            &mut log,
+        );
+        assert_eq!(record.reserved(), Reservation::default());
+
+        // W5: the results, in order; the child's evidence joins the ledger as it was bound.
+        let item: BoundEvidence = serde_json::from_value(json!({
+            "name": "tests", "passed": true, "call": "r/0/a/1/call", "effect": "r/0/a/1",
+            "tool": "check", "workspace": "ws_1", "revision": "rev_9"
+        }))
+        .unwrap();
+        let ledger = record.ledger.len();
+        let reduced = apply(
+            &mut record,
+            Input::Joined {
+                children: vec![
+                    child_result("a", vec![item.clone()]),
+                    child_result("b", Vec::new()),
+                ],
+            },
+            &mut log,
+        );
+        assert_eq!(types(&reduced.events), ["evidence.recorded"]);
+        assert_eq!(record.ledger.len(), ledger + 1);
+        assert_eq!(record.ledger.last(), Some(&item));
+        assert!(record
+            .children
+            .iter()
+            .all(|child| child.state == ChildState::Joined));
+        let call = record.decide_call(0).unwrap();
+        let event = serde_json::to_value(&call.event).unwrap();
+        assert_eq!(event["value"]["children"][0]["key"], "a");
+        assert_eq!(event["value"]["children"][1]["output"], "b");
+        // Joined evidence counts only for its own revision.
+        assert_eq!(
+            evidence_at(&record, Some(&RevisionId::new("rev_9").unwrap())).len(),
+            1
+        );
+        assert!(evidence_at(&record, Some(&RevisionId::new("rev_1").unwrap())).is_empty());
+
+        // A child joined once is refused by path; a join with nothing left returns at once.
+        apply(
+            &mut record,
+            Input::Decided {
+                decision: decision(json!({"type": "join", "runs": ["r/0/b"]})),
+                facts: None,
+            },
+            &mut log,
+        );
+        let call = record.decide_call(0).unwrap();
+        let error = call.event.error().unwrap().clone();
+        assert_eq!(error.code, ErrorCode::ValidationFailed);
+        let data = error.data.unwrap();
+        assert_eq!(
+            (data["path"].as_str(), data["reason"].as_str()),
+            (Some("/runs/0"), Some("already_joined"))
+        );
+        apply(
+            &mut record,
+            Input::Decided {
+                decision: decision(json!({"type": "join"})),
+                facts: None,
+            },
+            &mut log,
+        );
+        let call = record.decide_call(0).unwrap();
+        assert_eq!(
+            serde_json::to_value(&call.event).unwrap(),
+            json!({"type": "join", "value": {"children": []}})
+        );
+    }
+
+    #[test]
+    fn a_refused_spawn_creates_nothing_and_a_planned_one_is_not_refused() {
+        let mut record = new_run(child_config(), CapabilitySet::all(), true);
+        let mut log = Vec::new();
+        spawn(&mut record, &["a"], &mut log);
+        let error = errors::action_refused("/children/0/key", "duplicate_key", "twice");
+        apply(
+            &mut record,
+            Input::SpawnRefused {
+                error: error.clone(),
+            },
+            &mut log,
+        );
+        assert!(record.children.is_empty());
+        assert_eq!(record.reserved(), Reservation::default());
+        assert_eq!(record.decide_call(0).unwrap().event.error(), Some(&error));
+        assert_eq!(types(&log), ["step.decided"]);
+
+        spawn(&mut record, &["a"], &mut log);
+        apply(
+            &mut record,
+            Input::SpawnPlanned {
+                children: vec![planned("a", "1", 1, 1)],
+            },
+            &mut log,
+        );
+        assert!(reduce(&record, Input::SpawnRefused { error }, NOW).is_err());
+    }
+
+    #[test]
+    fn a_child_whose_identifier_is_taken_fails_without_being_announced() {
+        let mut record = new_run(child_config(), CapabilitySet::all(), true);
+        let mut log = Vec::new();
+        spawn(&mut record, &["a", "b"], &mut log);
+        apply(
+            &mut record,
+            Input::SpawnPlanned {
+                children: vec![planned("a", "0", 5, 30), planned("b", "0", 5, 30)],
+            },
+            &mut log,
+        );
+        let conflict =
+            ErrorObject::new(ErrorCode::Conflict, "taken").with_data("reason", json!("run_exists"));
+        let reduced = apply(
+            &mut record,
+            Input::Spawned {
+                failed: vec![(RunId::new("r/0/a").unwrap(), conflict.clone())],
+                slots: 4,
+            },
+            &mut log,
+        );
+        assert_eq!(types(&reduced.events), ["child.started"]);
+        assert_eq!(reduced.events[0]["child"], "r/0/b");
+        let a = &record.children[0];
+        assert_eq!(a.state, ChildState::Ended);
+        assert_eq!(a.status, Some(TerminalStatus::Failed));
+        assert_eq!(a.error.as_ref(), Some(&conflict));
+        // Its reservation is released: it never ran.
+        assert_eq!(record.reserved().steps, 5);
+        assert_eq!(record.children[1].state, ChildState::Admitted);
+    }
+
+    #[test]
+    fn spawn_and_join_need_the_children_capability() {
+        let record = new_run(child_config(), CapabilitySet::base(), true);
+        for action in [
+            json!({"type": "spawn", "children": [{"key": "a", "input": {}}]}),
+            json!({"type": "join"}),
+        ] {
+            let error = reduce(
+                &record,
+                Input::Decided {
+                    decision: decision(action),
+                    facts: None,
+                },
+                NOW,
+            )
+            .unwrap_err();
+            // The engine rejects such a decision before it reaches the reducer
+            // (`unsupported_action`); the reducer never applies one.
+            assert_eq!(error.code, ErrorCode::Internal);
+            assert!(error.message.contains("child runs were not negotiated"));
+        }
+    }
+
+    #[test]
+    fn a_join_of_a_run_that_is_not_a_child_is_refused_with_its_path() {
+        let mut record = new_run(child_config(), CapabilitySet::all(), true);
+        let mut log = Vec::new();
+        apply(
+            &mut record,
+            Input::Decided {
+                decision: decision(json!({"type": "join", "runs": ["elsewhere"]})),
+                facts: None,
+            },
+            &mut log,
+        );
+        assert!(matches!(record.phase, Phase::Decide { .. }));
+        let error = record
+            .decide_call(0)
+            .unwrap()
+            .event
+            .error()
+            .unwrap()
+            .clone();
+        let data = error.data.unwrap();
+        assert_eq!(data["stage"], "input");
+        assert_eq!(data["path"], "/runs/0");
+        assert_eq!(data["reason"], "not_a_child");
+    }
+
+    #[test]
+    fn budget_exceeded_reports_what_the_children_hold_in_reserve() {
+        let mut record = new_run(child_config(), CapabilitySet::all(), true);
+        let mut log = Vec::new();
+        spawn(&mut record, &["a"], &mut log);
+        apply(
+            &mut record,
+            Input::SpawnPlanned {
+                children: vec![planned("a", "0", 5, 30)],
+            },
+            &mut log,
+        );
+        apply(
+            &mut record,
+            Input::BudgetExceeded {
+                limit: BudgetLimit::MaxTokens,
+                max: 100.0,
+                used: 100.0,
+                facts: Facts::default(),
+            },
+            &mut log,
+        );
+        let failed = log.last().unwrap();
+        assert_eq!(failed["type"], "run.failed");
+        assert_eq!(failed["error"]["data"]["reserved"], 30);
+        assert_eq!(failed["error"]["data"]["limit"], "max_tokens");
     }
 }

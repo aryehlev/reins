@@ -15,6 +15,7 @@ const PACKAGES: &[&str] = &[
     "adapters/mcp",
     "coding",
     "runtime",
+    "sys",
     "bindings/go",
     "bindings/python",
     "bindings/typescript",

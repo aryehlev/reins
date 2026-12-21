@@ -114,7 +114,7 @@
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
       "kind": "message",
-      "valid": 7,
+      "valid": 8,
       "invalid": 7
     },
     {
@@ -191,7 +191,7 @@
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
       "kind": "message",
-      "valid": 19,
+      "valid": 23,
       "invalid": 26
     },
     {
@@ -268,14 +268,14 @@
       "schema": "schema/events.schema.json",
       "definition": "RunFailed",
       "kind": "message",
-      "valid": 3,
+      "valid": 4,
       "invalid": 3
     },
     {
       "schema": "schema/events.schema.json",
       "definition": "RunCancelled",
       "kind": "message",
-      "valid": 2,
+      "valid": 3,
       "invalid": 2
     },
     {
@@ -991,6 +991,11 @@
       "definition": "ErrorReply",
       "expected": "valid"
     },
+    "fixtures/valid/common/ErrorReply/isolation-unavailable-not-contained.json": {
+      "schema": "schema/common.schema.json",
+      "definition": "ErrorReply",
+      "expected": "valid"
+    },
     "fixtures/valid/common/ErrorReply/request-not-pending.json": {
       "schema": "schema/common.schema.json",
       "definition": "ErrorReply",
@@ -1252,6 +1257,16 @@
       "definition": "DecideRequest",
       "expected": "valid"
     },
+    "fixtures/valid/controller/DecideRequest/join-error-not-a-child.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/join-value-results.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
     "fixtures/valid/controller/DecideRequest/join-value.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
@@ -1274,6 +1289,16 @@
       "sha256": "d36089c749c29c22acf703687ca0d84345ec6dbe7ea5282552cf12a53fa35be9"
     },
     "fixtures/valid/controller/DecideRequest/signals-and-budget.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/spawn-error-fan-out.json": {
+      "schema": "schema/controller.schema.json",
+      "definition": "DecideRequest",
+      "expected": "valid"
+    },
+    "fixtures/valid/controller/DecideRequest/spawn-error-grant.json": {
       "schema": "schema/controller.schema.json",
       "definition": "DecideRequest",
       "expected": "valid"
@@ -1619,6 +1644,11 @@
       "definition": "PolicyDecided",
       "expected": "valid"
     },
+    "fixtures/valid/events/RunCancelled/parent-ended.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunCancelled",
+      "expected": "valid"
+    },
     "fixtures/valid/events/RunCancelled/with-reason.json": {
       "schema": "schema/events.schema.json",
       "definition": "RunCancelled",
@@ -1645,6 +1675,11 @@
       "expected": "valid"
     },
     "fixtures/valid/events/RunFailed/blocked.json": {
+      "schema": "schema/events.schema.json",
+      "definition": "RunFailed",
+      "expected": "valid"
+    },
+    "fixtures/valid/events/RunFailed/budget-reserved.json": {
       "schema": "schema/events.schema.json",
       "definition": "RunFailed",
       "expected": "valid"
@@ -5195,7 +5230,13 @@
   "journal": {
     "fixtures/journal/args-digests.json": {
       "kind": "args-digests",
-      "sha256": "d32bffe973d25b52f74a6a74fca58bffe82cf9aa5b27bf07f2f84695f41f8f02"
+      "sha256": "478a9a7f584f530dd79031b61b3ed7e82febe3c265cd24b2c1c12daf8c307220"
+    },
+    "fixtures/journal/bad-children-not-deterministic.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "f27d67a228a9e38671d10faf2e8b89234be87439f99434102eeb0f2992f52874"
     },
     "fixtures/journal/bad-event-mismatch.jsonl": {
       "schema": "schema/controller.schema.json",
@@ -5295,6 +5336,18 @@
       "journal_limit": 2048,
       "sha256": "02448cd2670412ba024f7fdae28b174e3ab9441cb39acfce76a0e82d41b60dc4"
     },
+    "fixtures/journal/echo-mcp-call-ends.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 12,
+      "sha256": "27cd5428794987fc585e1cfe44743d956afe3815e5fe226ecbcbc85fd09b773b"
+    },
+    "fixtures/journal/echo-mcp-call.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 8,
+      "sha256": "ebb3b614096269288b5b4dae6a4ea18405fc88d8ebcaaf7104d8e15e66a1372e"
+    },
     "fixtures/journal/echo-model-tool-success.jsonl": {
       "schema": "schema/controller.schema.json",
       "script": "journal-echo",
@@ -5318,6 +5371,24 @@
       "script": "journal-echo",
       "pairs": 3,
       "sha256": "9a61225a4541b8ebda449fa503488ebb893693a5903b113e7eea4ba790534b6c"
+    },
+    "fixtures/journal/echo-spawn-join-bad-arguments.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 3,
+      "sha256": "2242708a26ed234d875279ca6ed36856e52f62df256b69759b5bdbcb14989d73"
+    },
+    "fixtures/journal/echo-spawn-join-refused.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 4,
+      "sha256": "11877ae87678e6db148e20a82ee65b4014e6fe52134b5d5510cfb6f6020418f2"
+    },
+    "fixtures/journal/echo-spawn-join.jsonl": {
+      "schema": "schema/controller.schema.json",
+      "script": "journal-echo",
+      "pairs": 4,
+      "sha256": "ae3f9b0189d162842483ec2cc897724c498ca40fcc12ba195208987d9e799385"
     }
   },
   "vdiff": {

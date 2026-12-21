@@ -39,11 +39,13 @@
 //! run is `running`, renewed by the timer, and released when the run waits or ends.
 
 mod bounds;
+mod children;
 mod driver;
 mod guard;
 mod hub;
 
 pub use self::bounds::ResultLimits;
+pub use self::children::{ChildSettings, InheritedMarks};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,7 +85,7 @@ use crate::ids::{IdSource, RandomIds};
 use crate::model::ModelProvider;
 use crate::observer::{redact, Observer};
 use crate::policy::Policy;
-use crate::record::{RequestState, RunRecord, WorkspaceRecord};
+use crate::record::{ChildState, Phase, RequestState, RunRecord, WorkspaceRecord};
 use crate::reducer::{self, check_resolve, Facts, Input, NewRun, ResolveCheck};
 use crate::store::{ArtifactRecord, Commit, LeaseChange, MemoryStore, RunHead, Store, StoreError};
 use crate::time::{Clock, SystemClock};
@@ -183,6 +185,8 @@ pub struct EngineBuilder {
     lease_ms: u64,
     watch_ms: u64,
     results: ResultLimits,
+    children: ChildSettings,
+    inherited_marks: Option<Arc<InheritedMarks>>,
     tap: Option<Arc<dyn Tap>>,
     extensions: Option<Arc<dyn Extensions>>,
 }
@@ -204,6 +208,8 @@ impl Default for EngineBuilder {
             lease_ms: DEFAULT_LEASE_MS,
             watch_ms: DEFAULT_WATCH_MS,
             results: ResultLimits::default(),
+            children: ChildSettings::default(),
+            inherited_marks: None,
             tap: None,
             extensions: None,
         }
@@ -345,6 +351,27 @@ impl EngineBuilder {
         self
     }
 
+    /// The bounds on child runs (revision 1.4; specification sections 10.8 and 10.11), and
+    /// whether the engine offers the capability `children` at all. Default:
+    /// [`ChildSettings::default`], which offers it. Each number is clamped into its bounds, as
+    /// [`lease_ms`](Self::lease_ms) is.
+    #[must_use]
+    pub fn children(mut self, settings: ChildSettings) -> Self {
+        self.children = settings.clamped();
+        self
+    }
+
+    /// The marks a child run copies from its parent when it is created (revision 1.4): `hook`
+    /// gets the child's configuration and names the marks (see
+    /// [`Engine::start_marked`]); those the parent has are stored with the child, in the commit
+    /// that creates it, within the same bounds ([`MAX_RUN_MARKS`], [`MAX_MARK_BYTES`]). A
+    /// breach of the bounds fails the parent with `internal`. Default: no mark is copied.
+    #[must_use]
+    pub fn inherited_marks(mut self, hook: Arc<InheritedMarks>) -> Self {
+        self.inherited_marks = Some(hook);
+        self
+    }
+
     /// A tap that receives the wire form of every message (see [`crate::wire`]).
     #[must_use]
     pub fn tap(mut self, tap: Arc<dyn Tap>) -> Self {
@@ -388,6 +415,8 @@ impl EngineBuilder {
             lease_ms: self.lease_ms,
             watch_ms: self.watch_ms,
             results: self.results,
+            children: self.children,
+            inherited_marks: self.inherited_marks,
             tap: self.tap,
             extensions: self.extensions.unwrap_or_else(|| Arc::new(StaticOnly)),
             owner: format!("engine_{:016x}", crate::ids::random_u64(0x6f776e6572)),
@@ -397,6 +426,7 @@ impl EngineBuilder {
             tasks: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             retrying: Mutex::new(HashSet::new()),
+            activating: Mutex::new(HashSet::new()),
         };
         Ok(Engine {
             inner: Arc::new(inner),
@@ -420,6 +450,10 @@ pub(crate) struct Inner {
     pub(crate) watch_ms: u64,
     /// The bounds of results, already clamped.
     pub(crate) results: ResultLimits,
+    /// The bounds on child runs, already clamped.
+    pub(crate) children: ChildSettings,
+    /// The names of the marks a child copies from its parent.
+    pub(crate) inherited_marks: Option<Arc<InheritedMarks>>,
     pub(crate) tap: Option<Arc<dyn Tap>>,
     pub(crate) extensions: Arc<dyn Extensions>,
     pub(crate) owner: String,
@@ -433,6 +467,8 @@ pub(crate) struct Inner {
     closed: AtomicBool,
     /// Runs this engine gave up after the store was unavailable and tries to recover.
     retrying: Mutex<HashSet<RunId>>,
+    /// Child runs a supervisor of this engine is activating (revision 1.4).
+    activating: Mutex<HashSet<RunId>>,
 }
 
 /// A run that is active in this engine.
@@ -451,12 +487,39 @@ pub(crate) struct ActiveRun {
     wake: Notify,
     /// Set once [`Extensions::close`] was called for this activation.
     released: AtomicBool,
+    /// The parent, when the run is a child run: its timer watches the parent (revision 1.4).
+    pub(crate) parent: Option<RunId>,
+    /// Wakes the timer task to supervise the children: a child that this engine drives ended,
+    /// or children were admitted (revision 1.4).
+    pub(crate) children_changed: Notify,
 }
 
 impl ActiveRun {
     pub(crate) fn workspace(&self, id: &WorkspaceId) -> Option<Arc<dyn Workspace>> {
         lock(&self.workspaces).get(id).cloned()
     }
+}
+
+/// Who makes a stored run active in this engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Activation {
+    /// A host operation (`resume`, `resolve`, `signal`, `recover_all`) or a retry after the store
+    /// was unavailable: an error is returned.
+    Host,
+    /// The supervisor of a parent run, for a child it admitted (revision 1.4): bounded by
+    /// `children.engine_active`, and a child that cannot be opened here is failed.
+    Supervisor,
+}
+
+/// Whether a child run may be driven, as its parent's record says (revision 1.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gate {
+    /// The parent admitted it.
+    Drive,
+    /// The parent has not admitted it (planned or waiting): nobody drives it.
+    Wait,
+    /// The parent ended, or is missing: the child is cancelled.
+    Ended,
 }
 
 /// The cached state of an active run.
@@ -668,6 +731,11 @@ impl Engine {
     /// The bounds on results this engine applies (after clamping).
     pub fn result_limits(&self) -> ResultLimits {
         self.inner.results
+    }
+
+    /// The bounds on child runs this engine applies (after clamping).
+    pub fn child_settings(&self) -> ChildSettings {
+        self.inner.children
     }
 
     fn reply<T: Serialize>(&self, op: &'static str, result: &T) {
@@ -962,6 +1030,16 @@ fn refused_options(controller: &Name, error: ErrorObject) -> ErrorObject {
 /// reading it and committing (the compare-and-swap failed, so nothing was recorded), or owned
 /// it a moment ago.
 const CHANGED_RETRIES: usize = 3;
+
+/// An `isolation_unavailable` from opening the default workspace of a `start`, with
+/// `data.reason` `workspace` when the provider did not give a reason (sections 4.3 and 8.3,
+/// revision 1.4).
+fn workspace_unavailable_reason(mut error: ErrorObject) -> ErrorObject {
+    if error.data_member("reason").is_none() {
+        error = error.with_data("reason", crate::tool::IsolationReason::Workspace.as_str());
+    }
+    error
+}
 
 fn owned_elsewhere(error: &Error) -> bool {
     error.code() == &ErrorCode::Conflict
@@ -1262,7 +1340,15 @@ impl Inner {
                 base.usage.elapsed_ms += now.saturating_sub(mark);
             }
         }
+        // Children were admitted, or a join waits: the supervisor looks at once (revision 1.4).
+        let supervise = matches!(
+            input,
+            Input::Spawned { .. } | Input::ChildEnded { .. } | Input::Admitted { .. }
+        );
         let reduced = reducer::reduce(&base, input, now)?;
+        let supervise = supervise
+            || (matches!(reduced.record.phase, Phase::Join { .. })
+                && !matches!(cell.record.phase, Phase::Join { .. }));
         let running = reduced.record.status == RunStatus::Running;
         let lease = if running {
             LeaseChange::Hold {
@@ -1294,6 +1380,9 @@ impl Inner {
                 if cell.record.status.is_final() {
                     active.cancel.cancel();
                     self.forget(active);
+                    self.run_ended(&cell.record);
+                } else if supervise {
+                    active.children_changed.notify_one();
                 }
                 Ok(())
             }
@@ -1492,7 +1581,7 @@ impl Inner {
     async fn timer(self: &Arc<Self>, active: &Arc<ActiveRun>) {
         let mut renewed = self.clock.now_ms();
         loop {
-            let (alive, running, next_expiry) = {
+            let (alive, running, supervising, next_expiry) = {
                 let cell = active.cell.lock().await;
                 let next = cell
                     .record
@@ -1504,6 +1593,7 @@ impl Inner {
                 (
                     cell.alive && !cell.record.status.is_final(),
                     cell.record.status == RunStatus::Running,
+                    children::supervising(&cell.record),
                     next,
                 )
             };
@@ -1521,8 +1611,10 @@ impl Inner {
                     None => std::future::pending().await,
                 }
             };
+            // A run that waits for the host is not watched, but its children are supervised
+            // (revision 1.4): they keep running and ending, and waiting children are admitted.
             let watch = async {
-                if running {
+                if running || supervising {
                     tokio::time::sleep(Duration::from_millis(self.watch_ms)).await;
                 } else {
                     std::future::pending::<()>().await;
@@ -1531,8 +1623,16 @@ impl Inner {
             tokio::select! {
                 _ = clock => {}
                 _ = active.wake.notified() => continue,
+                _ = active.children_changed.notified() => {
+                    self.supervise(active).await;
+                    continue;
+                }
                 _ = watch => {
-                    self.watch(active).await;
+                    if running {
+                        self.watch(active).await;
+                        self.watch_parent(active).await;
+                    }
+                    self.supervise(active).await;
                     continue;
                 }
             }
@@ -1849,6 +1949,7 @@ impl Inner {
             config: &config,
             controller: &controller_name,
             recovering: false,
+            parent: None,
         };
         self.extensions.open(info).await.map_err(Error::from)?;
         let resolved = match self.resolve_extensions(info).await {
@@ -1903,7 +2004,12 @@ impl Inner {
                         .open(request)
                         .await
                         .map_err(|error| match error.code {
-                            ErrorCode::IsolationUnavailable => Error::from(error),
+                            // The kind of workspace is not available here (section 8.3): a
+                            // provider that does not say why gets `data.reason` `workspace`
+                            // (revision 1.4).
+                            ErrorCode::IsolationUnavailable => {
+                                Error::from(workspace_unavailable_reason(error))
+                            }
                             _ => Error::from(errors::validation_failed(
                                 "config",
                                 format!("the workspace cannot be opened: {}", error.message),
@@ -1917,11 +2023,12 @@ impl Inner {
             }
         };
 
-        // Negotiation: what the engine implements (children are not implemented) intersected
-        // with what the controller uses; the base set always.
+        // Negotiation: what the engine offers (`children` unless its settings turn child runs
+        // off) intersected with what the controller uses; the base set always.
+        let children = self.children.enabled;
         let offered = CapabilitySet::all()
             .iter()
-            .filter(|capability| *capability != Capability::Children)
+            .filter(|capability| children || *capability != Capability::Children)
             .collect::<CapabilitySet>();
         let capabilities = offered
             .intersection(controller.capabilities())
@@ -1939,6 +2046,7 @@ impl Inner {
                 controller: controller_name,
                 capabilities,
                 workspace,
+                parent: None,
             },
             now,
         );
@@ -1979,6 +2087,8 @@ impl Inner {
             driving: AtomicBool::new(false),
             wake: Notify::new(),
             released: AtomicBool::new(false),
+            parent: None,
+            children_changed: Notify::new(),
         });
         lock(&self.runs).insert(run.clone(), active.clone());
         *activated = true;
@@ -2008,9 +2118,21 @@ impl Inner {
     }
 
     /// The active run, recovering it from the store when it is not active here (section 10.3).
-    /// `Ok(None)` for a run in a final state, which is never made active.
+    /// `Ok(None)` for a run in a final state, which is never made active, and for a child run
+    /// that is not to be driven (revision 1.4): one that waits for admission, or one whose parent
+    /// ended, which is cancelled instead.
     /// After `shutdown` it fails (`shut_down`) instead of taking the lease again.
     async fn active_or_recover(self: &Arc<Self>, run: &RunId) -> Result<Option<Arc<ActiveRun>>> {
+        self.activate(run, Activation::Host).await
+    }
+
+    /// [`active_or_recover`](Self::active_or_recover), for a host operation or for the
+    /// supervisor of a parent run (see [`Activation`]).
+    pub(crate) async fn activate(
+        self: &Arc<Self>,
+        run: &RunId,
+        activation: Activation,
+    ) -> Result<Option<Arc<ActiveRun>>> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(shut_down().into());
         }
@@ -2027,6 +2149,13 @@ impl Inner {
         if let Some(active) = self.active(run) {
             return Ok(Some(active));
         }
+        // The supervisor activates children while this engine drives fewer than
+        // `children.engine_active` of them; the others wait for a later tick or another engine.
+        if activation == Activation::Supervisor
+            && self.children_driven() as u64 >= self.children.engine_active
+        {
+            return Ok(None);
+        }
         let head = self
             .store
             .head(run)
@@ -2042,15 +2171,33 @@ impl Inner {
             .await
             .map_err(|error| error.to_error(run))?;
         // Read under the lease: nobody else commits now (a `cancel` of the stored run aside).
-        let recovered = self.recover(run, now).await;
+        let recovered = self.recover(run, now, activation).await;
         if !matches!(recovered, Ok(Some(_))) {
             let _ = self.store.release(run, &self.owner).await;
         }
         recovered
     }
 
+    /// The number of child runs active in this engine.
+    pub(crate) fn children_driven(&self) -> usize {
+        lock(&self.runs)
+            .values()
+            .filter(|active| active.parent.is_some())
+            .count()
+    }
+
     /// Make a stored run active here; this engine holds its lease.
-    async fn recover(self: &Arc<Self>, run: &RunId, now: u64) -> Result<Option<Arc<ActiveRun>>> {
+    ///
+    /// A child run is first checked against its parent (revision 1.4): a child whose parent
+    /// ended, or is missing, is cancelled; a child its parent has not admitted is not made
+    /// active. A child that was never driven is activated without `run.resumed`: its log has
+    /// only `run.started`, and nothing happened that a host would have to be told about.
+    async fn recover(
+        self: &Arc<Self>,
+        run: &RunId,
+        now: u64,
+        activation: Activation,
+    ) -> Result<Option<Arc<ActiveRun>>> {
         let stored = self
             .store
             .load(run)
@@ -2068,41 +2215,73 @@ impl Inner {
             // follow the run's final event.
             return Ok(None);
         }
+        if let Some(link) = &record.parent {
+            match self.parent_gate(run, &link.run).await? {
+                Gate::Drive => {}
+                Gate::Wait => return Ok(None),
+                Gate::Ended => {
+                    self.cancel_stored(run, Some(children::parent_ended(&link.run)))
+                        .await?;
+                    return Ok(None);
+                }
+            }
+        }
+        let first = record.never_driven();
+        let parent = record.parent.as_ref().map(|link| link.run.clone());
         let info = RunInfo {
             run,
             task: &record.task,
             config: &record.config,
             controller: &record.controller,
             recovering: true,
+            parent: parent.as_ref(),
         };
-        self.extensions.open(info).await.map_err(|error| {
-            Error::from(errors::internal(format!(
-                "the run cannot be recovered here: {}",
-                error.message
-            )))
-        })?;
         let opened = async {
+            self.extensions.open(info).await.map_err(|error| {
+                (
+                    false,
+                    Error::from(errors::internal(format!(
+                        "the run cannot be recovered here: {}",
+                        error.message
+                    ))),
+                )
+            })?;
             let (controller, ext) = self.resolve_extensions(info).await.map_err(|error| {
-                Error::from(errors::internal(format!(
-                    "the run cannot be recovered here: {}",
-                    error.message
-                )))
+                (
+                    true,
+                    Error::from(errors::internal(format!(
+                        "the run cannot be recovered here: {}",
+                        error.message
+                    ))),
+                )
             })?;
             let mut workspaces = HashMap::new();
             // A discarded workspace is not reopened: actions that name it fail with
             // `not_found`, as for a workspace the run never had (section 10.10).
             for workspace in record.workspaces.iter().filter(|stored| !stored.discarded) {
                 let request = reopen(&record, workspace);
-                let opened = self.workspaces.open(request).await.map_err(Error::from)?;
+                let opened = self
+                    .workspaces
+                    .open(request)
+                    .await
+                    .map_err(|error| (true, Error::from(error)))?;
                 workspaces.insert(workspace.id.clone(), opened);
             }
-            Ok::<_, Error>((controller, ext, workspaces))
+            Ok::<_, (bool, Error)>((controller, ext, workspaces))
         }
         .await;
         let (controller, ext, workspaces) = match opened {
             Ok(opened) => opened,
-            Err(error) => {
-                self.close_failed(run);
+            Err((opened, error)) => {
+                if opened {
+                    self.close_failed(run);
+                }
+                // A child the supervisor admitted and that cannot be opened here is failed:
+                // otherwise no engine might ever drive it, and its parent would wait for it.
+                if activation == Activation::Supervisor && !error.object().is_retryable() {
+                    self.fail_stored(run, error.into_object()).await?;
+                    return Ok(None);
+                }
                 return Err(error);
             }
         };
@@ -2124,18 +2303,53 @@ impl Inner {
             driving: AtomicBool::new(false),
             wake: Notify::new(),
             released: AtomicBool::new(false),
+            parent,
+            children_changed: Notify::new(),
         });
         {
             let mut cell = active.cell.lock().await;
             lock(&self.runs).insert(run.clone(), active.clone());
-            self.apply(&active, &mut cell, Input::Resumed)
-                .await
-                .map_err(Error::from)?;
+            if first {
+                // Nothing is committed: as `apply` does, a shutdown meanwhile gives the run up.
+                if self.closed.load(Ordering::SeqCst) {
+                    self.evict(&active, &mut cell);
+                    return Err(shut_down().into());
+                }
+            } else {
+                self.apply(&active, &mut cell, Input::Resumed)
+                    .await
+                    .map_err(Error::from)?;
+            }
         }
         self.expire_due(&active).await;
         self.spawn_timer(&active);
         self.ensure_driver(&active);
         Ok(Some(active))
+    }
+
+    /// Whether a child run may be driven, from its parent's stored record (revision 1.4).
+    async fn parent_gate(&self, run: &RunId, parent: &RunId) -> Result<Gate> {
+        let Some(stored) = self
+            .store
+            .load(parent)
+            .await
+            .map_err(|error| error.to_error(parent))?
+        else {
+            return Ok(Gate::Ended);
+        };
+        let record: RunRecord = serde_json::from_value(stored.record).map_err(|error| {
+            Error::from(errors::internal(format!(
+                "the stored record of {parent} does not decode: {error}"
+            )))
+        })?;
+        if record.status.is_final() {
+            return Ok(Gate::Ended);
+        }
+        Ok(match record.child(run).map(|child| child.state) {
+            Some(ChildState::Admitted | ChildState::Ended | ChildState::Joined) => Gate::Drive,
+            // Planned, waiting for a slot, or (a record this engine did not write) not listed.
+            _ => Gate::Wait,
+        })
     }
 
     async fn snapshot(&self, run: &RunId) -> Result<RunSnapshot> {
@@ -2148,7 +2362,14 @@ impl Inner {
     }
 
     async fn resume(self: &Arc<Self>, run: &RunId) -> Result<RunSnapshot> {
-        self.active_or_recover(run).await?;
+        if self.active_or_recover(run).await?.is_none() {
+            // A final parent whose children were not all cancelled (its engine stopped after
+            // its final commit): cancel them now, as that engine would have (revision 1.4).
+            let record = self.record(run).await?;
+            if record.status.is_final() {
+                self.cascade(&record).await;
+            }
+        }
         self.snapshot(run).await
     }
 
@@ -2167,9 +2388,25 @@ impl Inner {
         if record.status.is_final() {
             return Err(errors::run_final(run.as_str(), record.status).into());
         }
+        // A child run that waits for admission is not driven: the signal is queued in its stored
+        // record, for its first decision (revision 1.4).
+        if record.parent.is_some() && self.active(run).is_none() {
+            if let Some(result) = self.signal_waiting(run, &input).await? {
+                return Ok(result);
+            }
+        }
         let Some(active) = self.active_or_recover(run).await? else {
             let record = self.record(run).await?;
-            return Err(errors::run_final(run.as_str(), record.status).into());
+            if record.status.is_final() {
+                return Err(errors::run_final(run.as_str(), record.status).into());
+            }
+            // Admitted meanwhile, and driven elsewhere: as for any run another engine executes.
+            return Err(errors::conflict(
+                "run_owned",
+                run.as_str(),
+                "the run is executed by another process: send the signal again",
+            )
+            .into());
         };
         let mut cell = active.cell.lock().await;
         if cell.record.status.is_final() {
@@ -2187,6 +2424,109 @@ impl Inner {
             signal,
             seq: cell.record.seq,
         })
+    }
+
+    /// A signal to a child run that its parent has not admitted (revision 1.4): queued in its
+    /// stored record, due at its first decision. The child's lease is taken for the commit, so
+    /// that an engine that admits the child meanwhile does not activate it before the signal is
+    /// recorded. `Ok(None)` when the child is not waiting (admitted, or driven elsewhere): the
+    /// signal is then accepted as for any run.
+    async fn signal_waiting(
+        self: &Arc<Self>,
+        run: &RunId,
+        input: &Value,
+    ) -> Result<Option<SignalResult>> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(shut_down().into());
+        }
+        let now = self.clock.now_ms();
+        match self
+            .store
+            .acquire(run, &self.owner, now, now + self.lease_ms)
+            .await
+        {
+            Ok(_) => {}
+            Err(StoreError::Owned) => return Ok(None),
+            Err(error) => return Err(error.to_error(run).into()),
+        }
+        let outcome = self.signal_waiting_held(run, input, now).await;
+        let _ = self.store.release(run, &self.owner).await;
+        outcome
+    }
+
+    async fn signal_waiting_held(
+        self: &Arc<Self>,
+        run: &RunId,
+        input: &Value,
+        now: u64,
+    ) -> Result<Option<SignalResult>> {
+        let stored = self
+            .store
+            .load(run)
+            .await
+            .map_err(|error| error.to_error(run))?
+            .ok_or_else(|| Error::from(errors::not_found("run", "run", run.as_str())))?;
+        let record: RunRecord = serde_json::from_value(stored.record).map_err(|error| {
+            Error::from(errors::internal(format!(
+                "the stored record of {run} does not decode: {error}"
+            )))
+        })?;
+        if record.status.is_final() {
+            return Err(errors::run_final(run.as_str(), record.status).into());
+        }
+        let Some(parent) = record.parent.as_ref().map(|link| link.run.clone()) else {
+            return Ok(None);
+        };
+        if !record.never_driven() {
+            return Ok(None);
+        }
+        match self.parent_gate(run, &parent).await? {
+            Gate::Wait => {}
+            Gate::Drive => return Ok(None),
+            Gate::Ended => {
+                let snapshot = self
+                    .cancel_stored(run, Some(children::parent_ended(&parent)))
+                    .await?;
+                return Err(errors::run_final(run.as_str(), snapshot.status).into());
+            }
+        }
+        let reduced = reducer::reduce(
+            &record,
+            Input::SignalWaiting {
+                input: input.clone(),
+            },
+            now,
+        )?;
+        let commit = Commit {
+            run: run.clone(),
+            owner: self.owner.clone(),
+            expected_version: stored.version,
+            now_ms: now,
+            record: serde_json::to_value(&reduced.record)
+                .map_err(|error| errors::internal(error.to_string()))?,
+            events: reduced.events.clone(),
+            effects: reduced.effects,
+            artifacts: reduced.artifacts,
+            lease: LeaseChange::Release,
+            force: false,
+        };
+        match self.store.commit(commit).await {
+            Ok(_) => {}
+            // A cancel of the stored run interleaved: the signal is decided again.
+            Err(StoreError::VersionMismatch { .. }) => return Ok(None),
+            Err(error) => return Err(error.to_error(run).into()),
+        }
+        self.published(run, &reduced.events);
+        let signal = reduced
+            .record
+            .signals
+            .last()
+            .map(|signal| signal.id.clone())
+            .ok_or_else(|| Error::from(errors::internal("the signal was not queued")))?;
+        Ok(Some(SignalResult {
+            signal,
+            seq: reduced.record.seq,
+        }))
     }
 
     async fn resolve(
@@ -2333,6 +2673,45 @@ impl Inner {
         }
         // A stored run that is not active here: cancel it in the store, whoever owns it. An engine
         // that executes it finds out at its next commit and stops.
+        self.cancel_stored(run, reason).await
+    }
+
+    /// Cancel a stored run that is not active here (see [`end_stored`](Self::end_stored)).
+    pub(crate) async fn cancel_stored(
+        self: &Arc<Self>,
+        run: &RunId,
+        reason: Option<String>,
+    ) -> Result<RunSnapshot> {
+        self.end_stored(run, true, |facts| Input::Cancel {
+            reason: reason.clone(),
+            facts,
+        })
+        .await
+    }
+
+    /// Fail a stored run that is not active here with `error`, without a partial result (see
+    /// [`end_stored`](Self::end_stored)).
+    async fn fail_stored(self: &Arc<Self>, run: &RunId, error: ErrorObject) -> Result<RunSnapshot> {
+        self.end_stored(run, false, |facts| Input::Failed {
+            error: error.clone(),
+            facts,
+        })
+        .await
+    }
+
+    /// End a stored run that is not active here, whoever owns it, with the final input `input`
+    /// makes of the run's facts (its partial result, when `facts`): a forced commit, tried again
+    /// while other commits interleave, that gives up the lease whoever holds it, since a final
+    /// run is never executed again (an owner that died, a child's engine killed before the
+    /// cascade cancelled the child, would otherwise leave its lease in the store for good). An
+    /// engine that executes the run finds out at its next commit and stops. A run that is final
+    /// already stays as it is.
+    async fn end_stored(
+        self: &Arc<Self>,
+        run: &RunId,
+        facts: bool,
+        input: impl Fn(Facts) -> Input,
+    ) -> Result<RunSnapshot> {
         for _ in 0..8 {
             let stored = self
                 .store
@@ -2352,16 +2731,13 @@ impl Inner {
                     seq: record.seq,
                 });
             }
-            let facts = self.stored_facts(&record).await;
+            let facts = if facts {
+                self.stored_facts(&record).await
+            } else {
+                Facts::default()
+            };
             let now = self.clock.now_ms();
-            let reduced = reducer::reduce(
-                &record,
-                Input::Cancel {
-                    reason: reason.clone(),
-                    facts,
-                },
-                now,
-            )?;
+            let reduced = reducer::reduce(&record, input(facts), now)?;
             let commit = Commit {
                 run: run.clone(),
                 owner: self.owner.clone(),
@@ -2372,12 +2748,13 @@ impl Inner {
                 events: reduced.events.clone(),
                 effects: reduced.effects,
                 artifacts: reduced.artifacts,
-                lease: LeaseChange::Keep,
+                lease: LeaseChange::Release,
                 force: true,
             };
             match self.store.commit(commit).await {
                 Ok(_) => {
                     self.published(run, &reduced.events);
+                    self.run_ended(&reduced.record);
                     return Ok(RunSnapshot {
                         run: run.clone(),
                         status: reduced.record.status,
@@ -2392,7 +2769,7 @@ impl Inner {
         Err(errors::conflict(
             "run_owned",
             run.as_str(),
-            "another process kept changing the run while it was being cancelled",
+            "another process kept changing the run while it was being ended",
         )
         .into())
     }
@@ -2774,6 +3151,8 @@ mod tests {
             driving: AtomicBool::new(false),
             wake: Notify::new(),
             released: AtomicBool::new(false),
+            parent: None,
+            children_changed: Notify::new(),
         });
         active.cell.lock().await.record.status = RunStatus::AwaitingInput;
         let timer = {

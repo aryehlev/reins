@@ -1,0 +1,45 @@
+goroutine 7 [running]:
+main.main()
+	/src/main.go:30 +0x1d0
+
+goroutine 18 [chan receive, 2 minutes]:
+example.script.func1()
+	/src/script.go:12 +0x25
+created by example.decide in goroutine 7
+	/src/decide.go:40 +0x96
+
+goroutine 19 [running, locked to thread]:
+example.worker()
+	/src/worker.go:8 +0x1c
+created by example.script.func1 in goroutine 18
+	/src/script.go:14 +0x45
+
+goroutine 20 [select (no cases)]:
+example.idle()
+	/src/idle.go:3 +0x18
+created by example.worker in goroutine 19
+	/src/worker.go:9 +0x2e
+
+goroutine 21 [sync.Mutex.Lock, 3 minutes, locked to thread]:
+sync.runtime_SemacquireMutex(0xc000012345?, 0x0?, 0x1?)
+	/go/src/runtime/sema.go:95 +0x25
+created by example.other
+	/src/other.go:5 +0x10
+
+goroutine 22 [GC worker (idle)]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	/go/src/runtime/proc.go:435 +0xce
+created by runtime.gcBgMarkStartWorkers in goroutine 1
+	/go/src/runtime/mgc.go:1373 +0x105
+
+goroutine 23 gp=0xc000102380 m=nil [IO wait]:
+internal/poll.runtime_pollWait(0x7f, 0x72)
+	/go/src/runtime/netpoll.go:351 +0x85
+created by example.script.func1 in goroutine 18
+	/src/script.go:16 +0x45
+
+goroutine 24 [chan send (nil chan)]:
+example.lost()
+	/src/lost.go:2 +0x18
+created by example.script.func1 in goroutine 18
+	/src/script.go:17 +0x45

@@ -123,6 +123,7 @@ def runtime_args(
     allow_endpoint_keys: Mapping[str, str | Iterable[str]] | Iterable[tuple[str, str]] = (),
     allow_key_env: Iterable[str] = (),
     allow_env_from: Iterable[str] = (),
+    isolation_claims: str | None = None,
     log: bool = False,
 ) -> list[str]:
     """The command-line arguments of ``reins-runtime`` for its process settings (runtime/README.md).
@@ -132,7 +133,11 @@ def runtime_args(
     (``--allow-endpoint-key NAME=URL``: an endpoint and a credential variable that may be sent to it, given
     as pairs ``(NAME, URL)`` or a mapping ``{NAME: URL}``), ``allow_key_env`` (``--allow-key-env NAME``) and
     ``allow_env_from`` (``--allow-env-from NAME``: a variable that a worker's ``{"from": NAME}`` may copy).
-    The binding passes them through and never works around the runtime's refusals.
+    ``isolation_claims`` (``--isolation-claims accept|refuse``, revision 1.4) says whether the runtime takes
+    the isolation level a host- or remote-served tool declares as the peer's claim (``accept``, the runtime's
+    default) or disables such a tool with ``isolation_unavailable`` and ``data.reason`` ``not_contained``
+    (``refuse``), protocol sections 5.2 and 10.12. The binding passes them through and never works around the
+    runtime's refusals.
     """
     args: list[str] = []
     if settings is not None:
@@ -159,6 +164,8 @@ def runtime_args(
         args += ["--allow-key-env", name]
     for name in allow_env_from:
         args += ["--allow-env-from", name]
+    if isolation_claims is not None:
+        args += ["--isolation-claims", isolation_claims]
     if log:
         args.append("--log")
     return args
@@ -264,6 +271,7 @@ async def connect(
     allow_endpoint_keys: Mapping[str, str | Iterable[str]] | Iterable[tuple[str, str]] = (),
     allow_key_env: Iterable[str] = (),
     allow_env_from: Iterable[str] = (),
+    isolation_claims: str | None = None,
     log: bool = False,
     env: Mapping[str, str] | None = None,
     cwd: str | os.PathLike[str] | None = None,
@@ -281,8 +289,8 @@ async def connect(
     """Start the runtime and say hello.
 
     ``runtime`` is the binary (else ``$REINS_RUNTIME``, else ``reins-runtime`` on PATH). The process
-    settings (``store``, ``settings``, ``state_dir``, ``recover``, ``lease_ms``, the allowlists and ``log``)
-    become its arguments (:func:`runtime_args`), followed by ``args``. ``env`` replaces its environment
+    settings (``store``, ``settings``, ``state_dir``, ``recover``, ``lease_ms``, the allowlists,
+    ``isolation_claims`` and ``log``) become its arguments (:func:`runtime_args`), followed by ``args``. ``env`` replaces its environment
     (default: this process's). ``stderr`` receives its diagnostics (a callable taking text, or a file);
     the last 8 KiB are kept to describe an exit.
 
@@ -303,6 +311,7 @@ async def connect(
         allow_endpoint_keys=allow_endpoint_keys,
         allow_key_env=allow_key_env,
         allow_env_from=allow_env_from,
+        isolation_claims=isolation_claims,
         log=log,
     ) + list(args)
     process = await asyncio.create_subprocess_exec(

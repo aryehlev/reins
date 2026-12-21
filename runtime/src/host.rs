@@ -386,7 +386,7 @@ impl Connection {
             .with_data("reason", "hello_repeated"));
         }
         let protocol = select_version(params.protocol)?;
-        let ours = supported();
+        let ours = supported(self.engine.child_settings().enabled);
         let mut offered = ours.to_names();
         if self.remote_workers {
             offered.push(HostCapability::RemoteWorkers.name());

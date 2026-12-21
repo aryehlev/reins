@@ -10,13 +10,20 @@
 //!   server that does not speak 2026-07-28: the start fails, with no fall back to `initialize`;
 //! * any other error, or no answer within the probe timeout, means a legacy server: the client
 //!   sends `initialize` and then `notifications/initialized`.
+//!
+//! Over Streamable HTTP the probe follows that transport's backward compatibility rules: a 400
+//! whose body is not a recognized modern error (or is empty), and a 404 or 405 without a
+//! JSON-RPC body, mean a legacy server; a 404 with the JSON-RPC error -32601 means a modern
+//! server without `server/discover`; 401 and 403 refuse the start.
 
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
-use crate::connection::{Connection, Ended, Reply};
+use crate::config::ServerConfig;
+use crate::connection::{Ended, Reply};
 use crate::jsonrpc::{self, RpcError};
+use crate::link::{Extras, Link};
 use crate::{LEGACY_VERSIONS, PROTOCOL_VERSION};
 
 /// The most pages of `tools/list` that are read.
@@ -45,6 +52,24 @@ pub(crate) struct Session {
     pub server: Option<Value>,
     pub instructions: Option<String>,
     pub capabilities: Map<String, Value>,
+    /// The capabilities this client declares in the `_meta` of modern requests.
+    pub client_capabilities: Value,
+}
+
+/// The client capabilities the configuration enables, as a modern request declares them:
+/// `roots`, `sampling` (no tools, no context) and `elicitation` (form and URL).
+pub(crate) fn client_capabilities(config: &ServerConfig) -> Value {
+    let mut capabilities = Map::new();
+    if config.roots {
+        capabilities.insert("roots".to_owned(), json!({}));
+    }
+    if config.sampling.is_some() {
+        capabilities.insert("sampling".to_owned(), json!({}));
+    }
+    if config.elicitation {
+        capabilities.insert("elicitation".to_owned(), json!({"form": {}, "url": {}}));
+    }
+    Value::Object(capabilities)
 }
 
 /// Why a handshake failed.
@@ -68,8 +93,8 @@ fn client_info() -> Value {
     json!({"name": "reins", "version": env!("CARGO_PKG_VERSION")})
 }
 
-/// The `_meta` of a modern request.
-fn modern_meta() -> Map<String, Value> {
+/// The `_meta` of a modern request that declares `capabilities`.
+fn modern_meta(capabilities: &Value) -> Map<String, Value> {
     let mut meta = Map::new();
     meta.insert(
         "io.modelcontextprotocol/protocolVersion".to_owned(),
@@ -81,7 +106,7 @@ fn modern_meta() -> Map<String, Value> {
     );
     meta.insert(
         "io.modelcontextprotocol/clientCapabilities".to_owned(),
-        json!({}),
+        capabilities.clone(),
     );
     meta
 }
@@ -91,7 +116,10 @@ impl Session {
     /// protocol metadata in `_meta`.
     pub fn params(&self, mut params: Map<String, Value>) -> Map<String, Value> {
         if self.era == Era::Modern {
-            params.insert("_meta".to_owned(), Value::Object(modern_meta()));
+            params.insert(
+                "_meta".to_owned(),
+                Value::Object(modern_meta(&self.client_capabilities)),
+            );
         }
         params
     }
@@ -107,18 +135,17 @@ enum Answer {
     Result(Value),
     Error(RpcError),
     Malformed(String),
+    /// An HTTP failure: what happened (it completes "<the server> ...") and the status.
+    Failed(String, Option<u16>),
 }
 
-async fn ask(
-    connection: &Connection,
-    method: &str,
-    params: Map<String, Value>,
-) -> Result<Answer, Ended> {
-    let call = connection.call(method, params, None)?;
+async fn ask(link: &Link, method: &str, params: Map<String, Value>) -> Result<Answer, Ended> {
+    let call = link.call(method, params, None, Extras::default())?;
     match call.reply.await {
         Ok(Reply::Result(result)) => Ok(Answer::Result(result)),
         Ok(Reply::Error(error)) => Ok(Answer::Error(error)),
         Ok(Reply::Malformed(reason)) => Ok(Answer::Malformed(reason)),
+        Ok(Reply::Http(failure)) => Ok(Answer::Failed(failure.message, failure.status)),
         Ok(Reply::Gone(ended)) => Err(ended),
         Err(_) => Err(Ended::Exited),
     }
@@ -130,17 +157,22 @@ fn ended(label: &str, during: &str, how: &Ended) -> String {
 
 /// Find out the server's era and open a session. With `legacy`, skip the probe.
 pub(crate) async fn open(
-    connection: &Connection,
+    link: &Link,
     label: &str,
     probe: Duration,
     legacy: bool,
+    config: &ServerConfig,
     say: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<Session, Failure> {
+    let capabilities = client_capabilities(config);
     if !legacy {
         let mut params = Map::new();
-        params.insert("_meta".to_owned(), Value::Object(modern_meta()));
-        let call = connection
-            .call("server/discover", params, None)
+        params.insert(
+            "_meta".to_owned(),
+            Value::Object(modern_meta(&capabilities)),
+        );
+        let call = link
+            .call("server/discover", params, None, Extras::default())
             .map_err(Failure::EndedDuringProbe)?;
         let id = call.id;
         let legacy_because = match tokio::time::timeout(probe, call.reply).await {
@@ -148,17 +180,47 @@ pub(crate) async fn open(
             // is forgotten (a late answer is discarded), and not cancelled: a legacy server
             // expects nothing but `initialize` first.
             Err(_) => {
-                connection.forget(id);
+                link.forget(id);
                 format!("no answer within {} ms", probe.as_millis())
             }
             Ok(Ok(Reply::Result(result))) => {
-                return discovered(result, label).map_err(Failure::from)
+                return discovered(result, label, capabilities).map_err(Failure::from)
             }
             Ok(Ok(Reply::Error(error))) if error.is_modern() => {
                 return Err(Failure::Failed(modern_refusal(label, &error)))
             }
+            // Streamable HTTP: a modern server that does not implement server/discover answers
+            // 404 with -32601; the body tells it apart from a legacy server's 404.
+            Ok(Ok(Reply::Error(error)))
+                if error.http_status == Some(404) && error.code == jsonrpc::METHOD_NOT_FOUND =>
+            {
+                say("answered server/discover with HTTP 404 and -32601: a modern server without server/discover");
+                return Ok(Session {
+                    era: Era::Modern,
+                    version: PROTOCOL_VERSION.to_owned(),
+                    server: None,
+                    instructions: None,
+                    capabilities: Map::from_iter([("tools".to_owned(), json!({}))]),
+                    client_capabilities: capabilities,
+                });
+            }
             Ok(Ok(Reply::Error(error))) => format!("error {}: {}", error.code, error.message),
             Ok(Ok(Reply::Malformed(reason))) => reason,
+            Ok(Ok(Reply::Http(failure)))
+                if failure.reason == "http_status"
+                    && matches!(failure.status, Some(400 | 404 | 405)) =>
+            {
+                failure.message
+            }
+            Ok(Ok(Reply::Http(failure))) => {
+                return Err(Failure::Failed(format!(
+                    "{label} {} during the version probe",
+                    failure.message
+                )))
+            }
+            Ok(Ok(Reply::Gone(Ended::Dropped))) => {
+                "the response stream ended without a response".to_owned()
+            }
             Ok(Ok(Reply::Gone(how))) => return Err(Failure::EndedDuringProbe(how)),
             Ok(Err(_)) => return Err(Failure::EndedDuringProbe(Ended::Exited)),
         };
@@ -166,10 +228,12 @@ pub(crate) async fn open(
             "the version probe server/discover failed ({legacy_because}): a legacy server; sending initialize"
         ));
     }
-    initialize(connection, label).await.map_err(Failure::from)
+    initialize(link, label, config.roots, capabilities)
+        .await
+        .map_err(Failure::from)
 }
 
-fn discovered(result: Value, label: &str) -> Result<Session, String> {
+fn discovered(result: Value, label: &str, client: Value) -> Result<Session, String> {
     let malformed = |reason: &str| {
         format!("{label} answered server/discover with a malformed result: {reason}")
     };
@@ -207,6 +271,7 @@ fn discovered(result: Value, label: &str) -> Result<Session, String> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         capabilities,
+        client_capabilities: client,
     })
 }
 
@@ -236,18 +301,31 @@ fn modern_refusal(label: &str, error: &RpcError) -> String {
     }
 }
 
-async fn initialize(connection: &Connection, label: &str) -> Result<Session, String> {
+/// Open a legacy session. Of the client capabilities only `roots` exists for legacy servers here:
+/// legacy sampling and elicitation are requests the server makes inside an open call, which a
+/// human or a model cannot answer there, so they stay "method not found".
+async fn initialize(
+    link: &Link,
+    label: &str,
+    roots: bool,
+    client: Value,
+) -> Result<Session, String> {
     // A legacy server may ping the client once it received `initialize`.
-    connection.answer_requests();
+    link.begin_legacy(roots);
+    let capabilities = if roots {
+        json!({"roots": {}})
+    } else {
+        json!({})
+    };
     let params = json!({
         "protocolVersion": LEGACY_VERSIONS[0],
-        "capabilities": {},
+        "capabilities": capabilities,
         "clientInfo": client_info(),
     });
     let Value::Object(params) = params else {
         unreachable!("a JSON object literal");
     };
-    let result = match ask(connection, "initialize", params).await {
+    let result = match ask(link, "initialize", params).await {
         Ok(Answer::Result(result)) => result,
         Ok(Answer::Error(error)) => {
             return Err(format!(
@@ -260,6 +338,12 @@ async fn initialize(connection: &Connection, label: &str) -> Result<Session, Str
                 "{label} answered initialize with a malformed response: {reason}"
             ))
         }
+        Ok(Answer::Failed(message, Some(404 | 405))) if link.is_http() => {
+            return Err(format!(
+                "{label} {message} to initialize too: it is not a Streamable HTTP endpoint (the HTTP+SSE transport of 2024-11-05 is not supported; use stdio or Streamable HTTP)"
+            ))
+        }
+        Ok(Answer::Failed(message, _)) => return Err(format!("{label} {message} to initialize")),
         Err(how) => return Err(ended(label, "initialize", &how)),
     };
     let malformed =
@@ -276,15 +360,21 @@ async fn initialize(connection: &Connection, label: &str) -> Result<Session, Str
             LEGACY_VERSIONS.join(", ")
         ));
     }
+    if version == "2024-11-05" && link.is_http() {
+        return Err(format!(
+            "{label} answered initialize with MCP 2024-11-05: the HTTP+SSE transport of 2024-11-05 is not supported; use stdio or Streamable HTTP"
+        ));
+    }
     let version = version.to_owned();
     let capabilities = match result.remove("capabilities") {
         Some(Value::Object(capabilities)) => capabilities,
         _ => return Err(malformed("capabilities is not an object")),
     };
+    link.legacy_version(&version);
     if version == "2025-03-26" {
-        connection.accept_batches();
+        link.accept_batches();
     }
-    connection.notify("notifications/initialized", None);
+    link.notify("notifications/initialized", None).await;
     Ok(Session {
         era: Era::Legacy,
         version,
@@ -294,6 +384,7 @@ async fn initialize(connection: &Connection, label: &str) -> Result<Session, Str
             .and_then(Value::as_str)
             .map(str::to_owned),
         capabilities,
+        client_capabilities: client,
     })
 }
 
@@ -318,7 +409,7 @@ fn serialized_len(value: &Value) -> usize {
 /// Every tool the server lists, as the server describes them (at most [`MAX_TOOLS`] of at most
 /// [`MAX_LISTING_BYTES`] in all). Empty when the server does not offer tools.
 pub(crate) async fn list_tools(
-    connection: &Connection,
+    link: &Link,
     session: &Session,
     label: &str,
 ) -> Result<Vec<Value>, String> {
@@ -334,7 +425,7 @@ pub(crate) async fn list_tools(
         if let Some(cursor) = &cursor {
             params.insert("cursor".to_owned(), Value::String(cursor.clone()));
         }
-        let result = match ask(connection, "tools/list", session.params(params)).await {
+        let result = match ask(link, "tools/list", session.params(params)).await {
             Ok(Answer::Result(result)) => result,
             Ok(Answer::Error(error)) => {
                 return Err(format!(
@@ -346,6 +437,9 @@ pub(crate) async fn list_tools(
                 return Err(format!(
                     "{label} answered tools/list with a malformed response: {reason}"
                 ))
+            }
+            Ok(Answer::Failed(message, _)) => {
+                return Err(format!("{label} {message} to tools/list"))
             }
             Err(how) => return Err(ended(label, "tools/list", &how)),
         };

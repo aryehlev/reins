@@ -474,9 +474,10 @@ provides them at all, and SHOULD provide whenever it has the information.
 | `stale_revision` | `expected`, `actual`, `paths` | Revision IDs; the paths whose hashes differ. |
 | `request_not_pending` | `state` | `resolved`, `expired` or `invalidated`. REQUIRED. |
 | `denied` | `source`, `request`, `rule`, `reason`, `path` | `policy`, `host`, `grants`, `previous` or `settings`; the request ID for `host`; the rule index for `policy`; for `settings`, `reason` is one of `endpoint_not_allowed`, `key_env_not_allowed`, `env_not_allowed`, `process_workers_not_allowed`, `remote_worker_not_allowed`, and `path` points into the params of `start` (section 8.3; revision 1.4). |
-| `budget_exceeded` | `limit`, `max`, `used` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). |
+| `budget_exceeded` | `limit`, `max`, `used`, `reserved` | `max_steps`, `max_tokens`, `max_elapsed_ms` or `max_cost_usd`. `limit` is REQUIRED. This is the one code whose `limit` is a name, not a number (see below). `reserved` (revision 1.4): the part of `used` that the run holds in reserve for its children that have not ended (section 10.8). |
 | `deadline_exceeded` | `deadline_ms` | The deadline that passed. |
-| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, or with a reason of its own for a limit of its own or of its platform (the appliers of this repository use `too_large` with `limit` and `size`, `links_unsupported` and `windows_name`), and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). |
+| `isolation_unavailable` | `isolation`, `tool`, `reason` | The level a tool requires; the tool; and (revision 1.4) why the level is not provided: `machine` (it is not available on this machine), `not_contained` (the process that serves the tool is not contained at that level, section 10.12) or `workspace` (the kind of workspace a `start` asks for is not available, section 8.3; `isolation` and `tool` are then absent). |
+| `validation_failed` | `stage`, `path`, `reason`, `limit`, `bound`, `size`, `file` | `stage` is `input`, `output`, `response` or `config`. `path` is a JSON Pointer into what failed: the tool's arguments, its output, the response, and for `config` the params of `start`, so that it starts with `/config`, as on both transports (protocol 1.3). `reason` (revision 1.4) is `too_deep` (a value nests deeper than `limit` levels; section 12, rule 8), `evidence_limit` (a tool's evidence exceeds a bound of section 5.3) or `too_large` (a value exceeds a size bound of the runtime); an applier of a verified diff (section 5.6) refuses with `bad_format`, `bad_path`, `not_regular` or `digest_mismatch`, or with a reason of its own for a limit of its own or of its platform (the appliers of this repository use `too_large` with `limit` and `size`, `links_unsupported` and `windows_name`), and `file` is then the workspace path concerned, `/`-separated; a tool asked to discard the default workspace refuses with `default_workspace` (section 10.10) (revision 1.4). For a `spawn` or a `join` (sections 6.2 and 10.11; revision 1.4), `stage` is `input`, `path` points into the action, and `reason` is one of `duplicate_key`, `grant_not_held`, `unknown_controller`, `budget`, `fan_out` and `run_exists` (`spawn`) or `not_a_child`, `already_joined` and `too_large` (`join`). With `budget`, `bound` is the member of `Budget` and `limit` the largest value the parent could give; with `fan_out`, `bound` names the bound of the runtime that the `spawn` exceeds, `limit` is its value and `size` the number the `spawn` would reach; with `too_large`, `limit` and `size` are bytes. A child whose `finish` output is larger than the runtime accepts fails with `controller_failed`, whose `cause` is `validation_failed` with `stage` `output`, `path` `/output`, `reason` `too_large`, `limit` and `size`. |
 | `verification_failed` | `missing`, `revision` | Evidence names that lack a passing item; the candidate revision. `missing` is REQUIRED. |
 | `controller_failed`, `tool_failed`, `model_failed` | `cause` | The error object that caused it, when there is one. |
 | `controller_failed` | `reason`, `limit`, `bound`, `size` | `reason` `result_too_large` (revision 1.4): the result of an accepted `finish`, or the failure a controller gave (a `fail` action or an error reply to `decide`), would not fit in one message (section 8.10). |
@@ -555,7 +556,7 @@ does not count against `max_tokens`, and `cost_usd` covers it when the adapter k
 | `output_schema` | JsonSchema | no | Schema the value is validated against after the call. |
 | `effects` | EffectClasses | yes | Every side-effect class the tool can cause. Empty for a pure tool. |
 | `idempotent` | boolean | yes | True when executing the same call again is harmless. The runtime never blindly repeats a call to a tool that declares false. |
-| `isolation` | IsolationLevel | no | Absent means `none`. |
+| `isolation` | IsolationLevel | no | Absent means `none`. `none`: the tool may run inside a trusted process. `process`: a separate process with a scrubbed environment, its own process group, a deadline and output caps, ended with the runtime. `sandbox`: also no network, its own process namespace, and a file system that is read-only outside the call's workspace and a private temporary directory, with the home directory hidden. Section 10.12 says who provides each level (revision 1.4). |
 | `path_args` | array of string | no | JSON Pointers into `args`, each to a string or an array of strings that holds a workspace-relative path the call touches: the paths P of section 10.4. Absent: the runtime cannot tell which paths a call touches. |
 
 `effects` uses the side-effect classes that policy reasons about: `fs.read`, `fs.write`, `exec`, `net`, `model`.
@@ -1056,9 +1057,12 @@ Errors a controller has to expect in a `tool` event:
 | `tool_failed`, `internal`, `x_…` | failed in the tool |
 
 A `model` event can carry `not_found` (no such role), `model_failed`, `deadline_exceeded`, `cancelled`,
-`validation_failed` or `internal`. An `input` event can carry `request_expired`. A `spawn` event can carry
-`validation_failed`, for example when a child asks for a grant its parent does not have; no child is created
-then.
+`validation_failed` or `internal`. An `input` event can carry `request_expired`.
+
+A `spawn` event can carry `validation_failed`, for the reasons of section 10.11; no child is created then. A
+`join` event can carry `validation_failed` with `data.reason` `not_a_child`, `already_joined` or `too_large`;
+nothing is joined then. A child that failed or was cancelled is not an error of the `join`: its `ChildResult`
+says so (revision 1.4).
 
 `ChildResult`:
 
@@ -1072,6 +1076,102 @@ then.
 | `diffs` | array of DiffRef | yes | Diffs from the base revision of the child's workspace to its final revision. |
 | `evidence` | array of BoundEvidence | yes | Evidence of the child, with its original binding. |
 | `error` | Error | no | Structured error. |
+
+The results are in the order of the action's `runs`, or in the order in which the children were spawned.
+`output` is present only for a `completed` child. `diffs` and `evidence` are those of the child's result
+(section 10.9, step 6). `error` is the child's error when it `failed`, and the `cancelled` error with its
+reason when it was `cancelled` (revision 1.4). The run IDs below are those the reference runtime derives
+(section 6.4):
+
+<!-- fixture: fixtures/valid/controller/DecideRequest/join-value-results.json -->
+```json
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/9",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "join"
+  },
+  "event": {
+    "type": "join",
+    "value": {
+      "children": [
+        {
+          "key": "lexer",
+          "run": "port/3/lexer",
+          "status": "completed",
+          "output": {
+            "files": 3
+          },
+          "diffs": [
+            {
+              "ref": "diff_30",
+              "workspace": "ws_2",
+              "base_revision": "rev_5",
+              "revision": "rev_8",
+              "bytes": 1832,
+              "digest": "sha256:a0313fb9e2041a196f28100f7dd0b247631316c2546a1af740d1279047db6b97",
+              "files": [
+                {
+                  "path": "lexer.py",
+                  "change": "modified"
+                },
+                {
+                  "path": "tokens.py",
+                  "change": "added"
+                }
+              ]
+            }
+          ],
+          "evidence": [
+            {
+              "name": "parity",
+              "passed": true,
+              "summary": "214 of 214 cases match",
+              "call": "call_3",
+              "effect": "port/3/lexer/4",
+              "tool": "parity",
+              "workspace": "ws_2",
+              "revision": "rev_8"
+            }
+          ]
+        },
+        {
+          "key": "ast",
+          "run": "port/3/ast",
+          "status": "failed",
+          "diffs": [],
+          "evidence": [],
+          "error": {
+            "code": "budget_exceeded",
+            "message": "the child used all 8 steps",
+            "data": {
+              "limit": "max_steps",
+              "max": 8,
+              "used": 8
+            }
+          }
+        },
+        {
+          "key": "printer",
+          "run": "port/3/printer",
+          "status": "cancelled",
+          "diffs": [],
+          "evidence": [],
+          "error": {
+            "code": "cancelled",
+            "message": "the run was cancelled: the host cancelled it"
+          }
+        }
+      ]
+    }
+  }
+}
+```
 
 <!-- fixture: fixtures/valid/controller/DecideRequest/tool-value-with-evidence.json -->
 ```json
@@ -1232,6 +1332,18 @@ and returns their results.
 | `type` | `"join"` | yes | Always `"join"`. |
 | `runs` | array of RunId | no | Children to wait for. Absent means every child that has not been joined. |
 
+`spawn` (revision 1.4): the runtime checks every child specification before it creates any child (section
+10.11). It then creates every child of the action, including those that must wait for a slot, and the event
+names each with the run ID the runtime gave it. The runtime derives these IDs deterministically, so that a
+`spawn` executed again after a crash creates no run twice. Like every identifier, they are opaque: the
+reference runtime uses `<effect>/<key>` (for the key `tests` of the `spawn` whose effect ID is `fix-42/3`,
+`fix-42/3/tests`), and a host or controller MUST NOT parse them.
+
+`join` (revision 1.4): waits until every child it names has ended. `runs` must name children of this run that
+were not joined yet. Without `runs`, it waits for every child not joined yet; with no such child it returns
+`{"children": []}` at once. There is no deadline of its own: the parent's `max_elapsed_ms`, the children's
+limits and the host bound the wait.
+
 **`emit`** (capability `emit`) is not an action but a member of the reply. Each item becomes a durable
 host-facing event of type `custom` (section 8.14), published before the action is dispatched.
 
@@ -1384,8 +1496,8 @@ the same section. Each replays the fixtures of [`fixtures/journal/`](fixtures/jo
 #### 6.8.1 Replay
 
 A *script* is a function of the task input that performs actions through a context: `model`, `tool`, `input`
-and `checkpoint` return the outcome of the action, `emit` publishes a custom event, and the script ends with
-`finish` or `fail`. Every decide request runs the script **from the beginning** against the journal:
+and `checkpoint`, and `spawn` and `join` (section 6.8.9), return the outcome of the action, `emit` publishes a
+custom event, and the script ends with `finish` or `fail`. Every decide request runs the script **from the beginning** against the journal:
 
 1. The n-th action the script asks for (counting from 0) is compared with journal entry n. When the entry
    records the same action, the context returns the recorded outcome at once: the `value` (and, for `tool`,
@@ -1394,8 +1506,8 @@ and `checkpoint` return the outcome of the action, `emit` publishes a custom eve
    reply's state is the journal and `pending`, the action just proposed.
 3. When the script ends, its ending becomes the reply's action (section 6.8.6) and the state has no `pending`.
 
-Two actions are the same when they have the same `type`, the same `name` (both absent for `input` and
-`checkpoint`) and the same `args` digest (section 6.8.4). A script MUST be deterministic: given the same task
+Two actions are the same when they have the same `type`, the same `name` (both absent for every type but
+`model` and `tool`) and the same `args` digest (section 6.8.4). A script MUST be deterministic: given the same task
 input and the same outcomes it asks for the same actions in the same order. It MUST NOT branch on anything the
 journal does not record (the clock, random numbers, the environment, files, the network). A replay that asks
 for something other than what the journal records is detected, not continued (section 6.8.7).
@@ -1417,7 +1529,7 @@ when:
 
 * the state has a member other than `journal` and `pending`;
 * `journal` is present and is not an array, or an item of it is not an object whose `type` is one of `model`,
-  `tool`, `input` and `checkpoint` and whose `args` is a Digest;
+  `tool`, `input`, `checkpoint`, `spawn` and `join` and whose `args` is a Digest;
 * `pending` is present and is not an object with such a `type` and `args`.
 
 A `null` `journal` or `pending` is such a case. A script controller MAY fail with `bad_journal` on any other
@@ -1432,10 +1544,10 @@ members whose value is `null`, except `value`:
 <!-- members: schema/controller.schema.json#/$defs/JournalEntry -->
 | Member | Type | Required | Meaning |
 |---|---|---|---|
-| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` | yes | The action, and the event that answered it. |
+| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` \| `"spawn"` \| `"join"` | yes | The action, and the event that answered it. |
 | `name` | Name | no | The model role or the tool. Present in `model` and `tool` entries only. |
 | `args` | Digest | yes | Digest of the action's arguments (section 6.8.4). |
-| `value` | any JSON | no | The value of the event: model output, tool output, the host's response, or `{}` for a checkpoint. |
+| `value` | any JSON | no | The value of the event: model output, tool output, the host's response, `{}` for a checkpoint, or the children of a `spawn` or `join`. |
 | `error` | Error | no | The error of the event. |
 | `evidence` | array of BoundEvidence | no | Evidence of a `tool` entry with a `value`, when the event carried evidence. |
 
@@ -1446,12 +1558,12 @@ Exactly one of `value` and `error` is present. `value: null` is a value. A reade
 <!-- members: schema/controller.schema.json#/$defs/JournalPending -->
 | Member | Type | Required | Meaning |
 |---|---|---|---|
-| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` | yes | The action type. |
+| `type` | `"model"` \| `"tool"` \| `"input"` \| `"checkpoint"` \| `"spawn"` \| `"join"` | yes | The action type. |
 | `name` | Name | no | The model role or the tool. Present for `model` and `tool` only. |
 | `args` | Digest | yes | Digest of the action's arguments (section 6.8.4). |
 
-The journal records only actions that have an outcome. `finish` and `fail` end the run; `spawn` and `join` are
-reserved (section 6.8.9).
+The journal records only actions that have an outcome: `finish` and `fail` end the run and are not recorded.
+Entries of `spawn` and `join` are those of section 6.8.9 (revision 1.4, phase 3).
 
 #### 6.8.4 The arguments digest
 
@@ -1464,6 +1576,8 @@ form of an object, the same digest as `args_hash` (section 10.4):
 | `tool` | the action's `args` (`null` is `{}`), plus the member `"\u0000workspace"` with the workspace ID when the action names a `workspace` |
 | `input` | `{"prompt": <prompt>}`, plus `"schema"` with the action's `schema` when it has one |
 | `checkpoint` | `{"label": <label>}`, with `null` when the action has no label |
+| `spawn` | `{"children": <children>}`: the action's child specifications, as the action carries them |
+| `join` | `{"runs": <runs>}`, or `{}` when the action has no `runs` |
 
 The member name `"\u0000workspace"` starts with U+0000, so no argument of a tool can collide with it. The cases
 of [`fixtures/journal/args-digests.json`](fixtures/journal/args-digests.json) pin the digest, numbers and
@@ -1485,7 +1599,11 @@ strings included:
   {"type": "input", "prompt": "Which ending?", "schema": {"type": "string", "enum": ["happy", "sad"]}, "digest": "sha256:523b947e02f0025e2ec34306283f91c82f46c0df384614592e2d9e3b9ab240fa"},
   {"type": "input", "prompt": "", "schema": true, "digest": "sha256:63426022d32753292f6ddaf44fc44475f3efd32a1dd923ac5e6ed37f129e0070"},
   {"type": "checkpoint", "label": "after-plan", "digest": "sha256:2b56c761ba95b8be977e0f23bbd0dd1e346a4376753ec7184cb927ab438d6e28"},
-  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"}
+  {"type": "checkpoint", "digest": "sha256:fc60fff01a07ef93323c650f9a0e1c84bdbfad70c45ecf85389663a8be704677"},
+  {"type": "spawn", "children": [{"key": "lexer", "input": {"part": "lexer"}}], "digest": "sha256:dd487e4e33e5f2ad4e7a6435529241390ef0f3d54980445446f990bc2ac4cb73"},
+  {"type": "spawn", "children": [{"key": "ast", "controller": "reviewer", "input": null, "budget": {"max_steps": 20, "max_cost_usd": 0.5}, "grants": ["fs.read"]}, {"key": "lexer", "input": [1, "\u00e9"]}], "digest": "sha256:eb7829003d6bd68b9790589be920a36165fb529b2c58d7b1ab9c24d91b357d05"},
+  {"type": "join", "runs": ["port/3/lexer", "port/3/ast"], "digest": "sha256:a5062459423fc9ff9ab705ef3be90c24dc17d6b73b9192f6e949a6617ddd4091"},
+  {"type": "join", "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}
 ]
 ```
 
@@ -1534,7 +1652,7 @@ A script controller fails a decide request with an error reply (section 6.5), so
 | `not_deterministic` | `step` | A replayed action differs from journal entry `step` (counting from 0), or the script ended after `step` actions while the journal records more. |
 | `unexpected_event` | | The event does not answer the pending action (section 6.8.5). |
 | `bad_journal` | | The state is not a script's state (section 6.8.2). |
-| `bad_arguments` | | The script asked for an action it cannot describe: arguments that are neither an object nor `null`, a name that is not a Name, a workspace that is not a WorkspaceId, an input schema that is neither an object nor a boolean, or a custom event whose name is not a Name. The script does not see this as an error it could handle. |
+| `bad_arguments` | | The script asked for an action it cannot describe: arguments that are neither an object nor `null`, a name that is not a Name, a workspace that is not a WorkspaceId, an input schema that is neither an object nor a boolean, a custom event whose name is not a Name, a `spawn` whose `children` is not a non-empty array of child specifications (section 6.4), or a `join` whose `runs` is empty, names a run twice or holds a value that is not a RunId. The script does not see this as an error it could handle. |
 | `awaited_outside` | | The script suspended on something other than an action of its context (in a language where that is possible). |
 | `journal_limit` | `limit`, `size` | The state of the reply would be longer than the bound. |
 
@@ -1545,7 +1663,9 @@ of a state is the length in bytes of the UTF-8 form of its RFC 8785 canonical fo
 compute the same way. The bound is 1 048 576 bytes by default; an implementation that lets it be configured
 clamps the value into 1 024 to 8 388 608. A reply whose state would be larger is not sent: the request fails
 with `journal_limit`, `data.limit` the bound and `data.size` the size. The state written for a `finish` that the
-gate rejected (section 6.8.5, step 4) is measured too. Large model outputs and tool values count in full.
+gate rejected (section 6.8.5, step 4) is measured too. Large model outputs and tool values count in full, and
+so do the values of `join`, with the children's outputs, diffs and evidence: a script that joins large outputs
+needs a larger bound, or joins fewer children at a time.
 
 #### 6.8.8 The reference script `journal-echo` and the fixtures
 
@@ -1558,6 +1678,9 @@ script controller in any language. Its input is `{"steps": [...]}`; it performs 
 | `{"do": "tool", "name", "args"?, "workspace"?}` | the action `tool` | `{"value": v}` plus `"evidence"` when the event carried evidence, or `{"error": e}` |
 | `{"do": "input", "prompt", "schema"?}` | the action `input` | `{"value": v}`, or `{"error": e}` |
 | `{"do": "checkpoint", "label"?}` | the action `checkpoint` | `{"value": {}}`, or `{"error": e}` |
+| `{"do": "spawn", "children"}` | the action `spawn` | `{"value": v}`, or `{"error": e}` |
+| `{"do": "join", "runs"?}` | the action `join`, with `runs` when the step has them | `{"value": v}`, or `{"error": e}` |
+| `{"do": "mcp_call", "server", "tool", "args"?, "max_rounds"?}` | the input loop below | what a `tool` step adds, for the outcome that ends the loop |
 | `{"do": "emit", "name", "value"?}` | emits the custom event `name`, with `data` the `value` when the step has one | nothing |
 | `{"do": "success", "output", "workspace"?}` | ends with `finish` | |
 | `{"do": "blocked", "reason", "data"?}` | gives up (section 6.8.6) | |
@@ -1566,6 +1689,30 @@ script controller in any language. Its input is `{"steps": [...]}`; it performs 
 An action step may carry `"on_error": "raise"`: an error outcome is then not added to the results but ends the
 script as an action error it did not handle (section 6.8.6). Without it (`"record"`, the default) the error is
 added to the results. When the steps run out, the script succeeds with the output `{"results": [...]}`.
+
+`mcp_call` is the loop of the script helpers for a tool of an MCP server that asks for input while it runs (the
+reference runtime's MCP adapter describes the failure and the companion tool; revision 1.4, phase 3). It
+performs the `tool` action `mcp.<server>.<tool>` with `args`. While the outcome is an error with code
+`tool_failed` and `data.reason` `input_required`, it answers one round, at most `max_rounds` rounds (default 8,
+clamped into 1 to 64):
+
+1. When `max_rounds` rounds have been answered, the step ends with the error `{"code": "blocked", "message":
+   "the MCP server <server> kept asking for input after <n> rounds"}`, `<n>` being `max_rounds`.
+2. It reads `data.continuation` (a string) and `data.input_requests` (an object with at least one member). Each
+   request is `{"kind": "elicitation", "prompt", "schema"?}`, with a string `prompt` and a `schema` that is an
+   object or a boolean (`null` is absent), or `{"kind": "sampling", "role", "request"}`, with a Name `role` and
+   an object `request`; other members are ignored. If any of this is missing or of another shape, the loop
+   ends with the `input_required` error as it is.
+3. For each key of `input_requests`, in the order of RFC 8785 (by UTF-16 code units), it performs the `input`
+   action with the request's `prompt` and its `schema` when it has one (`elicitation`), or the `model` action on
+   the request's `role` with its `request` as `args` (`sampling`). The value of each is the response under its
+   key. An error of one of these actions ends the loop with that error.
+4. It performs the `tool` action `mcp.<server>` with `{"continuation": <continuation>, "responses": {<key>:
+   <value>, ...}}`. Its outcome is the next outcome of the loop.
+
+The outcome that ends the loop is the step's: what it adds to the results, or the error it raises with
+`"on_error": "raise"`. The data of `input_required` comes from the MCP server through the runtime's adapter, so
+no shape of it fails the decide request.
 
 Each file `fixtures/journal/<name>.jsonl` is a conversation: one line per decide request, `{"request": …,
 "reply": …}`, or `{"request": …, "error": {"code": "internal", "data": {…}}}` for a request that fails. A
@@ -1579,11 +1726,23 @@ independently: the schemas of every request and reply, that each reply's state i
 each `pending` records the action proposed with its digest, that every state is within the bound, and the error
 lines.
 
-#### 6.8.9 Reserved: `spawn` and `join`
+#### 6.8.9 Child runs: `spawn` and `join`
 
-Journal entries for the actions `spawn` and `join` (capability `children`) are reserved for a later revision.
-A script controller of revision 1.4 does not journal them, and a `pending` or entry with such a `type` is a
-`bad_journal`.
+A script controller that negotiates `children` (section 3.3) lets its script create child runs and wait for
+them (section 10.11). Their actions are journaled like the others (revision 1.4, phase 3):
+
+* A `spawn` entry is the `spawn` event with `args`: its `value` is `{"children": [{"key", "run"}, ...]}`, or its
+  `error` the refusal, for example `validation_failed` (section 10.11). Its `args` is the digest of
+  `{"children": [...]}`, the child specifications exactly as the action carries them (section 6.8.4).
+* A `join` entry is the `join` event with `args`: its `value` is `{"children": [ChildResult, ...]}`, or its
+  `error`. Its `args` is the digest of `{"runs": [...]}`, or of `{}` when the action names no `runs`.
+* Neither has a `name`. Replay compares their `type` and `args`, as for the other actions (section 6.8.1).
+* The runtime derives the run IDs of the children from the `spawn` (section 6.4), so a replay returns the IDs
+  the journal recorded, and a script may name them in a later `join`.
+* A `join` value counts in full against the journal bound (section 6.8.7).
+
+A script controller that does not negotiate `children` does not offer these actions to its script; a runtime
+refuses them from a controller that did not negotiate the capability (section 6.5).
 
 ## 7. Contract 3: runtime and adapter
 
@@ -2819,8 +2978,8 @@ section 8.13; a member in *italics* is optional. Full definitions are in
 | `context.assembled` | D | `effect`, `name`, *`builder`*, `items`, `bytes`, *`tokens`* | A context builder assembled the input of a model call. |
 | `effect.reconciled` | D | `effect`, `tool`, `outcome` | The engine determined what happened to an interrupted effect: after a restart, or when the process serving the call was lost during it. |
 | `budget.exceeded` | D | `limit`, `max`, `used` | A limit was reached. `run.failed` follows. |
-| `child.started` | D | `child`, `key`, *`effect`* | A child run was created. |
-| `child.finished` | D | `child`, `key`, `status` | A child run ended. |
+| `child.started` | D | `child`, `key`, *`effect`* | A child run was created by a `spawn`. A child that waits for a slot is created too (section 10.11). |
+| `child.finished` | D | `child`, `key`, `status` | The parent observed that a child run ended. Not emitted after the parent itself ended. |
 | `custom` | D | `name`, *`data`*, *`revision`* | The controller published an event with `emit`. |
 
 Ordering guarantees within one run, beyond `seq` order:
@@ -3443,11 +3602,29 @@ or cancellation for as long as the connection lives.
 | `max_tokens` | input plus output tokens of all model calls | after each model call |
 | `max_cost_usd` | reported cost of all model calls | after each model call |
 | `max_elapsed_ms` | active time: time spent in `running`, not in a waiting state and not while no process is active for the run | continuously; work in flight is cancelled |
-| `max_concurrency` | child runs executing at the same time | when children start; children beyond the limit wait |
+| `max_concurrency` | child runs admitted and not ended; a child waiting for an approval or an input keeps its slot | when children are created and when one ends; the others are created and wait, not driven; a runtime may admit fewer |
 
 Reaching one of the first four fails the run with `budget_exceeded` (`data.limit` names it). The event
 `budget.exceeded` precedes `run.failed`. The partial result is kept. `max_concurrency` never fails a run.
-The consumption of a child run counts against the limits of its parent as well as its own.
+The consumption of a child run counts against the limits of its parent as well as its own (revision 1.4 says
+how):
+
+* When a `spawn` executes, each child's `max_steps`, `max_tokens` and `max_cost_usd` is the value in its
+  specification, capped by what the parent has left. Without a value, it is an equal share of what the parent
+  has left, of which the parent keeps one share, and for `max_steps` also two steps, to join and to act on the
+  join.
+* A child's `max_elapsed_ms` is capped by the parent's remaining active time, and its `max_concurrency` by the
+  parent's.
+* The parent **reserves** these amounts: until it observes the child's end, they count as used by the parent.
+  The child's actual consumption then replaces them.
+* A `spawn` for which a capped value or a share falls below a limit's minimum fails with `validation_failed`,
+  `data.reason` `budget`, `data.bound` the member of `Budget` and `data.limit` the largest value the parent
+  could give.
+* The parent's `usage` includes the steps, tokens and cost of its ended children. Its `elapsed_ms` is its own,
+  because children run while the parent's time counts.
+* `budget_exceeded` of a parent carries the reserved part of `used` in `data.reserved`.
+* Tokens and cost are known only after a model call, so each run of a tree can exceed its own limit by its last
+  model call. Steps cannot be exceeded.
 
 Every request the runtime sends has a deadline: `config.deadlines.decide_ms` for `decide` (default 30 000),
 `model_ms` for model calls (default 300 000) and `tool_ms` for tool calls (default 120 000). If less active
@@ -3478,7 +3655,9 @@ time than that remains in the run's budget, the deadline is the remainder. `invo
    candidate revision.
 
 Evidence of a child run is returned to its parent in the `join` event and is added to the parent's ledger with
-its original binding. It counts at the parent's gate under the same rule: only for the identical revision.
+its original binding: its `call`, `effect`, `workspace` and `revision` identify objects of the child run. It
+counts at the parent's gate under the same rule: only for the identical revision, which section 10.10 makes
+comparable between a run and its descendants (revision 1.4).
 
 ### 10.10 Workspaces, revisions and handles
 
@@ -3491,8 +3670,9 @@ A run may have a *default workspace*, given by `task.workspace`:
 | `x_…` | Implementation-defined. |
 
 * A workspace has an identifier and, at every moment, a *revision*: an opaque identifier of its content state.
-  Within a run, **equal revision identifiers MUST denote identical content**, across all workspaces of the
-  run. Whenever content changes, the revision changes.
+  Within a run and its descendants (its child runs, transitively), **equal revision identifiers MUST denote
+  identical content**, across all their workspaces (descendants: revision 1.4). Whenever content changes, the
+  revision changes.
 * Within one store, a runtime SHOULD give equal content equal revision identifiers in every run, so that hosts
   and tools can compare revisions across runs; the reference runtime does (revision 1.4).
 * A tool MAY accept a revision produced in another run of the same store. It MUST then refuse a revision whose
@@ -3526,27 +3706,105 @@ event log and a result, and a host observes and resolves it under its own run ID
 
 * Its grants are the parent's, or the subset named in the child specification. A specification that names a
   grant the parent lacks is rejected: the `spawn` fails with `validation_failed` and creates no child.
-* Its limits are those in the child specification, each capped by what the parent has left. Whatever a child
-  consumes also counts against the parent.
-* It works on a workspace of its own, forked from the current revision of the parent's default workspace.
+* Its limits are those in the child specification, each capped by what the parent has left, or a share of it
+  (section 10.8). Whatever a child consumes also counts against the parent.
+* Its task is the specification's `input`, and its controller the one the specification names, else the
+  parent's. A child may therefore name any controller that the parent's controller configuration provides; a
+  name it does not provide fails the `spawn` with `data.reason` `unknown_controller`. A child negotiates
+  capabilities of its own: its parent's, intersected with what its controller declares.
+* It works on a workspace of its own, a private copy of the parent's default workspace at the revision that
+  workspace has when the `spawn` executes. That revision, with the same identifier, is the base revision of the
+  child's workspace (`run.started.workspace_revision`). A parent without a default workspace has children
+  without one.
 * It cannot use a tool, a model role or a policy its parent does not have.
 
-`join` waits for children to end and returns one `ChildResult` each, with the child's diffs and evidence, so
-that the parent can resolve conflicts and verify. A pending request of a child is resolved by the host under
-the child's run ID; the parent's status stays `running` meanwhile. Cancelling a parent cancels its children.
+The rest of this section is revision 1.4.
+
+*Validation.* Before it creates any child, the runtime checks every specification, in this order. The first
+failure fails the `spawn` with `validation_failed`, `data.stage` `input`, and the `data.path` and
+`data.reason` of the check, and no child is created:
+
+| Check | `data.path` | `data.reason` |
+|---|---|---|
+| The runtime's bounds on the children of one `spawn`, on the children of one run and on the depth of child runs; `data.bound` names the bound, `data.limit` is its value and `data.size` the number the `spawn` would reach. | `/children` for the first two, the empty pointer (the whole action) for the depth | `fan_out` |
+| Keys are unique within one `spawn`. | `/children/<i>/key` | `duplicate_key` |
+| Each grant is one the parent holds. | `/children/<i>/grants/<j>` | `grant_not_held` |
+| The controller is one the parent's controller configuration provides. | `/children/<i>/controller` | `unknown_controller` |
+| Each limit of section 10.8 can be given: `data.bound` is the member of `Budget`, `data.limit` the largest value the parent could give. | `/children/<i>/budget/<member>` for a value in the specification, `/children/<i>` for a share | `budget` |
+| No run that is not this `spawn`'s child already has the identifier the runtime derives for the child. | `/children/<i>/key` | `run_exists` |
+
+The reference runtime's bounds are its settings `children.per_spawn`, `children.per_run` and
+`children.depth`, which `data.bound` names.
+
+*Creation and admission.* A valid `spawn` creates every child at once, with one `child.started` each in the
+parent's log. At most `max_concurrency` children (section 10.8) are admitted and executed. The others wait
+until an admitted child ends: they are `running` with only `run.started` in their log. A waiting child
+consumes no active time, `resume` changes nothing for it, and a signal to it is queued for its first decision.
+
+*Join.* `join` waits for children to end and returns one `ChildResult` each, with the child's diffs and
+evidence, so that the parent can resolve conflicts and verify (sections 6.2, 6.4).
+* A `join` that names a run that is not a child of this run (a grandchild is not), or a child already
+  joined, fails with `validation_failed`, `data.path` `/runs/<i>` and `data.reason` `not_a_child` or
+  `already_joined`.
+* A `join` whose value would be larger than the runtime's bound fails with `validation_failed`, `data.path`
+  `/runs` (also when the action has no `runs`), `data.reason` `too_large`, `data.limit` and `data.size` in
+  bytes, and joins nothing; the controller can join fewer children at a time. The reference runtime's bound is
+  its setting `children.join_bytes`.
+* A child's `finish` output larger than the runtime's bound fails the child with `controller_failed`, whose
+  `data.cause` is `validation_failed` with `data.stage` `output`, `data.path` `/output` and `data.reason`
+  `too_large` (the reference runtime's bound: `children.output_bytes`).
+
+*Waiting for the host.* A pending request of a child is resolved by the host under the child's run ID. The
+parent's status stays `running` meanwhile, its active time counts, and its `pending` lists only its own
+requests.
+
+*End of the parent.* When a run ends, however it ends, the runtime cancels each of its children that has not
+ended: `run.cancelled`, with a `reason` that names the parent (the reference runtime: `the parent run <id>
+ended`). Cancelling a parent therefore cancels its children. A child that ends after its parent produces no
+`child.finished`, and what it consumes after the parent ended is not part of the parent's `usage`.
+
+*What the host sees.* `child.started` and `child.finished` in the parent's log, `run.started` with `parent`
+in the child's log, and each child's own log and `result` under its run ID.
 
 ### 10.12 Isolation
 
-A tool declares the isolation it requires (`none`, `process`, `sandbox`; section 5.2). Extensions linked into
-the runtime are trusted. Commands the runtime executes on behalf of a tool run through an executor with a
-scrubbed environment, a working directory confined to the workspace, a timeout and an output cap. If the
-runtime cannot provide the required level on the machine it runs on, the operation is disabled: the action
-fails with `isolation_unavailable` and nothing runs.
+A tool declares the isolation it requires (`none`, `process`, `sandbox`; section 5.2). What a runtime
+guarantees for a call at each level (revision 1.4):
 
-A tool served by a host (section 8.12) or a worker (section 13) runs in that peer's process, not in an executor
-of the runtime. The runtime applies the same check to the level such a tool declares, so a level the machine
-cannot provide disables the tool, but it does not contain the tool's execution: the declared level is the
-serving peer's own claim about how it runs its tool, and that peer is responsible for providing it.
+| Level | Guarantee |
+|---|---|
+| `none` | Nothing beyond the protocol. The tool may run inside a trusted process. |
+| `process` | The call runs in a separate process that the runtime started: a scrubbed environment, its own process group, a deadline after which the whole group is ended, and output caps. That process and everything it starts are ended with the runtime, however the runtime ends. |
+| `sandbox` | Everything of `process`, and also: no network; its own process namespace, so that nothing it starts outlives it; a file system that is read-only except the call's workspace directories and a private temporary directory; the home directory of the runtime's user replaced by an empty one; and no gain of privileges by executing a program. |
+
+Who provides the level:
+
+* **Extensions linked into the runtime** are trusted. Commands the runtime executes on behalf of a tool run
+  through an executor, with a working directory confined to the workspace, at the level the tool declares.
+* **Process workers** (section 9) are started by the runtime, which contains them: a worker runs, as a whole,
+  at the highest level that the tools it provides declare. A worker that provides a `sandbox` tool therefore
+  has no network for any of its tools; a tool that needs the network belongs in another worker. A sandboxed
+  worker can write only the workspaces of its run that exist when it starts and a private temporary directory.
+* **Tools served by a host** (section 8.12) **or a remote worker** (section 11.6) run in that peer, in a process
+  the runtime did not start and cannot contain. By default the runtime accepts the level such a tool declares
+  as the peer's claim about how it runs its tool, and that peer is responsible for providing it. A runtime's
+  settings MAY refuse such claims: a tool served by a host or a remote worker that declares `process` or
+  `sandbox` is then disabled with `isolation_unavailable` and `data.reason` `not_contained`.
+
+A level is available on a machine only if the runtime can provide every guarantee of it there; a runtime finds
+out by trying, and a level whose setup fails is not available. If the runtime cannot provide the level a tool
+requires on the machine it runs on, the operation is disabled: the action fails with `isolation_unavailable`,
+`data.isolation` the level, `data.tool` the tool and `data.reason` `machine`, and nothing runs. A `start` whose
+workspace is of a kind the runtime cannot provide fails with `isolation_unavailable` and `data.reason`
+`workspace` (section 8.3).
+
+*Platforms (the reference runtime).* `sandbox` is provided on Linux only. It is not available on Windows or
+macOS, where a tool that requires it fails with `isolation_unavailable` and `data.reason` `machine`. On Windows
+`process` is provided with job objects, through the crate `reins-sys`, which wraps the `win32job` crate in safe
+code: the runtime places itself in a job that ends every process in it when the runtime ends, however it ends,
+and every process it starts, with everything that process starts, is ended when its call ends or its deadline
+passes. The runtime enforces no resource limits on Windows: its settings `workers.limits` and `tools.limits`
+are refused there when the settings are loaded, naming the member.
 
 ### 10.13 Context provenance
 
@@ -4182,9 +4440,10 @@ status this section does not use.
    and a credential reaches a worker only through `{"from": "NAME"}`. Implementations SHOULD redact
    values that look like credentials from logs and traces, and exporting traces to a remote system is opt-in.
 6. **Confinement.** A tool MUST resolve every path against the root of its workspace handle and MUST refuse a
-   path that leaves it, including through `..`, absolute paths and symbolic links. A worker is a separate
-   process, not a sandbox: a worker tool that needs containment declares `isolation`, and the runtime disables
-   what it cannot contain.
+   path that leaves it, including through `..`, absolute paths and symbolic links. A tool that needs
+   containment declares `isolation`. The runtime contains the processes it starts (executor commands and
+   process workers) at the declared level, disables what it cannot provide, and MAY refuse the levels that
+   hosts and remote workers claim for the tools they serve (section 10.12; revision 1.4).
 7. **Identifiers are not secrets and not paths.** Identifiers and names are restricted to ASCII so that they
    cannot smuggle path separators with special meaning, control characters or bidirectional overrides into
    logs and file names. An implementation MUST NOT use an identifier as a file path without encoding it.
@@ -4475,3 +4734,7 @@ follows. Each is normative where it is stated above; the list is an index.
 | An HTTP run records its principal; the settings may restrict a principal to its own runs (others are `not_found`) and to listed remote workers (revision 1.4). | 11.2 |
 | Where runs are kept is a setting of the runtime process, not part of a run (revision 1.4). | 8.3, 9 |
 | Policies served by workers: worker capability `policies`, host capability `worker_policies`, `{"kind": "worker"}` policies; a worker announces the members a worker capability permits only after the response lists it, and an announcement that negotiates the capability without them keeps those in effect (revision 1.4). | 3.3, 7.2, 7.8, 9, 11.6 |
+| Child runs: validation in a fixed order, with its reasons and paths; every child created at once and admitted under `max_concurrency`, a child waiting for the host keeping its slot; the parent's budget reserved for its children, with shares for unnamed limits; join results, their order and bounds; the children of a run cancelled whenever it ends (revision 1.4). | 6.2, 6.4, 10.8, 10.11 |
+| Revision identifiers are comparable across a run and its descendants; joined evidence keeps the child's binding (revision 1.4). | 10.9, 10.10 |
+| Script controllers journal `spawn` and `join` like the other actions; `journal-echo` has steps for them and for the input loop of MCP tools (revision 1.4). | 6.8 |
+| The isolation levels are defined by what the runtime guarantees; process workers run contained at the highest level their tools declare; the levels that hosts and remote workers claim may be refused; `isolation_unavailable` says why a level is not provided; `sandbox` is not provided on Windows or macOS, and `process` on Windows uses job objects (revision 1.4). | 4.3, 5.2, 10.12, 12 |

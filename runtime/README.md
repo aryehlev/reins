@@ -73,7 +73,8 @@ reins-runtime [--settings FILE] [--store memory|sqlite:PATH] [--state-dir DIR]
               [--recover] [--lease-ms N] [--allow-endpoint URL]...
               [--allow-endpoint-key NAME=URL]... [--allow-key-env NAME]...
               [--allow-env-from NAME]... [--http ADDR] [--stdio]
-              [--http-address-file FILE] [--log]
+              [--http-address-file FILE] [--isolation-claims accept|refuse]
+              [--log]
 reins-runtime [--settings FILE] --store sqlite:PATH --compact
 reins-runtime --help | --version
 ```
@@ -92,6 +93,7 @@ reins-runtime --help | --version
 | `--http ADDR` | `http.listen` | Serve the HTTP binding on `ADDR`: `HOST:PORT`, `[IPv6]:PORT`, `localhost:PORT` or a port alone (on 127.0.0.1). A loopback address only. Port 0 picks a free port. The principals come from the settings file. |
 | `--stdio` | `http.stdio: true` | Serve the pipe on standard input and output as well as HTTP. |
 | `--http-address-file FILE` | `http.address_file` | Write the address the endpoint listens on to `FILE` (`127.0.0.1:41234` and a line feed, written atomically) once it listens; removed at shutdown. |
+| `--isolation-claims accept` / `refuse` | `isolation.peer_claims` | What the runtime does with the isolation level a tool of the host or of a remote worker declares ([Isolation claims](#isolation-claims-section-1012)). |
 | `--log` | `log: true` | Diagnostics on standard error. |
 | `--compact` | | Compact the SQLite store file the settings name (`--store sqlite:PATH` or `store`) (`SqliteStore::compact`: it also turns on the page reclaiming that `retention.reclaim_pages` uses, for a file created before revision 1.4), print `compacted sqlite:<path>: <n> bytes before, <m> bytes after` and exit with 0. No runtime may use the file meanwhile: a file in use is not compacted (`(in_use)`, exit status 1). Not with `--http`, `--stdio` or `--recover`; only `sqlite` settings of the settings file apply. |
 | `--help`, `-h` / `--version` | | Print the usage / `reins-runtime <version>` and exit with 0. |
@@ -112,9 +114,12 @@ A settings file is one JSON object; unknown members are refused, everything is o
   "log": false,
   "sqlite": {"allow_network_filesystem": false},
   "retention": {"workspaces_after_ms": 604800000, "runs_after_ms": 2592000000},
+  "children": {"per_spawn": 8, "depth": 2, "concurrency": 4},
+  "isolation": {"peer_claims": "accept"},
   "tools": {
     "checks": {"detect": "base", "timeout_ms": 600000},
-    "exec": [{"argv": ["cargo", "fmt", "--check"]}, {"argv": ["cargo", "test"], "extra_args": true}]
+    "exec": [{"argv": ["cargo", "fmt", "--check"]}, {"argv": ["cargo", "test"], "extra_args": true}],
+    "limits": {"cpu_seconds": 1800, "file_size_mb": 1024}
   },
   "models": {
     "allow_endpoints": [
@@ -124,7 +129,8 @@ A settings file is one JSON object; unknown members are refused, everything is o
     "allow_key_env": ["TEAM_ANTHROPIC_KEY"],
     "replay": {"recorded": {"file": "/var/lib/reins/coder.jsonl", "sequential": false}}
   },
-  "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"]},
+  "workers": {"hello_ms": 10000, "max_restarts": 3, "stop_ms": 2000, "allow_env_from": ["GOCACHE"],
+              "limits": {"open_files": 4096}},
   "mcp": {
     "servers": {
       "tracker": {
@@ -133,9 +139,16 @@ A settings file is one JSON object; unknown members are refused, everything is o
         "effects": ["net"],
         "tools": {"search": {"effects": [], "idempotent": true}}
       },
-      "scratch": {"command": ["/opt/scratch-mcp/bin/server", "--stdio"], "scope": "run"}
+      "scratch": {"command": ["/opt/scratch-mcp/bin/server", "--stdio"], "scope": "run"},
+      "docs": {
+        "url": "https://mcp.docs.internal.example/mcp",
+        "token": {"file": "/etc/reins/docs-mcp.token"},
+        "effects": ["net"],
+        "elicitation": true
+      }
     },
-    "init_ms": 10000
+    "init_ms": 10000,
+    "http": {"max_concurrent": 16}
   },
   "http": {
     "listen": "127.0.0.1:8411",
@@ -164,12 +177,22 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `retention.sweep_interval_ms` | integer, 1000 to 86400000 | `60000` | How often the sweeper runs while either period is set. |
 | `retention.sweep_batch` | integer, 1 to 10000 | `100` | How many runs one sweep handles in each pass (workspaces, runs); the next sweep goes on where it stopped. |
 | `retention.reclaim_pages` | integer, 0 to 1048576 | `4096` | How many free pages of the store file a sweep that removed runs gives back to the file system (`Store::reclaim`; SQLite files created by revision 1.4 or converted by `--compact`). 0 gives nothing back. |
+| `children.enabled` | bool | `true` | Offer the capability `children` (section 10.11, revision 1.4) in `hello` to hosts and workers ([Child runs](#child-runs-section-1011)). Off: no connection negotiates it, so no run can spawn. |
+| `children.per_spawn` | integer, 1 to 64 | `8` | The most children one `spawn` creates; more fail the `spawn` with `validation_failed`, `data.reason` `fan_out`. |
+| `children.per_run` | integer, 1 to 256 | `32` | The most children one run creates over its life. |
+| `children.depth` | integer, 1 to 8 | `2` | The largest depth of a child: a run at this depth cannot spawn. |
+| `children.concurrency` | integer, 1 to 64 | `4` | The most children of one parent admitted at once; a parent's `max_concurrency` admits fewer. |
+| `children.engine_active` | integer, 1 to 1024 | `64` | The most child runs this runtime drives at once. Each child starts the process workers of its configuration, so this bounds their number too. |
+| `children.output_bytes` | integer, 1024 to 8388608 | `1048576` | The largest `finish` output of a child run. |
+| `children.join_bytes` | integer, 65536 to 12582912 | `8388608` | The largest value of a `join` event. |
+| `isolation.peer_claims` | `"accept"` or `"refuse"` | `"accept"` | What a tool of the host or of a remote worker that declares the level `process` or `sandbox` is: its peer's claim (`accept`, as in revision 1.3), or disabled because the runtime does not contain it (`refuse`): a call fails with `isolation_unavailable`, `data.reason` `not_contained` ([Isolation claims](#isolation-claims-section-1012)). |
 | `results.result_bytes` | integer, 1048576 to 16711680 | `16711680` (16 MiB less 64 KiB) | The largest result of a run (`RunResult` as `result` returns it), which is also the largest page of `events`. A `finish` whose result would be larger fails the run with `controller_failed`, `data.reason` `result_too_large` (`data.limit`, `data.size`, `data.bound` `results.result_bytes`); so does a `fail` action or a controller's error reply whose `run.failed` or result would be larger, with the controller's error, without its `data`, as `data.cause`. The default keeps every `result` reply, final event and page of `events` within the 16 MiB line limit on both transports. |
 | `results.evidence_item_bytes` | integer, 1024 to 1048576 | `262144` | The largest evidence item a tool may return; a larger one fails the call with `validation_failed`, `data.reason` `evidence_limit`. |
 | `results.revision_evidence_bytes` | integer, 65536 to 8388608 | `4194304` | The most evidence one revision of a workspace may collect. |
 | `results.diff_files_bytes` | integer, 0 to 1048576 | `262144` | The longest list of files a diff reference carries; a longer one is left out and the host reads the files from the diff artifact. |
 | `tools.checks` | object | detection from marker files | Options of the built-in `check` tool, as `reins_tools::CheckTool::from_options` reads them: `detect` (`"base"`, `"current"`, `"off"` or a bool), `profiles` (explicit check profiles), `isolation` (`"process"`, `"sandbox"`, `"none"`), `timeout_ms`. |
 | `tools.exec` | array of `{"argv": [...], "extra_args": bool}` | `[]` | The argument vectors `exec.run` may run (an `ExecRule` each: a call must start with `argv`; further arguments only with `extra_args`). Empty: there is no `exec.run` tool. |
+| `tools.limits` | object | `{}` | The resource limits of the commands the built-in tools run (`exec.run`, `check`, git), applied by the resident launcher: `memory_mb` (16 to 1048576), `cpu_seconds` (1 to 2592000), `open_files` (16 to 1048576), `file_size_mb` (1 to 1048576), each optional ([Limits](#limits)). |
 | `models.allow_endpoints` | array of URLs or `{"url": URL, "key_env": [NAME, ...]}` | `[]` | The `base_url` values run configurations may set for `anthropic` and `openai`, each with the credential variables that may be sent to it (none for a bare URL; below). Each URL must be an `http` or `https` URL with a host and without credentials; trailing slashes are ignored. |
 | `models.allow_key_env` | array of variable names | `[]` | The variables a binding *without* `base_url` (the provider's own endpoint) may name in `api_key_env`, besides the provider's own: `ANTHROPIC_API_KEY` for `anthropic`, `OPENAI_API_KEY` for `openai` (below). |
 | `models.replay` | object: provider name → `{"file": path, "sequential": bool}` | `{}` | Extra model providers that answer from a recording (`reins_models::ReplayProvider`, the JSON Lines a `RecordingProvider` writes; format below): by request key, or in file order with `sequential`. No network, no credentials. A name may not be `anthropic` or `openai`. |
@@ -177,17 +200,30 @@ A settings file is one JSON object; unknown members are refused, everything is o
 | `workers.max_restarts` | integer ≥ 0 | `3` | How often a worker that exited is started again, per run and worker. |
 | `workers.stop_ms` | integer > 0 | `2000` | How long a worker has to exit after its standard input was closed before it is killed. |
 | `workers.allow_env_from` | array of variable names | `[]` | The variables of the runtime's environment that a worker's `{"from": NAME}` may copy. Any other `{"from"}` fails `start` with `denied`, `data.source` `settings`, `data.path` `/config/workers/<worker>/env/<KEY>`, `data.reason` `env_not_allowed`, whether the variable is set or not; a listed variable that is not set is `validation_failed` (section 9). |
+| `workers.limits` | object | `{}` | The resource limits of worker processes and of MCP servers started with a `command`, members and bounds as `tools.limits` ([Limits](#limits)). |
 | `mcp.servers` | object: server name → server (below) | `{}` | The MCP servers whose tools runs may use, as `mcp.<server>.<tool>` ([MCP servers](#mcp-servers)). A name is 1 to 64 of `A-Z a-z 0-9 _ -`, not starting with `-`. |
-| `mcp.servers.<name>.command` | non-empty array of strings | (required) | The argument vector, never run through a shell. The first item is looked up on the runtime's `PATH` unless it holds a path separator; a program that is not found fails the setup (exit status 1, `mcp.servers.<name>.command.0`). |
+| `mcp.servers.<name>.command` | non-empty array of strings | (required unless `url`) | The argument vector, never run through a shell. The first item is looked up on the runtime's `PATH` unless it holds a path separator; a program that is not found fails the setup (exit status 1, `mcp.servers.<name>.command.0`). Not with `url`. |
+| `mcp.servers.<name>.url` | string | absent | A server reached over Streamable HTTP instead of a process: an absolute `https` URL, or `http` to a loopback host; no user information, no fragment, at most 2048 bytes. Not with `command` or `env` (refused at `mcp.servers.<name>.url` and `.env`). |
+| `mcp.servers.<name>.token` | `{"file": PATH}` or `{"env": NAME}` | absent | The bearer token of a `url` server, read when the runtime starts (trimmed, 1 to 8192 visible ASCII characters) and sent to that server only. Never from the wire or a run configuration, never in an event, error, result or log line. The variable may not also be in `workers.allow_env_from`, `models.allow_key_env`, a `key_env` of `models.allow_endpoints`, an MCP server's `env` or the token sources of `http.principals`. Not with `command`. |
 | `mcp.servers.<name>.env` | object: variable → string or `{"from": NAME}` | `{}` | Added to the environment baseline of section 9. `{"from": NAME}` copies a variable of the runtime's environment; these settings are the operator's, so no allowlist applies, but the variable must be set (else the setup fails, `mcp.servers.<name>.env.<KEY>`). |
 | `mcp.servers.<name>.effects` | array of effect classes | every class | The effects of the server's tools that `tools` does not classify. What a server says about its tools (`readOnlyHint` and the like) never changes them. |
 | `mcp.servers.<name>.idempotent` | bool | `false` | Whether the server's tools may be sent again after the server exited during a call, unless `tools` says otherwise. |
 | `mcp.servers.<name>.tools` | object: MCP tool name → `{"effects": [...], "idempotent": bool}` | `{}` | Settings of single tools; each member is optional and falls back to the server's. |
-| `mcp.servers.<name>.scope` | `"runtime"` or `"run"` | `"runtime"` | `runtime`: one process serves every run. `run`: each active run gets a process of its own. |
+| `mcp.servers.<name>.scope` | `"runtime"` or `"run"` | `"runtime"` | `runtime`: one process serves every run. `run`: each active run gets a process of its own (with `url`: a link of its own, for the session state of a legacy server). |
+| `mcp.servers.<name>.elicitation` | bool | `false` | Declare form and URL elicitation to the server (modern servers only): a tool may then ask for input, which the run's controller answers through the companion tool `mcp.<name>` ([MCP servers](#mcp-servers)). |
+| `mcp.servers.<name>.sampling` | `{"role": ROLE, "max_tokens": N}` | absent | Declare sampling (modern servers only): the controller answers with a `model` action on `role` and the companion tool. `max_tokens` 1 to 1000000, default 4096. |
+| `mcp.servers.<name>.roots` | bool | `false` | Declare roots and answer `roots/list` with the root of the call's workspace as a `file://` URI. Off by default: it discloses an absolute local path. |
+| `mcp.servers.<name>.input_rounds` | integer, 1 to 64 | `8` | How many rounds of input requests the client answers by itself within one call (roots), before the call fails. |
 | `mcp.init_ms` | integer > 0 | `10000` | How long starting a server may take: the process, the version probe, the handshake and listing its tools. |
 | `mcp.probe_ms` | integer > 0 | `3000` | How long the `server/discover` probe waits before the server is taken to be a legacy one and sent `initialize`. |
 | `mcp.stop_ms` | integer > 0 | `2000` | How long a server has to exit after its standard input was closed, and again after SIGTERM, before it is killed. |
 | `mcp.max_inline_bytes` | integer | `32768` | How many bytes of content a tool's value holds inline; larger content is stored as an artifact of the run. |
+| `mcp.continuations` | integer, 1 to 65536 | `1024` | How many calls that wait for input (an `input_required` continuation) are kept; the oldest is forgotten first. |
+| `mcp.continuation_ms` | integer, 1000 to 604800000 | `86400000` | How long a continuation may be used. |
+| `mcp.http.max_response_bytes` | integer, 1024 to 268435456 | `16777216` | The largest answer of a `url` server (a JSON body or one SSE event). |
+| `mcp.http.max_notifications` | integer, 0 to 1000000 | `10000` | The most notifications one call's SSE stream may carry. |
+| `mcp.http.max_concurrent` | integer, 1 to 256 | `16` | The most requests in flight to one `url` server. |
+| `mcp.http.connect_ms` | integer, 100 to 120000 | `10000` | How long connecting to a `url` server may take. |
 | `http` | object | absent | Serve the HTTP binding ([The HTTP endpoint](#the-http-endpoint-section-11)). Absent: the pipe only. |
 | `http.listen` | `HOST:PORT` | `127.0.0.1:8411` | The address. Anything but a loopback address is refused (exit status 2): the endpoint speaks plain HTTP. |
 | `http.stdio` | bool | `false` | Serve the pipe as well (one engine behind both). Off: HTTP only. |
@@ -264,8 +300,8 @@ so a test can write the file by hand; a call beyond the last line, like a call w
   4 096 bytes of its message, so that a host reading `events` until the run ends always sees `run.failed`.
 * **`hello` first, once.** Any other request before it fails with `conflict`, `data.reason` `hello_required`; a
   second `hello` with `conflict`, `data.reason` `hello_repeated`. The version is the highest both sides speak (else
-  `unsupported_version` with `data.supported`). The runtime offers every capability of version 1 except
-  `children`; the connection's set is the base set plus what both offered. `hello` is handled before the next line
+  `unsupported_version` with `data.supported`). The runtime offers every capability of version 1 (`children` unless
+  `children.enabled` is false); the connection's set is the base set plus what both offered. `hello` is handled before the next line
   is read, so requests pipelined after it see its outcome. The reply's `runtime` is `{"name": "reins", "version":
   <crate version>}`. A name listed twice in one list of `provides` fails `hello` with `invalid_message` and
   `data.path` at the second one.
@@ -373,21 +409,29 @@ per run and worker. An entry of kind `remote` starts no process and gets nothing
   string holds an unpaired surrogate escape (for example from a Python worker that read a file name with
   `surrogateescape`) is not malformed: it fails only its call (`invalid_message` with `data.path`), and the
   worker keeps running.
-* **Process group.** On Unix each worker leads a process group of its own. When the worker exits, is killed, or
-  the runtime drops it, the whole group is killed: nothing a worker started outlives it.
-* **Death of the runtime.** A runtime that is killed (SIGKILL) or crashes cannot stop anything, and a kill of
-  the host's process group does not reach workers, which run in groups of their own. On Linux the binary
-  therefore starts every worker through itself (`/proc/self/exe --launch-worker <runtime pid> -- <program>
-  ...`, an internal form): the launcher asks the kernel to send it SIGKILL when the runtime dies
-  (`PR_SET_PDEATHSIG`, which survives `exec`), checks that the runtime is still its parent, and executes the
-  worker in its place, with the environment, streams and process group the runtime set. So a worker busy in a
-  long call, or one that ignores the end of its input, does not go on acting on a workspace while another
-  process recovers the run. Processes a worker starts are its own to end the same way (examples/port's
-  parity worker gives its builds `PR_SET_PDEATHSIG`): a worker killed by the kernel cannot kill its group.
-  An embedder of `serve` gets this only with `RuntimeOptions::with_worker_launcher` and a program that passes
-  the arguments after `--launch-worker` to `launch_worker`; otherwise workers are started directly and
-  outlive a killed runtime until they see their input end. On other platforms workers are always started
-  directly.
+* **Resident launcher** (section 10.12, revision 1.4). Every worker is started through the resident launcher of
+  `reins_tools::launch`: the `reins-runtime` binary itself (`RuntimeOptions::worker_launcher`; the binary calls
+  `reins_tools::launch::dispatch()` first in `main`). The launcher applies `workers.limits`, disables core dumps,
+  starts the worker as its child in a process group it leads (Unix), and stays resident: it polls its parent
+  every 100 ms and kills the whole group when the runtime is gone, however the runtime ended (SIGKILL included).
+  When the runtime kills a worker, and once a worker has exited, whatever is left of its group (test runners it
+  started, for example) is killed too, so a stopped worker leaves nothing running. On Windows the runtime itself
+  is in a kill-on-close job object and each launcher holds one for the tree it starts ([Platforms](#platforms)).
+  An embedder of `serve` that sets no launcher starts workers directly: they then outlive a runtime that is
+  killed until they see their input end, `workers.limits` is refused at setup, and the level `sandbox` is not
+  available.
+* **Sandbox** (Linux, revision 1.4). A worker whose tools declare the isolation level `sandbox`, on a machine
+  where the launcher's sandbox works (`reins_tools::Executor::sandbox_available`), runs in the sandbox as a whole:
+  no network, its own PID namespace, a file system that is read-only except the workspace copies of the state
+  directory (`<state_dir>/workspaces/runs`) and a private temporary directory, the home directory hidden. So a
+  worker that declares one sandboxed tool loses the network for all of its tools. With a handshake the worker
+  first starts at the level `process` and answers `hello`; if its tools declare `sandbox`, it is stopped and
+  started again in the sandbox, where it must answer `hello` exactly as before (otherwise `start` fails with
+  `validation_failed` at `/config/workers/<name>`, "answered hello differently in the sandbox than outside it").
+  The level is then remembered for its argument vector and environment (`SANDBOX_MEMO`, 256 entries, the least
+  recently used forgotten), so later runs start it in the sandbox at once. Without a handshake its configured
+  `provides` decides at once. Its tools are contained at the levels it was started at (`Tool::contained`): a tool
+  declaring `sandbox` of a worker that could not be sandboxed fails with `isolation_unavailable`.
 * **Stopping.** The runtime closes the worker's standard input, waits `workers.stop_ms`, then kills it (and its
   group). Requests in flight end with `internal`. At shutdown the runtime also waits for workers whose run was
   closing at that moment, and for the rest of each worker's standard error.
@@ -416,8 +460,8 @@ start one, it can only use the tools of the registered ones.
   down; the protocol is stateless, so this is the default. `run`: each active run has a process of its own,
   stopped when the run is no longer active here.
 * **Processes.** As for workers: no shell, the environment baseline plus `env`, a process group of its own (on
-  Unix), and on Linux the binary starts servers through its worker launcher, so a killed runtime takes its servers
-  with it. A server that exits is started again on the next call. Stopping closes its standard input, waits
+  Unix), started through the resident launcher with `workers.limits`, so a killed runtime takes its servers with
+  it. A server that exits is started again on the next call. Stopping closes its standard input, waits
   `mcp.stop_ms`, sends SIGTERM to its group, waits again, then kills the group. With `log`, its standard error is
   forwarded as `reins-runtime: [the MCP server <name>] stderr: <line>`, together with what the client notices about it
   (log messages it sends, requests it makes, late replies); otherwise both are discarded.
@@ -427,6 +471,84 @@ start one, it can only use the tools of the registered ones.
   `tool_failed`, arguments the server refuses with `validation_failed`, a server that exits during a call with
   `unknown_outcome` unless the tool is idempotent (then the call is sent once more to a new process). The
   [reins-mcp README](../adapters/mcp/README.md) lists every shape and error.
+* **Servers over HTTP.** A server with `url` is reached over Streamable HTTP (MCP 2026-07-28, falling back to the
+  initialization-based transport of 2025-11-25) with its `token` as a bearer token, read once when the runtime
+  starts; the token goes to that server only and never into an event, error, result or log line. `mcp.http.*`
+  bounds the answers, notifications, requests in flight and connection time. A server that refuses the token
+  refuses `start` like a server that cannot be started.
+* **Input requests** (revision 1.4). With `elicitation` or `sampling` set, the server may ask for input during a
+  call. The call then fails with `tool_failed`, `data.reason` `input_required`, `data.continuation`
+  (`mc_` and 32 hex digits) and `data.input_requests` (by key: `{"kind": "elicitation", "mode", "prompt",
+  "schema"}` or `{"kind": "sampling", "role", "request"}`). The run's controller answers each request (an `input`
+  action with the prompt and schema, or a `model` action on the role) and calls the companion tool `mcp.<server>`
+  with `{"continuation": ..., "responses": {<key>: <response>}}`, which continues the call; a run lists
+  `mcp.<server>` in `config.tools` like any tool. `reins_core::script::ScriptContext::mcp_call` and the bindings'
+  script controllers do this loop. A continuation is single-use, bound to its run, kept for `mcp.continuation_ms`
+  and at most `mcp.continuations` of them. Roots are answered inside the call when `roots` is set (off by
+  default, since it discloses a local path); a server that sends a kind of request the settings did not declare
+  fails the call with `data.reason` `undeclared_input`.
+
+## Child runs (section 10.11)
+
+The runtime offers the capability `children` (revision 1.4) to hosts in `hello`, and to process and remote
+workers, unless `children.enabled` is false. A controller that negotiated it may `spawn` child runs and `join`
+them; the engine runs them in this process with the bounds of `children.*` (`reins_core::engine::ChildSettings`).
+Children work the same way over the pipe and over HTTP.
+
+* **IDs.** A child's run ID is `<parent>/<revision>/<key>`: the `spawn`'s effect ID and the key the controller gave
+  it. A host reads a child like any run (`events`, `result`, `cancel`); a child that is not final when its parent
+  ends is cancelled with it.
+* **Workers.** A child's configuration names its own workers: process workers are started for the child (each
+  child counts against `children.engine_active`), remote workers are leased to as for any run.
+* **Marks.** A child inherits from its parent, in the commit that creates it: the origin mark `x-origin` (so a
+  child of a run started over HTTP is served nothing the pipe host serves, like its parent), the owner mark
+  `x-owner` (a principal with `"runs": "own"` reaches the children of its runs), and the announcement mark
+  `x-remote-worker/<w>` of each remote worker the child's configuration names. Lease marks (`x-lease/*`) are never
+  inherited. When the engine activates a child (admission) or a pipe operation reaches a stored run, the run's own
+  `x-origin` decides whether the pipe host serves it.
+* **Retention.** A child is never reclaimed alone: the sweeper skips runs that have a parent, and reclaims a root
+  once it and every descendant are final and old enough (`reins_core::store::eligible`): it releases the
+  workspaces of the root and of every descendant, then deletes the descendants children first
+  (`reins_core::store::descendants`), then the root. A sweep interrupted in a tree is finished by the next. A child
+  whose parent no longer exists is a root.
+
+## Isolation claims (section 10.12)
+
+The runtime contains what it starts itself: built-in tools run at the levels of `reins_tools::Executor`, process
+workers at the level they were started at (`process`, or `sandbox` after the restart above). A tool the host or a
+remote worker serves runs in a process the runtime does not control, so its `isolation` is the peer's claim. With
+`isolation.peer_claims` (or `--isolation-claims`) `accept`, the default, the claim stands, as in revision 1.3. With
+`refuse`, such a tool that declares `process` or `sandbox` is disabled: a call fails with `isolation_unavailable`,
+`data.reason` `not_contained`, `data.tool` and `data.isolation`, and the controller may go on with other tools. A
+tool that declares `none` is not affected.
+
+## Limits
+
+`workers.limits` (workers and MCP servers started with a `command`) and `tools.limits` (the commands of the
+built-in tools) are applied by the resident launcher before it starts the program: `memory_mb` (address space),
+`cpu_seconds` (CPU time over the life of the process; a worker that uses it up is ended by the kernel and
+restarted within `workers.max_restarts`), `open_files` and `file_size_mb`. An absent member leaves the limit the
+runtime has. A member the platform cannot enforce is refused when the settings are loaded, naming it
+(`tools.limits.memory_mb: macOS cannot enforce this limit; remove it from the settings`): `memory_mb` on macOS,
+every member on Windows. Limits without a launcher are refused at setup.
+
+## Platforms
+
+Linux is where everything above is built and tested. Windows: built and linked (x86_64-pc-windows-gnu) plus
+clippy, no test run (Wine does not start); macOS: cargo check plus clippy only.
+
+* **Windows supervision** (`reins_runtime::supervision_plan`, `Os`, `Supervision`). The binary puts itself in a
+  kill-on-close job object when it starts (`RuntimeOptions::with_kill_on_exit_job(true)`,
+  `reins_sys::job::contain_current_process`, safe code over `win32job`), so every launcher, worker and server dies
+  with it however it ends; each launcher holds a job for the tree it starts (`ResidentJob`). If the runtime cannot
+  join a job (an outer job forbids it), it writes one line to standard error and goes on: workers then end when
+  their input closes (`StdinOnly`). An embedder without a launcher gets a kill-on-close job per process, assigned
+  right after it started (`ChildJob`). On Unix the launcher's parent watch does the same (`ProcessGroup`);
+  without a launcher only the end of input stops a worker (`StdinOnly`).
+* **Signals on Windows.** Ctrl-C, Ctrl-Break, closing the console window, log-off and shutdown stop the runtime
+  as SIGTERM and SIGINT do on Unix.
+* **Not on Windows.** `workers.limits` and `tools.limits` are refused at load: a job object could enforce some of
+  them, but that is not built (point 5 of section 10.2 of the build plan is not done). The sandbox is Linux only.
 
 ## Where names come from
 
@@ -455,7 +577,7 @@ provides is `validation_failed` at stage `config`, as the engine reports it.
 | Models | `reins_models::Router::builtin()`: `anthropic` and `openai` (which needs a `base_url` in its binding, so the allowlist must list it), plus the providers of `models.replay`. Credentials are read by the adapters from the runtime's environment (see the [reins-models README](../adapters/models/README.md)). |
 | Controllers | `one-pass`, `repair`, `coding.repair`, `coding.review`. |
 | Context builders | The engine's `default`, and `coding.repo` (`reins_coding::RepoContext`; the constant `reins_runtime::builtins::REPO_CONTEXT`). |
-| Isolation | The levels `reins_tools::Executor::available()` finds on this machine (`none`, `process`, and `sandbox` where `unshare` works). |
+| Isolation | The levels `reins_tools::Executor::available()` finds on this machine: `none`, `process`, and `sandbox` on Linux when the resident launcher is set and its sandbox works here (`--sandbox-exec`, `reins_tools::sandbox`). Commands of the built-in tools run through the launcher with `tools.limits`. |
 
 ## Model endpoint allowlist
 
@@ -732,7 +854,9 @@ its environment: it holds only what the requests carry.
   no marker), and, when it removed runs, gives up to
   `retention.reclaim_pages` free pages of the store file back (`Store::reclaim`). Each pass handles at most
   `retention.sweep_batch` runs and goes on where it stopped the next time; a sweep interrupted between releasing a
-  run's workspaces and removing the run is finished by the next. A run the store does not let go of (a hook of
+  run's workspaces and removing the run is finished by the next. Child runs go with their root
+  ([Child runs](#child-runs-section-1011)): a run with a parent is skipped, and a root is reclaimed with every
+  descendant, workspaces first, then the descendants children first, then the root. A run the store does not let go of (a hook of
   the store says it is still needed, `reins_core::store::eligible`) is skipped. The log has a line only for a
   sweep that changed something: a run whose workspaces an earlier sweep released is asked again (the pass
   starts over from the first run), but is not counted again.
@@ -744,10 +868,11 @@ its environment: it holds only what the requests carry.
 | `serve(reader, writer, RuntimeOptions) -> Result<(), RuntimeError>` | Serve one host connection until the end of input, then shut down cleanly. `reader: AsyncRead`, `writer: AsyncWrite`, both `Unpin + Send + 'static`. |
 | `serve_until(reader, writer, RuntimeOptions, shutdown)` | The same, also stopping when `shutdown` (a `Future<Output = ()>`) completes. With `http` in the settings it serves the HTTP endpoint next to the pipe. |
 | `serve_http_until(RuntimeOptions, shutdown)` | Serve the HTTP endpoint alone (`http` must be set) until `shutdown` completes; with `recover`, recover the store's runs at start. |
-| `RuntimeOptions { settings, store, worker_launcher, http_listener, clock }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)`, `.with_http_listener(std::net::TcpListener)`, `.with_clock(Arc<dyn Clock>)` | What `serve` needs; `clock` is the clock of the engine, the startup recovery and the retention sweeper (the system clock by default; tests use a `ManualClock`); `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` (Linux) is the program every worker is started through so that it dies with the runtime (the binary sets `/proc/self/exe`; `None`, the default, starts workers directly); `http_listener` (an `HttpListener`) is a socket, already bound to a loopback address, to serve the endpoint on instead of binding `http.listen` (a listener on any other address is refused with `RuntimeError::Setup`, as `http.listen` is). |
-| `LAUNCH_WORKER`, `launch_worker(args) -> String` (Linux) | The launcher's side: a program whose first argument is `--launch-worker` passes the rest to `launch_worker`, which sets `PR_SET_PDEATHSIG` and executes the worker, returning only the reason it could not. |
+| `RuntimeOptions { settings, store, worker_launcher, kill_on_exit_job, http_listener, clock }`, `RuntimeOptions::new(settings)`, `.with_store(Arc<dyn Store>)`, `.with_worker_launcher(path)`, `.with_kill_on_exit_job(bool)`, `.with_http_listener(std::net::TcpListener)`, `.with_clock(Arc<dyn Clock>)` | What `serve` needs; `clock` is the clock of the engine, the startup recovery and the retention sweeper (the system clock by default; tests use a `ManualClock`); `store` replaces the store the settings name (to embed the runtime, or to serve several connections over one store); `worker_launcher` is the resident launcher every worker, MCP server and built-in tool command is started through: a program that calls `reins_tools::launch::dispatch()` first in `main` (the binary sets itself; `None`, the default, starts them directly, refuses limits and has no `sandbox`); `kill_on_exit_job` (Windows) puts the runtime in a kill-on-close job object at start (the binary sets it; ignored elsewhere); `http_listener` (an `HttpListener`) is a socket, already bound to a loopback address, to serve the endpoint on instead of binding `http.listen` (a listener on any other address is refused with `RuntimeError::Setup`, as `http.listen` is). |
+| `supervision_plan(Os, launcher: bool, job_ok: bool) -> Supervision`, `Os::{Linux, MacOs, OtherUnix, Windows}`, `Os::current()`, `Supervision::{ResidentJob, ChildJob, ProcessGroup, StdinOnly}` | What ends the processes the runtime starts when it is gone ([Platforms](#platforms)), a pure function tested on every platform. |
+| `SANDBOX_MEMO` | `256`: how many worker command lines the runtime remembers as sandboxed. |
 | `RuntimeError::Setup(String)` | The runtime could not be set up. |
-| `Settings`, `StoreSetting`, `HttpSettings`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, McpSettings, McpServerSetting, McpScope, PrincipalSetting, RunScope, TokenSource, CorsSettings, HttpLimits, RetentionSettings, SqliteSettings}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
+| `Settings`, `StoreSetting`, `HttpSettings`, `settings::{ToolSettings, ModelSettings, AllowedEndpoint, ReplaySetting, WorkerSettings, LimitsSetting, ChildrenSettings, IsolationSettings, PeerClaims, McpSettings, McpServerSetting, McpHttpSettings, McpScope, PrincipalSetting, RunScope, TokenSource, CorsSettings, HttpLimits, RetentionSettings, SqliteSettings}` | The settings above. `Settings::from_json(text)`, `Settings::from_args(args) -> Invocation`, `Settings::check()`. |
 | `Invocation::{Serve, Compact { path, sqlite }, Help, Version}` | What a command line asks for. |
 | `settings::{USAGE, DEFAULT_HELLO_MS, DEFAULT_MAX_RESTARTS, DEFAULT_STOP_MS, DEFAULT_HTTP_LISTEN, DEFAULT_HTTP_MAX_WAIT_MS, DEFAULT_HTTP_LEASE_MS}` | The usage text and defaults. |
 | `builtins::REPO_CONTEXT` | `"coding.repo"`. |
@@ -759,33 +884,34 @@ writes to a host, and every message the test worker receives, is validated again
 
 | File | What it covers |
 |---|---|
-| `tests/host.rs` | `hello` (versions, capabilities, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
-| `tests/served.rs` | Host-served controllers (`controller` member), every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
+| `tests/host.rs` | `hello` (versions, capabilities, `children` offered unless `children.enabled` is false, `provides` checks), `hello_required`, the order of section 2.7 for malformed requests, connection faults, every host operation, unknown references, names provided twice, subscriptions and `unsubscribe`, concurrency. |
+| `tests/served.rs` | Host-served controllers (`controller` member), host tools declaring `process` disabled under `isolation.peer_claims` `refuse` (`isolation_unavailable`, `not_contained`) and invoked under `accept`, every rejection of section 6.5, mismatched replies, deadlines and late replies, `deadline_ms` in `decide` only with `deadline` negotiated and never more than what the budget leaves, host tools, models (`model.delta`) and policies (a query told the engine's wait, and sent `cancel` when its deadline passes or the run is cancelled), error restriction, cancellation, recovery on a new connection (missing controller, fewer capabilities, the `recover` setting). |
 | `tests/workers.rs` | The example controller workers in Python, TypeScript, Perl and jq (`examples/harness_demo/workers`) driving runs; a contract-breaking worker (`misbehave.py`); a tool worker (`tests/workers/tool_worker.py`) for the environment rules, start failures, `handshake: false`, restarts and resends (a resent `invoke` with its own `id` and what is left of `deadline_ms`; a resent `decide` with its `id` and less `deadline_ms`), a worker that exits in a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed` `unknown_outcome`), values that are not UTF-8 copied into a worker, `{"from"}` refused unless allowed, `unknown_outcome`, deadlines and `cancel`, malformed output, deltas, stopping; policies served by a process worker (revision 1.4): a query answered by the worker, one it does not answer (denied), a policy it does not provide (`validation_failed` at `start`), and a pipe host without `worker_policies` (`unsupported_capability`). |
-| `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the worker launcher, refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable). |
+| `tests/mcp.rs` | MCP servers (the fixture `adapters/mcp/tests/fixtures/mcp_server.py`): a run using their tools, a tool without configured effects needing every grant, one process shared by every run against one per run (and stopped with the run or the runtime), servers started through the resident launcher (the server's parent is the launcher, whose parent is the runtime; both end with it), refusals at `start` (a tool the server does not offer, one it lists but cannot be used, an unknown server, a server that cannot start), a tool the host provides as well, setup errors (a missing program, an unset `{"from"}` variable); a server reached over Streamable HTTP with its bearer token (`tests/support/mcp_http.rs` runs `adapters/mcp/tests/fixtures/http_server.py`); a script controller of `reins_core::script` on the host's side whose `mcp_call` meets `input_required`, asks the host with an `input` action and continues the call through the companion tool `mcp.fx`; roots not declared unless the settings enable them (`undeclared_input`), and the companion refused for a server without elicitation or sampling. |
 | `tests/mcp_adversarial.rs` | MCP servers against hostile settings and servers (also `hostile_server.py`): a tool whose effects the settings do not declare is denied with every grant and no policy, with rules for some effect classes, with every class allowed but one, with a rule for another tool, with a path rule, without a workspace, one grant short, when the run does not name it, and when the host is asked and says no; it runs only under a rule naming it (the server's records prove nothing else reached it); two servers with the same tool names and dotted names stay apart; the binary (through its launcher) gives a server the environment baseline and its `env` only, not the runtime's other variables; servers that crash in a call and then while starting again; a refused `start`, a cancelled and a failed run stop the servers they started; a runtime that stops with a call in flight, or while a server is starting, stops promptly and leaves no process behind. |
 | `tests/final_reads.rs` | `events` on a completed, failed or cancelled run returns at once whatever its `wait_ms`, at, beyond and before the last event; a run that is not final still waits. |
 | `tests/conformance/` | The Rust runner of `conformance/` (see its README); `mutants_are_caught` (scenarios fail against deliberately broken runtimes: an output relay that drops the end of a subscription, mangles text, forgets signals, misreports an unsupported version or a denial, or loses an event of the log; the same scenarios pass through the unchanged relay); unit tests of the runner (a `hold` reply waits for its `release` or a cancellation; a lease step that fails with a transport failure is sent again after a growing pause; `{gobin}` builds every Go main package into one directory); `files` (every scenario and results file satisfies its schema, broken ones do not; every committed result carries the digest of the scenario file as it is now; `conformance/tools/matrix.py` is deterministic, the committed `MATRIX.md` is what it generates, an outdated matrix or a stale result exits 1 and malformed inputs exit 2, and `raw` scenarios are counted apart from the packages' results). |
-| `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`. |
+| `tests/lifecycle.rs` | End of input and connection faults leave runs recoverable; workers stopped; `serve_until`; on Windows (built by `ci/cross-check.sh`, run on a Windows host) `workers_die_when_the_runtime_is_killed` (its worker runs under `python`, as Windows installs Python), the twin of the Linux test in `adversarial_process.rs`. |
+| `tests/containment.rs` | Linux, with the binary as the resident launcher: a worker whose tools declare `sandbox` is started at `process`, answers `hello`, is started again in the sandbox and remembered (the next run starts it there at once; a worker without such a tool never is); a worker that answers `hello` differently in the sandbox fails `start`; `workers.limits` reach workers and MCP servers (`open_files` read from `/proc/<pid>/limits`); limits without a launcher are refused at setup. |
 | `tests/replay.rs` | The four recorded exchanges of `protocol/fixtures/exchanges`, replayed with a host-served controller: every `decide` request equals the recording. |
-| `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers. |
-| `tests/allowlist.rs` | The model endpoint allowlist. |
+| `tests/builtins.rs` | A built-in controller with a replay provider, built-in tools in a disposable workspace of the state directory, the coding controllers; `exec.run` gets `tools.limits` through the launcher. |
+| `tests/allowlist.rs` | The model endpoint allowlist; `mcp_http_token_never_appears_in_events_logs_or_results` (the binary with `--log` and three MCP servers over HTTP, tokens from a file, from a variable, and one the server refuses: no token on standard output, in events, results, errors or the log, and each server got its own). |
 | `tests/adversarial_host.rs` | A host that does not read (reading pauses, bounded backlog), pipelined `artifact` and `events` (16 at a time, a long `wait_ms` takes no place), duplicate ids in flight, the bounds on requests and subscriptions, idempotent `unsubscribe`, many interleaved requests on a multi-threaded runtime, end of input inside a request, lines of exactly 16 MiB (LF and CRLF) and longer, input without a line feed, a table of lines that are not messages, strings with an unpaired surrogate escape (the request fails, the connection stays; one in the `id` is a fault), a task input nested 100 levels (accepted) and 101 and 125 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100, at the value: the floor of free-form values), messages deeper than 128 levels, up to 100 000 (the request fails at the first value too deep, the connection stays; without an `id` it is a fault), a result always fits the line limit on both transports (a `finish` at `results.result_bytes` completes, one byte more fails with `result_too_large` and the events stay readable; a `fail` action or a controller's error reply that fills a line fails with `result_too_large` and `run.failed` stays readable), `results.result_bytes` from the settings reaching the engine, and every error of section 8 where the specification puts it. |
 | `tests/adversarial_served.rs` | Host-served extensions: a reply sent twice (mismatched; the tool counts once), replies of the wrong kind or form, replies racing `cancel`, a `cancel` from another connection followed by a late reply, recovery on a connection without the controller, replies, stream items and decisions with an unpaired surrogate escape (only their request fails). |
 | `tests/adversarial_workers.rs` | Workers (`tests/workers/adversarial_worker.py`) that flood their standard error and output, write a line longer than 16 MiB or protocol messages in the wrong direction, ignore `cancel` and the end of their input, crash in a call that is not idempotent, leave processes of their own behind, or reply with an unpaired surrogate escape (the call fails, the worker stays). |
-| `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL (Linux). |
+| `tests/adversarial_process.rs` | The binary: SIGTERM during tool calls and while the host reads nothing, then a second process takes over; credentials planted in the runtime's environment appear in no message, event, error, log line, store, state directory or worker environment, and `api_key_env` naming any other variable, a key sent to another provider's or an endpoint's entry that does not list it, and a worker's `{"from"}` of a credential are `denied`; on Linux a worker cannot read the runtime's environment through `/proc` (as root the test drops the runtime's capabilities first, since a root runtime's workers could); a worker's standard error that is not text; a worker that ignores the end of its input, busy in a call, does not outlive a runtime killed with SIGKILL, nor does a process it started (Linux: the worker's parent is the launcher, whose parent is the runtime and whose process group holds both). |
 | `tests/binary.rs` | The binary: protocol-only standard output, silent standard error, `--log`, exit statuses, SIGTERM, a settings file, a run in a SQLite store that survives a SIGTERM and a SIGKILL of two processes and is finished by a third, `sqlite` settings checked, and `--compact` (the sizes printed; a store in use refused with exit status 1). |
 | `tests/http.rs` | The HTTP endpoint (a test client over plain TCP, `tests/support/http.rs`): every host operation; the status table; authentication without a token, with a wrong one, a malformed or doubled header, a token in the query, and for another principal; `resolve` recording the principal and refusing another identity unless trusted; bodies (16 MiB declared and sent, types, encodings, not JSON, a body on `GET`); the order of section 11.3 for paths, queries and versions; event streams to the final event, `Last-Event-ID` over `after`, heartbeats, a principal at its stream limit, a slow reader disconnected and resuming without a gap; long polls that wait, wake and answer a busy principal at once; requests in flight and connections; CORS; idle and slow connections; shutdown; `signal` needing the negotiated capability; a listener handed over on an address that is not loopback refused; a `start` the settings do not allow is `denied` with `data.source` `settings`. |
 | `tests/http_hardening.rs` | Attacks on the endpoint: clients that send requests and never read (every connection taken, then freed after `write_stall_ms`); smuggling (CL.TE, TE.CL, doubled, signed and oversized lengths, codings other than chunked, chunk-size overflow, folded headers, chunked HTTP/1.0); pipelining and HTTP/1.0; every route with missing, malformed, oversized, doubled and non-UTF-8 `Authorization`, a token of the other role and of another worker name, no token echoed; run, request and artifact IDs with encoded slashes, dots and other bytes; content types and codings; a task input nested 100 levels (accepted) and 101 and 126 (`invalid_message`, `data.reason` `too_deep`, `data.limit` 100), bodies deeper than 128 levels (`invalid_message` at the first value too deep, no `data.reason`); nesting to the limit, recovered after a restart on SQLite; `Last-Event-ID` that is garbage, of another run or ahead of the log; streams and leases whose client left; an event stream nobody reads (its connection freed after `write_stall_ms`); no answer over 16 MiB; a shutdown during stalled writers, an unread stream, waiting and held leases, a long poll, and a head and a body that never end. |
 | `tests/lease_hardening.rs` | Lease races: a reply at the instant of the expiry (answered once, or expired and answered by the next lease), concurrent replies to one lease, workers racing for requests, replies under another worker's name, the bound on leases in total, renewals racing the expiry of a call that is not idempotent (never leased twice), a request too large for a `Lease` (failed, never leased), a `cancel` racing a reply and a renewal, and a restart on SQLite with a call of a tool that is not idempotent leased and an event stream open (the call is not leased again, its outcome is unknown, the old lease is `unknown`, and the stream resumed with `Last-Event-ID` repeats and misses nothing). |
 | `tests/http_fixtures.rs` | Every state-independent fixture of `protocol/fixtures/http` replayed against the runtime: status, the headers listed, the error code and data, no token echoed; and, after the state they need, `events/not-own-run` (a run another principal started, as a principal with `"runs": "own"`) and `announce/policies` (the second announcement of a worker that serves a policy). |
 | `tests/http_process.rs` | The binary over HTTP (Unix): a run on SQLite waiting for approval, the runtime killed with SIGKILL and restarted with `--recover` on the same file; the client resolves the request, the remote worker announces again and the run completes; SIGTERM, the address file removed, no token in any file; bad settings stop the runtime before it listens without showing a token; with `log` on, tokens misused every way (the other role, nearly right, another scheme, two spaces, in the query, doubled), a resolution for another identity, a mismatched reply and an expired lease leave no token or `Bearer` in the log or the events; a worker name and version with line feeds, an escape sequence and a bidirectional override reach the log escaped, on one line. |
-| `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, and the pipe host reaches the runs of a principal limited to its own. |
+| `tests/mixed_mode.rs` | A runtime serving a pipe host and HTTP at once: a run started over HTTP is served nothing the pipe host serves (a tool or model only the host provides is unknown, a name the host and the remote worker both provide is the worker's, the call is leased), a recovery over HTTP of a run with the pipe host's controller fails, a run started over HTTP and recovered by the pipe host is still served nothing by it, the pipe host recovers its own run, the pipe host reaches the runs of a principal limited to its own, and a child of a run started over HTTP (`a_child_of_an_http_run_does_not_use_pipe_host_extensions`) calls the remote worker's tool, never the pipe host's. |
 | `tests/lease_restart.rs` | Durable leases across a restart on SQLite (two runtime processes on one file): a lease renewed after the restart, a delta, a reply that is applied (`effect.reconciled` `applied`, `tool.completed`) and its duplicate `answered`; a reply that arrives before the run is recovered; a lease without `durable_leases` (`unknown`); a restored lease that expires or is answered with an error (`unknown`); the bound `leases_total` on restored leases; another principal's steps on a restored lease (410 `unknown`); a run cancelled after the restart (409 `cancelled`, its place given back); renewals capped at the tool deadline; ended restored leases forgotten unless their reply may still be taken; a restored lease closed at the reconciliation's deadline (504 `deadline_exceeded`); crash cases with the store fault injector (`reins_core::testing::FaultyStore`): a crash once the `x-lease` mark is stored and before the `Lease` reaches the worker (`unknown`, never leased again, with and without `durable_leases`), and a crash at the commit of `tool.completed` after the worker's reply was acknowledged (`unknown` when the commit is lost, `applied` once when it took effect; never leased again). |
-| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown; policies served by a remote worker (revision 1.4): the double announcement, `provides.policies` without the capability refused, policy queries leased as `invoke` `policy:<name>` (denied once the worker announces again with an empty list of policies), and a restarting instance whose first announcement does not withdraw the policy that another instance serves (rule K). |
+| `tests/remote_workers.rs` | Remote workers: an expired lease back at the front of the queue and its late reply without effect; a leased `decide` with `deadline_ms`, less when it is leased again; an expired lease of a call that is not idempotent (`effect.reconciled` `unknown`, then `tool.failed`); renewals and cancellation; deadlines; a worker that crashes mid-lease (idempotent calls leased again, the others `unknown_outcome`); two workers competing; duplicate, mismatched, malformed and wrong-lease steps without effect, and a `delta` or `reply` that is a request (`op`) refused as on a pipe without effect; query parameters refused on every step; `Retry-After` on a 204 only, not on a `Lease` granted to a principal whose waits are full; deltas, tool errors and remote models; the lease limit per principal; a restart of the runtime with outstanding leases; the `remote_workers` capability on a pipe; a run mixing a process worker of a pipe host and a remote worker; shutdown; a remote worker's tool declaring isolation disabled under `isolation.peer_claims` `refuse`; policies served by a remote worker (revision 1.4): the double announcement, `provides.policies` without the capability refused, policy queries leased as `invoke` `policy:<name>` (denied once the worker announces again with an empty list of policies), and a restarting instance whose first announcement does not withdraw the policy that another instance serves (rule K). |
 | `tests/http_tenants.rs` | Run-scoped principals (revision 1.4): a principal with `"runs": "own"` finds every other run missing on every route that names a run, answered byte for byte as an unknown run, while its own runs and those of principals with `"runs": "all"` are reached; `resolve` checks the run before the identity; a run without an owner mark (started on a pipe or before revision 1.4) is missing for it; the origin, owner and announcement marks are part of the commit that creates the run; `remote_workers` denies a `start` naming another worker. |
 | `tests/recovery_takeover.rs` | Startup recovery and takeover (revision 1.4): with a manual clock, a run held by an owner of unknown state is recovered once its lease lapses, a run whose owner renews its lease or that another process took is left alone, and `run_owned` carries `retry_after_ms`; the binary on SQLite (Unix): a runtime killed with SIGKILL has its run taken over at once by a second process with `--recover`, wherever the tool step was killed, and without the owner locks the lease is honoured. |
-| `tests/retention.rs` | Retention (revision 1.4): the sweeper releases the workspaces of final runs, then removes the runs; a removed run is `not_found` on both transports; a sweep that removed runs gives pages of the SQLite file back. The sweeper's passes, cursor and an interrupted sweep are unit tests in `src/retention.rs`. |
+| `tests/retention.rs` | Retention (revision 1.4): the sweeper releases the workspaces of final runs, then removes the runs; a removed run is `not_found` on both transports; a sweep that removed runs gives pages of the SQLite file back. The sweeper's passes, cursor, an interrupted sweep and trees of child runs (reclaimed together, children first; a child never alone; an orphan as a root; a tree interrupted before its root finished by the next sweep) are unit tests in `src/retention.rs`. |
 
 The worker tests use `python3` and skip a language whose interpreter (`node` 22.6 or later, `perl`, `jq`) is not on
 `PATH`, saying so on standard error.
@@ -804,14 +930,16 @@ The worker tests use `python3` and skip a language whose interpreter (`node` 22.
 * `http.lease_ms` may be set below the 10 s section 11.6 recommends; small values are for tests.
 * Workers are per run: two runs naming the same command get two processes. MCP servers are shared unless their
   `scope` is `run`.
-* MCP servers are reached over stdio only (no Streamable HTTP), and the client declares no capabilities: servers
-  that ask for sampling, elicitation or roots get `method not found`, and a result that needs more input
-  (`input_required`) fails the call with `tool_failed`.
+* MCP servers ask for input only as far as their settings declare it (`elicitation`, `sampling`, `roots`); the
+  run's controller answers through the companion tool, not the runtime. Continuations live in the runtime's
+  memory: a restart forgets them, and a call that waited for input is then started again by the controller.
 * Policies are served by workers only with the worker capability `policies` (revision 1.4); a remote worker
   announces twice to serve them (section 11.6).
 * Retention removes what the store and the state directory hold for a run; it does not reach copies a host made
   (artifacts it downloaded, diffs it applied). The sweeper runs in every process that has the settings: on a store
   shared by several processes, set them in one.
-* `children` is not offered: the engine does not implement child runs yet.
+* The sandbox of a worker covers the whole worker, so it loses the network for all of its tools; its writable
+  set is every workspace copy of the state directory (`<state_dir>/workspaces/runs`), not only its run's.
+* `workers.limits` and `tools.limits` are refused on Windows (not built; see [Platforms](#platforms)).
 * The gaps found while building the runtime are listed in
   [docs/missing-primitives.md](../docs/missing-primitives.md#step-5-reins-runtime).

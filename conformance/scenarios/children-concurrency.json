@@ -1,0 +1,125 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-concurrency",
+  "category": "children",
+  "title": "max_concurrency 2 admits two of three children; the third starts when a slot frees, and the join keeps spawn order",
+  "description": "The parent spawns a, b and c with max_concurrency 2, and each child asks for an input. a and b are admitted and reach awaiting_input; c is created but waits for a slot, running with only run.started in its log, while a child that waits for the host keeps its slot. Resolving a ends it and admits c. The host then answers c before b, so the parent's child.finished events come in the order the children ended (a, c, b), while the join returns its results in spawn order (protocol sections 6.2, 10.8 and 10.11, revision 1.4).",
+  "spec": ["6.2", "6.4", "8.14", "10.8", "10.11"],
+  "capabilities": ["children", "input", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "pool": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "a", "controller": "asker", "input": "a"},
+                {"key": "b", "controller": "asker", "input": "b"},
+                {"key": "c", "controller": "asker", "input": "c"}
+              ]
+            }
+          },
+          {"expect": {"event": {"type": "spawn", "value": {"children": {"$len": 3}}}}, "action": {"type": "join"}},
+          {
+            "expect": {
+              "event": {
+                "type": "join",
+                "value": {
+                  "children": [
+                    {"key": "a", "status": "completed", "output": "first"},
+                    {"key": "b", "status": "completed", "output": "second"},
+                    {"key": "c", "status": "completed", "output": "third"}
+                  ]
+                }
+              }
+            },
+            "action": {
+              "type": "finish",
+              "output": [
+                {"$from": "/event/value/children/0/key"},
+                {"$from": "/event/value/children/1/key"},
+                {"$from": "/event/value/children/2/key"}
+              ]
+            }
+          }
+        ]
+      },
+      "asker": {
+        "decisions": [
+          {"expect": {"event": {"type": "start"}}, "action": {"type": "input", "prompt": {"$from": "/input"}}},
+          {"expect": {"event": {"type": "input"}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}
+        ]
+      }
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "pool",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "pool"}, "budget": {"max_concurrency": 2}}
+    },
+    {"op": "await", "run": "pool", "event": {"type": "step.decided", "action": {"type": "join"}}},
+    {"op": "await", "run": "pool/0/a", "status": "awaiting_input", "save": {"request_a": "/pending/0/id"}},
+    {"op": "await", "run": "pool/0/b", "status": "awaiting_input", "save": {"request_b": "/pending/0/id"}},
+    {
+      "op": "events",
+      "run": "pool/0/c",
+      "after": 0,
+      "note": "Two children wait for the host and keep their slots, so c is not driven.",
+      "types": ["run.started"],
+      "expect": {"events": [{"parent": "pool"}], "done": false}
+    },
+    {"op": "result", "run": "pool/0/c", "expect": {"status": "running", "pending": []}},
+    {"op": "resolve", "run": "pool/0/a", "request": {"$var": "request_a"}, "response": {"value": "first"}},
+    {"op": "await", "run": "pool", "event": {"type": "child.finished", "key": "a"}, "expect": {"child": "pool/0/a", "status": "completed"}},
+    {"op": "await", "run": "pool/0/c", "status": "awaiting_input", "note": "a ended, so c was admitted.", "save": {"request_c": "/pending/0/id"}},
+    {
+      "op": "events",
+      "run": "pool/0/b",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status"],
+      "expect": {"done": false}
+    },
+    {"op": "resolve", "run": "pool/0/c", "request": {"$var": "request_c"}, "response": {"value": "third"}},
+    {"op": "await", "run": "pool", "event": {"type": "child.finished", "key": "c"}, "expect": {"child": "pool/0/c", "status": "completed"}},
+    {"op": "resolve", "run": "pool/0/b", "request": {"$var": "request_b"}, "response": {"value": "second"}},
+    {"op": "await", "run": "pool", "status": "completed", "note": "The join lists the children in spawn order.", "expect": {"output": ["a", "b", "c"]}},
+    {
+      "op": "events",
+      "run": "pool",
+      "after": 0,
+      "types": [
+        "run.started", "step.decided", "child.started", "child.started", "child.started", "step.decided",
+        "child.finished", "child.finished", "child.finished", "step.decided", "run.completed"
+      ],
+      "expect": {
+        "events": [
+          {},
+          {},
+          {"key": "a", "child": "pool/0/a"},
+          {"key": "b", "child": "pool/0/b"},
+          {"key": "c", "child": "pool/0/c"},
+          {},
+          {"key": "a"},
+          {"key": "c"},
+          {"key": "b"},
+          {},
+          {}
+        ],
+        "done": true
+      }
+    },
+    {
+      "op": "events",
+      "run": "pool/0/c",
+      "after": 0,
+      "types": ["run.started", "step.decided", "input.requested", "run.status", "input.resolved", "run.status", "step.decided", "run.completed"]
+    },
+    {"op": "calls", "kind": "controller", "name": "asker", "expect": {"invoked": 6}}
+  ]
+}

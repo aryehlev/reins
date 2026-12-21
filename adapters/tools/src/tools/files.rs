@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use reins_core::call::{CancelToken, ProgressSink};
+use reins_core::error::errors;
 use reins_core::hash::digest;
 use reins_core::tool::{Reconciliation, Tool, ToolCall, ToolOutput};
 use reins_core::workspace::{Workspace, MAX_LIST_ENTRIES};
@@ -14,14 +15,14 @@ use reins_protocol::common::{
     ArtifactKind, ArtifactRef, BaseHashes, ChangeKind, EffectClass, FileChange, ToolSpec,
     WorkspaceKind,
 };
-use reins_protocol::ident::{Digest, RevisionId};
-use reins_protocol::ErrorObject;
+use reins_protocol::ident::{ArtifactId, Digest, RevisionId, RunId};
+use reins_protocol::{ErrorCode, ErrorObject};
 use serde_json::{json, Map, Value};
 
 use super::{
     artifact_schema, cut, digest_or_null, flag, integer, required, spec, string, workspace,
 };
-use crate::artifacts::{self, ArtifactSink};
+use crate::artifacts::{self, ArtifactSink, JoinedDiff, MAX_JOINED_DIFF_BYTES};
 use crate::error;
 use crate::fsutil;
 use crate::objects::Kind;
@@ -898,7 +899,8 @@ impl Tool for WriteTool {
 // workspace.apply_patch
 // ----------------------------------------------------------------------------------------
 
-/// `workspace.apply_patch`: apply a unified diff (plain, git format, or a verified diff).
+/// `workspace.apply_patch`: apply a unified diff (plain, git format, or a verified diff), given
+/// inline (`patch`) or as the diff of a child run this run joined (`diff_ref`, revision 1.4).
 ///
 /// The engine binds the call to the digest of every file the patch touches when it authorizes
 /// it (`ToolCall::base_hashes`, the same digests an approval names); the patch applies only on
@@ -906,6 +908,19 @@ impl Tool for WriteTool {
 /// Not idempotent: after an interruption, [`reconcile`](Tool::reconcile) compares the files
 /// with the recorded base digests (nothing happened) and with the content the patch produces
 /// from them (it happened) and answers `unknown` otherwise.
+///
+/// **`diff_ref`** (`{"run": <child>, "ref": <DiffRef.ref>}`): the diff is read through the
+/// artifact sink ([`ArtifactSink::joined_diff`]; [`StoreArtifacts`](crate::StoreArtifacts)
+/// reads it from the engine's store) and applied only when no file it touches (both sides of a
+/// rename) changed in this workspace since the diff's base revision, the revision the child was
+/// opened from. Otherwise the call fails with `stale_revision`: `data.paths` (the overlap,
+/// sorted), `data.expected` (the base revision) and `data.actual` (the current revision), and
+/// nothing changes. A file both sides changed is a conflict even when the changes are equal; a
+/// workspace that cannot diff against the base revision (another root) refuses with every
+/// touched path. The controller resolves a conflict, for example by spawning a child that
+/// merges both versions from the current revision. The patch is bound to the touched files'
+/// digests at the base revision, both when it is applied and when an interrupted call is
+/// reconciled.
 #[derive(Clone, Default)]
 pub struct ApplyPatch {
     artifacts: Option<Arc<dyn ArtifactSink>>,
@@ -931,11 +946,286 @@ fn parse_patch(args: &Map<String, Value>) -> Result<vdiff::Parsed, ErrorObject> 
     Ok(parsed)
 }
 
+/// The `diff_ref` argument: the child run and the reference of its diff; `None` without one.
+fn diff_ref_arg(args: &Map<String, Value>) -> Result<Option<(RunId, ArtifactId)>, ErrorObject> {
+    let Some(value) = args.get("diff_ref") else {
+        return Ok(None);
+    };
+    if args.contains_key("patch") {
+        return Err(error::invalid("give either patch or diff_ref, not both"));
+    }
+    let member = |name: &str| {
+        value
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                errors::validation_failed_at(
+                    "input",
+                    &format!("/diff_ref/{name}"),
+                    format!("diff_ref.{name} must be a non-empty string"),
+                )
+            })
+    };
+    let run = RunId::new(member("run")?).map_err(|problem| {
+        errors::validation_failed_at("input", "/diff_ref/run", problem.to_string())
+    })?;
+    let reference = ArtifactId::new(member("ref")?).map_err(|problem| {
+        errors::validation_failed_at("input", "/diff_ref/ref", problem.to_string())
+    })?;
+    if value.as_object().is_some_and(|object| object.len() != 2) {
+        return Err(errors::validation_failed_at(
+            "input",
+            "/diff_ref",
+            "diff_ref has exactly the members run and ref",
+        ));
+    }
+    Ok(Some((run, reference)))
+}
+
+/// A joined child's diff, parsed: `not_a_diff` when it is not a usable diff.
+fn parse_joined(joined: &JoinedDiff, child: &RunId) -> Result<vdiff::Parsed, ErrorObject> {
+    let not_a_diff = |why: String| {
+        errors::action_refused(
+            "/diff_ref/ref",
+            crate::artifacts::NOT_A_DIFF,
+            format!(
+                "the diff {} of the child run {child} {why}",
+                joined.diff.reference
+            ),
+        )
+    };
+    let parsed = vdiff::parse(&joined.text)
+        .map_err(|problem| not_a_diff(format!("is not a usable diff: {problem}")))?;
+    for path in parsed.paths() {
+        crate::path::normalize(&path).map_err(|reason| error::bad_path(&path, reason))?;
+    }
+    Ok(parsed)
+}
+
+/// The digest each of `paths` had at `revision` of `workspace`: what a joined child's diff is
+/// bound to. A directory workspace reads it from the revision's manifest; another workspace
+/// reads the file at that revision ([`Workspace::read_at`]).
+async fn digests_at(
+    workspace: &dyn Workspace,
+    revision: &RevisionId,
+    paths: &[String],
+) -> Result<BaseHashes, ErrorObject> {
+    let dir = workspace
+        .as_any()
+        .and_then(|any| any.downcast_ref::<DirWorkspace>());
+    let mut hashes = BaseHashes::new();
+    for path in paths {
+        let hash = match dir {
+            Some(dir) => dir.hash_at(revision, path).await?,
+            None => match workspace
+                .read_at(revision, path, READ_WHOLE_MAX as usize)
+                .await?
+            {
+                Some((content, size)) if size > content.len() as u64 => {
+                    return Err(error::tool_failed(format!(
+                        "the file {path} is larger than {READ_WHOLE_MAX} bytes at {revision}"
+                    )))
+                }
+                Some((content, _)) => Some(digest(&content)),
+                None => None,
+            },
+        };
+        hashes.insert(path.clone(), hash);
+    }
+    Ok(hashes)
+}
+
+/// The paths a diff touches that changed in `workspace` since `base` (sorted, without
+/// repeats); every touched path when the workspace cannot diff against `base` (a revision of
+/// another root).
+async fn overlap(
+    workspace: &dyn Workspace,
+    base: &RevisionId,
+    touched: &[String],
+) -> Result<Vec<String>, ErrorObject> {
+    let changed: std::collections::BTreeSet<String> = match workspace.diff(base).await {
+        Ok(diff) => diff
+            .files
+            .into_iter()
+            .flat_map(|file| [Some(file.path), file.from])
+            .flatten()
+            .collect(),
+        Err(error) if error.code == ErrorCode::NotFound => touched.iter().cloned().collect(),
+        Err(error) => return Err(error),
+    };
+    let mut paths: Vec<String> = touched
+        .iter()
+        .filter(|path| changed.contains(*path))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// `stale_revision` for the diff of `child` that overlaps changes made since its base revision.
+fn conflict(
+    child: &RunId,
+    paths: Vec<String>,
+    expected: &RevisionId,
+    actual: &RevisionId,
+) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::StaleRevision,
+        format!(
+            "the diff of child {child} overlaps changes made since its base revision: {}",
+            paths.join(", ")
+        ),
+    )
+    .with_data(
+        "paths",
+        paths.into_iter().map(Value::from).collect::<Vec<_>>(),
+    )
+    .with_data("expected", expected.as_str())
+    .with_data("actual", actual.as_str())
+}
+
 impl ApplyPatch {
     /// The tool; with a sink, the verified diff of each applied patch is stored as an
-    /// artifact.
+    /// artifact, and a `diff_ref` is read through the sink ([`ArtifactSink::joined_diff`]).
     pub fn new(artifacts: Option<Arc<dyn ArtifactSink>>) -> Self {
         Self { artifacts }
+    }
+
+    /// The diff of the joined child `child` under `reference`, within the size bound.
+    async fn joined(
+        &self,
+        call: &ToolCall,
+        child: &RunId,
+        reference: &ArtifactId,
+    ) -> Result<JoinedDiff, ErrorObject> {
+        let sink = self.artifacts.as_ref().ok_or_else(|| {
+            error::tool_failed(
+                "workspace.apply_patch reads a diff_ref through its artifact sink, and it has none",
+            )
+        })?;
+        let joined = sink.joined_diff(&call.run, child, reference).await?;
+        if joined.text.len() > MAX_JOINED_DIFF_BYTES {
+            return Err(crate::artifacts::joined_diff_too_large(
+                child,
+                joined.text.len() as u64,
+            ));
+        }
+        Ok(joined)
+    }
+
+    /// Apply the diff of a joined child (`diff_ref`), after the overlap check.
+    async fn apply_joined(
+        &self,
+        call: &ToolCall,
+        workspace: Arc<dyn Workspace>,
+        child: &RunId,
+        reference: &ArtifactId,
+    ) -> Result<ToolOutput, ErrorObject> {
+        let joined = self.joined(call, child, reference).await?;
+        let parsed = parse_joined(&joined, child)?;
+        let current = workspace.revision().await?;
+        if parsed.sections.is_empty() {
+            // The child changed nothing: there is nothing to apply.
+            return self
+                .output(
+                    call,
+                    workspace.as_ref(),
+                    &parsed,
+                    &BaseHashes::new(),
+                    (&current, &current),
+                    false,
+                )
+                .await;
+        }
+        let touched = parsed.paths();
+        let base_revision = &joined.diff.base_revision;
+        if current != *base_revision {
+            let paths = overlap(workspace.as_ref(), base_revision, &touched).await?;
+            if !paths.is_empty() {
+                return Err(conflict(child, paths, base_revision, &current));
+            }
+        }
+        let base = match &call.base_hashes {
+            Some(base) => base.clone(),
+            None => digests_at(workspace.as_ref(), base_revision, &touched).await?,
+        };
+        let revision = workspace.apply_diff(&joined.text, &base).await?;
+        self.output(
+            call,
+            workspace.as_ref(),
+            &parsed,
+            &base,
+            (&current, &revision),
+            false,
+        )
+        .await
+    }
+
+    /// [`reconcile`](Tool::reconcile) of an interrupted `diff_ref` call: the diff is read again
+    /// (it is immutable) and compared with the files against its digests at the base revision.
+    async fn reconcile_joined(
+        &self,
+        call: &ToolCall,
+        child: &RunId,
+        reference: &ArtifactId,
+    ) -> Option<Reconciliation> {
+        let workspace = call.workspace.clone()?;
+        let joined = self.joined(call, child, reference).await.ok()?;
+        let parsed = parse_joined(&joined, child).ok()?;
+        if parsed.sections.is_empty() {
+            // Executing it again changes nothing either.
+            return Some(Reconciliation::NotApplied);
+        }
+        let base = match &call.base_hashes {
+            Some(base) => base.clone(),
+            None => digests_at(
+                workspace.as_ref(),
+                &joined.diff.base_revision,
+                &parsed.paths(),
+            )
+            .await
+            .ok()?,
+        };
+        Some(self.reconciled(call, workspace, &parsed, &base).await)
+    }
+
+    /// What an interrupted call did, given the patch and the digests it was bound to.
+    async fn reconciled(
+        &self,
+        call: &ToolCall,
+        workspace: Arc<dyn Workspace>,
+        parsed: &vdiff::Parsed,
+        base: &BaseHashes,
+    ) -> Reconciliation {
+        match Self::applied(workspace.as_ref(), parsed, base).await {
+            Some(false) => Reconciliation::NotApplied,
+            Some(true) => {
+                let Ok(revision) = workspace.revision().await else {
+                    return Reconciliation::Unknown;
+                };
+                let base_revision = call.handle.as_ref().map_or_else(
+                    || workspace.base_revision(),
+                    |handle| handle.revision.clone(),
+                );
+                match self
+                    .output(
+                        call,
+                        workspace.as_ref(),
+                        parsed,
+                        base,
+                        (&base_revision, &revision),
+                        true,
+                    )
+                    .await
+                {
+                    Ok(output) => Reconciliation::Applied(output),
+                    Err(_) => Reconciliation::Unknown,
+                }
+            }
+            None => Reconciliation::Unknown,
+        }
     }
 
     async fn output(
@@ -1064,16 +1354,29 @@ impl Tool for ApplyPatch {
         spec(
             "workspace.apply_patch",
             "Apply a unified diff to the workspace (paths relative to its root; a/ and b/ \
-             prefixes, git headers, renames, mode changes and verified diffs are understood). \
-             Every hunk must apply exactly, otherwise nothing changes. Returns the new revision, \
-             the changed files with their digests and, when the host stores artifacts, the \
-             verified diff.",
+             prefixes, git headers, renames, mode changes and verified diffs are understood): \
+             either `patch`, the diff itself, or `diff_ref`, the diff of a child run this run \
+             joined (`run` and the `ref` of a DiffRef of its result), which applies only when \
+             none of its files changed here since the child's base revision (otherwise \
+             stale_revision names them). Every hunk must apply exactly, otherwise nothing \
+             changes. Returns the new revision, the changed files with their digests and, when \
+             the host stores artifacts, the verified diff.",
             json!({
                 "type": "object",
                 "properties": {
-                    "patch": {"type": "string", "minLength": 1}
+                    "patch": {"type": "string", "minLength": 1},
+                    "diff_ref": {
+                        "type": "object",
+                        "properties": {
+                            "run": {"type": "string", "minLength": 1},
+                            "ref": {"type": "string", "minLength": 1}
+                        },
+                        "required": ["run", "ref"],
+                        "additionalProperties": false
+                    }
                 },
-                "required": ["patch"],
+                "minProperties": 1,
+                "maxProperties": 1,
                 "additionalProperties": false
             }),
             json!({
@@ -1123,6 +1426,11 @@ impl Tool for ApplyPatch {
         _cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
         let workspace = workspace(&call)?;
+        if let Some((child, reference)) = diff_ref_arg(&call.args)? {
+            return self
+                .apply_joined(&call, workspace, &child, &reference)
+                .await;
+        }
         let parsed = parse_patch(&call.args)?;
         let text = required(&call.args, "patch")?;
         let base = match &call.base_hashes {
@@ -1150,6 +1458,16 @@ impl Tool for ApplyPatch {
     }
 
     async fn reconcile(&self, call: ToolCall) -> Reconciliation {
+        match diff_ref_arg(&call.args) {
+            Ok(Some((child, reference))) => {
+                return self
+                    .reconcile_joined(&call, &child, &reference)
+                    .await
+                    .unwrap_or(Reconciliation::Unknown);
+            }
+            Ok(None) => {}
+            Err(_) => return Reconciliation::Unknown,
+        }
         let (Some(workspace), Ok(parsed), Some(base)) = (
             call.workspace.clone(),
             parse_patch(&call.args),
@@ -1157,33 +1475,7 @@ impl Tool for ApplyPatch {
         ) else {
             return Reconciliation::Unknown;
         };
-        match Self::applied(workspace.as_ref(), &parsed, &base).await {
-            Some(false) => Reconciliation::NotApplied,
-            Some(true) => {
-                let Ok(revision) = workspace.revision().await else {
-                    return Reconciliation::Unknown;
-                };
-                let base_revision = call.handle.as_ref().map_or_else(
-                    || workspace.base_revision(),
-                    |handle| handle.revision.clone(),
-                );
-                match self
-                    .output(
-                        &call,
-                        workspace.as_ref(),
-                        &parsed,
-                        &base,
-                        (&base_revision, &revision),
-                        true,
-                    )
-                    .await
-                {
-                    Ok(output) => Reconciliation::Applied(output),
-                    Err(_) => Reconciliation::Unknown,
-                }
-            }
-            None => Reconciliation::Unknown,
-        }
+        self.reconciled(&call, workspace, &parsed, &base).await
     }
 }
 

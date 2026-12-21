@@ -1124,13 +1124,10 @@ impl MemoryWorkspaces {
 impl WorkspaceProvider for MemoryWorkspaces {
     async fn open(&self, request: OpenWorkspace) -> Result<Arc<dyn Workspace>, ErrorObject> {
         if request.spec.kind != WorkspaceKind::Other(MEMORY_KIND.to_owned()) {
-            return Err(ErrorObject::new(
-                ErrorCode::IsolationUnavailable,
-                format!(
-                    "workspaces of kind {} are not available in this engine",
-                    request.spec.kind
-                ),
-            ));
+            return Err(crate::error::errors::workspace_unavailable(format!(
+                "workspaces of kind {} are not available in this engine",
+                request.spec.kind
+            )));
         }
         {
             let runs = lock(&self.runs);

@@ -456,10 +456,10 @@
       "description": "One entry of a script journal (section 6.8.3): the controller event that answered an action of the script, without `null` members, plus the digest of the action's arguments.",
       "type": "object",
       "properties": {
-        "type": {"description": "The action, and the event that answered it.", "enum": ["model", "tool", "input", "checkpoint"]},
+        "type": {"description": "The action, and the event that answered it.", "enum": ["model", "tool", "input", "checkpoint", "spawn", "join"]},
         "name": {"description": "The model role or the tool. Present in `model` and `tool` entries only.", "$ref": "common.schema.json#/$defs/Name"},
         "args": {"description": "Digest of the action's arguments (section 6.8.4).", "$ref": "common.schema.json#/$defs/Digest"},
-        "value": {"description": "The value of the event: model output, tool output, the host's response, or `{}` for a checkpoint."},
+        "value": {"description": "The value of the event: model output, tool output, the host's response, `{}` for a checkpoint, or the children of a `spawn` or `join`."},
         "error": {"description": "The error of the event.", "$ref": "common.schema.json#/$defs/Error"},
         "evidence": {
           "description": "Evidence of a `tool` entry with a `value`, when the event carried evidence.",
@@ -487,7 +487,7 @@
       "description": "The action a script controller's reply proposes, recorded in its state until the event that answers it arrives (section 6.8.3).",
       "type": "object",
       "properties": {
-        "type": {"description": "The action type.", "enum": ["model", "tool", "input", "checkpoint"]},
+        "type": {"description": "The action type.", "enum": ["model", "tool", "input", "checkpoint", "spawn", "join"]},
         "name": {"description": "The model role or the tool. Present for `model` and `tool` only.", "$ref": "common.schema.json#/$defs/Name"},
         "args": {"description": "Digest of the action's arguments (section 6.8.4).", "$ref": "common.schema.json#/$defs/Digest"}
       },

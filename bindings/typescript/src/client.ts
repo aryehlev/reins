@@ -84,6 +84,13 @@ export interface RuntimeFlags {
   allowKeyEnv?: readonly string[];
   /** `--allow-env-from NAME`: variables of the runtime's environment `envFrom(NAME)` may copy into a worker. */
   allowEnvFrom?: readonly string[];
+  /**
+   * `--isolation-claims accept|refuse` (revision 1.4): whether the runtime takes the isolation level
+   * a host- or remote-served tool declares as the peer's claim (`accept`, the runtime's default) or
+   * disables such a tool with isolation_unavailable and data.reason not_contained (`refuse`),
+   * protocol sections 5.2 and 10.12.
+   */
+  isolationClaims?: "accept" | "refuse";
   /** `--log`: the runtime's diagnostics on standard error. */
   runtimeLog?: boolean;
 }
@@ -294,6 +301,7 @@ export function runtimeArgs(flags: RuntimeFlags & { args?: readonly string[] }):
   for (const [name, url] of pairs) args.push("--allow-endpoint-key", `${name}=${url}`);
   for (const name of flags.allowKeyEnv ?? []) args.push("--allow-key-env", name);
   for (const name of flags.allowEnvFrom ?? []) args.push("--allow-env-from", name);
+  if (flags.isolationClaims !== undefined) args.push("--isolation-claims", flags.isolationClaims);
   if (flags.runtimeLog === true) args.push("--log");
   args.push(...(flags.args ?? []));
   return args;

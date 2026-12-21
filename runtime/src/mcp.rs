@@ -9,20 +9,24 @@
 //! * Scope `runtime` (the default): one process of the server serves every run; it is stopped
 //!   when the runtime shuts down. Scope `run`: each active run has a process of its own, stopped
 //!   when the run is no longer active here.
-//! * Every server is started the way workers are: no shell, the environment baseline of section 9
-//!   plus its `env`, a process group of its own, and on Linux through the worker launcher, so a
-//!   runtime that dies takes its servers with it. Large content of results is stored as artifacts
-//!   in the runtime's store. With `log`, the servers' standard error and what the client notices
-//!   about them are written to standard error.
+//! * Every server with a `command` is started the way workers are: no shell, the environment
+//!   baseline of section 9 plus its `env`, through the resident launcher (the runtime's own
+//!   binary, `reins_tools::launch`) with the `workers.limits`, so a runtime that dies takes its
+//!   servers with it. A server with a `url` is reached over Streamable HTTP with its bearer
+//!   token, read when the runtime starts. Large content of results is stored as artifacts in the
+//!   runtime's store. With `log`, the servers' standard error and what the client notices about
+//!   them are written to standard error.
+//! * A server whose settings enable `elicitation` or `sampling` also offers the companion tool
+//!   `mcp.<server>`, which continues a call that failed with `data.reason` `input_required`
+//!   (`reins_mcp::McpCompanion`). A run lists it in `config.tools` like any tool.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use reins_core::error::errors;
 use reins_core::store::Store;
-use reins_mcp::{Launcher, McpOptions, McpServer, McpTool};
+use reins_core::tool::Tool;
+use reins_mcp::{Launcher, McpCompanion, McpOptions, McpServer};
 use reins_protocol::common::ToolSpec;
 use reins_protocol::ident::{Name, RunId};
 use reins_protocol::ErrorObject;
@@ -45,30 +49,58 @@ pub(crate) struct McpRegistry {
     log: Log,
 }
 
+/// One server an open run uses.
+struct RunServer {
+    server: Arc<McpServer>,
+    scope: McpScope,
+    /// Its companion tool `mcp.<server>`, when its settings enable elicitation or sampling.
+    companion: Option<Arc<McpCompanion>>,
+}
+
 /// The MCP servers one open run uses, by server name.
 #[derive(Default)]
 pub(crate) struct RunMcp {
-    servers: BTreeMap<String, (Arc<McpServer>, McpScope)>,
+    servers: BTreeMap<String, RunServer>,
 }
 
 impl RunMcp {
-    /// The tool `mcp.<server>.<tool>`, when the run's server offers it.
-    pub(crate) fn tool(&self, name: &str) -> Option<Arc<McpTool>> {
+    /// The tool `mcp.<server>.<tool>`, or the companion tool `mcp.<server>`, when the run's
+    /// server offers it.
+    pub(crate) fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        if let Some(server) = reins_mcp::companion_server(name) {
+            return self
+                .servers
+                .get(server)?
+                .companion
+                .clone()
+                .map(|tool| tool as Arc<dyn Tool>);
+        }
         let (server, tool) = reins_mcp::split_tool_name(name)?;
-        self.servers.get(server)?.0.tool(tool)
+        self.servers
+            .get(server)?
+            .server
+            .tool(tool)
+            .map(|tool| tool as Arc<dyn Tool>)
+    }
+
+    /// The server of the tool `name` (`mcp.<server>.<tool>` or `mcp.<server>`), when the run uses
+    /// it and it offers the tool.
+    pub(crate) fn server_of<'a>(&self, name: &'a str) -> Option<&'a str> {
+        self.tool(name)?;
+        reins_mcp::companion_server(name)
+            .or_else(|| reins_mcp::split_tool_name(name).map(|(server, _)| server))
     }
 
     /// The specification of the tool `name`, when the run's server offers it.
     pub(crate) fn spec(&self, name: &str) -> Option<ToolSpec> {
-        use reins_core::tool::Tool;
         self.tool(name).map(|tool| tool.spec())
     }
 
     /// Stop the servers of scope `run`.
     pub(crate) async fn stop(&self) {
-        for (server, scope) in self.servers.values() {
-            if *scope == McpScope::Run {
-                server.stop().await;
+        for run_server in self.servers.values() {
+            if run_server.scope == McpScope::Run {
+                run_server.server.stop().await;
             }
         }
     }
@@ -77,30 +109,30 @@ impl RunMcp {
 impl McpRegistry {
     /// The servers of `settings`, checked: names, commands, programs on the `PATH`, variables
     /// that `{"from": NAME}` copies. Nothing is started yet.
+    ///
+    /// `launcher` starts the servers with a `command`: the runtime's own binary and the
+    /// arguments of `reins_tools::launch::Launch` with the `workers.limits`. Without one (a
+    /// runtime embedded in another program), the servers are started directly.
     pub(crate) fn new(
         settings: &McpSettings,
         store: Arc<dyn Store>,
-        launcher: Option<PathBuf>,
+        launcher: Option<Launcher>,
         log: Log,
     ) -> Result<Self, String> {
-        let mut options = McpOptions::default().with_artifacts(store);
+        let mut options = McpOptions::default()
+            .with_artifacts(store)
+            .with_http(settings.http.options());
         options.init_ms = settings.init_ms;
         options.probe_ms = settings.probe_ms;
         options.stop_ms = settings.stop_ms;
         options.max_inline_bytes = settings.max_inline_bytes;
+        options.continuations = settings.continuations;
+        options.continuation_ms = settings.continuation_ms;
         if log.enabled() {
             options = options.with_diagnostics(move |line| log.say(format_args!("{line}")));
         }
-        // The launcher exists on Linux only (`launch_worker`).
-        if let Some(program) = launcher.filter(|_| cfg!(target_os = "linux")) {
-            options = options.with_launcher(Launcher {
-                program,
-                args: vec![
-                    OsString::from(crate::worker::LAUNCH_WORKER),
-                    OsString::from(std::process::id().to_string()),
-                    OsString::from("--"),
-                ],
-            });
+        if let Some(launcher) = launcher {
+            options = options.with_launcher(launcher);
         }
         let mut servers = BTreeMap::new();
         for (name, setting) in &settings.servers {
@@ -137,10 +169,11 @@ impl McpRegistry {
         }
     }
 
-    /// The server a tool name refers to, when it is `mcp.<server>.<tool>` and the server is one
-    /// of the settings.
+    /// The server a tool name refers to, when it is `mcp.<server>.<tool>` or the companion
+    /// `mcp.<server>`, and the server is one of the settings.
     pub(crate) fn server_of<'a>(&self, name: &'a str) -> Option<&'a str> {
-        let (server, _) = reins_mcp::split_tool_name(name)?;
+        let server = reins_mcp::companion_server(name)
+            .or_else(|| reins_mcp::split_tool_name(name).map(|(server, _)| server))?;
         self.servers.contains_key(server).then_some(server)
     }
 
@@ -198,21 +231,39 @@ impl McpRegistry {
                     opened.stop().await;
                     return Err(refuse(reason));
                 }
-                opened
-                    .servers
-                    .insert(server_name.to_owned(), (server, registered.scope));
+                let companion = server.companion();
+                opened.servers.insert(
+                    server_name.to_owned(),
+                    RunServer {
+                        server,
+                        scope: registered.scope,
+                        companion,
+                    },
+                );
             }
             if opened.tool(name.as_str()).is_none() && !provided(name.as_str()) {
-                let Some((server, _)) = opened.servers.get(server_name) else {
+                let Some(run_server) = opened.servers.get(server_name) else {
                     continue;
                 };
-                let (_, tool) = reins_mcp::split_tool_name(name.as_str()).unwrap_or_default();
-                let reason = match server.skipped().into_iter().find(|skip| skip.name == tool) {
-                    Some(skip) => format!(
-                        "the MCP server {server_name} lists the tool {tool}, which cannot be used: {}",
-                        skip.reason
+                let reason = match reins_mcp::split_tool_name(name.as_str()) {
+                    None => format!(
+                        "the MCP server {server_name} has no companion tool {name}: its settings \
+                         enable neither elicitation nor sampling"
                     ),
-                    None => format!("the MCP server {server_name} does not offer a tool {tool}"),
+                    Some((_, tool)) => match run_server
+                        .server
+                        .skipped()
+                        .into_iter()
+                        .find(|skip| skip.name == tool)
+                    {
+                        Some(skip) => format!(
+                            "the MCP server {server_name} lists the tool {tool}, which cannot be used: {}",
+                            skip.reason
+                        ),
+                        None => {
+                            format!("the MCP server {server_name} does not offer a tool {tool}")
+                        }
+                    },
                 };
                 if recovering {
                     self.log.say(format_args!("run {run}: {reason}"));

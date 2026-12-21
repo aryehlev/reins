@@ -195,13 +195,81 @@ type Action struct {
 	Runs []string
 }
 
-// ChildSpec is a child run to create with spawn (capability children).
+// ChildSpec is a child run to create with spawn (capability children, section 10.11).
 type ChildSpec struct {
-	Key        string   `json:"key"`
-	Controller string   `json:"controller,omitempty"`
-	Input      any      `json:"input"`
-	Budget     *Budget  `json:"budget,omitempty"`
-	Grants     []string `json:"grants,omitempty"`
+	// Key is the caller's name for the child, unique among the children of one spawn.
+	Key string `json:"key"`
+	// Controller is the child's controller; "" means the parent's.
+	Controller string `json:"controller,omitempty"`
+	// Input is the child's task input; nil means null. A decoded ChildSpec holds it as a
+	// json.RawMessage, so its numbers stay exact.
+	Input any `json:"input"`
+	// Budget are the child's limits; nil means none of its own.
+	Budget *Budget `json:"budget,omitempty"`
+	// Grants are the child's side-effect classes: nil means the parent's, an empty non-nil
+	// slice means none.
+	Grants []string `json:"grants,omitempty"`
+}
+
+// MarshalJSON writes the child specification; grants are written when the slice is not nil,
+// so that an empty one (no grants) is not taken for an absent one (the parent's grants).
+func (c ChildSpec) MarshalJSON() ([]byte, error) {
+	input, err := raw(c.Input)
+	if err != nil {
+		return nil, fmt.Errorf("the input of the child %s: %w", c.Key, err)
+	}
+	members := map[string]any{"key": c.Key, "input": input}
+	if c.Controller != "" {
+		members["controller"] = c.Controller
+	}
+	if c.Budget != nil {
+		members["budget"] = c.Budget
+	}
+	if c.Grants != nil {
+		members["grants"] = c.Grants
+	}
+	return json.Marshal(members)
+}
+
+// UnmarshalJSON reads a child specification, with its input as a json.RawMessage.
+func (c *ChildSpec) UnmarshalJSON(data []byte) error {
+	var decoded struct {
+		Key        string          `json:"key"`
+		Controller string          `json:"controller"`
+		Input      json.RawMessage `json:"input"`
+		Budget     *Budget         `json:"budget"`
+		Grants     []string        `json:"grants"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*c = ChildSpec{Key: decoded.Key, Controller: decoded.Controller, Budget: decoded.Budget, Grants: decoded.Grants}
+	if decoded.Input != nil {
+		c.Input = decoded.Input
+	}
+	return nil
+}
+
+// SpawnedChild is a child run a spawn created: its key and its run ID (<effect>/<key>).
+type SpawnedChild struct {
+	Key string `json:"key"`
+	Run string `json:"run"`
+}
+
+// ChildResult is the final result of a child run, as a join returns it (section 10.11).
+type ChildResult struct {
+	Key string `json:"key"`
+	Run string `json:"run"`
+	// Status is the child's terminal status: completed, failed or cancelled.
+	Status Status `json:"status"`
+	// Output is the output of the child's finish; nil when it has none.
+	Output json.RawMessage `json:"output,omitempty"`
+	// Diffs turn the base revision of each of the child's workspaces into its final revision.
+	Diffs []DiffRef `json:"diffs"`
+	// Evidence is the child's evidence, with its original binding.
+	Evidence []BoundEvidence `json:"evidence"`
+	// Error is why the child failed or was cancelled.
+	Error *Error `json:"error,omitempty"`
 }
 
 // CallModel asks the model role for output; args is the request for the model adapter, by

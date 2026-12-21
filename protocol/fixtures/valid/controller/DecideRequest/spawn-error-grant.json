@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/8",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "fan_out"
+  },
+  "event": {
+    "type": "spawn",
+    "error": {
+      "code": "validation_failed",
+      "message": "the child ast asks for the grant exec, which its parent does not have",
+      "data": {
+        "stage": "input",
+        "path": "/children/1/grants/0",
+        "reason": "grant_not_held"
+      }
+    }
+  }
+}

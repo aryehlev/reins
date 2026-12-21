@@ -41,12 +41,29 @@ icu_normalizer = { version = "2.4", default-features = false, features = ["compi
 [target.'cfg(unix)'.dependencies]
 # Killing a command's whole process group on timeout or cancellation (safe wrapper over kill(2);
 # the workspace forbids `unsafe`), and opening files with `O_NONBLOCK` so that a named pipe never
-# blocks a read (`fs`: the flag's value for the platform, and fcntl(2) to clear it again).
-rustix = { version = "1", features = ["process", "fs"] }
+# blocks a read (`fs`: the flag's value for the platform, and fcntl(2) to clear it again). The
+# launcher (src/launch.rs) and the sandbox (src/sandbox.rs): rlimits, process groups, pidfds
+# (`process`), mounts (`mount`), capabilities and no_new_privs (`thread`).
+rustix = { version = "1", features = ["process", "fs", "mount", "thread"] }
+
+[target.'cfg(windows)'.dependencies]
+# Kill-on-close job objects for the launcher and for commands run without one (safe code over
+# the win32job crate).
+reins-sys = { workspace = true }
 
 [dev-dependencies]
 # Temporary repositories and state directories for the tests.
 tempfile = "3.10"
+
+# The launcher tests are their own launcher: their `main` calls `reins_tools::launch::dispatch`
+# first, which the standard test harness does not allow.
+[[test]]
+name = "launch"
+harness = false
+
+[[test]]
+name = "sandbox"
+harness = false
 
 [lints]
 workspace = true

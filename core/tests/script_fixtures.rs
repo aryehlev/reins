@@ -4,14 +4,19 @@
 //! one decide request at a time, and every reply must equal the recorded one as a JSON value;
 //! every recorded error must match by code and `data`. The digests of `args-digests.json` are
 //! recomputed with [`script::action_digest`].
+//!
+//! The steps `spawn` and `join` take typed child specifications and run IDs, as the Rust API
+//! does: the conversations hold only what those types can express, so a value that is not a
+//! child specification or a run ID panics here instead of failing with `bad_arguments`.
 
 use std::path::{Path, PathBuf};
 
 use reins_core::controller::DecideCall;
 use reins_core::hash::canonical_json;
 use reins_core::script::{self, ScriptContext, ScriptResult};
-use reins_protocol::controller::{Action, DecideRequest};
+use reins_protocol::controller::{Action, ChildSpec, DecideRequest, ToolOutput};
 use reins_protocol::error::ErrorObject;
+use reins_protocol::ident::RunId;
 use serde_json::{json, Map, Value};
 
 fn protocol_dir() -> PathBuf {
@@ -52,6 +57,15 @@ fn record(
     Ok(())
 }
 
+/// What a tool outcome adds to the results: the value, and the evidence when there is some.
+fn tool_result(output: ToolOutput) -> Value {
+    let mut result = json!({ "value": output.value });
+    if let Some(evidence) = output.evidence {
+        result["evidence"] = json!(evidence);
+    }
+    result
+}
+
 /// The reference script `journal-echo` (section 6.8.8).
 async fn journal_echo(ctx: ScriptContext) -> ScriptResult {
     let steps = ctx.task()["steps"].as_array().cloned().unwrap_or_default();
@@ -72,13 +86,38 @@ async fn journal_echo(ctx: ScriptContext) -> ScriptResult {
                     Some(workspace) => ctx.tool_in(workspace, name, args).await,
                     None => ctx.tool(name, args).await,
                 }
-                .map(|output| {
-                    let mut result = json!({ "value": output.value });
-                    if let Some(evidence) = output.evidence {
-                        result["evidence"] = json!(evidence);
+                .map(tool_result);
+                record(outcome, step, &mut results)?;
+            }
+            "mcp_call" => {
+                let (server, tool) = (text(step, "server"), text(step, "tool"));
+                let outcome = match member(step, "max_rounds").as_u64() {
+                    Some(rounds) => {
+                        let rounds = usize::try_from(rounds).unwrap_or(usize::MAX);
+                        ctx.mcp_call_with_rounds(server, tool, args, rounds).await
                     }
-                    result
-                });
+                    None => ctx.mcp_call(server, tool, args).await,
+                }
+                .map(tool_result);
+                record(outcome, step, &mut results)?;
+            }
+            "spawn" => {
+                let children: Vec<ChildSpec> =
+                    serde_json::from_value(member(step, "children").clone())
+                        .expect("a spawn step carries child specifications");
+                let outcome = ctx
+                    .spawn(children)
+                    .await
+                    .map(|children| json!({ "value": { "children": children } }));
+                record(outcome, step, &mut results)?;
+            }
+            "join" => {
+                let runs: Option<Vec<RunId>> = serde_json::from_value(member(step, "runs").clone())
+                    .expect("a join step carries run IDs");
+                let outcome = ctx
+                    .join(runs)
+                    .await
+                    .map(|children| json!({ "value": { "children": children } }));
                 record(outcome, step, &mut results)?;
             }
             "input" => {
@@ -196,7 +235,7 @@ fn the_script_controller_replays_every_journal_conversation() {
         conversations += 1;
     }
     assert!(
-        conversations >= 20,
+        conversations >= 26,
         "only {conversations} journal conversations"
     );
 }
@@ -212,7 +251,13 @@ fn action_digests_match_the_fixture() {
     let path = protocol_dir().join(&file);
     let cases: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).expect("a JSON array");
-    assert!(cases.len() >= 10, "{file} has {} cases", cases.len());
+    assert!(cases.len() >= 18, "{file} has {} cases", cases.len());
+    for kind in ["model", "tool", "input", "checkpoint", "spawn", "join"] {
+        assert!(
+            cases.iter().any(|case| case["type"] == kind),
+            "{file} has no case of type {kind}"
+        );
+    }
     for case in &cases {
         let mut action = case.as_object().unwrap().clone();
         let expected = action.remove("digest").expect("each case has a digest");

@@ -260,6 +260,11 @@ fn summary(
 
 #[async_trait]
 impl Tool for CheckTool {
+    /// The levels at which the executor contains the commands this tool runs.
+    fn contained(&self) -> Option<Vec<IsolationLevel>> {
+        self.executor.contained()
+    }
+
     fn spec(&self) -> ToolSpec {
         spec(
             "check",
@@ -337,6 +342,7 @@ impl Tool for CheckTool {
         let mut command = Command::new(argv, dir)
             .timeout(timeout)
             .isolation(self.isolation)
+            .writable(vec![root.clone()])
             .env("NO_COLOR", "1");
         for (key, value) in &profile.env {
             command = command.env(key, value);
@@ -351,7 +357,7 @@ impl Tool for CheckTool {
                         profile.name
                     ))
                     .with_data("program", program),
-                    other => other.into_error(),
+                    other => other.into_tool_error("check"),
                 })?;
         let stdout_text = output.stdout.text();
         let stderr_text = output.stderr.text();

@@ -5,18 +5,20 @@
 //! generates a manifest for it under `target/`, builds it with cargo and talks to it over
 //! standard input and output, one JSON object per line:
 //!
-//! * in: `{"script": "repair" | "probe" | "echo" | "unstable" | "deferred", "request": <DecideRequest>}`
+//! * in: `{"script": "repair" | "probe" | "echo" | "unstable" | "deferred" | "children" | "mcp",
+//!   "request": <DecideRequest>}`
 //! * out: `{"reply": <DecideReply>}` or `{"error": <ErrorObject>}`
 //!
-//! The scripts are the same as in `bindings/go/script_journal_test.go` and
-//! `bindings/go/script_edge_test.go`; `repair` is the one in `core/tests/script.rs`.
+//! The scripts are the same as in `bindings/go/script_journal_test.go`,
+//! `bindings/go/script_edge_test.go` and `bindings/go/script_children_test.go`; `repair` is the one
+//! in `core/tests/script.rs`.
 
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use reins_core::controller::DecideCall;
 use reins_core::script::{self, ScriptContext, ScriptController};
-use reins_protocol::controller::DecideRequest;
+use reins_protocol::controller::{ChildSpec, DecideRequest};
 use serde_json::{json, Value};
 
 fn repair() -> ScriptController {
@@ -201,6 +203,43 @@ fn unstable() -> ScriptController {
     })
 }
 
+/// Child runs: spawns the children of the task, joins the first by its run ID (a refusal is part
+/// of the output), then every other child.
+fn children() -> ScriptController {
+    script::controller(|ctx: ScriptContext| async move {
+        let specs: Vec<ChildSpec> =
+            serde_json::from_value(ctx.task()["children"].clone()).unwrap_or_default();
+        let spawned = match ctx.spawn(specs).await {
+            Ok(spawned) => spawned,
+            Err(error) => return ctx.blocked("the spawn failed", json!({"cause": error})),
+        };
+        let first = match ctx.join(Some(vec![spawned[0].run.clone()])).await {
+            Ok(results) => json!({"ok": results}),
+            Err(error) => json!({"error": error}),
+        };
+        let rest = match ctx.join(None).await {
+            Ok(results) => results,
+            Err(error) => return ctx.blocked("the join failed", json!({"cause": error})),
+        };
+        ctx.success(json!({"spawned": spawned, "first": first, "rest": rest}))
+    })
+}
+
+/// A tool of an MCP server that asks for input: `mcp_call_with_rounds` with the task's rounds.
+fn mcp() -> ScriptController {
+    script::controller(|ctx: ScriptContext| async move {
+        let rounds = ctx.task()["rounds"].as_u64().unwrap_or(8) as usize;
+        let args = ctx.task()["args"].clone();
+        match ctx
+            .mcp_call_with_rounds("tracker", "create_issue", args, rounds)
+            .await
+        {
+            Ok(output) => ctx.success(json!({"value": output.value, "evidence": output.evidence})),
+            Err(error) => ctx.success(json!({"error": error})),
+        }
+    })
+}
+
 fn main() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -216,6 +255,8 @@ fn main() {
             Some("echo") => echo(),
             Some("unstable") => unstable(),
             Some("deferred") => deferred(),
+            Some("children") => children(),
+            Some("mcp") => mcp(),
             other => panic!("unknown script {other:?}"),
         };
         let request: DecideRequest =

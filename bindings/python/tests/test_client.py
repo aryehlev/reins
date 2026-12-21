@@ -29,7 +29,6 @@ def test_hello_and_start_with_a_hosted_controller(runtime, tracer):
         try:
             assert client.hello.protocol == 1 and client.hello.runtime.name
             assert client.has_capability(reins.Capability.CHECKPOINT)
-            assert not client.has_capability(reins.Capability.CHILDREN)
             snapshot = await client.start(
                 reins.Task(goal="say hello", input={"n": 1}), reins.RunConfig(controller=reins.hosted("finisher"))
             )

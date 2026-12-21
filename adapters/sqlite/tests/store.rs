@@ -958,3 +958,149 @@ async fn a_failed_delete_changes_nothing() {
     store.delete_run(&run_id("run_doomed")).await.unwrap();
     assert!(contents(&store).await.is_empty());
 }
+
+/// Child runs (revision 1.4) on a file: a parent that spawns two children and joins them. After
+/// reopening the file, the parent's record still holds its children, what they used and the
+/// phase it ended in, and each child's record still names its parent.
+#[tokio::test]
+async fn a_spawn_and_its_join_survive_reopening_the_file() {
+    use reins_core::controller::{DecideCall, Decision, FnController};
+    use reins_core::engine::Engine;
+    use reins_core::record::{ChildState, RunRecord};
+    use reins_protocol::capability::CapabilitySet;
+    use reins_protocol::controller::{Action, ControllerEvent};
+    use reins_protocol::host::{StartParams, Task};
+
+    fn action(value: Value) -> Action {
+        serde_json::from_value(value).unwrap()
+    }
+    let planner = FnController::new(|call: DecideCall| {
+        let next = match &call.event {
+            ControllerEvent::Start => json!({"type": "spawn", "children": [
+                {"key": "a", "controller": "echo", "input": 1},
+                {"key": "b", "controller": "echo", "input": 2}
+            ]}),
+            ControllerEvent::Spawn { .. } => json!({"type": "join"}),
+            ControllerEvent::Join { result } => {
+                let joined = serde_json::to_value(result.as_ref().unwrap()).unwrap();
+                json!({"type": "finish", "output": joined})
+            }
+            other => panic!("unexpected event {other:?}"),
+        };
+        Ok(Decision::new(call.state.clone(), action(next)))
+    })
+    .with_capabilities(CapabilitySet::all());
+    let echo = FnController::new(|call: DecideCall| {
+        Ok(Decision::new(
+            call.state.clone(),
+            action(json!({"type": "finish", "output": {"echo": call.input}})),
+        ))
+    });
+
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("family.db");
+    let parent = run_id("family");
+    {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&path).await.unwrap());
+        let engine = Engine::builder()
+            .store(store.clone())
+            .watch_ms(5)
+            .controller("planner", Arc::new(planner))
+            .controller("echo", Arc::new(echo))
+            .build()
+            .unwrap();
+        let config = serde_json::from_value(json!({
+            "version": 1, "controller": {"kind": "builtin", "name": "planner"},
+            "budget": {"max_steps": 20}
+        }))
+        .unwrap();
+        engine
+            .start(StartParams {
+                task: Task::new(json!({})),
+                config,
+                run: Some(parent.clone()),
+            })
+            .await
+            .unwrap();
+        let mut started = 0;
+        for _ in 0..400 {
+            let events = store.events(&parent, 0, 100).await.unwrap();
+            started = events
+                .iter()
+                .filter(|event| event["type"] == "child.started")
+                .count();
+            if started == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(started, 2);
+        for key in ["a", "b"] {
+            engine
+                .resume(&run_id(&format!("family/0/{key}")))
+                .await
+                .unwrap();
+        }
+        let mut status = RunStatus::Running;
+        for _ in 0..400 {
+            status = engine.result(&parent, Some(50)).await.unwrap().status;
+            if status.is_final() {
+                break;
+            }
+        }
+        assert_eq!(status, RunStatus::Completed);
+    }
+
+    let store = SqliteStore::open(&path).await.unwrap();
+    let stored = store.load(&parent).await.unwrap().unwrap();
+    let record: RunRecord = serde_json::from_value(stored.record).unwrap();
+    assert!(record.parent.is_none());
+    let children: Vec<(&str, ChildState)> = record
+        .children
+        .iter()
+        .map(|child| (child.run.as_str(), child.state))
+        .collect();
+    assert_eq!(
+        children,
+        [
+            ("family/0/a", ChildState::Joined),
+            ("family/0/b", ChildState::Joined)
+        ]
+    );
+    assert_eq!(record.child_usage.steps, 2);
+    assert_eq!(record.usage.steps, 3 + 2);
+    assert_eq!(
+        record.result.as_ref().unwrap().output.as_ref().unwrap()["children"][1]["output"],
+        json!({"echo": 2})
+    );
+    for key in ["a", "b"] {
+        let child = run_id(&format!("family/0/{key}"));
+        let stored = store.load(&child).await.unwrap().unwrap();
+        let record: RunRecord = serde_json::from_value(stored.record).unwrap();
+        let link = record.parent.unwrap();
+        assert_eq!(
+            (link.run.as_str(), link.key.as_str(), link.depth),
+            ("family", key, 1)
+        );
+        assert_eq!(record.config.budget.unwrap().max_steps, Some(5));
+    }
+    let events = store.events(&parent, 0, 100).await.unwrap();
+    let types: Vec<&str> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "run.started",
+            "step.decided",
+            "child.started",
+            "child.started",
+            "step.decided",
+            "child.finished",
+            "child.finished",
+            "step.decided",
+            "run.completed"
+        ]
+    );
+}

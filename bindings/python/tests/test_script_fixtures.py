@@ -16,6 +16,7 @@ import reins
 from reins import _json
 from reins.script import (
     DEFAULT_JOURNAL_LIMIT,
+    DEFAULT_MCP_ROUNDS,
     MAX_JOURNAL_LIMIT,
     MIN_JOURNAL_LIMIT,
     ScriptErrorReason,
@@ -97,6 +98,32 @@ async def journal_echo(ctx: reins.ScriptContext) -> reins.Outcome:
             except reins.Error as error:
                 failure = error
             record(outcome, failure, step, results)
+        elif kind == "spawn":
+            children = step.get("children")
+            try:
+                spawned = await ctx.spawn(children if isinstance(children, list) else [])
+                outcome = {"value": {"children": [child.to_json() for child in spawned]}}
+            except reins.Error as error:
+                failure = error
+            record(outcome, failure, step, results)
+        elif kind == "join":
+            runs = step.get("runs")
+            try:
+                joined = await ctx.join(runs)
+                outcome = {"value": {"children": [child.to_json() for child in joined]}}
+            except reins.Error as error:
+                failure = error
+            record(outcome, failure, step, results)
+        elif kind == "mcp_call":
+            rounds = step.get("max_rounds", DEFAULT_MCP_ROUNDS)
+            try:
+                output = await ctx.mcp_call(text(step, "server"), text(step, "tool"), args, max_rounds=rounds)
+                outcome = {"value": output.value}
+                if output.evidence is not None:
+                    outcome["evidence"] = [item.to_json() for item in output.evidence]
+            except reins.Error as error:
+                failure = error
+            record(outcome, failure, step, results)
         elif kind == "emit":
             ctx.emit(text(step, "name"), step["value"] if "value" in step else MISSING)
         elif kind == "success":
@@ -164,18 +191,38 @@ def test_the_script_controller_replays_the_journal_conversation(file: str, entry
 
 
 def test_every_journal_conversation_is_replayed() -> None:
-    assert len(conversations()) >= 20, f"only {len(conversations())} journal conversations"
+    # 26 since the spawn, join and mcp_call conversations of revision 1.4 (section 6.8.9).
+    assert len(conversations()) >= 26, f"only {len(conversations())} journal conversations"
 
 
 def test_action_digests_match_the_fixture() -> None:
     files = [file for file, entry in manifest_journal().items() if entry.get("kind") == "args-digests"]
     assert len(files) == 1, files
     cases = _json.loads((PROTOCOL / files[0]).read_bytes())
-    assert len(cases) >= 10
+    assert len(cases) >= 18
     for case in cases:
         action = dict(case)
         expected = action.pop("digest")
         assert action_digest(action) == expected, case
+
+
+def test_the_children_digests_of_the_fixture_are_what_the_script_asks_with() -> None:
+    """The spawn and join cases of args-digests.json, asked for through ctx.spawn and ctx.join: the pending
+    args of the decision is the fixture's digest (section 6.8.4)."""
+    files = [file for file, entry in manifest_journal().items() if entry.get("kind") == "args-digests"]
+    cases = [case for case in _json.loads((PROTOCOL / files[0]).read_bytes()) if case["type"] in ("spawn", "join")]
+    assert len(cases) >= 4
+    for case in cases:
+
+        async def asks(ctx: reins.ScriptContext, case: dict[str, Any] = case) -> reins.Outcome:
+            if case["type"] == "spawn":
+                await ctx.spawn(case["children"])
+            else:
+                await ctx.join(case.get("runs"))
+            return ctx.success(None)
+
+        decision = reins.Script(asks).decide_now(start([]))
+        assert decision.state["pending"] == {"type": case["type"], "args": case["digest"]}, case
 
 
 # --- the limits and reasons around the fixtures ---------------------------------------------------------------

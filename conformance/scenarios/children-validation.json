@@ -1,0 +1,103 @@
+{
+  "$schema": "../schema/scenario.schema.json",
+  "format": 1,
+  "name": "children-validation",
+  "category": "children",
+  "title": "Refused spawns and joins are validation_failed events the controller handles; no child is created",
+  "description": "The parent proposes, one after another: a child with a grant the parent does not hold (grant_not_held at /children/0/grants/0), two children with the same key (duplicate_key at /children/1/key), a join of a run that is not its child (not_a_child at /runs/0), nine children, one more than the reference runtime's default children.per_spawn (fan_out at /children, data.bound children.per_spawn, data.limit 8, data.size 9), and a child whose controller the host does not provide (unknown_controller at /children/0/controller). Each refusal is a spawn or join event with validation_failed and data.stage input; the run goes on after each, creates no child, and its log holds no child.started (protocol sections 4.3, 6.2 and 10.11, revision 1.4).",
+  "spec": ["4.3", "6.2", "6.4", "10.11"],
+  "capabilities": ["children", "finish"],
+  "transport": "runtime",
+  "host": {
+    "controllers": {
+      "checks": {
+        "decisions": [
+          {
+            "expect": {"event": {"type": "start"}},
+            "action": {"type": "spawn", "children": [{"key": "writer", "input": {}, "grants": ["fs.write"]}]}
+          },
+          {
+            "expect": {"event": {"type": "spawn", "error": {"code": "validation_failed", "data": {"stage": "input", "path": "/children/0/grants/0", "reason": "grant_not_held"}}}},
+            "action": {"type": "spawn", "children": [{"key": "twin", "input": 1}, {"key": "twin", "input": 2}]}
+          },
+          {
+            "expect": {"event": {"type": "spawn", "error": {"code": "validation_failed", "data": {"stage": "input", "path": "/children/1/key", "reason": "duplicate_key"}}}},
+            "action": {"type": "join", "runs": ["stranger"]}
+          },
+          {
+            "expect": {"event": {"type": "join", "error": {"code": "validation_failed", "data": {"stage": "input", "path": "/runs/0", "reason": "not_a_child"}}}},
+            "action": {
+              "type": "spawn",
+              "children": [
+                {"key": "k1", "input": null},
+                {"key": "k2", "input": null},
+                {"key": "k3", "input": null},
+                {"key": "k4", "input": null},
+                {"key": "k5", "input": null},
+                {"key": "k6", "input": null},
+                {"key": "k7", "input": null},
+                {"key": "k8", "input": null},
+                {"key": "k9", "input": null}
+              ]
+            }
+          },
+          {
+            "expect": {
+              "event": {
+                "type": "spawn",
+                "error": {"code": "validation_failed", "data": {"stage": "input", "path": "/children", "reason": "fan_out", "bound": "children.per_spawn", "limit": 8, "size": 9}}
+              }
+            },
+            "action": {"type": "spawn", "children": [{"key": "ghost", "controller": "nobody", "input": {}}]}
+          },
+          {
+            "expect": {"event": {"type": "spawn", "error": {"code": "validation_failed", "data": {"stage": "input", "path": "/children/0/controller", "reason": "unknown_controller"}}}},
+            "action": {"type": "finish", "output": "refused"}
+          }
+        ]
+      },
+      "stranger": {"decisions": [{"action": {"type": "finish", "output": "unrelated"}}]}
+    }
+  },
+  "steps": [
+    {
+      "op": "start",
+      "run": "stranger",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "stranger"}},
+      "note": "A run that exists but is not a child of the parent."
+    },
+    {"op": "await", "run": "stranger", "status": "completed"},
+    {
+      "op": "start",
+      "run": "checks",
+      "task": {"input": {}},
+      "config": {"version": 1, "controller": {"kind": "host", "name": "checks"}, "grants": ["fs.read"]}
+    },
+    {"op": "await", "run": "checks", "status": "completed", "expect": {"output": "refused"}},
+    {
+      "op": "events",
+      "run": "checks",
+      "after": 0,
+      "note": "A refused spawn or join has no event of its own beyond its step.decided; no child.started.",
+      "types": ["run.started", "step.decided", "step.decided", "step.decided", "step.decided", "step.decided", "step.decided", "run.completed"],
+      "expect": {
+        "events": [
+          {},
+          {"action": {"type": "spawn"}},
+          {"action": {"type": "spawn"}},
+          {"action": {"type": "join"}},
+          {"action": {"type": "spawn"}},
+          {"action": {"type": "spawn"}},
+          {"action": {"type": "finish"}},
+          {}
+        ],
+        "done": true
+      }
+    },
+    {"op": "result", "run": "checks/0/writer", "note": "The refused spawn created no run.", "error": {"code": "not_found"}},
+    {"op": "result", "run": "checks/3/k1", "error": {"code": "not_found"}},
+    {"op": "calls", "kind": "controller", "name": "checks", "expect": {"invoked": 6}},
+    {"op": "calls", "kind": "controller", "name": "stranger", "expect": {"invoked": 1}}
+  ]
+}

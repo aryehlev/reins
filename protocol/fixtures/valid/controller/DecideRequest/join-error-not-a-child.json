@@ -1,0 +1,24 @@
+{
+  "v": 1,
+  "op": "decide",
+  "id": "port/10",
+  "run": "port",
+  "input": {
+    "package": "parser"
+  },
+  "state": {
+    "phase": "join"
+  },
+  "event": {
+    "type": "join",
+    "error": {
+      "code": "validation_failed",
+      "message": "the run nightly is not a child of the run port",
+      "data": {
+        "stage": "input",
+        "path": "/runs/0",
+        "reason": "not_a_child"
+      }
+    }
+  }
+}
