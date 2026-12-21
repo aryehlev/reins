@@ -297,6 +297,36 @@ async fn a_runtime_that_cannot_be_set_up_exits_with_1() {
     assert!(stderr.starts_with("reins-runtime: "), "{stderr}");
 }
 
+/// Windows enforces no resource limit and macOS none on address space: a setting that asks for one
+/// is refused by name, not ignored.
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+async fn a_limit_the_platform_cannot_enforce_is_refused_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    let members: &[&str] = if cfg!(windows) {
+        &["memory_mb", "cpu_seconds", "open_files", "file_size_mb"]
+    } else {
+        &["memory_mb"]
+    };
+    for owner in ["workers", "tools"] {
+        for member in members {
+            let settings = json!({owner: {"limits": {*member: 1024}}});
+            std::fs::write(&file, settings.to_string()).unwrap();
+            let (code, rest, stderr) = Process::spawn(&["--settings", file.to_str().unwrap()])
+                .finish()
+                .await;
+            assert_ne!(code, 0, "{stderr}");
+            assert!(rest.is_empty(), "{rest:?}");
+            assert!(
+                stderr.contains(&format!("{owner}.limits.{member}: "))
+                    && stderr.contains("cannot enforce this limit"),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_settings_file_and_flags_configure_the_binary() {
     let dir = tempfile::tempdir().unwrap();

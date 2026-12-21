@@ -6,8 +6,10 @@
 //! 1. every mount becomes private (`MS_PRIVATE | MS_REC` on `/`), so nothing below propagates
 //!    back to the host;
 //! 2. a descriptor (`O_PATH`) is opened on each writable directory, before anything hides it;
-//! 3. every mount of `/proc/self/mountinfo` is remounted read-only (a bind remount), keeping
-//!    its `nosuid`, `nodev`, `noexec` and access-time flags, which the kernel locks;
+//! 3. every mount of `/proc/self/mountinfo` that a path can reach is remounted read-only (a bind
+//!    remount), keeping its `nosuid`, `nodev`, `noexec` and access-time flags, which the kernel
+//!    locks. A mount under another one is out of reach, for the program too: systemd, for example,
+//!    mounts `binfmt_misc` on top of its own automount point;
 //! 4. an empty `tmpfs` replaces the temporary directory (mode 1777), the home directory
 //!    (mode 0700; unless it is `/` or does not exist), the directories of the machine's runtime
 //!    sockets ([`RUNTIME_DIRS`], mode 0755: the session and system buses, systemd, the users'
@@ -108,10 +110,10 @@ pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
     writable.sort_by_key(|(path, _)| depth(path));
     writable.dedup_by(|a, b| a.0 == b.0);
 
-    let mounts = parse_mountinfo(
+    let mounts = reachable(&parse_mountinfo(
         &fs::read("/proc/self/mountinfo")
             .map_err(|error| format!("cannot read the mounts: {error}"))?,
-    )?;
+    )?);
     for mount in &mounts {
         rustix::mount::mount_remount(
             &mount.point,
@@ -290,6 +292,10 @@ fn drop_capabilities() -> Result<(), String> {
 /// One line of `/proc/self/mountinfo`: where the mount is and its per-mount options.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Mount {
+    /// The mount's ID.
+    id: u64,
+    /// The ID of the mount it is mounted on.
+    parent: u64,
     /// The mount point.
     pub(crate) point: PathBuf,
     /// The per-mount options (`rw`, `nosuid`, `relatime`, ...).
@@ -321,8 +327,45 @@ impl Mount {
     }
 }
 
-/// Parse `/proc/self/mountinfo` (`proc(5)`): the fifth field is the mount point, with spaces,
-/// tabs, newlines and backslashes escaped in octal, the sixth the per-mount options.
+/// The mounts that a path reaches, in their order: not those with another mount on top of them, nor
+/// those below a directory that another mount covers. Remounting such a mount by its path would
+/// change the one that covers it, with the wrong flags.
+pub(crate) fn reachable(mounts: &[Mount]) -> Vec<Mount> {
+    // Something is mounted on the mount's own root.
+    let under = |mount: &Mount| {
+        mounts.iter().any(|other| {
+            other.id != mount.id && other.parent == mount.id && other.point == mount.point
+        })
+    };
+    // Something was mounted later, on the same parent, over a directory that leads to the mount.
+    let hidden = |mount: &Mount| {
+        mounts.iter().any(|other| {
+            other.parent == mount.parent
+                && other.point != mount.point
+                && mount.point.starts_with(&other.point)
+        })
+    };
+    let parent = |mount: &Mount| {
+        mounts
+            .iter()
+            .find(|other| other.id == mount.parent && other.id != mount.id)
+    };
+    mounts
+        .iter()
+        .filter(|mount| {
+            !under(mount)
+                && !std::iter::successors(Some(*mount), |mount| parent(mount))
+                    // Longer than any chain of parents, should the list be inconsistent.
+                    .take(mounts.len())
+                    .any(hidden)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Parse `/proc/self/mountinfo` (`proc(5)`): the first two fields are the IDs of the mount and of its
+/// parent, the fifth is the mount point, with spaces, tabs, newlines and backslashes escaped in octal,
+/// the sixth the per-mount options.
 pub(crate) fn parse_mountinfo(text: &[u8]) -> Result<Vec<Mount>, String> {
     let mut mounts = Vec::new();
     for line in text.split(|byte| *byte == b'\n') {
@@ -330,7 +373,10 @@ pub(crate) fn parse_mountinfo(text: &[u8]) -> Result<Vec<Mount>, String> {
             continue;
         }
         let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
-        let (Some(point), Some(options)) = (fields.get(4), fields.get(5)) else {
+        let id = |at: usize| std::str::from_utf8(fields.get(at)?).ok()?.parse().ok();
+        let (Some(id), Some(parent), Some(point), Some(options)) =
+            (id(0), id(1), fields.get(4), fields.get(5))
+        else {
             return Err(format!(
                 "cannot read the mount line {:?}",
                 String::from_utf8_lossy(line)
@@ -344,6 +390,8 @@ pub(crate) fn parse_mountinfo(text: &[u8]) -> Result<Vec<Mount>, String> {
             ));
         }
         mounts.push(Mount {
+            id,
+            parent,
             point,
             options: String::from_utf8_lossy(options)
                 .split(',')
@@ -438,6 +486,7 @@ mod tests {
             ["rw", "nosuid", "nodev", "noexec", "relatime"]
         );
         assert!(parse_mountinfo(b"1 2 3\n").is_err());
+        assert!(parse_mountinfo(b"x 2 0:1 / / rw - x y rw\n").is_err());
         assert!(parse_mountinfo(b"1 2 0:1 / relative rw - x y rw\n").is_err());
         assert_eq!(unescape(b"a\\012b\\"), b"a\nb\\");
         assert_eq!(unescape(b"\\08x"), b"\\08x");
@@ -466,6 +515,31 @@ mod tests {
             mounts[4].locked(),
             MountFlags::NOSYMFOLLOW | MountFlags::STRICTATIME
         );
+    }
+
+    /// Only what a path reaches is remounted. Revert check: on a systemd machine the sandbox remounted
+    /// `binfmt_misc` with the flags of the automount point under it, which the kernel refuses.
+    #[test]
+    fn a_mount_under_another_one_is_out_of_reach() {
+        let mounts = parse_mountinfo(
+            b"\
+22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/root rw
+23 22 0:22 / /proc rw,nosuid,nodev,noexec,relatime shared:2 - proc proc rw
+24 23 0:23 / /proc/sys/fs/binfmt_misc rw,relatime shared:3 - autofs systemd-1 rw
+25 24 0:24 / /proc/sys/fs/binfmt_misc rw,nosuid,nodev,noexec,relatime shared:4 - binfmt_misc binfmt_misc rw
+26 22 0:25 / /a/b rw,relatime - tmpfs hidden rw
+27 26 0:26 / /a/b/c rw,relatime - tmpfs hidden rw
+28 22 0:27 / /a rw,noatime - tmpfs over rw
+29 28 0:28 / /a/b rw,nodev,relatime - tmpfs seen rw
+30 22 0:29 / /s rw,relatime - tmpfs under rw
+31 30 0:30 / /s/x rw,relatime - tmpfs hidden rw
+32 30 0:31 / /s rw,nosuid,relatime - tmpfs top rw
+33 22 0:32 / /ab rw,relatime - tmpfs beside rw
+",
+        )
+        .unwrap();
+        let ids: Vec<u64> = reachable(&mounts).iter().map(|mount| mount.id).collect();
+        assert_eq!(ids, [22, 23, 25, 28, 29, 32, 33]);
     }
 
     #[test]

@@ -511,6 +511,5 @@ second listener that records any request a redirect sends it (`--trap-port-file`
 
 ## Platforms
 
-Linux: everything above is built and tested. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no
-test run (Wine does not start); macOS: cargo check plus clippy only (`ci/cross-check.sh`). The launcher tests run
-on Linux only; the Windows job object is built but not run.
+The tests run on Linux, Windows and macOS (`.github/workflows/ci.yml`). The tests of the launcher's parent watch need
+`/proc` and run on Linux only.

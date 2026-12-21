@@ -84,6 +84,12 @@ describe("the built package", () => {
     );
   });
 
+  test("the README links to the repository with absolute links, because the package page has no repository around it", () => {
+    const links = [...readFileSync(join(packageDir, "README.md"), "utf8").matchAll(/\]\(([^)\s]+)\)/g)].map((match) => match[1]!);
+    assert.ok(links.length > 0);
+    assert.deepEqual(links.filter((link) => !/^(https:\/\/|#)/.test(link)), []);
+  });
+
   test("a consumer imports the package by name and its subpath exports", () => {
     writeFileSync(
       join(consumer, "imports.mjs"),

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Cross-checks for the platforms the release machine cannot run (docs/releasing.md).
+# Cross-checks for Windows and macOS from a Linux machine, without the machines on which CI
+# (.github/workflows/ci.yml) runs the tests.
 #
 #   windows  Build and link every crate and every test binary of the workspace for
 #            x86_64-pc-windows-gnu (mingw-w64 gcc as the linker), then clippy with -D warnings
-#            for the same target. Nothing is run: Wine does not run Windows programs on the
-#            release machine, so `cargo test` on Windows is a release step on a Windows host.
+#            for the same target. Nothing is run.
 #   macos    `cargo check` and clippy (-D warnings) for x86_64-apple-darwin. There is no macOS
 #            SDK, so nothing is linked or run: ring's C and assembly compile against the shim
 #            headers in ci/macos-check/include, and SQLite is not compiled at all
-#            (LIBSQLITE3_SYS_USE_PKG_CONFIG=1; `check` does not link). `cargo test` on a Mac is a
-#            release step.
+#            (LIBSQLITE3_SYS_USE_PKG_CONFIG=1; `check` does not link).
 #   go       `go vet ./...` with GOOS=windows and GOOS=darwin in bindings/go and examples/port.
 #
 # Usage:
@@ -137,7 +136,7 @@ windows() {
     missing windows "x86_64-w64-mingw32-gcc (mingw-w64) is not installed"
     return
   fi
-  export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+  local -x CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
   # Every library, binary, test, bench and example, linked.
   step windows-build cargo build --workspace --all-targets --locked --keep-going --target "$target"
   step windows-clippy cargo clippy --workspace --all-targets --locked --keep-going --target "$target" -- -D warnings
@@ -156,9 +155,10 @@ macos() {
       return
     fi
   done
-  export LIBSQLITE3_SYS_USE_PKG_CONFIG=1
-  export CC_x86_64_apple_darwin=clang AR_x86_64_apple_darwin=llvm-ar
-  export CFLAGS_x86_64_apple_darwin="-ffreestanding -nostdlibinc -I$repo/ci/macos-check/include"
+  # For this section only: the Windows build compiles SQLite.
+  local -x LIBSQLITE3_SYS_USE_PKG_CONFIG=1
+  local -x CC_x86_64_apple_darwin=clang AR_x86_64_apple_darwin=llvm-ar
+  local -x CFLAGS_x86_64_apple_darwin="-ffreestanding -nostdlibinc -I$repo/ci/macos-check/include"
   step macos-check cargo check --workspace --all-targets --locked --keep-going --target "$target"
   step macos-clippy cargo clippy --workspace --all-targets --locked --keep-going --target "$target" -- -D warnings
 }

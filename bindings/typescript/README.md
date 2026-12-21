@@ -1,7 +1,7 @@
 # Reins for TypeScript
 
 `reins` is the TypeScript binding of Reins. It starts a `reins-runtime` process and speaks the Reins protocol
-([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output, or connects
+([`protocol/README.md`](https://github.com/aryehlev/reins/blob/main/protocol/README.md), version 1) with it over standard input and output, or connects
 to a runtime's HTTP endpoint (section 11, [Over HTTP](#over-http)). It has no
 runtime dependencies: Node.js 22.18 or later (which runs TypeScript sources directly), ESM only. The package ships
 JavaScript and declarations built with `tsc` (`npm run build` writes `dist/`).
@@ -16,12 +16,12 @@ JavaScript and declarations built with `tsc` (`npm run build` writes `dist/`).
 ## Finding the runtime
 
 `Client.connect` starts `options.runtime`; when it is absent, the path in `REINS_RUNTIME`; otherwise
-`reins-runtime` from `PATH` (`findRuntime`). Build it from this repository with `cargo build -p reins-runtime` (the
+`reins-runtime` from `PATH` (`findRuntime`), on Windows also with `.exe` added. Build it from this repository with `cargo build -p reins-runtime` (the
 binary is `target/debug/reins-runtime`). The runtime's flags are options: `store` (`--store memory` or
 `sqlite:PATH`), `stateDir`, `settings`, `recover`, `leaseMs`, `runtimeLog` (`--log`), and the allowlists
 `allowEndpoint`, `allowEndpointKey` (`{NAME: URL}`), `allowKeyEnv` and `allowEnvFrom`, and `isolationClaims`
 (`--isolation-claims accept|refuse`); `args` adds anything else
-(see [`runtime/README.md`](../../runtime/README.md)). `options.stderr` receives what the runtime writes on standard
+(see [`runtime/README.md`](https://github.com/aryehlev/reins/blob/main/runtime/README.md)). `options.stderr` receives what the runtime writes on standard
 error, and the last 8 KiB are quoted in the error when it exits unexpectedly. `client.pid` is its process ID.
 
 Model credentials are never part of a configuration, an event or a result. The runtime's adapters read them from
@@ -187,7 +187,7 @@ await client.close();
 ```
 
 `Client.connectHTTP(url, token, options)` is a client of a runtime started with `--http` (see
-[`runtime/README.md`](../../runtime/README.md)). Plain `http://` is accepted only for a loopback address; any
+[`runtime/README.md`](https://github.com/aryehlev/reins/blob/main/runtime/README.md)). Plain `http://` is accepted only for a loopback address; any
 other host needs `https://` (`options.tls` sets trusted certificates and the like). The token goes in the
 `Authorization` header of every request and nowhere else: it never appears in an error, a diagnostic or an
 event. A URL with a path (`https://host/reins`) prefixes every request path.
@@ -733,7 +733,7 @@ Python out, saying why, without one.
 ## Gaps
 
 What the protocol and the runtime lack for the bindings is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
+[`docs/missing-primitives.md`](https://github.com/aryehlev/reins/blob/main/docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting) applies as it does to Go. G2 (what a host serves is fixed by its `hello`), G3 (capabilities per
 connection), P1 (workers cannot read or create artifacts), P8 (no served context builders, verifiers or observers)
 and entries 1 and 2 of step 4 (a decide request carries neither the run's tool specifications nor its

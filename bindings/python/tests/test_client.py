@@ -75,10 +75,12 @@ import json, os, sys
 
 import reins
 
-# No terminal anywhere: the standard streams are not terminals and there is no controlling terminal.
-assert not any(os.isatty(fd) for fd in (0, 1, 2))
+# No terminal anywhere: the standard streams are not terminals and there is no controlling terminal (on
+# Windows: no console). Windows calls its null device, which is the standard input here, a terminal too.
+windows = os.name == "nt"
+assert not any(os.isatty(fd) for fd in ((1, 2) if windows else (0, 1, 2)))
 try:
-    open("/dev/tty", "rb").close()
+    open("CONIN$" if windows else "/dev/tty", "rb").close()
 except OSError:
     pass
 else:
@@ -117,10 +119,10 @@ with reins.Client(sys.argv[1], controllers={"script": reins.Script(script)}, too
 
 
 def test_a_host_program_runs_without_a_terminal_or_input(runtime, tmp_path):
-    """Release test "run without a terminal": a host program in a new session (no controlling terminal),
-    with standard input at end of file and an empty environment, runs a run whose tool call needs an
-    approval, answers it through the API, and gets the structured result. Nothing is read from a terminal
-    and nothing is printed but the result."""
+    """Release test "run without a terminal": a host program in a new session (no controlling terminal; on
+    Windows, detached from the console), with standard input at end of file and an empty environment, runs
+    a run whose tool call needs an approval, answers it through the API, and gets the structured result.
+    Nothing is read from a terminal and nothing is printed but the result."""
     import subprocess
     import sys
     from pathlib import Path
@@ -136,6 +138,7 @@ def test_a_host_program_runs_without_a_terminal_or_input(runtime, tmp_path):
         text=True,
         env={name: os.environ[name] for name in ("SYSTEMROOT",) if os.name == "nt"},  # Windows sockets need it
         start_new_session=True,
+        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
         timeout=120,
     )
     assert done.returncode == 0, done.stderr

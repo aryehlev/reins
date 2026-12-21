@@ -511,7 +511,9 @@ the launcher's `--sandbox-exec` stage, which inside the new namespaces, before t
 1. makes every mount private, so nothing below propagates to the host;
 2. opens the command's writable directories (`Command::writable`; by default its working directory;
    `exec.run` and `check` pass the workspace root) before anything is hidden; `/` is refused;
-3. remounts every mount read-only, keeping its `nosuid`, `nodev`, `noexec` and access-time flags;
+3. remounts every mount that a path can reach read-only, keeping its `nosuid`, `nodev`, `noexec` and
+   access-time flags; a mount under another one (systemd's automount points, for example) is out of reach for
+   the command too;
 4. mounts an empty `tmpfs` on the temporary directory (`TMPDIR` of the host process, or `/tmp`),
    on the home directory of the host process's user (`HOME`), which hides it (keys, credentials,
    shell history), on `/run` and `/var/run`, which hides the machine's and the users' runtime
@@ -632,13 +634,11 @@ with `validation_failed`.
 
 ## Platforms
 
-The tests run on Linux. The crate also builds for other Unix systems (process groups, resource limits and
-the launcher via `rustix`; the parent poll and limits other than `memory_mb` work as on Linux, the sandbox
-and the child subreaper are Linux only) and for Windows: `ci/cross-check.sh` builds every test target for `x86_64-pc-windows-gnu` and type-checks macOS, both
-with clippy, but runs nothing there. Running `cargo test` on a Windows and on a macOS machine is a release step.
-The rules below are tested on Linux: as pure functions (names, program lookup, retries), or through a test seam
-that gives a Linux directory workspace the Windows rules (`DirWorkspacesBuilder::platform`, hidden). Their
-`#[cfg(windows)]` twins compile here and run on a Windows machine.
+The tests run on Linux, macOS and Windows in CI. On macOS the launcher, the parent poll and the limits other than
+`memory_mb` work as on Linux; the sandbox and the child subreaper are for Linux only. On Windows the tests that need
+a POSIX shell or `python3` are ignored. The Windows rules below are therefore also tested on Linux: as pure functions
+(names, program lookup, retries), or through a test seam that gives a Linux directory workspace the Windows rules
+(`DirWorkspacesBuilder::platform`, hidden).
 
 **On every platform:**
 
@@ -719,7 +719,7 @@ namespaces runs them.
 | `tests/workspace.rs` | Confinement (`..`, absolute, symlink escape, `.git`), links resolved as the system resolves them, links a change creates (alone and combined with existing ones, also through `apply_to`), changes that would hide files, incremental content-addressed revisions, ignore rules, stale base hashes, atomic multi-file changes, disposable copies (original untouched, links, git clone, tracked-but-ignored files, odd names), forks, reopening after a restart, Unicode/binary/large files; with the Windows rules (test seam): reserved and forbidden names refused, link creation refused, modes taken from the manifests across forks and restarts; name collisions (letter case, NFC and NFD) refused when the file system folds names. |
 | `tests/exec.rs` | Environment scrubbing, no stdin, timeout and process-group kill, background children, children that call `setsid` (outlive a command run without a launcher), output caps, cancellation, no sandbox without a launcher (`isolation_unavailable` with `data.reason` `machine`). |
 | `tests/launch.rs` | The resident launcher: a launched group and an executor's command die within 2 s when their parent is killed with `SIGKILL`; limits seen by the program itself (`/proc/self/limits`, a write past `file_size_mb`); exit codes and signals forwarded (with and without limits); core dumps disabled; leftovers of the group killed when the program exits; children that call `setsid` killed (Linux, the launcher is a child subreaper) when the command ends, at the deadline, on cancellation and when the parent is killed; a parent that is already gone refused; the launcher leads its own group; limit bounds, platforms, and limits without a launcher refused. |
-| `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
+| `tests/sandbox.rs` | The sandbox: writes outside the writable directories refused or kept private (system directories, the repository, the host's home and temporary directories), its workspace and private temporary directory writable (also below the hidden home directory), home hidden, no network, the runtime sockets (under `/run` and `XDG_RUNTIME_DIR`) out of reach and their variables removed, nothing survives the command (`setsid` included), no capabilities, `no_new_privs`, only its own processes in `/proc`, mounts refused; it works where some mounts lie under others; the probe fails closed when a step fails (a home directory that is a file) or `unshare` fails; the executor's tools report the probed levels through `Tool::contained`. |
 | `tests/tools.rs` | Every tool against its schemas, base hashes, reconciliation of `write` and `apply_patch` (links as links), renames/modes/binary, git tools with and without git (filter drivers never run), `exec.run` allowlist, caps and relative programs, `check` evidence, counts, detection from the base revision, logs, partial reads of large files, aliases of `.git` (`.g\u{200c}it`, `git~1`, `.git.`) refused by `workspace.write` and `workspace.read`, `Tool::contained` of every tool (the executor's levels for the tools that run programs, `None` for the others). |
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. |

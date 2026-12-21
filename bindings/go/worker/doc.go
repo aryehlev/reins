@@ -37,7 +37,7 @@
 // Serve keeps the protocol stream clean: unless Options.Output is given, it moves the
 // process's standard output to a private descriptor and points descriptor 1 and os.Stdout at
 // standard error, so that a stray fmt.Println, a C library or a child process started with
-// os.Stdout cannot write into the protocol.
+// os.Stdout cannot write into the protocol. On Windows a C library still can.
 //
 // ServeHTTP announces the handlers to the runtime's HTTP endpoint and serves leased requests
 // until its context ends or the process gets SIGINT or SIGTERM. The endpoint, the token and

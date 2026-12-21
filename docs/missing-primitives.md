@@ -1289,13 +1289,10 @@ applicable each, [`conformance/MATRIX.md`](../conformance/MATRIX.md)).
   and passes clippy for it with `-D warnings`; tests that need `python3` or a POSIX shell are marked
   `#[cfg_attr(windows, ignore = …)]` or `#[cfg(unix)]` (57 in the adapters and `coding/`, 30 in the runtime), and
   `tests/platform_gates.rs` fails when such a test is not marked. `ci/cross-check.sh` runs the Windows and macOS
-  builds and the Go `GOOS=windows` and `GOOS=darwin` vets with a scratch target directory. **Windows tests cannot
-  run in this container**: Wine is installed but aborts at start for every program, so Windows support is verified
-  by cross-compiling and linking, plus the Windows rules that can be exercised on Linux. Running
-  `cargo test --workspace` on a Windows machine is a release step for the owner.
+  builds and the Go `GOOS=windows` and `GOOS=darwin` vets with a scratch target directory. The tests themselves run on Windows
+  and macOS in CI (`.github/workflows/ci.yml`), which was added after phase 4.
 * **macOS (MACOS, recipe and `fullfsync`).** `cargo check` and clippy for `x86_64-apple-darwin` with header shims
-  under `ci/macos-check/include` (there is no SDK here, so nothing links and no test runs: **macOS is type-checked
-  only**). `Durability::Full` of `reins-sqlite` also sets `PRAGMA fullfsync` and `checkpoint_fullfsync`, which make
+  under `ci/macos-check/include` (without an SDK, so nothing links there; CI builds and tests on a Mac). `Durability::Full` of `reins-sqlite` also sets `PRAGMA fullfsync` and `checkpoint_fullfsync`, which make
   SQLite flush with `F_FULLFSYNC` on macOS (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`).
   Workers dying with the runtime on macOS is phase 3.
 * **`reins-tools`, the portable part of Windows support (WIN-TOOLS).** Aliases of `.git` are refused on every
@@ -1381,9 +1378,8 @@ over pipes and over HTTP where it applies (98 passed and 28 not applicable each,
 * **A run created with its marks (M1).** `Engine::start_marked` stores the run's marks in the commit that creates
   it, so the runtime's `x-owner` (H3) is never missing after a crash (`core/tests/marks.rs`, and the crash rows
   of `core/tests/crash_matrix.rs`).
-* **Platforms.** Windows: built and linked (`x86_64-pc-windows-gnu`) plus clippy, no test run (Wine does not
-  start); macOS: `cargo check` plus clippy only. The Windows branches above (the partition lock, UNC detection,
-  `-wal` and `-shm` next to a link) are compiled, not run.
+* **Platforms.** During this phase the tests ran on Linux only; they run on Windows and macOS in CI since the end of
+  step 8.
 
 ### Found and fixed during phase 2
 
@@ -1498,10 +1494,8 @@ Child runs themselves (items C1 to C21 of the design) were never an entry of thi
 
 ### Platforms and adapters in phase 3 (not entries of this file)
 
-* **Platforms.** Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
-  macOS: cargo check plus clippy only. Everything below that is specific to Windows or macOS is compiled, not run;
-  the tests that only Windows runs are listed in [`docs/releasing.md`](releasing.md), section 3, as a step for the
-  owner.
+* **Platforms.** During this phase the tests ran on Linux only; they run on Windows and macOS in CI since the end of
+  step 8, the tests that only Windows runs included.
 * **Windows supervision (WIN-SUPERVISION), as the owner decided it.** A new crate, `reins-sys` (`sys/`), wraps
   Windows job objects in safe code over `win32job` 2.1 (which brings `windows` 0.62 and `thiserror` 1.0): a
   kill-on-close job (`KillOnCloseJob`) and `contain_current_process()`. The runtime puts itself in such a job at
@@ -1568,11 +1562,9 @@ The review of phase 3 found these; each was fixed with a test that fails without
 
 ### Left open by phase 3, settled in phase 4
 
-* **Windows limits.** Owner-only: there are no resource limits on Windows (`workers.limits` and `tools.limits`
-  are refused there), and whether a release on Windows ships without them is a decision for the owner
-  ([`docs/releasing.md`](releasing.md)).
-* **Windows and macOS tests.** Owner-only: the Windows and macOS code is compiled, not run here;
-  [`docs/releasing.md`](releasing.md) lists the test runs, phase 4's Windows branches of the bindings included.
+* **Windows limits.** There are no resource limits on Windows: `workers.limits` and `tools.limits` are refused there.
+  A release ships that way ([`docs/roadmap.md`](roadmap.md), section 3, says why).
+* **Windows and macOS tests.** Done after phase 4: they run in CI (`.github/workflows/ci.yml`).
 * **`setsid` at the level `process`.** Done on Linux in phase 4: the resident launcher is a child subreaper and
   ends every descendant whose parent chain reaches it, in its group or not, when the command ends, at its
   deadline and when it is cancelled, and the runtime does the same for the processes a killed worker started in
@@ -1631,10 +1623,8 @@ the code's):
 
 ### Platforms and adapters in phase 4 (not entries of this file)
 
-* **Platforms.** Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
-  macOS: cargo check plus clippy only. The Windows branches this phase added to the bindings were run on Linux
-  with the platform injected, not on Windows; [`docs/releasing.md`](releasing.md) lists them among the owner's
-  test runs.
+* **Platforms.** During this phase the tests ran on Linux only, the Windows branches of the bindings with the
+  platform injected; they run on Windows and macOS in CI since the end of step 8.
 * **Stopping runtimes on Windows (WIN-BINDINGS).** Go starts a runtime it owns with `--stdio` on Windows and stops
   it by closing that input (`internal/httpruntime/stop.go`; the previous draft's console control event needed a
   foreign call and was removed), and `worker.ServeHTTP` stops on `os.Interrupt` and SIGTERM, which cover Ctrl-C,
@@ -1687,11 +1677,7 @@ fix:
 
 What is left is not an entry of this file; [`docs/releasing.md`](releasing.md) lists each step:
 
-* `cargo test --workspace` and the bindings' tests on real Windows and macOS hosts, the Windows branches of the
-  bindings included;
 * live wire recordings with the owner's keys through `REINS_LIVE_RECORD_DIR`, replacing or confirming the
   synthetic ones;
 * the sign-off of `reins-sys`, the one crate that calls the Win32 API, through `win32job`;
-* the decision whether a release on Windows ships without resource limits;
-* the decision on the one foreign call of the bindings, `SetStdHandle` in the Go worker SDK on Windows;
 * package names and publishing.

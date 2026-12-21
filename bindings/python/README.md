@@ -1,7 +1,7 @@
 # Reins for Python
 
 `reins` is the Python binding of Reins. It starts a `reins-runtime` process and speaks the Reins protocol
-([`protocol/README.md`](../../protocol/README.md), version 1) with it over standard input and output, or connects
+([`protocol/README.md`](https://github.com/aryehlev/reins/blob/main/protocol/README.md), version 1) with it over standard input and output, or connects
 to a runtime's HTTP endpoint (section 11, [below](#over-http)). It also serves controllers, tools and models from
 a worker process that the runtime starts, or from a remote worker over HTTP (`reins.worker`). Python 3.10
 or later, standard library only at run time; `pytest` for the tests.
@@ -45,7 +45,7 @@ the runtime's environment, which is this process's environment unless `env=` rep
 decide which variable may be sent where: a binding with a `base_url` (`reins.openai(model, base_url)`) needs an
 allowed endpoint, or an allowed endpoint key when it names a credential with `api_key_env`; any other
 `api_key_env` needs `allow_key_env`; a worker variable copied with `reins.env_from(NAME)` needs `allow_env_from`.
-Otherwise `start` fails with `denied` (see [`runtime/README.md`](../../runtime/README.md)). The binding passes
+Otherwise `start` fails with `denied` (see [`runtime/README.md`](https://github.com/aryehlev/reins/blob/main/runtime/README.md)). The binding passes
 these flags through and does nothing else about credentials.
 
 The runtime is silent on standard error unless `log=True`; `stderr=` (a callable taking text, or a file) receives
@@ -212,7 +212,7 @@ async with await aio.connect_http("http://127.0.0.1:8411", token, worker="harnes
 ```
 
 `aio.connect_http(url, token, ...)` (and `reins.Client.connect_http(url, token, ...)`, blocking) is a client of a
-runtime started with `--http` (see [`runtime/README.md`](../../runtime/README.md)). Plain `http://` is accepted only
+runtime started with `--http` (see [`runtime/README.md`](https://github.com/aryehlev/reins/blob/main/runtime/README.md)). Plain `http://` is accepted only
 for a loopback address; any other host needs `https://` (`ssl_context=` overrides the default TLS settings). The
 token goes in the `Authorization` header of every request and nowhere else: it never appears in an error, a
 diagnostic or a `repr`. A URL with a path (`https://host/reins`) prefixes every request path.
@@ -639,7 +639,7 @@ The C runtime's `dup2` sets that handle for a console program (`python.exe`), an
 standard library (`_winapi.GetStdHandle`, `msvcrt.get_osfhandle`); when it does not follow (`pythonw.exe`, an
 embedded interpreter) or cannot be checked, `serve` warns on standard error. The binding makes no foreign call,
 so it does not call `SetStdHandle` itself: give such children `stdout=subprocess.DEVNULL` or `stdout=sys.stderr`.
-This path is tested on Linux with the platform injected, not on Windows.
+The tests run this on Windows, and on Linux with the platform injected.
 
 When standard input ends, the worker cancels what is in flight (coroutine handlers are cancelled, plain functions
 see `call.cancelled` set), waits up to `grace` seconds (default 5) for its handlers and returns. A thread that is
@@ -706,6 +706,7 @@ Every line the binding sends in the tests is validated against the protocol's sc
 | `test_extensions.py` | Revision 1.4, phase 4: every valid fixture of `RunInfo`, `ProvidedController`, `ProvidedModel`, `ArtifactPut`, `ContextValue`, `MediaSource`, `ImageBlock`, `DocumentBlock`, `StructuredRequest`, `ChatRequest` (media, structured, a tool result with an image) and `ChatOutput` read and written unchanged; `structured` absent, null and `false` kept apart; the chat helpers; the `RunInfo` accessors; `provide_params` against the `ProvideRequest` fixtures (an empty capability list kept, empty kinds dropped, nothing to change refused); `client.provision()`; `client.provide` against a fake runtime (request, answer, an item refused before sending, a refusal); a served context builder (bounds, options, the read-only workspace; args refused with their path, a value that does not validate is `internal` with `/value/...`) and observer (`dropped`, an empty batch refused, a failing observer); `artifact_put` for each kind and every refusal; the lease steps against `protocol/fixtures/http/artifact_read` and `artifact_put`; `retry_after` and `is_run_owned` (clamp, absent, negative, fractional, other errors). |
 | `test_script_helpers.py` | `ctx.run_info` (not journaled), `ctx.structured` against `echo-structured.jsonl` and the digest of case 19 of `args-digests.json`, the ask and trial helpers replaying `echo-trial-ask.jsonl` with cases 20 to 24 (an explicit discard, and the discard at the block's exit with run information that lists `workspace.discard`), an ask without fields (case 21), `no_structured_output`, `false` and `0` as values, `bad_arguments`; trials that discard their fork when the run has `workspace.discard`, keep it without run information or the tool, are not discarded when selected or discarded by the script, ignore a failed discard, follow the journal while replaying, and discard nothing when suspended. |
 | `test_worker_platform.py` | WIN-BINDINGS with the platform injected: on `win32` the stop handlers are `signal.signal` handlers for SIGINT and SIGBREAK that set the stop event through the loop and are restored afterwards; on POSIX the loop's handlers (and a real SIGINT); the Windows stdout check warns when the standard output handle does not follow descriptor 1 or cannot be read. |
+| `test_stop_signals.py` | Ctrl-Break (Windows) or SIGINT (elsewhere) ends the runtime, and the remote workers written in Go, Python and TypeScript, with status 0. |
 | `test_script_children.py` | `spawn`, `join` and `mcp_call` decision by decision against recorded replies: the actions and their digests, every `bad_arguments` case of a spawn and a join, child entries read as recorded (`null` members of a result dropped), entries that cannot be read (`bad_journal`), refusals the script catches; an MCP tool whose server asks for input, answered in UTF-16 order of the requests' keys, the bound on rounds (0, negative, 1, 3, 65 and the default), requests that cannot be read returned as the tool's error, the error of an input. |
 | `test_children_runtime.py` | Child runs against the runtime, over a pipe and over HTTP: a script spawns two script children that each ask the host for an input and joins them; with `max_concurrency` 1 the second child waits for a slot (its log only `run.started` with its parent, the parent running with no request), the parent's log in its exact order, the spawn's and the join's run IDs and outputs; the runtime killed while the parent waits in its join, a new process on the same SQLite store (new script controllers over the pipe, `--recover` over HTTP) resuming the tree once the lease lapses, the parent's journal replayed. `mcp_call` against the runtime's MCP wiring with the fixture server of `adapters/mcp` (skipped without `python3`): a form elicitation answered as an input, a sampling request served by a host model on the role of the settings, both through the companion tool `mcp.fx`. |
 | `test_script_journal.py` | Rust, Go, TypeScript and Python script controllers on the same journals, each continuing the others' state (repair, probe, spawns and joins, MCP tools that ask for input, an action created but awaited later or never, rejection cases, Unicode and numbers at the edges, custom events, hand-written journals, the journal bound to the byte, non-deterministic scripts, member order, strings that differ only in normalization, reordered effects), and the recorded exchanges of `protocol/fixtures`. |
@@ -725,7 +726,7 @@ Every line the binding sends in the tests is validated against the protocol's sc
 ## Gaps
 
 What the protocol and the runtime lack for this binding is recorded in
-[`docs/missing-primitives.md`](../../docs/missing-primitives.md), section "Step 6": G1 (the store is a process
+[`docs/missing-primitives.md`](https://github.com/aryehlev/reins/blob/main/docs/missing-primitives.md), section "Step 6": G1 (the store is a process
 setting) applies to Python as it does to Go. G2 (what a host serves is fixed by its `hello`), G3 (capabilities per
 connection), P1 (workers cannot read or create artifacts), P8 (no served context builders, verifiers or observers)
 and entries 1 and 2 of step 4 (a decide request carries neither the run's tool specifications nor its

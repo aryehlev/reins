@@ -155,8 +155,7 @@ The eight questions of revision 1.3, as revision 1.4 answers them:
 
 Nothing of child runs is planned. What phase 3 left open was settled in phase 4 or recorded as by design
 ([missing-primitives.md, "Left open by phase 3, settled in phase 4"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4));
-the Windows and macOS test runs are release steps for the owner ([`docs/releasing.md`](releasing.md), sections 2
-and 3).
+the tests run on Windows and macOS in CI ([`docs/releasing.md`](releasing.md), section 3).
 
 ## 2. The rest of the "Later" row
 
@@ -190,11 +189,21 @@ full, with its commands, in [`docs/releasing.md`](releasing.md), section 2.
 | Item | Why only the owner | Where |
 |---|---|---|
 | Package names and publishing: `reins` is taken on crates.io and PyPI; accounts and credentials. | Registry accounts and a choice of names. Nothing in this repository publishes anything. | [releasing.md, section 2](releasing.md#2-prerequisites-only-the-owner-can-meet), items 1 and 2 |
-| Windows and macOS test runs, the Windows branches the bindings gained in phase 4 included. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only. | Needs Windows and macOS machines. | [releasing.md](releasing.md), section 2, item 4, and section 3, items 3 to 5 |
-| Live wire recordings of the Anthropic and OpenAI APIs, replacing or confirming the synthetic ones (`REINS_LIVE_RECORD_DIR`). | Needs the owner's keys; no test or tool here calls a model provider. | [releasing.md](releasing.md), section 2, item 5, and section 3, item 8 |
-| The sign-off of `reins-sys` (Windows job objects over `win32job`). | The plan leaves the approval to the owner (its section 8, decision 1). | [releasing.md](releasing.md), section 2, item 6 |
-| Resource limits on Windows: ship without them, or wait for a safe wrapper that offers them. | A product decision; `workers.limits` and `tools.limits` are refused on Windows today. | [releasing.md](releasing.md), section 2, item 7 |
-| The foreign call of the Go worker SDK on Windows (`SetStdHandle` in `bindings/go/worker/protect_windows.go`): keep it or replace it by a check. | A decision on the rule against foreign calls. | [releasing.md](releasing.md), section 2, item 8 |
+| Live wire recordings of the Anthropic and OpenAI APIs, replacing or confirming the synthetic ones (`REINS_LIVE_RECORD_DIR`). | Needs the owner's keys; no test or tool here calls a model provider. | [releasing.md](releasing.md), section 2, item 4, and section 3, item 8 |
+| The sign-off of `reins-sys` (Windows job objects over `win32job`). | The plan leaves the approval to the owner (its section 8, decision 1). | [releasing.md](releasing.md), section 2, item 5 |
+
+Settled since step 8:
+
+* **Windows and macOS.** The tests of every crate and binding run there in CI (`.github/workflows/ci.yml`), together
+  with the Linux sandbox tests, the Go race detector, the oldest supported Python and the minimum Rust versions.
+  [`CHANGELOG.md`](../CHANGELOG.md) lists what the first runs found.
+* **Resource limits on Windows.** A release ships without them: `workers.limits` and `tools.limits` are refused on
+  Windows. `win32job` offers no limit on committed memory or CPU time, foreign calls and `unsafe` code are excluded
+  here, and the other safe wrappers on crates.io (looked up on 2026-12-21) are too young to depend on. They can be
+  added when a wrapper offers them.
+* **The foreign call of the Go worker SDK on Windows.** `SetStdHandle` is gone. `os.Stdout` and `syscall.Stdout`
+  still go to standard error, so Go code and child processes cannot write into the protocol; C code linked into a
+  worker can.
 
 ## 4. Closed in step 8
 
@@ -220,8 +229,8 @@ all four conformance runners pass every scenario over pipes and over HTTP where 
 | H2 | Leases of calls that are not idempotent survive a restart of the runtime for workers that list `durable_leases`. | [H2](missing-primitives.md#h2-remote-workers-are-not-durable-across-a-runtime-restart-resolved-in-step-8) |
 | H6 | Results are bounded where their parts enter (evidence, `DiffRef.files`, the whole result), with `results.*` settings. | [H6](missing-primitives.md#h6-a-result-whose-diffs-and-evidence-fill-a-message-cannot-be-returned-resolved-in-step-8) |
 | H5 | The Go binding has a worker SDK (`worker.Serve`, `worker.ServeHTTP`). | [H5](missing-primitives.md#h5-go-has-no-worker-sdk-resolved-in-step-8) |
-| WIN-BUILD | Every crate and test target cross-compiles, links and passes clippy for Windows; POSIX-only tests are marked and checked by `tests/platform_gates.rs`; `ci/cross-check.sh`. No test runs on Windows here: Wine does not start in this container. | [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file) |
-| MACOS (recipe and `fullfsync`) | `cargo check` and clippy for macOS with header shims (type-checking only: no SDK, no linking, no tests); `Durability::Full` sets `fullfsync`. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#durability) |
+| WIN-BUILD | Every crate and test target cross-compiles, links and passes clippy for Windows; POSIX-only tests are marked and checked by `tests/platform_gates.rs`; `ci/cross-check.sh`. The tests run on Windows in CI since the end of step 8. | [missing-primitives.md, step 8](missing-primitives.md#platforms-and-adapters-in-phase-1-not-entries-of-this-file) |
+| MACOS (recipe and `fullfsync`) | `cargo check` and clippy for macOS with header shims; the tests run on a Mac in CI since the end of step 8; `Durability::Full` sets `fullfsync`. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#durability) |
 | WIN-TOOLS (portable part) | `reins-tools` applies the Windows path, program and file-system rules, tested on Linux through a test seam. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |
 | MCP-REV | The targeted MCP revision was re-checked on 2026-12-16. | [`adapters/mcp/README.md`](../adapters/mcp/README.md) |
 
@@ -247,7 +256,7 @@ scenario over pipes and over HTTP where it applies (98 passed and 28 not applica
 | SQLITE-RETENTION | `delete_run`, `final_runs`, incremental auto-vacuum, `reclaim`, `journal_size_limit` and the offline `compact` (`reins-runtime --compact`). | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits) |
 | SQLITE-MULTIHOST | A store on a network or FUSE file system is refused unless `allow_network_filesystem` is set; several machines use one store through one runtime's HTTP transport. Detection is tested on Linux only. | [`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits), [`docs/release-tests.md`](release-tests.md) |
 | C21 | Long names in the state directory of `reins-tools` are hashed (`%%` and a SHA-256), so they never collide with short ones. | [`adapters/tools/README.md`](../adapters/tools/README.md) |
-| WIN-TOOLS (garbage-collection lock) | The object store's partition lock, from the standard library on Unix and Windows (Rust 1.89), without unsafe code. Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy only. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |
+| WIN-TOOLS (garbage-collection lock) | The object store's partition lock, from the standard library on Unix and Windows (Rust 1.89), without unsafe code. | [`adapters/tools/README.md`](../adapters/tools/README.md#platforms) |
 
 ### Phase 3: child runs and contained processes
 
@@ -256,9 +265,7 @@ why it is not breaking and flags the containment of sandboxed process workers as
 written. Every item has tests that fail without it, and all four conformance runners pass every scenario over pipes
 and over HTTP where it applies (115 passed and 25 not applicable each, plus the 3 `raw` scenarios;
 [`conformance/MATRIX.md`](../conformance/MATRIX.md)). What phase 3 left open is listed in
-[missing-primitives.md, "Left open by phase 3, settled in phase 4"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4). Platforms:
-Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo
-check plus clippy only.
+[missing-primitives.md, "Left open by phase 3, settled in phase 4"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4).
 
 | Item | What was closed | Where |
 |---|---|---|
@@ -282,9 +289,7 @@ TypeScript bindings (4F), followed by a round of review fixes. Every item has te
 four conformance runners pass every scenario over pipes and over HTTP where it applies (136 passed and 38 not
 applicable each, plus the 3 `raw` scenarios;
 [`conformance/MATRIX.md`](../conformance/MATRIX.md)). After it no entry of
-[`missing-primitives.md`](missing-primitives.md) is open; what is left is in section 3. Platforms: Windows: built
-and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo check plus clippy
-only.
+[`missing-primitives.md`](missing-primitives.md) is open; what is left is in section 3.
 
 | Item | What was closed | Where |
 |---|---|---|
@@ -301,6 +306,6 @@ only.
 | P7 (trial helpers) | The trial helpers of Go (`Trial.Close`), Python and TypeScript discard their forks when `run_info` lists `workspace.discard`. | [P7](missing-primitives.md#p7-a-trial-workspace-cannot-be-discarded-and-a-finished-runs-workspaces-are-never-reclaimed-resolved-in-step-8) |
 | GO-HELPERS | The Go script controller gained `ScriptContext.Structured`, `Ask` and `Trial`, writing the same requests as Python and TypeScript; the journal fixtures `echo-structured` and `echo-trial-ask` pin them. | [`bindings/go/README.md`](../bindings/go/README.md) |
 | Phase 2 leftovers | `retry_after_ms` helpers in the bindings (`reins.RetryAfter`, `retry_after`, `retryAfterMs`); `RevisionSource` stays a Rust API, by design. | [missing-primitives.md, "Left open by phase 2"](missing-primitives.md#left-open-by-phase-2-settled-in-phase-4) |
-| Phase 3 leftovers | On Linux the resident launcher is a child subreaper and ends every descendant of a command, also one that called `setsid`; the empty run directory of a sandboxed worker is removed; Windows limits and the Windows and macOS test runs are owner steps (section 3). | [missing-primitives.md, "Left open by phase 3"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4) |
-| WIN-BINDINGS | The bindings stop runtimes and workers in ways that work on Windows without a foreign call (Go: `--stdio` and closing its input; Python and TypeScript: SIGBREAK). Run on Linux with the platform injected, not on Windows. | [missing-primitives.md, phase 4](missing-primitives.md#platforms-and-adapters-in-phase-4-not-entries-of-this-file) |
+| Phase 3 leftovers | On Linux the resident launcher is a child subreaper and ends every descendant of a command, also one that called `setsid`; the empty run directory of a sandboxed worker is removed; Windows limits and the Windows and macOS test runs are settled in section 3. | [missing-primitives.md, "Left open by phase 3"](missing-primitives.md#left-open-by-phase-3-settled-in-phase-4) |
+| WIN-BINDINGS | The bindings stop runtimes and workers in ways that work on Windows without a foreign call (Go: `--stdio` and closing its input; Python and TypeScript: SIGBREAK). Every branch runs on Linux with the platform injected; the real ones run on Windows in CI. | [missing-primitives.md, phase 4](missing-primitives.md#platforms-and-adapters-in-phase-4-not-entries-of-this-file) |
 | LIVE-TESTS | Synthetic wire recordings of the Anthropic and OpenAI APIs (eight cases each, model name `recorded-model`) replayed offline, a recorded repair of `reins-coding`, and a recorder mode for the owner (`REINS_LIVE_RECORD_DIR`). No test calls a model provider. | [`docs/release-tests.md`](release-tests.md), [`docs/releasing.md`](releasing.md) |

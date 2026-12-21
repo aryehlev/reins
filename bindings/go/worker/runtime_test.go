@@ -336,7 +336,8 @@ func TestGoRemoteWorkerOverHTTP(t *testing.T) {
 
 // TestGoRemoteWorkerStopsOnInterrupt: the remote worker also stops cleanly, with status 0, on
 // os.Interrupt. On Windows the Go runtime delivers the console's Ctrl-C and Ctrl-Break events as
-// os.Interrupt, so this is the console branch of ServeHTTP's stop, run here with SIGINT.
+// os.Interrupt, so this is the console branch of ServeHTTP's stop, run here with SIGINT; a real
+// Ctrl-Break is sent by bindings/python/tests/test_stop_signals.py.
 func TestGoRemoteWorkerStopsOnInterrupt(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("os.Process.Signal cannot send os.Interrupt on Windows")

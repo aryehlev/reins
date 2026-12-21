@@ -1,9 +1,9 @@
 """The sdist and the wheel hold the package, its schemas, its metadata and the licence text, and nothing else: no tests (they
 import helpers, workers and fixtures of the repository, so they cannot run from an unpacked sdist), no caches,
-no stray files of the working tree.
+no stray files of the working tree. The README works outside the repository.
 
-Needs the `build` package and setuptools 77 or later in this interpreter (it builds without isolation, so
-nothing is downloaded); skips otherwise.
+Building needs the `build` package and setuptools 77 or later in this interpreter (it builds without isolation, so
+nothing is downloaded); that test skips otherwise.
 """
 
 from __future__ import annotations
@@ -27,6 +27,13 @@ def setuptools_version() -> tuple[int, ...]:
     except ImportError:
         return (0,)
     return tuple(int(part) for part in re.findall(r"\d+", setuptools.__version__)[:2])
+
+
+def test_the_readme_links_to_the_repository_with_absolute_links():
+    """The package page on PyPI has no repository around it, so a relative link leads nowhere there."""
+    links = re.findall(r"\]\(([^)\s]+)\)", (PACKAGE / "README.md").read_text(encoding="utf-8"))
+    assert links
+    assert [link for link in links if not link.startswith(("https://", "#"))] == []
 
 
 def test_the_sdist_and_the_wheel_hold_the_package_and_nothing_else(tmp_path):

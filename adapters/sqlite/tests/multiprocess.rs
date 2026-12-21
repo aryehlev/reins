@@ -41,7 +41,7 @@ use reins_protocol::controller::{Action, ControllerEvent};
 use reins_protocol::host::{ApprovalResponse, ResolveResponse, ResultResult, StartParams, Task};
 use reins_protocol::ident::{RequestId, RunId};
 use reins_protocol::ErrorObject;
-use reins_sqlite::SqliteStore;
+use reins_sqlite::{SqliteOptions, SqliteStore};
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
@@ -192,11 +192,17 @@ async fn serve(path: &Path) {
     }
 }
 
+/// The options of the processes that race to write: SQLite does not queue them, so on a slow disk one
+/// can lose for longer than the default busy timeout.
+fn patient() -> SqliteOptions {
+    SqliteOptions::default().with_busy_timeout(Duration::from_secs(60))
+}
+
 /// Open the (possibly new) file, create a run of its own, then on `go` append to the shared run,
 /// retrying on conflicts.
 async fn append(path: &Path) {
     let writer = std::env::var(WRITER).unwrap();
-    let store = SqliteStore::open(path).await.unwrap();
+    let store = SqliteStore::open_with(path, patient()).await.unwrap();
     let own = run_id(&format!("own_{writer}"));
     store
         .create(commit_from(
@@ -465,7 +471,7 @@ async fn writers_in_four_processes_build_one_contiguous_log() {
         .iter()
         .map(|writer| Process::spawn("appender", &path, &[(WRITER, writer)]))
         .collect();
-    let parent = SqliteStore::open(&path).await.unwrap();
+    let parent = SqliteStore::open_with(&path, patient()).await.unwrap();
     for child in &children {
         assert!(child.receive()["ready"].is_string());
     }

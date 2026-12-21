@@ -42,8 +42,7 @@ last handle rather than by terminating it.
 
 `tests/job.rs` (processes end when the job's handle closes, a raw handle can be assigned, a grandchild started
 after the assignment ends with the job, closing one job leaves another's processes running) compiles only for
-Windows. `ci/cross-check.sh` builds and links it for `x86_64-pc-windows-gnu` and runs clippy over it; Wine does
-not start on the release machine, so the tests run on a Windows host as a release step (`docs/releasing.md`).
+Windows and runs there in CI; `ci/cross-check.sh` builds and links it on Linux and runs clippy over it.
 The rules that decide which limits Windows can enforce are pure functions in `reins-tools` and are tested on
 Linux.
 

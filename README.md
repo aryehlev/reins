@@ -64,12 +64,9 @@ answer structured requests and read images and documents; Go has the script help
 calls; the bindings stop runtimes in a way that works on Windows; and synthetic wire recordings of the model APIs
 are replayed offline. No entry of [`docs/missing-primitives.md`](docs/missing-primitives.md) is open; what remains
 before a release are the steps only the owner can take ([`docs/releasing.md`](docs/releasing.md), section 2).
-**Platforms:** the tests run on Linux. Every crate and test binary also cross-compiles and links for Windows
-(`x86_64-pc-windows-gnu`), but no test runs on Windows here, because Wine does not start in this container; macOS
-is type-checked only (`cargo check`, no SDK, no linking, no tests). `ci/cross-check.sh` runs both checks. For
-phases 3 and 4: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
-macOS: cargo check plus clippy only. Running the tests on Windows and macOS machines, and recording the model APIs
-live, are release steps for the owner.
+**Platforms:** the tests run on Linux, Windows and macOS (`.github/workflows/ci.yml`). The sandbox is for Linux only,
+and Windows enforces no resource limits: `workers.limits` and `tools.limits` are refused there. Recording the model
+APIs live is a step for the owner.
 
 | Part | Path | Status |
 |---|---|---|

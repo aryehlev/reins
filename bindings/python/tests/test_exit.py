@@ -81,7 +81,8 @@ def slug(text):
 
 
 if __name__ == "__main__":
-    sys.stdout.write(slug(sys.stdin.read()) + "\\n")
+    # Bytes, because text would end its lines with CR LF on Windows, which the legacy program does not.
+    sys.stdout.buffer.write((slug(sys.stdin.read()) + "\\n").encode())
 '''
 # The editor's first attempt keeps punctuation; its second, given the smallest mismatch, is right.
 SLUG_FIRST = SLUG_SKELETON.replace("    return text\n", '    return "-".join(text.lower().split())\n')

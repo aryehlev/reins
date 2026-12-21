@@ -1,7 +1,5 @@
-//! Job objects on Windows. These tests compile on every platform's Windows cross build
-//! (`ci/cross-check.sh` builds and links them for `x86_64-pc-windows-gnu`) and run only on a
-//! Windows host: Wine does not start on the release machine, so running them is a release step
-//! (`docs/releasing.md`). On other platforms this file is empty.
+//! Job objects on Windows. These tests run on Windows only (in CI); `ci/cross-check.sh` builds and
+//! links them on Linux. On other platforms this file is empty.
 
 #![cfg(windows)]
 

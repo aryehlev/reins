@@ -262,16 +262,49 @@ async fn logged(log: &Path, condition: impl Fn(&Value) -> bool) -> (u64, Value) 
     panic!("the worker never logged it: {:#?}", worker_log(log));
 }
 
+/// What the system says about a process.
+#[cfg(unix)]
+struct Entry {
+    state: String,
+    parent: String,
+    group: String,
+    command: String,
+}
+
 #[cfg(target_os = "linux")]
+fn entry(pid: &str) -> Option<Entry> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let command = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    Some(Entry {
+        state: fields.next()?.to_owned(),
+        parent: fields.next()?.to_owned(),
+        group: fields.next()?.to_owned(),
+        command: String::from_utf8_lossy(&command).replace('\0', " "),
+    })
+}
+
+/// There is no `/proc`: `ps` says it.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn entry(pid: &str) -> Option<Entry> {
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-o", "stat=,ppid=,pgid=,command=", "-p", pid])
+        .output()
+        .expect("ps runs");
+    let line = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut fields = line.split_whitespace();
+    Some(Entry {
+        state: fields.next()?.to_owned(),
+        parent: fields.next()?.to_owned(),
+        group: fields.next()?.to_owned(),
+        command: fields.collect::<Vec<_>>().join(" "),
+    })
+}
+
+#[cfg(unix)]
 async fn ends(pid: u64) {
     for _ in 0..400 {
-        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
-            });
-        if state.is_none_or(|state| state == "Z" || state == "X") {
+        if entry(&pid.to_string()).is_none_or(|entry| entry.state.starts_with(['Z', 'X'])) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -330,7 +363,6 @@ async fn sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over
         rest.iter().any(|message| message["id"] == slow["id"]),
         "{rest:?}"
     );
-    #[cfg(target_os = "linux")]
     ends(worker).await;
 
     // B: recovers both. The idempotent worker call is sent again to a new worker; the host
@@ -359,7 +391,6 @@ async fn sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over
     assert_eq!(cancelled["result"]["status"], "cancelled");
     let (code, _, stderr, _) = second.finish().await;
     assert_eq!(code, 0, "{stderr}");
-    #[cfg(target_os = "linux")]
     ends(again).await;
 }
 
@@ -368,7 +399,7 @@ async fn sigterm_during_tool_calls_stops_cleanly_and_the_next_process_takes_over
 /// 100 ms and kills its process group), even one that is
 /// busy in a tool call and never sees its input end. Otherwise it would go on acting on a
 /// workspace while another process recovers the run.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test]
 async fn a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild() {
     let dir = tempfile::tempdir().unwrap();
@@ -407,30 +438,26 @@ async fn a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandch
     let (pid, _) = logged(&log, |message| message["capability"] == "tool:stall").await;
     // The worker is the child of the runtime's resident launcher, which is the runtime's child
     // and leads the process group of both.
-    let fields = |pid: &str| -> Vec<String> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-        stat.rsplit_once(')')
-            .unwrap()
-            .1
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    };
-    let worker = fields(&pid.to_string());
-    let launcher = worker[1].clone();
+    let worker = entry(&pid.to_string()).expect("the worker runs");
+    let launcher = worker.parent;
+    let resident = entry(&launcher).expect("the launcher runs");
     let runtime_pid = runtime.child.id().unwrap();
     assert_eq!(
-        fields(&launcher)[1],
+        resident.parent,
         runtime_pid.to_string(),
         "the launcher's parent"
     );
-    assert_eq!(worker[2], launcher, "the process group is the launcher's");
-    let command_line = std::fs::read(format!("/proc/{launcher}/cmdline")).unwrap();
+    assert_eq!(
+        worker.group, launcher,
+        "the process group is the launcher's"
+    );
     assert!(
-        command_line
-            .split(|byte| *byte == 0)
-            .any(|arg| arg == b"--launch"),
-        "the worker's parent is the launcher"
+        resident
+            .command
+            .split_whitespace()
+            .any(|arg| arg == "--launch"),
+        "the worker's parent is the launcher: {}",
+        resident.command
     );
 
     signal(&runtime, "-KILL");

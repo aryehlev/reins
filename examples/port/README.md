@@ -63,7 +63,8 @@ harness.Deliver: applies the verified    (verify.require ["parity"])
   `PORT_GO`, `PORT_CARGO`, the toolchains' cache variables and `PORT_CACHE`. The toolchains' variables
   are copied from the runtime's environment (`{"from": NAME}`), which the runtime does only for names
   its settings allow, so the harness starts it with `--allow-env-from` for each of them (`GOCACHE`,
-  `GOPATH`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`; none is a secret). It copies the module or
+  `GOPATH`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, and on Windows the profile and program folders the compilers
+  look in; none is a secret). It copies the module or
   the crate out of the workspace handle's root into a temporary directory and builds there. It runs
   each program under test with an empty environment, a time limit and an output cap, in its own
   process group; on Linux every command it starts gets SIGKILL when the worker dies, so a worker

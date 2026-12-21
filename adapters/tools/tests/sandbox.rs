@@ -44,6 +44,10 @@ const TESTS: &[Test] = &[
         run: linux::sandbox_drops_every_privilege,
     },
     Test {
+        name: "a_mount_on_top_of_another_does_not_stop_the_sandbox",
+        run: linux::a_mount_on_top_of_another_does_not_stop_the_sandbox,
+    },
+    Test {
         name: "the_probe_fails_closed_when_a_mount_fails",
         run: linux::the_probe_fails_closed_when_a_mount_fails,
     },
@@ -485,6 +489,43 @@ mod linux {
         let processes: usize = rest[0].parse().unwrap();
         assert!(processes <= 4, "{text}");
         assert_eq!(rest[1..], ["refused", "refused"], "{text}");
+    }
+
+    /// Mounts that lie under other mounts, as systemd's automount points do, are no obstacle: the
+    /// first test of this file passes in a mount namespace that has them. Revert check: with every
+    /// line of `mountinfo` remounted by its path, the kernel refuses the setup.
+    pub fn a_mount_on_top_of_another_does_not_stop_the_sandbox() {
+        const INNER: &str = "REINS_TEST_STACKED_MOUNTS";
+        if sandboxed(None).is_none() || std::env::var_os(INNER).is_some() {
+            return;
+        }
+        let dir = outside_dir("stacked");
+        // `stack` gets a second mount on top, with flags the kernel locks; `cover` hides a mount
+        // below it.
+        let script = r#"
+            set -e
+            mkdir -p "$1/stack" "$1/cover/below"
+            mount -t tmpfs under "$1/stack"
+            mount -t tmpfs -o nosuid,nodev,noexec top "$1/stack"
+            mount -t tmpfs below "$1/cover/below"
+            mount -t tmpfs -o nosuid,nodev,noexec cover "$1/cover"
+            exec "$2" --exact sandbox_cannot_write_outside_the_workspace
+        "#;
+        let output = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+            .args([script, "sh"])
+            .arg(dir.path())
+            .arg(launcher())
+            .env(INNER, "1")
+            .env("REINS_REQUIRE_SANDBOX", "1")
+            .output()
+            .expect("unshare runs");
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{said}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// A machine where a step of the setup fails does not offer `sandbox`: here the home

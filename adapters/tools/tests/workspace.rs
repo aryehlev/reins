@@ -1475,7 +1475,7 @@ async fn modes_come_from_the_manifest_without_mode_bits() {
     assert_eq!(reopened.revision().await.unwrap(), plain);
 }
 
-/// Windows twins: compiled everywhere, run on a Windows host (the native rules there).
+/// The Windows twins of the tests above: the native rules, without the seam.
 #[cfg(windows)]
 #[tokio::test]
 async fn a_case_collision_is_refused_on_ntfs() {

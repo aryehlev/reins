@@ -259,8 +259,7 @@ fn running(pid: u64) -> bool {
 
 /// The Windows twin of the Linux test in `adversarial_process.rs`: the runtime puts itself in a
 /// job object that kills its processes when its last handle closes (`reins_sys::job`), so a
-/// runtime ended with `TerminateProcess` takes its workers along. `ci/cross-check.sh` builds it;
-/// it runs on a Windows host as a release step.
+/// runtime ended with `TerminateProcess` takes its workers along.
 #[cfg(windows)]
 #[tokio::test]
 async fn workers_die_when_the_runtime_is_killed() {

@@ -16,8 +16,8 @@ test of weeks 9–12 and that of child runs are proven, and which tests prove th
 `python3 conformance/tools/matrix.py --check` fails when it is out of date.
 
 Every test named here runs in the pre-release checklist of [releasing.md](releasing.md#3-pre-release-checklist),
-without a terminal, network access, API keys or interactive input. The only exceptions are the live tests and the
-Windows-only tests named under [Gaps](#gaps).
+without a terminal, network access, API keys or interactive input, and in CI on Linux, Windows and macOS. The live
+tests are the only exception; [Gaps](#gaps) lists what does not run on every platform.
 
 ## How to read the tables
 
@@ -383,7 +383,7 @@ whole tree. See [Gaps](#gaps).
 ## SQLite: reclaiming space and use from several machines
 
 Not a release test of the plan's list, but a limit a deployment depends on (step 8, phase 2;
-[`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits)). What is verified here, on Linux:
+[`adapters/sqlite/README.md`](../adapters/sqlite/README.md#limits)). What is verified:
 
 | What | Tests |
 |---|---|
@@ -397,9 +397,9 @@ What needs real hardware or a real network file system, and was **not** verified
 
 * a store on an actual NFS, SMB/CIFS, 9p or FUSE mount (the refusal is tested only through the probe), and the
   real `statfs` answers of those file systems;
-* the type names of macOS and the BSDs and UNC paths on Windows from a real system (tested only as tables);
-* the owner locks on macOS and Windows (`flock` and `share_mode` from the standard library; compiled for both,
-  run on Linux only), and the Windows rule that `-wal` and `-shm` stay next to a link;
+* the type names of network file systems on macOS and the BSDs, and UNC paths on Windows, from a real system (tested
+  only as tables);
+* the Windows rule that `-wal` and `-shm` stay next to a link;
 * failover by moving a file, cold, to another host and taking its runs over there;
 * serving several machines through one runtime's HTTP transport beyond loopback (the HTTP tests run on
   loopback, as `--http` requires);
@@ -410,17 +410,20 @@ What needs real hardware or a real network file system, and was **not** verified
 
 These are the limits of the coverage above, and the reasons for them.
 
-1. **Platforms.** Every test ran on Linux (x86_64) only. No test has been run on Windows or macOS. At the end
-   of phase 4: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start);
-   macOS: cargo check plus clippy only. What step 8, phases 1 to 4 verify instead:
+1. **Platforms.** CI runs the tests of every crate and binding on Linux, macOS and Windows
+   (`.github/workflows/ci.yml`). What does not run on each of them, and why:
 
-   | Platform | Verified | Not verified |
-   |---|---|---|
-   | Windows | `ci/cross-check.sh windows`: every crate and every test binary of the workspace builds and links for `x86_64-pc-windows-gnu`, and clippy (`-D warnings`) is clean for it, including the Windows code of phase 2 (the partition lock of `reins-tools`, the owner locks and UNC detection of `reins-sqlite`) and of phase 3 (`reins-sys`, the job objects of `reins-tools` `kill_group`, of the runtime's workers and of `reins-mcp` server processes, and the refusal of `workers.limits` and `tools.limits`); `GOOS=windows go vet` in `bindings/go` and `examples/port`. The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) run on Linux as pure functions or through a test seam (`adapters/tools/tests/workspace.rs`, `tools.rs`). `tests/platform_gates.rs` checks that every test that needs `python3` or POSIX is ignored on Windows or sits in a file compiled only on Unix: at the end of phase 3, 98 tests in the adapters and `coding/` and 40 in the runtime are marked, and 6 test files are Unix-only or Linux-only. | Running anything: Wine does not start in the container where the work is done, so no test binary has been run on Windows. That includes the Windows-only tests of phase 3: `sys/tests/job.rs` (`processes_in_a_job_end_when_its_handle_closes`, `a_raw_handle_can_be_assigned`, `a_grandchild_ends_with_the_job`, `closing_a_job_ends_only_its_own_processes`) and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`. The Windows branches of phase 4 in the bindings ran on Linux with the platform injected, not on Windows: Go `bindings/go/internal/httpruntime` (`TestStopPlan`, `TestStopRequestTakesThePlannedBranch`, and `TestEachStopPlanStopsARealRuntime`, which stops a real runtime with both plans on Linux), Python `bindings/python/tests/test_worker_platform.py` and TypeScript `bindings/typescript/test/worker-platform.test.ts`; Go's `TestGoRemoteWorkerStopsOnInterrupt` is skipped on Windows, so Ctrl-C and Ctrl-Break are checked by hand there ([`releasing.md`](releasing.md), section 3, items 4 and 5). Resource limits: Windows enforces none. `win32job` has no memory or CPU-time limits, so `workers.limits` and `tools.limits` are refused when the settings are loaded, naming the member (an owner decision; [`releasing.md`](releasing.md), section 3). |
-   | macOS | `ci/cross-check.sh macos`: `cargo check` and clippy for `x86_64-apple-darwin` (shim headers for `ring`, SQLite not compiled); `GOOS=darwin go vet`. `reins-sqlite` turns on `fullfsync` with full durability, tested on Linux by reading the pragmas back (`adapters/sqlite/tests/store.rs::durability_full_sets_fullfsync`). Phase 3: the launcher's parent watch (it polls `getppid` every 100 ms) and its limits are type-checked and pass clippy; the rule that macOS refuses `memory_mb` (it does not enforce `RLIMIT_AS`) is a pure function tested on Linux (`Platform::MacOs`). | Linking and running: there is no macOS SDK, so nothing is linked or run. Of the launcher tests, only `exit_codes_and_signals_are_forwarded`, `the_launcher_refuses_a_parent_that_is_already_gone` and `limits_need_a_launcher_and_their_bounds` would run on a Mac; the parent-death tests are Linux-only, so a worker's end with a killed runtime on macOS is checked by hand ([`releasing.md`](releasing.md), section 3). The sandbox is Linux-only, so on a Mac a tool that declares `sandbox` fails with `isolation_unavailable`. |
+   | Platform | Does not run there |
+   |---|---|
+   | macOS | What macOS does not have: the sandbox (`adapters/tools/tests/sandbox.rs`, `runtime/tests/containment.rs`), the child subreaper, the limit on address space, and the checks that read `/proc` (`adapters/tools/tests/launch.rs` in part). That a worker and what it started end with a killed runtime does run there (`runtime/tests/adversarial_process.rs::a_worker_does_not_outlive_a_runtime_that_is_killed_nor_does_its_grandchild`). |
+   | Windows | The 153 Rust tests that start `python3` fixtures (Windows installs Python as `python`), and those that need a POSIX shell, signals or `/proc`; each is marked, which `tests/platform_gates.rs` checks. The bindings' own tests start their workers, the conformance scenarios included, on Windows too. Tests that create symbolic links or named pipes. |
+   | Linux | `sys/tests/job.rs`, the Windows job objects of `reins-sys`, and `runtime/tests/lifecycle.rs::workers_die_when_the_runtime_is_killed`, their use by the runtime. The sandbox tests skip on a machine without user namespaces; the CI job `checks` makes them fail there instead (`REINS_REQUIRE_SANDBOX=1`). |
 
-   Running `cargo test --workspace` on a Windows machine and on a Mac is a release step
-   ([`releasing.md`](releasing.md), section 3). These platform specifics also apply:
+   Where a platform cannot enforce something, a test checks that it is refused:
+   `runtime/tests/binary.rs::a_limit_the_platform_cannot_enforce_is_refused_at_start` (every resource limit on Windows,
+   `memory_mb` on macOS). The Windows rules of `reins-tools` (names, program lookup, modes, links, rename retries) also
+   run on Linux, as pure functions or through a test seam. Ctrl-Break, which stops a runtime or a remote worker on
+   Windows, is sent by `bindings/python/tests/test_stop_signals.py`. These platform specifics also apply:
    * since phase 3 every worker, MCP server and command starts through the resident launcher, which kills its
      process group when its parent dies (it polls `getppid` every 100 ms on Linux and macOS; on Windows the
      launcher and what it starts are in a kill-on-close job object). Since phase 4 the launcher is a child

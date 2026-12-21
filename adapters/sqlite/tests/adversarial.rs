@@ -55,22 +55,27 @@ fn reason(error: &reins_protocol::ErrorObject) -> String {
         .to_owned()
 }
 
+/// The options of the tests in which connections race to write. SQLite does not queue them: each tries
+/// again after a pause, so one can lose for a long time where a disk takes 100 ms to flush, and the
+/// default of 5 s ran out on a Windows machine.
+fn patient() -> SqliteOptions {
+    SqliteOptions::default().with_busy_timeout(Duration::from_secs(60))
+}
+
 /// Before the fix, about one in twenty rounds had a handle fail at once with "database is
 /// locked": two connections switching one new file to WAL mode at the same moment make SQLite
-/// answer one of them SQLITE_BUSY without waiting for the busy timeout. The timeout is long here, so
-/// that a slow disk cannot pass for such a failure.
+/// answer one of them SQLITE_BUSY without waiting for the busy timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn handles_racing_to_create_a_file_never_fail_as_busy() {
-    let options = SqliteOptions::default().with_busy_timeout(Duration::from_secs(60));
     let directory = TempDir::new().unwrap();
     let mut failures = Vec::new();
     for round in 0..100 {
         let path = directory.path().join(format!("raced_{round}.db"));
         let tasks: Vec<_> = (0..12)
             .map(|index| {
-                let (path, options) = (path.clone(), options.clone());
+                let path = path.clone();
                 tokio::spawn(async move {
-                    let store = SqliteStore::open_with(&path, options).await?;
+                    let store = SqliteStore::open_with(&path, patient()).await?;
                     let run = run_id(&format!("run_{index}"));
                     store
                         .create(commit(&run, 0, "racer", vec![event(&run, 1, json!(index))]))
@@ -136,7 +141,7 @@ async fn writers_racing_in_one_process_build_one_contiguous_log() {
     let directory = TempDir::new().unwrap();
     let path = directory.path().join("contended.db");
     let run = run_id("contended");
-    let first = SqliteStore::open(&path).await.unwrap();
+    let first = SqliteStore::open_with(&path, patient()).await.unwrap();
     first
         .create(commit(
             &run,
@@ -148,7 +153,7 @@ async fn writers_racing_in_one_process_build_one_contiguous_log() {
         .unwrap();
     let mut handles = vec![first];
     for _ in 1..4 {
-        handles.push(SqliteStore::open(&path).await.unwrap());
+        handles.push(SqliteStore::open_with(&path, patient()).await.unwrap());
     }
     const APPENDS: u64 = 25;
     let mut tasks = Vec::new();
@@ -223,7 +228,7 @@ async fn the_lease_has_exactly_one_winner_under_contention() {
             let path = path.clone();
             let run = run.clone();
             tasks.push(tokio::spawn(async move {
-                let store = SqliteStore::open(&path).await.unwrap();
+                let store = SqliteStore::open_with(&path, patient()).await.unwrap();
                 let owner = format!("engine_{round}_{contender}");
                 let result = store.acquire(&run, &owner, now, now + 5_000).await;
                 (owner, store, result)

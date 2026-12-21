@@ -28,20 +28,11 @@ left open ([`docs/missing-primitives.md`](docs/missing-primitives.md), "Left ope
 and "Left open by phase 3, settled in phase 4"). With it revision 1.4 is complete, and every entry of
 `docs/missing-primitives.md` is resolved or recorded as by design. Revision 1.4 is still unreleased: what is left
 before a release are the steps only the owner can take ([`docs/releasing.md`](docs/releasing.md), section 2).
-**Platforms:** the tests of phase 1 ran on Linux only. Every crate and test binary was also built and linked for Windows (`x86_64-pc-windows-gnu`), but
-no test was run on Windows, because Wine does not start in the container the work was done in; macOS was
-type-checked only (`cargo check` and clippy, no SDK, nothing linked or run). `ci/cross-check.sh` does both.
-The same holds for phase 2: Windows: built and linked (`x86_64-pc-windows-gnu`) plus clippy, no test run (Wine
-does not start); macOS: `cargo check` plus clippy only. The Windows code of phase 2 (the partition lock of
-`reins-tools`, UNC paths and the owner locks of `reins-sqlite`) is compiled, not run. The same holds for phase 3:
-Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine does not start); macOS: cargo
-check plus clippy only. The Windows code of phase 3 (the job objects of `reins-sys`, the runtime's job and console
-signals, the Windows `kill_group` of `reins-tools` and `reins-mcp`) and the macOS parent watch of the launcher are
-compiled, not run, and **Windows enforces no resource limits**: `workers.limits` and `tools.limits` are refused
-there when the settings are loaded ([`docs/releasing.md`](docs/releasing.md), section 3, lists the owner's test
-runs). The same holds for phase 4: Windows: built and linked (x86_64-pc-windows-gnu) plus clippy, no test run (Wine
-does not start); macOS: cargo check plus clippy only. The Windows branches that phase 4 added to the bindings (how
-Go, Python and TypeScript stop a runtime or a worker) were run on Linux with the platform injected, not on Windows.
+**Platforms:** the tests run on Linux, Windows and macOS in CI (`.github/workflows/ci.yml`), which was added after
+phase 4; until then they had run on Linux only, and what the first runs elsewhere found is under "Fixed". Some
+things exist on one platform only: the sandbox and the limit on address space are for Linux (not macOS), and
+**Windows enforces no resource limits**: `workers.limits` and `tools.limits` are refused there when the settings are
+loaded. [`docs/release-tests.md`](docs/release-tests.md#gaps) lists the tests that do not run on every platform.
 **No live model API was called**: the wire recordings of phase 4 are synthetic (`"source": "synthetic"`), and
 recording the real APIs is a step for the owner ([`docs/releasing.md`](docs/releasing.md), section 2).
 **Two readings of 1.4 are borderline** and are shipped as written:
@@ -803,6 +794,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - Go worker SDK, Windows: `Serve` no longer calls `SetStdHandle`. `os.Stdout` and `syscall.Stdout` still go to
   standard error, so Go code and child processes cannot write into the protocol; C code linked into a worker can.
   No package of this repository makes a foreign call of its own any more.
+- `examples/port` runs on Windows and macOS too: its worker ends a command by its process where there are no process
+  groups, and passes on the variables the toolchains need on Windows.
+- Python and TypeScript packages: the READMEs link to the repository with absolute links, which also work on the
+  package pages.
+- Rust crates: `homepage` is gone from the manifests, because it repeated `repository`.
 - Conformance: a scenario can set the lease of remote workers (`runtime.http_lease_ms`);
   `workers-remote-durable-lease` uses it, because a restart on a slow machine took longer than the default lease.
 - Rust crates, 1.4 phase 4: `reins_core::DecideCall` is `#[non_exhaustive]`; code outside `reins-core` builds one
@@ -917,8 +913,16 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - `reins-core`: a lease renewal that waited while its run finished or began to wait for a person could take the
     lease back. Another engine then could not resume the run until that lease ran out
     (`resilience.rs::a_renewal_does_not_take_back_a_lease_that_was_given_up`).
+  - `reins-tools`, Linux: the sandbox was not available where a mount lies on top of another one, which is how
+    systemd mounts `binfmt_misc`. It remounted both by the same path, which the kernel refuses; `sandbox` was then
+    missing from the levels, and a tool that needs it was refused
+    (`sandbox.rs::a_mount_on_top_of_another_does_not_stop_the_sandbox`).
   - `reins-runtime` and `reins-mcp`, Windows: a worker or server program named by its path without `.exe` was not
     found. `program.exe` is now tried too.
+  - TypeScript, Windows: `findRuntime` did not find `reins-runtime.exe` on `PATH`. TypeScript and Python now also
+    accept a path to the runtime without `.exe`.
+  - Go, Python, TypeScript: when the runtime died and writing to it failed before its output ended, the error said
+    only that the write failed. It now says how the runtime ended, as it did in the other order.
   - Python: a plain-function handler that was cancelled before a thread took it was counted as running for ever, so
     `serve` and `serve_http` waited their whole grace and reported an unclean stop
     (`test_a_handler_cancelled_before_its_thread_starts_is_not_counted_as_running`).
