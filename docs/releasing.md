@@ -152,11 +152,13 @@ The commands below do the same by hand on the release machine; steps 1 and 8 to 
    ```
 
    Minimum Rust versions (installs three toolchains with `rustup toolchain install 1.85.0 1.88.0 1.89.0
-   --profile minimal`; a separate target directory keeps the main one clean):
+   --profile minimal`, and `rustup target add --toolchain 1.85.0 x86_64-pc-windows-msvc`, because most of `reins-sys`
+   is for Windows only; a separate target directory keeps the main one clean):
 
    ```sh
    export CARGO_TARGET_DIR=/tmp/reins-msrv
    cargo +1.85.0 check --locked -p reins-protocol -p reins-core -p reins-sys
+   cargo +1.85.0 check --locked -p reins-sys --target x86_64-pc-windows-msvc
    cargo +1.88.0 check --locked -p reins-models -p reins-mcp
    cargo +1.89.0 check --locked -p reins-tools -p reins-sqlite -p reins-coding -p reins
    cargo +1.89.0 check --locked --workspace --all-features
@@ -386,7 +388,7 @@ packages themselves.
 
 It also packages and verifies `reins-bench` (9 files), which has `publish = false` and is never published;
 `bench/test_bench.py` checks what that package holds. The only warnings are `ignoring test ...` for tests that a package
-leaves out on purpose, because they read files of the repository: `fixtures`, `http`, `licence`, `plan_examples`, `platform_gates`. The packaged tests of the other crates
+leaves out on purpose, because they read files of the repository: `fixtures`, `http`, `licence`, `plan_examples`, `platform_gates`, `release_page`. The packaged tests of the other crates
 also read files of the repository (fixtures, scenarios, workers of other languages); they run from the repository, not
 from an unpacked crate.
 

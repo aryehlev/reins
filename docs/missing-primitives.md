@@ -654,8 +654,8 @@ Each entry was checked against the code as it stands after step 5, and against w
   * Tests: `runtime/tests/containment.rs` (the sandbox restart and its memo, a changed `hello`, a sandboxed
     worker writing only its own run's workspaces and reaching no runtime socket, the limits of workers and MCP
     servers, limits without a launcher refused), `adapters/tools/tests/launch.rs` and `tests/sandbox.rs`
-    (custom harnesses; the sandbox tests skip, saying so, where user namespaces are not available, and fail
-    instead under `REINS_REQUIRE_SANDBOX=1`), `core/tests/permissions.rs`
+    (custom harnesses; the tests in a sandbox, here and in `containment.rs`, skip, saying so, where user namespaces
+    are not available, and fail instead under `REINS_REQUIRE_SANDBOX=1`), `core/tests/permissions.rs`
     (`a_tool_that_is_not_contained_is_disabled_with_reason_not_contained`,
     `machine_reason_is_kept_for_unavailable_levels`, `a_start_with_an_unavailable_workspace_kind_says_workspace`),
     `runtime/tests/host_served.rs::refused_peer_claims_disable_host_tools_that_declare_isolation`,

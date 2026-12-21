@@ -304,6 +304,25 @@ def test_an_input_schema_must_be_an_object_or_a_boolean() -> None:
     assert decision.state["pending"]["args"] == _json.args_hash({"prompt": "which?", "schema": False})
 
 
+@pytest.mark.parametrize(
+    ("schema", "shown"),
+    [
+        ("caf\u00e9", r'"\"caf\u{e9}\""'),
+        ("x" * 100, r'"\"' + "x" * 79 + '"\u2026'),
+    ],
+)
+def test_a_bad_input_schema_is_shown_quoted_and_cut(schema: str, shown: str) -> None:
+    async def asks(ctx: reins.ScriptContext) -> reins.Outcome:
+        await ctx.input("which?", schema)
+        return ctx.success(None)
+
+    with pytest.raises(reins.Error) as raised:
+        reins.Script(asks).decide_now(start([]))
+    assert raised.value.message.endswith(
+        f"the schema of an input: invalid JSON Schema {shown}: expected a JSON object or a boolean"
+    )
+
+
 def test_a_script_that_awaits_something_else_fails_with_awaited_outside() -> None:
     import asyncio
 
