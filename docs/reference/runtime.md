@@ -91,16 +91,18 @@ The settings file is read first, wherever `--settings` stands. Flags then overri
 
 Status 1 covers what only shows when settings are applied: a store or state directory that cannot be opened, an
 unreadable replay file, a token file without a valid token, an MCP program that is not found, an address that cannot be
-bound. Status 2 covers unknown flags, a missing value, a value for a flag that takes none,
-`--settings` given twice, unknown settings and values out of bounds.
+bound, a wrong option inside `tools.checks`, a `models.replay` provider with the name of a built-in one. Status 2
+covers unknown flags, a missing value, a value for a flag that takes none, `--settings` given twice, unknown settings
+and values out of bounds.
 
 ### Standard output and standard error
 
 - Standard output carries protocol messages only, one JSON object per line, each flushed. `--help`, `--version` and
   `--compact` print text instead. With HTTP alone, nothing is read from standard input or written to standard output.
 - Nothing is interactive: no prompts, no colours, no terminal handling.
-- Standard error is silent without `--log`, except for the one line that says why the program could not start, and on
-  Windows one that says it could not join a job object ([Platforms](#platforms)).
+- Standard error is silent without `--log`, except for the one line that says why the program could not start, with
+  status 2 followed by the usage text, and on Windows one that says it could not join a job object
+  ([Platforms](#platforms)).
 - With `--log`, every diagnostic is one line that starts with `reins-runtime: `. Control and bidirectional formatting
   characters in quoted text are written as escapes such as `\u{a}`, so that no peer can start a line of its own.
 - With `--log`, each line a worker writes to its standard error is forwarded as
@@ -303,7 +305,8 @@ A server name is 1 to 64 characters of `A-Z a-z 0-9 _ -` and does not start with
 - `url` is `https`, or `http` to a loopback host, without user information or fragment, at most 2048 bytes. `url` does
   not go with `command` or `env`, and `token` does not go with `command`.
 - `token` is read when the runtime starts: trimmed, 1 to 8192 visible ASCII characters. It is sent to that server only
-  and never appears in an event, error, result or log line.
+  and never appears in an event, error, result or log line. Its variable may not be one that leaves the process
+  elsewhere: not in `workers.allow_env_from`, `models.allow_key_env`, a `key_env`, or a server's `env` (status 2).
 - `env` with `{"from": NAME}` copies a variable of the runtime. No allowlist applies, because you wrote these settings,
   but the variable must be set (status 1, `mcp.servers.<name>.env.<KEY>`).
 - `scope: "run"` with `url` gives each run a link of its own, for an older server that keeps session state.
@@ -409,8 +412,8 @@ a later [`provide`](#changing-it-with-provide) is.
   under a smaller bound fails at its next decision.
 - One decide request may carry both, so `controllers.run_info_bytes` and `children.join_bytes` may be at most 14680064
   (14 MiB) together. A file over that is refused, naming both.
-- Too many context items fail the model attempt: `validation_failed`, `data.stage` `output`, `data.reason` `too_many`,
-  `data.bound` `context.items`.
+- Too many context items fail the model attempt: `model_failed`, whose `data.cause` is `validation_failed` with
+  `data.stage` `output`, `data.reason` `too_many`, `data.bound` `context.items`.
 
 ### Observers
 
@@ -517,7 +520,7 @@ A provider of `models.replay` answers from a file, without network or keys. The 
 line, as `reins_models::RecordingProvider` writes it ([recording and replay](models.md#recording-and-replay)):
 
 ```json
-{"v": 1, "key": "sha256:<hex>", "role": "coder", "provider": "recorded", "args": {"messages": []}, "deltas": [{"text": "Hel"}, {"text": "lo"}], "value": {"text": "Hello", "stop": "end"}, "usage": {"input_tokens": 3, "output_tokens": 1}}
+{"v": 1, "key": "sha256:<hex>", "role": "coder", "provider": "recorded", "args": {"messages": []}, "deltas": [{"text": "Hel"}, {"text": "lo"}], "value": {"text": "Hello", "tool_calls": [], "stop": "end", "usage": {"input_tokens": 3, "output_tokens": 1}}, "usage": {"input_tokens": 3, "output_tokens": 1}}
 ```
 
 | Member | What it is |
@@ -660,7 +663,9 @@ failure, because the engine has already stopped: a new connection recovers those
   `remote_workers` when it serves HTTP too, `worker_policies`, `provide` and `artifacts`. The connection has the base
   set plus what both sides listed.
 - The reply names the runtime: `{"name": "reins", "version": <version>}`.
-- A name listed twice in one list of `provides` fails `hello`, with `data.path` at the second one.
+- `provides` lists controllers, tools, models and policies. Context builders and observers are added later, with
+  [`provide`](#changing-it-with-provide). A name listed twice in one list fails `hello`, with `data.path` at the second
+  one.
 - `hello` is handled before the next line is read, so requests sent right after it see its outcome.
 
 **Operations.** `start`, `events`, `subscribe`, `unsubscribe`, `signal`, `resolve`, `cancel`, `resume`, `result`,
@@ -1043,7 +1048,8 @@ Only the read of an artifact takes query parameters. On any other step one is `i
   list replaces the old one, and an empty list withdraws it.
 - `start` needs the announcement to be in effect (`validation_failed` at `/config/workers/<name>`), and a policy that
   the run uses to be listed in it (`/config/policy/name`). On the pipe it also needs the capability `remote_workers`,
-  which is offered only when HTTP is served too.
+  which is offered only when HTTP is served too: otherwise `unsupported_capability`, `data.capability`
+  `remote_workers`, `data.path` `/config/workers/<name>`.
 - The announcement is stored with the run (`x-remote-worker/<name>`), so that another process can recover the run before
   the worker announced there. More than 64 marks, or one over 64 KiB, do not fit into the commit that creates the run
   and are stored right after it. A crash in between, or a store that does not take them (logged), leaves the run

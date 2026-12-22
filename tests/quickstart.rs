@@ -106,7 +106,7 @@ mod with_a_live_model {
     #[tokio::main]
     async fn main() -> Result<(), Box<dyn Error>> {
         let model = AnthropicProvider::new().model("MODEL"); // the key comes from ANTHROPIC_API_KEY
-        fix_tests(Path::new("path/to/project"), Arc::new(model)).await
+        fix_tests(Path::new("/path/to/project"), Arc::new(model)).await
     }
 }
 
@@ -505,30 +505,41 @@ fn revision(result: &ResultResult) -> reins::protocol::ident::RevisionId {
     result.diffs[0].revision.clone()
 }
 
-/// The program `cargo test` built from `examples/quickstart`. `cargo test --test quickstart`
-/// builds no examples; then, or when the example is newer than the program, cargo builds it here.
+/// The program of `examples/quickstart/main.rs`. `cargo test` builds it into `<target>/<profile>/examples`, and
+/// this test somewhere below `<target>/<profile>`. `cargo test --test quickstart` builds no examples; then, or
+/// when the example is newer than the program, cargo builds it here.
 fn quickstart_binary() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let test = env::current_exe().unwrap(); // target/<profile>/deps/quickstart-<hash>
-    let profile = test.parent().and_then(Path::parent).unwrap();
+    let test = env::current_exe().unwrap();
     let name = format!("quickstart{}", env::consts::EXE_SUFFIX);
-    let binary = profile.join("examples").join(name);
     let modified = |path: &Path| fs::metadata(path).and_then(|file| file.modified()).ok();
-    if modified(&binary) < modified(&root.join("examples/quickstart/main.rs")) {
-        let profile_name = match profile.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => "dev",
-            Some(name) => name,
+    let source = modified(&root.join("examples/quickstart/main.rs"));
+    let built = || {
+        test.ancestors()
+            .map(|directory| directory.join("examples").join(&name))
+            .find(|program| modified(program) >= source)
+    };
+    built().unwrap_or_else(|| {
+        let profile = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "release"
         };
-        let built = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "--example", "quickstart"])
-            .args(["--profile", profile_name, "--target-dir"])
-            .arg(profile.parent().unwrap())
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--quiet",
+                "--example",
+                "quickstart",
+                "--profile",
+                profile,
+            ])
             .current_dir(root)
             .status()
             .unwrap();
-        assert!(built.success(), "the example does not build");
-    }
-    binary
+        assert!(status.success(), "the example does not build");
+        built().expect("the example is in the target directory of this test")
+    })
 }
 
 fn read(path: &str) -> String {

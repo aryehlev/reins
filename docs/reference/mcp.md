@@ -556,7 +556,8 @@ not supported: such a server fails to start, and the message says to use stdio o
 
 ### Requests
 
-Every message is a POST to the URL, with a fresh JSON-RPC ID and these headers:
+Every message is a POST to the URL, every request has a fresh JSON-RPC ID, and these are the headers. The last three
+go to current servers only:
 
 | Header | Value |
 |---|---|
@@ -645,13 +646,13 @@ The client sends `server/discover` and looks at the answer:
 
 | Answer | What the client does |
 |---|---|
-| A result with `supportedVersions`, or one of the errors -32020, -32021, -32022 | It is a current server. `initialize` is never sent. |
-| Another JSON-RPC error, a malformed answer, or none within `probe_ms` | It is an older server: `initialize`. |
+| A result, or one of the errors -32020, -32021, -32022 | It is a current server. `initialize` is never sent. The start fails after such an error, without 2026-07-28 in `supportedVersions`, or without `capabilities`. |
+| Another JSON-RPC error, a malformed response, or none within `probe_ms` | It is an older server: `initialize`. |
 | stdio: the server exits | It is an older server, and it is started again. |
 | HTTP: status 404 with the JSON-RPC error -32601 | It is a current server without `server/discover`. |
 | HTTP: status 400, 404 or 405 without an error of a current server | It is an older server: `initialize`. |
 | HTTP: a stream that ends without a response | It is an older server: `initialize`. |
-| HTTP: any other status, such as 401, 403, a redirect or 5xx | The start fails. |
+| HTTP: any other status, such as 401, 403, a redirect or 5xx, or another content type | The start fails. |
 
 ### Listing
 

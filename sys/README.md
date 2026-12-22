@@ -33,12 +33,12 @@ fn main() -> std::io::Result<()> {
 | `contain_current_process()` | Every process you start from now on ends with yours, however yours ends. |
 | `KillOnCloseJob::new()` | A job with one handle, which child processes do not inherit. |
 | `assign_current()`, `assign(&child)`, `assign_raw_handle(handle)` | Put a process in the job. |
-| `close()`, or dropping the job | Ends every process in it. |
+| `close()`, or dropping the job | Ends every process in it, yours too if you put it there. |
 | `keep_until_exit()` | Leaves the job open until your process ends. |
 
 ## Limits
 
-- What a child starts before you assign it is not in the job. To avoid that, assign your own process first.
+- What a child starts before you assign it is not in the job. To avoid that, call `contain_current_process()` first.
 - It cannot limit memory or CPU time, because `win32job` cannot. The Reins runtime therefore refuses such limits on
   Windows.
 - A job inside another job needs Windows 8 or newer.

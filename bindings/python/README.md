@@ -76,9 +76,12 @@ async def fix_tests(project: str, model: reins.ModelBinding) -> None:
             print("reason: ", result.error)
 ```
 
+The *loop* decides each next step, the *policy* says which tool calls may run, and `grants` lists the kinds of side
+effect a run may have at all.
 Try it on your own project with `asyncio.run(fix_tests("path/to/project", reins.anthropic("MODEL")))`. In a Python
-project, require `python.test` instead, which runs `pytest`. There are
-[checks for other languages](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks).
+project that has a `pyproject.toml`, for example, require `python.test` instead, which runs `pytest`. The
+[list of checks](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks) has the other languages,
+and the files by which a check is found.
 
 The examples below use the same imports, `from reins import aio`, and modules of the standard library.
 
@@ -137,6 +140,7 @@ async def follow(run: reins.Run, after: int = 0) -> reins.RunResult:
 ```
 
 - **Reconnect:** `follow(run, seq)` goes on after event `seq`. `await agent.run(run_id)` finds a run by its `run.id`.
+  From 0 you see every request again, and answering one twice is refused with `already_resolved`.
 - **Stop:** `await run.cancel(reason="The user pressed stop.")`. Cancelling an `await` stops the waiting, not the run.
 - **Send a message:** `await run.signal({"note": "Keep the public API."})` reaches only a loop that reads messages.
   The built-in loops and the script loops below refuse it with `unsupported_capability`.
@@ -185,6 +189,10 @@ agent = reins.Agent(
 )
 ```
 
+The loop runs the tool. For the model to call it too, name it in the loop's option `offer_tools`, with every other tool
+that the model needs: this list replaces the
+[default one](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md#options-of-the-loop).
+
 Details: [tools](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#tools)
 
 ## Write your own loop
@@ -216,13 +224,14 @@ loop = reins.host_loop("remove_todos", reins.Script(remove_todos))
 Pass it to the agent as `loop=loop`. `"coder"` is the role that `model=` fills.
 
 **The one rule:** after every step the function runs again from the top, and the steps already taken return their
-recorded answers. So it must not read files, the network, the clock or random numbers itself; let a tool do that.
+recorded answers. So `await` nothing but `ctx`, and let a tool read files, the network, the clock and random numbers.
+`ctx` can also ask the user, try a patch on a copy, and start child runs.
 
 Details: [script loops](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#script-loops)
 
 ## Keep runs across restarts
 
-Runs live in memory unless you give the agent a store and a state directory. `directory` is a place that survives the
+Runs live in memory unless you give the agent a store and a state directory. `directory` must exist, and survive the
 restart:
 
 ```python
@@ -237,13 +246,14 @@ agent = reins.Agent(
 )
 ```
 
-After a restart, build the same agent and resume the run by its ID:
+After a restart, build the same agent and resume the run by its ID. `after` is the number of the last event that was
+handled:
 
 ```python
 async with agent:
     run = await agent.run(run_id)
     await run.resume()
-    result = await follow(run)
+    result = await follow(run, after)
 ```
 
 Details: [stores](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#stores-and-recovery)
@@ -284,6 +294,8 @@ checks = reins.Worker(command=[sys.executable, script])
 tool_set = tools.combine(tools.editing(), tools.worker("checks", checks, "syntax"))
 effects = tools.grants(tools.editing())  # `syntax` needs fs.read, which is among them
 ```
+
+A worker does not inherit your environment variables: name what it needs in `env`.
 
 Details: [workers](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#workers)
 
@@ -327,7 +339,7 @@ Details: [errors](https://github.com/aryehlev/reins/blob/main/docs/reference/pyt
 
 ## Limits
 
-- Version 0.1.0 is not released. The Anthropic and OpenAI-compatible adapters have not been run against the live APIs.
+- Not released: the API may change. The Anthropic and OpenAI-compatible adapters have not run against the live APIs.
 - Without `policy=`, every tool call is denied. A tool also needs its effects in `grants=` and in the workspace.
 - `reins.disposable` works on a copy. `reins.local` lets the agent change your directory itself.
 - Commands and checks run as your user, without a
@@ -347,9 +359,9 @@ Details: [errors](https://github.com/aryehlev/reins/blob/main/docs/reference/pyt
 - [Built-in loops](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md)
 - [Protocol](https://github.com/aryehlev/reins/blob/main/protocol/README.md)
 
-The tests run offline and need `pytest`. From the root of the repository:
+The tests run offline. They build the runtime with `cargo`, unless `REINS_RUNTIME` names one, and some run programs in
+the other languages ([what they need](https://github.com/aryehlev/reins/blob/main/docs/reference/python.md#tests)):
 
 ```sh
-cargo build -p reins-runtime
 cd bindings/python && python3 -m pytest -q
 ```

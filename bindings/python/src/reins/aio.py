@@ -421,17 +421,16 @@ async def connect_http(
     ``tools``, ``models`` or ``policies`` are served: they are announced as the remote worker ``worker`` (a
     name the token's principal may serve) before this returns, and a loop leases the requests addressed to
     them and answers each with the same handler code as on a pipe (section 11.6). ``leases`` bounds how many
-    are handled at once. :meth:`Client.start` then turns a controller of kind ``host`` that this client serves
-    into the remote worker's, and adds ``worker`` to the configuration's ``workers`` (kind ``remote``). With
-    a ``worker`` it is announced even when nothing is served; ``hello`` holds the runtime's answer.
-    ``policies`` are served only when the runtime lists the worker capability ``policies`` (revision 1.4): the
-    first announcement lists the capability without them, and a second one lists them once the response lists
-    the capability. A run names such a policy ``worker_policy(worker, name)``; :meth:`Client.start` does not
-    rewrite a policy of kind ``host``, which the runtime refuses over HTTP. ``context_builders`` and
-    ``observers`` (revision 1.4) are served the same way; what needs the worker capability ``provide``
-    (controllers' declared capabilities, models' chat features, context builders and observers) is announced
-    the same way as policies. ``deferred`` names served items per kind that are announced only once
-    :meth:`Client.provide` names them (over HTTP it announces again).
+    are handled at once. :meth:`Client.start` then turns a controller or a policy of kind ``host`` that this
+    client serves into the remote worker's, and adds ``worker`` to the configuration's ``workers`` (kind
+    ``remote``). With a ``worker`` it is announced even when nothing is served; ``hello`` holds the runtime's
+    answer. ``policies`` are served only when the runtime lists the worker capability ``policies`` (revision
+    1.4): the first announcement lists the capability without them, and a second one lists them once the
+    response lists the capability. ``context_builders`` and ``observers`` (revision 1.4) are served the same
+    way; what needs the worker capability ``provide`` (controllers' declared capabilities, models' chat
+    features, context builders and observers) is announced the same way as policies. ``deferred`` names served
+    items per kind that are announced only once :meth:`Client.provide` names them (over HTTP it announces
+    again).
 
     ``request_timeout`` bounds a request beyond the wait it asks for; ``stream_idle`` is how long an event
     stream may be silent before it is reconnected; ``reconnect_timeout`` is how long a stream keeps trying

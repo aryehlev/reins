@@ -44,7 +44,19 @@ from .config import (
 )
 from .errors import Code, Error
 from .events import EventsPage
-from .types import ArtifactChunk, ArtifactRef, Budget, DiffRef, ResolveResult, Response, RunResult, RunSnapshot, SignalReceipt, Task
+from .types import (
+    BASE_CAPABILITIES,
+    ArtifactChunk,
+    ArtifactRef,
+    Budget,
+    DiffRef,
+    ResolveResult,
+    Response,
+    RunResult,
+    RunSnapshot,
+    SignalReceipt,
+    Task,
+)
 from .vdiff import VerifiedDiff
 
 __all__ = [
@@ -277,13 +289,15 @@ class Agent:
             need["controllers"].update(self.loop.serve)
         for tool in self.tools.served:
             need["tools"][tool.spec.name] = tool
-        for binding in [self.model, *self.models.values()]:
-            if binding is None or binding.served is None:
-                continue
-            previous = need["models"].get(binding.provider)
-            if previous is not None and not _same_served(previous, binding.served):
-                raise _composition(f"two different served models are named {binding.provider!r}")
-            need["models"][binding.provider] = binding.served
+        for binding in filter(None, (self.model, *self.models.values())):
+            for target in (binding, *(binding.fallback or ())):
+                served = getattr(target, "served", None)
+                if served is None:
+                    continue
+                previous = need["models"].get(target.provider)
+                if previous is not None and not _same_served(previous, served):
+                    raise _composition(f"two different served models are named {target.provider!r}")
+                need["models"][target.provider] = served
         if self.policy is not None and self.policy.served is not None and self.policy.host:
             need["policies"][self.policy.host] = self.policy.served
         return need
@@ -395,7 +409,8 @@ def _composition(message: str) -> Error:
 
 def _check_capabilities(client: aio.Client, controllers: Mapping[str, Any]) -> None:
     """Refuse a connection that negotiated more than a served controller declares it handles: the runtime
-    would accept, say, a signal that the controller drops."""
+    would accept, say, a signal that the controller drops. The base capabilities always apply (section 3.2), so
+    a declaration may leave them out."""
     for name in sorted(controllers):
         declared = getattr(controllers[name], "capabilities", None)
         if callable(declared):
@@ -404,7 +419,8 @@ def _check_capabilities(client: aio.Client, controllers: Mapping[str, Any]) -> N
             continue
         # With the host capability provide the runtime governs the controller's runs by what it declared
         # (revision 1.4); otherwise by the connection's set.
-        extra = [capability for capability in client.controller_capabilities(name) if capability not in set(declared)]
+        handled = {*BASE_CAPABILITIES, *declared}
+        extra = [capability for capability in client.controller_capabilities(name) if capability not in handled]
         if extra:
             raise _composition(
                 f"the connection negotiated {extra}, which the controller {name!r} does not handle; leave "

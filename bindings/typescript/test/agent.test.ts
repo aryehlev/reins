@@ -11,6 +11,8 @@ import {
   Agent,
   type AgentConfig,
   type ChatOutput,
+  Client,
+  type ModelBinding,
   type ModelCall,
   type PolicyQuery,
   ReinsError,
@@ -22,10 +24,12 @@ import {
   disposable,
   finish,
   hostLoop,
+  hostPolicy,
   hostTools,
   isCode,
   memoryStore,
   policyAllow,
+  policyDeny,
   replay,
   script,
   servedModel,
@@ -44,6 +48,7 @@ import { def, validator } from "../src/internal/schema.ts";
 import { ALL_CAPABILITIES, WORKER_POLICIES } from "../src/types.ts";
 import { servedCapabilities } from "../src/internal/peer.ts";
 import { attachFake, connect, needRuntime, noRuntime, op, step, tempDir } from "./helpers.ts";
+import { HttpRuntime } from "./http-runtime.ts";
 
 const lint = tool({ name: "lint", description: "Lint.", input_schema: { type: "object" }, effects: ["fs.read", "exec"] }, () => ({
   value: { warnings: 0 },
@@ -378,6 +383,101 @@ describe("agents with the runtime", { skip: noRuntime }, () => {
     fake.send({ v: 1, id: again["id"], result: { provides: { controllers: ["missing"], ...kinds } } });
     refuse(await fake.await(op("start")), "conflict");
     await second;
+  });
+
+  test("an agent serves the models of its fallbacks", async (t) => {
+    // A model that only a fallback names is served like a primary one, and two different models of
+    // one name are refused wherever they are bound.
+    const down = servedModel("down", () => {
+      throw new ReinsError("model_failed", "down");
+    });
+    const backup = servedModel("backup", (call: ModelCall) => ({ text: `answered by ${call.provider}`, tool_calls: [], stop: "end" }));
+    down.fallback = [backup];
+    const start = async (models?: Record<string, ModelBinding>) => {
+      const agent = new Agent({
+        runtime: { runtime: needRuntime(), log: (message) => t.diagnostic(message) },
+        model: down,
+        models,
+        loop: builtinLoop("one-pass"),
+      });
+      try {
+        return await (await agent.start({ goal: "x" }, step())).wait(step());
+      } finally {
+        await agent.close();
+      }
+    };
+    // The same model as the binding of another role is one model.
+    for (const models of [undefined, { critic: backup }]) {
+      const result = await start(models);
+      assert.equal(result.status, "completed", JSON.stringify(result));
+      assert.match(JSON.stringify(result.output), /answered by backup/);
+    }
+    const other = servedModel("backup", () => {
+      throw new Error("another model");
+    });
+    for (const critic of [other, { ...replay("recorded"), fallback: [other] }]) {
+      await assert.rejects(start({ critic }), (error) =>
+        isCode(error, "validation_failed") && /two different served models are named "backup"/.test(String(error)),
+      );
+    }
+  });
+
+  test("an agent takes a controller that leaves out the base capabilities", async (t) => {
+    // The base capabilities always apply (section 3.2): a controller need not declare them, and only
+    // an optional one that it leaves out is a reason to refuse a connection.
+    const { client } = await connect(t);
+    const declaring = (...capabilities: string[]) => ({ decide: () => ({ action: finish("done") }), capabilities });
+    for (const controller of [declaring(), declaring("signal")]) {
+      for (const config of [{ runtime: { runtime: needRuntime() } }, { client }]) {
+        const agent = new Agent({ ...config, loop: hostLoop("finisher", controller) });
+        t.after(() => agent.close());
+        const result = await (await agent.start({ goal: "x" }, step())).wait(step());
+        assert.equal(result.status, "completed", JSON.stringify(result));
+      }
+    }
+    // Without provide the connection's set governs the controller.
+    const agent = new Agent({ runtime: { runtime: needRuntime(), capabilities: ["signal", "emit"] }, loop: hostLoop("finisher", declaring("signal")) });
+    await assert.rejects(agent.connect(step()), (error) => isCode(error, "validation_failed") && /negotiated \["emit"\],/.test(String(error)));
+  });
+
+  test("an agent serves its policy over HTTP", async (t) => {
+    // Over HTTP a host serves nothing itself: start names the policy that the client serves, like the
+    // controller, as its remote worker's. A policy that the client does not serve stays the host's, and
+    // is refused.
+    const dir = tempDir(t, "reins-ts-agent-http-");
+    const server = new HttpRuntime({ runtime: needRuntime(), dir: join(dir, "http"), principals: [{ name: "host", host: true, workers: ["ts-host"] }] });
+    t.after(() => server.close());
+    await server.start();
+    const client = await Client.connectHTTP(server.endpoint, server.tokens.get("host")!, { worker: "ts-host", ...step() });
+    t.after(() => client.close());
+    const asked: string[] = [];
+    const erase = tool({ name: "erase", description: "Erase.", input_schema: { type: "object" }, effects: [] }, () => assert.fail("a denied tool ran"));
+    const toolSet = tools.host(lint, erase);
+    const config: AgentConfig = {
+      client,
+      tools: toolSet,
+      loop: hostLoop(
+        "both",
+        script(async (ctx) => {
+          await ctx.tool("lint", {});
+          const denied = await ctx.tool("erase", {}).catch((error: unknown) => error);
+          return ctx.success(isCode(denied, "denied"));
+        }),
+      ),
+      policy: servedPolicy("gate", (query) => {
+        asked.push(query.tool);
+        return query.tool === "lint" ? policyAllow("fine") : policyDeny("only lint");
+      }),
+      grants: tools.grants(toolSet),
+    };
+    const run = await new Agent(config).start({ workspace: disposable(dir, "fs.read", "exec") }, step());
+    const result = await run.wait(step());
+    assert.equal(result.status, "completed", JSON.stringify(result));
+    assert.equal(result.output, true);
+    assert.deepEqual(asked, ["lint", "erase"]);
+    await assert.rejects(new Agent({ ...config, policy: hostPolicy("elsewhere") }).start({}, step()), (error) =>
+      isCode(error, "validation_failed") && (error as ReinsError).data?.["path"] === "/config/policy/kind",
+    );
   });
 
   test("two agents share runs through a SQLite store", async (t) => {

@@ -350,8 +350,9 @@ pub fn parse_counts(counts: Counts, stdout: &str, stderr: &str) -> Option<Value>
                 ("failures", 0u64),
                 ("errors", 0),
                 ("skipped", 0),
-                ("expected_failures", 0),
-                ("unexpected_successes", 0),
+                // Written with a space, unlike the reported members.
+                ("expected failures", 0),
+                ("unexpected successes", 0),
             ]);
             if let Some(found) = detail.captures_iter(&text).last() {
                 if let Some(inner) = found.get(1) {
@@ -364,16 +365,21 @@ pub fn parse_counts(counts: Counts, stdout: &str, stderr: &str) -> Option<Value>
                     }
                 }
             }
-            let failed = counts["failures"] + counts["errors"];
-            let passed =
-                tests.saturating_sub(failed + counts["skipped"] + counts["expected_failures"]);
-            Some(json!({
+            // An unexpected success fails the run, so it is a failed test.
+            let failed = counts["failures"] + counts["errors"] + counts["unexpected successes"];
+            let expected = counts["expected failures"];
+            let passed = tests.saturating_sub(failed + counts["skipped"] + expected);
+            let mut reported = json!({
                 "tests": tests,
                 "passed": passed,
                 "failed": failed,
                 "errors": counts["errors"],
                 "skipped": counts["skipped"],
-            }))
+            });
+            if expected > 0 {
+                reported["expected_failures"] = json!(expected);
+            }
+            Some(reported)
         }
         Counts::Pytest => {
             let item = regex::Regex::new(
@@ -549,6 +555,14 @@ mod tests {
         assert_eq!(
             parse_counts(Counts::Unittest, "", ok),
             Some(json!({"tests": 3, "passed": 2, "failed": 0, "errors": 0, "skipped": 1}))
+        );
+        let every = "Ran 6 tests in 0.001s\n\nFAILED (failures=1, errors=1, skipped=1, expected failures=1, unexpected successes=1)\n";
+        assert_eq!(
+            parse_counts(Counts::Unittest, "", every),
+            Some(json!({
+                "tests": 6, "passed": 1, "failed": 3, "errors": 1, "skipped": 1,
+                "expected_failures": 1
+            }))
         );
         assert_eq!(
             parse_counts(

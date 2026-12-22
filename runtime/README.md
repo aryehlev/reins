@@ -71,10 +71,14 @@ The runtime reads API keys from its own environment. A run names only the provid
     "models": {"coder": {"provider": "anthropic", "model": "MODEL"}},
     "tools": ["workspace.read", "workspace.search", "workspace.apply_patch", "check"],
     "grants": ["fs.read", "fs.write", "exec"],
+    "policy": {"default": "allow"},
     "verify": {"require": ["cargo.test"]}
   }
 }
 ```
+
+Without a `policy`, every tool call is denied. The run completes only after `cargo test` has passed. The project needs
+an up-to-date or ignored `Cargo.lock`: a test run that writes it changes the project, and its result no longer counts.
 
 For an OpenAI-compatible server, `models` holds its address and the name of the key:
 
@@ -162,7 +166,8 @@ names its workers:
     "loop": {"command": ["python3", "loop.py"], "env": {"GOCACHE": {"from": "GOCACHE"}}},
     "ci-runner": {"kind": "remote"}
   },
-  "tools": ["run_tests"]
+  "tools": ["run_tests"],
+  "policy": {"default": "allow"}
 }
 ```
 
@@ -219,4 +224,4 @@ each tool counts as able to do everything, and needs every permission.
 - [Protocol](../protocol/README.md): every message, for a host or worker without a binding
 - [`examples/raw`](../examples/raw/README.md): workers in Ruby, and a host in `sh` with `curl`
 
-`cargo test -p reins-runtime` runs the tests, offline. They need `python3`, and use `node`, `perl` and `jq` if present.
+`cargo test -p reins-runtime` runs the tests, offline. They need Python 3.10, Node.js 22.18 and Go 1.24, or later.

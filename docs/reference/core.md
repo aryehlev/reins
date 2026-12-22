@@ -632,8 +632,8 @@ nothing.
 - **Refusals at `start`.** What cannot be resolved is `validation_failed`, stage `config`. An error of `observers`
   becomes its `data.cause`.
 - **At a recovery.** A controller that cannot be resolved fails the recovery with `internal`. A missing tool gives
-  `not_found`, a missing model provider or context builder `model_failed`, and a missing policy denies. An error of
-  `observers` leaves the run without them.
+  `not_found`, a missing model provider `model_failed`, a missing context builder `validation_failed`, and a missing
+  policy denies. An error of `observers` leaves the run without them.
 - **Whose task.** The resolver is called on the task of the operation that needs the run, so a task-local value can
   tell where it came from. A run that the engine recovers by itself is opened on a task of the engine.
 - **A dropped `open`** has opened nothing. It stops what it started, and no `close` follows.

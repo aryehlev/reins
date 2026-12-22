@@ -95,9 +95,9 @@ A budget for tokens, cost or time is not among them. Set `AgentConfig::budget` i
 
 ### Starting a task
 
-`start(task, repo)` returns a `reins_core::agent::Run`. The repository becomes the task's workspace, unless
-`task.workspace` names one. The agents add little of their own: `agent()` gives the `reins_core` `Agent`, with its
-engine and every host operation, and `workspaces()` gives the workspaces.
+`start(task, repo)` returns a `reins_core::agent::Run`. `repo` must be an absolute path. The repository becomes the
+task's workspace, unless `task.workspace` names one. The agents add little of their own: `agent()` gives the
+`reins_core` `Agent`, with its engine and every host operation, and `workspaces()` gives the workspaces.
 
 ### Checks found in each project
 
@@ -241,8 +241,9 @@ capability.
 
 ### Options of the loop
 
-Set them on `Repair` with the method of the same name (`Repair::offer` for `tools`), or in `controller.options`. The
-schema is [`repair-options.schema.json`](../../coding/schema/repair-options.schema.json).
+Set them on `Repair` with the method of the same name, except `offer` for `tools` and `check`, `require` or `verify` for
+`checks`, or in `controller.options`. The schema is
+[`repair-options.schema.json`](../../coding/schema/repair-options.schema.json).
 
 | Option | Default | Range | Meaning |
 |---|---|---|---|
@@ -275,7 +276,7 @@ makes the run fail with `validation_failed`, `data.stage` `input`.
 |---|---|
 | `task` | What to do. |
 | `context` | More text for the first message. |
-| `paths` | Files to read before the first model call, at most 20. |
+| `paths` | Files to read before the first model call. Only the first 20 are read. |
 | `checks` | More checks for this task, in the form of the option. |
 
 ### Checks
@@ -361,7 +362,7 @@ same.
 | A tool result that arrives when the conversation is already full | 512 bytes |
 | The first message of an attempt, and a recap | half of `max_history_bytes`, shared between its parts; each part at most `max_tool_result_bytes` |
 | The model's summary, and the errors of reads and diffs | `max_tool_result_bytes` |
-| The output of the failed checks in a repair message | `max_tool_result_bytes` |
+| The output of each failed check in a repair message | `max_tool_result_bytes` |
 | The summary of a check | 1 KiB |
 | The error recorded with a denial | 2 KiB |
 
@@ -377,10 +378,13 @@ same.
 
 ### Repository text
 
-Files, check output, diffs and the context you pass are data, but they stand between tags of the loop's own messages.
-Text that would open or close one of these tags (`context`, `file`, `check`, `diff`, `changes`, in upper or lower
-case) has its `<` written as `&lt;`. Other markup, such as HTML or `<files>`, is left alone. Paths and check names in
-attributes are escaped and stay on one line.
+Files, check output and diffs are data, but they stand between tags of the loop's own messages. Text in them that would
+open or close one of these tags (`context`, `file`, `check`, `diff`, `changes`, in upper or lower case) has its `<`
+written as `&lt;`. Other markup, such as HTML or `<files>`, is left alone. Paths and check names in attributes are
+escaped and stay on one line.
+
+`task` and `context` are your own words, and the model gets them unchanged. If you put text of a repository there, pass
+it through `chat::neutralize_tags(text, &chat::MESSAGE_TAGS)` first.
 
 This keeps the parts of a message apart. It cannot keep a model from following instructions that it reads in a file:
 limit what the run may do with grants, the policy and the sandbox.
@@ -389,7 +393,7 @@ limit what the run may do with grants, the policy and the sandbox.
 
 ### Options of the reviewer
 
-Set them on `Review`, or in `controller.options`. The schema is
+Set them on `Review` with the method of the same name (`offer` for `tools`), or in `controller.options`. The schema is
 [`review-options.schema.json`](../../coding/schema/review-options.schema.json).
 
 | Option | Default | Range | Meaning |
@@ -412,7 +416,7 @@ Set them on `Review`, or in `controller.options`. The schema is
 | `context` | More text for the first message. |
 | `changes` | The diff to review, as text. |
 | `from` | A revision. The reviewer first runs `workspace.diff` from it to the current files, and reviews the result. |
-| `paths` | Files to read before the first model call. |
+| `paths` | As for the loop. |
 
 - `from` can name a revision of any run over the same directory with the same state directory, for example the base
   revision of the coding run. If the diff fails, the review fails with the tool's error code, `data.path` `/from` and
@@ -462,10 +466,10 @@ error of the model fail as in the loop.
 
 Four independent layers keep the reviewer read-only:
 
-1. **The reviewer.** `Review::build` refuses a tool that declares an effect other than `fs.read`. It also refuses to
-   start with a `workspace.read` that declares more, and a review `from` a revision fails if `workspace.diff` does,
-   because it calls these two itself. A call to a tool that was not offered gets an error result, and nothing runs.
-   `ReviewAgent` takes its tools from `Toolbox::fs_read_tools()`.
+1. **The reviewer.** `Review::build` refuses to offer a tool that declares an effect other than `fs.read`. It also
+   refuses to start with a `workspace.read` that declares more, and a review `from` a revision fails if
+   `workspace.diff` does, because it calls these two itself. A call to a tool that was not offered gets an error
+   result, and nothing runs. `ReviewAgent` takes its tools from `Toolbox::fs_read_tools()`.
 2. **Grants.** The run and its workspace have `fs.read` only.
 3. **Policy.** It denies `fs.write` and `exec`.
 4. **The engine.** It checks every call against the grants and the policy, whatever the reviewer proposes.
@@ -497,8 +501,9 @@ the member. `context.max_bytes` of the run limits the bytes of the map and the r
 - `<repository_context>` holds a `<repository_map>` and one `<project_rules path="...">` for each rules file that
   exists.
 - The map lists the workspace's paths in sorted order with their sizes, marked `(link)` or `(executable, N bytes)`.
-  Ignore rules apply. No file is opened for it. If there are more paths, it ends with `[... more paths not shown ...]`
-  and its tag says `truncated="true"` instead of a total.
+  Ignore rules apply. No file is opened for it. When `max_map_bytes` cuts it, it ends with
+  `[... N more paths not shown ...]`. When there are more paths than `max_entries`, they are not counted: it ends with
+  `[... more paths not shown ...]`, and its tag says `truncated="true"` instead of a total.
 - The event of each model call lists the map (source `map`) and every rules file (source `rule`, with the path in
   `ref`) as context items: the bytes, whether it was used, and why not or why it was cut.
 - **It describes the repository as it was when the run opened it.** The model's own edits never change it, so the

@@ -167,7 +167,7 @@ file. The path is checked first, opened without waiting, and checked again on th
 Paths are relative to the workspace and use `/`. They are normalized first. These fail with `validation_failed`, and
 `data.file` names the path:
 
-- an empty path, a NUL character, a backslash
+- an empty path, a control character, a backslash, white space at the end
 - an absolute path, `C:` included
 - a `..` that leaves the root
 - a path inside `.git` or one of [its aliases](#name-rules-on-every-platform)
@@ -234,7 +234,7 @@ A revision of a run over another root is `not_found` with `data.revision`, even 
 ### A workspace from a revision of another run
 
 `OpenWorkspace::source` opens a disposable workspace with the content of a revision that another run has. Child runs
-start this way. The source run, or the run itself, must have used that revision.
+start this way. The source run, or the run itself, must have used that revision. The workspace has no git data.
 
 The opening run first marks the revision as its own, then writes the content into a temporary directory, renames it,
 and writes its metadata last. A crash in between leaves nothing that a run uses, or a workspace that opens again. A
@@ -312,7 +312,8 @@ last step whether it still owns the run, so that a stopped engine does not clear
 | `collect_garbage()` | Stored content that no run uses. It blocks: call it on a thread for blocking work. |
 | `collect_garbage_if_pending()` | The same, but only when there may be something to delete. Otherwise `Ok(None)`. |
 
-- A discarded workspace opens again as a `DiscardedWorkspace`, whose operations all fail in this way.
+- A discarded workspace opens again as a `DiscardedWorkspace`, which still tells its revision. Reading and writing it
+  fail in this way.
 - Discarding and releasing never touch the directory of a `local` workspace. Both can be repeated. A crash in the
   middle is finished by the next call, start or collection.
 - A release moves the run's directory into `trash/` and then deletes it.
@@ -413,6 +414,8 @@ whole diff is an artifact.
 **`workspace.apply_patch`** takes a plain unified diff, a diff in git's format or a verified diff. It returns the
 changed files with their hashes before and after, and both revisions.
 
+**`check.list`** returns `checks`, each with its `name`, `argv` and `cwd`, and whether it was `detected`.
+
 **`git.diff`** compares the working tree with the index, or with `revision`. `staged` compares the index with `HEAD`
 or `revision`. `stat` gives a summary. **`git.log`** returns the `id`, `author`, `date` and `subject` of each commit,
 newest first. **`git.show`** shows a commit, or with `path` a file at that revision. `paths` limits a result to those
@@ -493,8 +496,11 @@ They run the `git` program in the workspace, for at most 120 seconds, and only r
   the effect `exec`, and your policy should treat them as commands.
 - A revision argument that starts with `-` is refused.
 - Without `git`, they fail with `isolation_unavailable` and `data.program` `git`. In a workspace without git data,
-  they fail with `tool_failed`. But `git` also looks in the directories above: a copy without git data whose state
-  directory lies inside a repository shows the status and history of that repository.
+  they fail with `tool_failed`.
+- In a copy, only its own `.git` counts. The git tools never show a repository above the state directory. A command
+  that runs `git` in a copy without git data still finds it.
+- A `local` workspace may be a subdirectory of a repository: `git` finds it in the directories above. The tools then
+  show the whole repository, and the paths of `git.status` and `git.show` start at its top directory.
 
 ### `exec.run`
 
@@ -632,12 +638,12 @@ reference of the captured output. The evidence holds `name`, `passed` and `summa
 | `counts` | Members |
 |---|---|
 | `cargo` | `passed`, `failed`, `ignored` |
-| `unittest` | `tests`, `passed`, `failed`, `errors`, `skipped`; `failed` includes the errors |
+| `unittest` | `tests`, `passed`, `failed`, `errors`, `skipped`, and `expected_failures` when there are any |
 | `pytest` | The words of the last line, such as `passed`, `failed`, `errors`, `skipped`, `xfailed` |
 | `go` | `packages_passed`, `packages_failed`, `tests_failed` |
 
-With `unittest`, expected failures and unexpected successes are counted as passed tests. Whether the check passed
-comes from the exit code, not from the counts.
+With `unittest`, `failed` includes the errors and the unexpected successes. Expected failures are neither passed nor
+failed. Whether the check passed comes from the exit code, not from the counts.
 
 A failed check is a result, not an error. An unknown name is `not_found`, with `data.check` and `data.available`. A
 missing program is `tool_failed`, with `data.program`.
@@ -647,6 +653,8 @@ missing program is `tool_failed`, with `data.program`.
 Checks write build output and caches, such as `target/`, `__pycache__` and `.pytest_cache`. As long as those are
 ignored, the revision and the evidence stay valid. The detected Python check sets `PYTHONDONTWRITEBYTECODE=1`.
 `.pytest_cache` holds a `.gitignore` of its own. A check that changes files that count makes its own evidence stale.
+The usual case is `cargo test` in a crate without `Cargo.lock`: it creates that file, so the first check does not
+count, and the check has to run again. The [coding loop](coding.md#how-a-run-of-the-loop-fails) does that by itself.
 
 ## Running commands
 
@@ -829,7 +837,7 @@ full `index` lines.
 |---|---|
 | `fetch(&engine, &run, &diff_ref)` | Read the diff of a run's result from the engine |
 | `VerifiedDiff::parse(text)` | Read it from text. The empty text is a diff without changes. |
-| `check(dir)` | Check that it can be applied, and write nothing |
+| `check(dir)` | Only step 1 below: check that each file is what the diff was made from. The other steps can still fail. |
 | `apply_to(dir)` | Check, then apply. Returns the changed files. |
 | `revert_from(dir)` | Undo it, with the same checks in the other direction |
 | `files()`, `changes()`, `base_hashes()`, `result_hashes()` | What it touches |
@@ -850,7 +858,7 @@ crash, some files can be new and others old.
 | Error | `data.reason` | Meaning |
 |---|---|---|
 | `stale_revision` | | A file is not what the diff was made from. `data.paths`, and the base revision in `data.expected`. |
-| `validation_failed` | `bad_format` | The text is not a verified diff |
+| `validation_failed` | `bad_format` | The text is not a verified diff, or a hunk does not fit at its stated place |
 | `validation_failed` | `bad_path` | A path is not allowed, also one inside `.git` or an alias of it |
 | `validation_failed` | `not_regular` | A path is not a file, a directory or a link |
 | `validation_failed` | `digest_mismatch` | The result does not have the stated hashes |

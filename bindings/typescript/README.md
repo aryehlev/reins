@@ -1,14 +1,15 @@
 # Reins for TypeScript
 
-Build a coding agent in TypeScript: you choose the model, the tools and the rules, and
-[Reins](https://github.com/aryehlev/reins) runs it, asks your program for approvals and checks the result. The package
-drives the runtime, a separate program called `reins-runtime`: it starts one for you, or connects to one over HTTP.
+Build a coding agent into your TypeScript program. The agent works on a copy of a project, runs your checks, asks your
+program before a risky step, and returns a diff that you can verify and apply.
 
-It needs Node.js 22.18 or later, has no dependencies, and is an ES module.
+The package drives the [Reins](https://github.com/aryehlev/reins) runtime, a separate program named `reins-runtime`,
+which it starts for you or reaches over HTTP. It is an ES module, needs Node.js 22.18 or later and has no dependencies.
 
 ## Install
 
-Nothing is published to a registry yet, so install the runtime and the package from the repository, in your project:
+Nothing is published yet. Install the runtime (this needs a Rust toolchain) and, in your project, the package from the
+repository:
 
 ```sh
 cargo install --locked --git https://github.com/aryehlev/reins reins-runtime
@@ -17,22 +18,21 @@ git clone https://github.com/aryehlev/reins
 npm install ./reins/bindings/typescript
 ```
 
-The package looks for the runtime at the path your code gives, then at the path in the environment variable
-`REINS_RUNTIME`, then for `reins-runtime` in `PATH`
-([details](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#starting-the-runtime)).
+The package starts the `reins-runtime` it finds on your `PATH`. To use another one, set `REINS_RUNTIME` to its path or
+pass `runtime: { runtime: path }` to `reins.Agent`.
 
 ## Quick start
 
-The example needs no key: a scripted model stands in for a real one. It does need Rust, because the check it runs is
-`cargo test`. In a clone of the repository:
+In this example a scripted model repairs a small Rust project whose test fails, so you need no key:
 
 ```sh
+git clone https://github.com/aryehlev/reins && cd reins
 cargo build -p reins-runtime
 cd bindings/typescript && npm ci && npm run build
 node examples/quickstart.ts
 ```
 
-It repairs a small Rust crate whose `add()` subtracts:
+It prints these steps, and then the repaired file:
 
 ```text
 check:   cargo.test failed (exit 101; 1 failed, 0 ignored, 0 passed) in 0.2 s
@@ -86,19 +86,26 @@ async function fixTests(project: string, model: reins.ModelBinding): Promise<voi
 ```
 
 The *loop* decides each next step, the *policy* says which tool calls may run, and `grants` lists the kinds of side
-effect a run may have at all. The examples below use the same three imports.
+effect a run may have at all.
+Try it on your own project with `await fixTests("path/to/project", reins.anthropic("MODEL"))`. In a project with a
+`package.json`, require `npm.test` instead, which runs `npm test`. There are
+[checks for other languages](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md#checks).
+
+The examples below use the same three imports.
 
 ## Choose a model
 
-For Anthropic's API, set `ANTHROPIC_API_KEY`. The runtime reads the key from its environment, which is your program's.
-`MODEL` stands for the name of a model.
+The runtime calls the model provider and reads the key from its own environment, which is your program's unless you
+change it. Keys never appear in a run's configuration, events or result.
+
+**Anthropic.** The runtime reads `ANTHROPIC_API_KEY`. Nothing else is needed:
 
 ```ts
 const agent = new reins.Agent({ model: reins.anthropic("MODEL"), loop: coding.repair() });
 ```
 
-For an OpenAI-compatible server, give its base URL (`url`, such as `https://llm.example/v1`) and the variable that holds
-the key. The runtime sends requests only to an address you allow, and a key only to the address you allow it for.
+**An OpenAI-compatible server.** You must allow its address, and name the environment variable whose key may be sent
+there. Here `url` is the base address, such as `https://llm.example.com/v1`, and the key is in `LLM_KEY`:
 
 ```ts
 const agent = new reins.Agent({
@@ -110,7 +117,7 @@ const agent = new reins.Agent({
 
 For a server without a key, leave out `api_key_env` and allow the address with `allowEndpoint: [url]`.
 
-Any other model is a function in your program. Here `generate` is your code: it takes the messages and returns text.
+**Your own.** A function of your program answers. Here `generate` is your code: it takes the messages and returns text.
 
 ```ts
 const model = reins.servedModel("mine", async (call) => {
@@ -125,7 +132,8 @@ Details: [models and keys](https://github.com/aryehlev/reins/blob/main/docs/refe
 
 ## Follow and steer a run
 
-A run writes a numbered log of events. Your program reads it, and answers the approvals and questions in it:
+A run writes every step to a log of numbered events. When the policy wants an approval, or a loop asks a question, the
+run waits for your answer. This function follows a run to its end:
 
 ```ts
 async function follow(run: reins.Run, after = 0): Promise<reins.RunResult> {
@@ -145,8 +153,8 @@ async function follow(run: reins.Run, after = 0): Promise<reins.RunResult> {
 }
 ```
 
-- **Reconnect:** pass the number of the last event you handled as `after`. From 0 you see every request again, and
-  answering one twice fails with `already_resolved`.
+- **Reconnect:** `follow(run, seq)` goes on after event `seq`. `await agent.run(id)` finds a run by its `run.id`. From 0
+  you see every request again, and answering one twice is refused with `already_resolved`.
 - **Stop:** leaving the loop only stops reading. To end the run, cancel it:
 
 ```ts
@@ -164,8 +172,9 @@ Details: [host operations](https://github.com/aryehlev/reins/blob/main/docs/refe
 
 ## Add your own tool
 
-A tool is a function with a description. It can return *evidence*, a named result that passed or failed, and then it
-can serve as a check. This one uses `readFile` and `readdir` of `node:fs/promises` and `join` of `node:path`:
+A tool is a function that the loop, or the model through it, can call. It runs in your program. It can return evidence:
+a named check that passed or failed. This one uses `readFile` and `readdir` of `node:fs/promises` and `join` of
+`node:path`:
 
 ```ts
 const noTodos = reins.tool(
@@ -188,6 +197,8 @@ const noTodos = reins.tool(
 );
 ```
 
+Add it to the built-in tools. Requiring its evidence makes it a check that the agent must pass:
+
 ```ts
 const toolSet = tools.combine(tools.editing(), tools.host(noTodos));
 const agent = new reins.Agent({
@@ -201,13 +212,16 @@ const agent = new reins.Agent({
 });
 ```
 
-The loop runs the tool as a check. To let the model call it too, name it in the loop's option `offerTools`.
+The loop runs the tool. For the model to call it too, name it in the loop's option `offerTools`, with every other tool
+that the model needs: this list replaces the
+[default one](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md#options-of-the-loop).
 
 Details: [tools](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#tools).
 
 ## Write your own loop
 
-A loop can be ordinary code. This one gives each file with a TODO to the model until none is left:
+A loop decides what happens next. Write it as ordinary code: each `await` on `ctx` is a step that the runtime carries
+out and records. This one gives each file with a TODO to the model until none is left:
 
 ```ts
 const removeTodos = reins.script(async (ctx) => {
@@ -228,15 +242,16 @@ const removeTodos = reins.script(async (ctx) => {
 `ctx.ask` has the agent's model (its role is `coder`) fill in the arguments of a function `rewrite`, and returns them.
 Use the script as `loop: reins.hostLoop("remove_todos", removeTodos)`, with the three tools it calls among the tools.
 
-**The one rule:** the runtime records each step and runs the function again from the top to continue. So await only
-`ctx`, and do files, network, clock and random numbers in tools. `ctx` can also ask the user, try a patch in a copy,
-and start child runs.
+**The one rule:** after every step the function runs again from the top, and the steps already taken return their
+recorded answers. So `await` nothing but `ctx`, and let a tool read files, the network, the clock and random numbers.
+`ctx` can also ask the user, try a patch on a copy, and start child runs.
 
 Details: [script loops](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#script-loops).
 
 ## Keep runs across restarts
 
-By default runs end with the runtime. Keep them in a `directory` that exists, and another process can go on:
+Runs live in memory unless you give the agent a store and a state directory. `directory` must exist, and survive the
+restart:
 
 ```ts
 const agent = new reins.Agent({
@@ -251,7 +266,8 @@ const agent = new reins.Agent({
 });
 ```
 
-The other process builds the same agent. It needs `run.id` and the number of the last event that was handled:
+After a restart, build the same agent and resume the run by its ID. `after` is the number of the last event that was
+handled:
 
 ```ts
 const run = await agent.run(id);
@@ -264,8 +280,8 @@ Details:
 
 ## Run code in a worker
 
-A *worker* is a process of its own that serves tools, loops or models. The runtime starts it for each run that names
-it, and it can be written in another language. This one is `checks.ts`:
+A worker is a process of yours that the runtime starts for a run. It can serve tools, loops and models, in any language.
+This one, `checks.ts`, serves a tool:
 
 ```ts
 import { readFile, readdir } from "node:fs/promises";
@@ -301,31 +317,16 @@ const checks = { command: [process.execPath, script] };
 const toolSet = tools.combine(tools.editing(), tools.worker("checks", checks, "json"));
 ```
 
-A worker does not inherit your environment variables: name what it needs in `env`.
+`tools.grants` does not know what a worker's tools need. `json` needs `fs.read`, as the editing tools do. A worker does
+not inherit your environment variables: name what it needs in `env`.
 
 Details: [workers](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#workers).
 
 ## Connect over HTTP
 
-One runtime can serve many programs. Each has a token, and `settings.json` says what the token allows:
-
-```json
-{
-  "http": {
-    "principals": { "app": { "tokens": [{ "file": "app.token" }], "host": true, "workers": ["app"] } }
-  }
-}
-```
-
-```sh
-(umask 077 && openssl rand -hex 32 > app.token)
-reins-runtime --settings settings.json --http 127.0.0.1:8411
-```
-
-`host` lets the program start runs, and `workers` lets it serve tools and models, under the name `app`. The runtime
-listens on this machine only: put a TLS proxy in front of it for others.
-
-`url` is the runtime's address, here `http://127.0.0.1:8411`:
+One runtime can serve several programs through an
+[HTTP endpoint](https://github.com/aryehlev/reins/blob/main/docs/reference/runtime.md#http-endpoint). Whoever runs it
+gives you its address, `url`, and a file with a token:
 
 ```ts
 const token = (await readFile(tokenFile, "utf8")).trim();
@@ -339,12 +340,15 @@ try {
 }
 ```
 
+`worker: "app"` is the name under which your program serves its own tools, loops and models. The token must be allowed
+to use that name.
+
 Details: [HTTP](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#http).
 
 ## Handle errors
 
-A failed call rejects with a `ReinsError`. Its `code` says what happened, and `data` has the particulars. Here `diff` is
-the verified diff of a run:
+A refused operation rejects with a `ReinsError`, with a `code` and `data`. A run that fails rejects nothing: its result
+has the status `failed` and an `error`. A diff, for example, does not apply to a project that changed meanwhile:
 
 ```ts
 try {
@@ -357,17 +361,19 @@ try {
 }
 ```
 
-A run that fails is not an exception: read `result.status` and `result.error`.
-
 Details: [errors](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#errors).
 
 ## Limits
 
-- Version 0.1.0, not released: the API may change. The adapters for Anthropic and OpenAI-compatible servers were
-  tested against local imitations, never against the live APIs.
-- Commands run as your user, without a sandbox unless you turn it on, and it exists on Linux only
-  ([isolation](https://github.com/aryehlev/reins/blob/main/docs/reference/runtime.md#isolation-and-limits)).
-- Without a `policy` every tool call is denied. Without `grants`, every call of a tool that declares an effect is.
+- Not released: the API may change. The Anthropic and OpenAI-compatible adapters have not run against the live APIs.
+- Without `policy`, every tool call is denied. A tool also needs its effects in `grants` and in the workspace.
+- `reins.disposable` works on a copy. `reins.local` lets the agent change your directory itself.
+- Commands and checks run as your user, without a
+  [sandbox](https://github.com/aryehlev/reins/blob/main/docs/reference/runtime.md#isolation-and-limits), unless the
+  runtime's settings turn it on (Linux only). Nothing contains a tool that runs in your program.
+- After a crash, a tool declared `idempotent` may run again. Declare it only when that is safe.
+- `run.wait()` also returns when the run waits for your answer. Check `result.status`.
+- `connectHTTP` accepts plain `http://` only for the local machine, and it does not use a proxy.
 - Call `close()` in a `finally`: your program does not exit while a runtime it started is running. Node.js 22 has no
   `await using`.
 - In a worker, standard output belongs to the runtime. `console.log` is safe once `serve` runs, but a child process must
@@ -377,16 +383,15 @@ Details: [errors](https://github.com/aryehlev/reins/blob/main/docs/reference/typ
 
 - [Reference](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md): every option, default, bound
   and error of this package
-- [Runtime](https://github.com/aryehlev/reins/blob/main/runtime/README.md): settings, HTTP, MCP servers
-- [Built-in loops](https://github.com/aryehlev/reins/blob/main/coding/README.md) and
-  [built-in tools](https://github.com/aryehlev/reins/blob/main/adapters/tools/README.md)
-- [Protocol](https://github.com/aryehlev/reins/blob/main/protocol/README.md): what the package and the runtime say to
-  each other
+- [Runtime](https://github.com/aryehlev/reins/blob/main/runtime/README.md) and its
+  [settings](https://github.com/aryehlev/reins/blob/main/docs/reference/runtime.md#settings)
+- [Built-in tools and checks](https://github.com/aryehlev/reins/blob/main/docs/reference/tools.md)
+- [Built-in loops](https://github.com/aryehlev/reins/blob/main/docs/reference/coding.md)
+- [Protocol](https://github.com/aryehlev/reins/blob/main/protocol/README.md)
 
-To run the tests, in `bindings/typescript`:
+The tests run offline. They build the runtime with `cargo`, unless `REINS_RUNTIME` names one, and some run programs in
+the other languages ([what they need](https://github.com/aryehlev/reins/blob/main/docs/reference/typescript.md#tests)):
 
 ```sh
-npm ci && npx tsc --noEmit && npm test
+cd bindings/typescript && npm ci && npx tsc --noEmit && npm test
 ```
-
-They build the runtime with `cargo`, unless `REINS_RUNTIME` names one.

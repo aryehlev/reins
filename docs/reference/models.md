@@ -219,8 +219,9 @@ and server-side content. Other providers ignore it.
 
 A tool call whose arguments are not a JSON object, because the answer was cut or the model made a mistake, is still
 returned, with `args: {}`. `raw.<provider>.invalid_tool_inputs` lists it as `index`, `id`, `name`, `error` and the text
-(`partial_json` for Anthropic, `arguments` for OpenAI), cut to 2000 characters. The call is kept so that it can get a
-result like any other. Check that list, or validate the arguments as the engine does, before you run the tool.
+(`partial_json` for Anthropic, `arguments` for OpenAI), cut to 2000 characters. `index` counts the content blocks of the
+answer for Anthropic, and the tool calls for OpenAI. The call is kept so that it can get a result like any other. Check
+that list, or validate the arguments as the engine does, before you run the tool.
 
 ## Streaming
 
@@ -431,7 +432,8 @@ The built-in prices, in US dollars per million tokens (Anthropic's own API, stan
 
 Set a price in code with `.price(model, Price::new(input, output).with_cache_read(..))`, or with the option `prices`. In
 the option, `input` and `output` are required, `cache_read`, `cache_write` and `cache_write_1h` are optional, and any
-other member is refused. A higher price for long prompts can be set only in code, with `Price::with_long_context`.
+other member is refused. Only the table above has a second price for long prompts. A price of your own applies to
+prompts of any length: `.price(..)` drops what `Price::with_long_context` set.
 
 ```json
 {"prices": {"MODEL": {"input": 3, "output": 15, "cache_read": 0.3}}}
@@ -594,8 +596,8 @@ refused with its line number.
   after a restart thus gets the same answer. With `.sequential()` nothing repeats.
 - A call without a recording fails with `model_failed`, `data.reason` `replay_miss` and `data.key`.
 
-**Features.** A replay declares no chat features unless you set them, and the engine then refuses structured answers,
-images and documents. `.replay()` sets them for you.
+**Features.** A `RecordingProvider` declares the chat features of the provider inside it. A replay declares none unless
+you set them, and the engine then refuses structured answers, images and documents. `.replay()` sets them for you.
 
 **Privacy.** Recordings never contain keys, but they contain prompts and answers. Treat them like transcripts.
 

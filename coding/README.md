@@ -95,7 +95,8 @@ result:  completed
 
 ## Use a live model
 
-Set `ANTHROPIC_API_KEY` and add this below the code above, with the name of a model for `MODEL`:
+Set `ANTHROPIC_API_KEY` and add this below the code above, with the name of a model for `MODEL` and the absolute path of
+your project:
 
 ```rust
 use reins::models::AnthropicProvider;
@@ -103,7 +104,7 @@ use reins::models::AnthropicProvider;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let model = AnthropicProvider::new().model("MODEL"); // the key comes from ANTHROPIC_API_KEY
-    fix_tests(Path::new("path/to/project"), Arc::new(model)).await
+    fix_tests(Path::new("/path/to/project"), Arc::new(model)).await
 }
 ```
 
@@ -160,7 +161,8 @@ Pass it to the builder with `.policy(AgentPolicy::Rules(policy))`. To decide in 
 
 ## Review a change
 
-The reviewer can only read. Apply the diff first, because its findings name lines of the files as they are now.
+`ReviewAgent`, also in `reins::coding`, can only read. Apply the diff first, because its findings name lines of the
+files as they are now.
 
 ```rust
 let state = tempfile::tempdir()?;

@@ -207,8 +207,8 @@ export function hostPolicy(name: string): HostPolicy {
  * query's deadline_ms; an error or no answer in time is deny. Starting such a run needs the host
  * capability worker_policies, which a host offers in hello by default (over HTTP it is always in
  * effect). The worker serves it with serve or serveHTTP of "reins/worker" and options.policies, or
- * Client.connectHTTP with worker and policies: connectHTTP does not rewrite a host policy, so a
- * run of an HTTP client names workerPolicy(options.worker, name).
+ * Client.connectHTTP with worker and policies, whose start turns a host policy it serves into
+ * this form.
  */
 export function workerPolicy(worker: string, name: string): WorkerPolicy {
   return { kind: "worker", worker, name };

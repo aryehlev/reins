@@ -104,7 +104,9 @@ func fixTests(ctx context.Context, project string, model reins.ModelBinding) err
 }
 ```
 
-Try it on your project with `fixTests(ctx, "path/to/project", reins.Anthropic("MODEL"))`. For Go, require the check
+The *loop* decides each next step, the *policy* says which tool calls may run, and `Grants` lists the kinds of side
+effect a run may have at all.
+Try it on your own project with `fixTests(ctx, "path/to/project", reins.Anthropic("MODEL"))`. For Go, require the check
 `go.test`, which runs `go test ./...`; [other languages](../../docs/reference/tools.md#checks) have their own names.
 
 ## Choose a model
@@ -191,6 +193,7 @@ func follow(ctx context.Context, run *reins.Run, after int64) (reins.RunResult, 
 ```
 
 - **Reconnect:** `follow(ctx, run, seq)` goes on after event `seq`. `agent.Run(ctx, id)` finds a run by its `run.ID`.
+  From 0 you see every request again, and answering one twice is refused with `already_resolved`.
 - **Stop:** `run.Cancel(ctx, reins.Reason("The user pressed stop."))`. Cancelling `ctx` stops the waiting, not the run.
 - **Send a message:** `run.Signal(ctx, "Keep the public API.")` works only with a loop that reads messages. The built-in
   loops and the scripts below refuse it with `unsupported_capability`.
@@ -242,6 +245,9 @@ agent := reins.New(reins.Config{
 	MaxSteps: 24,
 })
 ```
+
+The loop runs the tool. For the model to call it too, name it in the loop's option `coding.OfferTools`, with every other
+tool that the model needs: this list replaces the [default one](../../docs/reference/coding.md#options-of-the-loop).
 
 [Tools in the reference](../../docs/reference/go.md#tools)
 
@@ -296,12 +302,13 @@ Pass it to the agent as `Loop: reins.HostLoop("remove_todos", reins.Script(remov
 
 **The one rule:** after every step the function runs again from the top, and the steps already taken return their
 recorded answers. So it must not read files, the network, the clock or random numbers itself; let a tool do that.
+`ctx` can also ask the user, try a patch on a copy, and start child runs.
 
 [Script loops in the reference](../../docs/reference/go.md#script-loops)
 
 ## Keep runs across restarts
 
-Runs live in memory unless you give the agent a store and a state directory:
+Runs live in memory unless you give the agent a store and a state directory. `dir` must exist, and survive the restart:
 
 ```go
 agent := reins.New(reins.Config{
@@ -316,7 +323,8 @@ agent := reins.New(reins.Config{
 })
 ```
 
-After a restart, build the same agent and resume the run by its ID:
+After a restart, build the same agent and resume the run by its ID. `after` is the number of the last event that was
+handled:
 
 ```go
 run, err := agent.Run(ctx, id) // the ID that run.ID had in the earlier process
@@ -326,7 +334,7 @@ if err != nil {
 if _, err := run.Resume(ctx); err != nil {
 	return reins.RunResult{}, err
 }
-return follow(ctx, run, 0)
+return follow(ctx, run, after)
 ```
 
 [Stores and recovery in the reference](../../docs/reference/go.md#stores-and-recovery)
@@ -382,7 +390,8 @@ checks := reins.Worker{Command: []string{program}} // the path of the program
 toolSet := tools.Combine(tools.Editing(), tools.Worker("checks", checks, "syntax"))
 ```
 
-`tools.Grants` does not know what a worker's tools need. `syntax` needs `fs.read`, as the editing tools do.
+`tools.Grants` does not know what a worker's tools need. `syntax` needs `fs.read`, as the editing tools do. A worker
+does not inherit your environment variables: name what it needs in `Env`.
 
 [Workers in the reference](../../docs/reference/go.md#workers)
 
@@ -425,11 +434,11 @@ func apply(diff *reins.VerifiedDiff, project string) (bool, error) {
 
 ## Limits
 
-- Version 0.1.0 is not released. The Anthropic and OpenAI-compatible adapters have not been run against the live APIs.
+- Not released: the API may change. The Anthropic and OpenAI-compatible adapters have not run against the live APIs.
 - Without `Policy`, every tool call is denied. A tool also needs its effects in `Grants` and in the workspace.
 - `reins.Disposable` works on a copy. `reins.Local` lets the agent change your directory itself.
-- Commands and checks run as your user, without a sandbox
-  ([isolation](../../docs/reference/runtime.md#isolation-and-limits)). Nothing contains a tool in your program.
+- Commands and checks run as your user, without a [sandbox](../../docs/reference/runtime.md#isolation-and-limits),
+  unless the runtime's settings turn it on (Linux only). Nothing contains a tool that runs in your program.
 - After a crash, a tool declared `Idempotent` may run again. Declare it only when that is safe.
 - `run.Wait` also returns when the run waits for your answer. Check `result.Status`.
 - Your tools, models and loops must be safe for concurrent use: each request runs in its own goroutine.
@@ -443,7 +452,8 @@ func apply(diff *reins.VerifiedDiff, project string) (bool, error) {
 - [`examples/port`](../../examples/port/README.md): a complete program with a loop in Go and tools in Python
 - [Protocol](../../protocol/README.md)
 
-The tests run offline. They need a Rust toolchain, or `REINS_RUNTIME` with the path of a runtime:
+The tests run offline. They build the runtime with `cargo`, unless `REINS_RUNTIME` names one, and some run programs in
+the other languages ([what they need](../../docs/reference/go.md#tests)):
 
 ```sh
 cd bindings/go && go test ./...

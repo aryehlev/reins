@@ -210,7 +210,8 @@ Over HTTP, the runner:
    The tokens are random strings generated for the run (`test-token-` and 56 hex digits), written
    nowhere else, and never printed. The settings are `http.principals` (below), `lease_ms` 1000 (or
    the scenario's `runtime.http_lease_ms`) and `heartbeat_ms` 1000 (short leases make a served
-   handler learn of a cancellation within half a second).
+   handler learn of a cancellation within half a second; for what they do to call counts, see
+   [Records](#records)).
 2. Starts `reins-runtime` in the scenario directory with `runtime.args` and `--settings
    {tmp}/.http/settings.json --http 127.0.0.1:0 --http-address-file {tmp}/.http/address`, and
    reads the endpoint's address once that file holds a whole line. Then it starts the scenario's
@@ -523,6 +524,14 @@ policy rules only), and the views of the requests in arrival order. For an obser
 `events`: the events of all its batches, in the order they arrived, so that a pattern need not know
 how the runtime cut them into batches. Records persist across `restart`, so `calls` sees both
 processes. A decide request is recorded before it is checked.
+
+Over HTTP a handler can be called twice for one request. When a lease expires without a reply, the
+runtime offers a `decide`, a model call or a call of an idempotent tool again with the same `id`
+(protocol section 11.6), and `invoked` counts both calls. With a lease of 1000 ms this happens when
+the runner or the runtime stands still for a second, as on a loaded machine. A scenario that needs an
+exact count sets `runtime.http_lease_ms` longer than its waiting steps wait: then such a step fails
+before a lease can expire, and a call too many is a fault. `recovery-kill-awaiting-approval` does so,
+with 30000 ms, the default of the runtime.
 
 **Problems.** Anything a correct runtime never does is a problem that fails the scenario after the
 current step: a decide request for a controller the host does not serve, one that `expect` refuses,

@@ -14,6 +14,7 @@ from reins import _json, _schema, coding, tools
 
 import test_fake
 from conftest import Tracer, run
+from http_runtime import HttpRuntime, Principal
 
 
 @reins.tool("lint", description="Lint the workspace.", effects=[reins.Effect.FS_READ])
@@ -199,6 +200,127 @@ def test_agents_on_a_shared_client_wait_for_its_provide(monkeypatch: pytest.Monk
         await client.close()
 
     run(main())
+
+
+def test_an_agent_serves_the_models_of_its_fallbacks(runtime: str) -> None:
+    """A model that only a fallback names is served like a primary one, and two different models of one name are
+    refused wherever they are bound."""
+
+    def down(call: reins.ModelCall, delta: Any) -> Any:
+        raise reins.Error(reins.Code.MODEL_FAILED, "down")
+
+    def answer(call: reins.ModelCall, delta: Any) -> reins.ChatOutput:
+        return reins.ChatOutput(text=f"answered by {call.provider}", stop=reins.chat.STOP_END)
+
+    def another(call: reins.ModelCall, delta: Any) -> Any:
+        raise AssertionError("another model")
+
+    model = reins.served_model("down", down)
+    model.fallback = [reins.served_model("backup", answer)]
+
+    async def start(models: dict[str, reins.ModelBinding]) -> reins.RunResult:
+        async with reins.Agent(runtime=runtime, model=model, models=models, loop=reins.builtin_loop("one-pass")) as agent:
+            return await (await agent.start(reins.Task(goal="x"))).wait(30)
+
+    async def main() -> None:
+        # The same model as the binding of another role is one model.
+        for models in ({}, {"critic": reins.served_model("backup", answer)}):
+            result = await start(models)
+            assert result.status == reins.Status.COMPLETED and "answered by backup" in json.dumps(result.output), result
+        other = reins.served_model("backup", another)
+        for binding in (other, reins.ModelBinding("recorded", fallback=[other])):
+            with pytest.raises(reins.Error, match="two different served models are named 'backup'") as refused:
+                await start({"critic": binding})
+            assert refused.value.code == reins.Code.VALIDATION_FAILED
+
+    run(main())
+
+
+class Declaring:
+    """The finisher with the capabilities it declares."""
+
+    def __init__(self, *capabilities: str) -> None:
+        self.capabilities = list(capabilities)
+
+    def decide(self, call: reins.DecideCall) -> reins.Decision:
+        return finisher(call)
+
+
+def test_an_agent_takes_a_controller_that_leaves_out_the_base_capabilities(runtime: str) -> None:
+    """The base capabilities always apply (section 3.2): a controller need not declare them, and only an optional
+    one that it leaves out is a reason to refuse a connection."""
+
+    async def main() -> None:
+        client = await reins.aio.connect(runtime, logger=lambda text: None)
+        try:
+            for controller in (Declaring(), Declaring(reins.Capability.SIGNAL)):
+                for options in ({"runtime": runtime}, {"client": client}):
+                    async with reins.Agent(loop=reins.host_loop("finisher", controller), **options) as agent:
+                        result = await (await agent.start(reins.Task(goal="echo"))).wait(30)
+                        assert result.status == reins.Status.COMPLETED, result
+        finally:
+            await client.close()
+        # Without provide the connection's set governs the controller.
+        agent = reins.Agent(
+            runtime=runtime,
+            runtime_options={"capabilities": [reins.Capability.SIGNAL, reins.Capability.EMIT]},
+            loop=reins.host_loop("finisher", Declaring(reins.Capability.SIGNAL)),
+        )
+        with pytest.raises(reins.Error, match=r"negotiated \['emit'\],") as refused:
+            await agent.connect()
+        assert refused.value.code == reins.Code.VALIDATION_FAILED
+
+    run(main())
+
+
+def test_an_agent_serves_its_policy_over_http(runtime: str, tmp_path: Path) -> None:
+    """Over HTTP a host serves nothing itself: start names the policy that the client serves, like the controller,
+    as its remote worker's. A policy that the client does not serve stays the host's, and is refused."""
+    server = HttpRuntime(runtime, tmp_path / "http", [Principal("host", host=True, workers=["py-host"])]).start()
+    asked: list[str] = []
+
+    def gate(query: reins.PolicyQuery) -> reins.PolicyDecision:
+        asked.append(query.tool)
+        return reins.policy_allow("fine") if query.tool == "lint" else reins.policy_deny("only lint")
+
+    @reins.tool("erase", description="Erase.", effects=[])
+    def erase(call: reins.ToolCall, progress: Any) -> Any:
+        raise AssertionError("a denied tool ran")
+
+    async def both(ctx: reins.ScriptContext) -> reins.Outcome:
+        await ctx.tool("lint", {})
+        with pytest.raises(reins.Error) as denied:
+            await ctx.tool("erase", {})
+        return ctx.success(denied.value.code)
+
+    async def main() -> None:
+        client = await reins.aio.connect_http(server.endpoint, server.tokens["host"], worker="py-host", logger=lambda text: None)
+        try:
+
+            def agent(policy: reins.PolicyConfig) -> reins.Agent:
+                return reins.Agent(
+                    client=client,
+                    tools=tools.host(lint_tool, erase),
+                    loop=reins.host_loop("both", reins.Script(both)),
+                    policy=policy,
+                    grants=[reins.Effect.FS_READ],
+                )
+
+            workspace = reins.disposable(str(tmp_path), reins.Effect.FS_READ)
+            started = await agent(reins.served_policy("gate", gate)).start(reins.Task(workspace=workspace))
+            result = await started.wait(60)
+            assert result.status == reins.Status.COMPLETED and result.output == reins.Code.DENIED, result
+            assert asked == ["lint", "erase"]
+            with pytest.raises(reins.Error) as refused:
+                await agent(reins.host_policy("elsewhere")).start(reins.Task())
+            assert refused.value.code == reins.Code.VALIDATION_FAILED and refused.value.data["path"] == "/config/policy/kind"
+        finally:
+            await client.close()
+
+    try:
+        run(main())
+    finally:
+        server.close()
 
 
 def test_an_agent_starts_a_run_with_the_hosts_id(runtime: str, tracer: Tracer) -> None:

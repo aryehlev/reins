@@ -175,7 +175,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-To try it on a crate of yours: `cargo run -p reins-tools --example patch_gate -- PROJECT PATCH_FILE`.
+To try it on a crate of yours: `cargo run -p reins-tools --example patch_gate -- PROJECT PATCH_FILE`. The crate needs a
+`Cargo.lock`: `cargo test` creates a missing one, and a check that changes a file which is not ignored does not count.
 
 ## Tools
 
@@ -282,8 +283,8 @@ For code you do not trust, run your whole program in a container or a virtual ma
 ## Apply a diff
 
 `VerifiedDiff::apply_to` fails with `stale_revision`, and writes nothing, unless each file is still what the diff was
-made from. `check` only checks, and `revert_from` undoes the diff. Files are replaced one by one, so a crash or a full
-disk can leave it partly applied.
+made from. `check` only compares the files, and `revert_from` undoes the diff. Files are replaced one by one, so a
+crash or a full disk can leave it partly applied.
 
 The diff holds every changed file that is not ignored, also those a command created, such as `Cargo.lock`.
 

@@ -16,7 +16,8 @@ If you use the `reins` crate, turn on its feature `mcp`; this crate is then its 
 
 ## Call a tool of a server
 
-This program starts a small issue tracker written in Python, and calls its tool `search`:
+This program starts [a small issue tracker](examples/tracker.py) written in Python, and calls its tool `search`. The
+path of the server is the one in a clone of this repository:
 
 ```rust,no_run
 use std::{error::Error, sync::Arc};

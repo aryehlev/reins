@@ -127,11 +127,14 @@ func FromWorker(name, worker string) ControllerSpec {
 	return ControllerSpec{Kind: KindWorker, Name: name, Worker: worker}
 }
 
-// ModelTarget is one provider binding.
+// ModelTarget is one provider binding. ModelBinding.Target makes one of a binding.
 type ModelTarget struct {
 	Provider string         `json:"provider"`
 	Model    string         `json:"model,omitempty"`
 	Options  map[string]any `json:"options,omitempty"`
+
+	// served is the implementation an Agent registers on its connection (ServedModel).
+	served Model
 }
 
 // ModelBinding binds a model role to a provider: built into the runtime ("anthropic",
@@ -148,6 +151,12 @@ type ModelBinding struct {
 
 	// served is the implementation an Agent registers on its connection (ServedModel).
 	served Model
+}
+
+// Target is the binding as a fallback of another one, without its own fallbacks. The target of a
+// ServedModel keeps the implementation, so that an Agent serves it.
+func (b ModelBinding) Target() ModelTarget {
+	return ModelTarget{Provider: b.Provider, Model: b.Model, Options: b.Options, served: b.served}
 }
 
 // ServedModel binds a role to a model this host serves under the provider name, with its

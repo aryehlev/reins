@@ -385,7 +385,7 @@ func TestFollowingPickingUpAndApplying(t *testing.T) {
 	second := durableAgent(dir, playing(app, done))
 	defer second.Close()
 	var result reins.RunResult
-	output := printed(t, func() { result, err = pickUp(ctx, second, started.ID) })
+	output := printed(t, func() { result, err = pickUp(ctx, second, started.ID, 0) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,6 +412,10 @@ func TestFollowingPickingUpAndApplying(t *testing.T) {
 	}
 	if again := printed(t, func() { _, err = follow(ctx, run, last) }); err != nil || again != "" {
 		t.Fatalf("followed after %d: %v\n%s", last, err, again)
+	}
+	// From the start it meets the first request again, which has its answer.
+	if _ = printed(t, func() { _, err = follow(ctx, run, 0) }); !reins.IsCode(err, reins.CodeAlreadyResolved) {
+		t.Fatalf("a second answer: %v", err)
 	}
 
 	diff, err := run.VerifiedDiff(ctx, result.Diffs[0])

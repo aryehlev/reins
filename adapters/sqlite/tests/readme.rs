@@ -149,30 +149,41 @@ fn run_with_an_artifact(run: &str, ended_ms: Option<u64>) -> Commit {
     }
 }
 
-/// The program that `cargo test` built from `examples/two_processes.rs`. `cargo test --test readme`
-/// builds no examples; then, or when the example is newer than the program, cargo builds it here.
+/// The program of `examples/two_processes.rs`. `cargo test` builds it into `<target>/<profile>/examples`, and
+/// this test somewhere below `<target>/<profile>`. `cargo test --test readme` builds no examples; then, or
+/// when the example is newer than the program, cargo builds it here.
 fn example() -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let test = env::current_exe().unwrap(); // target/<profile>/deps/readme-<hash>
-    let profile = test.parent().and_then(Path::parent).unwrap();
+    let test = env::current_exe().unwrap();
     let name = format!("two_processes{}", env::consts::EXE_SUFFIX);
-    let binary = profile.join("examples").join(name);
     let modified = |path: &Path| fs::metadata(path).and_then(|file| file.modified()).ok();
-    if modified(&binary) < modified(&root.join("examples/two_processes.rs")) {
-        let profile_name = match profile.file_name().and_then(|name| name.to_str()) {
-            Some("debug") | None => "dev",
-            Some(name) => name,
+    let source = modified(&root.join("examples/two_processes.rs"));
+    let built = || {
+        test.ancestors()
+            .map(|directory| directory.join("examples").join(&name))
+            .find(|program| modified(program) >= source)
+    };
+    built().unwrap_or_else(|| {
+        let profile = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "release"
         };
-        let built = Command::new(env!("CARGO"))
-            .args(["build", "--quiet", "--example", "two_processes"])
-            .args(["--profile", profile_name, "--target-dir"])
-            .arg(profile.parent().unwrap())
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--quiet",
+                "--example",
+                "two_processes",
+                "--profile",
+                profile,
+            ])
             .current_dir(root)
             .status()
             .unwrap();
-        assert!(built.success(), "the example does not build");
-    }
-    binary
+        assert!(status.success(), "the example does not build");
+        built().expect("the example is in the target directory of this test")
+    })
 }
 
 /// The README's fenced blocks in one language.

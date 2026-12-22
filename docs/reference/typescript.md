@@ -124,8 +124,8 @@ functions make the common ones:
 | `reins.servedModel(name, model)` | a model that your program serves; an `Agent` serves it by itself |
 | `reins.replay(name)` | a recording named in the runtime's settings (`models.replay`; [recording and replay](models.md#recording-and-replay)) |
 
-An agent does not serve a `servedModel` that appears only in a `fallback`: `start` then fails with
-`validation_failed`. Put its function into `runtime.models` too, under the same name.
+A `servedModel` can be a fallback too: an `Agent` serves it as well. Put the value that `servedModel` returned into
+`fallback`; a copy of it, such as `{ ...binding }`, has lost the function.
 
 A key is never part of a configuration, an event or a result. The runtime's adapters read it from the runtime's
 environment, which is your program's environment unless `env` replaces it. The runtime decides which variable may be
@@ -269,7 +269,7 @@ Large values are stored as artifacts of a run and named by a reference.
 
 A completed run that changed a workspace has one verified diff per workspace in `result.diffs`: a text that states the
 base and result revision of the directory, and for every path the digest and mode before and after
-([format](../../protocol/README.md#56-verified-diffs)).
+([format](../../protocol/README.md#56-verified-diffs)). `result.diffs` is empty when nothing changed.
 
 `client.verifiedDiff(run, ref)`, or `run.verifiedDiff(ref)` on an agent's run, reads one with `readArtifact`, checks it
 against the size, digest and revisions of its reference, and returns a `reins.VerifiedDiff`. A mismatch is
@@ -282,9 +282,10 @@ against the size, digest and revisions of its reference, and returns a `reins.Ve
 | `applyTo(directory)` | Checks the same, then writes. |
 
 `applyTo` writes new content to temporary files, flushed with their mode, and links as temporary links. It renames
-each over its path, deletes last and syncs the directories. A failure part of the way leaves no temporary file, and
-applying again reports the paths already written as stale. Just before each write the directories above the path are
-checked again: if another process replaced one by a link or a file, the application stops there with `bad_path`.
+each over its path, deletes last, with the directories that this leaves empty, and syncs the directories. A failure part
+of the way leaves no temporary file, and applying again reports the paths already written as stale. Just before each
+write the directories above the path are checked again: if another process replaced one by a link or a file, the
+application stops there with `bad_path`.
 
 The first check that fails decides the error:
 
@@ -358,8 +359,11 @@ your program (a script, for example), and `reins.workerLoop(name, workerName, wo
 | `maxEntries`, `maxMapBytes`, `maxRuleBytes`, `rules` | `repoContext` |
 
 `coding.repair` keeps its checks and the gate in step: a name in `verify` whose check tool is a tool of the run
-becomes a check of the loop, and the evidence of every check of the loop joins `verify`. To a model it offers only the
-built-in tools it knows; name others, such as your own, in `offerTools`.
+becomes a check of the loop, and the evidence of every check of the loop joins `verify`.
+
+By default the loop offers the model only the tools for reading, patching and checking
+([the list](coding.md#options-of-the-loop)), and not your own. The option `offerTools` replaces that list: name every
+tool that the model needs.
 
 **Policies.** `reins.staticPolicy(default, ...rules)` decides by rules: `{ tool, effect, paths, decision,
 deadline_ms }`. The first rule that matches an effect of the tool wins, and the strictest decision over all effects
@@ -506,8 +510,9 @@ handler that throws because of it is answered `deadline_exceeded`. A handler tha
 returns, and the runtime discards that late reply. Tool calls, model calls, policy queries and controller decisions
 all have deadlines:
 
-- For a controller the runtime must have negotiated the capability `deadline` (offered by default). The time it was
-  given is in `call.deadlineMs`. Without the capability both are absent, and only the runtime's own deadline applies.
+- For a controller the runtime must have negotiated the capability `deadline` (offered by default, unless a
+  [script](#capabilities) is served too). The time it was given is in `call.deadlineMs`. Without the capability both are
+  absent, and only the runtime's own deadline applies.
 - For a policy query, `deadline`, `signal` and `run` are not members of the query on the wire.
 - A deadline that is longer than a Node.js timer can wait (2^31 − 1 ms, about 25 days) is waited for in steps. The
   same holds for `timeoutMs` of `wait`.
@@ -543,6 +548,8 @@ matter of the schema. The connection goes on.
 | any other call of something nobody serves | `unsupported_capability` |
 | a second one with an `id` that is in flight | ignored and logged |
 | a line that is not a JSON object, or has no usable `id` | ends the connection |
+| a reply for an unknown `id` | ignored and logged |
+| a cancel for an unknown `id` | ignored |
 
 ## Context builders and observers
 
@@ -624,10 +631,9 @@ connects, and only common ones are in effect. `connect` offers every capability 
 served controller does not handle; `capabilities` sets the list exactly. Every connection has the base ones: `model`,
 `tool`, `finish`, `fail` (`reins.BASE_CAPABILITIES`).
 
-A controller may declare its own list in a member `capabilities`. Include the base ones: an `Agent` refuses a
-controller whose list lacks a capability it would get. A script declares `reins.SCRIPT_CAPABILITIES`: the base ones,
-`emit`, `input`, `checkpoint`, `workspaces`, `children` and `run_info`, but not `signal`, `verify`, `budget` or
-`deadline`.
+A controller may declare its own list in a member `capabilities`. The base ones apply whether it lists them or not. A
+script declares `reins.SCRIPT_CAPABILITIES`: the base ones, `emit`, `input`, `checkpoint`, `workspaces`, `children` and
+`run_info`, but not `signal`, `verify`, `budget` or `deadline`.
 
 - With a runtime that supports `provide`, each controller that declares a list is governed by it: the base
   capabilities and those it declared that the runtime also has, even where the connection's own set is smaller.
@@ -988,14 +994,14 @@ worker as a whole, at the highest level that any of its tools declares.
 **A worker with one `sandbox` tool has no network for any of its tools.** Put tools that need the network in another
 worker. In the sandbox:
 
-- The file system is read-only, except for the run's workspaces (those that exist when the worker starts) and a
-  private temporary directory.
+- The file system is read-only, except for the run's workspaces and a private temporary directory.
 - The home and temporary directories are empty. The script, its `node_modules` and `node` itself, which version
   managers install in the home directory, must be elsewhere, or in the root of the run's `local` workspace.
 - The code before `serve` also runs once outside the sandbox: the runtime learns the level from the worker's answer,
   then starts it again in the sandbox and requires the same answer. That code must not depend on where it runs.
 
-The sandbox exists on Linux only; elsewhere the start of such a worker fails with `isolation_unavailable`.
+The sandbox exists on Linux only. Elsewhere such a worker starts without it, and a call of a `sandbox` tool fails with
+`isolation_unavailable` and never runs.
 
 The runtime did not start a remote worker or your program, so it cannot contain their tools: their levels are claims.
 With `isolationClaims: "refuse"` the runtime disables a tool of theirs that declares `process` or `sandbox`. A call
@@ -1073,10 +1079,10 @@ try {
 
 - `connectHTTP` announces the handlers before it resolves, and again when the runtime restarts. `client.hello` has the
   runtime's answer. Without `worker` nothing is announced, and `client.hello` throws.
-- `start` rewrites a controller that the client serves (`reins.hosted`) to the remote worker's, and adds the worker to
-  `workers` as `reins.remoteWorker()`. Tools and models are named as over a pipe.
-- `start` does not rewrite a policy: the runtime refuses `reins.hostPolicy` over HTTP, and so `reins.servedPolicy` of
-  an agent. Serve it with `policies` and name it with `reins.workerPolicy(worker, name)`.
+- `start` rewrites a controller (`reins.hosted`) or a policy (`reins.hostPolicy`) that the client serves to the remote
+  worker's, and adds the worker to `workers` as `reins.remoteWorker()`. Tools and models are named as over a pipe.
+- The runtime refuses a `reins.hostPolicy` that the client does not serve. An `Agent` serves its `reins.servedPolicy`
+  on the client by itself.
 - What needs the runtime's agreement first (policies, the declared capabilities of controllers, features of models,
   context builders, observers) goes in a second announcement. Until then a policy query gets `unsupported_capability`.
 
@@ -1147,8 +1153,11 @@ fails, fails them, unless the file is there from an earlier build.
 | Tests | Need |
 |---|---|
 | journals shared with Rust and Go | cargo and go; they build offline, from `core` and `bindings/go` |
-| journals and workers shared with Python, and the MCP server of the tests | `python3`, 3.10 or later |
+| journals and workers shared with Python, and the MCP server of the tests | `python3`, 3.10 or later, with `pytest` |
 | the quick start of the README | cargo: the example's check is `cargo test` |
+
+Two things fail instead: the journals when `python3` has no `pytest`, and the scenarios of the compatibility suite that
+name workers in Go or Python, without go or `python3`.
 
 **Schemas.** Every line the package sends in the tests is checked against the protocol's schemas. The package has a
 copy of them in `src/internal/schemas.ts`; a test fails when it differs from `protocol/schema`.

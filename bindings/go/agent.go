@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -302,19 +303,18 @@ func (a *Agent) served() (served, error) {
 		need.controllers[name] = controller
 	}
 	need.tools = c.Tools.Served()
-	bindings := map[string]ModelBinding{}
-	for name, binding := range c.Models {
-		bindings[name] = binding
+	targets := append([]ModelTarget{c.Model.Target()}, c.Model.Fallback...)
+	for _, binding := range c.Models {
+		targets = append(append(targets, binding.Target()), binding.Fallback...)
 	}
-	bindings[""] = c.Model
-	for _, binding := range bindings {
-		if binding.served == nil {
+	for _, target := range targets {
+		if target.served == nil {
 			continue
 		}
-		if previous, twice := need.models[binding.Provider]; twice && !sameServed(previous, binding.served) {
-			return served{}, compositionError("reins: two different served models are named %q", binding.Provider)
+		if previous, twice := need.models[target.Provider]; twice && !sameServed(previous, target.served) {
+			return served{}, compositionError("reins: two different served models are named %q", target.Provider)
 		}
-		need.models[binding.Provider] = binding.served
+		need.models[target.Provider] = target.served
 	}
 	if c.Policy != nil && c.Policy.served != nil {
 		need.policies[c.Policy.Host] = c.Policy.served
@@ -451,7 +451,8 @@ func (a *Agent) check(ctx context.Context, client *Client) error {
 // checkCapabilities refuses a connection that negotiated more than a controller the loop serves
 // declares it handles (CapabilityDeclarer): the runtime would accept, say, a signal that the
 // controller drops. The set compared is the controller's own when it declared its capabilities
-// to the runtime (Client.ControllerCapabilities, revision 1.4), the connection's otherwise.
+// to the runtime (Client.ControllerCapabilities, revision 1.4), the connection's otherwise. The
+// base capabilities always apply (section 3.2), so a declaration may leave them out.
 func checkCapabilities(client *Client, controllers map[string]Controller) error {
 	names := make([]string, 0, len(controllers))
 	for name := range controllers {
@@ -464,7 +465,7 @@ func checkCapabilities(client *Client, controllers map[string]Controller) error 
 			continue
 		}
 		handled := map[string]bool{}
-		for _, capability := range declarer.Capabilities() {
+		for _, capability := range slices.Concat(BaseCapabilities, declarer.Capabilities()) {
 			handled[capability] = true
 		}
 		var extra []string

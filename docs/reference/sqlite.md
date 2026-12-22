@@ -193,8 +193,10 @@ In return, the store refuses (`Rejected`) to store an artifact whose descriptor 
 | Build | Rust 1.89 or newer (for `rusqlite` 0.44) and a C compiler. SQLite 3.55 is compiled into the crate: no system library is used, and every platform runs the same version. |
 
 **Several machines.** Run one runtime next to the file and let the others use its
-[HTTP endpoint](runtime.md#http-endpoint). To move to another host, stop every process that uses the file and move the
-file. The new host takes over its runs at once, because nobody holds their owner locks.
+[HTTP endpoint](runtime.md#http-endpoint). To move to another host, stop every process that uses the file. Then move
+the file together with `<file>-wal`, if it is there, and the directory `<file>.owners/`. After a crash, `<file>-wal`
+holds changes that the file itself lacks. The directory lets the new host take over the runs at once; without it, the
+new host waits until their leases expire.
 
 ## Network file systems
 

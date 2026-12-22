@@ -117,6 +117,8 @@ of `reins.ModelTarget`, tried in order. These functions make the common bindings
 | `reins.served_model(name, model)` | a model that your program serves; an `Agent` serves it by itself |
 | `reins.replay(name)` | a recording named in the runtime's settings (`models.replay`; [recording and replay](models.md#recording-and-replay)) |
 
+A `reins.served_model(name, model)` can be a fallback too: an `Agent` serves it as well.
+
 A key is never part of a configuration, an event or a result. The runtime's adapters read it from the runtime's
 environment, which is your program's environment unless `env=` replaces it. The runtime decides which variable may be
 sent where, and `start` fails with `denied` for anything else:
@@ -176,6 +178,9 @@ tools may do there.
 | `wait(run, timeout=None)` | Waits until the run is no longer `running`, and returns its result. |
 | `artifact`, `read_artifact`, `verified_diff` | Read [artifacts](#artifacts) and [diffs](#applying-a-change). |
 | `close()`, `kill()` | End the connection and the runtime, orderly or at once. `async with` closes. |
+
+Answering a request a second time fails: with `already_resolved` for the same answer, with `request_not_pending` for
+another one. Both mean that the request is settled.
 
 The client also has `hello` (the runtime's answer to the handshake), `capabilities`, `has_capability(name)`,
 `host_capabilities`, `closed`, `wait_closed()` and `error` (what ended the connection).
@@ -257,7 +262,7 @@ serve (`controllers`, `tools`, `models`, `policies`) to `reins.Client` yourself.
 
 A completed run that changed a workspace has one verified diff per workspace in `result.diffs`: a text that states the
 base and result revision of the directory, and for every path the digest and mode before and after
-([format](../../protocol/README.md#56-verified-diffs)).
+([format](../../protocol/README.md#56-verified-diffs)). `result.diffs` is empty when nothing changed.
 
 `verified_diff(run, ref)`, or `run.verified_diff(ref)` on an agent's run, reads one with `read_artifact`, checks it
 against the size, digest and revisions of its reference, and returns a `reins.VerifiedDiff`. A mismatch is
@@ -270,9 +275,10 @@ against the size, digest and revisions of its reference, and returns a `reins.Ve
 | `apply_to(directory)` | Checks the same, then writes. |
 
 `apply_to` writes new content to temporary files, flushed with their mode, and links as temporary links. It renames
-each over its path, deletes last and syncs the directories. A failure part of the way leaves no temporary file, and
-applying again reports the paths already written as stale. Just before each write the directories above the path are
-checked again: if another process replaced one by a link or a file, the application stops there with `bad_path`.
+each over its path, deletes last, with the directories that this leaves empty, and syncs the directories. A failure part
+of the way leaves no temporary file, and applying again reports the paths already written as stale. Just before each
+write the directories above the path are checked again: if another process replaced one by a link or a file, the
+application stops there with `bad_path`.
 
 The first check that fails decides the error:
 
@@ -349,6 +355,10 @@ Options are keywords, or values made by the functions of the same name in `reins
 
 `coding.repair` keeps its checks and the gate in step: a name in `verify` whose check tool is a tool of the run
 becomes a check of the loop, and the evidence of every check of the loop joins `verify`.
+
+By default the loop offers the model only the tools for reading, patching and checking
+([the list](coding.md#options-of-the-loop)), and not your own. The option `offer_tools` replaces that list: name every
+tool that the model needs.
 
 **Policies.** `reins.static_policy(default, *rules)` decides by rules: for each effect of the tool the first
 `reins.PolicyRule(decision, tool=, effect=, paths=, deadline_ms=)` that matches decides, or `default`; the strictest
@@ -509,9 +519,12 @@ on.
 | another protocol version | `unsupported_version` |
 | an unknown operation | `unsupported_op` |
 | one that does not match the schema (an unpaired surrogate escape included) | `invalid_message` with `data.path` |
-| one for something nobody serves | `unsupported_capability` |
+| a decision of a controller nobody serves | `not_found` |
+| any other call of something nobody serves | `unsupported_capability` |
+| a second one with an `id` that is in flight | ignored and logged |
 | a line that is not a JSON object, or has no usable `id` | ends the connection |
-| a cancel or a reply for an unknown `id` | ignored and logged |
+| a reply for an unknown `id` | ignored and logged |
+| a cancel for an unknown `id` | ignored |
 
 ## Context builders and observers
 
@@ -594,9 +607,9 @@ connects, and only common ones are in effect. `connect` offers every capability 
 served controller does not handle; `capabilities=` sets the list exactly. Every connection has the base ones: `model`,
 `tool`, `finish`, `fail`.
 
-A controller may declare its own list in an attribute `capabilities`. A `Script` declares `reins.SCRIPT_CAPABILITIES`:
-the base ones, `emit`, `input`, `checkpoint`, `workspaces`, `children` and `run_info`, but not `signal`, `verify`,
-`budget` or `deadline`.
+A controller may declare its own list in an attribute `capabilities`. The base ones apply whether it lists them or not.
+A `Script` declares `reins.SCRIPT_CAPABILITIES`: the base ones, `emit`, `input`, `checkpoint`, `workspaces`, `children`
+and `run_info`, but not `signal`, `verify`, `budget` or `deadline`.
 
 - With a runtime that supports `provide`, each controller that declares a list is governed by it: the base
   capabilities and those it declared that the runtime also has, even where the connection's own set is smaller.
@@ -702,8 +715,8 @@ script may catch it.
   raises `validation_failed`.
 - `await ctx.structured(role, name, fields, schema)` sends one user message with the fields as canonical JSON, asks
   for a value that satisfies the schema, and returns it. It needs the chat feature `structured`; without it the
-  runtime answers `validation_failed` (`unsupported_feature`), which the script may catch. An answer without a value
-  raises `model_failed` with `data.reason` `no_structured_output`.
+  runtime answers `validation_failed` (`unsupported_feature`), which the script may catch. An answer without a value,
+  or with `null`, raises `model_failed` with `data.reason` `no_structured_output`.
 
 ### Trials
 
@@ -867,9 +880,10 @@ A run names the worker in `RunConfig.workers`, or `Agent(workers=...)`, with `re
 | model | `reins.ModelBinding(provider=name)` |
 | policy | `reins.worker_policy(worker, name)`, where `worker` is its key in `workers` |
 
-**Environment.** The runtime passes only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR` and the worker's `env`. A
-value of `env` is a text, or `reins.env_from(NAME)` to copy a variable of the runtime, which `allow_env_from` must
-allow. A worker that imports `reins` from a checkout needs `PYTHONPATH` in `env`.
+**Environment.** The runtime passes only `PATH`, `HOME`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR` (on Windows also `SystemRoot`,
+`PATHEXT`, `TEMP`, `TMP` and `USERPROFILE`) and the worker's `env`. A value of `env` is a text, or
+`reins.env_from(NAME)` to copy a variable of the runtime, which `allow_env_from` must allow. A worker that imports
+`reins` from a checkout needs `PYTHONPATH` in `env`.
 
 **Handshake.** `serve` answers with the protocol version, its name and version, its capabilities (chosen as `connect`
 does) and what it serves. A runtime without protocol version 1 gets `unsupported_version`. Requests are then handled
@@ -938,14 +952,14 @@ worker as a whole, at the highest level that any of its tools declares.
 **A worker with one `sandbox` tool has no network for any of its tools.** Put tools that need the network in another
 worker. In the sandbox:
 
-- The file system is read-only, except for the run's workspaces (those that exist when the worker starts) and a
-  private temporary directory.
+- The file system is read-only, except for the run's workspaces and a private temporary directory.
 - The home and temporary directories are empty. The script, its interpreter and its packages (a virtual environment,
   for example) must be elsewhere, or in the root of the run's `local` workspace.
 - The code before `serve` also runs once outside the sandbox: the runtime learns the level from the worker's answer,
   then starts it again in the sandbox and requires the same answer. That code must not depend on where it runs.
 
-The sandbox exists on Linux only; elsewhere the start of such a worker fails with `isolation_unavailable`.
+The sandbox exists on Linux only. Elsewhere such a worker starts without it, and a call of a `sandbox` tool fails with
+`isolation_unavailable` and never runs.
 
 The runtime did not start a remote worker or your program, so it cannot contain their tools: their levels are claims.
 With `isolation_claims="refuse"` the runtime disables a tool of theirs that declares `process` or `sandbox`. A call
@@ -970,6 +984,7 @@ handlers, and the runs go on.
 | `reconnect_timeout` | Seconds a stream keeps trying to reconnect (60). |
 | `shutdown_timeout` | Seconds that `close()` waits for the handlers (10). |
 | `ssl_context` | Replaces the default TLS settings. |
+| `capabilities`, `host`, `logger` | As for [`connect`](#starting-the-runtime). |
 
 The token is sent in the `Authorization` header and never appears in an error, a diagnostic or a `repr`; if a server
 repeats it, errors show `[token]`. The client opens one connection per request and does not use a proxy.
@@ -1009,10 +1024,10 @@ async with await aio.connect_http(
 - `connect_http` announces the handlers before it returns, and again when the runtime restarts. `client.hello` has the
   runtime's answer, `client.capabilities` the common capabilities. Without `worker=` nothing is announced, and `hello`
   is `None`.
-- `start` rewrites a controller that the client serves (`reins.hosted`) to the remote worker's, and adds the worker to
-  `workers` as `reins.remote_worker()`. Tools and models are named as over a pipe.
-- `start` does not rewrite a policy: the runtime refuses `reins.host_policy` over HTTP. Serve it with `policies=` and
-  name it with `reins.worker_policy(worker, name)`.
+- `start` rewrites a controller (`reins.hosted`) or a policy (`reins.host_policy`) that the client serves to the remote
+  worker's, and adds the worker to `workers` as `reins.remote_worker()`. Tools and models are named as over a pipe.
+- The runtime refuses a `reins.host_policy` that the client does not serve. An `Agent` serves its `reins.served_policy`
+  on the client by itself.
 - What needs the runtime's agreement first (policies, the declared capabilities of controllers, features of models,
   context builders, observers) goes in a second announcement. Until then a policy query gets `unsupported_capability`.
 
@@ -1085,6 +1100,9 @@ so. A build that fails, fails them.
 | journals shared with Rust and Go | cargo and go; they build offline, in `target/reins-py-journal-check` and `target/reins-py-journal-go` |
 | journals and workers shared with TypeScript | Node.js 22.18 or later |
 | the contents of the packages | `build`, and setuptools 77 or later |
+
+The scenarios of the compatibility suite that name workers in Go or TypeScript are not skipped: they fail without go or
+Node.js.
 
 **Schemas.** Every line the package sends in the tests is checked against the protocol's schemas. The package has a
 copy of them in `src/reins/schema`; a test fails when it differs from `protocol/schema`, and

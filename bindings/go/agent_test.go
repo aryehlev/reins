@@ -292,6 +292,140 @@ func TestAgentsOnAGivenClientWaitForItsProvide(t *testing.T) {
 	}
 }
 
+// A model that only a fallback names is served like a primary one, and two different models of one name are
+// refused wherever they are bound.
+func TestAnAgentServesTheModelsOfItsFallbacks(t *testing.T) {
+	needRuntime(t)
+	down := reins.ServedModel("down", reins.ModelFunc(func(context.Context, reins.ModelCall, func(any)) (any, error) {
+		return nil, &reins.Error{Code: reins.CodeModelFailed, Message: "down"}
+	}))
+	backup := reins.ServedModel("backup", reins.ModelFunc(func(_ context.Context, call reins.ModelCall, _ func(any)) (any, error) {
+		return reins.ChatOutput{Text: "answered by " + call.Provider, Stop: reins.StopEnd}, nil
+	}))
+	down.Fallback = []reins.ModelTarget{backup.Target()}
+	start := func(models map[string]reins.ModelBinding) (reins.RunResult, error) {
+		agent := reins.New(reins.Config{
+			Runtime: reins.Options{Runtime: runtimePath, Logf: t.Logf, Stderr: testWriter{t}},
+			Model:   down, Models: models, Loop: reins.BuiltinLoop("one-pass", nil),
+		})
+		defer agent.Close()
+		run, err := agent.Start(timeout(t), reins.Task{Goal: "x"})
+		if err != nil {
+			return reins.RunResult{}, err
+		}
+		return run.Wait(timeout(t))
+	}
+	// The same model as the binding of another role is one model.
+	for name, models := range map[string]map[string]reins.ModelBinding{"fallback only": nil, "another role": {"critic": backup}} {
+		result, err := start(models)
+		if err != nil || result.Status != reins.StatusCompleted || !strings.Contains(string(result.Output), "answered by backup") {
+			t.Fatalf("%s: %+v %s %v", name, result, result.Output, err)
+		}
+	}
+	other := reins.ServedModel("backup", reins.ModelFunc(func(context.Context, reins.ModelCall, func(any)) (any, error) {
+		return nil, errors.New("another model")
+	}))
+	critic := reins.Replay("recorded")
+	critic.Fallback = []reins.ModelTarget{other.Target()}
+	for name, binding := range map[string]reins.ModelBinding{"primary": other, "fallback": critic} {
+		_, err := start(map[string]reins.ModelBinding{"critic": binding})
+		if !reins.IsCode(err, reins.CodeValidationFailed) || !strings.Contains(err.Error(), `two different served models are named "backup"`) {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+}
+
+// declaring is the finisher with the capabilities it declares.
+type declaring struct {
+	reins.ControllerFunc
+	capabilities []string
+}
+
+func (d declaring) Capabilities() []string { return d.capabilities }
+
+// The base capabilities always apply (section 3.2): a controller need not declare them, and only an optional
+// one that it leaves out is a reason to refuse a connection.
+func TestAnAgentTakesAControllerThatLeavesOutTheBaseCapabilities(t *testing.T) {
+	client, _ := connect(t, reins.Options{})
+	for _, capabilities := range [][]string{{}, {reins.CapSignal}} {
+		loop := reins.HostLoop("finisher", declaring{finisher, capabilities})
+		for name, config := range map[string]reins.Config{
+			"its own runtime": {Runtime: reins.Options{Runtime: runtimePath, Logf: t.Logf, Stderr: testWriter{t}}, Loop: loop},
+			"a given client":  {Client: client, Loop: loop},
+		} {
+			agent := reins.New(config)
+			run, err := agent.Start(timeout(t), reins.Task{Goal: "echo"})
+			if err != nil {
+				t.Fatalf("%s, %v: %v", name, capabilities, err)
+			}
+			if result, err := run.Wait(timeout(t)); err != nil || result.Status != reins.StatusCompleted {
+				t.Fatalf("%s, %v: %+v %v", name, capabilities, result, err)
+			}
+			if err := agent.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Without provide the connection's set governs the controller.
+	agent := reins.New(reins.Config{
+		Runtime: reins.Options{Runtime: runtimePath, Capabilities: []string{reins.CapSignal, reins.CapEmit}, Logf: t.Logf, Stderr: testWriter{t}},
+		Loop:    reins.HostLoop("finisher", declaring{finisher, []string{reins.CapSignal}}),
+	})
+	if _, err := agent.Connect(timeout(t)); !reins.IsCode(err, reins.CodeValidationFailed) || !strings.Contains(err.Error(), "negotiated [emit],") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Over HTTP a host serves nothing itself: Start names the policy that the client serves, like the controller,
+// as its remote worker's. A policy that the client does not serve stays the host's, and is refused.
+func TestAnAgentServesItsPolicyOverHTTP(t *testing.T) {
+	server := startHTTP(t, nil)
+	client, _ := connectHTTP(t, server, reins.HTTPOptions{Worker: "go-host"})
+	asked := make(chan string, 2)
+	gate := reins.PolicyFunc(func(_ context.Context, query reins.PolicyQuery) (reins.PolicyDecision, error) {
+		asked <- query.Tool
+		if query.Tool == "lint" {
+			return reins.PolicyAllow("fine"), nil
+		}
+		return reins.PolicyDeny("only lint"), nil
+	})
+	erase := reins.NewTool(reins.ToolSpec{Name: "erase", Description: "Erase.", InputSchema: map[string]any{"type": "object"}, Effects: []string{}},
+		func(context.Context, reins.ToolCall, func(any)) (reins.ToolResult, error) {
+			t.Error("a denied tool ran")
+			return reins.ToolResult{}, nil
+		})
+	config := reins.Config{
+		Client: client,
+		Tools:  tools.Host(lintTool, erase),
+		Loop: reins.HostLoop("both", reins.Script(func(ctx *reins.ScriptContext) (reins.Outcome, error) {
+			if _, err := ctx.Tool("lint", map[string]any{}); err != nil {
+				return reins.Outcome{}, err
+			}
+			_, err := ctx.Tool("erase", map[string]any{})
+			return ctx.Success(reins.IsCode(err, reins.CodeDenied))
+		})),
+		Policy: reins.ServedPolicy("gate", gate),
+		Grants: []string{reins.EffectFSRead},
+	}
+	run, err := reins.New(config).Start(timeout(t), reins.Task{Workspace: reins.Disposable(t.TempDir(), reins.EffectFSRead)})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	result, err := run.Wait(timeout(t))
+	if err != nil || result.Status != reins.StatusCompleted || string(result.Output) != "true" {
+		t.Fatalf("%+v %s %v", result, result.Output, err)
+	}
+	if first, second := <-asked, <-asked; first != "lint" || second != "erase" {
+		t.Fatalf("the policy was asked about %s and %s", first, second)
+	}
+	config.Policy = reins.HostPolicy("elsewhere")
+	_, err = reins.New(config).Start(timeout(t), reins.Task{})
+	var failure *reins.Error
+	if !errors.As(err, &failure) || failure.Code != reins.CodeValidationFailed || failure.Data["path"] != "/config/policy/kind" {
+		t.Fatalf("a policy nobody serves: %v", err)
+	}
+}
+
 // StartWith starts a run with the ID the host chose; the same ID again is run_exists and starts
 // nothing, so a host that lost a start reply can send it again.
 func TestAgentStartsARunWithTheHostsID(t *testing.T) {

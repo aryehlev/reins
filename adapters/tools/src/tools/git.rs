@@ -16,26 +16,53 @@
 //! reads. When `git` is not installed they fail with `isolation_unavailable` (`data.program` =
 //! `git`); in a workspace without git data (a disposable copy with `git: "none"`, a directory
 //! that is no repository) they fail with `tool_failed`.
+//!
+//! A `local` workspace may be a subdirectory of its repository. A copy lies in the state
+//! directory, so only git data in the copy itself counts, never a repository above it.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reins_core::call::{CancelToken, ProgressSink};
 use reins_core::tool::{Tool, ToolCall, ToolOutput};
-use reins_protocol::common::{EffectClass, IsolationLevel, ToolSpec};
+use reins_core::workspace::Workspace;
+use reins_protocol::common::{EffectClass, IsolationLevel, ToolSpec, WorkspaceKind};
 use reins_protocol::ErrorObject;
 use serde_json::{json, Map, Value};
 
 use super::{cut, directory, flag, integer, spec, string, strings};
 use crate::error;
 use crate::exec::{Command, ExecError, Executor, Output};
+use crate::workspace::DirWorkspace;
 
 const OUTPUT_DEFAULT: u64 = 64 * 1024;
 const OUTPUT_MAX: u64 = 1024 * 1024;
 
-fn git_command(root: &Path, args: Vec<String>) -> Command {
+/// Where git runs.
+struct Place {
+    root: PathBuf,
+    /// Whether `root` is a copy.
+    copy: bool,
+}
+
+/// The place of a call's workspace.
+fn place(call: &ToolCall) -> Result<Place, ErrorObject> {
+    let copy = call
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.as_any())
+        .and_then(|any| any.downcast_ref::<DirWorkspace>())
+        .is_some_and(|workspace| workspace.kind() != WorkspaceKind::Local);
+    Ok(Place {
+        root: directory(call)?,
+        copy,
+    })
+}
+
+fn git_command(place: &Place, args: Vec<String>) -> Command {
+    let root = &place.root;
     let mut argv = vec![
         "git".to_owned(),
         "--no-pager".to_owned(),
@@ -51,7 +78,7 @@ fn git_command(root: &Path, args: Vec<String>) -> Command {
         "core.quotePath=false".to_owned(),
     ];
     argv.extend(args);
-    Command::new(argv, root)
+    let command = Command::new(argv, root)
         .timeout(Duration::from_secs(120))
         .isolation(IsolationLevel::Process)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -59,18 +86,25 @@ fn git_command(root: &Path, args: Vec<String>) -> Command {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_PAGER", "cat")
-        .env("LC_ALL", "C")
+        .env("LC_ALL", "C");
+    if place.copy {
+        // No search in the directories above. GIT_CEILING_DIRECTORIES does the same, but not for
+        // a path with a `:`, which it takes for two.
+        command.env("GIT_DIR", ".git")
+    } else {
+        command
+    }
 }
 
 /// `-c` settings that turn every filter driver the repository's configuration names into no
 /// filter (reading configuration starts no program).
 async fn neutralized_filters(
     executor: &Executor,
-    root: &Path,
+    place: &Place,
     cancel: &CancelToken,
 ) -> Vec<String> {
     let listing = git_command(
-        root,
+        place,
         vec![
             "config".to_owned(),
             "--name-only".to_owned(),
@@ -110,13 +144,13 @@ async fn neutralized_filters(
 
 async fn git(
     executor: &Executor,
-    root: &Path,
+    place: &Place,
     args: Vec<String>,
     cancel: &CancelToken,
 ) -> Result<Output, ErrorObject> {
-    let mut full = neutralized_filters(executor, root, cancel).await;
+    let mut full = neutralized_filters(executor, place, cancel).await;
     full.extend(args);
-    let command = git_command(root, full);
+    let command = git_command(place, full);
     let output = executor
         .run(command, cancel)
         .await
@@ -273,10 +307,10 @@ impl Tool for GitStatus {
         _progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let root = directory(&call)?;
+        let place = place(&call)?;
         let output = git(
             &self.executor,
-            &root,
+            &place,
             [
                 "status",
                 "--porcelain=v1",
@@ -358,7 +392,7 @@ impl Tool for GitDiff {
         _progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let root = directory(&call)?;
+        let place = place(&call)?;
         let args = &call.args;
         let max = integer(args, "max_bytes", 1, OUTPUT_MAX)?.unwrap_or(OUTPUT_DEFAULT) as usize;
         let mut argv: Vec<String> = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
@@ -375,7 +409,7 @@ impl Tool for GitDiff {
         }
         argv.push("--".to_owned());
         argv.extend(pathspecs(args)?);
-        let output = git(&self.executor, &root, argv, &cancel).await?;
+        let output = git(&self.executor, &place, argv, &cancel).await?;
         Ok(ToolOutput::new(text_output(&output, max)))
     }
 }
@@ -435,7 +469,7 @@ impl Tool for GitLog {
         _progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let root = directory(&call)?;
+        let place = place(&call)?;
         let args = &call.args;
         let count = integer(args, "max_count", 1, 500)?.unwrap_or(20);
         let mut argv = vec![
@@ -449,7 +483,7 @@ impl Tool for GitLog {
         }
         argv.push("--".to_owned());
         argv.extend(pathspecs(args)?);
-        let output = git(&self.executor, &root, argv, &cancel).await?;
+        let output = git(&self.executor, &place, argv, &cancel).await?;
         let text = output.stdout.text();
         let commits: Vec<Value> = text
             .split('\u{1e}')
@@ -504,7 +538,7 @@ impl Tool for GitShow {
         _progress: ProgressSink,
         cancel: CancelToken,
     ) -> Result<ToolOutput, ErrorObject> {
-        let root = directory(&call)?;
+        let place = place(&call)?;
         let args = &call.args;
         let max = integer(args, "max_bytes", 1, OUTPUT_MAX)?.unwrap_or(OUTPUT_DEFAULT) as usize;
         let revision = revision(args, "revision")?
@@ -521,7 +555,7 @@ impl Tool for GitShow {
             None => argv.push(revision),
         }
         argv.push("--".to_owned());
-        let output = git(&self.executor, &root, argv, &cancel).await?;
+        let output = git(&self.executor, &place, argv, &cancel).await?;
         Ok(ToolOutput::new(text_output(&output, max)))
     }
 }

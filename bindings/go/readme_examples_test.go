@@ -211,7 +211,7 @@ func durableAgent(dir string, model reins.ModelBinding) *reins.Agent {
 	return agent
 }
 
-func pickUp(ctx context.Context, agent *reins.Agent, id string) (reins.RunResult, error) {
+func pickUp(ctx context.Context, agent *reins.Agent, id string, after int64) (reins.RunResult, error) {
 	run, err := agent.Run(ctx, id) // the ID that run.ID had in the earlier process
 	if err != nil {
 		return reins.RunResult{}, err
@@ -219,7 +219,7 @@ func pickUp(ctx context.Context, agent *reins.Agent, id string) (reins.RunResult
 	if _, err := run.Resume(ctx); err != nil {
 		return reins.RunResult{}, err
 	}
-	return follow(ctx, run, 0)
+	return follow(ctx, run, after)
 }
 
 // Run code in a worker.

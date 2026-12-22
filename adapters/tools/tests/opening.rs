@@ -682,7 +682,7 @@ async fn work_that_nobody_waits_for_brings_no_released_run_back() {
 async fn a_run_is_released_whatever_is_beside_its_lock_files() {
     let none: [&str; 0] = [];
     type Leave = fn(&Path, &Path);
-    let mut cases: Vec<(&str, Leave)> = vec![
+    let cases: &[(&str, Leave)] = &[
         ("a directory", |opening, _| {
             fs::create_dir_all(opening.join("x/y")).unwrap();
         }),
@@ -690,20 +690,16 @@ async fn a_run_is_released_whatever_is_beside_its_lock_files() {
             fs::remove_dir_all(opening).unwrap();
             fs::write(opening, "x").unwrap();
         }),
-    ];
-    #[cfg(unix)]
-    cases.extend([
-        (
-            "a link",
-            (|opening, outside| {
-                std::os::unix::fs::symlink(outside.join("made"), opening.join("x")).unwrap();
-            }) as Leave,
-        ),
+        #[cfg(unix)]
+        ("a link", |opening, outside| {
+            std::os::unix::fs::symlink(outside.join("made"), opening.join("x")).unwrap();
+        }),
+        #[cfg(unix)]
         ("a link in place of the directory", |opening, outside| {
             fs::remove_dir_all(opening).unwrap();
             std::os::unix::fs::symlink(outside, opening).unwrap();
         }),
-    ]);
+    ];
     for (what, leave) in cases {
         let fixture = Fixture::new();
         let provider = fixture.provider();

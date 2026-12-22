@@ -74,20 +74,17 @@ class ModelTarget(Record):
     provider: str
     model: str | None = None
     options: dict[str, Any] | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+    extra: dict[str, Any] = field(default_factory=dict, repr=False, kw_only=True)
 
 
 @dataclass
-class ModelBinding(Record):
-    """What serves a model role. ``served`` is a model the host serves under the name ``provider``; the
-    composition API (:class:`reins.Agent`) serves it on its connection."""
+class ModelBinding(ModelTarget):
+    """What serves a model role. ``fallback`` holds the targets to try next, which may be bindings without
+    fallbacks of their own. ``served`` is a model the host serves under the name ``provider``; the composition
+    API (:class:`reins.Agent`) serves it on its connection, also when the binding is a fallback."""
 
-    provider: str
-    model: str | None = None
-    options: dict[str, Any] | None = None
     fallback: list[ModelTarget] | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False)
-    served: Any = field(default=None, repr=False, compare=False)
+    served: Any = field(default=None, repr=False, compare=False, kw_only=True)
 
     def to_json(self) -> dict[str, Any]:
         out = Record.to_json(self)

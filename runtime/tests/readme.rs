@@ -27,24 +27,24 @@ fn reference() -> String {
     std::fs::read_to_string(page).unwrap().replace("\r\n", "\n")
 }
 
-/// The code blocks of `page` in `language`.
-fn blocks(page: &str, language: &str) -> Vec<String> {
+/// The code blocks of `page` that start with `fence`, like "```json".
+fn blocks(page: &str, fence: &str) -> Vec<String> {
     let page = page.replace("\r\n", "\n");
     let mut found = Vec::new();
     let mut block: Option<(bool, String)> = None;
     for line in page.lines() {
-        match (&mut block, line.strip_prefix("```")) {
-            (None, Some(info)) => block = Some((info == language, String::new())),
-            (Some(_), Some(_)) => {
+        match (&mut block, line.starts_with("```")) {
+            (None, true) => block = Some((line == fence, String::new())),
+            (Some(_), true) => {
                 if let Some((true, text)) = block.take() {
                     found.push(text);
                 }
             }
-            (Some((_, text)), None) => {
+            (Some((_, text)), false) => {
                 text.push_str(line);
                 text.push('\n');
             }
-            (None, None) => {}
+            (None, false) => {}
         }
     }
     found
@@ -52,7 +52,7 @@ fn blocks(page: &str, language: &str) -> Vec<String> {
 
 /// The one shell block of the README that holds `text`.
 fn session(text: &str) -> String {
-    let mut found = blocks(README, "sh");
+    let mut found = blocks(README, "```sh");
     found.retain(|block| block.contains(text));
     assert_eq!(found.len(), 1, "one session with {text:?}");
     found.remove(0)
@@ -139,7 +139,7 @@ fn shown_reply() -> Value {
 }
 
 fn json_blocks(page: &str) -> Vec<Value> {
-    blocks(page, "json")
+    blocks(page, "```json")
         .iter()
         .map(|block| serde_json::from_str(block).unwrap_or_else(|error| panic!("{error}: {block}")))
         .collect()
@@ -358,6 +358,11 @@ fn the_json_examples_are_what_they_are_shown_as() {
         .into_iter()
         .chain(json_blocks(&reference()))
     {
+        // Without a policy a run may call none of its tools.
+        let config = block.get("config").unwrap_or(&block);
+        if config.get("tools").is_some_and(Value::is_array) {
+            assert!(config.get("policy").is_some(), "{config}");
+        }
         if block.get("version").is_some() {
             serde_json::from_value::<RunConfig>(block).unwrap();
         } else if block.get("run").is_some() {
@@ -419,7 +424,7 @@ fn every_flag_is_in_the_reference() {
         .map(|row| row[0].clone() + "\n")
         .collect();
     assert_eq!(flags(&table), known);
-    let shown = blocks(&page, "text");
+    let shown = blocks(&page, "```text");
     let words =
         |text: &str| -> Vec<String> { text.split_whitespace().map(str::to_owned).collect() };
     assert_eq!(
@@ -596,7 +601,7 @@ fn the_rust_program_of_the_reference_is_the_example_of_the_crate() {
             line.strip_prefix(' ').unwrap_or(line).to_owned() + "\n"
         })
         .collect();
-    let programs = blocks(&reference(), "rust");
+    let programs = blocks(&reference(), "```rust");
     assert_eq!(programs.len(), 1);
-    assert_eq!(blocks(&documentation, "no_run"), programs);
+    assert_eq!(blocks(&documentation, "```no_run"), programs);
 }

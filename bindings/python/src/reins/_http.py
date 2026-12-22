@@ -585,15 +585,17 @@ class HttpConnection:
         return self.endpoint.result(f"{method} {path}", answer, ("host.schema.json", _REPLY_DEFINITIONS[op]), True)
 
     def _rewrite_start(self, body: dict[str, Any]) -> dict[str, Any]:
-        """A controller of kind host that this client serves becomes the remote worker's, and workers names
-        the remote worker (section 11.6)."""
+        """A controller or a policy of kind host that this client serves becomes the remote worker's, and workers
+        names the remote worker (section 11.6). One that it does not serve is sent as it is, and the runtime
+        refuses it (section 11.4)."""
         config = body.get("config")
         if not isinstance(config, dict):
             return body
         config = dict(config)
-        controller = config.get("controller")
-        if isinstance(controller, dict) and controller.get("kind") == "host" and controller.get("name") in self.handlers.controllers:
-            config["controller"] = {**controller, "kind": "worker", "worker": self.worker}
+        for member, served in (("controller", self.handlers.controllers), ("policy", self.handlers.policies)):
+            item = config.get(member)
+            if isinstance(item, dict) and item.get("kind") == "host" and item.get("name") in served:
+                config[member] = {**item, "kind": "worker", "worker": self.worker}
         workers = dict(config.get("workers") or {})
         workers.setdefault(self.worker, {"kind": "remote"})
         config["workers"] = workers

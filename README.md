@@ -218,8 +218,8 @@ cargo test --workspace
 python3 protocol/tools/validate.py      # schemas, fixtures and the examples in the specification
 ```
 
-Each of the four suites needs Rust, Go, Python and Node.js, because they all run workers in the other languages. The
-Python commands also need `pytest` and `jsonschema`. For releases see [docs/releasing.md](docs/releasing.md).
+Each of the four suites needs Rust, Go, Python with `pytest`, and Node.js, because they all run workers in the other
+languages. `validate.py` needs `jsonschema`. For releases see [docs/releasing.md](docs/releasing.md).
 
 ## Licence
 

@@ -140,11 +140,11 @@ def durable_agent(directory: str, model: reins.ModelBinding) -> reins.Agent:
     return agent
 
 
-async def pick_up(agent: reins.Agent, run_id: str) -> reins.RunResult:
+async def pick_up(agent: reins.Agent, run_id: str, after: int) -> reins.RunResult:
     async with agent:
         run = await agent.run(run_id)
         await run.resume()
-        result = await follow(run)
+        result = await follow(run, after)
     return result
 
 

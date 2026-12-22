@@ -50,8 +50,8 @@ type HTTPOptions struct {
 	// addressed to them and answers each with the same handler code as on a pipe. Policies are
 	// served only when the runtime lists the worker capability policies (revision 1.4): the
 	// first announcement lists the capability without them, and a second one lists them once the
-	// response lists the capability. A run names such a policy WorkerPolicy(Worker, name); Start
-	// does not rewrite a HostPolicy, which the runtime refuses over HTTP.
+	// response lists the capability. A run names such a policy HostPolicy(name), which Start
+	// rewrites, or WorkerPolicy(Worker, name).
 	Controllers map[string]Controller
 	Tools       []Tool
 	Models      map[string]Model
@@ -108,9 +108,8 @@ var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9\-._~+/]+=*$`)
 // until the first operation, unless opts serve controllers, tools, models or policies: they are
 // then announced as the remote worker opts.Worker before ConnectHTTP returns, and a loop leases
 // the requests addressed to them (section 11.6). Start rewrites a run configuration that names
-// what the client serves: a controller of kind "host" becomes the remote worker's controller,
-// and opts.Worker gets an entry of kind "remote" in its workers. A policy is not rewritten: a run
-// names one that the client serves as WorkerPolicy(opts.Worker, name).
+// what the client serves: a controller or a policy of kind "host" becomes the remote worker's,
+// and opts.Worker gets an entry of kind "remote" in its workers.
 func ConnectHTTP(ctx context.Context, endpoint, token string, opts HTTPOptions) (*Client, error) {
 	base, err := parseEndpoint(endpoint)
 	if err != nil {
@@ -818,10 +817,10 @@ func encodeBody(value any) ([]byte, error) {
 }
 
 // rewriteStart maps the parts of a start body that name what this client serves onto its
-// remote worker (protocol section 11.6): a controller of kind host becomes {"kind": "worker",
-// "worker": W, "name": ...}, and workers gets {W: {"kind": "remote"}} unless it names W already.
-// A policy of kind host is sent as it is, and the runtime refuses it (section 11.4): a run names a
-// policy the remote worker serves as WorkerPolicy(W, name) itself.
+// remote worker (protocol section 11.6): a controller or a policy of kind host becomes {"kind":
+// "worker", "worker": W, "name": ...}, and workers gets {W: {"kind": "remote"}} unless it names W
+// already. One that the client does not serve is sent as it is, and the runtime refuses it
+// (section 11.4).
 func (h *httpConn) rewriteStart(body []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.UseNumber()
@@ -834,13 +833,12 @@ func (h *httpConn) rewriteStart(body []byte) ([]byte, error) {
 		return body, nil
 	}
 	worker := h.opts.Worker
-	if controller, ok := config["controller"].(map[string]any); ok && controller["kind"] == KindHost {
-		// What the client serves now: Update may have added or withdrawn controllers since
-		// ConnectHTTP.
-		name, _ := controller["name"].(string)
-		if h.owner.serves(0, name) {
-			controller["kind"] = KindWorker
-			controller["worker"] = worker
+	// What the client serves now: Update may have added or withdrawn items since ConnectHTTP.
+	for member, kind := range map[string]int{"controller": 0, "policy": 3} {
+		item, _ := config[member].(map[string]any)
+		if name, _ := item["name"].(string); item["kind"] == KindHost && h.owner.serves(kind, name) {
+			item["kind"] = KindWorker
+			item["worker"] = worker
 		}
 	}
 	workers, _ := config["workers"].(map[string]any)

@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use reins_core::call::{CancelToken, DeltaSink};
 use reins_core::store::ArtifactRecord;
 use reins_core::tool::{Discards, Forks, Reconciliation, Tool, ToolCall, ToolOutput};
-use reins_core::workspace::{OpenWorkspace, Workspace, WorkspaceProvider};
+use reins_core::workspace::{OpenWorkspace, RevisionSource, Workspace, WorkspaceProvider};
 #[cfg(unix)]
 use reins_protocol::common::IsolationLevel;
 use reins_protocol::common::{
@@ -1296,6 +1296,76 @@ async fn git_tools_without_git() {
     }
 }
 
+/// A state directory may lie inside a repository (here that of the project). git looks for a
+/// repository in the directories above as well, so in a copy without git data of its own the
+/// tools showed that one. A local workspace may be a subdirectory of its repository.
+#[tokio::test]
+async fn git_tools_in_a_copy_see_no_repository_above_it() {
+    if !has("git") {
+        eprintln!("git is not installed; skipping");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    fs::create_dir(project.join("app")).unwrap();
+    fs::write(project.join("app/a.txt"), "one\n").unwrap();
+    git(project, &["init", "--quiet", "-b", "main"]);
+    git(project, &["add", "."]);
+    git(project, &["commit", "--quiet", "-m", "of the project"]);
+    let provider = DirWorkspaces::new(project.join("state")).unwrap();
+    let open = |run: &str, kind, root: &Path, options: Value, source| {
+        let mut spec = DirWorkspaces::spec(kind, root, vec![EffectClass::FsRead]);
+        spec.options = Some(options.as_object().unwrap().clone());
+        let id = WorkspaceId::new("ws_1").unwrap();
+        let mut request = OpenWorkspace::new(RunId::new(run).unwrap(), id, spec);
+        request.source = source;
+        let provider = provider.clone();
+        async move { provider.open_dir(request).await.unwrap() }
+    };
+    let (local, disposable) = (WorkspaceKind::Local, WorkspaceKind::Disposable);
+    let app = project.join("app");
+    let part = open("run_1", disposable.clone(), &app, json!({}), None).await;
+    let fork = part.fork(WorkspaceId::new("ws_2").unwrap()).await.unwrap();
+    let source = RevisionSource::new(part.run().clone(), part.id().clone(), part.base_revision());
+    let sourced = open("run_2", disposable.clone(), &app, json!({}), Some(source)).await;
+    let none = json!({"git": "none"});
+    let without = open("run_3", disposable.clone(), project, none, None).await;
+    let cloned = open("run_4", disposable, project, json!({}), None).await;
+    let subdirectory = open("run_5", local, &app, json!({}), None).await;
+
+    let executor = Arc::new(Executor::new());
+    let tools: [(Arc<dyn Tool>, Value); 4] = [
+        (Arc::new(GitStatus::new(executor.clone())), json!({})),
+        (Arc::new(GitDiff::new(executor.clone())), json!({})),
+        (Arc::new(GitLog::new(executor.clone())), json!({})),
+        (
+            Arc::new(GitShow::new(executor)),
+            json!({"revision": "HEAD"}),
+        ),
+    ];
+    for (what, workspace, sees) in [
+        ("a copy of a part", part as Arc<dyn Workspace>, false),
+        ("a fork", fork, false),
+        ("a copy from a revision", sourced, false),
+        ("a copy that wants no git data", without, false),
+        ("a copy with a clone", cloned, true),
+        ("a local subdirectory", subdirectory, true),
+    ] {
+        for (tool, args) in &tools {
+            let mut call = ToolCall::for_test(tool.spec().name, args.as_object().unwrap().clone());
+            call.workspace = Some(workspace.clone());
+            let name = call.tool.clone();
+            match run_call(&**tool, call).await {
+                Ok(output) => assert!(sees, "{what}, {name}: {}", output.value),
+                Err(error) => {
+                    assert!(!sees, "{what}, {name}: {error:?}");
+                    assert_eq!(error.code, ErrorCode::ToolFailed, "{what}, {name}");
+                }
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------
 // exec.run
 // ----------------------------------------------------------------------------------------
@@ -1566,6 +1636,44 @@ async fn check_parses_unittest_counts() {
         json!({"tests": 3, "passed": 1, "failed": 1, "errors": 0, "skipped": 1})
     );
     assert!(output["summary"].as_str().unwrap().contains("1 failed"));
+}
+
+/// A test that passes although it is marked as an expected failure fails the run: it is counted
+/// as failed. One that fails as expected is counted on its own.
+#[cfg_attr(windows, ignore = "python3 fixtures (Windows installs python or py)")]
+#[tokio::test]
+async fn an_unexpected_success_is_a_failed_test() {
+    if !has("python3") {
+        eprintln!("python3 is not installed; skipping");
+        return;
+    }
+    let fixture = fixture(
+        WorkspaceKind::Disposable,
+        &[(
+            "test_known.py",
+            b"import unittest\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        pass\n\n    @unittest.expectedFailure\n    def test_known(self):\n        self.fail()\n\n    @unittest.expectedFailure\n    def test_repaired(self):\n        pass\n",
+        )],
+    )
+    .await;
+    let check = CheckTool::new(Arc::new(Executor::new()))
+        .detect(false)
+        .profile(
+            CheckProfile::new("unit", &["python3", "-m", "unittest", "-q"])
+                .counts(Counts::Unittest)
+                .env("PYTHONDONTWRITEBYTECODE", "1"),
+        )
+        .unwrap();
+    let output = invoke(&check, &fixture.workspace, json!({"name": "unit"}))
+        .await
+        .unwrap();
+    assert_eq!(output["passed"], false);
+    assert_eq!(
+        output["counts"],
+        json!({
+            "tests": 3, "passed": 1, "failed": 1, "errors": 0, "skipped": 0,
+            "expected_failures": 1
+        })
+    );
 }
 
 /// Review finding: a model could add `.services/api/go.mod` through a patch, and the detected

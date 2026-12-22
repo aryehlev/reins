@@ -8,7 +8,7 @@
   "spec": ["10.3", "8.9", "10.4", "10.10"],
   "capabilities": ["tool", "finish"],
   "transport": "runtime",
-  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"]},
+  "runtime": {"args": ["--store", "sqlite:{tmp}/runs.db", "--state-dir", "{tmp}/state", "--lease-ms", "500"], "http_lease_ms": 30000},
   "files": {"repo/notes.txt": "old\n"},
   "host": {
     "controllers": {

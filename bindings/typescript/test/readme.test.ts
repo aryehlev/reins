@@ -1,10 +1,10 @@
 // The README and docs/reference/typescript.md (package.test.ts runs the quick start): every
 // TypeScript block of the two pages is code of readme-examples.ts, reference-examples.ts, their
-// workers or the quick start, the README's JSON settings start a runtime, and the examples do
-// against the real runtime what the pages say, with models that need no key: an OpenAI-compatible
-// server of this test, a model served by the test, approvals, a question, a message and a cancel, a
-// tool of the host, scripts with trials and child runs, a run another process picks up, a worker
-// process, a runtime behind HTTP, a remote worker, and errors.
+// workers or the quick start, and the examples do against the real runtime what the pages say,
+// with models that need no key: an OpenAI-compatible server of this test, a model served by the
+// test, approvals, a question, a message and a cancel, a tool of the host, scripts with trials and
+// child runs, a run another process picks up, a worker process, a runtime behind HTTP, a remote
+// worker, and errors.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -282,12 +282,9 @@ describe("the README's examples with the runtime", { skip: noRuntime }, () => {
     assert.deepEqual(result.evidence.map((evidence) => [evidence.name, evidence.passed]), [["json", true]]);
   });
 
-  test("a client of a runtime that runs with the README's settings", async (t) => {
-    const shown = blocks(readme, "json").map((text) => JSON.parse(text) as { http: { principals: Record<string, { tokens: { file: string }[] }> } });
-    assert.equal(shown.length, 1);
-    const settings = shown[0]!;
-    const server = new HttpRuntime({ runtime: needRuntime(), dir: join(tempDir(t, "reins-ts-readme-http-"), "http"), principals: [{ name: "app" }], settings: { ...settings } });
-    settings.http.principals["app"]!.tokens[0]!.file = server.tokenFile("app");
+  test("a client of a runtime behind HTTP", async (t) => {
+    const dir = join(tempDir(t, "reins-ts-readme-http-"), "http");
+    const server = new HttpRuntime({ runtime: needRuntime(), dir, principals: [{ name: "app", host: true, workers: ["app"] }] });
     t.after(() => server.close());
     await server.start();
     const result = await examples.overHTTP(server.endpoint, server.tokenFile("app"), scripted(says("Nothing to do.")), { goal: "Look." });

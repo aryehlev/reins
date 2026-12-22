@@ -22,16 +22,17 @@ import {
 import type { Controller, ModelProvider, Policy, Tool } from "./served.ts";
 import type { Subscription } from "./subscription.ts";
 import type { VerifiedDiff } from "./vdiff.ts";
-import type {
-  ArtifactChunk,
-  ArtifactRef,
-  Budget,
-  DiffRef,
-  ResolveResult,
-  Response,
-  RunResult,
-  RunSnapshot,
-  SignalReceipt,
+import {
+  type ArtifactChunk,
+  type ArtifactRef,
+  BASE_CAPABILITIES,
+  type Budget,
+  type DiffRef,
+  type ResolveResult,
+  type Response,
+  type RunResult,
+  type RunSnapshot,
+  type SignalReceipt,
 } from "./types.ts";
 
 /**
@@ -306,14 +307,14 @@ export class Agent {
     };
     const bindings: ModelBinding[] = [...Object.values(c.models ?? {})];
     if (c.model !== undefined) bindings.push(c.model);
-    for (const binding of bindings) {
-      const implementation = servedOf<ModelProvider>(binding);
+    for (const target of bindings.flatMap((binding) => [binding, ...(binding.fallback ?? [])])) {
+      const implementation = servedOf<ModelProvider>(target);
       if (implementation === undefined) continue;
-      const previous = need.models.get(binding.provider);
+      const previous = need.models.get(target.provider);
       if (previous !== undefined && previous !== implementation) {
-        throw composition(`reins: two different served models are named ${JSON.stringify(binding.provider)}`);
+        throw composition(`reins: two different served models are named ${JSON.stringify(target.provider)}`);
       }
-      need.models.set(binding.provider, implementation);
+      need.models.set(target.provider, implementation);
     }
     const policy = c.policy;
     if (policy !== undefined && "kind" in policy && policy.kind === "host") {
@@ -532,13 +533,14 @@ export class Run {
 
 /**
  * Refuses a connection that negotiated more than a controller the loop serves declares it
- * handles: the runtime would accept, say, a signal that the controller drops.
+ * handles: the runtime would accept, say, a signal that the controller drops. The base
+ * capabilities always apply (section 3.2), so a declaration may leave them out.
  */
 function checkCapabilities(client: Client, controllers: Map<string, Controller>): void {
   for (const name of [...controllers.keys()].sort()) {
     const declared = controllers.get(name)!.capabilities;
     if (declared === undefined) continue;
-    const handled = new Set(declared);
+    const handled = new Set([...BASE_CAPABILITIES, ...declared]);
     // With the host capability provide the runtime governs the controller's runs by what it
     // declared (revision 1.4); otherwise by the connection's set.
     const extra = client.controllerCapabilities(name).filter((capability) => !handled.has(capability));

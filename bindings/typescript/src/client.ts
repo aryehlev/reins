@@ -564,9 +564,9 @@ export class Client implements SubscriptionOwner {
    *
    * Controllers, tools, models and policies in options are served over the remote-worker lease
    * protocol (section 11.6) as the remote worker options.worker, with the same handler code as on
-   * a pipe; start rewrites a host controller this client serves into that worker's. Policies are
-   * announced in a second announcement once the runtime's answer lists the worker capability
-   * policies (revision 1.4); a run names one with workerPolicy(options.worker, name).
+   * a pipe; start rewrites a host controller or a host policy this client serves into that
+   * worker's. Policies are announced in a second announcement once the runtime's answer lists the
+   * worker capability policies (revision 1.4).
    */
   static async connectHTTP(url: string, token: string, options: HttpClientOptions = {}): Promise<Client> {
     const served = servedMaps(options);

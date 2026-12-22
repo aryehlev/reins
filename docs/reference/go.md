@@ -113,6 +113,9 @@ These functions make the common bindings:
 | `reins.ServedModel(name, model)` | a model that your program serves; an `Agent` serves it by itself |
 | `reins.Replay(name)` | a recording named in the runtime's settings (`models.replay`; [recording and replay](models.md#recording-and-replay)) |
 
+A fallback can be a model that your program serves too: `reins.ServedModel(name, model).Target()` makes the entry of
+`Fallback`, and an `Agent` serves it as well.
+
 A key is never part of a configuration, an event or a result. The runtime's adapters read it from the runtime's
 environment, which is your program's environment unless `Options.Env` replaces it. The runtime decides which variable
 may be sent where, and `Start` fails with `denied` for anything else:
@@ -193,6 +196,9 @@ The options are `reins.Wait(d)` for `Events` and `Result` (how long to wait for 
 `Events` (1 to 1000, 100 by default) and `Artifact`, `reins.Offset(n)` for `Artifact`, and `reins.Reason(text)` for
 `Cancel`.
 
+Answering a request a second time fails: with `already_resolved` for the same answer, with `request_not_pending` for
+another one. Both mean that the request is settled.
+
 A `reins.RunResult` has `Status`, `Output` (`DecodeOutput` reads it), `Diffs`, `Evidence`, `Usage`, `Error` and
 `Pending`. The client also has `Hello()` (the runtime's answer to the handshake), `Capabilities()`,
 `HasCapability(name)`, `Done()` (closed when the connection ends) and `Err()` (why).
@@ -252,7 +258,7 @@ Large values are stored as artifacts of a run and named by a reference.
 
 A completed run that changed a workspace has one verified diff per workspace in `result.Diffs`: a text that states the
 base and result revision of the directory, and for every path the digest and mode before and after
-([format](../../protocol/README.md#56-verified-diffs)).
+([format](../../protocol/README.md#56-verified-diffs)). `result.Diffs` is empty when nothing changed.
 
 `run.VerifiedDiff(ctx, ref)` reads one with `ReadArtifact`, checks it against the size, digest and revisions of its
 reference, and returns a `*reins.VerifiedDiff`. A mismatch is `validation_failed` with `data.reason` `digest_mismatch`
@@ -278,8 +284,8 @@ func inspect(content []byte, directory string) error {
 | `diff.ApplyTo(directory)` | Checks the same, then writes. |
 
 `ApplyTo` writes new content to temporary files, flushed with their mode, and links as temporary links. It renames each
-over its path, deletes last and syncs the directories. A failure part of the way leaves no temporary file, and applying
-again reports the paths already written as stale.
+over its path, deletes last, with the directories that this leaves empty, and syncs the directories. A failure part of
+the way leaves no temporary file, and applying again reports the paths already written as stale.
 
 Just before each write the directories above the path are checked again: if another process replaced one by a link or a
 file, the application stops there with `bad_path`. This narrows the time in which such a change goes unnoticed; it does
@@ -362,6 +368,10 @@ The options are functions of `reins/coding`:
 
 `coding.Repair` keeps its checks and the gate in step: a name in `Verify` whose check tool is a tool of the run becomes
 a check of the loop, and the evidence of every check of the loop joins `Verify`.
+
+By default the loop offers the model only the tools for reading, patching and checking
+([the list](coding.md#options-of-the-loop)), and not your own. The option `OfferTools` replaces that list: name every
+tool that the model needs.
 
 **Policies.** `reins.StaticPolicy(default, rules...)` decides by rules. For each effect of the tool the first
 `reins.PolicyRule{Tool, Effect, Paths, Decision, DeadlineMS}` that matches decides, or the default; the strictest of
@@ -545,9 +555,12 @@ that does not fit the schema, get exactly one error reply. The connection goes o
 | another protocol version | `unsupported_version` |
 | an unknown operation | `unsupported_op` |
 | one that does not match the schema | `invalid_message` with `data.path` |
-| one for something nobody serves | `unsupported_capability` |
+| a decision of a controller nobody serves | `not_found` |
+| any other call of something nobody serves | `unsupported_capability` |
+| a second one with an `id` that is in flight | ignored and logged |
 | a line that is not a JSON object, or has no usable `id` | ends the connection |
-| a cancel or a reply for an unknown `id` | ignored and logged |
+| a reply for an unknown `id` | ignored and logged |
+| a cancel for an unknown `id` | ignored |
 
 ## Context builders and observers
 
@@ -684,9 +697,9 @@ and only common ones are in effect. `Connect` offers every capability of version
 controller does not handle; `Options.Capabilities` sets the list exactly. Every connection has the base ones: `model`,
 `tool`, `finish`, `fail`. There is a constant for each name, such as `reins.CapRunInfo`.
 
-A controller may declare its own list with a method `Capabilities() []string`. A script declares
-`reins.ScriptCapabilities`: the base ones, `emit`, `input`, `checkpoint`, `workspaces`, `children`, `run_info` and
-`deadline`, but not `signal`, `verify` or `budget`.
+A controller may declare its own list with a method `Capabilities() []string`. The base ones apply whether it lists them
+or not. A script declares `reins.ScriptCapabilities`: the base ones, `emit`, `input`, `checkpoint`, `workspaces`,
+`children`, `run_info` and `deadline`, but not `signal`, `verify` or `budget`.
 
 - With a runtime that supports `provide`, each controller that declares a list is governed by it: the base capabilities
   and those it declared that the runtime also has, even where the connection's own set is smaller.
@@ -816,8 +829,8 @@ returns its `*reins.Error`; the script may handle it.
   was sent.
 - `Structured(role, name, fields, schema)` sends one user message with the fields as canonical JSON, asks for a value
   that satisfies the schema, and returns it. It needs the chat feature `structured`; without it the runtime answers
-  `validation_failed` (`unsupported_feature`), which the script may handle. An answer without a value is `model_failed`
-  with `data.reason` `no_structured_output`.
+  `validation_failed` (`unsupported_feature`), which the script may handle. An answer without a value, or with
+  `null`, is `model_failed` with `data.reason` `no_structured_output`.
 - `Ask(role, method, fields)` is for a model without that feature. It sends the same message and offers one tool named
   `method`. The answer is the arguments of the model's first call of that tool. A model that does not call it gives
   `validation_failed`.
@@ -1111,7 +1124,8 @@ workers := map[string]reins.Worker{"files": reins.RemoteWorker()}
 - The principal of the token must be allowed to serve the name (`http.principals.<p>.workers`).
 - A token file may have at most 4096 bytes, and blanks around the token are ignored. No error contains the token.
 - `ServeHTTP` removes `REINS_TOKEN` from the environment first, used or not, so the processes that handlers start do not
-  inherit it.
+  inherit it. A file is still better: the variable stays visible in the process's initial environment
+  (`/proc/<pid>/environ`).
 - `Ready` is called when the worker is announced. An announcement that fails is returned as an error.
 - `Leases` bounds the requests handled at a time: 16 by default, at most 1024. `RequestTimeout` (2 minutes) and
   `HTTPClient` are as [for a client](#http).
@@ -1216,10 +1230,10 @@ func measureOverHTTP(ctx context.Context, url, tokenFile string, task reins.Task
 - `ConnectHTTP` announces the handlers before it returns, and again when the runtime restarts. `Hello()` has the
   runtime's answer, `Capabilities()` the common capabilities. Without `Worker` nothing is announced, and nothing is sent
   before the first operation.
-- `Start` rewrites a controller that the client serves (`reins.Hosted`) to the remote worker's, and adds the worker to
-  `Workers` as `reins.RemoteWorker()`. Tools and models are named as over a pipe.
-- `Start` does not rewrite a policy: the runtime refuses `reins.HostPolicy` over HTTP. Serve it with `Policies` and name
-  it with `reins.WorkerPolicy(worker, name)`.
+- `Start` rewrites a controller (`reins.Hosted`) or a policy (`reins.HostPolicy`) that the client serves to the remote
+  worker's, and adds the worker to `Workers` as `reins.RemoteWorker()`. Tools and models are named as over a pipe.
+- The runtime refuses a `reins.HostPolicy` that the client does not serve. An `Agent` serves its `reins.ServedPolicy` on
+  the client by itself.
 - What needs the runtime's agreement first (policies, the declared capabilities of controllers, features of models,
   context builders, observers) goes in a second announcement. Until then a policy query gets `unsupported_capability`.
   When the runtime refuses that one with `invalid_message`, the first stays in effect, which is logged.

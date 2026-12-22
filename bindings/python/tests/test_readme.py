@@ -299,7 +299,7 @@ def test_following_picking_up_and_applying(tmp_path: Path, capsys: pytest.Captur
             return started.id
 
     async def second(run_id: str) -> reins.RunResult:
-        return await examples.pick_up(examples.durable_agent(str(tmp_path), scripted(*answers[1:])), run_id)
+        return await examples.pick_up(examples.durable_agent(str(tmp_path), scripted(*answers[1:])), run_id, 0)
 
     async def third(run_id: str) -> None:
         async with examples.durable_agent(str(tmp_path), scripted()) as agent:
@@ -310,6 +310,11 @@ def test_following_picking_up_and_applying(tmp_path: Path, capsys: pytest.Captur
             last = [event.seq for event in seen if event.type == "tool.completed"][-1]
             await examples.follow(finished, last)
             assert capsys.readouterr().out == ""
+            # From the start it meets the first request again, which has its answer.
+            with pytest.raises(reins.Error) as refused:
+                await examples.follow(finished)
+            assert refused.value.code == reins.Code.ALREADY_RESOLVED
+            capsys.readouterr()
             result = await finished.result()
             diff = await finished.verified_diff(result.diffs[0])
             assert examples.apply(diff, project)

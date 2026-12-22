@@ -142,7 +142,7 @@ export interface HttpClientOptions {
    * Controllers, tools, models and policies served over the remote-worker lease protocol (section
    * 11.6) as the remote worker named worker. Policies are announced in a second announcement once
    * the runtime's answer to the first lists the worker capability policies (revision 1.4); a run
-   * names one with workerPolicy(worker, name), since start does not rewrite a host policy.
+   * names one with hostPolicy(name), which start rewrites, or workerPolicy(worker, name).
    */
   controllers?: Readonly<Record<string, Controller | ControllerFunction>>;
   tools?: readonly Tool[];
@@ -801,26 +801,22 @@ export class HttpHost {
   }
 
   /**
-   * A controller of kind host that this client serves becomes the remote worker's, and workers
-   * names the remote worker (section 11.6). A policy of kind host is sent as it is, and the
-   * runtime refuses it (section 11.4): a run names a policy the remote worker serves as
-   * workerPolicy(worker, name) itself.
+   * A controller or a policy of kind host that this client serves becomes the remote worker's, and
+   * workers names the remote worker (section 11.6). One that it does not serve is sent as it is, and
+   * the runtime refuses it (section 11.4).
    */
   private rewriteStart(body: Record<string, unknown>): Record<string, unknown> {
     const config = body["config"];
     if (!isTreeObject(config)) return body;
     const copy = copyObject(config);
-    const controller = config["controller"];
-    if (
-      isTreeObject(controller) &&
-      controller["kind"] === "host" &&
-      typeof controller["name"] === "string" &&
-      this.served.controllers.has(controller["name"])
-    ) {
-      const rewritten = copyObject(controller);
-      rewritten["kind"] = "worker";
-      rewritten["worker"] = this.worker;
-      copy["controller"] = rewritten;
+    for (const [member, served] of [["controller", this.served.controllers], ["policy", this.served.policies]] as const) {
+      const item = config[member];
+      if (isTreeObject(item) && item["kind"] === "host" && typeof item["name"] === "string" && served.has(item["name"])) {
+        const rewritten = copyObject(item);
+        rewritten["kind"] = "worker";
+        rewritten["worker"] = this.worker;
+        copy[member] = rewritten;
+      }
     }
     const workers: TreeObject = isTreeObject(config["workers"]) ? copyObject(config["workers"]) : Object.create(null);
     if (!Object.hasOwn(workers, this.worker)) {
