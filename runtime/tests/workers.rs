@@ -127,6 +127,20 @@ async fn the_example_controller_workers_drive_runs_in_every_language() {
         }
     }
     for language in languages {
+        // The first start of an interpreter can take longer than the limit of the handshake, where
+        // a virus scanner reads its files first. This one has more time, and ends at the end of its
+        // input.
+        let command = controller_command(language, "repair");
+        let first = tokio::process::Command::new(&command[0])
+            .args(&command[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        let ended = tokio::time::timeout(Duration::from_secs(120), first).await;
+        let ended = ended.unwrap_or_else(|_| panic!("the {language} worker did not end"));
+        assert!(ended.unwrap().success(), "{language}");
+
         let host = Host::start();
         hello_serving_model_and_check(&host).await;
 
