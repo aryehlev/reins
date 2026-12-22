@@ -670,7 +670,9 @@ read-only except the run's workspaces (those that exist when the worker starts) 
 directory, and with an empty home directory. Put tools that need the network (a download, a package index, a web
 API) in another worker. The runtime learns the level from the worker's `hello`: it starts the worker at `process`,
 and when the answer lists a `sandbox` tool it starts the worker again in the sandbox and requires the same answer,
-so the worker's code before `serve` runs once outside the sandbox and must not depend on where it runs.
+so the worker's code before `serve` runs once outside the sandbox and must not depend on where it runs. The home
+and temporary directories are empty there, so the worker's script, its interpreter and its packages (a virtual
+environment, for example) must be elsewhere, or in the root of the run's `local` workspace.
 `sandbox` is provided on Linux only; elsewhere such a worker's start fails with `isolation_unavailable`. A remote
 worker (`serve_http`) runs in a process the runtime did not start: its tools' levels are its own claims, which a
 runtime may refuse (`not_contained`). So are the levels of tools this host serves: a runtime started with

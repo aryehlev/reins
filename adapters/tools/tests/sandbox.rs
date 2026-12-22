@@ -52,6 +52,10 @@ const TESTS: &[Test] = &[
         run: linux::the_probe_fails_closed_when_a_mount_fails,
     },
     Test {
+        name: "a_hidden_working_directory_is_an_error_unless_any_will_do",
+        run: linux::a_hidden_working_directory_is_an_error_unless_any_will_do,
+    },
+    Test {
         name: "a_failing_unshare_means_no_sandbox",
         run: linux::a_failing_unshare_means_no_sandbox,
     },
@@ -75,6 +79,7 @@ mod linux {
     use reins_core::tool::Tool;
     use reins_protocol::common::IsolationLevel;
     use reins_tools::exec::ExecError;
+    use reins_tools::launch::{Launch, Limits, Sandbox, SETUP_FAILED};
     use reins_tools::{Command, ExecConfig, ExecRule, ExecTool, Executor, Output};
 
     use super::launcher::{block_on, launcher};
@@ -572,6 +577,56 @@ mod linux {
                 .file_name()
                 .to_string_lossy()
                 .starts_with(&format!("reins-sandbox-probe-{}-", std::process::id()))));
+    }
+
+    /// A program whose working directory the sandbox hides (here a project below the home
+    /// directory) does not run, because a command belongs in its directory; with
+    /// `Sandbox::any_directory`, for a worker that only inherited it, it starts in `/`. A
+    /// directory the sandbox shows is kept either way.
+    pub fn a_hidden_working_directory_is_an_error_unless_any_will_do() {
+        if sandboxed(None).is_none() {
+            return;
+        }
+        let home = outside_dir("home");
+        let hidden = home.path().join("project");
+        std::fs::create_dir(&hidden).unwrap();
+        let shown = outside_dir("shown");
+        let unshare = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("unshare"))
+            .find(|path| path.is_file())
+            .expect("unshare is on the PATH");
+        let pwd = |cwd: &Path, any_directory: bool| {
+            let how = Launch::new(Limits::default()).sandbox(Sandbox {
+                unshare: unshare.clone(),
+                writable: Vec::new(),
+                home: Some(home.path().to_owned()),
+                tmp: std::env::temp_dir(),
+                any_directory,
+            });
+            let output = std::process::Command::new(launcher())
+                .args(how.args())
+                .args(["sh", "-c", "pwd -P"])
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        };
+        let (code, said, why) = pwd(&hidden, false);
+        assert_eq!((code, said.as_str()), (Some(SETUP_FAILED), ""), "{why}");
+        assert!(why.contains("cannot enter the working directory"), "{why}");
+        assert_eq!(
+            pwd(&hidden, true),
+            (Some(0), "/\n".to_owned(), String::new())
+        );
+        let kept = format!("{}\n", shown.path().canonicalize().unwrap().display());
+        for any in [false, true] {
+            let (code, said, why) = pwd(shown.path(), any);
+            assert_eq!((code, &said), (Some(0), &kept), "{why}");
+        }
     }
 
     /// An `unshare` that exists but cannot create namespaces counts as unavailable too.

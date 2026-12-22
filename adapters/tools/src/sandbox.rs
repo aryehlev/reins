@@ -24,7 +24,9 @@
 //!    system read-write again;
 //! 8. `no_new_privs` is set, so no program it executes gains privileges (set-user-ID files,
 //!    file capabilities);
-//! 9. it returns to its working directory, through the new mounts.
+//! 9. it returns to its working directory, through the new mounts; when they hide it, that is an
+//!    error, unless the launch lets the program start in `/` instead
+//!    ([`any_directory`](crate::launch::Sandbox::any_directory)).
 //!
 //! The program's environment loses the variables that name a session's sockets
 //! ([`SESSION_VARIABLES`]).
@@ -80,6 +82,8 @@ pub(crate) struct Setup {
     pub(crate) home: Option<PathBuf>,
     /// The temporary directory to replace.
     pub(crate) tmp: PathBuf,
+    /// Whether to start in `/` when the working directory is hidden.
+    pub(crate) any_directory: bool,
 }
 
 /// Perform steps 1 to 9 of the module documentation on this process.
@@ -173,7 +177,13 @@ pub(crate) fn enter(setup: &Setup) -> Result<(), String> {
     drop_capabilities()?;
     rustix::thread::set_no_new_privs(true)
         .map_err(|error| format!("cannot set no_new_privs: {error}"))?;
-    std::env::set_current_dir(&cwd).map_err(|error| {
+    let entered = match std::env::set_current_dir(&cwd) {
+        Err(error) if setup.any_directory && error.kind() == std::io::ErrorKind::NotFound => {
+            std::env::set_current_dir("/")
+        }
+        entered => entered,
+    };
+    entered.map_err(|error| {
         format!(
             "cannot enter the working directory {} in the sandbox: {error}",
             cwd.display()
@@ -572,6 +582,7 @@ mod tests {
             writable: Vec::new(),
             home: Some(inner.clone()),
             tmp: dir.clone(),
+            any_directory: false,
         })
         .unwrap();
         // The temporary and home directories, then (when they exist) the runtime directories.
@@ -597,6 +608,7 @@ mod tests {
             writable: Vec::new(),
             home: Some(file),
             tmp: dir.clone(),
+            any_directory: false,
         })
         .unwrap_err();
         assert!(error.contains("not a directory"), "{error}");
@@ -604,6 +616,7 @@ mod tests {
             writable: Vec::new(),
             home: Some(inner.join("missing")),
             tmp: dir.clone(),
+            any_directory: false,
         })
         .unwrap();
         let under = |dirs: &[Private]| dirs.iter().filter(|p| p.dir.starts_with(&real)).count();
@@ -612,6 +625,7 @@ mod tests {
             writable: Vec::new(),
             home: Some(PathBuf::from("/")),
             tmp: dir,
+            any_directory: false,
         })
         .unwrap();
         assert_eq!(under(&root_home), 1);

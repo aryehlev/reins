@@ -285,8 +285,10 @@ the run's workspaces (those that exist when the worker starts) and a private tem
 empty home directory. Put tools that need the network (a download, a module proxy, a web API) in another worker.
 The runtime learns the level from the worker's `hello`: it starts the worker at `process`, and when the answer
 lists a `sandbox` tool it starts the worker again in the sandbox and requires the same answer, so the worker's
-code before `worker.Serve` runs once outside the sandbox and must not depend on where it runs. `sandbox` is
-provided on Linux only; elsewhere such a worker's start fails with `isolation_unavailable`. A remote worker
+code before `worker.Serve` runs once outside the sandbox and must not depend on where it runs. The home and
+temporary directories are empty there, so the worker's binary, and any program it runs, must be elsewhere, or in
+the root of the run's `local` workspace; `go run` does not do, since it builds in the temporary directory.
+`sandbox` is provided on Linux only; elsewhere such a worker's start fails with `isolation_unavailable`. A remote worker
 (`worker.ServeHTTP`) runs in a process the runtime did not start: its tools' levels are its own claims, which a
 runtime may refuse (`not_contained`). So are the levels of tools this host serves: a runtime started with
 `Options.Args` `--isolation-claims refuse` disables them with `isolation_unavailable` and `data.reason`

@@ -204,7 +204,8 @@ fn a_stale_base_names_the_expected_revision() {
 /// Section 5.6, step 2: a path with a segment that is an alias of `.git` is refused while the
 /// diff is read, before the state of any path is read (step 4) or checked against its base (step
 /// 5). Here the file the diff would create already exists, so its base is stale: the refusal is
-/// still `bad_path` with the path, and nothing changes.
+/// still `bad_path` with the path, and nothing changes. On Windows the alias names a real `.git`
+/// directory, whose file is the one that stays as it was.
 #[test]
 fn a_path_with_a_git_alias_is_refused_before_its_base_is_read() {
     for name in [
@@ -223,10 +224,11 @@ fn a_path_with_a_git_alias_is_refused_before_its_base_is_read() {
             .unwrap()
             .to_owned();
         let mut before = tree_of(&document["before"]);
-        before.insert(
-            file.clone(),
-            ("file".to_owned(), b"already here\n".to_vec()),
-        );
+        let there = match file.split_once('/') {
+            Some((_, rest)) if cfg!(windows) => format!(".git/{rest}"),
+            _ => file.clone(),
+        };
+        before.insert(there, ("file".to_owned(), b"already here\n".to_vec()));
         let (_tmp, root) = root_with(&before);
         let error = VerifiedDiff::parse(text)
             .and_then(|diff| diff.check(&root).map(|()| diff))

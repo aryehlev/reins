@@ -332,6 +332,10 @@ pub struct Sandbox {
     pub home: Option<PathBuf>,
     /// The temporary directory replaced by a private one (`TMPDIR`, or `/tmp`).
     pub tmp: PathBuf,
+    /// Start in `/` when the sandbox hides the working directory, for a process that only
+    /// inherited it (a worker, whose runtime was started in a project below the home directory).
+    /// Without it that is an error: a command belongs in its directory.
+    pub any_directory: bool,
 }
 
 impl Sandbox {
@@ -347,6 +351,9 @@ impl Sandbox {
         }
         args.push(OsString::from("--tmp"));
         args.push(self.tmp.clone().into_os_string());
+        if self.any_directory {
+            args.push(OsString::from("--any-directory"));
+        }
         args
     }
 }
@@ -382,7 +389,7 @@ impl Launch {
     /// The launcher's arguments before the program and its arguments:
     ///
     /// ```text
-    /// --launch <parent> [--memory-mb N] ... [--sandbox <unshare> [--write <dir>]... [--home <dir>] --tmp <dir>] --
+    /// --launch <parent> [--memory-mb N] ... [--sandbox <unshare> [--write <dir>]... [--home <dir>] --tmp <dir> [--any-directory]] --
     /// ```
     ///
     /// Start `<launcher> <these> <program> <arguments>` with `process_group(0)` on Unix.
@@ -419,11 +426,14 @@ impl Launch {
                 tmp: parsed
                     .tmp
                     .ok_or_else(|| "--sandbox needs --tmp".to_owned())?,
+                any_directory: parsed.any_directory,
             }),
-            None if parsed.writable.is_empty() && parsed.home.is_none() && parsed.tmp.is_none() => {
-                None
+            None if !parsed.describes_a_sandbox() => None,
+            None => {
+                return Err(
+                    "--write, --home, --tmp and --any-directory go with --sandbox".to_owned(),
+                )
             }
-            None => return Err("--write, --home and --tmp go with --sandbox".to_owned()),
         };
         Ok((
             Launch {
@@ -445,11 +455,17 @@ pub(crate) struct Options {
     pub(crate) writable: Vec<PathBuf>,
     pub(crate) home: Option<PathBuf>,
     pub(crate) tmp: Option<PathBuf>,
+    pub(crate) any_directory: bool,
     pub(crate) program: OsString,
     pub(crate) args: Vec<OsString>,
 }
 
 impl Options {
+    /// Whether an option that only a sandbox has was given.
+    fn describes_a_sandbox(&self) -> bool {
+        !self.writable.is_empty() || self.home.is_some() || self.tmp.is_some() || self.any_directory
+    }
+
     pub(crate) fn parse(args: &[OsString], launch: bool) -> Result<Options, String> {
         let mut options = Options::default();
         let mut rest = args.iter();
@@ -502,6 +518,7 @@ impl Options {
                 }
                 "--home" => options.home = Some(path(value()?)?),
                 "--tmp" => options.tmp = Some(path(value()?)?),
+                "--any-directory" => options.any_directory = true,
                 _ => return Err(format!("unknown option {name}")),
             }
         }
@@ -653,12 +670,13 @@ fn stage_main(args: &[OsString], sandboxed: bool) -> ! {
                 .tmp
                 .clone()
                 .unwrap_or_else(|| fail("--sandbox-exec needs --tmp")),
+            any_directory: options.any_directory,
         })
         .unwrap_or_else(|error| fail(format!("cannot set up the sandbox: {error}")));
         #[cfg(not(target_os = "linux"))]
         fail("the sandbox exists on Linux only");
-    } else if !options.writable.is_empty() || options.home.is_some() || options.tmp.is_some() {
-        fail("--write, --home and --tmp go with --sandbox-exec");
+    } else if options.describes_a_sandbox() {
+        fail("--write, --home, --tmp and --any-directory go with --sandbox-exec");
     }
     // Everything the exec needs is allocated before the limits are set.
     let mut command = std::process::Command::new(&options.program);
@@ -1054,6 +1072,7 @@ mod tests {
                 writable: vec![PathBuf::from(abs!("/w/a b")), PathBuf::from(abs!("/w/c"))],
                 home: Some(PathBuf::from(abs!("/home/me"))),
                 tmp: PathBuf::from(abs!("/tmp")),
+                any_directory: true,
             }),
         };
         let args = launch.args();
@@ -1076,6 +1095,7 @@ mod tests {
                 abs!("/home/me"),
                 "--tmp",
                 abs!("/tmp"),
+                "--any-directory",
                 "--",
             ])
         );
@@ -1110,6 +1130,10 @@ mod tests {
             ),
             (
                 &["1", "--write", abs!("/w"), "--", "p"][..],
+                "go with --sandbox",
+            ),
+            (
+                &["1", "--any-directory", "--", "p"][..],
                 "go with --sandbox",
             ),
             (

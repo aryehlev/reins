@@ -577,6 +577,7 @@ impl Executor {
                 .parent_var("TMPDIR")
                 .and_then(absolute)
                 .unwrap_or_else(|| PathBuf::from("/tmp")),
+            any_directory: false,
         })
     }
 

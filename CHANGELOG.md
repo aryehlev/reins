@@ -923,6 +923,14 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     systemd mounts `binfmt_misc`. It remounted both by the same path, which the kernel refuses; `sandbox` was then
     missing from the levels, and a tool that needs it was refused
     (`sandbox.rs::a_mount_on_top_of_another_does_not_stop_the_sandbox`).
+  - `reins-runtime`, Linux: a worker with a `sandbox` tool did not start when the runtime had been started in a
+    directory below the home directory, where most projects are: the sandbox hides that directory, which the worker
+    inherits. It now starts in `/` then (`reins_tools::launch::Sandbox::any_directory`,
+    `containment.rs::a_worker_starts_in_the_sandbox_from_a_project_below_the_home_directory`). When the sandbox hides
+    the worker's own program, the error now says so instead of only that the worker exited, and a worker that was
+    remembered as sandboxed and no longer starts there is asked again
+    (`::a_worker_the_sandbox_hides_fails_with_the_reason_and_is_not_remembered`,
+    `::a_remembered_worker_that_no_longer_starts_in_the_sandbox_is_asked_again`).
   - `reins-mcp`: when a server exited while a process it had started held its output open, its calls ended only at
     their deadline: on Windows always, elsewhere when that process had a session of its own. The server's job object
     is now closed at once (Windows), and its output is read for at most 2 s after it exited

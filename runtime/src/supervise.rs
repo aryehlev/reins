@@ -152,6 +152,8 @@ fn worker_sandbox(executor: &Executor) -> Option<Sandbox> {
         writable: Vec::new(),
         home: absolute("HOME").filter(|home| home.parent().is_some()),
         tmp: absolute("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp")),
+        // A worker's working directory is the runtime's, often a project below the home directory.
+        any_directory: true,
     })
 }
 

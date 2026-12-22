@@ -35,9 +35,12 @@
 //!   first starts at the level `process`, answers `hello`, is stopped and is started again in the
 //!   sandbox, where it must answer `hello` identically; the level is then remembered for its
 //!   argument vector and environment (at most [`SANDBOX_MEMO`] entries, the least recently used
-//!   forgotten), so later runs start it in the sandbox at once. Without a handshake its
-//!   configured `provides` decides at once. The tools of a worker are contained at the levels it
-//!   was started at (`Tool::contained`).
+//!   forgotten), so later runs start it in the sandbox at once. What is remembered only saves a
+//!   start: when a worker started so fails, it is forgotten and asked again outside, as it may
+//!   have changed. Without a handshake its configured `provides` decides at once. The tools of a
+//!   worker are contained at the levels it was started at (`Tool::contained`). The failure of a
+//!   sandboxed worker's handshake says that it ran in the sandbox and what that hides, because a
+//!   program below the home directory is not there.
 //! * **The worker's requests** (`artifact` and `put_artifact`, revision 1.4) and the error replies
 //!   to lines that are refused: at most [`WORKER_REQUESTS`] of them are served or have a reply not
 //!   yet written to the worker at once; the next line is read once one of those replies was
@@ -941,13 +944,28 @@ impl WorkerHandle {
         let key = launch.memo_key();
         let can_sandbox = launch.sandbox.is_some();
         let (connection, served, sandboxed) = if launch.handshake {
-            let remembered = can_sandbox
+            let mut remembered = can_sandbox
                 && launch
                     .memo
                     .as_ref()
                     .is_some_and(|memo| memo.sandboxed(&key));
-            let connection = Connection::start(&launch, remembered, log)?;
-            let (served, answer) = match hello(&connection, &launch, &settings, children).await {
+            let mut connection = Connection::start(&launch, remembered, log)?;
+            let mut answered = hello(&connection, &launch, &settings, children).await;
+            if let (true, Err(reason)) = (remembered, &answered) {
+                // The worker may have changed since: ask it as if nothing were remembered.
+                connection.stop(grace, reason).await;
+                if let Some(memo) = &launch.memo {
+                    memo.set(&key, false);
+                }
+                log.say(format_args!(
+                    "{}; it is started again outside the sandbox",
+                    in_sandbox(reason)
+                ));
+                remembered = false;
+                connection = Connection::start(&launch, false, log)?;
+                answered = hello(&connection, &launch, &settings, children).await;
+            }
+            let (served, answer) = match answered {
                 Ok(hello) => hello,
                 Err(reason) => {
                     connection.stop(grace, &reason).await;
@@ -975,7 +993,10 @@ impl WorkerHandle {
                     Ok(hello) => hello,
                     Err(reason) => {
                         connection.stop(grace, &reason).await;
-                        return Err(reason);
+                        if let Some(memo) = &launch.memo {
+                            memo.set(&key, false);
+                        }
+                        return Err(if wants { in_sandbox(&reason) } else { reason });
                     }
                 };
                 if wants && second != answer {
@@ -1100,6 +1121,11 @@ impl WorkerHandle {
                 connection
                     .stop(Duration::from_millis(self.settings.stop_ms), &reason)
                     .await;
+                let reason = if self.sandboxed {
+                    in_sandbox(&reason)
+                } else {
+                    reason
+                };
                 return Err(ErrorObject::new(ErrorCode::Internal, reason));
             }
         }
@@ -1152,6 +1178,16 @@ impl WorkerHandle {
         }
         self.stopped.send_replace(true);
     }
+}
+
+/// `reason`, why the handshake of a worker in the sandbox failed, with what the sandbox may have
+/// to do with it: a program it hides cannot start, which looks like any other exit.
+fn in_sandbox(reason: &str) -> String {
+    format!(
+        "{reason} (it ran in the sandbox, because it declares a sandbox tool: there the home and \
+         temporary directories are empty and there is no network, so its program, interpreter and \
+         libraries must be elsewhere or in the run's local workspace)"
+    )
 }
 
 /// Send `hello` and read what the worker serves, with the `result` member of its reply.

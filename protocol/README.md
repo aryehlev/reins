@@ -4753,7 +4753,9 @@ descend from the launcher (one that a daemon starts on the call's behalf). macOS
 sandboxed worker of the reference runtime writes its run's directory of workspace copies,
 `<state_dir>/workspaces/runs/<run>`, and the root of the run's `local` workspace; the runtime removes that
 directory when it is empty, after a failed `start` and when the run closes (a crash between its creation and
-its removal can leave it, empty).
+its removal can leave it, empty). The worker's own program, and the interpreter and libraries it loads, must
+therefore lie outside the home and temporary directories, or in the root of that `local` workspace; otherwise the
+worker does not start and `start` fails with `validation_failed` at `/config/workers/<name>`.
 
 ### 10.13 Context provenance
 

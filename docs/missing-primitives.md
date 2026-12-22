@@ -651,9 +651,10 @@ Each entry was checked against the code as it stands after step 5, and against w
     host or remote tool that declares `process` or `sandbox` is disabled with `isolation_unavailable` and
     `data.reason` `not_contained` (the default `accept` keeps revision 1.3's behaviour). The reasons `machine` and
     `workspace` tell the other causes apart (section 4.3).
-  * Tests: `runtime/tests/containment.rs` (the sandbox restart and its memo, a changed `hello`, a sandboxed
-    worker writing only its own run's workspaces and reaching no runtime socket, the limits of workers and MCP
-    servers, limits without a launcher refused), `adapters/tools/tests/launch.rs` and `tests/sandbox.rs`
+  * Tests: `runtime/tests/containment.rs` (the sandbox restart and its memo, a changed `hello`, a worker
+    that the sandbox hides, a runtime started below the home directory, a sandboxed worker writing only its own
+    run's workspaces and reaching no runtime socket, the limits of workers and MCP servers, limits without a
+    launcher refused), `adapters/tools/tests/launch.rs` and `tests/sandbox.rs`
     (custom harnesses; the tests in a sandbox, here and in `containment.rs`, skip, saying so, where user namespaces
     are not available, and fail instead under `REINS_REQUIRE_SANDBOX=1`), `core/tests/permissions.rs`
     (`a_tool_that_is_not_contained_is_disabled_with_reason_not_contained`,

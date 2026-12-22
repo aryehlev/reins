@@ -222,7 +222,9 @@ exit 3
 
 // TestAFailedWriteSaysHowTheRuntimeEnded is a runtime that closes its input before it exits, so
 // that a write fails while its output is still open: the request that failed, and one made
-// before the process has ended, both say how it ended and what it wrote on standard error.
+// before the process has ended, both say how it ended and what it wrote on standard error. The
+// failed write and the end of the output wait for the process together, so either may be named as
+// the cause.
 func TestAFailedWriteSaysHowTheRuntimeEnded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "deaf.sh")
 	script := `#!/bin/sh
@@ -249,8 +251,8 @@ exit 3
 	time.Sleep(100 * time.Millisecond)
 	go call()
 	for range 2 {
-		if err := <-results; !errors.Is(err, reins.ErrClosed) || !strings.Contains(err.Error(), "writing to the runtime failed") ||
-			!strings.Contains(err.Error(), "exit status 3") || !strings.Contains(err.Error(), "the store is gone") {
+		if err := <-results; !errors.Is(err, reins.ErrClosed) || !strings.Contains(err.Error(), "exit status 3") ||
+			!strings.Contains(err.Error(), "the store is gone") {
 			t.Errorf("a call to a runtime that closed its input: %v", err)
 		}
 	}
