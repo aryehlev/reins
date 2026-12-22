@@ -174,7 +174,10 @@ export class HttpRuntime {
       if (child.stdin !== null) child.stdin.end();
       else child.kill("SIGTERM");
     }
-    const status = await Promise.race([this.exited, delay(10_000).then(() => "timeout" as const)]);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<"timeout">((resolve) => (timer = setTimeout(resolve, 10_000, "timeout")));
+    const status = await Promise.race([this.exited, timeout]);
+    clearTimeout(timer); // or it would keep the process of the tests alive
     if (status === "timeout") {
       await this.kill();
       throw new Error("the runtime did not exit within 10s of the request to stop");

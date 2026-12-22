@@ -795,6 +795,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 
 ### Changed
 
+- Conformance: a scenario can set the lease of remote workers (`runtime.http_lease_ms`, at least 10000). Only the four
+  that wait for a renewal or for a lease to end do.
 - Go: `ModelTarget` has unexported fields, so a literal without field names no longer compiles. Write
   `ModelTarget{Provider: ..., Model: ...}`.
 - Python: `extra` of `ModelTarget` and `ModelBinding` is keyword-only.
@@ -824,8 +826,6 @@ sees it refused), and, in phase 3, the containment of process workers that decla
 - Python and TypeScript packages: the READMEs link to the repository with absolute links, which also work on the
   package pages.
 - Rust crates: `homepage` is gone from the manifests, because it repeated `repository`.
-- Conformance: a scenario can set the lease of remote workers (`runtime.http_lease_ms`);
-  `workers-remote-durable-lease` uses it, because a restart on a slow machine took longer than the default lease.
 - Rust crates, 1.4 phase 4: `reins_core::DecideCall` is `#[non_exhaustive]`; code outside `reins-core` builds one
   with `DecideCall::new`. `ToolCall`, `ChatRequest`, `ChatOutput`, `DecideRequest`, `WorkerProvides` and
   `reins_core::context::ContextRequest` (`deadline_ms`) have new members, and the content of a tool result is text
@@ -960,6 +960,8 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - Go: `ModelBinding.Target()` dropped the binding's own fallbacks. A fallback has none, so such a run is refused with
     `invalid_message` now, as in Python.
   - The quick start in Python, TypeScript and Rust ended with an error when a completed run had changed nothing.
+  - Conformance: a runner that stood still for a second, as on a busy machine, got a call twice over HTTP and failed a
+    scenario that counts calls. The runners use the runtime's own lease (30 s) now instead of one of 1 s.
 - Go, Python and TypeScript: agents started at the same time on one shared client could start a run before the runtime
   had taken over what the client newly serves, and the run failed with "unknown model provider". One agent now waits
   for the other. In Python and TypeScript, something the runtime had refused also counted as served from then on.

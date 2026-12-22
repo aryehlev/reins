@@ -33,6 +33,10 @@ use std::time::Instant;
 use reins_protocol::schema::CompiledSchema;
 use serde_json::{json, Value};
 
+/// Scenarios that run at once, as in the other runners. They wait more than they compute, so the
+/// number does not depend on the processors.
+const PARALLEL: usize = 8;
+
 /// This runner's name in results files and in `expected_failure.runners`.
 const RUNNER: &str = "rust";
 
@@ -151,12 +155,8 @@ fn conformance() {
     scenarios.sort_by_key(|(_, scenario, _, _)| scenario["runtime"]["http_lease_ms"].is_null());
     let results: Mutex<Vec<Verdict>> = Mutex::default();
     let next = AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(2)
-        .clamp(1, 6);
     std::thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..PARALLEL {
             scope.spawn(|| loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
                 let Some((name, scenario, digest, transport)) = scenarios.get(index) else {

@@ -13,6 +13,7 @@
     "pyw": {"command": ["{python}", "{repo}/bindings/python/tests/workers/text_tool_worker.py"], "env": {"PYTHONPATH": "{repo}/bindings/python/src"}}
   },
   "transport": "runtime",
+  "runtime": {"http_lease_ms": 10000},
   "not_applicable": {"pipes": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-tool-workers)."},
   "host": {"controllers": {"mix": {"decisions": [{"action": {"type": "tool", "name": "text.upper", "args": {"text": "hello remote world"}}}, {"expect": {"event": {"type": "tool", "name": "text.upper", "value": {"text": "HELLO REMOTE WORLD", "served_by": "typescript"}}}, "action": {"type": "tool", "name": "text.stats", "args": {"text": {"$from": "/event/value/text"}}}}, {"expect": {"event": {"type": "tool", "name": "text.stats", "value": {"lines": 1, "words": 3, "served_by": "python"}}}, "action": {"type": "finish", "output": {"$from": "/event/value"}}}]}, "crash": {"decisions": [{"action": {"type": "tool", "name": "text.crash", "args": {"text": "never answered"}}}, {"expect": {"event": {"type": "tool", "name": "text.crash", "error": {"code": "unknown_outcome", "data": {"effect": {"$type": "string"}}}}}, "action": {"type": "finish", "output": {"$from": "/event/error/code"}}}]}}},
   "steps": [

@@ -163,9 +163,9 @@
           }
         },
         "http_lease_ms": {
-          "description": "The setting `http.lease_ms` when the scenario is played over HTTP (1000 when absent): how long a remote worker holds a lease without renewing it. A scenario in which a worker has to outlast a restart of the runtime sets one that a slow machine's restart fits in.",
+          "description": "The setting `http.lease_ms` when the scenario is played over HTTP: how long a remote worker holds a lease without renewing it. When absent, the runtime's default (30000). Only a scenario that waits for a renewal (a cancellation) or for a lease to expire (a worker that is gone) sets it. A runner that stands still for longer than a lease is called twice for one request, so it is never shorter than the protocol recommends (section 11.6).",
           "type": "integer",
-          "minimum": 1000
+          "minimum": 10000
         }
       },
       "additionalProperties": false

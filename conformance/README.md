@@ -36,7 +36,7 @@ From the repository root:
 
 ```sh
 # Rust runner. It builds reins-runtime and runs every scenario over its own transport and over
-# HTTP, then the mutation check (about 15 s once built, of which the scenarios take about 7 s).
+# HTTP, and the mutation check (about 20 s once built).
 REINS_CONFORMANCE_RESULTS=$PWD/conformance/results cargo test -p reins-runtime --test conformance
 
 # Go runner. It runs `cargo build -p reins-runtime` itself unless REINS_RUNTIME names a binary.
@@ -124,7 +124,7 @@ call, and the tool is never invoked.
 | `spec` | yes | Sections of `protocol/README.md` that the scenario exercises, for example `"8.7"`. |
 | `capabilities` | yes | Protocol capabilities that the scenario exercises, for the capability matrix. A scenario that exercises none has `[]`. |
 | `transport` | yes | `runtime`, `raw` or `fake`. See [Transports](#transports). |
-| `runtime` | no | `{"args": [...]}`: the arguments of `reins-runtime`. Absent means no arguments, which gives an in-memory store. |
+| `runtime` | no | `{"args": [...], "http_lease_ms"?: n}`: the arguments of `reins-runtime`, and the lease of a remote worker over HTTP. Without `args` the runtime has no arguments, which gives an in-memory store. Without `http_lease_ms` a lease has the runtime's default, 30000 ms; for when to set it, see [Leases](#leases). |
 | `files` | no | Files to create in the scenario directory before the runtime starts: a relative path mapped to UTF-8 content. Parent directories are created. Paths with `..` are not allowed. |
 | `host` | no | What the host offers and serves. See [The host](#the-host). Not allowed with `raw`. |
 | `connect` | no | `{"error": pattern}`: connecting must fail with an error object that matches the pattern. The steps then run without a connection. Not allowed with `raw`. |
@@ -208,10 +208,9 @@ Over HTTP, the runner:
 
 1. Writes `settings.json` and one token file for each principal (mode 0600) under `{tmp}/.http`.
    The tokens are random strings generated for the run (`test-token-` and 56 hex digits), written
-   nowhere else, and never printed. The settings are `http.principals` (below), `lease_ms` 1000 (or
-   the scenario's `runtime.http_lease_ms`) and `heartbeat_ms` 1000 (short leases make a served
-   handler learn of a cancellation within half a second; for what they do to call counts, see
-   [Records](#records)).
+   nowhere else, and never printed. The settings are `http.principals` (below), `heartbeat_ms` 1000
+   and, only when the scenario has `runtime.http_lease_ms`, `lease_ms` with that value (see
+   [Leases](#leases)).
 2. Starts `reins-runtime` in the scenario directory with `runtime.args` and `--settings
    {tmp}/.http/settings.json --http 127.0.0.1:0 --http-address-file {tmp}/.http/address`, and
    reads the endpoint's address once that file holds a whole line. Then it starts the scenario's
@@ -525,13 +524,22 @@ policy rules only), and the views of the requests in arrival order. For an obser
 how the runtime cut them into batches. Records persist across `restart`, so `calls` sees both
 processes. A decide request is recorded before it is checked.
 
-Over HTTP a handler can be called twice for one request. When a lease expires without a reply, the
-runtime offers a `decide`, a model call or a call of an idempotent tool again with the same `id`
-(protocol section 11.6), and `invoked` counts both calls. With a lease of 1000 ms this happens when
-the runner or the runtime stands still for a second, as on a loaded machine. A scenario that needs an
-exact count sets `runtime.http_lease_ms` longer than its waiting steps wait: then such a step fails
-before a lease can expire, and a call too many is a fault. `recovery-kill-awaiting-approval` does so,
-with 30000 ms, the default of the runtime.
+<a id="leases"></a>**Leases.** Over HTTP a handler can be called twice for one request. When a lease
+expires without a reply, the runtime offers a `decide`, a model call or a call of an idempotent tool
+again with the same `id` (protocol section 11.6), and `invoked` counts both calls. A runner that
+stands still for longer than the lease, as on a loaded machine, would fail a scenario that way. So no
+runner sets a lease of its own: every lease has the runtime's default, 30000 ms, and a call too many
+is a fault.
+
+A scenario sets a shorter lease, `runtime.http_lease_ms`, only when it waits for one:
+
+* A handler learns of a cancellation when it renews its lease, after half of it: `cancel-model-call`,
+  `cancel-tool-call` and `permissions-worker-policy-cancelled`.
+* The runtime learns that a worker is gone when the lease expires: `workers-remote-tools`.
+
+The schema allows no less than 10000 ms, the least that the protocol recommends. With it these
+scenarios take 5 or 10 seconds over HTTP, and a runner may stand still for 5 seconds at any time. The
+runners start them first, so that they do not hold up the end of the suite.
 
 **Problems.** Anything a correct runtime never does is a problem that fails the scenario after the
 current step: a decide request for a controller the host does not serve, one that `expect` refuses,
@@ -712,13 +720,13 @@ A runner writes `results/<runner>.json` (format: `schema/result.schema.json`):
     {
       "name": "cancel-model-call",
       "transport": "http",
-      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "digest": "36b6e965f395ac81f88d8e82334c31b11079aadceeb83e9108d15f90ed8a3970",
       "outcome": "passed"
     },
     {
       "name": "cancel-model-call",
       "transport": "pipes",
-      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "digest": "36b6e965f395ac81f88d8e82334c31b11079aadceeb83e9108d15f90ed8a3970",
       "outcome": "passed"
     }
   ]

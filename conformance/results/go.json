@@ -17,25 +17,25 @@
       "transport": "pipes"
     },
     {
-      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "digest": "36b6e965f395ac81f88d8e82334c31b11079aadceeb83e9108d15f90ed8a3970",
       "name": "cancel-model-call",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "dabd3facb417be83a7efb48e663d266c75c6b2300e68f816c2adc7dc197b1e8d",
+      "digest": "36b6e965f395ac81f88d8e82334c31b11079aadceeb83e9108d15f90ed8a3970",
       "name": "cancel-model-call",
       "outcome": "passed",
       "transport": "pipes"
     },
     {
-      "digest": "cf4191c9d333776abdf0b61215a73cc81794a3650810387d84dcc01113009dce",
+      "digest": "bb05c816ab1915d0e5af6bee069b7eabee78e61d26c9415a5131a2bc6166ef3a",
       "name": "cancel-tool-call",
       "outcome": "passed",
       "transport": "http"
     },
     {
-      "digest": "cf4191c9d333776abdf0b61215a73cc81794a3650810387d84dcc01113009dce",
+      "digest": "bb05c816ab1915d0e5af6bee069b7eabee78e61d26c9415a5131a2bc6166ef3a",
       "name": "cancel-tool-call",
       "outcome": "passed",
       "transport": "pipes"
@@ -681,14 +681,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "e0a089eda64015531c87201e5ffebbc0c61ea488bd54ed0dcf5c5b018f56f596",
+      "digest": "0b3ac45948837fe527e902ac128ef9c9d937ee42a441cfdf08a9d520c72b21ab",
       "name": "permissions-worker-policy-cancelled",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "On a pipe the host serves its policy itself, as a policy of kind host: that is permissions-host-policy-cancelled.",
-      "digest": "e0a089eda64015531c87201e5ffebbc0c61ea488bd54ed0dcf5c5b018f56f596",
+      "digest": "0b3ac45948837fe527e902ac128ef9c9d937ee42a441cfdf08a9d520c72b21ab",
       "name": "permissions-worker-policy-cancelled",
       "outcome": "not_applicable",
       "transport": "pipes"
@@ -1025,14 +1025,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "2a27ec8e886747c6a09cfda7a88d4beaf30fedf72bd675376f390c8637fe5f5a",
+      "digest": "0c97b54e49f855945d3fc1e2137ff8ab11516d6a23c62028c694381a9c97d9c3",
       "name": "workers-remote-durable-lease",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Leases exist only over HTTP; over pipes a killed runtime takes the call with it, and recovery-kill-during-tool covers that.",
-      "digest": "2a27ec8e886747c6a09cfda7a88d4beaf30fedf72bd675376f390c8637fe5f5a",
+      "digest": "0c97b54e49f855945d3fc1e2137ff8ab11516d6a23c62028c694381a9c97d9c3",
       "name": "workers-remote-durable-lease",
       "outcome": "not_applicable",
       "transport": "pipes"
@@ -1051,14 +1051,14 @@
       "transport": "pipes"
     },
     {
-      "digest": "351a232adf1a4cae61eef8dfc5ff2a396274d6be4d9b9eaa19c0bc2dbfe047f8",
+      "digest": "a2f055b487f1064fb9867643286a8c14efefd06315d3d2084b939e4a8ce6c347",
       "name": "workers-remote-tools",
       "outcome": "passed",
       "transport": "http"
     },
     {
       "detail": "Remote workers connect to the runtime's HTTP endpoint and lease their requests; over pipes workers are processes the runtime starts (workers-tool-workers).",
-      "digest": "351a232adf1a4cae61eef8dfc5ff2a396274d6be4d9b9eaa19c0bc2dbfe047f8",
+      "digest": "a2f055b487f1064fb9867643286a8c14efefd06315d3d2084b939e4a8ce6c347",
       "name": "workers-remote-tools",
       "outcome": "not_applicable",
       "transport": "pipes"

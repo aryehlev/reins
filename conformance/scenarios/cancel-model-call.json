@@ -8,6 +8,7 @@
   "spec": ["8.8", "10.7", "8.12"],
   "capabilities": ["model"],
   "transport": "runtime",
+  "runtime": {"http_lease_ms": 10000},
   "host": {
     "controllers": {
       "think": {"decisions": [{"action": {"type": "model", "name": "coder", "args": {"prompt": "think for a long time"}}}]}
@@ -26,7 +27,7 @@
     {"op": "await", "run": "think", "event": {"type": "model.started"}},
     {"op": "calls", "kind": "model", "name": "slow", "expect": {"invoked": 1, "cancelled": 0}},
     {"op": "cancel", "run": "think", "reason": "the user pressed stop", "expect": {"$exact": {"run": "think", "status": "cancelled", "seq": 4}}},
-    {"op": "calls", "kind": "model", "name": "slow", "expect": {"invoked": 1, "cancelled": 1}},
+    {"op": "calls", "kind": "model", "name": "slow", "timeout_ms": 30000, "expect": {"invoked": 1, "cancelled": 1}},
     {"op": "result", "run": "think", "expect": {"status": "cancelled", "output": {"$absent": true}, "error": {"$absent": true}, "pending": []}},
     {
       "op": "events",

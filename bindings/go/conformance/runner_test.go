@@ -173,11 +173,6 @@ func loadScenarios(t testing.TB) []scenarioFile {
 func TestConformance(t *testing.T) {
 	runtimePath := locateRuntime(t)
 	scenarios := loadScenarios(t)
-	// Those that wait for a lease to be renewed or to expire first: at the end they would hold the
-	// suite up alone.
-	sort.SliceStable(scenarios, func(i, j int) bool {
-		return waitsForLease(scenarios[i].doc) && !waitsForLease(scenarios[j].doc)
-	})
 	var mu sync.Mutex
 	var verdicts []verdict
 	t.Cleanup(removeGobin)
@@ -205,9 +200,24 @@ func TestConformance(t *testing.T) {
 					mu.Unlock()
 					t.Skipf("not applicable over %s: %s", transport, reason)
 				}
-				t.Parallel()
-				started := time.Now()
-				err := runScenario(scenario.doc, runtimePath, transport == "http")
+				played := make(chan error, 1)
+				var took time.Duration
+				play := func() {
+					started := time.Now()
+					err := runScenario(scenario.doc, runtimePath, transport == "http")
+					took = time.Since(started)
+					played <- err
+				}
+				// One that waits for a lease to be renewed or to expire starts at once: the order of
+				// parallel tests is Go's, and at the end it would hold the suite up alone.
+				if transport == "http" && waitsForLease(scenario.doc) {
+					go play()
+					t.Parallel()
+				} else {
+					t.Parallel()
+					play()
+				}
+				err := <-played
 				expectedFailure := knownFailure(scenario.doc, "go")
 				switch {
 				case err != nil && expectedFailure:
@@ -220,7 +230,7 @@ func TestConformance(t *testing.T) {
 					result.outcome, result.detail = "unexpected_pass", "the scenario is marked expected_failure but passed"
 					t.Error(result.detail)
 				}
-				t.Logf("%s in %s", result.outcome, time.Since(started).Round(time.Millisecond))
+				t.Logf("%s in %s", result.outcome, took.Round(time.Millisecond))
 				mu.Lock()
 				verdicts = append(verdicts, result)
 				mu.Unlock()

@@ -8,6 +8,7 @@
   "spec": ["7.8", "11.6", "8.8", "10.7"],
   "capabilities": ["tool"],
   "transport": "runtime",
+  "runtime": {"http_lease_ms": 10000},
   "not_applicable": {"pipes": "On a pipe the host serves its policy itself, as a policy of kind host: that is permissions-host-policy-cancelled."},
   "host": {
     "controllers": {
@@ -41,7 +42,7 @@
     },
     {"op": "calls", "kind": "policy", "name": "slow", "expect": {"invoked": 1, "cancelled": 0, "requests": [{"tool": "note"}]}},
     {"op": "cancel", "run": "wait", "expect": {"run": "wait", "status": "cancelled"}},
-    {"op": "calls", "kind": "policy", "name": "slow", "note": "Without the cancel the query would wait for its deadline.", "expect": {"invoked": 1, "cancelled": 1}},
+    {"op": "calls", "kind": "policy", "name": "slow", "timeout_ms": 30000, "note": "Without the cancel the query would wait for its deadline.", "expect": {"invoked": 1, "cancelled": 1}},
     {"op": "calls", "kind": "tool", "name": "note", "expect": {"invoked": 0}},
     {"op": "events", "run": "wait", "after": 0, "types": ["run.started", "step.decided", "run.cancelled"], "expect": {"done": true}}
   ]
