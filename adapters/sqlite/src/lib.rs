@@ -601,14 +601,18 @@ impl Inner {
     }
 
     /// A passive checkpoint, which waits for nobody. `false` when it could not write everything
-    /// into the file, and so not shrink it: a read that began earlier needs what is there, or
-    /// another connection is at a checkpoint.
+    /// into the file, or did not shrink it: a read that began earlier needs what is there, another
+    /// connection is at a checkpoint, or one committed during this one.
     fn checkpoint(&self) -> rusqlite::Result<bool> {
         let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        let moved = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
             let (busy, written, moved): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
             Ok(busy == 0 && written == moved)
-        })
+        })?;
+        // After a commit of another connection during it, the checkpoint says that it wrote all it
+        // knew of, but SQLite did not shrink the file.
+        let bytes = database_bytes(&writer)?;
+        Ok(moved && std::fs::metadata(&self.path).map_or(true, |file| file.len() <= bytes))
     }
 
     fn readers(&self) -> MutexGuard<'_, Vec<Connection>> {
@@ -1361,9 +1365,10 @@ impl Store for SqliteStore {
 
     /// `PRAGMA incremental_vacuum` of at most `pages` pages of the free list, in one write
     /// transaction, then a checkpoint so that the file shrinks. A read that began before keeps it
-    /// from doing so: the checkpoint is repeated for up to two seconds, in which nobody waits for
-    /// it; after that the file shrinks at a later checkpoint of SQLite's own. A file without `auto_vacuum = INCREMENTAL` (created before revision 1.4 and not
-    /// [compacted](SqliteStore::compact)) gives nothing back.
+    /// from doing so: the checkpoint is repeated for up to two seconds, which this call then takes,
+    /// holding no lock between the tries; after that the file shrinks at a later checkpoint of
+    /// SQLite's own. A file without `auto_vacuum = INCREMENTAL` (created before revision 1.4 and
+    /// not [compacted](SqliteStore::compact)) gives nothing back.
     async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
         self.blocking(move |inner| {
             if pages == 0 {
@@ -1439,6 +1444,31 @@ mod tests {
             value = json!([value]);
         }
         value
+    }
+
+    /// A commit of another process during a checkpoint leaves this: everything is in the file, as
+    /// the checkpoint says, and the file is longer than the database.
+    #[tokio::test]
+    async fn a_checkpoint_that_did_not_shrink_the_file_is_not_done() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("long.db");
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert!(store.inner.checkpoint().unwrap());
+        let length = || std::fs::metadata(&path).unwrap().len();
+        let database = length();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(database + 64 * 1024).unwrap();
+        assert!(!store.inner.checkpoint().unwrap());
+
+        // The commit that kept the file from being shrunk is what the next try writes.
+        let written = store.inner.write(|transaction| {
+            transaction
+                .execute_batch("PRAGMA user_version = 7")
+                .map_err(super::database)
+        });
+        written.unwrap();
+        assert!(store.inner.checkpoint().unwrap());
+        assert_eq!(length(), database);
     }
 
     #[test]

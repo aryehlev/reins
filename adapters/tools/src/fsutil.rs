@@ -347,7 +347,7 @@ pub(crate) fn create_dirs(dir: &Path) -> io::Result<()> {
 /// Create `dir` durably, unless it exists, in its parent, which must exist (`NotFound`).
 pub(crate) fn create_dir(dir: &Path) -> io::Result<()> {
     match fs::create_dir(dir) {
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(_) if dir.is_dir() => Ok(()),
         Err(error) => Err(error),
         Ok(()) => dir.parent().map_or(Ok(()), sync_dir),
     }

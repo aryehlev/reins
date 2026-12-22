@@ -125,6 +125,9 @@ const UNAVAILABLE_BACKOFF_MS: [u64; 3] = [5, 10, 20];
 /// given up because the store was unavailable.
 const RECOVER_FIRST_MS: u64 = 50;
 const RECOVER_MAX_MS: u64 = 5_000;
+/// How long after the pause of a child whose activation failed others may still come that did not
+/// fail and go first.
+const PASS_MS: u64 = 60_000;
 /// How many runs `recover_all` recovers at a time.
 const RECOVER_AT_ONCE: usize = 8;
 /// How many run IDs `start` draws when the drawn one exists.
@@ -687,9 +690,8 @@ pub(crate) struct Inner {
     /// Child runs whose activation failed for a passing reason: until when they are left alone,
     /// and for how long after the next failure.
     resting: Mutex<HashMap<RunId, (tokio::time::Instant, Duration)>>,
-    /// Child runs that found no place: when their pause ended (`None` when they did not fail),
-    /// and when they last asked.
-    queued: Mutex<HashMap<RunId, (Option<tokio::time::Instant>, tokio::time::Instant)>>,
+    /// Child runs that found no place.
+    queued: Mutex<HashMap<RunId, children::Queued>>,
 }
 
 /// A run that is active in this engine.
@@ -1904,7 +1906,9 @@ impl Inner {
         let now = self.clock.now_ms();
         // Read after the clock: a commit at a time later than the drop of the engine would hold
         // the lease of a run its host considers abandoned for another lease period.
-        if self.closed.is_cancelled() {
+        // A `cancel` that has begun is committed: it gives the lease up, and `shutdown` waits for
+        // it.
+        if self.closed.is_cancelled() && !matches!(input, Input::Cancel { .. }) {
             self.evict(active, cell);
             self.release_stopped(&active.id, calls::deadline()).await;
             return Err(shut_down());
@@ -3430,6 +3434,20 @@ impl Inner {
     }
 
     async fn cancel(self: &Arc<Self>, run: &RunId, reason: Option<String>) -> Result<RunSnapshot> {
+        // `shutdown` waits for it, as for a `start`: dropped in its commit, it would fail and the
+        // run be cancelled all the same.
+        let _opening = self.opening.read().await;
+        if self.closed.is_cancelled() {
+            return Err(shut_down().into());
+        }
+        unless(&self.abandoned, self.cancel_begun(run, reason)).await?
+    }
+
+    async fn cancel_begun(
+        self: &Arc<Self>,
+        run: &RunId,
+        reason: Option<String>,
+    ) -> Result<RunSnapshot> {
         if let Some(active) = self.active(run) {
             let mut cell = active.cell.lock().await;
             if cell.alive {
@@ -3467,13 +3485,8 @@ impl Inner {
             }
         }
         // A stored run that is not active here: cancel it in the store, whoever owns it. An engine
-        // that executes it finds out at its next commit and stops. `shutdown` waits for it, as for
-        // a `start`: dropped in its commit, it would fail and the run be cancelled all the same.
-        let _opening = self.opening.read().await;
-        if self.closed.is_cancelled() {
-            return Err(shut_down().into());
-        }
-        unless(&self.abandoned, self.cancel_stored(run, reason)).await?
+        // that executes it finds out at its next commit and stops.
+        self.cancel_stored(run, reason).await
     }
 
     /// Cancel a stored run that is not active here (see [`end_stored`](Self::end_stored)).

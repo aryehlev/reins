@@ -48,6 +48,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::time::Duration;
 
 use reins_protocol::capability::CapabilitySet;
 use reins_protocol::common::{Budget, RunStatus, TerminalStatus, Usage, WorkspaceKind};
@@ -769,6 +770,15 @@ enum Observed {
     Busy,
 }
 
+/// A child run that found no place.
+pub(crate) struct Queued {
+    /// Its last activation failed.
+    failed: bool,
+    /// Its turn is after those with an earlier time.
+    since: tokio::time::Instant,
+    asked: tokio::time::Instant,
+}
+
 /// A place among the children this engine drives ([`ChildSettings::engine_active`]), taken for a
 /// child while a supervisor activates it. A child that is active has its place by that.
 struct Place {
@@ -777,10 +787,14 @@ struct Place {
 }
 
 impl Place {
-    /// The place of `run`; `None` when the child has one already, or no place is free for it. The
-    /// places go by one order, whatever the parents: first the children that did not fail, then
-    /// the one whose pause ended first. A child asks at every tick of its parent; one that asked
-    /// no more for a while (it ended, or another engine has it) is out of the queue.
+    /// The place of `run`; `None` when the child has one already, or no place is free for it. One
+    /// that failed goes after those that did not, unless they came more than [`PASS_MS`] after its
+    /// pause ended, and after those that failed and whose pause ended before; whatever the parents.
+    /// Children that did not fail do not wait for one another. A child asks at every tick of its
+    /// parent; one that asked no more for a while (it ended, or another engine has it) is out of
+    /// the queue.
+    ///
+    /// [`PASS_MS`]: super::PASS_MS
     fn take(inner: &Arc<Inner>, run: &RunId) -> Option<Self> {
         let now = tokio::time::Instant::now();
         let rested = super::lock(&inner.resting)
@@ -795,12 +809,28 @@ impl Place {
             .filter(|active| active.parent.is_some() && !activating.contains(&active.id))
             .count();
         let mut queued = super::lock(&inner.queued);
-        let max = std::time::Duration::from_millis(super::RECOVER_MAX_MS);
-        queued.retain(|other, (_, asked)| other != run && *asked + max > now);
-        let first = queued.values().filter(|(other, _)| *other < rested).count();
+        let failed = rested.is_some();
+        let since = match rested {
+            Some(until) => until + Duration::from_millis(super::PASS_MS),
+            None => queued.get(run).map_or(now, |queued| queued.since),
+        };
+        // Two ticks at least: between them it is still in the queue.
+        let max = super::RECOVER_MAX_MS.max(inner.watch_ms.saturating_mul(2));
+        let max = Duration::from_millis(max);
+        queued.retain(|other, queued| other != run && queued.asked + max > now);
+        let ahead = |other: &&Queued| (failed || other.failed) && other.since < since;
+        let first = queued.values().filter(ahead).count();
         let taken = (active + activating.len() + first) as u64;
         if taken >= inner.children.engine_active {
-            queued.insert(run.clone(), (rested, now));
+            let asked = now;
+            queued.insert(
+                run.clone(),
+                Queued {
+                    failed,
+                    since,
+                    asked,
+                },
+            );
             return None;
         }
         activating.insert(run.clone());
@@ -1344,7 +1374,7 @@ impl Inner {
     /// `again`, longer after each failure, so that it neither takes the place of others nor starts
     /// its workers at every tick.
     fn rest(&self, run: &RunId, again: bool) {
-        let max = std::time::Duration::from_millis(super::RECOVER_MAX_MS);
+        let max = Duration::from_millis(super::RECOVER_MAX_MS);
         let now = tokio::time::Instant::now();
         let mut resting = super::lock(&self.resting);
         let pause = resting.remove(run).map(|(_, pause)| pause);
@@ -1352,7 +1382,7 @@ impl Inner {
         // forgotten. Opening one, or waiting for a place, may take longer than the pause.
         resting.retain(|_, (until, _)| *until + 120 * max > now);
         if again {
-            let first = std::time::Duration::from_millis(super::RECOVER_FIRST_MS);
+            let first = Duration::from_millis(super::RECOVER_FIRST_MS);
             let pause = pause.unwrap_or(first);
             resting.insert(run.clone(), (now + pause, (pause * 2).min(max)));
         }

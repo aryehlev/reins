@@ -999,7 +999,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened, and
     after those that did not fail (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`,
     `children_that_are_slow_to_fail_rest_like_any_and_let_others_pass`,
-    `a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_another_parent`).
+    `a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_another_parent`), unless these came more than
+    a minute later (`a_child_that_failed_once_has_its_turn_in_a_busy_engine`,
+    `a_free_place_is_not_kept_for_a_child_that_is_gone`).
   - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
     the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
     failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
@@ -1024,10 +1026,11 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     for an operation that nobody polls (`a_shutdown_drops_the_start_that_waits_for_the_store`,
     `a_shutdown_does_not_wait_for_an_operation_nobody_polls`,
     `a_shutdown_does_not_wait_for_a_store_that_takes_no_lease_back`), and an engine that has shut down no longer
-    cancels runs (`an_engine_that_was_shut_down_changes_no_run`), also when the `cancel` had begun before
-    (`a_cancel_that_meets_the_shutdown_ends_with_it`). A `cancel` that has begun is waited for up to two seconds, so
-    that a run which is cancelled right before the shutdown does not go on
-    (`a_shutdown_waits_for_a_cancel_that_opens_the_workspace`, `a_shutdown_waits_for_the_commit_of_a_cancel`).
+    cancels runs (`an_engine_that_was_shut_down_changes_no_run`). A `cancel` that has begun is waited for up to two
+    seconds, so that a run which is cancelled right before the shutdown does not go on
+    (`a_cancel_that_meets_the_shutdown_ends_with_it`, `a_shutdown_waits_for_a_cancel_that_opens_the_workspace`,
+    `a_shutdown_waits_for_the_commit_of_a_cancel`); after that it changes nothing any more
+    (`a_cancel_that_takes_longer_than_the_shutdown_changes_nothing`).
   - A signal to a child run that was being admitted at that moment could be recorded after the child's first
     decision request had been sent without it (`a_signal_to_a_child_being_admitted_precedes_its_activation`), and a
     run that was given up, recovered, and given up again at once could be left with nobody recovering it.
@@ -1040,8 +1043,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     ended, and what was placed is removed, the use markers of the run's first open included: they kept the content
     of the snapshot for good. A run is not released while such an open is still at work (a retryable error),
     because what the open writes afterwards would come back (`a_first_open_that_is_given_up_keeps_no_content`,
-    `a_run_is_released_once_an_open_that_was_given_up_has_ended`). A snapshot that nobody waits for no longer
-    brings the directory of a released run back (`work_that_nobody_waits_for_brings_no_released_run_back`).
+    `a_run_is_released_once_an_open_that_was_given_up_has_ended`). A snapshot or a change
+    that nobody waits for no longer brings the directory of a released run back
+    (`work_that_nobody_waits_for_brings_no_released_run_back`, `a_change_does_not_bring_its_root_back`).
     A command whose caller goes away ends with everything it started, as at its deadline.
   - An open that fails removes what it placed, and a start whose workspace cannot be opened leaves no directory of
     the run behind.
@@ -1082,8 +1086,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     (`a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed`,
     `a_sandboxed_worker_starts_although_the_directory_of_its_run_was_removed`).
   - `reins-sqlite`: a read that was open while `reclaim` gave pages back kept the file from shrinking, for as long as
-    nothing more was written. The checkpoint is now repeated for up to two seconds
-    (`reclaim_shrinks_the_file_although_a_read_is_in_its_way`).
+    nothing more was written, and so did a commit of another process during the checkpoint. It is now repeated for
+    up to two seconds (`reclaim_shrinks_the_file_although_a_read_is_in_its_way`,
+    `a_checkpoint_that_did_not_shrink_the_file_is_not_done`).
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

@@ -1047,12 +1047,18 @@ async fn children_that_are_slow_to_fail_rest_like_any_and_let_others_pass() {
 /// free, and also when it failed once itself.
 #[tokio::test(start_paused = true)]
 async fn a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_another_parent() {
-    for (failures, takes, later) in [0, 1].into_iter().flat_map(|failures| {
+    let often = [0, 1].into_iter().flat_map(|failures| {
         [5_000, 5_050, 5_100, 5_200]
             .into_iter()
-            .flat_map(move |takes| [10, 60, 110, 160, 210].map(|later| (failures, takes, later)))
-    }) {
-        let what = format!("{failures} failures, opens of {takes} ms, {later} ms later");
+            .flat_map(move |takes| {
+                [10, 60, 110, 160, 210].map(|later| (250, failures, takes, later))
+            })
+    });
+    let seldom = [100, 1_000, 2_000, 3_000, 4_000].map(|later| (10_000, 0, 5_100, later));
+    for (watch, failures, takes, later) in often.chain(seldom) {
+        let what = format!(
+            "a tick every {watch} ms, {failures} failures, opens of {takes} ms, {later} ms later"
+        );
         let harness = Harness::new();
         let workspaces = Shared {
             failing: Duration::from_millis(takes),
@@ -1069,7 +1075,7 @@ async fn a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_anoth
         let child = |key: &str| json!({"key": key, "controller": "thinker", "input": 0});
         let locked = json!([child("a"), child("b")]);
         let engine = family(&harness, &Thinker::default())
-            .watch_ms(250)
+            .watch_ms(watch)
             .controller("locked", controller(parent(locked)))
             .controller("other", controller(parent(json!([child("c")]))))
             .workspaces(Arc::new(workspaces.clone()))
@@ -1084,10 +1090,93 @@ async fn a_child_that_can_be_opened_has_its_turn_among_the_failing_ones_of_anoth
         assert_eq!(child.status, RunStatus::Completed, "{what}");
         // Nothing is ahead of the failing ones any more: they are tried again.
         let before = workspaces.log().len();
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_millis(30_000.max(watch * 6))).await;
         assert!(workspaces.log().len() > before + 3, "{what}");
         shut_down(&engine).await;
     }
+}
+
+/// Takes five seconds for its only decision.
+struct Slow;
+
+#[async_trait]
+impl Controller for Slow {
+    fn capabilities(&self) -> CapabilitySet {
+        CapabilitySet::all()
+    }
+
+    async fn decide(&self, _: DecideCall) -> Result<Decision, ErrorObject> {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        decided(json!({"type": "finish", "output": 0}))
+    }
+}
+
+/// Children that did not fail go before one that failed, but not for ever: in an engine whose
+/// places are never enough, those that come a minute later wait for it.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_failed_once_has_its_turn_in_a_busy_engine() {
+    // How much later than the end of another child, and the ticks, every second parent comes.
+    for shift in [0, 70, 140, 210, 333] {
+        let harness = Harness::new();
+        let workspaces = Shared::over(&harness);
+        workspaces.fail("q/0/c", passing("locked"));
+        let child = |controller: &str| json!([{"key": "c", "controller": controller, "input": 0}]);
+        let engine = family(&harness, &Thinker::default())
+            .watch_ms(250)
+            .controller("slow", controller(Slow))
+            .controller("busy", controller(parent(child("slow"))))
+            .controller("other", controller(parent(child("thinker"))))
+            .workspaces(Arc::new(workspaces.clone()))
+            .children(ChildSettings::default().with_engine_active(1))
+            .build()
+            .unwrap();
+        let begun = tokio::time::Instant::now();
+        start_family(&engine, "q", "other", 1).await;
+        for number in 0..3 {
+            start_family(&engine, &format!("p{number}"), "busy", 1).await;
+        }
+        for number in 3.. {
+            tokio::time::sleep(Duration::from_millis(5_000 + shift * (number % 2))).await;
+            let child = engine.result(&run_id("q/0/c"), None).await.unwrap();
+            if child.status == RunStatus::Completed {
+                break;
+            }
+            let waited = begun.elapsed();
+            assert!(waited < Duration::from_secs(90), "{shift} ms: {waited:?}");
+            start_family(&engine, &format!("p{number}"), "busy", 1).await;
+        }
+        // Until then the others went first.
+        assert!(begun.elapsed() > Duration::from_secs(60), "{shift} ms");
+        shut_down(&engine).await;
+    }
+}
+
+/// Children that did not fail do not wait for one another: a place that becomes free is not kept
+/// for one that asked earlier and is gone.
+#[tokio::test(start_paused = true)]
+async fn a_free_place_is_not_kept_for_a_child_that_is_gone() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let first = thinker.gates.at("p/0/c");
+    let child = json!([{"key": "c", "controller": "thinker", "input": 0}]);
+    let engine = family(&harness, &thinker)
+        .watch_ms(250)
+        .controller("one", controller(parent(child)))
+        .children(ChildSettings::default().with_engine_active(1))
+        .build()
+        .unwrap();
+    start_family(&engine, "p", "one", 1).await;
+    first.reached().await;
+    let gone = start_family(&engine, "q", "one", 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    start_family(&engine, "r", "one", 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    engine.cancel(&gone, None).await.unwrap();
+    first.open();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let child = engine.result(&run_id("r/0/c"), None).await.unwrap();
+    assert_eq!(child.status, RunStatus::Completed);
+    shut_down(&engine).await;
 }
 
 /// A child that is cancelled while it is opened is let go at the next renewal of its lease: its
@@ -2300,8 +2389,9 @@ async fn an_engine_that_was_shut_down_changes_no_run() {
     harness.check.assert_clean();
 }
 
-/// A cancel that is at work when its engine shuts down has ended when the shutdown returns, or
-/// changes nothing any more: it does not cancel the run under the engine that has it next.
+/// A cancel that is at work when its engine shuts down has ended when the shutdown returns, as one
+/// of an active run does here, or changes nothing any more: it does not cancel the run under the
+/// engine that has it next.
 #[tokio::test(start_paused = true)]
 async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
     let harness = Harness::new();
@@ -2349,6 +2439,13 @@ async fn a_cancel_that_meets_the_shutdown_ends_with_it() {
             let _ = signalling.await.unwrap();
         }
         stopping.await.unwrap();
+        if active {
+            // What it waited for has come in time.
+            let cancelled = cancelling.await.unwrap().unwrap();
+            assert_eq!(cancelled.status, RunStatus::Cancelled);
+            assert_eq!(lease(&harness, &id).await, None);
+            continue;
+        }
 
         next.resume(&id).await.unwrap();
         decision.reached_by(2).await;
@@ -2396,6 +2493,39 @@ async fn a_shutdown_waits_for_a_cancel_that_opens_the_workspace() {
     assert_eq!(head.status, Some(RunStatus::Cancelled));
     let cancelled = cancelling.await.unwrap().unwrap();
     assert_eq!(cancelled.status, RunStatus::Cancelled);
+    harness.check.assert_clean();
+}
+
+/// A cancel that is still at work after two seconds fails, and changes nothing afterwards: another
+/// engine may have the run by then.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_that_takes_longer_than_the_shutdown_changes_nothing() {
+    let harness = Harness::new();
+    let thinker = Thinker::default();
+    let next = family(&harness, &thinker).build().unwrap();
+    for (run, active) in [("stored", false), ("active", true)] {
+        let view = View::of(&harness);
+        let old = family(&harness, &thinker).store(view.clone()).build();
+        let old = Arc::new(old.unwrap());
+        let decision = thinker.gates.at(run);
+        let first = family(&harness, &thinker).build().unwrap();
+        let id = start_family(if active { &old } else { &first }, run, "thinker", 1).await;
+        decision.reached().await;
+        shut_down(&first).await;
+        let commits = view.commits.at(run);
+        let cancelling = tokio::spawn({
+            let (old, id) = (old.clone(), id.clone());
+            async move { old.cancel(&id, None).await }
+        });
+        commits.reached().await;
+        shut_down(&old).await;
+        commits.open();
+        let error = cancelling.await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("shut down"), "{run}: {error}");
+        next.resume(&id).await.unwrap();
+        decision.open();
+        assert_eq!(ended(&next, &id).await.status, RunStatus::Completed);
+    }
     harness.check.assert_clean();
 }
 

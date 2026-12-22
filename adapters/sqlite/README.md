@@ -228,10 +228,11 @@ If records ever grow large *and* mostly cold, the split can be added by a schema
   artifacts) in one transaction; the runtime's retention sweep picks runs with `final_runs`. Deleted pages go to
   SQLite's free list: new files use `auto_vacuum = INCREMENTAL`, and `reclaim(pages)` gives up to `pages` free pages
   back to the file system in one transaction, then checkpoints, so the file shrinks. While a read that began earlier
-  is in the way, the checkpoint is repeated for up to two seconds, with nobody waiting for it. A file created
-  before revision 1.4 keeps its size until it is compacted: `SqliteStore::compact` (offline, refused while an owner
-  lock is held) converts it and rewrites it; `reclaim` on it gives nothing back. Every connection sets
-  `journal_size_limit` to `JOURNAL_SIZE_LIMIT`, so the WAL is truncated back to at most 64 MiB after a checkpoint.
+  is in the way, the checkpoint is repeated for up to two seconds, which the call then takes; between the tries it
+  holds no lock. A file created before revision 1.4 keeps its size until it is compacted: `SqliteStore::compact`
+  (offline, refused while an owner lock is held) converts it and rewrites it; `reclaim` on it gives nothing back.
+  Every connection sets `journal_size_limit` to `JOURNAL_SIZE_LIMIT`, so the WAL is truncated back to at most 64 MiB
+  after a checkpoint.
 * **Sizes.** A single record, event or artifact is limited by SQLite's maximum string or BLOB length (1 000 000 000
   bytes by default); a commit that exceeds it is `Rejected` (it can never succeed, so it is not reported as
   `Unavailable`). JSON documents are limited by `MAX_JSON_DEPTH`. An artifact is read whole (the `Store` trait reads

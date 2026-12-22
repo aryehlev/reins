@@ -222,7 +222,8 @@ run's directory with the empty lock file stays. While such an open is still at w
 `release_run` fails with an `internal` error that is `retryable`, because what the open writes afterwards would come
 back under the run's name. (The runtime's sweeper tries again at its next round.) A snapshot takes no such lock,
 so one that nobody waits for (of a `revision` call, or the first step of a fork) may end after the release. It then
-fails: a use marker is written only into a run's directory that is still there.
+fails: a use marker is written only into a run's directory that is still there. Nor does a change, which then fails
+too: directories are created only below a root that is still there.
 
 A fork takes a snapshot of its source, which can take long, waits for the lock, and only then clears what it finds.
 `Workspace::fork_confirmed` asks the engine before the first step and again before the last one whether it still has

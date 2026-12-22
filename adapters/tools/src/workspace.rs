@@ -1172,8 +1172,14 @@ fn write_tree(
             let parent = location
                 .parent()
                 .ok_or_else(|| errors::internal("a file without a directory"))?;
-            fsutil::create_dirs(parent)
-                .map_err(|error| error::bad_path(rel, format!("cannot be created: {error}")))?;
+            // Never the root itself: when it is gone, its run was released, and nobody would remove
+            // what came back.
+            let mut dir = root.to_path_buf();
+            for name in Path::new(rel).parent().into_iter().flatten() {
+                dir.push(name);
+                fsutil::create_dir(&dir)
+                    .map_err(|error| error::bad_path(rel, format!("cannot be created: {error}")))?;
+            }
             // The directories were resolved without links; a link swapped in since then by
             // another process must not take the write elsewhere.
             let real = fs::canonicalize(parent)
@@ -3174,5 +3180,25 @@ mod tests {
             fsutil::synced::contains(&root),
             "the root, for new/ and old/"
         );
+    }
+
+    /// A change that nobody waits for goes on after its run was released: it fails, and does not
+    /// make the directory again.
+    #[test]
+    fn a_change_does_not_bring_its_root_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap().join("run/tree");
+        fs::create_dir_all(&root).unwrap();
+        for rel in ["new.txt", "new/dir/file.txt"] {
+            fs::create_dir_all(&root).unwrap();
+            let before: Tree = [(rel.to_owned(), None)].into_iter().collect();
+            let after: Tree = [(rel.to_owned(), node("y"))].into_iter().collect();
+            let released = |rel: &str| {
+                fs::remove_dir_all(root.parent().unwrap()).unwrap();
+                Ok(root.join(rel))
+            };
+            apply_tree(&root, &before, &after, released).unwrap_err();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{rel}");
+        }
     }
 }
