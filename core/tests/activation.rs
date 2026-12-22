@@ -1722,7 +1722,10 @@ async fn a_shutdown_does_not_wait_for_an_operation_nobody_polls() {
     gate.open();
     let error = starting.await.unwrap_err();
     assert!(error.to_string().contains("shut down"), "{error}");
-    assert_eq!(harness.store.runs().await.unwrap(), [asked.clone()]);
+    assert_eq!(
+        harness.store.runs().await.unwrap(),
+        std::slice::from_ref(&asked)
+    );
     let _ = resolving.await;
     harness.check.assert_clean();
 }
