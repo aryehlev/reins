@@ -160,8 +160,9 @@ wraps an `ErrorObject`).
   (`Agent::shutdown` calls it). It does not wait for workers or workspaces that are still opening: a `start` that
   waits for them fails and leaves no run. It does wait for tool calls in flight, up to two seconds: another
   engine that recovers the run asks the tool about such a call. The lease of a run whose call goes on after that
-  is left to run out. Afterwards the engine starts, resumes and changes no run (`internal`, "the engine has shut
-  down") instead of taking a lease again; reads of the store still work, and a second call does nothing more.
+  is left to run out, and so are the leases that the store does not take back within a second. Afterwards the
+  engine starts, resumes, cancels and changes no run (`internal`, "the engine has shut down") instead of taking a
+  lease again; reads of the store still work, and a second call does nothing more.
 
 Engine-wide settings: `isolation(&[..])` lists the isolation levels the application can provide to tools
 (default `none`); `lease_ms` sets the ownership lease (default 60 s); `watch_ms` sets how often (in real time)
@@ -199,9 +200,17 @@ retryable `tool_failed` and does not execute it again, `unknown` fails it with `
 and `data.cause` are the tool's (revision 1.4). The lease is held while a
 run is `running` and released when it waits or ends, so at most one live engine executes a run; another engine
 gets `conflict` until the lease expires. It is renewed while the workers and workspaces of a recovered run are
-opened, and an engine that lost it meanwhile (its process was stopped) neither drives nor fails the run. A tool
-call confirms the lease right before each fork it makes, because a fork replaces what it finds under its
-identifier, and the new owner of a run allocates the same ones.
+opened, and an engine that lost it meanwhile (its process was stopped), or whose run was changed (cancelled, say),
+gives the run back and neither drives nor fails it. A tool call confirms the lease before each fork it makes,
+because a fork replaces what it finds under its identifier, and the new owner of a run allocates the same ones.
+A workspace that processes share asks again right before it replaces anything (`Workspace::fork_confirmed`,
+which `DirWorkspaces` implements): the snapshot a fork takes first can outlast the lease. A call that has ended
+makes no fork any more.
+
+`Tool::reconcile` is asked once the future of the interrupted call has ended or was dropped. A tool whose work
+goes on without that future, on a blocking thread, in another process or at a server, therefore answers
+`not_applied` only when the effect cannot happen any more, and `unknown` while it still can: the engine executes
+the call again after `not_applied`.
 
 The tests prove this with `testing::FaultyStore`, which fails or "crashes" (the write happens, the caller
 never learns) at every persistence boundary of a run in turn; a fresh engine then finishes the run with the
@@ -249,7 +258,9 @@ Each refusal carries `data.limit`, `data.bound` (the setting) and `data.size` wh
 Panics in extensions are contained. A controller, model, tool, policy, context builder or workspace that
 panics fails the run with `internal` (a tool call is reported to the controller as a failed call, as section
 7.6 asks); an observer or tap that panics is ignored; a panic in the engine's own step fails the run or, if the
-failure cannot be committed, drops the cache so that recovery takes over. No lock or lease is left held.
+failure cannot be committed, drops the cache so that recovery takes over. A panic while a run is opened (a
+resolver, a factory, a provider) is an `internal` error of the `start`, `resume` or recovery, and fails a child
+run; what was open is given back. No lock or lease is left held.
 
 Clocks: semantic deadlines (request expiry, call deadlines, `max_elapsed_ms`, leases) use the engine's
 `Clock`, so tests drive them with `ManualClock`; host waits (`result` and `events` with `wait_ms`) use real
@@ -364,8 +375,9 @@ A controller that negotiated `children` (offered unless `ChildSettings::enabled`
   engine (write A1). It activates at most `children.engine_active` children at once in one engine; the
   others wait for a later tick or another engine. A child's first activation commits nothing (its log keeps
   only `run.started`); an activation that cannot open the child here (a controller or tool this engine
-  lacks) fails the child, since otherwise no engine might ever drive it, unless the error is retryable: the
-  next ticks try again. Each child is opened on its own, so that one that is slow to open holds up neither the
+  lacks, or one that panics) fails the child, since otherwise no engine might ever drive it, unless the error is
+  retryable: a later tick tries again, after a pause that doubles from 50 ms to 5 s and in which
+  the child takes no place. Each child is opened on its own, so that one that is slow to open holds up neither the
   others nor the parent.
 * **Any engine may drive an admitted child**, by `resume`, `recover_all`, a host operation on the child or
   its own supervisor; the store's lease keeps it to one at a time. A child that waits for admission is never
@@ -482,8 +494,11 @@ setting) and `data.size`.
   counts too, but an engine that restarts does not know how long a call in flight had already run.
 * Drop without `shutdown` leaves the lease of a `running` run to expire; `shutdown` releases it. (A run
   that waits for the host holds no lease.)
-* The confirmation of the lease before a fork does not cover a process that is stopped between the two, for
-  longer than the lease lasts, or during the fork.
+* A process that is stopped while a fork puts its files in place keeps the workspace's lock. When another engine
+  takes the run over meanwhile, its fork of the same name waits for as long as the provider does (about 5 s for
+  `DirWorkspaces`), and then the call fails retryably.
+* A tool that answers `not_applied` although its call still goes on somewhere (see `Tool::reconcile` above) is
+  executed twice.
 * An idempotent tool is executed again without waiting for a call that is still winding down.
 * A tool that ignores its `CancelToken` can still complete an effect during the one-second grace period
   after a cancellation; its result is discarded, but the effect is not undone. In-process tools should
@@ -515,7 +530,7 @@ setting) and `data.size`.
 | `tests/children.rs` | Who drives children: more children than slots, the concurrency setting, a waiting child never driven by another engine, its workspace opened by nobody but its driver, a signal to a waiting child, `engine_active`, a child ending in the same engine waking its parent, approvals of children, the cascade on cancel and on finish, a child cancelling itself when its parent ended, recovery of a child of a final parent, grandchildren, a child missing from the store, head reads that fail, a child ending during a parent's tool call, a run ended in the store keeping no lease, the exit test of child runs on memory workspaces (five children, a stale diff refused, a merge whose evidence counts at the parent's gate), and a `diff_ref` resolved before the policy (a policy path rule sees its paths, an overlap is refused without an approval, references that name no joined child's diff are refused, the approval names the child's diff as its `patch_ref` with `base_hashes`), a cancel while the children of a spawn are being created (those created after the cascade of the cancel are cancelled once the creation ends), and joined evidence counted against `results.revision_evidence_bytes` of its revision in the parent (a join that would exceed it is refused as `too_large` and records nothing). |
 | `tests/spawn.rs` | Child runs: derived identifiers, the configuration and share a child gets, each check that refuses a spawn (and creates nothing), the depth bound, joins of runs that are not children or were joined, a join too large, a child output too large, failed and cancelled children, a join that outlives the parent's time, inherited marks, the parent's revision, a foreign run that appears after the plan, negotiation. |
 | `tests/resilience.rs` | A store that is unavailable for one commit or for a while, panicking workspaces, observers and taps, a cancellation by another engine during a call, a restarted process drawing run IDs, a `start` repeated while the first is at work, a run being started that is asked for, readers that back off. |
-| `tests/activation.rs` | How a run becomes active and what is left when it does not: one run started by two engines over workspaces they share (the second waits, or comes late, and leaves the run its workspace), a failed start releasing what it opened and one with an unknown outcome keeping it, retryable errors, children and recoveries that are slow to open holding up nobody, a child tried again after a passing failure, the lease renewed while a run is opened, a child and a fork left alone by an engine that lost them, a tool that keeps its call, extensions opened on the task that asks for the run, a `start` and a `resume` nobody waits for, what a recovery says of the runs it could not make active, a call still ending when its run is recovered or its engine shut down, a signal to a child being admitted, and a shutdown during a start or an activation. |
+| `tests/activation.rs` | How a run becomes active and what is left when it does not: one run started by two engines over workspaces they share (the second waits, or comes late, and leaves the run its workspace), a failed start releasing what it opened and one with an unknown outcome keeping it, retryable errors, children and recoveries that are slow to open holding up nobody, a child tried again after a passing failure, with pauses in which others are opened, the lease renewed while a run is opened, a run cancelled while it is opened, a panic while it is opened, a child and a fork left alone by an engine that lost them, no fork after the call, a tool that keeps its call, extensions opened on the task that asks for the run, a `start` and a `resume` nobody waits for, what a recovery says of the runs it could not make active, a call still ending when its run is recovered or its engine shut down, a signal to a child being admitted, and a shutdown during a start or an activation, with a store that takes no lease back, or with calls that do not end. |
 | `tests/discards.rs` | Discarding a fork marks it and a recovery does not reopen it; an action on a discarded workspace is refused before any policy, also after a call that failed once it had discarded; the default workspace and an unknown one cannot be discarded. |
 | `tests/retention.rs` | `ended_ms` is the time a run became final (completed or cancelled) and never moves; `final_runs` and `eligible` follow it; released workspaces keep the result and the events; a deleted run is `not_found` for every operation; a running run is not deleted. |
 | `tests/marks.rs` | Marks are stored with the run; the bounds are accepted; a reference outside `x-`, too many marks, a mark too large and a repeated reference are refused with `internal` and create nothing. |

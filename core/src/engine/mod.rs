@@ -920,12 +920,13 @@ impl Cell {
 /// Dropping the engine stops its tasks immediately, as if the process ended: runs stay in the
 /// store as they were last committed and another engine can resume them.
 ///
-/// **Cancellation safety.** The operations that change a run (`start`, `signal`, `resolve`,
-/// `cancel`, `resume`) are to be awaited to their end: one whose future is dropped halfway leaves
-/// what it had begun, such as the extensions it opened for a run that never starts. To stop
-/// waiting for one after a time, spawn it and give up the wait on its task, not the operation.
-/// The operations that only read (`events`, `result`, `artifact`, a [`Subscription`]) can be
-/// dropped at any time.
+/// **Cancellation safety.** A `start`, `resume` or `recover_all` whose future is dropped gives
+/// back what it had opened, on a task of its own, so drop it where a Tokio runtime runs. A run
+/// whose creation had begun by then is created and goes on. `signal`, `resolve` and `cancel` are
+/// to be awaited to their end: whether one that is dropped changed the run is unknown. To stop
+/// waiting for one of them after a time, spawn it and give up the wait on its task, not the
+/// operation. The operations that only read (`events`, `result`, `artifact`, a [`Subscription`])
+/// can be dropped at any time.
 pub struct Engine {
     inner: Arc<Inner>,
 }

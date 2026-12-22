@@ -995,22 +995,33 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     Children are now opened each on their own, and up to eight runs are recovered at a time
     (`a_child_that_is_slow_to_open_holds_up_nobody`, `a_run_that_is_slow_to_open_holds_up_no_other_recovery`). A
     child that could not be opened for a passing reason was failed; it is now tried again
-    (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`).
+    (`a_child_that_cannot_be_opened_for_a_moment_is_tried_again`), with pauses in which others are opened
+    (`a_child_that_keeps_failing_does_not_keep_the_others_waiting`).
   - The lease of a run was not renewed while its workers and workspaces were opened, so another engine could take
     the run over meanwhile and both would drive it. It is now renewed, and confirmed before the run is driven or
     failed and before a tool call forks a workspace (`the_lease_is_renewed_while_the_run_is_opened`,
-    `a_child_lost_while_it_was_opened_is_left_to_its_new_owner`, `an_engine_that_lost_its_run_makes_no_fork`).
+    `a_child_lost_while_it_was_opened_is_left_to_its_new_owner`, `an_engine_that_lost_its_run_makes_no_fork`). A
+    workspace that processes share asks again after the snapshot of a fork, right before it replaces what it finds
+    (`Workspace::fork_confirmed`; `an_engine_that_is_stopped_in_a_fork_leaves_that_of_the_next_one_alone`), and a
+    call that has ended forks nothing (`a_call_that_is_over_makes_no_fork`). A child that is cancelled while it is
+    opened is no longer opened to the end (`a_child_cancelled_while_it_is_opened_is_let_go`).
+  - A panic while a run was opened left its workers running, and a child run was opened again at every tick. It is
+    now an `internal` error, which fails the child (`a_panic_while_a_run_is_opened_leaves_nothing_open`).
   - A run recovered right after the store had failed could execute a tool that is not idempotent twice, because the
     interrupted call was still ending when the tool was asked about it. The recovery now waits for the call, for at
     most two seconds, after which its outcome is unknown (`a_call_that_is_still_ending_is_not_repeated`,
-    `a_call_that_does_not_end_has_an_unknown_outcome`).
+    `a_call_that_does_not_end_has_an_unknown_outcome`), and keeps the lease until then when it is given up
+    (`a_recovery_that_is_given_up_keeps_the_run_while_its_call_is_ending`). `Tool::reconcile` now says what a tool
+    has to answer whose work goes on without the future of its call.
   - `shutdown` kept the leases and the workers of runs that were being recovered or waited to be, and gave up the
     lease of a run whose tool call was still ending. It now waits for the call and leaves the lease to run out when
     the call goes on (`a_shutdown_gives_up_the_child_it_was_activating`, `a_shutdown_gives_up_the_run_a_host_resumes`,
     `a_shutdown_keeps_the_lease_of_a_call_that_does_not_end`). A `start` it meets is given up and leaves no run
     (`a_shutdown_gives_up_the_start_it_meets`). It no longer waits without end for a store that does not answer, nor
     for an operation that nobody polls (`a_shutdown_drops_the_start_that_waits_for_the_store`,
-    `a_shutdown_does_not_wait_for_an_operation_nobody_polls`).
+    `a_shutdown_does_not_wait_for_an_operation_nobody_polls`,
+    `a_shutdown_does_not_wait_for_a_store_that_takes_no_lease_back`), and an engine that has shut down no longer
+    cancels runs (`an_engine_that_was_shut_down_changes_no_run`).
   - A signal to a child run that was being admitted at that moment could be recorded after the child's first
     decision request had been sent without it (`a_signal_to_a_child_being_admitted_precedes_its_activation`), and a
     run that was given up, recovered, and given up again at once could be left with nobody recovering it.
@@ -1020,8 +1031,10 @@ sees it refused), and, in phase 3, the containment of process workers that decla
   - An open that waits for another process ended only after ten minutes and kept a thread busy. It now ends after
     about 5 s with a retryable error and occupies no thread.
   - A copy that was given up let go of its lock while git was still writing. The lock is now held until git has
-    ended, and what was placed is removed. A command whose caller goes away ends with everything it started, as at
-    its deadline.
+    ended, and what was placed is removed, the use markers of the run's first open included: they kept the content
+    of the snapshot for good. An open that is still at work when its run is released leaves alone what follows
+    (`a_first_open_that_is_given_up_keeps_no_content`, `an_open_that_is_given_up_leaves_what_follows_its_run_alone`).
+    A command whose caller goes away ends with everything it started, as at its deadline.
   - An open that fails removes what it placed, and a start whose workspace cannot be opened leaves no directory of
     the run behind.
   - Runs whose identifiers differ only in the case of their letters shared a directory on Windows and macOS. Capital
@@ -1042,8 +1055,13 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     them now end with the runtime.
   - The startup recovery (`recover`) gave a run up when it failed for a passing reason, a workspace locked by a
     process that hangs, say, and did not say so. It now logs why a run was not recovered (`--log`) and tries again,
-    with growing pauses, for ten minutes (`runtime/src/recovery.rs`). `Engine::recover_each` tells an embedding the
-    same.
+    with growing pauses of its own for each run, for ten minutes (`runtime/src/recovery.rs`). So it does with a run
+    whose owner gave it up at that moment, as the old runtime of a rolling restart does, and when the store fails
+    for a moment. `Engine::recover_each` tells an embedding the same.
+  - A `start` that was given up while a worker started left the run's empty directory behind
+    (`a_start_that_is_given_up_while_its_worker_starts_leaves_no_directory`), and one that failed in another process
+    took the directory away from a sandboxed worker, which could then write nothing
+    (`a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed`).
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

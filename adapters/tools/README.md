@@ -217,7 +217,13 @@ open that fails removes what it placed before it returns. When a start's open fa
 so a start that failed keeps nothing on the disk; an open from a revision keeps the run's marker of it, because the
 engine stores a child run before it opens its workspace. An open that is given up (its future is
 dropped, for example at a tool call's deadline) stops after the step it is in: the git command, copy or scan runs
-to its end, holds the lock until then, and what was placed is removed.
+to its end, holds the lock until then, and what was placed is removed. Of a first open that is given up only the
+run's directory with the empty lock file stays. When the run was released while such an open was still at work, what
+it placed went with the run, and it leaves alone what followed.
+
+A fork takes a snapshot of its source, which can take long, waits for the lock, and only then clears what it finds.
+`Workspace::fork_confirmed` asks the engine before the first step and again before the last one whether it still has
+the run, so that an engine that was stopped meanwhile does not clear the fork of the run's new owner.
 
 **Retention.** `WorkspaceProvider::discard` (and the `workspace.discard` tool) stores a tombstone
 in the workspace's metadata (the revision it had), then deletes its copy; repeating it finishes
@@ -649,8 +655,9 @@ with `validation_failed`.
   and a garbage collection runs; a collection skips a partition that is in use at that moment.
 * A claim or an open that waits for another process gives up after about 5 s, also when the other one is only slow:
   the caller repeats it. A process that is killed gives its locks up at once; one that is stopped keeps them.
-* What a process leaves when it is killed while it opens the first workspace of a run stays in `runs/<run>` until a
-  run with that identifier is started again or released. An empty lock file can stay in `claims/` the same way.
+* What a process leaves when it ends while it opens the first workspace of a run (it is killed, or it is told to stop
+  and does not wait for a copy or a git command) stays in `runs/<run>` until a run with that identifier is started
+  again or released. An empty lock file can stay in `claims/` the same way.
 * A snapshot or a read at a revision waits for a collection that holds the partition's lock
   (only while that one partition is swept), at most 10 minutes (`LOCK_WAIT`), polling every 1 to
   100 ms.
@@ -767,7 +774,7 @@ namespaces runs them.
 | `tests/vdiff.rs` | `git apply` compatibility both ways, `git diff` output applied to workspaces, the host helper's refusals. |
 | `tests/vdiff_strict.rs`, `tests/vdiff_fixtures.rs` | Every fixture of section 5.6 (`protocol/fixtures/vdiff`): outcome, error code and `data`, nothing changed on refusal, reverse application; the producer writes the produced fixtures exactly; a path with an alias of `.git` refused while the diff is read, before a stale base shows. On Windows the fixtures with a symbolic link or an executable file (15 of 69) are left out (`tests/vdiff_support`). |
 | `tests/across_runs.rs` | Revisions across runs of one root (diff, read and list), confinement to the root, legacy per-run objects, a snapshot interrupted at each write, the core workspace suite, workspaces opened from a revision source (modes, links, every path, each write interrupted, a collection in between, several opens at once), listings that read no file, 100 000 files. |
-| `tests/opening.rs` | Claims of a run (one at a time across two providers, kept through a release, with a fallback provider, in quick succession), one run started through two providers, locks that stay held (retryable errors within seconds), opens that wait leaving the blocking threads free, opens that fail at each write (nothing left behind), identifiers that differ only in case, a directory of another run refused, file modes taken over from another process. |
+| `tests/opening.rs` | Claims of a run (one at a time across two providers, kept through a release, with a fallback provider, in quick succession), one run started through two providers, locks that stay held (retryable errors within seconds), opens that wait leaving the blocking threads free, opens that fail at each write (nothing left behind), an open that is given up (no content left, and what follows its run left alone), a fork that asks again before it replaces what it finds, an engine stopped in a fork while another one takes its run over, identifiers that differ only in case, a directory of another run refused, file modes taken over from another process. |
 | `tests/retention.rs` | Discards (idempotent, tombstones across restarts, local roots untouched, each write interrupted), releases through the trash (each write interrupted, links of copies not followed), garbage collection (orphans, busy partitions, a snapshot in progress, each deletion interrupted, one partition locked at a time, a snapshot stored after the markers were read, collection only when something may be garbage); a run's directory created ahead of its first workspace, or left empty by a crash, used as it is. |
 | `tests/special_files.rs` | Named pipes (directly, through a link, as `docs/AGENTS.md`, as `.gitignore` at the root and in a directory): every read, digest and change of one fails at once with `not a regular file`, listings, revisions, diffs, disposable copies and forks leave them out, the file tools and `VerifiedDiff` never block on one. Each operation runs on a thread with a deadline, so a regression fails instead of hanging. |
 | `tests/exit.rs` | The exit scenario through `Engine` (also on a copy of a git repository, which stays byte-identical, `.git` included), policy denial, host denial, invalidated approval, and the crash matrix over every store write. Child runs (revision 1.4): `children_produce_checked_patches_and_the_controller_resolves_a_conflict` (children C18: two children produce checked patches on a `local` repository, the parent applies them with `diff_ref` and gets the children's revisions, two more rewrite the same file, the second is a conflict with `paths`, `expected` and `actual`, a merging child resolves it and the parent finishes on the merge's joined evidence), and `diff_ref`s refused through `StoreArtifacts` (a run that is not a child, a child not joined yet, a diff its result does not list, a digest that does not match). |
