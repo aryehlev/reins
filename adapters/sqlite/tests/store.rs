@@ -780,6 +780,41 @@ async fn reclaim_shrinks_the_file_after_delete_run() {
     );
 }
 
+/// A read that began before the pages were given back, in this process or another one, keeps the
+/// checkpoint after it from shrinking the file. It is repeated once the read has ended.
+#[tokio::test]
+async fn reclaim_shrinks_the_file_although_a_read_is_in_its_way() {
+    let directory = TempDir::new().unwrap();
+    let path = directory.path().join("read.db");
+    let store = SqliteStore::open(&path).await.unwrap();
+    for index in 0..50 {
+        final_run(&store, &format!("run_{index:02}"), 64 * 1024).await;
+    }
+    let full = checkpointed_size(&path);
+    for index in 0..50 {
+        let run = run_id(&format!("run_{index:02}"));
+        store.delete_run(&run).await.unwrap();
+    }
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let read = "SELECT count(*) FROM runs";
+    let runs: i64 = reader.query_row(read, [], |row| row.get(0)).unwrap();
+    assert_eq!(runs, 0);
+    let reclaiming = tokio::spawn({
+        let store = store.clone();
+        async move { store.reclaim(1_000_000).await }
+    });
+    while store.vacuum_state().await.unwrap().1 > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    // Given back, and the first checkpoint has met the read.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(reclaiming.await.unwrap().unwrap().pages > 0);
+    let shrunk = std::fs::metadata(&path).unwrap().len();
+    assert!(shrunk * 3 < full, "{shrunk} is not under a third of {full}");
+}
+
 #[tokio::test]
 async fn reclaim_on_an_old_file_is_a_no_op() {
     let directory = TempDir::new().unwrap();

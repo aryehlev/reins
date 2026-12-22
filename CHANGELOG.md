@@ -1077,6 +1077,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     took the directory away from a sandboxed worker, which could then write nothing, or was no longer started
     (`a_sandboxed_worker_sees_the_directory_of_its_run_after_another_start_failed`,
     `a_sandboxed_worker_starts_although_the_directory_of_its_run_was_removed`).
+  - `reins-sqlite`: a read that was open while `reclaim` gave pages back kept the file from shrinking, for as long as
+    nothing more was written. The checkpoint is now repeated for up to two seconds
+    (`reclaim_shrinks_the_file_although_a_read_is_in_its_way`).
 - 1.4 phase 4, found by its review and end-to-end tests (each with a test that fails without the fix):
   `reins-runtime` served a process worker's `artifact` and `put_artifact` requests without a bound, so a worker that
   did not read its replies could make the runtime hold any number of them; at most 16 are now served or answered at

@@ -86,6 +86,10 @@ use crate::owners::{Liveness, Owners};
 /// the file is truncated to at most this many bytes (64 MiB).
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 * 1024 * 1024;
 
+/// How often `reclaim` tries the checkpoint that shrinks the file, and the pause after each try.
+const CHECKPOINT_TRIES: u32 = 80;
+const CHECKPOINT_PAUSE: Duration = Duration::from_millis(25);
+
 /// How many levels of nested arrays and objects a stored JSON document may have. A protocol
 /// message nests up to 128 levels ([`reins_protocol::codec::MAX_NESTING_DEPTH`]), and a record
 /// nests what a message carried a few levels deeper (a tool's value sits three levels down), so
@@ -594,6 +598,17 @@ impl Inner {
             }
         }
         result
+    }
+
+    /// A passive checkpoint, which waits for nobody. `false` when it could not write everything
+    /// into the file, and so not shrink it: a read that began earlier needs what is there, or
+    /// another connection is at a checkpoint.
+    fn checkpoint(&self) -> rusqlite::Result<bool> {
+        let writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            let (busy, written, moved): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            Ok(busy == 0 && written == moved)
+        })
     }
 
     fn readers(&self) -> MutexGuard<'_, Vec<Connection>> {
@@ -1345,8 +1360,9 @@ impl Store for SqliteStore {
     }
 
     /// `PRAGMA incremental_vacuum` of at most `pages` pages of the free list, in one write
-    /// transaction, then a passive checkpoint (which never waits for readers) so that the file
-    /// shrinks. A file without `auto_vacuum = INCREMENTAL` (created before revision 1.4 and not
+    /// transaction, then a checkpoint so that the file shrinks. A read that began before keeps it
+    /// from doing so: the checkpoint is repeated for up to two seconds, in which nobody waits for
+    /// it; after that the file shrinks at a later checkpoint of SQLite's own. A file without `auto_vacuum = INCREMENTAL` (created before revision 1.4 and not
     /// [compacted](SqliteStore::compact)) gives nothing back.
     async fn reclaim(&self, pages: u32) -> Result<Reclaimed, StoreError> {
         self.blocking(move |inner| {
@@ -1378,9 +1394,14 @@ impl Store for SqliteStore {
                 Ok(from_sql(before.saturating_sub(free(transaction)?)))
             })?;
             if freed > 0 {
-                let writer = inner.writer.lock().unwrap_or_else(PoisonError::into_inner);
-                // Best effort: SQLite checkpoints by itself as well.
-                let _ = writer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+                // Best effort: SQLite checkpoints by itself as well, but only when enough was
+                // written since, which may be never.
+                for _ in 0..CHECKPOINT_TRIES {
+                    if inner.checkpoint().unwrap_or(true) {
+                        break;
+                    }
+                    std::thread::sleep(CHECKPOINT_PAUSE);
+                }
             }
             Ok(Reclaimed::new(freed))
         })
