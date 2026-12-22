@@ -331,6 +331,9 @@ connection. Who sends it depends on the contract:
 * the host sends `hello` to the runtime (section 8.2);
 * the runtime sends `hello` to a worker (section 7.2), unless the worker is configured with `handshake: false`.
 
+The side that receives `hello` sends nothing before its reply: what a runtime asks the host for a run it
+recovers comes after it.
+
 Both sides state the range of versions they speak as `protocol: {min, max}`. The responder selects the highest
 version in both ranges and returns it as `protocol`; if the ranges do not overlap it replies
 `unsupported_version` with `data.supported` set to its own range. Both sides list the protocol capabilities they
@@ -3030,7 +3033,9 @@ holds or the wait is over, while other requests are served in between.
 when both sides list the host capability `provide` (revision 1.4). `hello` never carries what needs that
 capability (a controller's `capabilities`, a model's `features`, context builders and observers): it is sent
 before the host knows the runtime's list. A host that has them sends `provide` right after `hello` and before
-its first `start`.
+its first `start`. A runtime that recovers the runs of its store for a host that negotiated `provide` (section
+10.3) SHOULD let that `provide` come first, since a run takes what the host serves when it becomes active: it
+begins with the host's first request, or after a short wait when none comes.
 
 <!-- members: schema/host.schema.json#/$defs/HostHelloResult -->
 | Member | Type | Required | Meaning |

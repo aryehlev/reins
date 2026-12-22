@@ -153,7 +153,8 @@ pub struct Settings {
     /// by another process.
     #[serde(default)]
     pub state_dir: Option<PathBuf>,
-    /// Recover the non-final runs of the store after the host's `hello` (protocol section 10.3).
+    /// Recover the non-final runs of the store after the host's `hello` (protocol section 10.3), and
+    /// after the `provide` that follows it when the host negotiated that.
     /// Off by default: with a shared store, the process that should take over a run is a
     /// decision of the hosts, which can always `resume` a run explicitly.
     #[serde(default)]

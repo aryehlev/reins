@@ -5,6 +5,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use reins_core::store::{MemoryStore, Store};
 use reins_runtime::{ControllerSettings, HostSettings, RuntimeOptions, Settings};
@@ -339,6 +340,119 @@ async fn recovery_on_a_connection_whose_controller_is_narrower_fails() {
     assert_eq!(same.settle("r1").await["status"], "completed");
     same.close().await;
     same.assert_clean();
+}
+
+/// A runtime that recovers the runs of `store` when a host connects.
+fn recovering(store: &Arc<dyn Store>) -> RuntimeOptions {
+    let settings = Settings {
+        recover: true,
+        ..Settings::default()
+    };
+    RuntimeOptions::new(settings).with_store(store.clone())
+}
+
+/// `hello` cannot carry the capabilities a controller declares: the host provides them right
+/// after it, and the startup recovery waits for them.
+#[tokio::test]
+async fn a_startup_recovery_waits_for_the_capabilities_a_controller_declares() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let base = json!(["model", "tool", "finish", "fail", "provide"]);
+    let hello = json!({"controllers": [{"name": "ctl"}]});
+    let declared = json!({"provides": {
+        "controllers": [{"name": "ctl", "capabilities": ["signal", "input"]}]
+    }});
+    let first = Host::with(RuntimeOptions::new(Settings::default()).with_store(store.clone()));
+    first.hello_with(base.clone(), hello.clone()).await;
+    first.ok("provide", declared.clone()).await;
+    first.ok("start", driven("r1", "ctl", json!({}))).await;
+    first.next_request().await;
+    first.close().await;
+
+    let second = Host::with(recovering(&store));
+    second.hello_with(base, hello).await;
+    assert!(second
+        .try_next_request(Duration::from_millis(200))
+        .await
+        .is_none());
+    second.ok("provide", declared).await;
+    let decide = second.next_request().await;
+    assert_eq!(decide["run"], "r1");
+    finish(&second, &decide).await;
+    assert_eq!(second.settle("r1").await["status"], "completed");
+    second.close().await;
+    second.assert_clean();
+}
+
+/// The same for a context builder and an observer: a run recovered without them would fail its
+/// next model call, and go on unobserved.
+#[tokio::test]
+async fn a_startup_recovery_waits_for_context_builders_and_observers() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let hello = json!({"controllers": [{"name": "ctl"}], "models": [{"name": "coder"}]});
+    let builder = json!({"provides": {"context_builders": [{"name": "notes"}]}});
+    let config = json!({
+        "models": {"coder": {"provider": "coder"}},
+        "context": {"builder": "notes"},
+    });
+    let first = Host::with(RuntimeOptions::new(Settings::default()).with_store(store.clone()));
+    first.hello_with(every_capability(), hello.clone()).await;
+    first.ok("provide", builder.clone()).await;
+    first.ok("start", driven("r1", "ctl", config)).await;
+    first.next_request().await;
+    first.close().await;
+
+    let second = Host::with(recovering(&store));
+    second.hello_with(every_capability(), hello).await;
+    assert!(second
+        .try_next_request(Duration::from_millis(200))
+        .await
+        .is_none());
+    let mut both = builder;
+    both["provides"]["observers"] = json!([{"name": "audit"}]);
+    second.ok("provide", both).await;
+    // The observer hears of the recovery, and the controller is asked again.
+    let mut asked = [second.next_request().await, second.next_request().await];
+    asked.sort_by_key(|request| request["op"].to_string());
+    let [decide, observe] = asked;
+    assert_eq!(observe["capability"], "observer:audit", "{observe}");
+    second
+        .decide(
+            &decide,
+            json!({}),
+            json!({"type": "model", "name": "coder", "args": {
+                "messages": [{"role": "user", "content": "Summarize."}], "max_tokens": 64
+            }}),
+        )
+        .await;
+    let invoke = second.next_request().await;
+    assert_eq!(invoke["capability"], "context:notes", "{invoke}");
+    second.close().await;
+    second.assert_clean();
+}
+
+/// A host that provides nothing more, and asks for nothing, has its runs recovered all the same.
+#[tokio::test]
+async fn a_startup_recovery_does_not_wait_for_a_host_that_provides_nothing_more() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let hello = json!({"controllers": [{"name": "ctl"}]});
+    let first = Host::with(RuntimeOptions::new(Settings::default()).with_store(store.clone()));
+    first.hello_with(every_capability(), hello.clone()).await;
+    first.ok("start", driven("r1", "ctl", json!({}))).await;
+    first.next_request().await;
+    first.close().await;
+    for asks in [false, true] {
+        let second = Host::with(recovering(&store));
+        second.hello_with(every_capability(), hello.clone()).await;
+        let asked = Instant::now();
+        if asks {
+            second.ok("result", json!({"run": "r1"})).await;
+        }
+        assert_eq!(second.next_request().await["run"], "r1");
+        // Any request ends the wait.
+        assert!(!asks || asked.elapsed() < Duration::from_secs(2));
+        second.close().await;
+        second.assert_clean();
+    }
 }
 
 // --- provide (section 8.15) ----------------------------------------------------------------

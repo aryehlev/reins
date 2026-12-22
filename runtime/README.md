@@ -84,7 +84,7 @@ reins-runtime --help | --version
 | `--settings FILE` | | Read the settings file first (JSON, below). Flags override it. |
 | `--store memory` / `--store sqlite:PATH` | `store` | Where runs are stored. |
 | `--state-dir DIR` | `state_dir` | The state directory of the directory workspaces. |
-| `--recover` | `recover: true` | Recover the store's non-final runs after `hello`. |
+| `--recover` | `recover: true` | Recover the store's non-final runs after `hello` (and the `provide` that follows it). |
 | `--lease-ms N` | `lease_ms` | The ownership lease of active runs, N > 0. |
 | `--allow-endpoint URL` | `models.allow_endpoints` (appended: `URL`) | An endpoint run configurations may name, which receives no credential. Repeatable. |
 | `--allow-endpoint-key NAME=URL` | `models.allow_endpoints` (appended: `{"url": URL, "key_env": [NAME]}`) | An endpoint run configurations may name, and a credential variable that may be sent to it. Repeatable; entries for one URL are merged. |
@@ -172,7 +172,7 @@ A settings file is one JSON object; unknown members are refused, everything is o
 |---|---|---|---|
 | `store` | `"memory"` or `"sqlite:<path>"` | `"memory"` | `memory`: runs end with the process. `sqlite:<path>`: the durable store of [`reins-sqlite`](../adapters/sqlite) in that file (created if missing; its directory must exist), shared by every runtime process that opens it. A file that cannot be opened exits with 1 and names the reason (`schema_too_new`, `not_a_reins_store`, ...). |
 | `state_dir` | path | a private temporary directory | Where `DirWorkspaces` keeps its state (`<state_dir>/workspaces`: object stores, revision manifests, disposable copies). Created if missing and never removed. Without it the runtime uses a fresh directory under the system's temporary directory (mode 0700), removed when the runtime stops, so workspaces do not survive the process: **set it whenever runs must be recovered by another process.** |
-| `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3), and every run another process held at that moment, when its lease lapses ([Lifecycle and recovery](#lifecycle-and-recovery)). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). |
+| `recover` | bool | `false` | After the host's `hello`, recover every non-final run of the store whose lease is free (`Engine::recover_all`, section 10.3), and every run another process held at that moment, when its lease lapses ([Lifecycle and recovery](#lifecycle-and-recovery)). Off by default: with a shared store, which process takes over a run is the hosts' decision, and a host can always recover one run with `resume` (or by resolving, signalling or cancelling it). For a host that negotiated `provide`, the recovery begins with its first request, or 2 s after `hello` when it sends none. |
 | `lease_ms` | integer > 0 | the engine's (60000) | The ownership lease of active runs. A process that crashes keeps its runs leased for at most this long. |
 | `log` | bool | `false` | Diagnostics and the workers' standard error on standard error. |
 | `sqlite.allow_network_filesystem` | bool | `false` | Open a SQLite store file on a network or FUSE file system (NFS, SMB, sshfs, a Windows share) instead of refusing it (exit status 1, `network_filesystem`). SQLite's locks and its write-ahead log are unsafe there when more than one host opens the file: set it only when exactly one host ever opens the file and its locks are known to work. It never makes sharing a store between machines safe. |
@@ -997,7 +997,11 @@ its environment: it holds only what the requests carry.
   capability set, section 3.3); otherwise recovery fails with `internal` and the run stays as it was. Worker
   controllers are recovered with freshly started workers. A tool, model provider or policy that the new host no
   longer provides is missing for the run, as the engine documents. Workspaces are reopened from the state
-  directory, which must therefore be the same (and durable) for every process that recovers a run. Its objects,
+  directory, which must therefore be the same (and durable) for every process that recovers a run. With `recover`,
+  a host that negotiated `provide` is given the chance to send the one that belongs to its `hello` (the capabilities
+  its controllers declare, the features of its models, its context builders and observers): the recovery begins with
+  the host's first request, or after 2 s when it asks for nothing. What it provides later than that comes too late
+  for these runs, except that one that was not recovered can be resumed. The objects of the state directory, its
   manifests and metadata are flushed to disk with their directories; the copy of a disposable workspace is not
   flushed file by file, so after a power cut it can differ from its base revision ([reins-tools](../adapters/tools)).
 * **Takeover** (section 10.3, revision 1.4). A run whose lease another process holds is skipped by the startup

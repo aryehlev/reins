@@ -1058,6 +1058,14 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     with growing pauses of its own for each run, for ten minutes (`runtime/src/recovery.rs`). So it does with a run
     whose owner gave it up at that moment, as the old runtime of a rolling restart does, and when the store fails
     for a moment. `Engine::recover_each` tells an embedding the same.
+  - With `recover`, a recovered run could ask the host before the reply to its `hello`, on a busy machine often; a
+    host that waits for that reply first lost the request, and its run stood still
+    (`the_reply_to_hello_comes_before_the_requests_of_recovered_runs`). And the runs were recovered before the host
+    could `provide` what `hello` cannot carry: one whose controller declares its capabilities was not recovered at
+    all, and one with a context builder of the host failed its next model call. The recovery now begins after the
+    reply and, for a host that negotiated `provide`, with its first request, or after 2 s when it sends none
+    (`a_startup_recovery_waits_for_the_capabilities_a_controller_declares`,
+    `a_startup_recovery_waits_for_context_builders_and_observers`). The protocol says so (sections 3.2 and 8.2).
   - A `start` that was given up while a worker started left the run's empty directory behind
     (`a_start_that_is_given_up_while_its_worker_starts_leaves_no_directory`), and one that failed in another process
     took the directory away from a sandboxed worker, which could then write nothing

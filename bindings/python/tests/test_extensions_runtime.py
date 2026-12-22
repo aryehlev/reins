@@ -219,6 +219,67 @@ def test_a_served_context_builder_and_observer(runtime: str, tmp_path: Path, tra
     run(main(), timeout=120)
 
 
+def test_a_runtime_started_with_recover_waits_for_what_the_handshake_provides(runtime: str, tmp_path: Path) -> None:
+    """The capabilities a controller declares and the context builders follow hello in a provide (section 8.2). A
+    new runtime that recovers a killed one's run takes them into account: the run goes on by itself, with its
+    controller's capabilities and its context builder."""
+
+    def builder(request: reins.ContextRequest) -> reins.ContextValue:
+        args = dict(request.args)
+        args["messages"] = [{"role": "user", "content": "Notes: keep it short."}] + list(args["messages"])
+        return reins.ContextValue.from_json({"args": args, "items": []})
+
+    async def coder(call: reins.ModelCall, delta: Any) -> Any:
+        return {"text": call.args["messages"][0]["content"], "stop": "end"}
+
+    class Plain:
+        """Handles the base capabilities only, so hello cannot offer what the script needs."""
+
+        capabilities = ("model", "tool", "finish", "fail")
+
+        async def decide(self, request: Any) -> Any:
+            raise AssertionError("no run uses this controller")
+
+    async def ask(ctx: reins.ScriptContext) -> reins.Outcome:
+        answer = await ctx.input("go on?")
+        reply = await ctx.model("coder", {"messages": [{"role": "user", "content": "Summarize."}], "max_tokens": 64})
+        return ctx.success([answer, reply["text"]])
+
+    async def connect(recover: bool) -> aio.Client:
+        return await aio.connect(
+            runtime, controllers={"ask": reins.Script(ask), "plain": Plain()}, models={"coder": coder},
+            context_builders={"notes": builder}, store=f"sqlite:{tmp_path / 'runs.db'}", state_dir=str(tmp_path / "state"),
+            recover=recover, logger=lambda text: None,
+        )
+
+    async def main() -> None:
+        config = reins.RunConfig(
+            controller=reins.hosted("ask"),
+            models={"coder": reins.ModelBinding(provider="coder")},
+            context=reins.ContextSettings(builder="notes", max_tokens=1000),
+        )
+        first = await connect(False)
+        try:
+            await first.start(reins.Task(), config, run="r1")
+            assert (await first.wait("r1", 30)).status == "awaiting_input"
+        finally:
+            await first.kill()
+        second = await connect(True)
+        try:
+            # Nobody asks for the recovery: reading events does not recover a run.
+            deadline = time.monotonic() + 15
+            while "run.resumed" not in [event.type for event in (await second.events("r1", 0)).events]:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.05)
+            pending = (await second.result("r1")).pending[0]
+            await second.resolve("r1", pending.id, reins.value("yes"))
+            assert completed(await second.wait("r1", 30)) == ["yes", "Notes: keep it short."]
+        finally:
+            await second.close()
+
+    run(main(), timeout=120)
+
+
 @pytest.mark.parametrize("transport", TRANSPORTS)
 def test_artifacts_media_and_structured_requests(runtime: str, tmp_path: Path, transport: str) -> None:
     """P1, S1 and rich content: a host-served tool puts an image as an artifact of its call (put_artifact over a

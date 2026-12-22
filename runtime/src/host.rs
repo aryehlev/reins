@@ -33,6 +33,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use reins_core::engine::Notification;
 use reins_core::error::errors;
@@ -70,6 +71,10 @@ pub(crate) const MAX_SUBSCRIPTIONS: usize = 4096;
 /// The most replies to `events` and `artifact` one connection prepares or holds unwritten at
 /// once.
 pub(crate) const LARGE_REPLIES: usize = 16;
+
+/// How long the startup recovery waits for the first request of a host that negotiated `provide`
+/// ([`Connection::recover`]).
+const PROVIDE_WAIT: Duration = Duration::from_secs(2);
 
 /// The subscriptions of a connection that are over, the most recent [`MAX_SUBSCRIPTIONS`]: an
 /// `unsubscribe` that races their `end` succeeds without the connection keeping every
@@ -114,6 +119,8 @@ pub(crate) struct Connection {
     limits: HostSettings,
     /// Held while a `provide` builds and swaps what the host serves.
     providing: Mutex<()>,
+    /// Told when a request of the host after its `hello` was read, and a `provide` applied.
+    asked: Notify,
     log: Log,
     subscriptions: Mutex<HashMap<String, Arc<Gate>>>,
     closed: Mutex<Closed>,
@@ -159,6 +166,7 @@ impl Connection {
             remote_workers,
             limits,
             providing: Mutex::new(()),
+            asked: Notify::new(),
             log,
             subscriptions: Mutex::new(HashMap::new()),
             closed: Mutex::new(Closed::default()),
@@ -287,7 +295,13 @@ impl Connection {
         };
         if let HostRequest::Hello(hello) = request {
             let result = self.hello(hello.params);
+            let recover = self.recover && result.is_ok();
             self.reply(&id, result);
+            if recover {
+                // Only now that the reply is queued: what a recovered run asks the host goes out
+                // behind it, never as the first line of the connection (section 3.2).
+                self.recover();
+            }
             return;
         }
         if !self.host.said_hello() {
@@ -334,9 +348,11 @@ impl Connection {
             // Applied before the next line is read, so that `provide` requests take effect in
             // the order they were read and a request read after one sees its outcome.
             let result = self.provide(provide.params);
+            self.asked.notify_one();
             self.answer(&id, result);
             return;
         }
+        self.asked.notify_one();
         let connection = self.clone();
         self.spawn(async move {
             if let HostRequest::Subscribe(subscribe) = request {
@@ -349,6 +365,27 @@ impl Connection {
             }
             let result = connection.operation(request).await;
             connection.answer(&id, result);
+        });
+    }
+
+    /// The startup recovery (`--recover`), once the host's `hello` is answered. The pipe host asks
+    /// for these recoveries: they are its operations ([`crate::ops`]). The retries of runs another
+    /// process held end with the connection.
+    ///
+    /// `hello` cannot carry everything a host serves: the capabilities its controllers declare,
+    /// the features of its models, its context builders and its observers follow in a `provide`
+    /// (section 8.2), and a run takes what the host serves when it becomes active. So the recovery
+    /// of a host that negotiated `provide` begins with its first request, or after
+    /// [`PROVIDE_WAIT`] when it asks for nothing.
+    fn recover(self: &Arc<Self>) {
+        let recovery = with_origin(self.origin(), self.ops.recover(self.log));
+        let waits = self.host.served().is_some_and(|served| served.provide);
+        let connection = self.clone();
+        self.spawn(async move {
+            if waits {
+                let _ = tokio::time::timeout(PROVIDE_WAIT, connection.asked.notified()).await;
+            }
+            recovery.await;
         });
     }
 
@@ -469,11 +506,6 @@ impl Connection {
             "hello from {} {}",
             params.host.name, params.host.version
         ));
-        if self.recover {
-            // The pipe host asks for these recoveries: they are its operations (crate::ops).
-            // The retries of runs another process held end with the connection.
-            self.spawn(with_origin(self.origin(), self.ops.recover(self.log)));
-        }
         let result = HostHelloResult {
             protocol,
             runtime: runtime_info(),

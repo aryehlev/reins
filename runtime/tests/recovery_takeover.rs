@@ -12,9 +12,10 @@ use std::time::Duration;
 use reins_core::store::{MemoryStore, Store};
 use reins_core::time::{Clock, ManualClock, SystemClock};
 use reins_protocol::ident::RunId;
-use reins_runtime::{RuntimeOptions, Settings};
+use reins_runtime::{serve, RuntimeOptions, Settings};
 use serde_json::{json, Value};
 use support::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// The engine's watch interval: how long after a lease's expiry the retry reads the run again.
 const MARGIN_MS: u64 = reins_core::engine::DEFAULT_WATCH_MS;
@@ -164,6 +165,55 @@ async fn a_run_another_process_took_meanwhile_is_left_to_it() {
     host.assert_clean();
 }
 
+/// `hello` is the first exchange of the connection (section 3.2): a recovered run asks the host
+/// only after the reply, however fast the recovery is. The connection is served on the thread of
+/// the test, as the program serves it on its main thread, so that the recovery begins on another
+/// one at once; the cores are busy, so that this thread is interrupted anywhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reply_to_hello_comes_before_the_requests_of_recovered_runs() {
+    let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
+    let base = json!(["model", "tool", "finish", "fail"]);
+    let first = Host::with(RuntimeOptions::new(Settings::default()).with_store(store.clone()));
+    first.hello_with(base.clone(), controller()).await;
+    first.ok("start", host_run("r1")).await;
+    first.next_request().await;
+    first.close().await;
+    let busy = Arc::new(());
+    for _ in 0..std::thread::available_parallelism().map_or(4, usize::from) {
+        let busy = Arc::downgrade(&busy);
+        std::thread::spawn(move || while busy.strong_count() > 0 {});
+    }
+    for _ in 0..100 {
+        let settings = Settings {
+            recover: true,
+            ..Settings::default()
+        };
+        let options = RuntimeOptions::new(settings).with_store(store.clone());
+        let (host, runtime) = tokio::io::duplex(1 << 20);
+        let (reader, writer) = tokio::io::split(runtime);
+        let capabilities = base.clone();
+        let asking = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(host);
+            let hello = json!({"v": 1, "id": "h1", "op": "hello", "params": {
+                "protocol": {"min": 1, "max": 1},
+                "host": {"name": "test-host", "version": "0.0.1"},
+                "capabilities": capabilities,
+                "provides": controller(),
+            }});
+            let hello = format!("{hello}\n");
+            writer.write_all(hello.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(reader).lines();
+            let one = lines.next_line().await.unwrap().unwrap();
+            let two = lines.next_line().await.unwrap().unwrap();
+            [one, two].map(|line| serde_json::from_str::<Value>(&line).unwrap())
+        });
+        let (_, lines) = tokio::join!(serve(reader, writer, options), asking);
+        let [reply, decide] = lines.unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        assert_eq!(decide["op"], "decide", "{decide}");
+    }
+}
+
 #[tokio::test]
 async fn run_owned_carries_retry_after_ms() {
     let store: Arc<dyn Store> = Arc::new(MemoryStore::new());
@@ -214,19 +264,24 @@ mod binary {
         stdin: ChildStdin,
         stdout: Lines<BufReader<ChildStdout>>,
         counter: u64,
+        /// Where its diagnostics go.
+        log: std::path::PathBuf,
+        /// The lines it wrote.
+        lines: Vec<String>,
     }
 
     impl Process {
         fn spawn(store: &str, state: &str, recover: bool) -> Process {
             let mut command = Command::new(env!("CARGO_BIN_EXE_reins-runtime"));
-            command.args(["--store", store, "--state-dir", state]);
+            command.args(["--store", store, "--state-dir", state, "--log"]);
             if recover {
                 command.arg("--recover");
             }
+            let log = std::path::PathBuf::from(format!("{state}.log"));
             let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(std::fs::File::create(&log).unwrap())
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
@@ -237,7 +292,15 @@ mod binary {
                 stdin,
                 stdout,
                 counter: 0,
+                log,
+                lines: Vec::new(),
             }
+        }
+
+        /// What the process wrote so far, for a failure.
+        fn said(&self) -> String {
+            let log = std::fs::read_to_string(&self.log).unwrap();
+            format!("{:#?}\n{log}", self.lines)
         }
 
         async fn send(&mut self, message: Value) {
@@ -254,6 +317,7 @@ mod binary {
                 .ok()?
                 .unwrap()
                 .expect("the output is open");
+            self.lines.push(line.clone());
             match codec::decode(line.as_bytes(), Receiver::Host) {
                 Ok(Some(_)) => Some(serde_json::from_str(&line).unwrap()),
                 other => panic!("not a protocol message: {line:?} ({:?})", other.err()),
@@ -444,7 +508,8 @@ mod binary {
             }
             // Only the answer of the last kill point can have ended the run before the kill.
             None => {
-                assert!(matches!(at, KillAt::AfterAnswer), "{at:?}: not taken over");
+                let ended = matches!(at, KillAt::AfterAnswer);
+                assert!(ended, "{at:?}: not taken over: {}", second.said());
                 second.call("result", json!({"run": "r1"})).await["result"].clone()
             }
         };
