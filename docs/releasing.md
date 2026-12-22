@@ -79,8 +79,14 @@ TypeScript packages check that the licence is in what they ship.
    keys (section 3, item 8), then either replace the synthetic cases or commit the live ones next to them.
 5. **The sign-off of `reins-sys`.** The one crate that calls the Win32 API, through `win32job` 2.1.0 (with
    `windows` 0.62.2 and `thiserror` 1.0.69 on Windows targets). `reins-sys` itself has no `unsafe` code (the
-   workspace forbids it), but `win32job` and `windows` are foreign-call wrappers whose code was not reviewed
-   here. The plan (its section 8, decision 1) asks the owner to approve it with a line in the release's
+   workspace forbids it), but `win32job` and `windows` are foreign-call wrappers. The source of `win32job` 2.1.0 was
+   read for this list on 2026-12-22, and nothing wrong was found in what `reins-sys` uses: five calls
+   (`CreateJobObjectW` without a name or security attributes, so the handle is not inherited;
+   `SetInformationJobObject` with a default structure, its own size and the one flag that ends the job's processes
+   when it closes; `GetCurrentProcess`; `AssignProcessToJobObject`; `CloseHandle`, once, on drop). The errors of
+   creating a job, setting its limits and assigning a process are passed on. The crate has no build script and no other dependency than `windows` and `thiserror`. Its
+   other functions (queries, memory and affinity) are not called. `windows`, Microsoft's generated bindings, was not
+   reviewed. The plan (its section 8, decision 1) asks the owner to approve it with a line in the release's
    `CHANGELOG.md` entry after reviewing `sys/` and the versions of `win32job` and `windows` in `Cargo.lock`. A
    refusal means replacing it with the plan's weaker alternative, a launcher that ends trees with `taskkill`,
    with which a killed runtime can leave grandchildren behind on Windows.
