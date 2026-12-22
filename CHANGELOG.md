@@ -931,6 +931,12 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     remembered as sandboxed and no longer starts there is asked again
     (`::a_worker_the_sandbox_hides_fails_with_the_reason_and_is_not_remembered`,
     `::a_remembered_worker_that_no_longer_starts_in_the_sandbox_is_asked_again`).
+  - `reins-sqlite` and `reins-tools`, Linux and macOS: a lock file was given up by closing it, but a process that is
+    being started at that moment shares the open file until it runs its program, and the lock lasted as long. The
+    owner of a closed store could seem alive for a moment, so another engine tried again later to take its runs
+    over, and garbage collection of workspaces could skip a round. Locks are now released explicitly
+    (`owners.rs::a_closed_owner_has_ended_although_a_child_still_has_its_file`,
+    `fsutil.rs::a_dropped_lock_is_free_although_a_child_still_has_the_file`).
   - `reins-mcp`: when a server exited while a process it had started held its output open, its calls ended only at
     their deadline: on Windows always, elsewhere when that process had a session of its own. The server's job object
     is now closed at once (Windows), and its output is read for at most 2 s after it exited

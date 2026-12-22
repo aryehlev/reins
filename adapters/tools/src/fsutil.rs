@@ -636,7 +636,18 @@ pub(crate) enum LockKind {
 /// A held lock on a lock file, released when dropped (or when the process ends).
 #[derive(Debug)]
 pub(crate) struct FileLock {
-    _file: File,
+    #[cfg_attr(windows, allow(dead_code))]
+    file: File,
+}
+
+#[cfg(not(windows))]
+impl Drop for FileLock {
+    /// Closing the file is not enough: a process this one is starting on another thread shares
+    /// its open files until it runs its program, and `flock` lasts until the last of them is
+    /// closed. Unlocking releases it for all of them.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 /// Take `kind` on the lock file `path` (created when missing) without waiting: `Ok(None)` when a
@@ -663,7 +674,7 @@ pub(crate) fn try_lock_file(path: &Path, kind: LockKind) -> io::Result<Option<Fi
             .share_mode(share)
             .open(path)
         {
-            Ok(file) => Ok(Some(FileLock { _file: file })),
+            Ok(file) => Ok(Some(FileLock { file })),
             // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
             Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => Ok(None),
             Err(error) => Err(error),
@@ -682,7 +693,7 @@ pub(crate) fn try_lock_file(path: &Path, kind: LockKind) -> io::Result<Option<Fi
             LockKind::Exclusive => file.try_lock(),
         };
         match taken {
-            Ok(()) => Ok(Some(FileLock { _file: file })),
+            Ok(()) => Ok(Some(FileLock { file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
             Err(fs::TryLockError::Error(error)) => Err(error),
         }
@@ -934,6 +945,26 @@ mod tests {
         assert_eq!(waited.unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(exclusive);
         lock_file(&path, LockKind::Shared, Duration::ZERO).unwrap();
+    }
+
+    /// A lock is released when it is dropped, also while a process that is being started still
+    /// has the file (here a second handle on the same open file stands for it). Revert check:
+    /// without the explicit unlock the second lock is refused.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_dropped_lock_is_free_although_a_child_still_has_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock");
+        for kind in [LockKind::Shared, LockKind::Exclusive] {
+            let lock = try_lock_file(&path, kind).unwrap().unwrap();
+            let child = lock.file.try_clone().unwrap();
+            drop(lock);
+            let next = try_lock_file(&path, LockKind::Exclusive).unwrap();
+            assert!(next.is_some(), "{kind:?}");
+            drop(child);
+            // The child's end does not take the new holder's lock away.
+            assert!(try_lock_file(&path, kind).unwrap().is_none(), "{kind:?}");
+        }
     }
 
     /// WIN-TOOLS: a rename another process blocks for a moment is retried with a backoff, and

@@ -67,13 +67,33 @@ pub(crate) enum Liveness {
     Unknown,
 }
 
+/// A locked file, unlocked when dropped. Closing the file is not enough: on Unix a process this
+/// one is starting on another thread shares its open files until it runs its program, and the
+/// lock lasts until the last of them is closed, so an owner that ended would seem alive for a
+/// moment. Unlocking releases it for all of them.
+#[derive(Debug)]
+struct Locked(File);
+
+impl Locked {
+    /// Lock `file` without waiting.
+    fn take(file: File) -> Result<Locked, TryLockError> {
+        file.try_lock().map(|()| Locked(file))
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// The owner locks of one store.
 pub(crate) struct Owners {
     /// `<canonical database path>.owners`, or `None` (an owner then never gets a file).
     dir: Option<PathBuf>,
     /// The owners this store registered, with their locked files; `None` for an owner registered
     /// without its lock, whose leases are honoured until they expire.
-    held: Mutex<HashMap<String, Option<File>>>,
+    held: Mutex<HashMap<String, Option<Locked>>>,
     /// What the next lock attempts of [`register`](Self::register) do instead of what the file
     /// system says.
     #[cfg(test)]
@@ -95,7 +115,7 @@ enum Fault {
 /// The outcome of one attempt to lock the file of an owner.
 enum Attempt {
     /// Locked, and still the file at the path.
-    Held(File),
+    Held(Locked),
     /// Locked, but removed from the path between the open and the lock (by a sweep).
     Unlinked,
     /// Another descriptor holds the lock.
@@ -204,7 +224,7 @@ impl Owners {
         self.dir.as_deref()
     }
 
-    fn held(&self) -> MutexGuard<'_, HashMap<String, Option<File>>> {
+    fn held(&self) -> MutexGuard<'_, HashMap<String, Option<Locked>>> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -235,7 +255,7 @@ impl Owners {
             return Ok(());
         };
         // Go on without the lock, and remember it.
-        let unlocked = |held: &mut HashMap<String, Option<File>>| -> Result<(), StoreError> {
+        let unlocked = |held: &mut HashMap<String, Option<Locked>>| -> Result<(), StoreError> {
             without_lock(&path, owner)?;
             held.insert(owner.to_owned(), None);
             Ok(())
@@ -286,8 +306,8 @@ impl Owners {
         let Ok(file) = open_for_lock(path, true) else {
             return Attempt::Failed;
         };
-        let locked = file.try_lock();
-        // Dropping the file gives up a lock taken here.
+        let locked = Locked::take(file);
+        // Dropping it gives up a lock taken here.
         #[cfg(test)]
         let locked = match fault {
             Some(Fault::LockFails) => Err(TryLockError::Error(std::io::Error::other("injected"))),
@@ -295,8 +315,8 @@ impl Owners {
             Some(Fault::OpenFails) | None => locked,
         };
         match locked {
-            Ok(()) if still_linked(&file, path) => Attempt::Held(file),
-            Ok(()) => Attempt::Unlinked,
+            Ok(lock) if still_linked(&lock.0, path) => Attempt::Held(lock),
+            Ok(_) => Attempt::Unlinked,
             Err(TryLockError::WouldBlock) => Attempt::Busy,
             Err(TryLockError::Error(_)) => Attempt::Failed,
         }
@@ -323,9 +343,9 @@ impl Owners {
         let Ok(file) = open_for_lock(&path, false) else {
             return Liveness::Unknown;
         };
-        match file.try_lock() {
-            // Dropping the file unlocks it.
-            Ok(()) => Liveness::Ended,
+        match Locked::take(file) {
+            // Dropped, so unlocked, at once.
+            Ok(_) => Liveness::Ended,
             Err(TryLockError::WouldBlock) => Liveness::Alive,
             Err(TryLockError::Error(_)) => Liveness::Unknown,
         }
@@ -372,8 +392,11 @@ impl Owners {
             let Ok(file) = open_for_lock(&path, false) else {
                 continue;
             };
-            if file.try_lock().is_ok() && !leases(&owner) {
-                let _ = std::fs::remove_file(&path);
+            // Held until the file is removed.
+            if let Ok(_lock) = Locked::take(file) {
+                if !leases(&owner) {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
     }
@@ -383,18 +406,18 @@ impl Owners {
     /// processes can prove the owner ended and take its leases over. A file at the path of an
     /// owner registered without its lock is not this store's, and stays.
     pub(crate) fn close(&self, leases: impl Fn(&str) -> bool) {
-        let held: Vec<(String, File)> = self
+        let held: Vec<(String, Locked)> = self
             .held()
             .drain()
-            .filter_map(|(owner, file)| Some((owner, file?)))
+            .filter_map(|(owner, lock)| Some((owner, lock?)))
             .collect();
-        for (owner, file) in held {
+        for (owner, lock) in held {
             if !leases(&owner) {
                 if let Some(path) = self.file(&owner) {
                     let _ = std::fs::remove_file(path);
                 }
             }
-            drop(file);
+            drop(lock);
         }
     }
 }
@@ -462,6 +485,30 @@ mod tests {
         assert!(two.dir().unwrap().join("engine_b.lock").exists());
         two.close(|_| false);
         assert!(!two.dir().unwrap().join("engine_b.lock").exists());
+    }
+
+    /// An owner has ended once its store is closed, also while a process that is being started
+    /// still has the lock file (here a second handle on the same open file stands for it).
+    /// Revert check: without the explicit unlock the owner still reads as alive.
+    #[test]
+    fn a_closed_owner_has_ended_although_a_child_still_has_its_file() {
+        let (_dir, database) = database();
+        let one = Owners::new(&database);
+        let two = Owners::new(&database);
+        one.register("engine_a").unwrap();
+        let child = one.held()["engine_a"]
+            .as_ref()
+            .unwrap()
+            .0
+            .try_clone()
+            .unwrap();
+        assert_eq!(two.ended("engine_a"), Liveness::Alive);
+        one.close(|_| true);
+        assert_eq!(two.ended("engine_a"), Liveness::Ended);
+        two.register("engine_a").unwrap();
+        // The child's end does not take the new holder's lock away.
+        drop(child);
+        assert_eq!(one.ended("engine_a"), Liveness::Alive);
     }
 
     /// A database file in a new directory.
