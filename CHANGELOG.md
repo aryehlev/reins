@@ -908,6 +908,9 @@ sees it refused), and, in phase 3, the containment of process workers that decla
     launcher did not turn them off: there the kernel ignores a core size limit of 0 and only a limit of 1 refuses
     the dump. The launcher now sets 1 on Linux, unless it inherits a hard limit of 0 that it may not raise
     (`adapters/tools/tests/launch.rs`).
+  - `reins-tools`, Windows: commands did not get `SystemDrive` and `LOCALAPPDATA`. Without the first rustc does not
+    find Microsoft's linker, so the built-in `cargo.test` check failed on a correct project; without the second Go
+    has no build cache. Both are now in the baseline (`adapters/tools/tests/toolchains.rs`).
   - `reins-tools`, Windows: a disposable workspace of a git repository was a plain copy without its history,
     because `git clone` does not understand the `\\?\` prefix of a canonical path. Paths that go to other programs
     (git, the working directory of a command) are now given in their ordinary form.
